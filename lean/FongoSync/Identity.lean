@@ -201,6 +201,31 @@ theorem canon_of_view {coll : String} {r : Gid} {row : Row} (h : view sc cs coll
   obtain ⟨_, _, m, _, rfl⟩ := view_some h
   exact canon_canon sc _ m
 
+theorem grouped_refl (g : Gid) : Grouped sc cs g g := (canon_eq_iff sc cs g g).mp rfl
+
+theorem grouped_symm {g h : Gid} (hg : Grouped sc cs g h) : Grouped sc cs h g :=
+  (canon_eq_iff sc cs h g).mp ((canon_eq_iff sc cs g h).mpr hg).symm
+
+theorem grouped_trans {g h i : Gid} (h₁ : Grouped sc cs g h) (h₂ : Grouped sc cs h i) :
+    Grouped sc cs g i :=
+  (canon_eq_iff sc cs g i).mp
+    (((canon_eq_iff sc cs g h).mpr h₁).trans ((canon_eq_iff sc cs h i).mpr h₂))
+
+theorem joined_grouped {P : Gid → Gid → Prop} (hP : ∀ u v, P u v → Grouped sc cs u v) {u v : Gid}
+    (h : Joined P u v) : Grouped sc cs u v := by
+  induction h with
+  | refl a => exact grouped_refl sc cs a
+  | edge he => exact hP _ _ he
+  | symm _ ih => exact grouped_symm sc cs ih
+  | trans _ _ ih₁ ih₂ => exact grouped_trans sc cs ih₁ ih₂
+
+/-- The groups are closed under keys that agree through them. -/
+theorem grouped_of_keyPair {u v : Gid} (h : KeyPair sc cs (Grouped sc cs) u v) :
+    Grouped sc cs u v := by
+  have hR : ∀ g h, Grouped sc cs g h → groupedAt sc cs (gids sc cs).length g h :=
+    fun g h => (grouped_iff sc cs g h).mp
+  exact ⟨(gids sc cs).length + 1, .edge (.inr (keyPair_mono sc cs hR h))⟩
+
 end Canon
 
 /-! ## Recording a pair as one entity -/
@@ -414,6 +439,33 @@ theorem mem_edges_cons {e : Edge} (he : e ∈ edges sc (x :: D)) :
         · cases hfe
       · cases hfe
     · exact .inl (by unfold edges; exact he)
+
+include hxc hmint hhome hfield in
+/-- An alias whose ends are already one group adds no grouping. -/
+theorem grouped_of_cons (hedge : ∀ t, x.value = .ref t → Grouped sc D x.gid t) (k : Nat)
+    {u v : Gid} (h : groupedAt sc (x :: D) k u v) : Grouped sc D u v := by
+  have he : ∀ u v, (u, v) ∈ edges sc (x :: D) → Grouped sc D u v := by
+    intro u v huv
+    rcases mem_edges_cons sc D x hxc hmint hhome huv with h | ⟨t, hv, he⟩
+    · exact ⟨0, .edge h⟩
+    · simp only [Prod.mk.injEq] at he
+      obtain ⟨h1, h2⟩ := he
+      subst h1 h2
+      exact hedge _ hv
+  induction k generalizing u v with
+  | zero => exact joined_grouped sc D he h
+  | succ k ih =>
+    refine joined_grouped sc D (fun u v huv => ?_) h
+    rcases huv with huv | huv
+    · exact he u v huv
+    · rw [keyPair_cons sc D x hxc hmint hhome hfield] at huv
+      exact grouped_of_keyPair sc D (keyPair_mono sc D (fun _ _ => ih) huv)
+
+include hxc hmint hhome hfield in
+theorem inputs_cons :
+    inputs sc (x :: D) = ⟨registers sc D, home sc D, gids sc D, canon sc (x :: D), Unverified sc D⟩ := by
+  simp only [inputs, registers_cons sc D x hxc hmint hhome hfield, home_cons sc D x hhome,
+    gids_cons sc D x hhome, unverified_cons sc D x hxc hmint hhome]
 
 end Record
 
@@ -663,5 +715,191 @@ theorem record_any_way {sc : Schema} {cs : List (Change Value)} (restricted : sc
   simp only [inputs, registers_cons sc _ x hfind hn hhx hfx, registers_cons sc _ y hfind' hn' hhy hfy,
     home_cons sc _ x hhx, home_cons sc _ y hhy, gids_cons sc _ x hhx, gids_cons sc _ y hhy,
     unverified_cons sc _ x hfind hn hhx, unverified_cons sc _ y hfind' hn' hhy, hcanon]
+
+
+/-! ## Any alias between gids of one minted collection -/
+
+/-- `x` is an alias between two gids that already belong, among the changes `cs`, to one minted
+collection: what any device records when it finds two rows to be one entity, from whatever view,
+at whatever clock, and however often. -/
+def AliasWithin (sc : Schema) (cs : List (Change Value)) (x : Change Value) : Prop :=
+  ∃ c t, sc.find x.collection = some c ∧ c.natural = none ∧ x.field = ALIAS ∧ x.value = .ref t ∧
+    home sc (candidates sc cs) x.gid = some x.collection ∧
+    home sc (candidates sc cs) t = some x.collection
+
+open Classical in
+/-- How many of `xs`, latest first, changed the view when they arrived after `cs` and those
+before them. -/
+noncomputable def viewChanges (sc : Schema) (cs : List (Change Value)) : List (Change Value) → Nat
+  | [] => 0
+  | x :: xs => viewChanges sc cs xs + if view sc (x :: (xs ++ cs)) = view sc (xs ++ cs) then 0 else 1
+
+theorem candidates_cons (sc : Schema) (x : Change Value) (cs : List (Change Value)) :
+    candidates sc (x :: cs) = candidates sc cs ∨ candidates sc (x :: cs) = x :: candidates sc cs := by
+  unfold candidates
+  rw [List.filter_cons]
+  split
+  · exact .inr rfl
+  · exact .inl rfl
+
+/-- Fewer or as many groups when the gids are the same and no group splits; fewer when some gid
+canonical before is not after. -/
+theorem count_le {sc : Schema} {D D' : List (Change Value)} (hgids : gids sc D' = gids sc D)
+    (hgr : ∀ g h, Grouped sc D g h → Grouped sc D' g h) :
+    ((gids sc D').filter fun g => decide (canon sc D' g = g)).length ≤
+      ((gids sc D).filter fun g => decide (canon sc D g = g)).length ∧
+    ((∃ r ∈ gids sc D, canon sc D r = r ∧ canon sc D' r ≠ r) →
+      ((gids sc D').filter fun g => decide (canon sc D' g = g)).length <
+        ((gids sc D).filter fun g => decide (canon sc D g = g)).length) := by
+  have hpq : ∀ g ∈ gids sc D, decide (canon sc D' g = g) = true → decide (canon sc D g = g) = true := by
+    intro g _ hp
+    simp only [decide_eq_true_eq] at hp ⊢
+    have h₁ := canon_le sc D g
+    have h₂ := (canon_eq_iff sc _ _ _).mpr (hgr _ _ (grouped_canon sc D g))
+    have h₃ := canon_le sc D' (canon sc D g)
+    dsimp only [Gid] at *
+    omega
+  rw [hgids]
+  refine ⟨length_filter_mono hpq, fun ⟨r, hr, h₁, h₂⟩ => length_filter_lt hpq ⟨r, hr, ?_, ?_⟩⟩
+  · simpa using h₁
+  · simpa using h₂
+
+section Within
+
+variable {sc : Schema} {cs : List (Change Value)} {x : Change Value}
+
+theorem within_home (hx : AliasWithin sc cs x) :
+    home sc (candidates sc (x :: cs)) = home sc (candidates sc cs) := by
+  obtain ⟨c, t, hxc, hmint, hfield, hv, hhome, ht⟩ := hx
+  rcases candidates_cons sc x cs with h | h <;> rw [h]
+  exact home_cons sc _ x hhome
+
+theorem within_gids (hx : AliasWithin sc cs x) :
+    gids sc (candidates sc (x :: cs)) = gids sc (candidates sc cs) := by
+  obtain ⟨c, t, hxc, hmint, hfield, hv, hhome, ht⟩ := hx
+  rcases candidates_cons sc x cs with h | h <;> rw [h]
+  exact gids_cons sc _ x hhome
+
+theorem within_grouped (hx : AliasWithin sc cs x) {g h : Gid}
+    (hg : Grouped sc (candidates sc cs) g h) : Grouped sc (candidates sc (x :: cs)) g h := by
+  obtain ⟨c, t, hxc, hmint, hfield, hv, hhome, ht⟩ := hx
+  rcases candidates_cons sc x cs with e | e <;> rw [e]
+  · exact hg
+  · exact grouped_cons sc _ x hxc hmint hhome hfield hg
+
+/-- **An alias between gids of one minted collection splits no group**, in any collection. -/
+theorem within_keeps_groups (hx : AliasWithin sc cs x) {g h : Gid}
+    (hg : canon sc (candidates sc cs) g = canon sc (candidates sc cs) h) :
+    canon sc (candidates sc (x :: cs)) g = canon sc (candidates sc (x :: cs)) h :=
+  (canon_eq_iff sc _ _ _).mpr (within_grouped hx ((canon_eq_iff sc _ _ _).mp hg))
+
+/-- **An alias between gids of one minted collection never adds a group.** -/
+theorem within_count_le (hx : AliasWithin sc cs x) : groupCount sc (x :: cs) ≤ groupCount sc cs :=
+  (count_le (within_gids hx) fun _ _ => within_grouped hx).1
+
+/-- **An alias that joins two groups of one minted collection leaves fewer groups.** -/
+theorem within_joins_lowers (hx : AliasWithin sc cs x) (henc : x.clock.encodable) {t : Gid}
+    (hv : x.value = .ref t)
+    (hne : canon sc (candidates sc cs) x.gid ≠ canon sc (candidates sc cs) t) :
+    groupCount sc (x :: cs) < groupCount sc cs := by
+  have hx' := hx
+  obtain ⟨c, t', hxc, hmint, hfield, hv', hhome, ht⟩ := hx'
+  rw [hv] at hv'; cases hv'
+  have htg : t ≠ x.gid := by rintro rfl; exact hne rfl
+  have hcand : candidates sc (x :: cs) = x :: candidates sc cs := by
+    have hok : (decide x.clock.encodable && aliasOk x && deletedOk x &&
+        (sc.find x.collection).isSome) = true := by
+      have hd : ALIAS ≠ DELETED := by decide
+      simp [henc, aliasOk, hfield, hv, htg, deletedOk, hd, hxc]
+    simp only [candidates, List.filter_cons, hok, ↓reduceIte]
+  have hj : Grouped sc (candidates sc (x :: cs)) x.gid t := by
+    rw [hcand]; exact grouped_cons_edge sc _ x hxc hmint hhome hfield hv ht
+  have hga := grouped_canon sc (candidates sc cs) x.gid
+  have hgb := grouped_canon sc (candidates sc cs) t
+  have hj' := (canon_eq_iff sc (candidates sc (x :: cs)) _ _).mpr hj
+  have hea := (canon_eq_iff sc (candidates sc (x :: cs)) _ _).mpr (within_grouped hx hga)
+  have heb := (canon_eq_iff sc (candidates sc (x :: cs)) _ _).mpr (within_grouped hx hgb)
+  have hmem : ∀ g, home sc (candidates sc cs) g = some x.collection →
+      canon sc (candidates sc cs) g ∈ gids sc (candidates sc cs) := fun g hg =>
+    mem_gids_of_home sc _ ((home_canon sc _ g).trans hg)
+  refine (count_le (within_gids hx) fun _ _ => within_grouped hx).2 ?_
+  rcases Nat.lt_or_gt_of_ne hne with hlt | hlt
+  · refine ⟨canon sc (candidates sc cs) t, hmem t ht, canon_canon sc _ t, fun h => ?_⟩
+    have := canon_le sc (candidates sc (x :: cs)) (canon sc (candidates sc cs) x.gid)
+    dsimp only [Gid] at *
+    omega
+  · refine ⟨canon sc (candidates sc cs) x.gid, hmem _ hhome, canon_canon sc _ x.gid, fun h => ?_⟩
+    have := canon_le sc (candidates sc (x :: cs)) (canon sc (candidates sc cs) t)
+    dsimp only [Gid] at *
+    omega
+
+/-- **An alias between gids already in one group changes nothing**: neither the view nor any
+group. -/
+theorem within_same_group (hx : AliasWithin sc cs x)
+    (hsame : ∀ t, x.value = .ref t →
+      canon sc (candidates sc cs) x.gid = canon sc (candidates sc cs) t) :
+    view sc (x :: cs) = view sc cs ∧
+      canon sc (candidates sc (x :: cs)) = canon sc (candidates sc cs) := by
+  obtain ⟨c, t, hxc, hmint, hfield, hv, hhome, ht⟩ := hx
+  rcases candidates_cons sc x cs with e | e
+  · exact ⟨by unfold view; rw [e], by rw [e]⟩
+  have hG : Grouped sc (x :: candidates sc cs) = Grouped sc (candidates sc cs) := by
+    funext g h
+    apply propext
+    constructor
+    · rintro ⟨k, hk⟩
+      exact grouped_of_cons sc _ x hxc hmint hhome hfield
+        (fun t ht => (canon_eq_iff sc _ _ _).mp (hsame t ht)) k hk
+    · exact grouped_cons sc _ x hxc hmint hhome hfield
+  have hc : canon sc (x :: candidates sc cs) = canon sc (candidates sc cs) := by
+    funext g; unfold canon; rw [hG]
+  refine ⟨?_, by rw [e, hc]⟩
+  unfold view
+  rw [e, inputs_cons sc _ x hxc hmint hhome hfield, hc]
+  rfl
+
+theorem within_append {ys : List (Change Value)} (hys : ∀ y ∈ ys, AliasWithin sc cs y) :
+    ∀ {x}, AliasWithin sc cs x → AliasWithin sc (ys ++ cs) x := by
+  induction ys with
+  | nil => exact id
+  | cons y ys ih =>
+    intro x hx
+    have ih' : ∀ {z}, AliasWithin sc cs z → AliasWithin sc (ys ++ cs) z :=
+      fun hz => ih (fun z hz => hys z (.tail _ hz)) hz
+    have hy := ih' (hys y (.head _))
+    obtain ⟨c, t, h1, h2, h3, h4, h5, h6⟩ := ih' hx
+    refine ⟨c, t, h1, h2, h3, h4, ?_, ?_⟩ <;> rw [List.cons_append, within_home hy] <;> assumption
+
+open Classical in
+/-- One alias: it changes the view only by leaving fewer groups. -/
+theorem within_step (hx : AliasWithin sc cs x) :
+    (if view sc (x :: cs) = view sc cs then 0 else 1) + groupCount sc (x :: cs) ≤
+      groupCount sc cs := by
+  have hle := within_count_le hx
+  by_cases hsame : ∀ t, x.value = .ref t →
+      canon sc (candidates sc cs) x.gid = canon sc (candidates sc cs) t
+  · have := (within_same_group hx hsame).1
+    split <;> first | omega | contradiction
+  · simp only [Classical.not_forall] at hsame
+    obtain ⟨t, hv, hne⟩ := hsame
+    by_cases henc : x.clock.encodable
+    · have := within_joins_lowers hx henc hv hne
+      split <;> omega
+    · have := view_ignores_unencodable sc x cs henc
+      split <;> first | omega | contradiction
+
+/-- **Aliases between gids of one minted collection end**: whatever views they were made from,
+in any order and with repeats, at most as many of them change the view as there are groups among
+the changes they follow. -/
+theorem aliases_within_end : ∀ {xs : List (Change Value)}, (∀ x ∈ xs, AliasWithin sc cs x) →
+    viewChanges sc cs xs + groupCount sc (xs ++ cs) ≤ groupCount sc cs
+  | [], _ => by simp [viewChanges]
+  | x :: xs, h => by
+    have ih := aliases_within_end (xs := xs) fun y hy => h y (.tail _ hy)
+    have step := within_step (within_append (fun y hy => h y (.tail _ hy)) (h x (.head _)))
+    simp only [viewChanges, List.cons_append] at step ⊢
+    omega
+
+end Within
 
 end FongoSync.Full
