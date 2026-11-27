@@ -478,13 +478,24 @@ theorem within_same_group (sc : Full.Schema) (cs : List (Change Value)) {x : Cha
       Full.canon sc (Full.candidates sc (x :: cs)) = Full.canon sc (Full.candidates sc cs) :=
   Full.within_same_group hx hsame
 
-/-- **Aliases between gids of one minted collection end**: of aliases `xs`, latest first, each
-between two gids that belong to one minted collection among `cs`, made from any views, by any
-devices, in any order and with repeats, at most as many change the view on arrival as there are
-groups among `cs`. -/
+/-- **Aliases between gids of one minted collection end**: of aliases `xs`, latest first, that
+arrive after the changes `cs`, each between two gids that belong to one minted collection among
+`cs`, made from any views, by any devices, in any order among themselves and with repeats, at most
+as many change the view on arrival as there are groups among `cs`. Ordinary changes arriving after
+`cs` are not covered, and none can be: new writes can always make new rows that agree. -/
 theorem aliases_within_end (sc : Full.Schema) (cs : List (Change Value))
     {xs : List (Change Value)} (h : ∀ x ∈ xs, Full.AliasWithin sc cs x) :
     Full.viewChanges sc cs xs + Full.groupCount sc (xs ++ cs) ≤ Full.groupCount sc cs :=
   Full.aliases_within_end h
+
+/-- **Aliases between gids of one minted collection split no group**: of any aliases `xs` that
+arrive after `cs`, each between two gids that belong to one minted collection among `cs`, gids in
+one group among `cs` are in one group among `xs ++ cs`. -/
+theorem aliases_within_keep_groups (sc : Full.Schema) (cs : List (Change Value))
+    {xs : List (Change Value)} (hxs : ∀ x ∈ xs, Full.AliasWithin sc cs x) {g h : Gid}
+    (hg : Full.canon sc (Full.candidates sc cs) g = Full.canon sc (Full.candidates sc cs) h) :
+    Full.canon sc (Full.candidates sc (xs ++ cs)) g =
+      Full.canon sc (Full.candidates sc (xs ++ cs)) h :=
+  Full.aliases_within_keep_groups hxs hg
 
 end FongoSync.Laws

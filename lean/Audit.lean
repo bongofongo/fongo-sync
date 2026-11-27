@@ -68,3 +68,4 @@ import FongoSync
 #print axioms FongoSync.Laws.within_joins_lowers
 #print axioms FongoSync.Laws.within_same_group
 #print axioms FongoSync.Laws.aliases_within_end
+#print axioms FongoSync.Laws.aliases_within_keep_groups

@@ -242,9 +242,11 @@ One chain, each link checked against the one above it:
    Identity keys too: the pairs `unmerged_identities` reports depend only on the set of changes;
    recording a reported pair as one entity joins its two groups, keeps the smaller gid's row
    shown and gives one view whichever way and at whatever clock it is written; and any aliases
-   between gids of one minted collection, made from any views by any devices, in any order and
-   with repeats, split no group, change nothing when their ends are already one group, and change
-   the view at most as many times as there are groups. Not proven: what a merged row holds. Not
+   that arrive after a set of changes, each between gids of one minted collection there, made
+   from any views by any devices, in any order among themselves and with repeats, split no group,
+   change nothing when their ends are already one group, and change the view at most as many
+   times as there are groups among those changes. Ordinary changes arriving later are not
+   covered, and none can be: new writes can always make new rows that agree. Not proven: what a merged row holds. Not
    true: that the end of merging is the same whatever pair is aliased first. Merging two groups
    shows the winners among both, which can stop agreeing with a third group that agreed with one
    of them, so which pair is aliased first can decide what ends merged (a test in

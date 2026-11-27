@@ -1032,6 +1032,16 @@ theorem aliases_within_end : ∀ {xs : List (Change Value)}, (∀ x ∈ xs, Alia
     simp only [viewChanges, List.cons_append] at step ⊢
     omega
 
+/-- Aliases between gids of one minted collection, any number, split no group. -/
+theorem aliases_within_keep_groups : ∀ {xs : List (Change Value)},
+    (∀ x ∈ xs, AliasWithin sc cs x) → ∀ {g h : Gid},
+    canon sc (candidates sc cs) g = canon sc (candidates sc cs) h →
+    canon sc (candidates sc (xs ++ cs)) g = canon sc (candidates sc (xs ++ cs)) h
+  | [], _, _, _, hg => hg
+  | x :: xs, hxs, _, _, hg =>
+    within_keeps_groups (within_append (fun y hy => hxs y (.tail _ hy)) (hxs x (.head _)))
+      (aliases_within_keep_groups (fun y hy => hxs y (.tail _ hy)) hg)
+
 end Within
 
 end FongoSync.Full
