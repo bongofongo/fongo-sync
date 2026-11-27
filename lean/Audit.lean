@@ -53,3 +53,13 @@ import FongoSync
 #print axioms FongoSync.Laws.full_view_ignores_unknown_collection
 #print axioms FongoSync.Laws.full_view_ignores_bad_alias
 #print axioms FongoSync.Laws.full_view_ignores_bad_tombstone
+#print axioms FongoSync.Laws.unmerged_runs
+#print axioms FongoSync.Laws.unmerged_iff
+#print axioms FongoSync.Laws.unmerged_set
+#print axioms FongoSync.Laws.record_joins
+#print axioms FongoSync.Laws.record_keeps_groups
+#print axioms FongoSync.Laws.record_any_way
+#print axioms FongoSync.Laws.record_shrinks
+#print axioms FongoSync.Laws.records_end
+#print axioms FongoSync.Laws.group_count_le
+#print axioms FongoSync.Laws.unmerged_recordable

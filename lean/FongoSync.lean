@@ -10,3 +10,4 @@ import FongoSync.Laws
 import FongoSync.Model
 import FongoSync.Run
 import FongoSync.RunModel
+import FongoSync.Identity

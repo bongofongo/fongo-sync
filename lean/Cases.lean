@@ -163,9 +163,9 @@ open Full
 def plainLww (name : String) : Full.Field := ⟨name, .plain, .lww⟩
 
 def things (fields : List Full.Field) (together : List (List String)) : Full.Collection :=
-  ⟨"things", fields, together, none⟩
+  ⟨"things", fields, together, none, []⟩
 
-def shelves : Full.Collection := ⟨"shelves", [plainLww "name"], [], none⟩
+def shelves : Full.Collection := ⟨"shelves", [plainLww "name"], [], none, []⟩
 
 /-- Schemas that differ only in the rules `Schema.Restricted` states, one rule broken or kept
 at a time, but for a collection owning its own rows: that is also an ownership cycle, which
@@ -184,27 +184,27 @@ def schemaCases : List (String × List Full.Collection) := [
   ("an empty set", [things [plainLww "title"] [[]]]),
   ("a collection owning its own rows", [things [⟨"parent", .owner "things", .lww⟩] []]),
   ("a key referring to its own collection",
-    [⟨"things", [⟨"parent", .reference "things", .lww⟩], [], some ["parent"]⟩]),
+    [⟨"things", [⟨"parent", .reference "things", .lww⟩], [], some ["parent"], []⟩]),
   ("keys referring round two collections",
-    [⟨"a", [⟨"b", .reference "b", .lww⟩], [], some ["b"]⟩,
-     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], some ["a"]⟩]),
+    [⟨"a", [⟨"b", .reference "b", .lww⟩], [], some ["b"], []⟩,
+     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], some ["a"], []⟩]),
   ("keys referring round three collections",
-    [⟨"a", [⟨"b", .reference "b", .lww⟩], [], some ["b"]⟩,
-     ⟨"b", [⟨"c", .reference "c", .lww⟩], [], some ["c"]⟩,
-     ⟨"c", [⟨"a", .reference "a", .lww⟩], [], some ["a"]⟩]),
+    [⟨"a", [⟨"b", .reference "b", .lww⟩], [], some ["b"], []⟩,
+     ⟨"b", [⟨"c", .reference "c", .lww⟩], [], some ["c"], []⟩,
+     ⟨"c", [⟨"a", .reference "a", .lww⟩], [], some ["a"], []⟩]),
   ("an owner in a key leading round",
-    [⟨"a", [⟨"b", .owner "b", .lww⟩], [], some ["b"]⟩,
-     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], some ["a"]⟩]),
+    [⟨"a", [⟨"b", .owner "b", .lww⟩], [], some ["b"], []⟩,
+     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], some ["a"], []⟩]),
   ("a key chain going down",
-    [⟨"a", [⟨"b", .reference "b", .lww⟩], [], some ["b"]⟩,
-     ⟨"b", [⟨"c", .reference "c", .lww⟩], [], some ["c"]⟩,
-     ⟨"c", [plainLww "name"], [], some ["name"]⟩]),
+    [⟨"a", [⟨"b", .reference "b", .lww⟩], [], some ["b"], []⟩,
+     ⟨"b", [⟨"c", .reference "c", .lww⟩], [], some ["c"], []⟩,
+     ⟨"c", [plainLww "name"], [], some ["name"], []⟩]),
   ("a loop through a minted collection",
-    [⟨"a", [⟨"b", .reference "b", .lww⟩], [], some ["b"]⟩,
-     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], none⟩]),
+    [⟨"a", [⟨"b", .reference "b", .lww⟩], [], some ["b"], []⟩,
+     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], none, []⟩]),
   ("a reference outside the key leading round",
-    [⟨"a", [plainLww "name", ⟨"b", .reference "b", .lww⟩], [], some ["name"]⟩,
-     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], some ["a"]⟩]),
+    [⟨"a", [plainLww "name", ⟨"b", .reference "b", .lww⟩], [], some ["name"], []⟩,
+     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], some ["a"], []⟩]),
   ("a collection declared twice", [shelves, shelves]),
   ("a field declared twice", [things [plainLww "title", plainLww "title"] []]),
   ("a reserved field name", [things [plainLww "title", plainLww "$deleted"] []]),
@@ -212,22 +212,22 @@ def schemaCases : List (String × List Full.Collection) := [
     [things [plainLww "title", ⟨"link", .reference "shelves", .lww⟩] []]),
   ("an owner in an unknown collection",
     [things [plainLww "title", ⟨"shelf", .owner "shelves", .lww⟩] []]),
-  ("an empty key", [⟨"things", [plainLww "title"], [], some []⟩]),
-  ("an undeclared key field", [⟨"things", [plainLww "title"], [], some ["name"]⟩]),
+  ("an empty key", [⟨"things", [plainLww "title"], [], some [], []⟩]),
+  ("an undeclared key field", [⟨"things", [plainLww "title"], [], some ["name"], []⟩]),
   ("owners round two collections",
-    [⟨"a", [⟨"b", .owner "b", .lww⟩], [], none⟩,
-     ⟨"b", [⟨"a", .owner "a", .lww⟩], [], none⟩]),
+    [⟨"a", [⟨"b", .owner "b", .lww⟩], [], none, []⟩,
+     ⟨"b", [⟨"a", .owner "a", .lww⟩], [], none, []⟩]),
   ("owners round three collections",
-    [⟨"a", [⟨"b", .owner "b", .lww⟩], [], none⟩,
-     ⟨"b", [⟨"c", .owner "c", .lww⟩], [], none⟩,
-     ⟨"c", [⟨"a", .owner "a", .lww⟩], [], none⟩]),
+    [⟨"a", [⟨"b", .owner "b", .lww⟩], [], none, []⟩,
+     ⟨"b", [⟨"c", .owner "c", .lww⟩], [], none, []⟩,
+     ⟨"c", [⟨"a", .owner "a", .lww⟩], [], none, []⟩]),
   ("an owner chain going down",
-    [⟨"a", [⟨"b", .owner "b", .lww⟩], [], none⟩,
-     ⟨"b", [⟨"c", .owner "c", .lww⟩], [], none⟩,
-     ⟨"c", [plainLww "name"], [], none⟩]),
+    [⟨"a", [⟨"b", .owner "b", .lww⟩], [], none, []⟩,
+     ⟨"b", [⟨"c", .owner "c", .lww⟩], [], none, []⟩,
+     ⟨"c", [plainLww "name"], [], none, []⟩]),
   ("an owner and a reference round two collections",
-    [⟨"a", [⟨"b", .owner "b", .lww⟩], [], none⟩,
-     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], none⟩])
+    [⟨"a", [⟨"b", .owner "b", .lww⟩], [], none, []⟩,
+     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], none, []⟩])
 ]
 
 end Schemas
@@ -240,15 +240,15 @@ open Full
 
 def thingsFull : Full.Schema :=
   ⟨[⟨"things", [⟨"high", .plain, .max⟩, ⟨"link", .reference "things", .lww⟩,
-    ⟨"title", .plain, .lww⟩], [], none⟩], derive⟩
+    ⟨"title", .plain, .lww⟩], [], none, []⟩], derive⟩
 
 /-- Collections in name order, as `model::View` lists them. -/
 def library : Full.Schema :=
-  ⟨[⟨"authors", [⟨"born", .plain, .lww⟩, ⟨"name", .plain, .lww⟩], [], some ["name"]⟩,
+  ⟨[⟨"authors", [⟨"born", .plain, .lww⟩, ⟨"name", .plain, .lww⟩], [], some ["name"], []⟩,
     ⟨"books", [⟨"author", .reference "authors", .lww⟩, ⟨"pages", .plain, .max⟩,
-      ⟨"title", .plain, .lww⟩], [], some ["author", "title"]⟩,
+      ⟨"title", .plain, .lww⟩], [], some ["author", "title"], []⟩,
     ⟨"notes", [⟨"book", .owner "books", .lww⟩, ⟨"page", .plain, .lww⟩, ⟨"text", .plain, .lww⟩],
-      [["text", "page"]], none⟩], derive⟩
+      [["text", "page"]], none, []⟩], derive⟩
 
 def at_ (collection : String) (gid : Nat) (field : String) (value : Value) (wall : Nat) :
     Change Value :=

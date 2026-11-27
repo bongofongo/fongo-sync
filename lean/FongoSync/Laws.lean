@@ -1,4 +1,5 @@
 import FongoSync.Examples
+import FongoSync.Identity
 import FongoSync.Model
 import FongoSync.Run
 import FongoSync.RunModel
@@ -359,5 +360,84 @@ theorem full_view_ignores_bad_tombstone (sc : Full.Schema) (c : Change Value)
     (cs : List (Change Value)) (h : deletedOk c = false) :
     Full.view sc (c :: cs) = Full.view sc cs :=
   Full.view_ignores_bad_tombstone sc c cs h
+
+/-! ## Identity keys
+
+`Full.unmerged` is `model::unmerged_identities` asked of the view: the pairs of shown rows of one
+collection that agree, non-null, on every field of one of its identity keys. `Full.Records coll a
+b x` says `x` is an alias in `coll`, at an encodable clock, from `b` to `a` or from `a` to `b`.
+`Full.groupCount` counts the groups the gids of the changes fall into, live or not. -/
+
+/-- The unmerged identities can be computed: `Full.runUnmerged`, read off `Full.runView`, is
+`Full.unmerged`. -/
+theorem unmerged_runs (sc : Full.Schema) (cs : List (Change Value)) :
+    Full.runUnmerged sc cs = Full.unmerged sc cs :=
+  Full.runUnmerged_eq sc cs
+
+/-- A pair is reported exactly when the view shows a row at each of two gids of one collection,
+the smaller first, and the two rows hold one non-null value in every field of one of its identity
+keys. -/
+theorem unmerged_iff (sc : Full.Schema) (cs : List (Change Value)) (coll : String) (a b : Gid) :
+    (coll, a, b) ∈ Full.unmerged sc cs ↔
+      a < b ∧ ∃ c ∈ sc.collections, c.name = coll ∧
+        ∃ ra rb, Full.view sc cs coll a = some ra ∧ Full.view sc cs coll b = some rb ∧
+          ∃ key ∈ c.identityKeys, ∀ f ∈ key,
+            ∃ v, v ≠ .null ∧ Full.fieldValue ra f = some v ∧ Full.fieldValue rb f = some v :=
+  Full.unmerged_iff sc cs coll a b
+
+/-- **The unmerged identities depend only on the set of changes**, the order of the list
+included. -/
+theorem unmerged_set (sc : Full.Schema) {cs₁ cs₂ : List (Change Value)}
+    (same : ∀ c, c ∈ cs₁ ↔ c ∈ cs₂) : Full.unmerged sc cs₁ = Full.unmerged sc cs₂ :=
+  Full.unmerged_eq_of_mem_iff sc same
+
+/-- **Recording a reported pair as one entity joins it**: once the alias arrives the two gids
+share a canonical gid, so the view shows no row at the larger. -/
+theorem record_joins (sc : Full.Schema) (cs : List (Change Value)) (restricted : sc.Restricted)
+    {coll : String} {a b : Gid} (h : (coll, a, b) ∈ Full.unmerged sc cs)
+    {x : Change Value} (hx : Full.Records coll a b x) :
+    Full.canon sc (Full.candidates sc (x :: cs)) a =
+        Full.canon sc (Full.candidates sc (x :: cs)) b ∧
+      Full.view sc (x :: cs) coll b = none :=
+  Full.record_joins restricted h hx
+
+/-- Recording a reported pair separates no gids that were one group, in any collection. -/
+theorem record_keeps_groups (sc : Full.Schema) (cs : List (Change Value))
+    (restricted : sc.Restricted) {x : Change Value} (hx : Full.RecordsUnmerged sc cs x)
+    {g h : Gid}
+    (hg : Full.canon sc (Full.candidates sc cs) g = Full.canon sc (Full.candidates sc cs) h) :
+    Full.canon sc (Full.candidates sc (x :: cs)) g = Full.canon sc (Full.candidates sc (x :: cs)) h :=
+  Full.record_keeps_groups restricted hx hg
+
+/-- The view after recording a reported pair is the same whichever gid the alias is written on
+and at whatever clock. -/
+theorem record_any_way (sc : Full.Schema) (cs : List (Change Value)) (restricted : sc.Restricted)
+    {coll : String} {a b : Gid} (h : (coll, a, b) ∈ Full.unmerged sc cs)
+    {x y : Change Value} (hx : Full.Records coll a b x) (hy : Full.Records coll a b y) :
+    Full.view sc (x :: cs) = Full.view sc (y :: cs) :=
+  Full.record_any_way restricted h hx hy
+
+/-- Recording a reported pair leaves fewer groups. -/
+theorem record_shrinks (sc : Full.Schema) (cs : List (Change Value)) (restricted : sc.Restricted)
+    {x : Change Value} (hx : Full.RecordsUnmerged sc cs x) :
+    Full.groupCount sc (x :: cs) < Full.groupCount sc cs :=
+  Full.record_shrinks restricted hx
+
+/-- **Recording reported pairs one after another ends**: of records `xs`, latest first, each of a
+pair reported when it is made, there are at most as many as there are groups at the start. -/
+theorem records_end (sc : Full.Schema) (cs : List (Change Value)) (restricted : sc.Restricted)
+    {xs : List (Change Value)} (h : Full.RecordedFrom sc cs xs) :
+    xs.length + Full.groupCount sc (xs ++ cs) ≤ Full.groupCount sc cs :=
+  Full.records_end restricted h
+
+/-- There are at most as many groups as gids. -/
+theorem group_count_le (sc : Full.Schema) (cs : List (Change Value)) :
+    Full.groupCount sc cs ≤ (Full.gids sc (Full.candidates sc cs)).length :=
+  Full.groupCount_le sc cs
+
+/-- Every reported pair can be recorded, so records stop only when none is reported. -/
+theorem unmerged_recordable (sc : Full.Schema) (cs : List (Change Value))
+    (none_left : ∀ x, ¬ Full.RecordsUnmerged sc cs x) : Full.unmerged sc cs = [] :=
+  Full.unmerged_nil_of_no_record sc cs none_left
 
 end FongoSync.Laws

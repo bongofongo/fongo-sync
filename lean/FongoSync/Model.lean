@@ -53,6 +53,9 @@ structure Collection where
   together : List (List String)
   /-- The key fields of a natural collection; `none` for a collection of minted gids. -/
   natural : Option (List String)
+  /-- Sets of fields. Two shown rows whose values agree, non-null, on every field of one set are
+  one entity, and a replica that sees them must alias them. -/
+  identityKeys : List (List String)
 
 /-- `derive` is `Gid::derive`: the gid a natural collection's key names. -/
 structure Schema where
@@ -128,14 +131,21 @@ def Schema.targetDeclared (sc : Schema) (f : Field) : Bool :=
 def Collection.keyDeclared (c : Collection) : Bool :=
   c.natural.all fun key => !key.isEmpty && key.all fun f => (c.declared f).isSome
 
-/-- The rules `Schema::check` enforces, but for those on identity keys, which are not modelled
-here: no two collections share a name, and no two fields of one collection; no field name starts
-with `$`; every reference and owner names a declared collection; a natural key is non-empty and
-names only declared fields; no collection owns its own rows; each `together` set is non-empty,
-holds only fields it may hold, and shares none with another set; no natural key leads, through
-the key fields of the collections it refers to, back to its own collection; and no ownership
-leads back to the collection it starts from, which covers a collection owning its own rows, as
-the Rust's cycle check does. The convergence theorem does not need them. -/
+/-- A natural collection has no identity keys, and each identity key is non-empty and names only
+declared fields. -/
+def Collection.identityKeysDeclared (c : Collection) : Bool :=
+  (c.natural.isNone || c.identityKeys.isEmpty) &&
+    c.identityKeys.all fun key => !key.isEmpty && key.all fun f => (c.declared f).isSome
+
+/-- The rules `Schema::check` enforces: no two collections share a name, and no two fields of one
+collection; no field name starts with `$`; every reference and owner names a declared collection;
+a natural key is non-empty and names only declared fields; no collection owns its own rows; each
+`together` set is non-empty, holds only fields it may hold, and shares none with another set; no
+natural key leads, through the key fields of the collections it refers to, back to its own
+collection; no ownership leads back to the collection it starts from, which covers a collection
+owning its own rows, as the Rust's cycle check does; and a natural collection has no identity keys,
+and each identity key is non-empty and names only declared fields. The convergence theorem does
+not need them. -/
 def Schema.Restricted (sc : Schema) : Prop :=
   (sc.collections.map (·.name)).Nodup ∧
   ∀ c ∈ sc.collections,
@@ -146,7 +156,8 @@ def Schema.Restricted (sc : Schema) : Prop :=
     (∀ set ∈ c.together, set ≠ [] ∧ ∀ name ∈ set, c.groupable name) ∧
     c.together.flatten.Nodup ∧
     c.name ∉ sc.keyReachable c.name ∧
-    c.name ∉ sc.ownerReachable c.name
+    c.name ∉ sc.ownerReachable c.name ∧
+    c.identityKeysDeclared = true
 
 instance (sc : Schema) : Decidable sc.Restricted := by
   unfold Schema.Restricted; infer_instance
