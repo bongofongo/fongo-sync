@@ -737,6 +737,23 @@ fn a_deleted_group_does_not_need_merging() {
     assert!(unmerged_identities(&schema, &view(&schema, &changes)).is_empty());
 }
 
+#[test]
+fn identity_values_agree_only_when_total_cmp_finds_them_equal() {
+    let schema = schema();
+    let changes = [
+        change("sites", gid(1), "code", Value::Int(1), 1),
+        change("sites", gid(2), "code", Value::Real(1.0), 2),
+        change("sites", gid(3), "code", Value::Real(f64::NAN), 3),
+        change("sites", gid(4), "code", Value::Real(f64::NAN), 4),
+        change("sites", gid(5), "code", Value::Real(0.0), 5),
+        change("sites", gid(6), "code", Value::Real(-0.0), 6),
+    ];
+    assert_eq!(
+        unmerged_identities(&schema, &view(&schema, &changes)),
+        vec![("sites".to_string(), gid(3), gid(4))]
+    );
+}
+
 /// Merging two groups shows the winners among both, which can stop agreeing with a third group
 /// that agreed with one of them before. So of the pairs reported, which is aliased first can
 /// decide what ends merged: here aliasing one pair first leaves nothing reported and two rows,
