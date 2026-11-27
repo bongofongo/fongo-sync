@@ -1625,10 +1625,14 @@ async fn rows_changed_while_suspended_are_sent_or_kept_as_asked() {
             .await;
         settle(&mut peers, &mut hub).await;
         let replica = peers[0].replica.clone();
-        replica.suspend(&mut peers[0].conn).await.unwrap();
-        peers[0].run("UPDATE books SET title = upper(title)").await;
-        replica.resume(&mut peers[0].conn, how).await.unwrap();
-        peers[0].midway().await;
+        let p = &mut peers[0];
+        p.writes.suspending(&mut p.conn, &replica).await;
+        replica.suspend(&mut p.conn).await.unwrap();
+        p.run("UPDATE books SET title = upper(title)").await;
+        let waiting = p.writes.installing(&mut p.conn, &replica, &p.taken).await;
+        replica.resume(&mut p.conn, how).await.unwrap();
+        p.writes.installed(&mut p.conn, &replica, waiting).await;
+        p.midway().await;
         // Resuming collects what changed meanwhile; settling left the outbox empty.
         let sent = replica
             .outbox(&mut peers[0].conn, u32::MAX)

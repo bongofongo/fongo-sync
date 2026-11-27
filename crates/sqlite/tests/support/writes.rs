@@ -24,8 +24,19 @@ use super::{key_columns, quoted, rows, text};
 /// Rows by collection and key, each field by name, so rows read under two registries compare.
 type Rows = BTreeMap<(String, String), BTreeMap<String, Value>>;
 
+/// What [`Writes::suspending`] read.
+#[derive(Clone)]
+pub struct Quiet {
+    rows: Rows,
+    captured: BTreeSet<(String, String)>,
+}
+
 #[derive(Default, Clone)]
 pub struct Writes {
+    /// The rows when capture was last suspended, until the resume.
+    quiet: Option<Quiet>,
+    /// The cells written while capture was suspended, from just before the resume to after it.
+    quietly: BTreeSet<(String, String, String)>,
     /// The rows as the last kernel step left them.
     after: Rows,
     /// The rows as the last kernel step found them.
@@ -475,6 +486,7 @@ impl Writes {
         replica: &Replica,
         taken: &[Change],
     ) -> usize {
+        self.written_quietly(conn, replica).await;
         self.before(conn, replica, taken).await;
         // Before the first install there is no outbox.
         let outbox = replica
@@ -601,16 +613,50 @@ impl Writes {
         let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
         self.vouched(replica, outbox.changes.into_iter().skip(waiting).collect());
         self.after(conn, replica).await;
+        self.kept_quietly(conn, replica).await;
         self.gone_with_install();
     }
 
-    /// After a resume that kept what was written meanwhile as the replica's own: a field it
-    /// pinned is never sent, so nothing is owed of it, whatever later releases the pin.
-    pub async fn pinned(&mut self, conn: &mut SqliteConnection, replica: &Replica) {
+    /// Before a suspend: the rows as they stand, and those holding a write the triggers
+    /// captured and no collect took, which a resume sends however it is asked.
+    pub async fn suspending(&mut self, conn: &mut SqliteConnection, replica: &Replica) {
+        let inspection = replica.inspect(conn).await.unwrap();
+        self.quiet = Some(Quiet {
+            rows: now(conn, replica).await,
+            captured: inspection.uncollected.into_iter().collect(),
+        });
+    }
+
+    /// Before a resume: the cells written while capture was suspended, of rows holding no
+    /// captured write.
+    async fn written_quietly(&mut self, conn: &mut SqliteConnection, replica: &Replica) {
+        let Some(quiet) = self.quiet.take() else {
+            return;
+        };
+        for (at, values) in now(conn, replica).await {
+            if quiet.captured.contains(&at) {
+                continue;
+            }
+            let old = quiet.rows.get(&at);
+            for (field, value) in values {
+                if old.and_then(|o| o.get(&field)) != Some(&value) {
+                    self.quietly.insert((at.0.clone(), at.1.clone(), field));
+                }
+            }
+        }
+    }
+
+    /// After a resume: a cell written while capture was suspended that it kept as the
+    /// replica's own is never sent, so nothing is owed of it, whatever later releases it.
+    /// Nothing else may be kept so.
+    async fn kept_quietly(&mut self, conn: &mut SqliteConnection, replica: &Replica) {
+        let quietly = std::mem::take(&mut self.quietly);
         let inspection = replica.inspect(conn).await.unwrap();
         for cell in inspection.pinned {
-            self.owed.remove(&cell);
-            self.named.remove(&cell);
+            if quietly.contains(&cell) {
+                self.owed.remove(&cell);
+                self.named.remove(&cell);
+            }
         }
     }
 
@@ -860,8 +906,6 @@ impl Writes {
         // Every value the application wrote is carried by a change sent to its entity.
         let uncollected: BTreeSet<(String, String)> =
             inspection.uncollected.iter().cloned().collect();
-        let pinned: BTreeSet<(String, String, String)> =
-            inspection.pinned.iter().cloned().collect();
         let registry = replica.registry();
         let named = std::mem::take(&mut self.named);
         for ((c, key, field), value) in std::mem::take(&mut self.owed) {
@@ -881,7 +925,7 @@ impl Writes {
                         .flatten()
                         .chain(self.latest.get(&at))
                         .any(|g| after.entities.get(g).is_some_and(|m| m.live)));
-            if !waits && (pinned.contains(&cell) || gone) {
+            if !waits && gone {
                 continue;
             }
             let Some(collection) = registry.collections().iter().find(|x| x.name == c) else {

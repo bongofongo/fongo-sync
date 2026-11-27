@@ -1807,3 +1807,85 @@ async fn a_field_never_becomes_or_stops_being_one_that_names_files() {
         }
     }
 }
+
+/// A database of `layout` 4 or 3, as an older build left it, with the rows `cover(Some(false))`
+/// installed.
+async fn at_older_layout(world: &World, layout: i64) -> SqliteConnection {
+    let mut c = world.connect(0).await;
+    run(
+        &mut c,
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB)",
+    )
+    .await;
+    with_file(
+        &mut c,
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    let plain = cover(Some(false));
+    plain.install(&mut c).await.unwrap();
+    sent(&plain, &mut c).await;
+    let set = format!("UPDATE fongo_meta SET value = {layout} WHERE key = 'layout'");
+    let mut downgrade = vec![
+        "DROP INDEX fongo_shadow_files",
+        "DROP INDEX fongo_foreign_files",
+        "DROP INDEX fongo_pins_files",
+        "ALTER TABLE fongo_pins DROP COLUMN shown",
+        "DELETE FROM fongo_meta WHERE key IN ('files:books', 'plain:books')",
+        set.as_str(),
+    ];
+    if layout == 3 {
+        downgrade.push("DROP TABLE fongo_found");
+    }
+    for sql in downgrade {
+        run(&mut c, sql).await;
+    }
+    c
+}
+
+/// The install that upgrades a database from layout 4 or 3 records which fields name files in
+/// its own transaction: stopped at any statement it leaves the database as it was, and once
+/// done the records are there, so no database this build upgraded lacks them.
+#[tokio::test]
+async fn an_upgrade_records_which_fields_name_files_with_it() {
+    let plain = cover(Some(false));
+    for layout in [4, 3] {
+        let mut n = 1;
+        loop {
+            let mut c = at_older_layout(&World::new(34), layout).await;
+            let before = dump(&mut c).await;
+            let statements = support::statements::Statements::watch(&mut c).await;
+            statements.stop_at(n);
+            let upgraded = plain.install(&mut c).await;
+            statements.stop_at(0);
+            if upgraded.is_err() {
+                assert_eq!(
+                    dump(&mut c).await,
+                    before,
+                    "layout {layout}, stopped at {n}"
+                );
+                n += 1;
+                continue;
+            }
+            let records: Vec<(String, String)> = sqlx::query_as(
+                "SELECT key, CAST(value AS TEXT) FROM fongo_meta
+                  WHERE key IN ('files:books', 'plain:books', 'layout') ORDER BY key",
+            )
+            .fetch_all(&mut c)
+            .await
+            .unwrap();
+            assert_eq!(
+                records,
+                [
+                    ("files:books".into(), String::new()),
+                    ("layout".into(), "5".into()),
+                    ("plain:books".into(), "cover,title".into()),
+                ]
+            );
+            refused(cover(Some(true)).install(&mut c).await, true);
+            eprintln!("upgrade from layout {layout}: {} statements", n - 1);
+            break;
+        }
+    }
+}

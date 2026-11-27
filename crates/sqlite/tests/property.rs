@@ -1053,6 +1053,7 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
         Op::Purge => return peer.purge().await,
         Op::Suspended(n, v) => {
             let replica = peer.replica.clone();
+            peer.writes.suspending(&mut peer.conn, &replica).await;
             replica.suspend(&mut peer.conn).await.unwrap();
             if let Some(id) = peer.pick("books", n).await {
                 peer.run(&format!(
@@ -1072,6 +1073,7 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
         }
         Op::Pinned(n, v) => {
             let replica = peer.replica.clone();
+            peer.writes.suspending(&mut peer.conn, &replica).await;
             replica.suspend(&mut peer.conn).await.unwrap();
             if let Some(id) = peer.pick("books", n).await {
                 peer.run(&format!(
@@ -1091,7 +1093,6 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
             peer.writes
                 .installed(&mut peer.conn, &peer.replica, waiting)
                 .await;
-            peer.writes.pinned(&mut peer.conn, &peer.replica).await;
             return peer.midway().await;
         }
         Op::Sync => {
@@ -1461,7 +1462,6 @@ async fn check(peers: &mut [Peer], copied: bool) -> Result<(), String> {
         }
     }
     let mut views = Vec::new();
-    let mut pinned = BTreeSet::new();
     for (i, peer) in peers.iter_mut().enumerate() {
         support::settled(&mut peer.conn, &peer.replica, &peer.taken)
             .await
@@ -1471,19 +1471,21 @@ async fn check(peers: &mut [Peer], copied: bool) -> Result<(), String> {
             return Err(format!("peer {i}: {mixed:#?}"));
         }
         let kernel = support::read(&mut peer.conn, &peer.replica).await;
-        pinned.extend(support::pinned(&kernel));
-        views.push(kernel.view);
+        let pinned = support::pinned(&kernel);
+        views.push((kernel.view, pinned));
     }
-    // A field kept as one replica's own shows its own value there until it is next written.
-    for view in &mut views {
-        support::without(view, &pinned);
-    }
-    for (i, view) in views.iter().enumerate().skip(1) {
-        if *view != views[0] {
-            return Err(format!(
-                "rows differ, 0 and {i}:\n{:#?}\n{view:#?}",
-                views[0]
-            ));
+    // A field kept as one replica's own shows its own value there until it is next written:
+    // it is left out of that replica's comparisons, and every other replica's still compare.
+    for (i, (a, pinned_a)) in views.iter().enumerate() {
+        for (j, (b, pinned_b)) in views.iter().enumerate().skip(i + 1) {
+            let mut kept = pinned_a.clone();
+            kept.extend(pinned_b.iter().cloned());
+            let (mut a, mut b) = (a.clone(), b.clone());
+            support::without(&mut a, &kept);
+            support::without(&mut b, &kept);
+            if a != b {
+                return Err(format!("rows differ, {i} and {j}:\n{a:#?}\n{b:#?}"));
+            }
         }
     }
     Ok(())
@@ -3585,4 +3587,26 @@ fn a_title_kept_as_its_own_and_later_released_is_owed_nothing() {
         (3, AddCover(5)),
     ];
     run_found(143749082451908664, &script).unwrap();
+}
+
+/// An edit captured before a suspend that a baseline resume ends is the application's, and is
+/// sent: only what was written while capture was suspended is kept as the replica's own.
+#[test]
+fn a_baseline_resume_sends_an_edit_captured_before_it() {
+    use Op::*;
+    let script = vec![
+        (0, AddShelf(0)),
+        (0, AddBook(0, 0, 3)),
+        (0, AddBook(0, 1, 3)),
+        (0, Push),
+        (0, SetIsbn(0, 1)),
+        (0, Pinned(0, 1)),
+        (0, Pinned(1, 1)),
+        (0, Push),
+        (1, Sync),
+        (0, Sync),
+    ];
+    for seed in 0..4 {
+        run(seed, &script).unwrap();
+    }
 }
