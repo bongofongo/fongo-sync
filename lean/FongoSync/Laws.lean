@@ -392,16 +392,20 @@ theorem unmerged_set (sc : Full.Schema) {cs₁ cs₂ : List (Change Value)}
   Full.unmerged_eq_of_mem_iff sc same
 
 /-- **Recording a reported pair as one entity joins it**: once the alias arrives the two gids
-share a canonical gid, so the view shows no row at the larger. -/
+share a canonical gid, the view shows no row at the larger, and it still shows one at the
+smaller. -/
 theorem record_joins (sc : Full.Schema) (cs : List (Change Value)) (restricted : sc.Restricted)
     {coll : String} {a b : Gid} (h : (coll, a, b) ∈ Full.unmerged sc cs)
     {x : Change Value} (hx : Full.Records coll a b x) :
     Full.canon sc (Full.candidates sc (x :: cs)) a =
         Full.canon sc (Full.candidates sc (x :: cs)) b ∧
-      Full.view sc (x :: cs) coll b = none :=
+      Full.view sc (x :: cs) coll b = none ∧ Full.view sc (x :: cs) coll a ≠ none :=
   Full.record_joins restricted h hx
 
-/-- Recording a reported pair separates no gids that were one group, in any collection. -/
+/-- Recording a reported pair separates no gids that were one group, in any collection. This is
+about records of reported pairs, and `within_keeps_groups` about any alias between gids of one
+minted collection; an arbitrary change can split a group: a change that gives a gid an earlier
+home in another collection makes the aliases written on it in the first collection ignored. -/
 theorem record_keeps_groups (sc : Full.Schema) (cs : List (Change Value))
     (restricted : sc.Restricted) {x : Change Value} (hx : Full.RecordsUnmerged sc cs x)
     {g h : Gid}
@@ -417,14 +421,17 @@ theorem record_any_way (sc : Full.Schema) (cs : List (Change Value)) (restricted
     Full.view sc (x :: cs) = Full.view sc (y :: cs) :=
   Full.record_any_way restricted h hx hy
 
-/-- Recording a reported pair leaves fewer groups. -/
+/-- Recording a reported pair leaves fewer groups. For aliases that need not be of a reported
+pair, see `within_count_le` and `within_joins_lowers`. -/
 theorem record_shrinks (sc : Full.Schema) (cs : List (Change Value)) (restricted : sc.Restricted)
     {x : Change Value} (hx : Full.RecordsUnmerged sc cs x) :
     Full.groupCount sc (x :: cs) < Full.groupCount sc cs :=
   Full.record_shrinks restricted hx
 
 /-- **Recording reported pairs one after another ends**: of records `xs`, latest first, each of a
-pair reported when it is made, there are at most as many as there are groups at the start. -/
+pair reported when it is made, there are at most as many as there are groups at the start. This
+covers one device that has seen every earlier record; `aliases_within_end` covers records made
+from any views, several from one view, by several devices, in any order and with repeats. -/
 theorem records_end (sc : Full.Schema) (cs : List (Change Value)) (restricted : sc.Restricted)
     {xs : List (Change Value)} (h : Full.RecordedFrom sc cs xs) :
     xs.length + Full.groupCount sc (xs ++ cs) ≤ Full.groupCount sc cs :=
@@ -439,5 +446,45 @@ theorem group_count_le (sc : Full.Schema) (cs : List (Change Value)) :
 theorem unmerged_recordable (sc : Full.Schema) (cs : List (Change Value))
     (none_left : ∀ x, ¬ Full.RecordsUnmerged sc cs x) : Full.unmerged sc cs = [] :=
   Full.unmerged_nil_of_no_record sc cs none_left
+
+/-- **An alias between gids of one minted collection splits no group**, in any collection,
+whether or not the pair was reported and whatever view it was made from. -/
+theorem within_keeps_groups (sc : Full.Schema) (cs : List (Change Value)) {x : Change Value}
+    (hx : Full.AliasWithin sc cs x) {g h : Gid}
+    (hg : Full.canon sc (Full.candidates sc cs) g = Full.canon sc (Full.candidates sc cs) h) :
+    Full.canon sc (Full.candidates sc (x :: cs)) g = Full.canon sc (Full.candidates sc (x :: cs)) h :=
+  Full.within_keeps_groups hx hg
+
+/-- An alias between gids of one minted collection never adds a group. -/
+theorem within_count_le (sc : Full.Schema) (cs : List (Change Value)) {x : Change Value}
+    (hx : Full.AliasWithin sc cs x) : Full.groupCount sc (x :: cs) ≤ Full.groupCount sc cs :=
+  Full.within_count_le hx
+
+/-- An alias, at an encodable clock, between gids of one minted collection in two groups leaves
+fewer groups. -/
+theorem within_joins_lowers (sc : Full.Schema) (cs : List (Change Value)) {x : Change Value}
+    (hx : Full.AliasWithin sc cs x) (henc : x.clock.encodable) {t : Gid} (hv : x.value = .ref t)
+    (hne : Full.canon sc (Full.candidates sc cs) x.gid ≠ Full.canon sc (Full.candidates sc cs) t) :
+    Full.groupCount sc (x :: cs) < Full.groupCount sc cs :=
+  Full.within_joins_lowers hx henc hv hne
+
+/-- **An alias between gids already in one group changes nothing**: not the view, and not the
+canonical gid of any gid. -/
+theorem within_same_group (sc : Full.Schema) (cs : List (Change Value)) {x : Change Value}
+    (hx : Full.AliasWithin sc cs x)
+    (hsame : ∀ t, x.value = .ref t →
+      Full.canon sc (Full.candidates sc cs) x.gid = Full.canon sc (Full.candidates sc cs) t) :
+    Full.view sc (x :: cs) = Full.view sc cs ∧
+      Full.canon sc (Full.candidates sc (x :: cs)) = Full.canon sc (Full.candidates sc cs) :=
+  Full.within_same_group hx hsame
+
+/-- **Aliases between gids of one minted collection end**: of aliases `xs`, latest first, each
+between two gids that belong to one minted collection among `cs`, made from any views, by any
+devices, in any order and with repeats, at most as many change the view on arrival as there are
+groups among `cs`. -/
+theorem aliases_within_end (sc : Full.Schema) (cs : List (Change Value))
+    {xs : List (Change Value)} (h : ∀ x ∈ xs, Full.AliasWithin sc cs x) :
+    Full.viewChanges sc cs xs + Full.groupCount sc (xs ++ cs) ≤ Full.groupCount sc cs :=
+  Full.aliases_within_end h
 
 end FongoSync.Laws

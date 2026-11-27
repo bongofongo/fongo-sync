@@ -120,15 +120,16 @@ canonical gid of a group. -/
 theorem view_some {sc : Schema} {cs : List (Change Value)} {coll : String} {r : Gid} {row : Row}
     (h : view sc cs coll r = some row) :
     (sc.find coll).isSome ∧ home sc (candidates sc cs) r = some coll ∧
-      ∃ m ∈ gids sc (candidates sc cs), canon sc (candidates sc cs) m = r := by
+      ∃ m ∈ gids sc (candidates sc cs), canon sc (candidates sc cs) m = r ∧
+        Live sc (inputs sc (candidates sc cs)) m := by
   unfold view present presentWith at h
   split at h
   · cases h
   · rename_i c hc
     split at h
     · rename_i hcond
-      obtain ⟨hh, m, hm, hcm, _⟩ := hcond
-      exact ⟨by simp [hc], hh, m, hm, hcm⟩
+      obtain ⟨hh, m, hm, hcm, hl⟩ := hcond
+      exact ⟨by simp [hc], hh, m, hm, hcm, hl⟩
     · cases h
 
 theorem view_mem_gids {sc : Schema} {cs : List (Change Value)} {coll : String} {r : Gid}
@@ -198,7 +199,7 @@ theorem canon_canon (g : Gid) : canon sc cs (canon sc cs g) = canon sc cs g :=
 /-- A shown row's gid is its group's canonical gid. -/
 theorem canon_of_view {coll : String} {r : Gid} {row : Row} (h : view sc cs coll r = some row) :
     canon sc (candidates sc cs) r = r := by
-  obtain ⟨_, _, m, _, rfl⟩ := view_some h
+  obtain ⟨_, _, m, _, rfl, _⟩ := view_some h
   exact canon_canon sc _ m
 
 theorem grouped_refl (g : Gid) : Grouped sc cs g g := (canon_eq_iff sc cs g g).mp rfl
@@ -467,7 +468,86 @@ theorem inputs_cons :
   simp only [inputs, registers_cons sc D x hxc hmint hhome hfield, home_cons sc D x hhome,
     gids_cons sc D x hhome, unverified_cons sc D x hxc hmint hhome]
 
+include hxc hmint hhome hfield in
+/-- Of a gid of the alias's collection, the record joins its group with nothing but the group
+of the other end: `a` and `b` being the ends. -/
+theorem grouped_cons_within {a b : Gid}
+    (hab : ∀ t, x.value = .ref t → (x.gid = a ∧ t = b) ∨ (x.gid = b ∧ t = a))
+    (ha : home sc D a = some x.collection) (hb : home sc D b = some x.collection)
+    (k : Nat) {u v : Gid} (h : groupedAt sc (x :: D) k u v) (hu : home sc D u = some x.collection) :
+    Grouped sc D u v ∨
+      ((Grouped sc D u a ∨ Grouped sc D u b) ∧ (Grouped sc D v a ∨ Grouped sc D v b)) := by
+  let J : Gid → Gid → Prop := fun u v => Grouped sc D u v ∨
+      ((Grouped sc D u a ∨ Grouped sc D u b) ∧ (Grouped sc D v a ∨ Grouped sc D v b))
+  let Q : Gid → Gid → Prop := fun u v =>
+    (home sc D u = some x.collection ↔ home sc D v = some x.collection) ∧
+      (home sc D u = some x.collection → J u v)
+  have Jsymm : ∀ u v, J u v → J v u := by
+    rintro u v (h | ⟨h1, h2⟩)
+    · exact .inl (grouped_symm sc D h)
+    · exact .inr ⟨h2, h1⟩
+  have Jtrans : ∀ u v w, J u v → J v w → J u w := by
+    rintro u v w (h | ⟨h1, h2⟩) (h' | ⟨h1', h2'⟩)
+    · exact .inl (grouped_trans sc D h h')
+    · exact .inr ⟨h1'.imp (grouped_trans sc D h) (grouped_trans sc D h), h2'⟩
+    · exact .inr ⟨h1, h2.imp (grouped_trans sc D (grouped_symm sc D h'))
+        (grouped_trans sc D (grouped_symm sc D h'))⟩
+    · exact .inr ⟨h1, h2'⟩
+  have hQ : ∀ {P : Gid → Gid → Prop}, (∀ u v, P u v → Q u v) → ∀ {u v}, Joined P u v → Q u v := by
+    intro P hP u v hj
+    induction hj with
+    | refl a => exact ⟨Iff.rfl, fun _ => .inl (grouped_refl sc D a)⟩
+    | edge he => exact hP _ _ he
+    | symm _ ih => exact ⟨ih.1.symm, fun h => Jsymm _ _ (ih.2 (ih.1.mpr h))⟩
+    | trans _ _ ih₁ ih₂ =>
+      exact ⟨ih₁.1.trans ih₂.1, fun h => Jtrans _ _ _ (ih₁.2 h) (ih₂.2 (ih₁.1.mp h))⟩
+  have hedge : ∀ u v, (u, v) ∈ edges sc (x :: D) → Q u v := by
+    intro u v huv
+    rcases mem_edges_cons sc D x hxc hmint hhome huv with h | ⟨t, hv, he⟩
+    · have := home_eq_of_edge sc D h
+      exact ⟨by rw [this], fun _ => .inl ⟨0, .edge h⟩⟩
+    · simp only [Prod.mk.injEq] at he
+      obtain ⟨h1, h2⟩ := he
+      subst h1 h2
+      rcases hab _ hv with ⟨e1, e2⟩ | ⟨e1, e2⟩ <;> rw [e1, e2]
+      · exact ⟨by rw [ha, hb], fun _ => .inr ⟨.inl (grouped_refl sc D a), .inr (grouped_refl sc D b)⟩⟩
+      · exact ⟨by rw [ha, hb], fun _ => .inr ⟨.inr (grouped_refl sc D b), .inl (grouped_refl sc D a)⟩⟩
+  have hkey : ∀ R u v, KeyPair sc (x :: D) R u v → Q u v := by
+    intro R u v hk
+    rw [keyPair_cons sc D x hxc hmint hhome hfield] at hk
+    obtain ⟨c', fields, hc', hn', hvu, -⟩ := hk
+    have hne : home sc D u ≠ some x.collection := by
+      intro hu
+      simp only [homeCollection, hu, Option.bind_some, hxc, Option.some.injEq] at hc'
+      subst hc'; rw [hmint] at hn'; cases hn'
+    exact ⟨by rw [hvu], fun h => absurd h hne⟩
+  cases k with
+  | zero => exact (hQ hedge h).2 hu
+  | succ k =>
+    exact (hQ (fun u v huv => huv.elim (hedge u v) (hkey _ u v)) h).2 hu
+
 end Record
+
+/-- Joining groups, the registers, gids and verification unchanged, keeps every live member
+live. -/
+theorem liveAt_mono_canon (sc : Schema) (r : State Value) (h : Gid → Option String) (gs : List Gid)
+    (u : Gid → Prop) {c₁ c₂ : Gid → Gid} (hc : ∀ m o, c₁ m = c₁ o → c₂ m = c₂ o) (k : Nat) :
+    ∀ g, liveAt sc ⟨r, h, gs, c₁, u⟩ k g → liveAt sc ⟨r, h, gs, c₂, u⟩ k g := by
+  induction k with
+  | zero => intro g hg; exact hg
+  | succ k ih =>
+    rintro g (hg | ⟨hg, hu, hd, c, hcf, hall⟩)
+    · exact .inl (ih g hg)
+    · refine .inr ⟨hg, hu, hd, c, hcf, fun f hf t ht => ?_⟩
+      have := hall f hf t ht
+      have hreg : register ⟨r, h, gs, c₂, u⟩ g f.name = register ⟨r, h, gs, c₁, u⟩ g f.name := rfl
+      rw [hreg]
+      generalize register ⟨r, h, gs, c₁, u⟩ g f.name = e at this ⊢
+      rcases e with _ | ⟨v, k'⟩
+      · trivial
+      · cases v <;> simp only [ownerAllows] at this ⊢
+        obtain ⟨hh, m, hm, hcm, hl⟩ := this
+        exact ⟨hh, m, hm, hc _ _ hcm, ih m hl⟩
 
 theorem find?_of_mem {l : List Collection} (hnd : (l.map (·.name)).Nodup) {c : Collection}
     (hc : c ∈ l) : l.find? (·.name = c.name) = some c := by
@@ -543,15 +623,67 @@ theorem record_setup {sc : Schema} {cs : List (Change Value)} (restricted : sc.R
     rw [hg] at this
     exact this
 
-/-- **Recording a reported pair joins it.** -/
+/-- After a record of a reported pair, the smaller gid is still shown. -/
+theorem record_keeps_row {sc : Schema} {cs : List (Change Value)} (restricted : sc.Restricted)
+    {coll : String} {a b : Gid} (h : (coll, a, b) ∈ unmerged sc cs) {x : Change Value}
+    (hx : Records coll a b x) : view sc (x :: cs) coll a ≠ none := by
+  obtain ⟨c, hfind, hn, hhome, hfield, hcand, hlt, hg, hca, hcb, hb⟩ := record_setup restricted h hx
+  obtain ⟨-, -, -, -, ha, -⟩ := unmerged_spec restricted h
+  obtain ⟨-, -, -, -, ra, -, hva, -⟩ := (unmerged_iff sc cs coll a b).mp h
+  have hcoll : x.collection = coll := hx.1
+  have ha' : home sc (candidates sc cs) a = some x.collection := by rw [hcoll]; exact ha
+  have hb' : home sc (candidates sc cs) b = some x.collection := by rw [hcoll]; exact hb
+  have hab : ∀ t, x.value = .ref t → (x.gid = a ∧ t = b) ∨ (x.gid = b ∧ t = a) := by
+    intro t ht
+    rcases hx.2.2.2 with ⟨hg', hv⟩ | ⟨hg', hv⟩ <;> rw [hv] at ht <;> cases ht
+    · exact .inr ⟨hg', rfl⟩
+    · exact .inl ⟨hg', rfl⟩
+  have hgr : ∀ g h, Grouped sc (candidates sc cs) g h → Grouped sc (x :: candidates sc cs) g h :=
+    fun g h => grouped_cons sc _ x hfind hn hhome hfield
+  have hca' : canon sc (x :: candidates sc cs) a = a := by
+    obtain ⟨k, hk⟩ := grouped_canon sc (x :: candidates sc cs) a
+    have hle := canon_le sc (x :: candidates sc cs) a
+    have hr := grouped_cons_within sc _ x hfind hn hhome hfield hab ha' hb' k hk ha'
+    have hlo : a ≤ canon sc (x :: candidates sc cs) a := by
+      have hcr := canon_le sc (candidates sc cs) (canon sc (x :: candidates sc cs) a)
+      rcases hr with hr | ⟨_, hr | hr⟩
+      · have := (canon_eq_iff sc _ _ _).mpr hr
+        dsimp only [Gid] at *; omega
+      · have := (canon_eq_iff sc _ _ _).mpr hr
+        dsimp only [Gid] at *; omega
+      · have := (canon_eq_iff sc _ _ _).mpr hr
+        dsimp only [Gid] at *; omega
+    dsimp only [Gid] at *; omega
+  have hfind' : sc.find coll = some c := by rw [← hcoll]; exact hfind
+  obtain ⟨-, -, m, hm, hcm, hlive⟩ := view_some hva
+  unfold view present presentWith
+  rw [hfind']
+  · rw [hcand, inputs_cons sc _ x hfind hn hhome hfield]
+    have hcm' : canon sc (x :: candidates sc cs) m = a := by
+      rw [← hca']
+      exact (canon_eq_iff sc _ _ _).mpr (hgr _ _ ((canon_eq_iff sc _ _ _).mp (hcm.trans hca.symm)))
+    have hlive' : Live sc ⟨registers sc (candidates sc cs), home sc (candidates sc cs),
+        gids sc (candidates sc cs), canon sc (x :: candidates sc cs),
+        Unverified sc (candidates sc cs)⟩ m := by
+      obtain ⟨k, hk⟩ := hlive
+      exact ⟨k, liveAt_mono_canon sc _ _ _ _ (fun m o e => (canon_eq_iff sc _ _ _).mpr
+        (hgr _ _ ((canon_eq_iff sc _ _ _).mp e))) k m hk⟩
+    simp only
+    split
+    · simp
+    · rename_i hno
+      exact absurd ⟨ha, m, hm, hcm', hlive'⟩ hno
+
+/-- **Recording a reported pair joins it**: once the alias arrives the two gids share a canonical
+gid, the view shows no row at the larger, and still shows one at the smaller. -/
 theorem record_joins {sc : Schema} {cs : List (Change Value)} (restricted : sc.Restricted)
     {coll : String} {a b : Gid} (h : (coll, a, b) ∈ unmerged sc cs) {x : Change Value}
     (hx : Records coll a b x) :
     canon sc (candidates sc (x :: cs)) a = canon sc (candidates sc (x :: cs)) b ∧
-      view sc (x :: cs) coll b = none := by
+      view sc (x :: cs) coll b = none ∧ view sc (x :: cs) coll a ≠ none := by
   obtain ⟨_, _, _, _, _, _, hlt, hg, _, _, _⟩ := record_setup restricted h hx
   have heq := (canon_eq_iff sc _ a b).mpr hg
-  refine ⟨heq, ?_⟩
+  refine ⟨heq, ?_, record_keeps_row restricted h hx⟩
   cases hv : view sc (x :: cs) coll b with
   | none => rfl
   | some row =>

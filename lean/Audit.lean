@@ -63,3 +63,8 @@ import FongoSync
 #print axioms FongoSync.Laws.records_end
 #print axioms FongoSync.Laws.group_count_le
 #print axioms FongoSync.Laws.unmerged_recordable
+#print axioms FongoSync.Laws.within_keeps_groups
+#print axioms FongoSync.Laws.within_count_le
+#print axioms FongoSync.Laws.within_joins_lowers
+#print axioms FongoSync.Laws.within_same_group
+#print axioms FongoSync.Laws.aliases_within_end
