@@ -239,7 +239,17 @@ def schemaCases : List (String × List Full.Collection) := [
     [⟨"things", [plainLww "title"], [], some ["title"], [["title"]]⟩]),
   ("an empty identity key", [{ things [plainLww "title"] [] with identityKeys := [[]] }]),
   ("an identity key on an undeclared field",
-    [{ things [plainLww "title"] [] with identityKeys := [["title"], ["name"]] }])
+    [{ things [plainLww "title"] [] with identityKeys := [["title"], ["name"]] }]),
+  ("an identity key on $deleted",
+    [{ things [plainLww "title"] [] with identityKeys := [["$deleted"]] }]),
+  ("two identical identity keys",
+    [{ things [plainLww "title"] [] with identityKeys := [["title"], ["title"]] }]),
+  ("a natural collection with an empty identity key",
+    [⟨"things", [plainLww "title"], [], some ["title"], [[]]⟩]),
+  ("an identity key on a Max field",
+    [{ things [⟨"title", .plain, .max⟩] [] with identityKeys := [["title"]] }]),
+  ("an identity key naming $alias",
+    [{ things [plainLww "title"] [] with identityKeys := [["title", "$alias"]] }])
 ]
 
 end Schemas
@@ -433,6 +443,103 @@ def identityCases : List (String × List (Change Value)) := [
   ("tags after aliasing 3 to 1 first", tagsStart ++ [at_ "tags" 3 ALIAS (.ref 1) 10])
 ]
 
+/-- Keys of unusual shapes: one naming a field twice, two sharing a `Max` field, one on an owner,
+one on a reference into its own collection. Collections in name order. -/
+def keyShapes : Full.Schema :=
+  ⟨[⟨"boxes", [plainLww "n"], [], none, [["n"]]⟩,
+    ⟨"codes", [plainLww "code"], [], none, [["code", "code"]]⟩,
+    ⟨"items", [⟨"box", .owner "boxes", .lww⟩], [], none, [["box"]]⟩,
+    ⟨"links", [⟨"peer", .reference "links", .lww⟩], [], none, [["peer"]]⟩,
+    ⟨"pairs", [plainLww "a", ⟨"b", .plain, .max⟩, plainLww "c", plainLww "d"], [["c", "d"]], none,
+      [["a", "b"], ["b", "c"]]⟩,
+    ⟨"zz", [plainLww "n"], [], none, []⟩], derive⟩
+
+def nc (coll : String) (g : Nat) (field : String) (value : Value) (wall counter node : Nat) :
+    Change Value :=
+  ⟨coll, g, field, value, ⟨wall, counter, node⟩⟩
+
+def keyCases : List (String × List (Change Value)) := [
+  ("a key naming one field twice", [at_ "codes" 1 "code" (.text "k") 1,
+    at_ "codes" 2 "code" (.text "k") 2,
+    at_ "codes" 3 "code" .null 3, at_ "codes" 4 "code" (.text "j") 4]),
+  ("two keys sharing a greatest-value field, one left null by its set",
+    [at_ "pairs" 1 "a" (.text "x") 1,
+    at_ "pairs" 1 "b" (.int 5) 1,
+    at_ "pairs" 2 "a" (.text "y") 2, at_ "pairs" 2 "b" (.int 5) 2, at_ "pairs" 1 "c" (.text "q") 3,
+    at_ "pairs" 1 "d" (.int 1) 3, at_ "pairs" 2 "c" (.text "q") 4, at_ "pairs" 2 "d" (.int 2) 5,
+    at_ "pairs" 3 "b" (.int 5) 1, at_ "pairs" 3 "c" (.text "q") 6, at_ "pairs" 3 "d" (.int 3) 6,
+    at_ "pairs" 4 "a" (.text "x") 1, at_ "pairs" 4 "b" (.int 2) 1, at_ "pairs" 4 "b" (.int 5) 9]),
+  ("a greatest value is never lowered", [at_ "pairs" 5 "b" (.int 9) 1, at_ "pairs" 5 "b" (.int 1) 2,
+    at_ "pairs" 5 "a" (.text "m") 1, at_ "pairs" 6 "a" (.text "m") 2,
+    at_ "pairs" 6 "b" (.int 9) 3]),
+  ("an owner key whose owner is deleted", [at_ "boxes" 50 "n" (.text "B") 1,
+    at_ "boxes" 50 DELETED (.int 1) 2,
+    at_ "items" 1 "box" (.ref 50) 3, at_ "items" 2 "box" (.ref 50) 4]),
+  ("an owner key whose owners are aliased", [at_ "boxes" 50 "n" (.text "B") 1,
+    at_ "boxes" 51 "n" (.text "C") 2,
+    at_ "items" 1 "box" (.ref 50) 3, at_ "items" 2 "box" (.ref 51) 4,
+    at_ "boxes" 51 ALIAS (.ref 50) 5]),
+  ("an owner live through another member of its group", [at_ "boxes" 50 "n" (.text "B") 1,
+    at_ "boxes" 50 DELETED (.int 1) 2, at_ "boxes" 51 "n" (.text "B") 3,
+    at_ "items" 1 "box" (.ref 50) 4, at_ "items" 2 "box" (.ref 51) 5,
+    at_ "boxes" 51 ALIAS (.ref 50) 6]),
+  ("owners with one name, not aliased", [at_ "boxes" 50 "n" (.text "B") 1,
+    at_ "boxes" 50 DELETED (.int 1) 2, at_ "boxes" 51 "n" (.text "B") 3,
+    at_ "items" 1 "box" (.ref 50) 4, at_ "items" 2 "box" (.ref 51) 5]),
+  ("an owner key null or naming nothing", [at_ "items" 1 "box" .null 1, at_ "items" 2 "box" .null 2,
+    at_ "items" 3 "box" (.ref 77) 3, at_ "items" 4 "box" (.ref 77) 4]),
+  ("a reference to itself and a chain", [at_ "links" 1 "peer" (.ref 1) 1,
+    at_ "links" 2 "peer" (.ref 1) 2, at_ "links" 3 "peer" (.ref 2) 3,
+    at_ "links" 4 "peer" (.ref 3) 4]),
+  ("a chain of references, aliased", [at_ "links" 1 "peer" (.ref 1) 1,
+    at_ "links" 2 "peer" (.ref 1) 2, at_ "links" 3 "peer" (.ref 2) 3,
+    at_ "links" 4 "peer" (.ref 3) 4, at_ "links" 3 ALIAS (.ref 2) 5,
+    at_ "links" 4 ALIAS (.ref 3) 6]),
+  ("an alias cycle and an alias to itself", [at_ "links" 9 "peer" .null 1,
+    at_ "links" 1 "peer" (.ref 9) 2, at_ "links" 2 "peer" (.ref 9) 3,
+    at_ "links" 1 ALIAS (.ref 2) 4, at_ "links" 2 ALIAS (.ref 1) 5, at_ "links" 9 ALIAS (.ref 9) 6,
+    at_ "links" 3 "peer" (.ref 9) 7]),
+  ("a reference into another collection reads null", [at_ "boxes" 50 "n" (.text "B") 1,
+    at_ "links" 1 "peer" (.ref 50) 2, at_ "links" 2 "peer" (.ref 50) 3]),
+  ("an alias to a deleted gid", [at_ "codes" 1 "code" (.text "k") 1,
+    at_ "codes" 2 "code" (.text "k") 2,
+    at_ "codes" 2 DELETED (.int 1) 3, at_ "codes" 3 "code" (.text "k") 4,
+    at_ "codes" 3 ALIAS (.ref 2) 5]),
+  ("unencodable clocks and the largest encodable one", [at_ "codes" 1 "code" (.text "k") 1,
+    at_ "codes" 2 "code" (.text "k") 2,
+    at_ "codes" 2 ALIAS (.ref 1) (WALL_MAX + 1), at_ "codes" 3 "code" (.text "k") (WALL_MAX + 1),
+    at_ "codes" 3 "code" (.text "j") 3, at_ "codes" 4 "code" (.text "j") WALL_MAX]),
+  ("a gid used first in another collection", [at_ "codes" 7 "code" (.text "k") 5,
+    at_ "zz" 7 "n" (.text "z") 4,
+    at_ "codes" 8 "code" (.text "k") 6, at_ "codes" 8 ALIAS (.ref 7) 7,
+    at_ "codes" 9 "code" (.text "k") 8]),
+  ("a gid used in two collections at one clock", [at_ "codes" 7 "code" (.text "k") 5,
+    at_ "zz" 7 "n" (.text "z") 5,
+    at_ "codes" 8 "code" (.text "k") 6]),
+  ("the largest counters and nodes", [nc "codes" 1 "code" (.text "p") 5 0 1,
+    nc "codes" 1 "code" (.text "q") 5 0 2,
+    nc "codes" 2 "code" (.text "q") 5 1 0, nc "codes" 2 "code" (.text "p") 5 0 3,
+    nc "codes" 3 "code" (.text "p") 5 0 1, nc "codes" 3 "code" (.text "r") 5 0 1,
+    nc "codes" 4 "code" (.text "r") 5 (2 ^ 32 - 1) 0,
+    nc "codes" 5 "code" (.text "q") 4 (2 ^ 32 - 1) (2 ^ 128 - 1)]),
+  ("deleted, restored, and an invalid tombstone", [at_ "codes" 1 "code" (.text "k") 1,
+    at_ "codes" 1 DELETED (.int 1) 2,
+    at_ "codes" 1 DELETED (.int 0) 3, at_ "codes" 2 "code" (.text "k") 4,
+    at_ "codes" 2 DELETED (.int 2) 5,
+    at_ "codes" 3 "code" (.text "k") 6, at_ "codes" 3 DELETED (.int 1) 7,
+    at_ "codes" 3 DELETED (.int 0) 7]),
+  ("an alias chain with a repeat", [at_ "codes" 1 "code" (.text "k") 1,
+    at_ "codes" 2 "code" (.text "k") 2,
+    at_ "codes" 3 "code" (.text "k") 3, at_ "codes" 4 "code" (.text "k") 4,
+    at_ "codes" 5 "code" (.text "k") 5,
+    at_ "codes" 4 ALIAS (.ref 2) 6, at_ "codes" 5 ALIAS (.ref 4) 7,
+    at_ "codes" 5 ALIAS (.ref 4) 8]),
+  ("blobs and the largest gid", [at_ "boxes" (2 ^ 128 - 1) "n" (.blob [1, 2]) 1,
+    at_ "boxes" 0 "n" (.blob [1, 2]) 2, at_ "boxes" 5 "n" (.blob [1]) 3,
+    at_ "boxes" 6 "n" (.int (-3)) 4,
+    at_ "boxes" 7 "n" (.int (-3)) 5])
+]
+
 def sortRow (row : Full.Row) : Full.Row :=
   row.mergeSort fun a b => compare a.1 b.1 != .gt
 
@@ -445,6 +552,9 @@ def renderFull (sc : Full.Schema) (cs : List (Change Value)) : List String :=
 end Full
 
 def main : IO Unit := do
+  for (name, sc) in [("library", library), ("identities", identities), ("keyShapes", keyShapes)] do
+    unless decide sc.Restricted do
+      throw (IO.userError s!"schema {name} is not Restricted")
   for (name, cs) in cases do
     IO.println s!"case {name}"
     for line in render cs do
@@ -462,6 +572,12 @@ def main : IO Unit := do
     for line in renderFull identities cs do
       IO.println line
     for (c, a, b) in Full.runUnmerged identities cs do
+      IO.println s!"unmerged {c} {a} {b}"
+  for (name, cs) in keyCases do
+    IO.println s!"key case {name}"
+    for line in renderFull keyShapes cs do
+      IO.println line
+    for (c, a, b) in Full.runUnmerged keyShapes cs do
       IO.println s!"unmerged {c} {a} {b}"
   for (name, collections) in schemaCases do
     let sc : Full.Schema := ⟨collections, fun _ _ => 0⟩

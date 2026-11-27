@@ -271,6 +271,34 @@ fn schema_cases() -> Vec<(&'static str, Vec<Collection>)> {
             "an identity key on an undeclared field",
             vec![things().identity_key(&["title"]).identity_key(&["name"])],
         ),
+        (
+            "an identity key on $deleted",
+            vec![things().identity_key(&["$deleted"])],
+        ),
+        (
+            "two identical identity keys",
+            vec![things().identity_key(&["title"]).identity_key(&["title"])],
+        ),
+        (
+            "a natural collection with an empty identity key",
+            vec![
+                Collection::natural("things", &["title"])
+                    .plain("title", Strategy::Lww)
+                    .identity_key(&[]),
+            ],
+        ),
+        (
+            "an identity key on a Max field",
+            vec![
+                Collection::minted("things")
+                    .plain("title", Strategy::Max)
+                    .identity_key(&["title"]),
+            ],
+        ),
+        (
+            "an identity key naming $alias",
+            vec![things().identity_key(&["title", "$alias"])],
+        ),
     ]
 }
 
@@ -673,6 +701,261 @@ fn identity_cases() -> Vec<(&'static str, Vec<Change>)> {
     ]
 }
 
+/// Keys of unusual shapes: one naming a field twice, two sharing a `Max` field, one on an owner,
+/// one on a reference into its own collection. Collections in name order.
+fn key_shapes() -> Schema {
+    Schema::new(vec![
+        Collection::minted("boxes")
+            .plain("n", Strategy::Lww)
+            .identity_key(&["n"]),
+        Collection::minted("codes")
+            .plain("code", Strategy::Lww)
+            .identity_key(&["code", "code"]),
+        Collection::minted("items")
+            .owner("box", "boxes")
+            .identity_key(&["box"]),
+        Collection::minted("links")
+            .reference("peer", "links")
+            .identity_key(&["peer"]),
+        Collection::minted("pairs")
+            .plain("a", Strategy::Lww)
+            .plain("b", Strategy::Max)
+            .plain("c", Strategy::Lww)
+            .plain("d", Strategy::Lww)
+            .together(&["c", "d"])
+            .identity_key(&["a", "b"])
+            .identity_key(&["b", "c"]),
+        Collection::minted("zz").plain("n", Strategy::Lww),
+    ])
+}
+
+fn key_cases() -> Vec<(&'static str, Vec<Change>)> {
+    let a = |c: &str, g: u128, f: &str, v: Value, w: u64| at(c, gid(g), f, v, w);
+    let nc = |c: &str, g: u128, f: &str, v: Value, w: u64, k: u32, n: u128| Change {
+        clock: reading(w, k, n),
+        ..at(c, gid(g), f, v, w)
+    };
+    let r = |g: u128| Value::Ref(gid(g));
+    let i = Value::Int;
+    vec![
+        (
+            "a key naming one field twice",
+            vec![
+                a("codes", 1, "code", text("k"), 1),
+                a("codes", 2, "code", text("k"), 2),
+                a("codes", 3, "code", Value::Null, 3),
+                a("codes", 4, "code", text("j"), 4),
+            ],
+        ),
+        (
+            "two keys sharing a greatest-value field, one left null by its set",
+            vec![
+                a("pairs", 1, "a", text("x"), 1),
+                a("pairs", 1, "b", i(5), 1),
+                a("pairs", 2, "a", text("y"), 2),
+                a("pairs", 2, "b", i(5), 2),
+                a("pairs", 1, "c", text("q"), 3),
+                a("pairs", 1, "d", i(1), 3),
+                a("pairs", 2, "c", text("q"), 4),
+                a("pairs", 2, "d", i(2), 5),
+                a("pairs", 3, "b", i(5), 1),
+                a("pairs", 3, "c", text("q"), 6),
+                a("pairs", 3, "d", i(3), 6),
+                a("pairs", 4, "a", text("x"), 1),
+                a("pairs", 4, "b", i(2), 1),
+                a("pairs", 4, "b", i(5), 9),
+            ],
+        ),
+        (
+            "a greatest value is never lowered",
+            vec![
+                a("pairs", 5, "b", i(9), 1),
+                a("pairs", 5, "b", i(1), 2),
+                a("pairs", 5, "a", text("m"), 1),
+                a("pairs", 6, "a", text("m"), 2),
+                a("pairs", 6, "b", i(9), 3),
+            ],
+        ),
+        (
+            "an owner key whose owner is deleted",
+            vec![
+                a("boxes", 50, "n", text("B"), 1),
+                a("boxes", 50, DELETED, i(1), 2),
+                a("items", 1, "box", r(50), 3),
+                a("items", 2, "box", r(50), 4),
+            ],
+        ),
+        (
+            "an owner key whose owners are aliased",
+            vec![
+                a("boxes", 50, "n", text("B"), 1),
+                a("boxes", 51, "n", text("C"), 2),
+                a("items", 1, "box", r(50), 3),
+                a("items", 2, "box", r(51), 4),
+                a("boxes", 51, ALIAS, r(50), 5),
+            ],
+        ),
+        (
+            "an owner live through another member of its group",
+            vec![
+                a("boxes", 50, "n", text("B"), 1),
+                a("boxes", 50, DELETED, i(1), 2),
+                a("boxes", 51, "n", text("B"), 3),
+                a("items", 1, "box", r(50), 4),
+                a("items", 2, "box", r(51), 5),
+                a("boxes", 51, ALIAS, r(50), 6),
+            ],
+        ),
+        (
+            "owners with one name, not aliased",
+            vec![
+                a("boxes", 50, "n", text("B"), 1),
+                a("boxes", 50, DELETED, i(1), 2),
+                a("boxes", 51, "n", text("B"), 3),
+                a("items", 1, "box", r(50), 4),
+                a("items", 2, "box", r(51), 5),
+            ],
+        ),
+        (
+            "an owner key null or naming nothing",
+            vec![
+                a("items", 1, "box", Value::Null, 1),
+                a("items", 2, "box", Value::Null, 2),
+                a("items", 3, "box", r(77), 3),
+                a("items", 4, "box", r(77), 4),
+            ],
+        ),
+        (
+            "a reference to itself and a chain",
+            vec![
+                a("links", 1, "peer", r(1), 1),
+                a("links", 2, "peer", r(1), 2),
+                a("links", 3, "peer", r(2), 3),
+                a("links", 4, "peer", r(3), 4),
+            ],
+        ),
+        (
+            "a chain of references, aliased",
+            vec![
+                a("links", 1, "peer", r(1), 1),
+                a("links", 2, "peer", r(1), 2),
+                a("links", 3, "peer", r(2), 3),
+                a("links", 4, "peer", r(3), 4),
+                a("links", 3, ALIAS, r(2), 5),
+                a("links", 4, ALIAS, r(3), 6),
+            ],
+        ),
+        (
+            "an alias cycle and an alias to itself",
+            vec![
+                a("links", 9, "peer", Value::Null, 1),
+                a("links", 1, "peer", r(9), 2),
+                a("links", 2, "peer", r(9), 3),
+                a("links", 1, ALIAS, r(2), 4),
+                a("links", 2, ALIAS, r(1), 5),
+                a("links", 9, ALIAS, r(9), 6),
+                a("links", 3, "peer", r(9), 7),
+            ],
+        ),
+        (
+            "a reference into another collection reads null",
+            vec![
+                a("boxes", 50, "n", text("B"), 1),
+                a("links", 1, "peer", r(50), 2),
+                a("links", 2, "peer", r(50), 3),
+            ],
+        ),
+        (
+            "an alias to a deleted gid",
+            vec![
+                a("codes", 1, "code", text("k"), 1),
+                a("codes", 2, "code", text("k"), 2),
+                a("codes", 2, DELETED, i(1), 3),
+                a("codes", 3, "code", text("k"), 4),
+                a("codes", 3, ALIAS, r(2), 5),
+            ],
+        ),
+        (
+            "unencodable clocks and the largest encodable one",
+            vec![
+                a("codes", 1, "code", text("k"), 1),
+                a("codes", 2, "code", text("k"), 2),
+                a("codes", 2, ALIAS, r(1), WALL_MAX + 1),
+                a("codes", 3, "code", text("k"), WALL_MAX + 1),
+                a("codes", 3, "code", text("j"), 3),
+                a("codes", 4, "code", text("j"), WALL_MAX),
+            ],
+        ),
+        (
+            "a gid used first in another collection",
+            vec![
+                a("codes", 7, "code", text("k"), 5),
+                a("zz", 7, "n", text("z"), 4),
+                a("codes", 8, "code", text("k"), 6),
+                a("codes", 8, ALIAS, r(7), 7),
+                a("codes", 9, "code", text("k"), 8),
+            ],
+        ),
+        (
+            "a gid used in two collections at one clock",
+            vec![
+                a("codes", 7, "code", text("k"), 5),
+                a("zz", 7, "n", text("z"), 5),
+                a("codes", 8, "code", text("k"), 6),
+            ],
+        ),
+        (
+            "the largest counters and nodes",
+            vec![
+                nc("codes", 1, "code", text("p"), 5, 0, 1),
+                nc("codes", 1, "code", text("q"), 5, 0, 2),
+                nc("codes", 2, "code", text("q"), 5, 1, 0),
+                nc("codes", 2, "code", text("p"), 5, 0, 3),
+                nc("codes", 3, "code", text("p"), 5, 0, 1),
+                nc("codes", 3, "code", text("r"), 5, 0, 1),
+                nc("codes", 4, "code", text("r"), 5, u32::MAX, 0),
+                nc("codes", 5, "code", text("q"), 4, u32::MAX, u128::MAX),
+            ],
+        ),
+        (
+            "deleted, restored, and an invalid tombstone",
+            vec![
+                a("codes", 1, "code", text("k"), 1),
+                a("codes", 1, DELETED, i(1), 2),
+                a("codes", 1, DELETED, i(0), 3),
+                a("codes", 2, "code", text("k"), 4),
+                a("codes", 2, DELETED, i(2), 5),
+                a("codes", 3, "code", text("k"), 6),
+                a("codes", 3, DELETED, i(1), 7),
+                a("codes", 3, DELETED, i(0), 7),
+            ],
+        ),
+        (
+            "an alias chain with a repeat",
+            vec![
+                a("codes", 1, "code", text("k"), 1),
+                a("codes", 2, "code", text("k"), 2),
+                a("codes", 3, "code", text("k"), 3),
+                a("codes", 4, "code", text("k"), 4),
+                a("codes", 5, "code", text("k"), 5),
+                a("codes", 4, ALIAS, r(2), 6),
+                a("codes", 5, ALIAS, r(4), 7),
+                a("codes", 5, ALIAS, r(4), 8),
+            ],
+        ),
+        (
+            "blobs and the largest gid",
+            vec![
+                a("boxes", u128::MAX, "n", Value::Blob(vec![1, 2]), 1),
+                a("boxes", 0, "n", Value::Blob(vec![1, 2]), 2),
+                a("boxes", 5, "n", Value::Blob(vec![1]), 3),
+                a("boxes", 6, "n", i(-3), 4),
+                a("boxes", 7, "n", i(-3), 5),
+            ],
+        ),
+    ]
+}
+
 fn print_full(schema: &Schema, changes: &[Change]) {
     for (collection, rows) in &view(schema, changes).collections {
         for (g, row) in rows {
@@ -906,6 +1189,19 @@ fn main() {
         println!("identity case {name}");
         print_full(&identities, changes);
         for (c, a, b) in unmerged_identities(&identities, &view(&identities, changes)) {
+            println!(
+                "unmerged {c} {} {}",
+                u128::from_be_bytes(a.0),
+                u128::from_be_bytes(b.0)
+            );
+        }
+    }
+    let shapes = key_shapes();
+    shapes.check().expect("valid schema");
+    for (name, changes) in &key_cases() {
+        println!("key case {name}");
+        print_full(&shapes, changes);
+        for (c, a, b) in unmerged_identities(&shapes, &view(&shapes, changes)) {
             println!(
                 "unmerged {c} {} {}",
                 u128::from_be_bytes(a.0),
