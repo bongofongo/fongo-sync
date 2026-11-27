@@ -754,6 +754,43 @@ fn identity_values_agree_only_when_total_cmp_finds_them_equal() {
     );
 }
 
+/// A gid belongs to the collection of its earliest change, so a change in another collection at
+/// an earlier clock moves it there: its changes in the first collection, its alias included, are
+/// then ignored, and the group the alias made splits.
+#[test]
+fn a_gid_used_in_two_collections_leaves_its_alias_ignored() {
+    let schema = Schema::new(vec![
+        Collection::minted("aa").plain("name", Merge::Lww),
+        Collection::minted("tags")
+            .plain("code", Merge::Lww)
+            .identity_key(&["code"]),
+    ]);
+    schema.check().unwrap();
+    let mut changes = vec![
+        change("tags", gid(1), "code", text("X"), 1),
+        change("tags", gid(2), "code", text("X"), 2),
+        change("tags", gid(2), ALIAS, Value::Ref(gid(1)), 3),
+    ];
+    let v = view(&schema, &changes);
+    assert_eq!(
+        v.rows("tags").map(|(g, _)| *g).collect::<Vec<_>>(),
+        vec![gid(1)]
+    );
+    assert!(unmerged_identities(&schema, &v).is_empty());
+
+    changes.push(change("aa", gid(2), "name", text("z"), 0));
+    let v = view(&schema, &changes);
+    assert_eq!(
+        v.rows("tags").map(|(g, _)| *g).collect::<Vec<_>>(),
+        vec![gid(1)]
+    );
+    assert_eq!(
+        v.rows("aa").map(|(g, _)| *g).collect::<Vec<_>>(),
+        vec![gid(2)]
+    );
+    assert_eq!(v.row("tags", gid(1)), Some(&row(&[("code", text("X"))])));
+}
+
 /// Merging two groups shows the winners among both, which can stop agreeing with a third group
 /// that agreed with one of them before. So of the pairs reported, which is aliased first can
 /// decide what ends merged: here aliasing one pair first leaves nothing reported and two rows,

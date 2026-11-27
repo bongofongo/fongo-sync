@@ -420,6 +420,7 @@ fn full_cases() -> Vec<(&'static str, Vec<Change>)> {
 /// Collections in name order, as `model::View` lists them.
 fn identities() -> Schema {
     Schema::new(vec![
+        Collection::minted("aa").plain("name", Strategy::Lww),
         Collection::minted("badges")
             .plain("label", Strategy::Lww)
             .owner("person", "people")
@@ -500,6 +501,20 @@ fn identity_cases() -> Vec<(&'static str, Vec<Change>)> {
     let alias = |collection: &str, from: u128, to: u128, wall_ms: u64| {
         at(collection, gid(from), ALIAS, Value::Ref(gid(to)), wall_ms)
     };
+    let several_nodes = vec![
+        by_node(1, "email", text("b"), 5, 0, 7),
+        by_node(1, "email", text("a"), 5, 2, 3),
+        by_node(2, "email", text("a"), 5, 1, 9),
+        by_node(2, "email", text("c"), 5, 1, 2),
+        by_node(3, "email", text("c"), 5, 1, 8),
+        by_node(4, "email", text("a"), 5, 1, 9),
+        by_node(4, "email", text("z"), 5, 1, 9),
+    ];
+    let tags_joined = vec![
+        at("tags", gid(1), "code", text("X"), 1),
+        at("tags", gid(2), "code", text("X"), 2),
+        alias("tags", 2, 1, 3),
+    ];
     vec![
         ("two rows share an email", shared_email.clone()),
         (
@@ -540,17 +555,39 @@ fn identity_cases() -> Vec<(&'static str, Vec<Change>)> {
                 &[alias("people", 2, 1, 4), alias("people", 3, 2, 5)],
             ),
         ),
+        ("several nodes and counters", several_nodes.clone()),
         (
-            "several nodes and counters",
+            "several nodes and counters, then a record",
+            joined(
+                &several_nodes,
+                &[by_node(2, ALIAS, Value::Ref(gid(1)), 6, 3, 4)],
+            ),
+        ),
+        (
+            "an alias from the smaller gid to the larger",
+            joined(&shared_email, &[alias("people", 1, 2, 4)]),
+        ),
+        (
+            "an alias naming a gid of another collection",
             vec![
-                by_node(1, "email", text("b"), 5, 0, 7),
-                by_node(1, "email", text("a"), 5, 2, 3),
-                by_node(2, "email", text("a"), 5, 1, 9),
-                by_node(2, "email", text("c"), 5, 1, 2),
-                by_node(3, "email", text("c"), 5, 1, 8),
-                by_node(4, "email", text("a"), 5, 1, 9),
-                by_node(4, "email", text("z"), 5, 1, 9),
+                person(1, "email", text("a"), 1),
+                at("teams", gid(10), "name", text("Red"), 2),
+                alias("people", 1, 10, 3),
+                person(2, "email", text("a"), 4),
             ],
+        ),
+        (
+            "an alias to a gid nothing else mentions",
+            vec![
+                person(1, "email", text("a"), 1),
+                person(2, "email", text("a"), 2),
+                alias("people", 1, 99, 3),
+            ],
+        ),
+        ("tags joined by an alias", tags_joined.clone()),
+        (
+            "one gid used in two collections leaves its alias ignored",
+            joined(&tags_joined, &[at("aa", gid(2), "name", text("z"), 0)]),
         ),
         ("a key through references to two teams", two_teams.clone()),
         (

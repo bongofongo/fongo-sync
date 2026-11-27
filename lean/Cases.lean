@@ -333,7 +333,8 @@ def fullCases : List (String × List (Change Value)) := [
 
 /-- Collections in name order, as `model::View` lists them. -/
 def identities : Full.Schema :=
-  ⟨[⟨"badges", [plainLww "label", ⟨"person", .owner "people", .lww⟩], [], none,
+  ⟨[⟨"aa", [plainLww "name"], [], none, []⟩,
+    ⟨"badges", [plainLww "label", ⟨"person", .owner "people", .lww⟩], [], none,
       [["person", "label"]]⟩,
     ⟨"people", [⟨"code", .plain, .max⟩, plainLww "email", plainLww "nick",
       ⟨"team", .reference "teams", .lww⟩, plainLww "x", plainLww "y"], [["x", "y"]], none,
@@ -369,6 +370,16 @@ def tagsStart : List (Change Value) :=
    at_ "tags" 2 "code" (.text "X") 2, at_ "tags" 3 "code" (.text "Y") 3,
    at_ "tags" 3 "tag" (.text "T") 3]
 
+def severalNodes : List (Change Value) :=
+  [byNode 1 "email" (.text "b") 5 0 7, byNode 1 "email" (.text "a") 5 2 3,
+   byNode 2 "email" (.text "a") 5 1 9, byNode 2 "email" (.text "c") 5 1 2,
+   byNode 3 "email" (.text "c") 5 1 8, byNode 4 "email" (.text "a") 5 1 9,
+   byNode 4 "email" (.text "z") 5 1 9]
+
+def tagsJoined : List (Change Value) :=
+  [at_ "tags" 1 "code" (.text "X") 1, at_ "tags" 2 "code" (.text "X") 2,
+   at_ "tags" 2 ALIAS (.ref 1) 3]
+
 def identityCases : List (String × List (Change Value)) := [
   ("two rows share an email", sharedEmail),
   ("null and missing identity values agree with nothing", [person 1 "email" .null 1,
@@ -382,10 +393,18 @@ def identityCases : List (String × List (Change Value)) := [
   ("a merge of two leaves the third reported", threeShare ++ [person 2 ALIAS (.ref 1) 4]),
   ("a merge of two, then of the third", threeShare ++ [person 2 ALIAS (.ref 1) 4,
     person 3 ALIAS (.ref 2) 5]),
-  ("several nodes and counters", [byNode 1 "email" (.text "b") 5 0 7,
-    byNode 1 "email" (.text "a") 5 2 3, byNode 2 "email" (.text "a") 5 1 9,
-    byNode 2 "email" (.text "c") 5 1 2, byNode 3 "email" (.text "c") 5 1 8,
-    byNode 4 "email" (.text "a") 5 1 9, byNode 4 "email" (.text "z") 5 1 9]),
+  ("several nodes and counters", severalNodes),
+  ("several nodes and counters, then a record",
+    severalNodes ++ [byNode 2 ALIAS (.ref 1) 6 3 4]),
+  ("an alias from the smaller gid to the larger", sharedEmail ++ [person 1 ALIAS (.ref 2) 4]),
+  ("an alias naming a gid of another collection", [person 1 "email" (.text "a") 1,
+    at_ "teams" 10 "name" (.text "Red") 2, person 1 ALIAS (.ref 10) 3,
+    person 2 "email" (.text "a") 4]),
+  ("an alias to a gid nothing else mentions", [person 1 "email" (.text "a") 1,
+    person 2 "email" (.text "a") 2, person 1 ALIAS (.ref 99) 3]),
+  ("tags joined by an alias", tagsJoined),
+  ("one gid used in two collections leaves its alias ignored",
+    tagsJoined ++ [at_ "aa" 2 "name" (.text "z") 0]),
   ("a key through references to two teams", twoTeams),
   ("aliasing the teams makes their people agree", twoTeams ++ [at_ "teams" 11 ALIAS (.ref 10) 5]),
   ("teams with one name", [at_ "teams" 10 "name" (.text "Red") 1,
