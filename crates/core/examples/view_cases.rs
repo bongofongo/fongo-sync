@@ -1,8 +1,8 @@
-//! Prints `model::view` for a fixed set of cases, one line per row, which schemas
-//! `Schema::check` refuses, and what clocks issue. `lean/Cases.lean` prints the same from the Lean
+//! Prints `model::view` for a fixed set of cases, one line per row, `unmerged_identities` for cases
+//! with identity keys, which schemas `Schema::check` refuses, and what clocks issue. `lean/Cases.lean` prints the same from the Lean
 //! model in the same form, and `make lean-diff` compares the two.
 
-use fongo_sync_core::model::{ALIAS, Collection, FieldKind, Schema, view};
+use fongo_sync_core::model::{ALIAS, Collection, FieldKind, Schema, unmerged_identities, view};
 use fongo_sync_core::{Change, Clock, DELETED, Gid, Hlc, Strategy, Value};
 
 const WALL_MAX: u64 = 0xFFFF_FFFF_FFFF;
@@ -45,6 +45,13 @@ fn show(value: &Value) -> String {
         Value::Int(i) => format!("int:{i}"),
         Value::Text(s) => format!("text:{s}"),
         Value::Ref(g) => format!("ref:{}", u128::from_be_bytes(g.0)),
+        Value::Blob(b) => format!(
+            "blob:[{}]",
+            b.iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         other => panic!("no Lean counterpart for {other:?}"),
     }
 }
@@ -232,6 +239,37 @@ fn schema_cases() -> Vec<(&'static str, Vec<Collection>)> {
                 Collection::minted("b").reference("a", "a"),
             ],
         ),
+        (
+            "identity keys on a reference, an owner and a field in a set",
+            vec![
+                Collection::minted("shelves").plain("name", Strategy::Lww),
+                things()
+                    .plain("subtitle", Strategy::Lww)
+                    .reference("link", "things")
+                    .owner("shelf", "shelves")
+                    .together(&["title", "subtitle"])
+                    .identity_key(&["link"])
+                    .identity_key(&["shelf", "title"])
+                    .identity_key(&["subtitle"]),
+            ],
+        ),
+        (
+            "an identity key naming a field twice",
+            vec![things().identity_key(&["title", "title"])],
+        ),
+        (
+            "an identity key on a natural collection",
+            vec![
+                Collection::natural("things", &["title"])
+                    .plain("title", Strategy::Lww)
+                    .identity_key(&["title"]),
+            ],
+        ),
+        ("an empty identity key", vec![things().identity_key(&[])]),
+        (
+            "an identity key on an undeclared field",
+            vec![things().identity_key(&["title"]).identity_key(&["name"])],
+        ),
     ]
 }
 
@@ -375,6 +413,224 @@ fn full_cases() -> Vec<(&'static str, Vec<Change>)> {
                 at("notes", gid(102), "text", text("late"), WALL_MAX + 1),
                 at("notes", gid(103), "text", text("edge"), WALL_MAX),
             ],
+        ),
+    ]
+}
+
+/// Collections in name order, as `model::View` lists them.
+fn identities() -> Schema {
+    Schema::new(vec![
+        Collection::minted("badges")
+            .plain("label", Strategy::Lww)
+            .owner("person", "people")
+            .identity_key(&["person", "label"]),
+        Collection::minted("people")
+            .plain("code", Strategy::Max)
+            .plain("email", Strategy::Lww)
+            .plain("nick", Strategy::Lww)
+            .reference("team", "teams")
+            .plain("x", Strategy::Lww)
+            .plain("y", Strategy::Lww)
+            .together(&["x", "y"])
+            .identity_key(&["email"])
+            .identity_key(&["code", "nick"])
+            .identity_key(&["team", "nick"])
+            .identity_key(&["x"]),
+        Collection::minted("tags")
+            .plain("code", Strategy::Lww)
+            .plain("tag", Strategy::Lww)
+            .identity_key(&["code"])
+            .identity_key(&["tag"]),
+        Collection::minted("teams")
+            .plain("name", Strategy::Lww)
+            .identity_key(&["name"]),
+    ])
+}
+
+fn person(g: u128, field: &str, value: Value, wall_ms: u64) -> Change {
+    at("people", gid(g), field, value, wall_ms)
+}
+
+fn by_node(g: u128, field: &str, value: Value, wall_ms: u64, counter: u32, node: u128) -> Change {
+    Change {
+        clock: reading(wall_ms, counter, node),
+        ..person(g, field, value, wall_ms)
+    }
+}
+
+fn joined(a: &[Change], b: &[Change]) -> Vec<Change> {
+    a.iter().chain(b).cloned().collect()
+}
+
+fn identity_cases() -> Vec<(&'static str, Vec<Change>)> {
+    let shared_email = vec![
+        person(1, "email", text("a@x"), 1),
+        person(2, "email", text("a@x"), 2),
+        person(3, "email", text("b@x"), 3),
+    ];
+    let three_share = vec![
+        person(1, "email", text("a"), 1),
+        person(2, "email", text("a"), 2),
+        person(3, "email", text("a"), 3),
+    ];
+    let two_teams = vec![
+        at("teams", gid(10), "name", text("Red"), 1),
+        at("teams", gid(11), "name", text("Rouge"), 2),
+        person(1, "team", Value::Ref(gid(10)), 3),
+        person(1, "nick", text("n"), 3),
+        person(2, "team", Value::Ref(gid(11)), 4),
+        person(2, "nick", text("n"), 4),
+    ];
+    let badge_of_deleted = vec![
+        person(1, "email", text("a"), 1),
+        person(2, "email", text("b"), 2),
+        person(2, DELETED, Value::Int(1), 3),
+        at("badges", gid(20), "person", Value::Ref(gid(1)), 4),
+        at("badges", gid(20), "label", text("gold"), 4),
+        at("badges", gid(22), "person", Value::Ref(gid(2)), 5),
+        at("badges", gid(22), "label", text("gold"), 5),
+    ];
+    let tags_start = vec![
+        at("tags", gid(1), "code", text("X"), 1),
+        at("tags", gid(1), "tag", text("T"), 1),
+        at("tags", gid(2), "code", text("X"), 2),
+        at("tags", gid(3), "code", text("Y"), 3),
+        at("tags", gid(3), "tag", text("T"), 3),
+    ];
+    let alias = |collection: &str, from: u128, to: u128, wall_ms: u64| {
+        at(collection, gid(from), ALIAS, Value::Ref(gid(to)), wall_ms)
+    };
+    vec![
+        ("two rows share an email", shared_email.clone()),
+        (
+            "null and missing identity values agree with nothing",
+            vec![
+                person(1, "email", Value::Null, 1),
+                person(2, "email", Value::Null, 2),
+                person(3, "nick", text("n"), 3),
+                person(4, "nick", text("n"), 4),
+            ],
+        ),
+        (
+            "values equal as numbers but of different kinds",
+            vec![
+                person(1, "email", Value::Int(5), 1),
+                person(2, "email", Value::Ref(gid(5)), 2),
+                person(3, "email", text("5"), 3),
+                person(4, "email", Value::Blob(vec![53]), 4),
+                person(5, "email", Value::Int(5), 5),
+                person(6, "email", Value::Int(6), 6),
+                person(7, "email", Value::Blob(vec![53]), 7),
+                person(8, "email", text("5"), 8),
+            ],
+        ),
+        (
+            "an alias of the reported pair leaves none",
+            joined(&shared_email, &[alias("people", 2, 1, 4)]),
+        ),
+        ("three rows share an email", three_share.clone()),
+        (
+            "a merge of two leaves the third reported",
+            joined(&three_share, &[alias("people", 2, 1, 4)]),
+        ),
+        (
+            "a merge of two, then of the third",
+            joined(
+                &three_share,
+                &[alias("people", 2, 1, 4), alias("people", 3, 2, 5)],
+            ),
+        ),
+        (
+            "several nodes and counters",
+            vec![
+                by_node(1, "email", text("b"), 5, 0, 7),
+                by_node(1, "email", text("a"), 5, 2, 3),
+                by_node(2, "email", text("a"), 5, 1, 9),
+                by_node(2, "email", text("c"), 5, 1, 2),
+                by_node(3, "email", text("c"), 5, 1, 8),
+                by_node(4, "email", text("a"), 5, 1, 9),
+                by_node(4, "email", text("z"), 5, 1, 9),
+            ],
+        ),
+        ("a key through references to two teams", two_teams.clone()),
+        (
+            "aliasing the teams makes their people agree",
+            joined(&two_teams, &[alias("teams", 11, 10, 5)]),
+        ),
+        (
+            "teams with one name",
+            vec![
+                at("teams", gid(10), "name", text("Red"), 1),
+                at("teams", gid(11), "name", text("Red"), 2),
+            ],
+        ),
+        (
+            "a reference to a deleted team reads null",
+            vec![
+                at("teams", gid(12), "name", text("Gone"), 1),
+                at("teams", gid(12), DELETED, Value::Int(1), 2),
+                person(1, "team", Value::Ref(gid(12)), 3),
+                person(1, "nick", text("n"), 3),
+                person(2, "team", Value::Ref(gid(12)), 4),
+                person(2, "nick", text("n"), 4),
+            ],
+        ),
+        (
+            "a key in a together set",
+            vec![
+                person(1, "x", text("p"), 1),
+                person(1, "y", Value::Int(1), 1),
+                person(2, "x", text("p"), 2),
+                person(2, "y", Value::Int(2), 3),
+                person(3, "x", text("p"), 4),
+                person(3, "y", Value::Int(3), 4),
+            ],
+        ),
+        (
+            "a Max field in a key",
+            vec![
+                person(1, "code", Value::Int(3), 1),
+                person(1, "code", Value::Int(7), 2),
+                person(1, "nick", text("n"), 1),
+                person(2, "code", Value::Int(7), 1),
+                person(2, "nick", text("n"), 2),
+                person(3, "code", Value::Int(9), 1),
+                person(3, "code", Value::Int(3), 2),
+                person(3, "nick", text("n"), 1),
+            ],
+        ),
+        (
+            "badges of one person",
+            vec![
+                person(1, "email", text("a"), 1),
+                at("badges", gid(20), "person", Value::Ref(gid(1)), 2),
+                at("badges", gid(20), "label", text("gold"), 2),
+                at("badges", gid(21), "person", Value::Ref(gid(1)), 3),
+                at("badges", gid(21), "label", text("gold"), 3),
+                at("badges", gid(22), "person", Value::Ref(gid(1)), 4),
+                at("badges", gid(22), "label", text("silver"), 4),
+            ],
+        ),
+        ("a badge of a deleted person", badge_of_deleted.clone()),
+        (
+            "merging the people shows the badge and reports it",
+            joined(&badge_of_deleted, &[alias("people", 2, 1, 6)]),
+        ),
+        ("tags reported twice", tags_start.clone()),
+        (
+            "tags after aliasing 2 to 1",
+            joined(&tags_start, &[alias("tags", 2, 1, 10)]),
+        ),
+        (
+            "tags after aliasing 2 to 1, then 3 to 1",
+            joined(
+                &tags_start,
+                &[alias("tags", 2, 1, 10), alias("tags", 3, 1, 11)],
+            ),
+        ),
+        (
+            "tags after aliasing 3 to 1 first",
+            joined(&tags_start, &[alias("tags", 3, 1, 10)]),
         ),
     ]
 }
@@ -605,6 +861,19 @@ fn main() {
     for (name, changes) in &full_cases() {
         println!("full case {name}");
         print_full(&library, changes);
+    }
+    let identities = identities();
+    identities.check().expect("valid schema");
+    for (name, changes) in &identity_cases() {
+        println!("identity case {name}");
+        print_full(&identities, changes);
+        for (c, a, b) in unmerged_identities(&identities, &view(&identities, changes)) {
+            println!(
+                "unmerged {c} {} {}",
+                u128::from_be_bytes(a.0),
+                u128::from_be_bytes(b.0)
+            );
+        }
     }
     for (name, collections) in schema_cases() {
         let verdict = match Schema::new(collections).check() {

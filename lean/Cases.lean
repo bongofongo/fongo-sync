@@ -1,8 +1,8 @@
-import FongoSync.RunModel
+import FongoSync.Identity
 
 /-!
-Prints `runView` and `Full.runView` for a fixed set of cases, which schemas `Schema.Restricted`
-refuses, and what clocks issue. `crates/core/examples/view_cases.rs` prints the same from
+Prints `runView` and `Full.runView` for a fixed set of cases, `Full.runUnmerged` for cases with
+identity keys, which schemas `Schema.Restricted` refuses, and what clocks issue. `crates/core/examples/view_cases.rs` prints the same from
 `model::view`, `Schema::check` and `Clock` in the same form, and `make lean-diff` compares the two.
 -/
 
@@ -227,7 +227,18 @@ def schemaCases : List (String × List Full.Collection) := [
      ⟨"c", [plainLww "name"], [], none, []⟩]),
   ("an owner and a reference round two collections",
     [⟨"a", [⟨"b", .owner "b", .lww⟩], [], none, []⟩,
-     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], none, []⟩])
+     ⟨"b", [⟨"a", .reference "a", .lww⟩], [], none, []⟩]),
+  ("identity keys on a reference, an owner and a field in a set",
+    [shelves, { things [plainLww "title", plainLww "subtitle", ⟨"link", .reference "things", .lww⟩,
+      ⟨"shelf", .owner "shelves", .lww⟩] [["title", "subtitle"]] with
+      identityKeys := [["link"], ["shelf", "title"], ["subtitle"]] }]),
+  ("an identity key naming a field twice",
+    [{ things [plainLww "title"] [] with identityKeys := [["title", "title"]] }]),
+  ("an identity key on a natural collection",
+    [⟨"things", [plainLww "title"], [], some ["title"], [["title"]]⟩]),
+  ("an empty identity key", [{ things [plainLww "title"] [] with identityKeys := [[]] }]),
+  ("an identity key on an undeclared field",
+    [{ things [plainLww "title"] [] with identityKeys := [["title"], ["name"]] }])
 ]
 
 end Schemas
@@ -318,6 +329,90 @@ def fullCases : List (String × List (Change Value)) := [
     at_ "notes" 103 "text" (.text "edge") WALL_MAX])
 ]
 
+/-! ## Identity keys -/
+
+/-- Collections in name order, as `model::View` lists them. -/
+def identities : Full.Schema :=
+  ⟨[⟨"badges", [plainLww "label", ⟨"person", .owner "people", .lww⟩], [], none,
+      [["person", "label"]]⟩,
+    ⟨"people", [⟨"code", .plain, .max⟩, plainLww "email", plainLww "nick",
+      ⟨"team", .reference "teams", .lww⟩, plainLww "x", plainLww "y"], [["x", "y"]], none,
+      [["email"], ["code", "nick"], ["team", "nick"], ["x"]]⟩,
+    ⟨"tags", [plainLww "code", plainLww "tag"], [], none, [["code"], ["tag"]]⟩,
+    ⟨"teams", [plainLww "name"], [], none, [["name"]]⟩], derive⟩
+
+def person (g : Nat) (field : String) (value : Value) (wall : Nat) : Change Value :=
+  at_ "people" g field value wall
+
+def byNode (g : Nat) (field : String) (value : Value) (wall counter node : Nat) : Change Value :=
+  ⟨"people", g, field, value, ⟨wall, counter, node⟩⟩
+
+def sharedEmail : List (Change Value) :=
+  [person 1 "email" (.text "a@x") 1, person 2 "email" (.text "a@x") 2,
+   person 3 "email" (.text "b@x") 3]
+
+def threeShare : List (Change Value) :=
+  [person 1 "email" (.text "a") 1, person 2 "email" (.text "a") 2, person 3 "email" (.text "a") 3]
+
+def twoTeams : List (Change Value) :=
+  [at_ "teams" 10 "name" (.text "Red") 1, at_ "teams" 11 "name" (.text "Rouge") 2,
+   person 1 "team" (.ref 10) 3, person 1 "nick" (.text "n") 3,
+   person 2 "team" (.ref 11) 4, person 2 "nick" (.text "n") 4]
+
+def badgeOfDeleted : List (Change Value) :=
+  [person 1 "email" (.text "a") 1, person 2 "email" (.text "b") 2, person 2 DELETED (.int 1) 3,
+   at_ "badges" 20 "person" (.ref 1) 4, at_ "badges" 20 "label" (.text "gold") 4,
+   at_ "badges" 22 "person" (.ref 2) 5, at_ "badges" 22 "label" (.text "gold") 5]
+
+def tagsStart : List (Change Value) :=
+  [at_ "tags" 1 "code" (.text "X") 1, at_ "tags" 1 "tag" (.text "T") 1,
+   at_ "tags" 2 "code" (.text "X") 2, at_ "tags" 3 "code" (.text "Y") 3,
+   at_ "tags" 3 "tag" (.text "T") 3]
+
+def identityCases : List (String × List (Change Value)) := [
+  ("two rows share an email", sharedEmail),
+  ("null and missing identity values agree with nothing", [person 1 "email" .null 1,
+    person 2 "email" .null 2, person 3 "nick" (.text "n") 3, person 4 "nick" (.text "n") 4]),
+  ("values equal as numbers but of different kinds", [person 1 "email" (.int 5) 1,
+    person 2 "email" (.ref 5) 2, person 3 "email" (.text "5") 3, person 4 "email" (.blob [53]) 4,
+    person 5 "email" (.int 5) 5, person 6 "email" (.int 6) 6, person 7 "email" (.blob [53]) 7,
+    person 8 "email" (.text "5") 8]),
+  ("an alias of the reported pair leaves none", sharedEmail ++ [person 2 ALIAS (.ref 1) 4]),
+  ("three rows share an email", threeShare),
+  ("a merge of two leaves the third reported", threeShare ++ [person 2 ALIAS (.ref 1) 4]),
+  ("a merge of two, then of the third", threeShare ++ [person 2 ALIAS (.ref 1) 4,
+    person 3 ALIAS (.ref 2) 5]),
+  ("several nodes and counters", [byNode 1 "email" (.text "b") 5 0 7,
+    byNode 1 "email" (.text "a") 5 2 3, byNode 2 "email" (.text "a") 5 1 9,
+    byNode 2 "email" (.text "c") 5 1 2, byNode 3 "email" (.text "c") 5 1 8,
+    byNode 4 "email" (.text "a") 5 1 9, byNode 4 "email" (.text "z") 5 1 9]),
+  ("a key through references to two teams", twoTeams),
+  ("aliasing the teams makes their people agree", twoTeams ++ [at_ "teams" 11 ALIAS (.ref 10) 5]),
+  ("teams with one name", [at_ "teams" 10 "name" (.text "Red") 1,
+    at_ "teams" 11 "name" (.text "Red") 2]),
+  ("a reference to a deleted team reads null", [at_ "teams" 12 "name" (.text "Gone") 1,
+    at_ "teams" 12 DELETED (.int 1) 2, person 1 "team" (.ref 12) 3, person 1 "nick" (.text "n") 3,
+    person 2 "team" (.ref 12) 4, person 2 "nick" (.text "n") 4]),
+  ("a key in a together set", [person 1 "x" (.text "p") 1, person 1 "y" (.int 1) 1,
+    person 2 "x" (.text "p") 2, person 2 "y" (.int 2) 3, person 3 "x" (.text "p") 4,
+    person 3 "y" (.int 3) 4]),
+  ("a Max field in a key", [person 1 "code" (.int 3) 1, person 1 "code" (.int 7) 2,
+    person 1 "nick" (.text "n") 1, person 2 "code" (.int 7) 1, person 2 "nick" (.text "n") 2,
+    person 3 "code" (.int 9) 1, person 3 "code" (.int 3) 2, person 3 "nick" (.text "n") 1]),
+  ("badges of one person", [person 1 "email" (.text "a") 1,
+    at_ "badges" 20 "person" (.ref 1) 2, at_ "badges" 20 "label" (.text "gold") 2,
+    at_ "badges" 21 "person" (.ref 1) 3, at_ "badges" 21 "label" (.text "gold") 3,
+    at_ "badges" 22 "person" (.ref 1) 4, at_ "badges" 22 "label" (.text "silver") 4]),
+  ("a badge of a deleted person", badgeOfDeleted),
+  ("merging the people shows the badge and reports it",
+    badgeOfDeleted ++ [person 2 ALIAS (.ref 1) 6]),
+  ("tags reported twice", tagsStart),
+  ("tags after aliasing 2 to 1", tagsStart ++ [at_ "tags" 2 ALIAS (.ref 1) 10]),
+  ("tags after aliasing 2 to 1, then 3 to 1", tagsStart ++ [at_ "tags" 2 ALIAS (.ref 1) 10,
+    at_ "tags" 3 ALIAS (.ref 1) 11]),
+  ("tags after aliasing 3 to 1 first", tagsStart ++ [at_ "tags" 3 ALIAS (.ref 1) 10])
+]
+
 def sortRow (row : Full.Row) : Full.Row :=
   row.mergeSort fun a b => compare a.1 b.1 != .gt
 
@@ -342,6 +437,12 @@ def main : IO Unit := do
     IO.println s!"full case {name}"
     for line in renderFull library cs do
       IO.println line
+  for (name, cs) in identityCases do
+    IO.println s!"identity case {name}"
+    for line in renderFull identities cs do
+      IO.println line
+    for (c, a, b) in Full.runUnmerged identities cs do
+      IO.println s!"unmerged {c} {a} {b}"
   for (name, collections) in schemaCases do
     let sc : Full.Schema := ⟨collections, fun _ _ => 0⟩
     IO.println s!"schema {name}: {if decide sc.Restricted then "accepted" else "refused"}"
