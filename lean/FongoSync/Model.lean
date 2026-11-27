@@ -145,7 +145,8 @@ natural key leads, through the key fields of the collections it refers to, back 
 collection; no ownership leads back to the collection it starts from, which covers a collection
 owning its own rows, as the Rust's cycle check does; and a natural collection has no identity keys,
 and each identity key is non-empty and names only declared fields. The convergence theorem does
-not need them; only the laws on identity keys use the last. -/
+not need them; only the laws on identity keys use the last. The two laws on `together` sets take
+the predicate whole, and so assume the identity-key rule without using it. -/
 def Schema.Restricted (sc : Schema) : Prop :=
   (sc.collections.map (·.name)).Nodup ∧
   ∀ c ∈ sc.collections,

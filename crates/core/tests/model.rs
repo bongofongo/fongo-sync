@@ -754,6 +754,41 @@ fn identity_values_agree_only_when_total_cmp_finds_them_equal() {
     );
 }
 
+/// Merging two groups shows the winners among both, field by field, so the merged row can agree
+/// with a third row that neither agreed with: a record can make a new pair reported, and the
+/// number of reported pairs is no measure of how many records remain.
+#[test]
+fn recording_a_reported_pair_can_make_a_new_pair_reported() {
+    let schema = Schema::new(vec![
+        Collection::minted("rows")
+            .plain("p", Merge::Lww)
+            .plain("q", Merge::Lww)
+            .plain("r", Merge::Lww)
+            .identity_key(&["p", "q"])
+            .identity_key(&["r"]),
+    ]);
+    schema.check().unwrap();
+    let mut changes = vec![
+        change("rows", gid(1), "p", Value::Int(1), 2),
+        change("rows", gid(1), "q", Value::Int(2), 1),
+        change("rows", gid(1), "r", Value::Int(7), 1),
+        change("rows", gid(2), "p", Value::Int(9), 1),
+        change("rows", gid(2), "q", Value::Int(3), 2),
+        change("rows", gid(2), "r", Value::Int(7), 1),
+        change("rows", gid(3), "p", Value::Int(1), 1),
+        change("rows", gid(3), "q", Value::Int(3), 1),
+    ];
+    assert_eq!(
+        unmerged_identities(&schema, &view(&schema, &changes)),
+        vec![("rows".to_string(), gid(1), gid(2))]
+    );
+    changes.push(change("rows", gid(2), ALIAS, Value::Ref(gid(1)), 3));
+    assert_eq!(
+        unmerged_identities(&schema, &view(&schema, &changes)),
+        vec![("rows".to_string(), gid(1), gid(3))]
+    );
+}
+
 /// A gid belongs to the collection of its earliest change, so a change in another collection at
 /// an earlier clock moves it there: its changes in the first collection, its alias included, are
 /// then ignored, and the group the alias made splits.

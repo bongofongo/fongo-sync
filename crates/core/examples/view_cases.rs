@@ -1,6 +1,7 @@
 //! Prints `model::view` for a fixed set of cases, one line per row, `unmerged_identities` for cases
-//! with identity keys, which schemas `Schema::check` refuses, and what clocks issue. `lean/Cases.lean` prints the same from the Lean
-//! model in the same form, and `make lean-diff` compares the two.
+//! with identity keys, which schemas `Schema::check` refuses, and what clocks issue.
+//! `lean/Cases.lean` prints the same from the Lean model in the same form, and `make lean-diff`
+//! compares the two.
 
 use fongo_sync_core::model::{ALIAS, Collection, FieldKind, Schema, unmerged_identities, view};
 use fongo_sync_core::{Change, Clock, DELETED, Gid, Hlc, Strategy, Value};

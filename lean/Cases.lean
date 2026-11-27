@@ -2,8 +2,9 @@ import FongoSync.Identity
 
 /-!
 Prints `runView` and `Full.runView` for a fixed set of cases, `Full.runUnmerged` for cases with
-identity keys, which schemas `Schema.Restricted` refuses, and what clocks issue. `crates/core/examples/view_cases.rs` prints the same from
-`model::view`, `Schema::check` and `Clock` in the same form, and `make lean-diff` compares the two.
+identity keys, which schemas `Schema.Restricted` refuses, and what clocks issue.
+`crates/core/examples/view_cases.rs` prints the same from `model::view`, `Schema::check` and
+`Clock` in the same form, and `make lean-diff` compares the two.
 -/
 
 open FongoSync

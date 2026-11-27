@@ -413,12 +413,13 @@ theorem record_keeps_groups (sc : Full.Schema) (cs : List (Change Value))
     Full.canon sc (Full.candidates sc (x :: cs)) g = Full.canon sc (Full.candidates sc (x :: cs)) h :=
   Full.record_keeps_groups restricted hx hg
 
-/-- The view after recording a reported pair is the same whichever gid the alias is written on
-and at whatever clock. -/
+/-- The view and the groups after recording a reported pair are the same whichever gid the
+alias is written on and at whatever clock. -/
 theorem record_any_way (sc : Full.Schema) (cs : List (Change Value)) (restricted : sc.Restricted)
     {coll : String} {a b : Gid} (h : (coll, a, b) ∈ Full.unmerged sc cs)
     {x y : Change Value} (hx : Full.Records coll a b x) (hy : Full.Records coll a b y) :
-    Full.view sc (x :: cs) = Full.view sc (y :: cs) :=
+    Full.view sc (x :: cs) = Full.view sc (y :: cs) ∧
+      Full.canon sc (Full.candidates sc (x :: cs)) = Full.canon sc (Full.candidates sc (y :: cs)) :=
   Full.record_any_way restricted h hx hy
 
 /-- Recording a reported pair leaves fewer groups. For aliases that need not be of a reported
@@ -431,7 +432,9 @@ theorem record_shrinks (sc : Full.Schema) (cs : List (Change Value)) (restricted
 /-- **Recording reported pairs one after another ends**: of records `xs`, latest first, each of a
 pair reported when it is made, there are at most as many as there are groups at the start. This
 covers one device that has seen every earlier record; `aliases_within_end` covers records made
-from any views, several from one view, by several devices, in any order and with repeats. -/
+from any views, several from one view, by several devices, in any order and with repeats. The
+measure is the number of groups: the number of reported pairs is none, since a record can make a
+new pair reported. -/
 theorem records_end (sc : Full.Schema) (cs : List (Change Value)) (restricted : sc.Restricted)
     {xs : List (Change Value)} (h : Full.RecordedFrom sc cs xs) :
     xs.length + Full.groupCount sc (xs ++ cs) ≤ Full.groupCount sc cs :=
@@ -482,7 +485,8 @@ theorem within_same_group (sc : Full.Schema) (cs : List (Change Value)) {x : Cha
 arrive after the changes `cs`, each between two gids that belong to one minted collection among
 `cs`, made from any views, by any devices, in any order among themselves and with repeats, at most
 as many change the view on arrival as there are groups among `cs`. Ordinary changes arriving after
-`cs` are not covered, and none can be: new writes can always make new rows that agree. -/
+`cs` are not covered, and none can be: new writes can always make new rows that agree. The
+number of reported pairs is no measure: a record can make a new pair reported. -/
 theorem aliases_within_end (sc : Full.Schema) (cs : List (Change Value))
     {xs : List (Change Value)} (h : ∀ x ∈ xs, Full.AliasWithin sc cs x) :
     Full.viewChanges sc cs xs + Full.groupCount sc (xs ++ cs) ≤ Full.groupCount sc cs :=
@@ -497,5 +501,23 @@ theorem aliases_within_keep_groups (sc : Full.Schema) (cs : List (Change Value))
     Full.canon sc (Full.candidates sc (xs ++ cs)) g =
       Full.canon sc (Full.candidates sc (xs ++ cs)) h :=
   Full.aliases_within_keep_groups hxs hg
+
+/-- An alias between gids of one minted collection among `cs` is still one after any number of
+such aliases: they move no gid to another collection. -/
+theorem within_after_aliases (sc : Full.Schema) (cs : List (Change Value))
+    {ys : List (Change Value)} (hys : ∀ y ∈ ys, Full.AliasWithin sc cs y) {x : Change Value}
+    (hx : Full.AliasWithin sc cs x) : Full.AliasWithin sc (ys ++ cs) x :=
+  Full.within_append hys hx
+
+/-- **Aliases between gids already in one group change nothing**: of any aliases `xs` that
+arrive after `cs`, each between gids of one minted collection that are one group among `cs`,
+the view and every canonical gid among `xs ++ cs` are those among `cs`. -/
+theorem aliases_within_same_group (sc : Full.Schema) (cs : List (Change Value))
+    {xs : List (Change Value)}
+    (hxs : ∀ x ∈ xs, Full.AliasWithin sc cs x ∧ ∀ t, x.value = .ref t →
+      Full.canon sc (Full.candidates sc cs) x.gid = Full.canon sc (Full.candidates sc cs) t) :
+    Full.view sc (xs ++ cs) = Full.view sc cs ∧
+      Full.canon sc (Full.candidates sc (xs ++ cs)) = Full.canon sc (Full.candidates sc cs) :=
+  Full.aliases_within_same_group hxs
 
 end FongoSync.Laws

@@ -831,7 +831,8 @@ either gid to the other, at any clock. -/
 theorem record_any_way {sc : Schema} {cs : List (Change Value)} (restricted : sc.Restricted)
     {coll : String} {a b : Gid} (h : (coll, a, b) ∈ unmerged sc cs) {x y : Change Value}
     (hx : Records coll a b x) (hy : Records coll a b y) :
-    view sc (x :: cs) = view sc (y :: cs) := by
+    view sc (x :: cs) = view sc (y :: cs) ∧
+      canon sc (candidates sc (x :: cs)) = canon sc (candidates sc (y :: cs)) := by
   obtain ⟨c, hfind, hn, hhx, hfx, hcx, -⟩ := record_setup restricted h hx
   obtain ⟨c', hfind', hn', hhy, hfy, hcy, -⟩ := record_setup restricted h hy
   have hG : Grouped sc (x :: candidates sc cs) = Grouped sc (y :: candidates sc cs) := by
@@ -842,6 +843,7 @@ theorem record_any_way {sc : Schema} {cs : List (Change Value)} (restricted : sc
     · rintro ⟨k, hk⟩; exact ⟨k, groupedAt_records restricted h hy hx k hk⟩
   have hcanon : canon sc (x :: candidates sc cs) = canon sc (y :: candidates sc cs) := by
     funext g; unfold canon; rw [hG]
+  refine ⟨?_, by rw [hcx, hcy]; exact hcanon⟩
   unfold view
   rw [hcx, hcy]
   simp only [inputs, registers_cons sc _ x hfind hn hhx hfx, registers_cons sc _ y hfind' hn' hhy hfy,
@@ -1038,9 +1040,27 @@ theorem aliases_within_keep_groups : ∀ {xs : List (Change Value)},
     canon sc (candidates sc cs) g = canon sc (candidates sc cs) h →
     canon sc (candidates sc (xs ++ cs)) g = canon sc (candidates sc (xs ++ cs)) h
   | [], _, _, _, hg => hg
-  | x :: xs, hxs, _, _, hg =>
+  | x :: _, hxs, _, _, hg =>
     within_keeps_groups (within_append (fun y hy => hxs y (.tail _ hy)) (hxs x (.head _)))
       (aliases_within_keep_groups (fun y hy => hxs y (.tail _ hy)) hg)
+
+/-- Aliases between gids already in one group, any number, change nothing: not the view, and not
+the canonical gid of any gid. -/
+theorem aliases_within_same_group : ∀ {xs : List (Change Value)},
+    (∀ x ∈ xs, AliasWithin sc cs x ∧ ∀ t, x.value = .ref t →
+      canon sc (candidates sc cs) x.gid = canon sc (candidates sc cs) t) →
+    view sc (xs ++ cs) = view sc cs ∧
+      canon sc (candidates sc (xs ++ cs)) = canon sc (candidates sc cs)
+  | [], _ => ⟨rfl, rfl⟩
+  | x :: rest, hxs => by
+    have ih := aliases_within_same_group (xs := rest) fun y hy => hxs y (.tail _ hy)
+    have hx := within_append (fun y hy => (hxs y (.tail _ hy)).1) (hxs x (.head _)).1
+    have hsame : ∀ t, x.value = .ref t →
+        canon sc (candidates sc (rest ++ cs)) x.gid = canon sc (candidates sc (rest ++ cs)) t := by
+      intro t ht; rw [ih.2]; exact (hxs x (.head _)).2 t ht
+    have := within_same_group hx hsame
+    simp only [List.cons_append]
+    exact ⟨this.1.trans ih.1, this.2.trans ih.2⟩
 
 end Within
 
