@@ -737,6 +737,55 @@ fn a_deleted_group_does_not_need_merging() {
     assert!(unmerged_identities(&schema, &view(&schema, &changes)).is_empty());
 }
 
+/// Merging two groups shows the winners among both, which can stop agreeing with a third group
+/// that agreed with one of them before. So of the pairs reported, which is aliased first can
+/// decide what ends merged: here aliasing one pair first leaves nothing reported and two rows,
+/// aliasing the other first ends in one row.
+#[test]
+fn which_reported_pair_is_aliased_first_can_decide_what_ends_merged() {
+    let schema = Schema::new(vec![
+        Collection::minted("tags")
+            .plain("code", Merge::Lww)
+            .plain("tag", Merge::Lww)
+            .identity_key(&["code"])
+            .identity_key(&["tag"]),
+    ]);
+    schema.check().unwrap();
+    let start = vec![
+        change("tags", gid(1), "code", text("X"), 1),
+        change("tags", gid(1), "tag", text("T"), 1),
+        change("tags", gid(2), "code", text("X"), 2),
+        change("tags", gid(3), "code", text("Y"), 3),
+        change("tags", gid(3), "tag", text("T"), 3),
+    ];
+    let pending = |changes: &[Change]| unmerged_identities(&schema, &view(&schema, changes));
+    assert_eq!(
+        pending(&start),
+        vec![
+            ("tags".to_string(), gid(1), gid(2)),
+            ("tags".to_string(), gid(1), gid(3)),
+        ]
+    );
+
+    let mut first = start.clone();
+    first.push(change("tags", gid(2), ALIAS, Value::Ref(gid(1)), 10));
+    assert_eq!(pending(&first), vec![("tags".to_string(), gid(1), gid(3))]);
+    first.push(change("tags", gid(3), ALIAS, Value::Ref(gid(1)), 11));
+    assert!(pending(&first).is_empty());
+    assert_eq!(view(&schema, &first).rows("tags").count(), 1);
+
+    let mut second = start;
+    second.push(change("tags", gid(3), ALIAS, Value::Ref(gid(1)), 10));
+    assert!(pending(&second).is_empty());
+    assert_eq!(
+        view(&schema, &second)
+            .rows("tags")
+            .map(|(g, _)| *g)
+            .collect::<Vec<_>>(),
+        vec![gid(1), gid(2)]
+    );
+}
+
 // --- 6. Liveness ----------------------------------------------------------------------------
 
 #[test]
