@@ -432,6 +432,11 @@ impl Node {
         Ok(any)
     }
 
+    /// Runs statements of a directed case, failing on any error.
+    pub async fn run(&mut self, sql: &str) {
+        sqlx::raw_sql(sql).execute(&mut self.conn).await.unwrap();
+    }
+
     pub async fn write(&mut self, spec: &Spec, w: &Write, tally: &mut Tally) -> Result<(), String> {
         match ops::plan(&mut self.conn, spec, w, &mut self.left).await? {
             Plan::Inapplicable => {}

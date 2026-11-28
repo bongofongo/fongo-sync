@@ -219,6 +219,16 @@ impl Clocks {
         Box::new(move || wall.lock().unwrap().ms += LATER_MS as i64)
     }
 
+    /// Sets replica `n`'s clock so that its next reading on a steady clock is `ms`.
+    pub fn set(&self, n: usize, ms: i64) {
+        self.walls[n].lock().unwrap().ms = ms - 1;
+    }
+
+    /// Sets replica `n`'s clock back by `ms`, as a wall clock set back is.
+    pub fn back(&self, n: usize, ms: i64) {
+        self.walls[n].lock().unwrap().ms -= ms;
+    }
+
     /// Readings past the last millisecond and before the epoch, over every clock.
     pub fn extremes(&self) -> (u64, u64) {
         self.walls.iter().fold((0, 0), |(e, b), w| {
