@@ -18,7 +18,8 @@ pub const WALL_MAX: i64 = 0xFFFF_FFFF_FFFF;
 const BASE_MS: i64 = 1_700_000_000_000;
 
 /// A wall that reads at or before the epoch makes application writes look like adoptions,
-/// which are marked by wall time 0: gated until the kernel tells the two apart.
+/// which are marked by wall time 0 (`a_write_on_a_clock_at_the_epoch_wins_over_an_older_one`):
+/// gated until the kernel tells the two apart.
 pub const BEFORE_EPOCH: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +33,8 @@ pub enum Behaviour {
     /// Moves on every reading; now and then jumps `ahead` ms on for `readings` readings, then
     /// comes back.
     Jump { ahead: i64, readings: u64 },
-    /// Starts 50 ms before the last millisecond the text form holds and runs past it.
+    /// Starts 10 ms before the last millisecond the text form holds and runs past it, so that a short
+    /// script gets past it too.
     NearEnd,
     /// Starts before the epoch and runs past it.
     BeforeEpoch,
@@ -48,16 +50,45 @@ pub struct Setup {
 
 const SKEWS: [i64; 8] = [0, 1, -1, 40, -40, 86_400_000, -86_400_000, 320_000_000_000];
 
+/// A write in the last millisecond outlasts a later write from a replica that saw it, since a
+/// clock skips readings in that millisecond (the edge of the clock's range): beside a clock that
+/// reaches it, a replica writes nothing once it has taken anything in. That holds for a replica
+/// at the end of the range itself too: its counter in the last millisecond does not pass the
+/// other's, which it skips, so its later write can lose as well.
+pub const WRITES_AFTER_TAKING_BESIDE_THE_LAST_MILLISECOND: bool = false;
+
+/// How far a join moves its replica's clock between its two writes, so that the ledger sees
+/// their order on a clock that would not have moved.
+pub const LATER_MS: u64 = 1;
+
+/// Whether a clock never steps back.
+pub fn monotone(behaviour: Behaviour) -> bool {
+    !matches!(
+        behaviour,
+        Behaviour::Backward { .. } | Behaviour::Jump { .. }
+    )
+}
+
+/// The most a clock steps back by on one reading without its next reading showing it.
+pub fn jitter(behaviour: Behaviour) -> i64 {
+    match behaviour {
+        Behaviour::Backward { back, .. } if back <= 2 => back,
+        // A jump back can fall between two readings that both jumped ahead.
+        Behaviour::Jump { ahead, .. } => ahead,
+        _ => 0,
+    }
+}
+
 fn arb_behaviour() -> impl Strategy<Value = Behaviour> {
     let before = if BEFORE_EPOCH { 1 } else { 0 };
     prop_oneof![
         5 => select(vec![1u64, 3, 8, 40]).prop_map(|every| Behaviour::Steady { every }),
-        4 => (2..50u64).prop_map(|runs| Behaviour::Frozen { runs }),
+        4 => (2..200u64).prop_map(|runs| Behaviour::Frozen { runs }),
         4 => (select(vec![1i64, 2, 40, 5_000]), select(vec![4u64, 16]))
             .prop_map(|(back, one_in)| Behaviour::Backward { back, one_in }),
         3 => (select(vec![1_000i64, 86_400_000]), 1..30u64)
             .prop_map(|(ahead, readings)| Behaviour::Jump { ahead, readings }),
-        2 => Just(Behaviour::NearEnd),
+        4 => Just(Behaviour::NearEnd),
         before => Just(Behaviour::BeforeEpoch),
     ]
 }
@@ -98,7 +129,7 @@ pub struct Wall {
 impl Wall {
     fn new(seed: u64, setup: Setup) -> Wall {
         let ms = match setup.behaviour {
-            Behaviour::NearEnd => WALL_MAX - 50,
+            Behaviour::NearEnd => WALL_MAX - 10,
             Behaviour::BeforeEpoch => -20,
             _ => BASE_MS + setup.skew,
         };
@@ -180,6 +211,12 @@ impl Clocks {
             })
             .collect();
         Clocks { seed, walls }
+    }
+
+    /// Moves replica `n`'s clock on by `LATER_MS`.
+    pub fn later(&self, n: usize) -> Box<dyn Fn() + Send> {
+        let wall = self.walls[n].clone();
+        Box::new(move || wall.lock().unwrap().ms += LATER_MS as i64)
     }
 
     /// Readings past the last millisecond and before the epoch, over every clock.

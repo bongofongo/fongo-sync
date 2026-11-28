@@ -12,6 +12,10 @@ use super::ops::WriteKind;
 /// SQLite's primary result code for a refused constraint; extended codes keep it in their low byte.
 const SQLITE_CONSTRAINT: i32 = 19;
 
+/// Each path a test asks for is reached in at least this many cases.
+const PATH_CASES: usize = 3;
+const SQLITE_CONSTRAINT_TRIGGER: i32 = 1811;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Done,
@@ -30,6 +34,8 @@ pub fn classify(
         Err(sqlx::Error::Database(e)) => {
             let code: Option<i32> = e.code().and_then(|c| c.parse().ok());
             match code {
+                // A RAISE in a trigger is the kernel's, never the application's.
+                Some(SQLITE_CONSTRAINT_TRIGGER) => Err(format!("{sql}\nrefused by a trigger: {e}")),
                 Some(code) if code & 0xff == SQLITE_CONSTRAINT => Ok(Outcome::Refused(code)),
                 _ => Err(format!(
                     "{sql}\nfailed, not by a constraint: {e} (code {code:?})"
@@ -62,6 +68,14 @@ pub struct Tally {
     pub kinds: BTreeMap<WriteKind, Kind>,
     /// Kernel paths each case reached, by name, counted in cases.
     pub reached: BTreeMap<&'static str, usize>,
+    /// The same, counted only in cases of a drawn shape, not the focused one.
+    pub reached_drawn: BTreeMap<&'static str, usize>,
+    /// Whether the case under way is of the focused shape.
+    pub focused: bool,
+    pub focused_cases: usize,
+    /// Groups the intent ledger checked, and how often each of its rules applied, for reading.
+    pub groups: usize,
+    pub exempted: BTreeMap<&'static str, usize>,
 }
 
 impl Tally {
@@ -89,10 +103,14 @@ impl Tally {
     /// Records that this case reached `what`; added up over cases, it counts cases.
     pub fn reach(&mut self, what: &'static str) {
         self.reached.insert(what, 1);
+        if !self.focused {
+            self.reached_drawn.insert(what, 1);
+        }
     }
 
     pub fn add(&mut self, other: &Tally) {
         self.cases += other.cases;
+        self.focused_cases += other.focused_cases + usize::from(other.focused);
         for (kind, k) in &other.kinds {
             let mine = self.kinds.entry(*kind).or_default();
             mine.possible += k.possible;
@@ -109,12 +127,27 @@ impl Tally {
         for (what, n) in &other.reached {
             *self.reached.entry(what).or_default() += n;
         }
+        for (what, n) in &other.reached_drawn {
+            *self.reached_drawn.entry(what).or_default() += n;
+        }
+        self.groups += other.groups;
+        for (what, n) in &other.exempted {
+            *self.exempted.entry(what).or_default() += n;
+        }
     }
 
     /// Every kind of write the specs allowed was done at least once per `per` cases that
-    /// allowed it, at least `share` of all statements changed a row, and each path in `paths`
-    /// was reached in some case.
-    pub fn floors(&self, per: usize, share: f64, paths: &[&str]) -> Result<(), String> {
+    /// allowed it, at least `share` of all statements changed a row; each path in `paths` was
+    /// reached in `PATH_CASES` cases of a drawn shape, each in `mixed` in that many cases and in
+    /// one of a drawn shape, and each in `focused` in that many cases.
+    pub fn floors(
+        &self,
+        per: usize,
+        share: f64,
+        paths: &[&str],
+        mixed: &[&str],
+        focused: &[&str],
+    ) -> Result<(), String> {
         let mut wrong = Vec::new();
         for (kind, k) in &self.kinds {
             if k.possible > 0 && k.done * per < k.possible {
@@ -130,8 +163,22 @@ impl Tally {
             wrong.push(format!("{done} of {statements} statements changed a row"));
         }
         for path in paths {
-            if !self.reached.contains_key(path) {
-                wrong.push(format!("no case reached {path}"));
+            let n = self.reached_drawn.get(path).copied().unwrap_or(0);
+            if n < PATH_CASES {
+                wrong.push(format!(
+                    "{n} cases of a drawn shape reached {path}, fewer than {PATH_CASES}"
+                ));
+            }
+        }
+        for path in mixed.iter().chain(focused) {
+            let n = self.reached.get(path).copied().unwrap_or(0);
+            if n < PATH_CASES {
+                wrong.push(format!("{n} cases reached {path}, fewer than {PATH_CASES}"));
+            }
+        }
+        for path in mixed {
+            if self.reached_drawn.get(path).copied().unwrap_or(0) == 0 {
+                wrong.push(format!("no case of a drawn shape reached {path}"));
             }
         }
         if wrong.is_empty() {
@@ -144,7 +191,11 @@ impl Tally {
 
 impl fmt::Display for Tally {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "{} cases", self.cases)?;
+        writeln!(
+            f,
+            "{} cases, {} of the focused shape",
+            self.cases, self.focused_cases
+        )?;
         writeln!(
             f,
             "{:<14}{:>9}{:>7}{:>8}{:>6}{:>7}{:>6}{:>6}  refused by code",
@@ -165,6 +216,16 @@ impl fmt::Display for Tally {
                 k.refused
             )?;
         }
-        write!(f, "reached (cases): {:?}", self.reached)
+        writeln!(f, "reached (cases): {:?}", self.reached)?;
+        writeln!(
+            f,
+            "reached (cases of a drawn shape): {:?}",
+            self.reached_drawn
+        )?;
+        write!(
+            f,
+            "ledger: {} groups checked; rules applied: {:?}",
+            self.groups, self.exempted
+        )
     }
 }

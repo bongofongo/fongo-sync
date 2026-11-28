@@ -17,14 +17,17 @@ const BAD_NAMES: &[&str] = &["bad name", "9lives", "$deleted", "a-b", ""];
 pub const FOREIGN_KEYS_OFF_WITH_REFERENCES: bool = false;
 
 /// Where every column of a unique index refuses NULL, rows swapping values cannot be written one
-/// at a time and wait for the application: an accepted limit until stand-ins land.
+/// at a time and wait for the application
+/// (`rows_swapping_values_of_a_unique_column_refusing_null_arrive`).
 pub const UNIQUE_COLUMNS_REFUSING_NULL: bool = false;
 
 /// A reference that does not own its row and refuses NULL cannot follow its target away: the
-/// model shows NULL once the target is gone, so the row would wait forever.
+/// model shows NULL once the target is gone, so the row waits for ever
+/// (`a_reference_refusing_null_to_a_row_deleted_elsewhere_arrives`).
 pub const NOT_NULL_REFERENCES_THAT_DO_NOT_OWN: bool = false;
 
-/// Natural keys go through JSON text: a blob cannot, and a real may not read back as itself.
+/// Natural keys go through JSON text: a blob cannot (`blob_natural_keys_arrive_on_another_replica`),
+/// and a real may not read back as itself (`real_natural_keys_read_back_as_themselves`).
 pub const NATURAL_KEYS_REAL_OR_BLOB: bool = false;
 
 /// A local id stored as text or a real is not the integer the kernel and the harness look up.
@@ -36,14 +39,17 @@ pub fn reference_affinity_allowed(a: Affinity, strict: bool) -> bool {
     }
 }
 
-/// The harness takes an identity value sent below zero for a kernel stand-in
-/// (`support::bookkeeping`), so identity fields are drawn only zero or above.
+/// A limit of the harness, not of the kernel: `support::bookkeeping` takes an identity value
+/// sent below zero for a kernel stand-in, so identity fields are drawn only zero or above, and
+/// negative identity values go untested.
 pub const NEGATIVE_IDENTITY_VALUES: bool = false;
 
-/// `support::writes::Writes` owes no NULL cell of a new row, so it cannot account for the NULL
+/// A limit of the harness, not of the kernel. `support::writes::Writes` owes no NULL cell of a
+/// new row, so it cannot account for the NULL
 /// members of a set written together that a new row, merged away into an existing row of its
 /// identity, sends. Where a collection has sets, its identities are enforced by an index, so the
-/// application cannot make such a row; lifted once the stricter write oracle replaces `Writes`.
+/// application cannot make such a row. Untested: one replica's collect merging rows of a
+/// collection that has both an identity no index enforces and a set written together.
 pub const UNINDEXED_IDENTITY_WITH_SETS: bool = false;
 
 /// A row whose reference names its own group, as one does once an identity merges it with the
@@ -51,11 +57,19 @@ pub const UNINDEXED_IDENTITY_WITH_SETS: bool = false;
 /// identity (`a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_replica`).
 pub const SELF_REFERENCES_WITH_IDENTITIES: bool = false;
 
-/// `support::writes::Writes` takes a reference to a row remade at its id as naming only the
+/// A limit of the harness, not of the kernel. `support::writes::Writes` takes a reference to a
+/// row remade at its id as naming only the
 /// entities earlier rows at that id held, so when a collect merges the remade row away by an
 /// identity no index enforces, the correct send, naming the entity minted for it, is refused: a
-/// collection something refers to has its identities enforced by an index.
+/// collection something refers to has its identities enforced by an index. Untested: one
+/// replica's collect merging rows that other rows name.
 pub const UNINDEXED_IDENTITY_ON_REFERENCED: bool = false;
+
+/// SQLite compares an integer and a real as numbers, the model by `Value::total_cmp`: `0` and
+/// `-0.0` under one unique index clash in the table and are two entities in the model, and the
+/// second waits for ever (`identity_values_equal_as_numbers_arrive_on_another_replica`). A column
+/// under a unique index never draws both an integer and a real equal to it.
+pub const NUMERICALLY_EQUAL_UNIQUE_VALUES: bool = false;
 
 /// Unique constraints outside an identity and partial unique indexes clash across replicas, and
 /// only an application that settles clashes (the resolver, a later stage) lets them converge.
@@ -64,9 +78,17 @@ pub fn unique_outside_identity_allowed(replicas: usize) -> bool {
     replicas == 1
 }
 
-/// A `Max` column under a unique constraint outside an identity: NULL is the least value, so
-/// moving a clashing row aside by writing NULL is undone by the merge.
+/// A `Max` column under a unique constraint, or deciding whether a row is in a partial unique
+/// index: NULL is the least value, so moving a clashing row aside by writing NULL is undone by
+/// the merge, which can also bring a row back into the index, and the row then waits for ever
+/// (`a_row_moving_aside_under_a_unique_greatest_value_column_stays_aside`).
 pub const UNIQUE_ON_MAX: bool = false;
+
+/// A unique index over several fields, or a partial unique index, beside an identity: a merge of
+/// the identity's rows takes each field from the member that wrote it last, so the index can
+/// receive a combination no row held, which only an application's resolver settles, and the row
+/// then waits for ever (`a_merge_beside_a_unique_index_over_several_fields_waits`).
+pub const COMPOSITE_UNIQUE_BESIDE_IDENTITY: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Affinity {
@@ -220,6 +242,9 @@ pub fn pool(a: Affinity) -> Vec<Val> {
 pub struct Spec {
     pub collections: Vec<CollSpec>,
     pub foreign_keys: bool,
+    /// The focused shape: the old write check is off for it, so that an identity no index
+    /// enforces may be on a collection other rows refer to (see `UNINDEXED_IDENTITY_ON_REFERENCED`).
+    pub focused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -387,7 +412,7 @@ fn arb_field(bad: u32) -> impl Strategy<Value = FieldSpec> {
         arb_name("f", 10, bad),
         0..AFFINITIES.len(),
         prop_oneof![3 => Just(None), 1 => (0..5usize, any::<bool>()).prop_map(Some)],
-        prop::bool::weighted(0.2),
+        prop::bool::weighted(0.3),
         prop::bool::weighted(0.25),
         prop::bool::weighted(0.15),
         prop::collection::vec(0..24usize, 2..=4),
@@ -419,7 +444,10 @@ fn arb_collection(bad: u32) -> impl Strategy<Value = CollSpec> {
     );
     let features = (
         prop::collection::vec(
-            (prop::collection::vec(0..6usize, 0..=2), any::<bool>()),
+            (
+                prop::collection::vec(0..6usize, 0..=2),
+                prop::bool::weighted(1.0 / 3.0),
+            ),
             0..=2,
         ),
         prop::collection::vec(prop::collection::vec(0..6usize, 0..=3), 0..=2),
@@ -519,6 +547,7 @@ pub fn arb_raw() -> impl Strategy<Value = Spec> {
         .prop_map(|(collections, foreign_keys)| Spec {
             collections,
             foreign_keys,
+            focused: false,
         })
 }
 
@@ -533,16 +562,76 @@ pub fn arb_spec(profile: Profile) -> impl Strategy<Value = Spec> {
     (
         prop::collection::vec(arb_collection(0), 1..=4),
         prop::bool::weighted(0.85),
+        prop::bool::weighted(1.0 / 3.0),
     )
-        .prop_map(move |(collections, foreign_keys)| {
+        .prop_map(move |(collections, foreign_keys, focused)| {
+            let collections = if focused { focus(profile) } else { collections };
             repair(
                 Spec {
                     collections,
                     foreign_keys,
+                    focused,
                 },
                 profile,
             )
         })
+}
+
+/// A shape drawn in a third of cases, for the paths a spread of schemas reaches seldom: rows of
+/// one collection found to be one by an identity no index enforces, each with its own greatest
+/// value and greatest-value reference; rows of another whose set written together refuses NULL,
+/// naming rows of the first while they merge; and natural rows on two keys. Domains are given
+/// as pool positions, as drawn.
+fn focus(profile: Profile) -> Vec<CollSpec> {
+    let field = |name: &str, affinity, picks: &[i64], max, reference| FieldSpec {
+        name: name.into(),
+        affinity,
+        reference,
+        max,
+        not_null: false,
+        reports_conflicts: false,
+        domain: picks.iter().map(|p| Val::Int(*p)).collect(),
+        in_table: true,
+    };
+    let mut held = minted_collection("c0");
+    held.fields = vec![
+        field("f0", Affinity::Integer, &[0, 1], false, None),
+        field("f1", Affinity::Integer, &[0, 1, 3], true, None),
+        field("f2", Affinity::Text, &[1, 2], false, None),
+    ];
+    // A greatest-value reference, with several replicas only: a replica holding one collects
+    // whole, and one replica's stepped collects need the shape too. A first pick of 0 keeps it
+    // one (see `repair`).
+    if profile.replicas > 1 {
+        held.fields
+            .push(field("f3", Affinity::Integer, &[0], true, Some((1, false))));
+    }
+    held.identities = vec![IdSpec {
+        fields: vec![0],
+        unique_index: false,
+    }];
+    // A set written together whose fields refuse NULL, so that a write of part of it shows.
+    let set = |name: &str| FieldSpec {
+        not_null: true,
+        ..field(name, Affinity::Text, &[1, 2], false, None)
+    };
+    let mut naming = minted_collection("c1");
+    naming.fields = vec![
+        set("f1"),
+        set("f2"),
+        field("f0", Affinity::Integer, &[0], false, Some((0, false))),
+    ];
+    naming.together = vec![vec![0, 1]];
+    // A natural collection of two keys, whose rows are deleted and made again at one key.
+    let mut keyed = natural_collection("c2");
+    keyed.fields = vec![
+        FieldSpec {
+            not_null: true,
+            ..field("f0", Affinity::Text, &[1, 2], false, None)
+        },
+        field("f1", Affinity::Integer, &[0, 1], false, None),
+    ];
+    vec![held, naming, keyed]
 }
 
 fn dedup(list: Vec<usize>) -> Vec<usize> {
@@ -642,6 +731,14 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
             {
                 f.not_null = false;
             }
+            // A greatest-value reference has no builder: one reference in ten, as an application
+            // reaching for a `Field` literal is rarer than a greatest-value plain field.
+            if f.reference.is_some()
+                && f.max
+                && !matches!(f.domain.first(), Some(Val::Int(p)) if p % 3 == 0)
+            {
+                f.max = false;
+            }
             let pool = pool(f.affinity);
             let picks: Vec<usize> = f
                 .domain
@@ -712,7 +809,7 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
                     && fields[when].reference.is_none()
                     && !key.contains(&field)
                     && !c.identities.iter().any(|id| id.fields.contains(&field))
-                    && (UNIQUE_ON_MAX || !fields[field].max);
+                    && (UNIQUE_ON_MAX || !fields[field].max && !fields[when].max);
                 if !ok {
                     continue;
                 }
@@ -732,6 +829,10 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
             }
         }
         c.partial = partial;
+        if !COMPOSITE_UNIQUE_BESIDE_IDENTITY && !c.identities.is_empty() {
+            c.uniques.retain(|u| u.len() == 1);
+            c.partial.clear();
+        }
         c.checks = c
             .checks
             .iter()
@@ -766,6 +867,26 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
                         f.domain.push(Val::Int(0));
                     }
                 }
+            }
+        }
+        if !NUMERICALLY_EQUAL_UNIQUE_VALUES {
+            let unique: BTreeSet<usize> = c
+                .identities
+                .iter()
+                .flat_map(|id| id.fields.iter().copied())
+                .chain(c.uniques.iter().flatten().copied())
+                .chain(c.partial.iter().map(|p| p.field))
+                .collect();
+            for j in unique {
+                let d = &mut c.fields[j].domain;
+                let ints: Vec<i64> = d
+                    .iter()
+                    .filter_map(|v| match v {
+                        Val::Int(i) => Some(*i),
+                        _ => None,
+                    })
+                    .collect();
+                d.retain(|v| !matches!(v, Val::Real(r) if ints.iter().any(|i| *i as f64 == *r)));
             }
         }
         // Every unique index keeps a column that accepts NULL, so a row can give its value up.
@@ -812,7 +933,7 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
             c.identities.clear();
         }
     }
-    if !UNINDEXED_IDENTITY_ON_REFERENCED {
+    if !UNINDEXED_IDENTITY_ON_REFERENCED && !spec.focused {
         let referenced: BTreeSet<usize> = spec
             .collections
             .iter()
@@ -833,6 +954,40 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
                     c.fields[j].not_null = false;
                 }
             }
+        }
+    }
+    // Rows found to be one entity by an identity are where a greatest-value field is read
+    // across members: such a collection keeps one where it can.
+    for c in &mut spec.collections {
+        if c.identities.is_empty() || c.fields.iter().any(|f| f.max) {
+            continue;
+        }
+        let busy: BTreeSet<usize> = c
+            .identities
+            .iter()
+            .flat_map(|id| id.fields.iter().copied())
+            .chain(c.together.iter().flatten().copied())
+            .chain(c.uniques.iter().flatten().copied())
+            .chain(c.partial.iter().map(|p| p.field))
+            .chain(c.partial.iter().map(|p| p.when))
+            .chain(c.key_fields())
+            .collect();
+        match (0..c.fields.len()).find(|j| !busy.contains(j) && c.fields[*j].reference.is_none()) {
+            Some(j) => c.fields[j].max = true,
+            None => c.fields.push(FieldSpec {
+                name: "gm".into(),
+                affinity: if c.strict {
+                    Affinity::Integer
+                } else {
+                    Affinity::Numeric
+                },
+                reference: None,
+                max: true,
+                not_null: false,
+                reports_conflicts: false,
+                domain: vec![Val::Int(0), Val::Int(1), Val::Int(1 << 53)],
+                in_table: true,
+            }),
         }
     }
     if spec.has_references() && !FOREIGN_KEYS_OFF_WITH_REFERENCES {

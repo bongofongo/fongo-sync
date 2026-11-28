@@ -1,6 +1,7 @@
 //! Schemas, registries and writes drawn per case, for `generated.rs`.
 
 pub mod clock;
+pub mod ledger;
 pub mod ops;
 pub mod render;
 pub mod run;
@@ -36,7 +37,10 @@ pub fn runner(cases: u32) -> TestRunner {
         cases,
         rng_seed: RngSeed::Fixed(seed()),
         failure_persistence: None,
-        max_shrink_iters: 512,
+        max_shrink_iters: std::env::var("GEN_SHRINK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(512),
         ..Config::default()
     })
 }

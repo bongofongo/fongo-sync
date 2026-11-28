@@ -8,6 +8,7 @@ use fongo_sync_sqlite::core::Value;
 use proptest::prelude::*;
 use proptest::sample::select;
 use sqlx::SqliteConnection;
+use std::collections::BTreeSet;
 
 use super::render::q;
 use super::spec::{CollSpec, KeySpec, Spec};
@@ -44,9 +45,12 @@ pub enum WriteKind {
     DeleteMany,
     SelfRef,
     Dependent,
+    /// A row made with another row's identity values, and an edit of that other row, one after
+    /// the other in either order: writes whose order decides what their entity shows.
+    Join,
 }
 
-pub const KINDS: [WriteKind; 14] = [
+pub const KINDS: [WriteKind; 15] = [
     WriteKind::Insert,
     WriteKind::InsertMany,
     WriteKind::InsertSelect,
@@ -61,6 +65,7 @@ pub const KINDS: [WriteKind; 14] = [
     WriteKind::DeleteMany,
     WriteKind::SelfRef,
     WriteKind::Dependent,
+    WriteKind::Join,
 ];
 
 #[derive(Debug, Clone)]
@@ -86,7 +91,15 @@ pub enum Op {
 
 pub fn arb_write() -> impl Strategy<Value = Write> {
     (
-        select(KINDS.to_vec()),
+        // A join is drawn three times as often as another kind: only collections with an
+        // identity allow it.
+        select(
+            KINDS
+                .iter()
+                .copied()
+                .chain([WriteKind::Join; 2])
+                .collect::<Vec<_>>(),
+        ),
         0..4usize,
         0..64usize,
         0..64usize,
@@ -103,10 +116,16 @@ pub fn arb_write() -> impl Strategy<Value = Write> {
         })
 }
 
-fn arb_step() -> impl Strategy<Value = Option<usize>> {
+fn arb_step(replicas: usize) -> impl Strategy<Value = Option<usize>> {
+    // Several replicas collect in steps on half their pushes, one replica on a quarter.
+    let (whole, sizes) = if replicas > 1 {
+        (1, vec![1usize, 2, 3, COLLECT_ROWS])
+    } else {
+        (3, vec![1usize, 2, 3, COLLECT_ROWS])
+    };
     prop_oneof![
-        3 => Just(None),
-        1 => select(vec![1usize, 2, 3, COLLECT_ROWS]).prop_map(Some),
+        whole => Just(None),
+        1 => select(sizes).prop_map(Some),
     ]
 }
 
@@ -115,9 +134,14 @@ pub fn arb_op(replicas: usize) -> impl Strategy<Value = Op> {
     prop_oneof![
         14 => arb_write().prop_map(Op::Write),
         1 => prop::collection::vec(arb_write(), 2..=4).prop_map(Op::Txn),
-        3 => arb_step().prop_map(Op::Push),
+        3 => arb_step(replicas).prop_map(Op::Push),
         pulls => prop_oneof![Just(None), (1..20usize).prop_map(Some)].prop_map(Op::Pull),
     ]
+}
+
+/// How a replica installs: whole, or in steps of so many rows.
+pub fn arb_install() -> impl Strategy<Value = Option<usize>> {
+    prop_oneof![1 => Just(None), 2 => select(vec![1usize, 2, 3]).prop_map(Some)]
 }
 
 /// What running a write comes to.
@@ -165,8 +189,26 @@ pub fn allows(spec: &Spec, ci: usize, kind: WriteKind) -> bool {
         WriteKind::SelfRef => !self_refs(spec, ci).is_empty(),
         WriteKind::Dependent => !c.dependents.is_empty(),
         WriteKind::Replace => INSERT_OR_REPLACE,
+        // Beside a unique constraint outside the identity, the values a join merges can clash
+        // with another row's, which only an application's resolver settles.
+        WriteKind::Join => {
+            c.minted()
+                && !c.identities.is_empty()
+                && c.uniques.is_empty()
+                && c.partial.is_empty()
+                && !joined(c).is_empty()
+        }
         _ => true,
     }
+}
+
+/// Fields outside every identity a row made by a join and the edit beside it can both write.
+fn joined(c: &CollSpec) -> Vec<usize> {
+    non_key(c)
+        .into_iter()
+        .filter(|j| !c.identities.iter().any(|id| id.fields.contains(j)))
+        .filter(|&j| !c.fields[j].max && c.fields[j].reference.is_none())
+        .collect()
 }
 
 /// The kinds of write some collection of the spec allows.
@@ -381,6 +423,45 @@ pub async fn plan(
                   ORDER BY {keys} LIMIT 3 OFFSET {} % max(1, (SELECT count(*) FROM {table}))",
                 w.a
             ))
+        }
+        WriteKind::Join => {
+            let Some(key) = pick(conn, c, w.a).await? else {
+                return Ok(Plan::Skipped);
+            };
+            let identity: BTreeSet<usize> = c.identities[w.b % c.identities.len()]
+                .fields
+                .iter()
+                .copied()
+                .collect();
+            let (columns, mut values) = row_values(conn, spec, ci, &w.v, 0, None).await?;
+            for &j in &identity {
+                values[j] = format!(
+                    "(SELECT {} FROM {table} WHERE {})",
+                    q(&c.fields[j].name),
+                    where_key(c, &key)
+                );
+            }
+            // The two write one field with neighbouring values of its domain, which differ.
+            let fields = joined(c);
+            let f = fields[w.v[4] % fields.len()];
+            values[f] = value(conn, spec, ci, f, w.v[5], false, None).await?;
+            let made = format!(
+                "INSERT{or} INTO {table} ({}) VALUES ({})",
+                columns.join(", "),
+                values.join(", ")
+            );
+            let own = lit(&key[0]);
+            let edit = format!(
+                "UPDATE{or} {table} SET {} = {} WHERE {}",
+                q(&c.fields[f].name),
+                value(conn, spec, ci, f, w.v[5] + 1, false, Some(&own)).await?,
+                where_key(c, &key)
+            );
+            Ok(Plan::Statements(if w.v[3].is_multiple_of(4) {
+                vec![edit, made]
+            } else {
+                vec![made, edit]
+            }))
         }
         WriteKind::Update => {
             let Some(key) = pick(conn, c, w.a).await? else {
