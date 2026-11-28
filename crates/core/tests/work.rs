@@ -1674,7 +1674,6 @@ fn clashes_within(
 /// Siblings under the item's owner hold its owner but other names, so none can clash with it,
 /// and `clashes` reads none of them: `n` siblings, each named `1 + i`.
 #[test]
-#[ignore = "clashes decides every gid holding the first key field's value"]
 fn clashes_read_nothing_of_siblings_whose_other_key_fields_differ() {
     clashes_flat("i", |n| {
         let mut base = named_base(true);
@@ -1706,7 +1705,6 @@ fn clashes_read_nothing_of_holders_of_a_name_under_other_owners() {
 /// Deleted items show no row, so none can clash, and `clashes` reads none of them: `n` deleted
 /// items named 0.
 #[test]
-#[ignore = "clashes decides every gid holding the first key field's value"]
 fn clashes_read_nothing_of_deleted_holders() {
     clashes_flat("j", |n| {
         let mut base = named_base(false);
@@ -1722,7 +1720,6 @@ fn clashes_read_nothing_of_deleted_holders() {
 /// Gids kept in `d` that write a name in `j` show no row there, so none can clash, and `clashes`
 /// reads none of them: `n` such gids named 0.
 #[test]
-#[ignore = "clashes decides every gid holding the first key field's value"]
 fn clashes_read_nothing_of_holders_kept_elsewhere() {
     clashes_flat("j", |n| {
         let mut base = named_base(false);
@@ -1739,7 +1736,6 @@ fn clashes_read_nothing_of_holders_kept_elsewhere() {
 /// nothing more of the group is read than the item's own row read: the owner merged with `n`
 /// others, none of them owning anything else.
 #[test]
-#[ignore = "clashes decides every gid holding the first key field's value"]
 fn clashes_read_nothing_more_of_a_merged_owner_group_than_the_row_did() {
     clashes_flat("i", |n| {
         let mut base = named_base(true);
@@ -1750,6 +1746,91 @@ fn clashes_read_nothing_more_of_a_merged_owner_group_than_the_row_did() {
         }
         base
     });
+}
+
+/// A source that also names `extra` among the holders of any field, as `Source::holders`
+/// allows, counting its answers.
+struct Loose<'a> {
+    inner: Counting<'a>,
+    extra: Vec<Gid>,
+}
+
+impl Source for Loose<'_> {
+    fn claims(&self, gid: Gid) -> Vec<fongo_sync_core::source::Claim> {
+        self.inner.claims(gid)
+    }
+
+    fn entries(&self, collection: &str, gid: Gid) -> Vec<fongo_sync_core::source::Entry> {
+        self.inner.entries(collection, gid)
+    }
+
+    fn aliases(&self, gid: Gid) -> Vec<fongo_sync_core::source::Alias> {
+        self.inner.aliases(gid)
+    }
+
+    fn holding(&self, collection: &str, fields: &[(&str, &Value)]) -> Vec<Gid> {
+        self.inner.holding(collection, fields)
+    }
+
+    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>) {
+        let (i, mut gids) = self.inner.holders(collection, fields);
+        gids.extend(&self.extra);
+        (i, gids)
+    }
+
+    fn gids(&self) -> Vec<Gid> {
+        self.inner.gids()
+    }
+}
+
+/// A source may name gids that do not qualify, and `clashes` decides the group of none of them:
+/// one live in `j` holding another name, merged with `n` others; one kept in `d` with `n`
+/// entries there; and one deleted in `j` holding the item's name, merged with `n` live gids
+/// holding another.
+#[test]
+fn clashes_decide_no_group_of_a_gid_named_though_it_does_not_qualify() {
+    let schema = named_items();
+    let (other, elsewhere, deleted) = (wide(3), wide(4), wide(5));
+    let works: Vec<usize> = [1, 100, 1_000, 5_000]
+        .into_iter()
+        .map(|n| {
+            let mut base = named_base(false);
+            base.push(change("j", other, "name", Value::Int(1), 1, 0));
+            base.push(change("d", elsewhere, "p", Value::Int(0), 0, 0));
+            base.push(change("j", elsewhere, "name", Value::Int(0), 1, 0));
+            base.push(change("j", deleted, "name", Value::Int(0), 1, 0));
+            base.push(change("j", deleted, DELETED, Value::Int(1), 2, 0));
+            for k in 0..n {
+                let (y, z) = (wide(100 + k), wide(100_000 + k));
+                base.push(change("j", y, "name", Value::Int(1), 1, k));
+                base.push(change("j", y, ALIAS, Value::Ref(other), 1, k));
+                base.push(change(
+                    "d",
+                    elsewhere,
+                    &format!("f{k}"),
+                    Value::Int(0),
+                    1,
+                    k,
+                ));
+                base.push(change("j", z, "name", Value::Int(2), 3, k));
+                base.push(change("j", z, ALIAS, Value::Ref(deleted), 1, k));
+            }
+            let ev = Evaluator::new(&schema).unwrap();
+            let kept = store(&schema, &base);
+            let loose = Loose {
+                inner: Counting::new(&kept),
+                extra: vec![other, elsewhere, deleted],
+            };
+            let mut session = ev.session(&loose);
+            let t = session.target("j", wide(2)).unwrap();
+            work::take();
+            let asked = loose.inner.work.get();
+            let found = clashes(&mut session, &t).unwrap();
+            assert!(found.is_empty(), "{found:?}");
+            loose.inner.work.get() - asked + work::take()
+        })
+        .collect();
+    assert!(works.iter().all(|&w| w > 0 && w == works[0]), "{works:?}");
 }
 
 /// Live items holding the item's key do clash, and each is decided: `n` items named 0.
@@ -1766,4 +1847,25 @@ fn clashes_decide_every_live_group_sharing_the_key_within_n_log_n_of_them() {
         },
         |n| n as usize,
     );
+}
+
+/// A gid that passes the cheap checks is asked where it is kept once, by the check, and not
+/// again when its group is decided: `n` items named 0, every one a candidate.
+#[test]
+fn clashes_ask_each_candidate_for_its_claims_once() {
+    for n in [100, 1_000] {
+        let mut base = named_base(false);
+        for k in 0..n {
+            base.push(change("j", wide(100 + k), "name", Value::Int(0), 1, k));
+        }
+        let schema = named_items();
+        let ev = Evaluator::new(&schema).unwrap();
+        let kept = store(&schema, &base);
+        let counting = Counting::new(&kept);
+        let mut session = ev.session(&counting);
+        let t = session.target("j", wide(2)).unwrap();
+        counting.claims.set(0);
+        assert_eq!(clashes(&mut session, &t).unwrap().len(), n as usize);
+        assert_eq!(counting.claims.get(), n as usize);
+    }
 }

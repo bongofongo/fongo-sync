@@ -719,6 +719,7 @@ impl Source for Facts<'_> {
 mod tests {
     use std::ffi::CString;
     use std::ptr::{self, NonNull};
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     use fongo_sync_core::model::{ALIAS, Collection};
     use fongo_sync_core::source::{Store, admit};
@@ -781,17 +782,112 @@ mod tests {
     }
 
     fn open() -> Db {
+        open_counting().0
+    }
+
+    unsafe extern "C" fn traced(
+        _: std::ffi::c_uint,
+        ctx: *mut std::ffi::c_void,
+        _: *mut std::ffi::c_void,
+        _: *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        // SAFETY: `ctx` is the counter `open_counting` leaked for the life of the connection.
+        let started = unsafe { &*ctx.cast::<AtomicU64>() };
+        started.fetch_add(1, AtomicOrdering::Relaxed);
+        0
+    }
+
+    /// A database with the kernel's tables, and a count of the statements started on it.
+    fn open_counting() -> (Db, &'static AtomicU64) {
         let mut raw = ptr::null_mut();
         let name = CString::new(":memory:").unwrap();
         // SAFETY: a fresh in-memory connection, used by this test alone; it is never closed.
         let status = unsafe { ffi::sqlite3_open(name.as_ptr(), &mut raw) };
+        assert_eq!(status, ffi::SQLITE_OK);
+        let started: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        // SAFETY: the counter is leaked, so it outlives the connection.
+        let status = unsafe {
+            ffi::sqlite3_trace_v2(
+                raw,
+                ffi::SQLITE_TRACE_STMT as std::ffi::c_uint,
+                Some(traced),
+                ptr::from_ref(started).cast_mut().cast(),
+            )
+        };
         assert_eq!(status, ffi::SQLITE_OK);
         // SAFETY: as above.
         let db = unsafe { Db::new(NonNull::new(raw).unwrap()) };
         for sql in TABLES {
             db.exec(sql, &[]).unwrap();
         }
-        db
+        (db, started)
+    }
+
+    fn keep_all(schema: &Schema, facts: &Facts<'_>, changes: &[Change]) {
+        for c in changes {
+            facts.keep(&admit(schema, c).unwrap()).unwrap();
+        }
+    }
+
+    fn at(gid: Gid, field: &str, value: Value) -> Change {
+        Change {
+            collection: "a".into(),
+            gid,
+            field: field.into(),
+            value,
+            clock: Hlc {
+                wall_ms: 1,
+                counter: 0,
+                node: Gid([0; 16]),
+            },
+        }
+    }
+
+    fn numbered(k: u32) -> Gid {
+        let mut bytes = [3; 16];
+        bytes[12..].copy_from_slice(&k.to_be_bytes());
+        Gid(bytes)
+    }
+
+    /// A field asked about with as many values as a count's bound counts as reaching it without
+    /// a question about each: a reference that may name any of 2,000 gids, none of which any gid
+    /// holds, beside a field one gid holds.
+    #[test]
+    fn holders_ask_nothing_about_each_value_of_a_long_list() {
+        let schema = schema();
+        let (db, started) = open_counting();
+        let facts = Facts { db: &db };
+        let g = Gid([10; 16]);
+        keep_all(&schema, &facts, &[at(g, "p", Value::Int(1))]);
+        let members: Vec<Value> = (0..2_000).map(|k| Value::Ref(numbered(k))).collect();
+        let one = [Value::Int(1)];
+        let before = started.load(AtomicOrdering::Relaxed);
+        let found = facts.holders("a", &[("r", &members), ("p", &one)]);
+        let asked = started.load(AtomicOrdering::Relaxed) - before;
+        assert!(asked <= 4, "{asked} statements");
+        assert_eq!(found, (1, vec![g]));
+        db.check().unwrap();
+    }
+
+    /// Fields that both reach the upper bound tie, and the first is taken however many more
+    /// hold the later one: 300 gids hold the first field's value and 5,000 the second's.
+    #[test]
+    fn holders_take_the_first_of_fields_past_the_bound() {
+        let schema = schema();
+        let db = open();
+        let facts = Facts { db: &db };
+        let mut changes = Vec::new();
+        for k in 0..5_000 {
+            if k < 300 {
+                changes.push(at(numbered(k), "p", Value::Int(1)));
+            }
+            changes.push(at(numbered(k), "r", Value::Int(2)));
+        }
+        keep_all(&schema, &facts, &changes);
+        let (one, two) = ([Value::Int(1)], [Value::Int(2)]);
+        let (i, found) = facts.holders("a", &[("p", &one), ("r", &two)]);
+        assert_eq!((i, found.len()), (0, 300));
+        db.check().unwrap();
     }
 
     /// A gid claimed in two collections at one clock is kept in the one whose name is smaller,

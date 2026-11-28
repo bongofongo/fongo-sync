@@ -418,12 +418,43 @@ const CHAPTERS: [&str; 4] = [
 /// Siblings under one owner differ in the rest of their identity key, so none clashes with
 /// another, and inserting them at once costs in proportion to their number.
 #[tokio::test]
-#[ignore = "clashes decides every gid holding the first key field's value"]
 async fn chapters_of_one_book_cost_in_proportion_to_their_number() {
     let small = chapters_costs(250).await;
     let large = chapters_costs(1_000).await;
     for ((what, s), l) in CHAPTERS.iter().zip(&small).zip(&large) {
         near_linear(what, 4, &s.0, &l.0);
+    }
+}
+
+/// How SQLite answers the statements an edit to one chapter runs, in a library of 20,000 books
+/// with a chapter each and 5,000 chapters of one book, printed: `make bench`.
+#[tokio::test]
+#[ignore = "a benchmark: make bench"]
+async fn chapters_query_plans() {
+    let replica = Replica::new(chapters_registry());
+    let mut a = chapters_database(&replica).await;
+    for sql in [
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 20000)
+         INSERT INTO books (id, title) SELECT x, 'title ' || x FROM n",
+        "INSERT INTO chapters (book_id, name) SELECT id, 'chapter 1' FROM books",
+        "WITH RECURSIVE n(x) AS (SELECT 2 UNION ALL SELECT x + 1 FROM n WHERE x < 5000)
+         INSERT INTO chapters (book_id, name) SELECT 1, 'chapter ' || x FROM n",
+    ] {
+        run(&mut a, sql).await;
+    }
+    replica.collect(&mut a).await.unwrap();
+    let statements = Statements::watch(&mut a).await;
+    run(&mut a, "UPDATE chapters SET name = 'prelude' WHERE id = 3").await;
+    replica.collect(&mut a).await.unwrap();
+    println!("{} statements", statements.count());
+    for text in statements.texts() {
+        if !text.contains("fongo_shadow") || text.starts_with("--") {
+            continue;
+        }
+        println!("{}", text.split_whitespace().collect::<Vec<_>>().join(" "));
+        for row in support::rows(&mut a, &format!("EXPLAIN QUERY PLAN {text}"), &[]).await {
+            println!("    {:?}", row[3]);
+        }
     }
 }
 
@@ -519,7 +550,6 @@ async fn pair_edit_cost(n: u32, collection: &str, common: &str, deleted: bool) -
 /// elsewhere, costs an edit to the pair nothing more as they grow, whether it is the key's first
 /// field or its second.
 #[tokio::test]
-#[ignore = "clashes decides every gid holding the first key field's value"]
 async fn an_edit_costs_the_same_however_many_unqualified_gids_hold_one_key_field() {
     for common in ["a", "b"] {
         for deleted in [true, false] {
@@ -539,6 +569,24 @@ async fn an_edit_costs_the_same_however_many_unqualified_gids_hold_one_key_field
                 large.busiest
             );
         }
+    }
+}
+
+/// Where the key is one field, every gid holding its value is an index row that the question
+/// for the holders reads, though deleted or kept elsewhere: SQLite's work grows with them, in
+/// the same few statements. Skipping them in the index would take a column of the facts saying
+/// whether each gid is kept in the collection and not deleted there.
+#[tokio::test]
+async fn a_one_field_key_reads_every_holder_of_its_value_in_the_same_statements() {
+    for deleted in [true, false] {
+        let small = pair_edit_cost(200, "singles", "a", deleted).await;
+        let large = pair_edit_cost(4_000, "singles", "a", deleted).await;
+        eprintln!(
+            "deleted {deleted}: {} statements, work {}; then {} and {}",
+            small.statements, small.work, large.statements, large.work
+        );
+        assert_eq!(large.statements, small.statements);
+        near_linear("an edit", 20, &small, &large);
     }
 }
 

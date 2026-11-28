@@ -783,6 +783,8 @@ pub fn arb_random_case(len: usize) -> impl Strategy<Value = (Schema, Vec<Change>
 pub struct Counting<'a> {
     pub inner: &'a fongo_sync_core::source::Store,
     pub work: std::cell::Cell<usize>,
+    /// How many times the source was asked for a gid's claims.
+    pub claims: std::cell::Cell<usize>,
 }
 
 impl<'a> Counting<'a> {
@@ -790,6 +792,7 @@ impl<'a> Counting<'a> {
         Counting {
             inner,
             work: std::cell::Cell::new(0),
+            claims: std::cell::Cell::new(0),
         }
     }
 
@@ -801,6 +804,7 @@ impl<'a> Counting<'a> {
 
 impl fongo_sync_core::source::Source for Counting<'_> {
     fn claims(&self, gid: Gid) -> Vec<fongo_sync_core::source::Claim> {
+        self.claims.set(self.claims.get() + 1);
         self.count(self.inner.claims(gid))
     }
 

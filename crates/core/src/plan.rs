@@ -281,9 +281,138 @@ pub fn write(target: Option<&Row>, image: Option<&Row>) -> RowAction {
 /// `target`'s, non-NULL, on every field of one of its identity keys. An adapter that finds any
 /// emits an alias joining them. Uses the same groups, liveness and rows as [`Session::target`].
 ///
-/// Cost: one `holding` question per member of the group a reference in the key's first field
-/// names (one question if that field is plain), and one target per gid found.
+/// A group shows each field's value from one of its live members, not necessarily the same one
+/// for every field, so every group that agrees has a live member, kept in the collection, that
+/// holds the value of whichever key field is asked about: one in the group a reference names,
+/// for a reference. For each key, the source names the holders of the key field it finds
+/// fewest of ([`Source::holders`]), and only a gid kept in the collection, not deleted, and
+/// holding that value has its group decided.
+///
+/// Cost: for each key, the members of every group a reference in it names, one `holders`
+/// question, and for each gid it answers with, its claims and entries; then one target for
+/// each of those holding the value. Where one of those targets is undetermined, the answer is
+/// found as if the first key field had been chosen, and then deciding every gid that holds its
+/// value is owed.
 pub fn clashes<S: Source>(
+    session: &mut Session<'_, S>,
+    target: &Target,
+) -> Result<BTreeSet<Gid>, Undetermined> {
+    // A gid the chosen field names may be one the first field never names, and its group
+    // undetermined; asking about the first field then answers wherever that always did.
+    match narrowed(session, target) {
+        Ok(found) => Ok(found),
+        Err(Undetermined) => by_first_field(session, target),
+    }
+}
+
+/// The values of each field of `key` that a holder may keep for a row showing `values`: the
+/// value itself, or every member of the group a reference names.
+fn held_values<S: Source>(
+    session: &mut Session<'_, S>,
+    coll: &Collection,
+    key: &[String],
+    values: &[&Value],
+) -> Result<Vec<Vec<Value>>, Undetermined> {
+    let mut lists = Vec::with_capacity(key.len());
+    for (f, v) in key.iter().zip(values) {
+        let kind = &coll
+            .fields
+            .iter()
+            .find(|d| &d.name == f)
+            .expect("checked schema")
+            .kind;
+        lists.push(match (kind, v) {
+            (FieldKind::Reference(t) | FieldKind::Owner(t), Value::Ref(c)) => session
+                .members(t, *c)?
+                .into_iter()
+                .map(Value::Ref)
+                .collect(),
+            (_, v) => vec![(*v).clone()],
+        });
+    }
+    Ok(lists)
+}
+
+/// The values of `key` in `row`, unless one is NULL.
+fn key_values<'r>(row: &'r Row, key: &[String]) -> Option<Vec<&'r Value>> {
+    let values: Vec<&Value> = key
+        .iter()
+        .map(|f| row.get(f).unwrap_or(&Value::Null))
+        .collect();
+    (!values.contains(&&Value::Null)).then_some(values)
+}
+
+/// Whether the target of `gid` is another group whose row agrees with `values` on `key`.
+fn agrees<S: Source>(
+    session: &mut Session<'_, S>,
+    coll: &Collection,
+    key: &[String],
+    values: &[&Value],
+    target: &Target,
+    gid: Gid,
+) -> Result<Option<Gid>, Undetermined> {
+    let other = session.shared(&coll.name, gid)?;
+    let Some(other_row) = &other.row else {
+        return Ok(None);
+    };
+    let agree = key
+        .iter()
+        .zip(values)
+        .all(|(f, v)| other_row.get(f).is_some_and(|o| same(o, v)));
+    Ok((agree && other.canonical != target.canonical).then_some(other.canonical))
+}
+
+fn narrowed<S: Source>(
+    session: &mut Session<'_, S>,
+    target: &Target,
+) -> Result<BTreeSet<Gid>, Undetermined> {
+    let mut found = BTreeSet::new();
+    let schema = session.schema;
+    let (Some(home), Some(row)) = (
+        schema
+            .collections
+            .iter()
+            .position(|c| c.name == target.collection),
+        &target.row,
+    ) else {
+        return Ok(found);
+    };
+    let coll = &schema.collections[home];
+    for key in &coll.identity_keys {
+        let Some(values) = key_values(row, key) else {
+            continue;
+        };
+        let lists = held_values(session, coll, key, &values)?;
+        let asked: Vec<(&str, &[Value])> = key
+            .iter()
+            .map(String::as_str)
+            .zip(lists.iter().map(Vec::as_slice))
+            .collect();
+        let (i, gids) = session.source.holders(&coll.name, &asked);
+        let Some(held) = lists.get(i) else {
+            continue;
+        };
+        let held: BTreeSet<Total> = held.iter().cloned().map(Total).collect();
+        for g in gids {
+            if session.kept_in(g) != Some(home)
+                || matches!(
+                    session.kept_value(g, &coll.name, DELETED)?,
+                    Some(Value::Int(1))
+                )
+                || !session
+                    .kept_value(g, &coll.name, &key[i])?
+                    .is_some_and(|v| held.contains(&Total(v)))
+            {
+                continue;
+            }
+            found.extend(agrees(session, coll, key, &values, target, g)?);
+        }
+    }
+    Ok(found)
+}
+
+/// Every gid holding the value of each key's first field is decided.
+fn by_first_field<S: Source>(
     session: &mut Session<'_, S>,
     target: &Target,
 ) -> Result<BTreeSet<Gid>, Undetermined> {
@@ -293,13 +422,9 @@ pub fn clashes<S: Source>(
         return Ok(found);
     };
     for key in &coll.identity_keys {
-        let values: Vec<&Value> = key
-            .iter()
-            .map(|f| row.get(f).unwrap_or(&Value::Null))
-            .collect();
-        if values.contains(&&Value::Null) {
+        let Some(values) = key_values(row, key) else {
             continue;
-        }
+        };
         let first = &key[0];
         let kind = &coll
             .fields
@@ -321,17 +446,7 @@ pub fn clashes<S: Source>(
             candidates.extend(session.source.holding(&coll.name, &[(first, v)]));
         }
         for c in candidates {
-            let other = session.target(&coll.name, c)?;
-            let Some(other_row) = &other.row else {
-                continue;
-            };
-            let agree = key
-                .iter()
-                .zip(&values)
-                .all(|(f, v)| other_row.get(f).is_some_and(|o| same(o, v)));
-            if agree && other.canonical != target.canonical {
-                found.insert(other.canonical);
-            }
+            found.extend(agrees(session, coll, key, &values, target, c)?);
         }
     }
     Ok(found)
