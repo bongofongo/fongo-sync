@@ -342,6 +342,55 @@ proptest! {
         prop_assert_eq!(found, expected);
     }
 
+    /// `Store::holders` answers with exactly the gids that qualify for the field it chooses, by
+    /// its definition read from the store's other answers, and chooses the field with fewest.
+    #[test]
+    fn a_store_names_the_holders_of_the_field_fewest_hold(
+        (schema, changes) in arb_case(0..60),
+        picks in proptest::collection::vec((any::<usize>(), any::<usize>(), 1..4usize), 1..4),
+        which in any::<usize>(),
+    ) {
+        let store = store(&schema, &changes);
+        let coll = &schema.collections[which % schema.collections.len()];
+        let mut values: Vec<Value> = changes.iter().map(|c| c.value.clone()).collect();
+        values.push(Value::Int(1));
+        let fields: Vec<(&str, Vec<Value>)> = picks
+            .iter()
+            .map(|(f, v, n)| {
+                let field = coll.fields[f % coll.fields.len()].name.as_str();
+                let field = if f % 5 == 4 { fongo_sync_core::DELETED } else { field };
+                (field, (0..*n).map(|k| values[(v + k) % values.len()].clone()).collect())
+            })
+            .collect();
+        let asked: Vec<(&str, &[Value])> =
+            fields.iter().map(|(f, v)| (*f, v.as_slice())).collect();
+        let qualifying = |(field, values): &(&str, Vec<Value>)| -> BTreeSet<Gid> {
+            store
+                .gids()
+                .into_iter()
+                .filter(|&g| {
+                    let home = store
+                        .claims(g)
+                        .into_iter()
+                        .min_by(|a, b| a.first.cmp(&b.first).then(a.collection.cmp(&b.collection)));
+                    let entries = store.entries(&coll.name, g);
+                    home.is_some_and(|h| h.collection == coll.name)
+                        && !entries.iter().any(|e| {
+                            e.field == fongo_sync_core::DELETED && e.value == Value::Int(1)
+                        })
+                        && entries
+                            .iter()
+                            .any(|e| e.field == *field && values.iter().any(|v| same(v, &e.value)))
+                })
+                .collect()
+        };
+        let all: Vec<BTreeSet<Gid>> = fields.iter().map(qualifying).collect();
+        let (i, gids) = store.holders(&coll.name, &asked);
+        prop_assert_eq!(gids.into_iter().collect::<BTreeSet<_>>(), all[i].clone());
+        let fewest = all.iter().map(BTreeSet::len).min().unwrap();
+        prop_assert_eq!(all[i].len(), fewest);
+        prop_assert!(all[..i].iter().all(|s| s.len() > fewest));
+    }
 }
 
 // --- Ordering --------------------------------------------------------------------------------

@@ -684,11 +684,268 @@ impl Source for Facts<'_> {
         found.into_iter().collect()
     }
 
+    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>) {
+        // The holders, kept in the collection and not deleted there, of a value.
+        const HOLDERS: &str = "SELECT DISTINCT s.gid FROM fongo_shadow s INDEXED BY fongo_shadow_value
+              JOIN fongo_claims h ON h.gid = s.gid AND h.collection = ?1
+             WHERE s.collection = ?1 AND s.field = ?2 AND s.value IS ?3 AND s.is_ref = ?4
+               AND NOT EXISTS (SELECT 1 FROM fongo_claims o
+                                WHERE o.gid = s.gid
+                                  AND (o.first < h.first OR (o.first = h.first AND o.collection < h.collection)))
+               AND NOT EXISTS (SELECT 1 FROM fongo_shadow d INDEXED BY fongo_shadow_entity
+                                WHERE d.collection = ?1 AND d.gid = s.gid AND d.field = '$deleted'
+                                  AND d.value = 1 AND d.is_ref = 0)";
+        // The field with the fewest entries holding its values, as far as counts of index rows
+        // bounded by 8, then 256, tell, ties to the first: a count reads no more rows than its
+        // bound, whether they qualify or not, and a field with as many values as the bound
+        // counts as reaching it without being asked about.
+        let entries = |field: &str, value: &Value, limit: usize| {
+            let (value, kind) = stored(value);
+            self.db
+                .answer(
+                    "SELECT count(*) FROM (SELECT 1 FROM fongo_shadow INDEXED BY fongo_shadow_value
+                      WHERE collection = ?1 AND field = ?2 AND value IS ?3 AND is_ref = ?4
+                      LIMIT ?5)",
+                    &[
+                        Value::Text(collection.into()),
+                        Value::Text(field.into()),
+                        value,
+                        kind,
+                        Value::Int(limit as i64),
+                    ],
+                )
+                .first()
+                .and_then(|r| match r[0] {
+                    Value::Int(n) => usize::try_from(n).ok(),
+                    _ => None,
+                })
+                .unwrap_or(limit)
+        };
+        let mut chosen = 0;
+        if fields.len() > 1 {
+            for limit in [8, 256] {
+                let mut fewest = usize::MAX;
+                for (i, (field, values)) in fields.iter().enumerate() {
+                    let mut n = if values.len() >= limit { limit } else { 0 };
+                    for value in *values {
+                        if n >= limit {
+                            break;
+                        }
+                        n += entries(field, value, limit - n);
+                    }
+                    if n < fewest {
+                        (chosen, fewest) = (i, n);
+                    }
+                }
+                if fewest < limit {
+                    break;
+                }
+            }
+        }
+        let Some((field, values)) = fields.get(chosen) else {
+            return (chosen, Vec::new());
+        };
+        let found: BTreeSet<Gid> = values
+            .iter()
+            .flat_map(|value| {
+                let (value, kind) = stored(value);
+                self.db.answer(
+                    HOLDERS,
+                    &[
+                        Value::Text(collection.into()),
+                        Value::Text((*field).into()),
+                        value,
+                        kind,
+                    ],
+                )
+            })
+            .filter_map(|r| as_gid(&r[0]).ok())
+            .collect();
+        (chosen, found.into_iter().collect())
+    }
+
     fn gids(&self) -> Vec<Gid> {
         self.db
             .answer("SELECT DISTINCT gid FROM fongo_claims ORDER BY gid", &[])
             .iter()
             .filter_map(|r| as_gid(&r[0]).ok())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+    use std::ptr::{self, NonNull};
+
+    use fongo_sync_core::model::{ALIAS, Collection};
+    use fongo_sync_core::source::{Store, admit};
+    use fongo_sync_core::{Change, DELETED, Strategy};
+    use libsqlite3_sys as ffi;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn schema() -> Schema {
+        Schema::new(vec![
+            Collection::minted("a")
+                .plain("p", Strategy::Lww)
+                .reference("r", "a")
+                .owner("o", "b"),
+            Collection::minted("b").plain("p", Strategy::Lww),
+            Collection::natural("n", &["p"]).plain("p", Strategy::Lww),
+        ])
+    }
+
+    const FIELDS: [&str; 8] = ["p", "r", "o", "p", "r", DELETED, "u", ALIAS];
+
+    fn value(n: u8) -> Value {
+        const TWO_53: i64 = 1 << 53;
+        match n % 14 {
+            0 => Value::Int(0),
+            1 => Value::Int(1),
+            2 => Value::Real(1.0),
+            3 => Value::Real(0.0),
+            4 => Value::Real(-0.0),
+            5 => Value::Real(f64::NAN),
+            6 => Value::Real(-f64::NAN),
+            7 => Value::Null,
+            8 => Value::Text("1".into()),
+            9 => Value::Blob(vec![1]),
+            10 => Value::Int(TWO_53 + 1),
+            11 => Value::Real(TWO_53 as f64),
+            _ => Value::Ref(Gid([10 + n / 14 % 4; 16])),
+        }
+    }
+
+    fn change((c, g, f, v, wall, node): (u8, u8, u8, u8, u8, u8)) -> Change {
+        let field = FIELDS[usize::from(f) % FIELDS.len()];
+        let value = match field {
+            DELETED => Value::Int(i64::from(v % 4 == 0)),
+            ALIAS => Value::Ref(Gid([10 + v % 4; 16])),
+            _ => value(v),
+        };
+        Change {
+            collection: ["a", "a", "b", "n"][usize::from(c % 4)].into(),
+            gid: Gid([10 + g % 4; 16]),
+            field: field.into(),
+            value,
+            clock: Hlc {
+                wall_ms: u64::from(wall % 4),
+                counter: 0,
+                node: Gid([node % 2; 16]),
+            },
+        }
+    }
+
+    fn open() -> Db {
+        let mut raw = ptr::null_mut();
+        let name = CString::new(":memory:").unwrap();
+        // SAFETY: a fresh in-memory connection, used by this test alone; it is never closed.
+        let status = unsafe { ffi::sqlite3_open(name.as_ptr(), &mut raw) };
+        assert_eq!(status, ffi::SQLITE_OK);
+        // SAFETY: as above.
+        let db = unsafe { Db::new(NonNull::new(raw).unwrap()) };
+        for sql in TABLES {
+            db.exec(sql, &[]).unwrap();
+        }
+        db
+    }
+
+    /// A gid claimed in two collections at one clock is kept in the one whose name is smaller,
+    /// and only there is it a holder.
+    #[test]
+    fn a_gid_claimed_in_two_collections_at_one_clock_holds_only_where_it_is_kept() {
+        let schema = schema();
+        let db = open();
+        let facts = Facts { db: &db };
+        let g = Gid([10; 16]);
+        for collection in ["b", "a"] {
+            let c = Change {
+                collection: collection.into(),
+                gid: g,
+                field: "p".into(),
+                value: Value::Int(1),
+                clock: Hlc {
+                    wall_ms: 1,
+                    counter: 0,
+                    node: Gid([0; 16]),
+                },
+            };
+            facts.keep(&admit(&schema, &c).unwrap()).unwrap();
+        }
+        let one = [Value::Int(1)];
+        assert_eq!(facts.holders("a", &[("p", &one)]), (0, vec![g]));
+        assert_eq!(facts.holders("b", &[("p", &one)]), (0, vec![]));
+        db.check().unwrap();
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 1024,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(29),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// The adapter's `holders` names every gid the in-memory store names for the field the
+        /// adapter chose, and nothing more once filtered as the definition says, choosing the
+        /// same field every time it is asked.
+        #[test]
+        fn holders_name_every_gid_the_store_names_for_the_chosen_field(
+            raw in proptest::collection::vec(any::<(u8, u8, u8, u8, u8, u8)>(), 0..120),
+            asked in proptest::collection::vec((0..4u8, any::<u8>(), 1..4u8), 1..4),
+            collection in 0..4usize,
+        ) {
+            let schema = schema();
+            let db = open();
+            let facts = Facts { db: &db };
+            let mut store = Store::default();
+            for c in raw.into_iter().map(change) {
+                if let Some(fact) = admit(&schema, &c) {
+                    facts.keep(&fact).unwrap();
+                    store.keep(&fact);
+                }
+            }
+            let collection = ["a", "a", "b", "n"][collection];
+            let fields: Vec<(&str, Vec<Value>)> = asked
+                .iter()
+                .map(|&(f, v, n)| {
+                    let values = (0..n).map(|k| value(v.wrapping_add(k * 2))).collect();
+                    (["p", "r", "o", DELETED][usize::from(f)], values)
+                })
+                .collect();
+            let fields: Vec<(&str, &[Value])> =
+                fields.iter().map(|(f, v)| (*f, v.as_slice())).collect();
+            let mut questions = vec![fields.clone()];
+            questions.extend(fields.iter().map(|f| vec![*f]));
+            for fields in &questions {
+                let (i, found) = facts.holders(collection, fields);
+                db.check().unwrap();
+                prop_assert_eq!(facts.holders(collection, fields), (i, found.clone()));
+                let found: BTreeSet<Gid> = found.into_iter().collect();
+                let reference: BTreeSet<Gid> =
+                    store.holders(collection, &fields[i..=i]).1.into_iter().collect();
+                prop_assert!(reference.is_subset(&found), "{:?} of {:?}", reference, found);
+                let (field, values) = fields[i];
+                let qualifies = |g: Gid| {
+                    let home = store.claims(g).into_iter().min_by(|a, b| {
+                        a.first.cmp(&b.first).then(a.collection.cmp(&b.collection))
+                    });
+                    let entries = store.entries(collection, g);
+                    home.is_some_and(|h| h.collection == collection)
+                        && !entries
+                            .iter()
+                            .any(|e| e.field == DELETED && e.value == Value::Int(1))
+                        && entries.iter().any(|e| {
+                            e.field == field
+                                && values.iter().any(|v| v.total_cmp(&e.value) == Ordering::Equal)
+                        })
+                };
+                let qualifying: BTreeSet<Gid> =
+                    found.iter().copied().filter(|&g| qualifies(g)).collect();
+                prop_assert_eq!(qualifying, reference);
+            }
+        }
     }
 }
