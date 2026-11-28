@@ -447,6 +447,229 @@ async fn a_group_costs_in_proportion_to_its_members() {
     }
 }
 
+/// Books, and chapters owned by a book and identity keyed by it and their name.
+fn chapters_registry() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id").field("title"),
+        Collection::minted("chapters", "chapters", "id")
+            .owner("book_id", "books")
+            .field("name")
+            .identity(&["book_id", "name"]),
+    ])
+    .unwrap()
+}
+
+async fn chapters_database(replica: &Replica) -> SqliteConnection {
+    let mut conn = SqliteConnectOptions::from_str("sqlite::memory:")
+        .unwrap()
+        .foreign_keys(true)
+        .connect()
+        .await
+        .unwrap();
+    run(
+        &mut conn,
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
+    )
+    .await;
+    run(
+        &mut conn,
+        "CREATE TABLE chapters (
+            id INTEGER PRIMARY KEY,
+            book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+            name TEXT,
+            UNIQUE (book_id, name))",
+    )
+    .await;
+    replica.install(&mut conn).await.unwrap();
+    conn
+}
+
+/// Collecting `n` chapters of one book inserted at once, applying them, then collecting and
+/// applying an edit to one, with the time each of the four took.
+async fn chapters_costs(n: u32) -> [(Cost, Duration); 4] {
+    let replica = Replica::new(chapters_registry());
+    let mut a = chapters_database(&replica).await;
+    let mut b = chapters_database(&replica).await;
+    run(&mut a, "INSERT INTO books (id, title) VALUES (1, 'a book')").await;
+    replica.collect(&mut a).await.unwrap();
+    let book = drain(&replica, &mut a).await;
+    replica.apply(&mut b, &book).await.unwrap();
+    let (sa, wa) = (Statements::watch(&mut a).await, count_work(&mut a).await);
+    let (sb, wb) = (Statements::watch(&mut b).await, count_work(&mut b).await);
+    let mut out = Vec::new();
+    for edit in [
+        format!(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {n})
+             INSERT INTO chapters (book_id, name) SELECT 1, 'chapter ' || x FROM n"
+        ),
+        "UPDATE chapters SET name = 'prelude' WHERE id = 1".to_string(),
+    ] {
+        run(&mut a, &edit).await;
+        sa.reset();
+        wa.swap(0, Ordering::Relaxed);
+        let started = Instant::now();
+        replica.collect(&mut a).await.unwrap();
+        out.push((Cost::of(&sa, &wa), started.elapsed()));
+        let changes = drain(&replica, &mut a).await;
+        sb.reset();
+        wb.swap(0, Ordering::Relaxed);
+        let started = Instant::now();
+        replica.apply(&mut b, &changes).await.unwrap();
+        out.push((Cost::of(&sb, &wb), started.elapsed()));
+    }
+    out.try_into().map_err(|_| ()).unwrap()
+}
+
+const CHAPTERS: [&str; 4] = [
+    "collect the chapters",
+    "apply them",
+    "collect an edit to one",
+    "apply it",
+];
+
+/// Siblings under one owner differ in the rest of their identity key, so none clashes with
+/// another, and inserting them at once costs in proportion to their number.
+#[tokio::test]
+#[ignore = "clashes decides every gid holding the first key field's value"]
+async fn chapters_of_one_book_cost_in_proportion_to_their_number() {
+    let small = chapters_costs(250).await;
+    let large = chapters_costs(1_000).await;
+    for ((what, s), l) in CHAPTERS.iter().zip(&small).zip(&large) {
+        near_linear(what, 4, &s.0, &l.0);
+    }
+}
+
+/// Pairs identity keyed by both their fields, and gids kept in another collection.
+fn pairs_registry() -> Registry {
+    Registry::new(vec![
+        Collection::minted("others", "others", "id").field("a"),
+        Collection::minted("pairs", "pairs", "id")
+            .field("a")
+            .field("b")
+            .field("note")
+            .identity(&["a", "b"]),
+        Collection::minted("singles", "singles", "id")
+            .field("a")
+            .field("b")
+            .field("note")
+            .identity(&["a"]),
+    ])
+    .unwrap()
+}
+
+/// What applying an edit to the note of one pair costs, where `n` gids hold the value of one key
+/// field, `common`, that the pair holds, and each another value of the other field: deleted
+/// pairs, or gids kept in `others`. In `singles` the key is `a` alone.
+async fn pair_edit_cost(n: u32, collection: &str, common: &str, deleted: bool) -> Cost {
+    let replica = Replica::new(pairs_registry());
+    let mut conn = SqliteConnectOptions::from_str("sqlite::memory:")
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    run(&mut conn, "CREATE TABLE others (id INTEGER PRIMARY KEY, a)").await;
+    run(
+        &mut conn,
+        "CREATE TABLE pairs (id INTEGER PRIMARY KEY, a, b, note)",
+    )
+    .await;
+    run(
+        &mut conn,
+        "CREATE TABLE singles (id INTEGER PRIMARY KEY, a, b, note)",
+    )
+    .await;
+    replica.install(&mut conn).await.unwrap();
+    let at = |wall_ms: u64, counter: u32| Hlc {
+        wall_ms: 1_700_000_000_000 + wall_ms,
+        counter,
+        node: Gid([1; 16]),
+    };
+    let change = |collection: &str, gid: Gid, field: &str, value: Value, clock: Hlc| Change {
+        collection: collection.into(),
+        gid,
+        field: field.into(),
+        value,
+        clock,
+    };
+    let pair = Gid([1; 16]);
+    let mut base = vec![
+        change(collection, pair, DELETED, Value::Int(0), at(1, 0)),
+        change(collection, pair, "a", Value::Int(1), at(1, 0)),
+        change(collection, pair, "b", Value::Int(2), at(1, 0)),
+    ];
+    let other = if common == "a" { "b" } else { "a" };
+    let held = if common == "a" { 1 } else { 2 };
+    for k in 0..n {
+        let mut bytes = [2; 16];
+        bytes[12..].copy_from_slice(&k.to_be_bytes());
+        let g = Gid(bytes);
+        if deleted {
+            base.push(change(collection, g, DELETED, Value::Int(1), at(2, k)));
+        } else {
+            base.push(change("others", g, "a", Value::Int(0), at(0, k)));
+        }
+        base.push(change(collection, g, common, Value::Int(held), at(1, k)));
+        base.push(change(
+            collection,
+            g,
+            other,
+            Value::Int(100 + i64::from(k)),
+            at(1, k),
+        ));
+    }
+    replica.apply(&mut conn, &base).await.unwrap();
+    let (st, work) = (
+        Statements::watch(&mut conn).await,
+        count_work(&mut conn).await,
+    );
+    let edit = change(collection, pair, "note", Value::Text("n".into()), at(3, 0));
+    replica.apply(&mut conn, &[edit]).await.unwrap();
+    Cost::of(&st, &work)
+}
+
+/// A key field many gids hold, though none can clash because they are deleted or kept
+/// elsewhere, costs an edit to the pair nothing more as they grow, whether it is the key's first
+/// field or its second.
+#[tokio::test]
+#[ignore = "clashes decides every gid holding the first key field's value"]
+async fn an_edit_costs_the_same_however_many_unqualified_gids_hold_one_key_field() {
+    for common in ["a", "b"] {
+        for deleted in [true, false] {
+            let small = pair_edit_cost(200, "pairs", common, deleted).await;
+            let large = pair_edit_cost(4_000, "pairs", common, deleted).await;
+            eprintln!(
+                "common {common}, deleted {deleted}: {} statements, work {}; then {} and {}",
+                small.statements, small.work, large.statements, large.work
+            );
+            assert!(
+                large.statements <= small.statements && large.work <= small.work + 20,
+                "common {common}, deleted {deleted}: {} statements, work {}, then {} and {}. The most run:\n{}",
+                small.statements,
+                small.work,
+                large.statements,
+                large.work,
+                large.busiest
+            );
+        }
+    }
+}
+
+/// `chapters_costs` at three sizes, printed: `make bench`.
+#[tokio::test]
+#[ignore = "a benchmark: make bench"]
+async fn chapters_timings() {
+    for n in [100, 1_000, 5_000] {
+        for (what, (cost, took)) in CHAPTERS.iter().zip(chapters_costs(n).await) {
+            println!(
+                "{n:>5} chapters, {what:<24} {:>9} statements {:>12} work {:>10.1} ms",
+                cost.statements,
+                cost.work,
+                took.as_secs_f64() * 1e3
+            );
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "a benchmark: make bench"]
 async fn timings() {
