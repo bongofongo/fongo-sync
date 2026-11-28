@@ -341,6 +341,7 @@ proptest! {
         }
         prop_assert_eq!(found, expected);
     }
+
 }
 
 // --- Ordering --------------------------------------------------------------------------------
@@ -1110,6 +1111,55 @@ fn clashes_on_a_key_led_by_a_reference_look_through_the_referenced_group() {
     let mut session = ev.session(&store);
     let t = session.target("items", a).unwrap();
     assert_eq!(clashes(&mut session, &t).unwrap(), [b].into());
+}
+
+/// A merged group shows each field's winner among its live members, so its row can agree with
+/// another's on every field of an identity key though no one member holds all those values. Such
+/// a group is found, so the gids holding a key's values together are not every candidate.
+#[test]
+fn clashes_find_a_group_whose_key_values_come_from_different_members() {
+    let schema = Schema::new(vec![
+        Collection::minted("items")
+            .plain("a", Merge::Lww)
+            .plain("b", Merge::Lww)
+            .identity_key(&["a", "b"]),
+    ]);
+    let ch = |g: Gid, f: &str, v: Value, n: u64| Change {
+        collection: "items".into(),
+        gid: g,
+        field: f.into(),
+        value: v,
+        clock: Hlc {
+            wall_ms: n,
+            counter: 0,
+            node: gid(1),
+        },
+    };
+    let (m1, m2, s) = (gid(10), gid(11), gid(12));
+    let changes = vec![
+        ch(m1, "a", Value::Int(1), 5),
+        ch(m1, "b", Value::Int(9), 1),
+        ch(m2, "a", Value::Int(7), 2),
+        ch(m2, "b", Value::Int(2), 6),
+        ch(m2, fongo_sync_core::model::ALIAS, Value::Ref(m1), 3),
+        ch(s, "a", Value::Int(1), 4),
+        ch(s, "b", Value::Int(2), 4),
+    ];
+    assert_eq!(
+        unmerged_identities(&schema, &view(&schema, &changes)),
+        [("items".to_string(), m1, s)]
+    );
+    let store = store(&schema, &changes);
+    assert!(
+        store
+            .holding("items", &[("a", &Value::Int(1)), ("b", &Value::Int(2))])
+            .into_iter()
+            .all(|g| g == s)
+    );
+    let ev = Evaluator::new(&schema).unwrap();
+    let mut session = ev.session(&store);
+    let t = session.target("items", s).unwrap();
+    assert_eq!(clashes(&mut session, &t).unwrap(), [m1].into());
 }
 
 #[test]
