@@ -1,7 +1,10 @@
 //! Schemas, registries and writes drawn per case, for `generated.rs`.
 
+pub mod ops;
 pub mod render;
+pub mod run;
 pub mod spec;
+pub mod tally;
 
 use std::str::FromStr;
 

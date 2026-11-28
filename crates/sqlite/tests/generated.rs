@@ -6,6 +6,11 @@
 //! - What `Registry::new`, `Schema::check` and `install` refuse is predicted from the spec alone,
 //!   and the prediction must be exact; a spec broken in one way must be refused with
 //!   `Error::Registry` and leave none of the kernel's tables behind.
+//! - One replica runs writes derived from the spec, some before it installs, and collects whole
+//!   or in steps; after every collect its registers, groups and rows are the model's, and at the
+//!   end it shows exactly the model's view. Every write a constraint refuses is counted by code,
+//!   any other error fails the case, and after the last case each kind of write the specs
+//!   allowed must have been done often enough.
 //!
 //! Every case is a function of one seed. `GEN_SEED` sets it (the default is fixed, so the normal
 //! check repeats itself) and `GEN_CASES` the number of cases of each test that touches a
@@ -14,10 +19,16 @@
 mod drawn;
 mod support;
 
+use std::sync::Mutex;
+
+use drawn::ops::{self, Op, Write};
 use drawn::render;
+use drawn::run::Node;
 use drawn::spec::{self, Mistake, Profile, Spec, Stage};
+use drawn::tally::Tally;
 use fongo_sync_sqlite::{Error, Replica};
 use proptest::prelude::*;
+use support::world::World;
 
 #[test]
 fn registry_refuses_exactly_what_the_generator_predicts() {
@@ -158,4 +169,74 @@ async fn refused(spec: &Spec, mistake: Mistake) -> Result<(), String> {
         return Err(format!("a refused install left {left:?}"));
     }
     Ok(())
+}
+
+/// Each kind of write a spec allows must be done in at least one of this many cases allowing it.
+const DONE_PER_CASES: usize = 8;
+
+/// The share of the application's statements that must change a row.
+const DONE_SHARE: f64 = 0.4;
+
+#[test]
+fn one_replica_over_drawn_schemas_matches_the_model() {
+    let runtime = drawn::runtime();
+    let total = Mutex::new(Tally::default());
+    let draws = (
+        spec::arb_spec(Profile { replicas: 1 }),
+        any::<u64>(),
+        prop::collection::vec(ops::arb_write(), 0..12),
+        prop::collection::vec(ops::arb_op(1), 0..150),
+    );
+    let outcome = drawn::runner(drawn::cases(24)).run(&draws, |(spec, seed, found, script)| {
+        let mut tally = Tally::default();
+        let result = runtime.block_on(one_replica(&spec, seed, &found, &script, &mut tally));
+        prop_assert!(result.is_ok(), "{}", result.unwrap_err());
+        total.lock().unwrap().add(&tally);
+        Ok(())
+    });
+    if let Err(e) = outcome {
+        panic!("{e}");
+    }
+    let total = total.into_inner().unwrap();
+    println!("{total}");
+    if let Err(e) = total.floors(
+        DONE_PER_CASES,
+        DONE_SHARE,
+        &[
+            "a step left more",
+            "a collect aliased",
+            "a transaction committed",
+        ],
+    ) {
+        panic!("{e}");
+    }
+}
+
+async fn one_replica(
+    spec: &Spec,
+    seed: u64,
+    found: &[Write],
+    script: &[Op],
+    tally: &mut Tally,
+) -> Result<(), String> {
+    let world = World::new(seed);
+    let mut node = Node::new(world.connect(0).await, spec).await?;
+    tally.case(&ops::possible(spec));
+    for w in found {
+        node.write(spec, w, tally).await?;
+    }
+    node.install()
+        .await
+        .map_err(|e| format!("installing: {e}"))?;
+    let mut hub = Vec::new();
+    for (i, op) in script.iter().enumerate() {
+        node.op(spec, op, &mut hub, tally)
+            .await
+            .map_err(|e| format!("op {i}, {op:?}: {e}"))?;
+    }
+    node.push(&mut hub, None, tally)
+        .await
+        .map_err(|e| format!("last collect: {e}"))?;
+    node.settled().await?;
+    node.writes.kept(node.replica.registry(), &node.taken)
 }

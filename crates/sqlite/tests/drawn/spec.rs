@@ -36,6 +36,16 @@ pub fn reference_affinity_allowed(a: Affinity, strict: bool) -> bool {
     }
 }
 
+/// The harness takes an identity value sent below zero for a kernel stand-in
+/// (`support::bookkeeping`), so identity fields are drawn only zero or above.
+pub const NEGATIVE_IDENTITY_VALUES: bool = false;
+
+/// `support::writes::Writes` owes no NULL cell of a new row, so it cannot account for the NULL
+/// members of a set written together that a new row, merged away into an existing row of its
+/// identity, sends. Where a collection has sets, its identities are enforced by an index, so the
+/// application cannot make such a row; lifted once the stricter write oracle replaces `Writes`.
+pub const UNINDEXED_IDENTITY_WITH_SETS: bool = false;
+
 /// Unique constraints outside an identity and partial unique indexes clash across replicas, and
 /// only an application that settles clashes (the resolver, a later stage) lets them converge.
 /// Cases of one replica draw them; cases of several do not.
@@ -729,6 +739,24 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
                 CheckSpec { kind, ..ch }
             })
             .collect();
+        for id in &mut c.identities {
+            if !UNINDEXED_IDENTITY_WITH_SETS && !c.together.is_empty() {
+                id.unique_index = true;
+            }
+            for &j in &id.fields {
+                let f = &mut c.fields[j];
+                if !NEGATIVE_IDENTITY_VALUES && f.reference.is_none() {
+                    f.domain.retain(|v| match v {
+                        Val::Int(i) => *i >= 0,
+                        Val::Real(r) => *r >= 0.0,
+                        _ => true,
+                    });
+                    if f.domain.is_empty() {
+                        f.domain.push(Val::Int(0));
+                    }
+                }
+            }
+        }
         // Every unique index keeps a column that accepts NULL, so a row can give its value up.
         if !UNIQUE_COLUMNS_REFUSING_NULL {
             let mut sets: Vec<Vec<usize>> = c
