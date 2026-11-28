@@ -11,6 +11,10 @@
 //!   end it shows exactly the model's view. Every write a constraint refuses is counted by code,
 //!   any other error fails the case, and after the last case each kind of write the specs
 //!   allowed must have been done often enough.
+//! - Two replicas, each on a wall clock of its own (steady, frozen so that many writes share a
+//!   millisecond, stepping back, jumping ahead and back, running past the last millisecond a
+//!   clock holds) and skewed from the other, write, collect and apply in any order, agree with
+//!   the model after every step, and show exactly its view once they have exchanged everything.
 //!
 //! Every case is a function of one seed. `GEN_SEED` sets it (the default is fixed, so the normal
 //! check repeats itself) and `GEN_CASES` the number of cases of each test that touches a
@@ -21,6 +25,7 @@ mod support;
 
 use std::sync::Mutex;
 
+use drawn::clock::{self, Behaviour, Clocks, Setup};
 use drawn::ops::{self, Op, Write};
 use drawn::render;
 use drawn::run::Node;
@@ -206,6 +211,7 @@ fn one_replica_over_drawn_schemas_matches_the_model() {
             "a step left more",
             "a collect aliased",
             "a transaction committed",
+            "a greatest-value field was read across members",
         ],
     ) {
         panic!("{e}");
@@ -239,4 +245,200 @@ async fn one_replica(
         .map_err(|e| format!("last collect: {e}"))?;
     node.settled().await?;
     node.writes.kept(node.replica.registry(), &node.taken)
+}
+
+#[test]
+fn two_replicas_on_clocks_of_their_own_match_the_model() {
+    let runtime = drawn::runtime();
+    let total = Mutex::new(Tally::default());
+    let draws = (
+        spec::arb_spec(Profile { replicas: 2 }),
+        any::<u64>(),
+        clock::arb_setups(2),
+        prop::collection::vec((0..2usize, ops::arb_op(2)), 0..120),
+    );
+    let outcome = drawn::runner(drawn::cases(24)).run(&draws, |(spec, seed, setups, script)| {
+        let mut tally = Tally::default();
+        let result = runtime.block_on(two_replicas(&spec, seed, &setups, &script, &mut tally));
+        prop_assert!(result.is_ok(), "{}", result.unwrap_err());
+        total.lock().unwrap().add(&tally);
+        Ok(())
+    });
+    if let Err(e) = outcome {
+        panic!("{e}");
+    }
+    let total = total.into_inner().unwrap();
+    println!("{total}");
+    if let Err(e) = total.floors(
+        DONE_PER_CASES,
+        DONE_SHARE,
+        &[
+            "an apply removed a row",
+            "a collect aliased",
+            "a clock ran back",
+            "a clock passed the last millisecond",
+            "a greatest-value field was read across members",
+        ],
+    ) {
+        panic!("{e}");
+    }
+}
+
+async fn two_replicas(
+    spec: &Spec,
+    seed: u64,
+    setups: &[Setup],
+    script: &[(usize, Op)],
+    tally: &mut Tally,
+) -> Result<(), String> {
+    let clocks = Clocks::new(seed, setups);
+    let mut nodes = Vec::new();
+    for n in 0..setups.len() {
+        let mut node = Node::new(clocks.connect(n).await, spec).await?;
+        node.install()
+            .await
+            .map_err(|e| format!("installing {n}: {e}"))?;
+        nodes.push(node);
+    }
+    tally.case(&ops::possible(spec));
+    let mut hub = Vec::new();
+    for (i, (who, op)) in script.iter().enumerate() {
+        nodes[*who]
+            .op(spec, op, &mut hub, tally)
+            .await
+            .map_err(|e| format!("op {i}, replica {who}, {op:?}: {e}"))?;
+    }
+    exchange(&mut nodes, &mut hub, tally)
+        .await
+        .map_err(|e| format!("exchanging everything: {e}"))?;
+    let mut shown = Vec::new();
+    for (n, node) in nodes.iter_mut().enumerate() {
+        node.settled()
+            .await
+            .map_err(|e| format!("replica {n}: {e}"))?;
+        node.writes
+            .kept(node.replica.registry(), &hub)
+            .map_err(|e| format!("replica {n}: {e}"))?;
+        shown.push(format!(
+            "{:?}",
+            support::read(&mut node.conn, &node.replica).await.view
+        ));
+    }
+    if shown.iter().any(|s| *s != shown[0]) {
+        return Err(format!(
+            "the replicas show different rows:\n{}",
+            shown.join("\n")
+        ));
+    }
+    if setups.iter().any(|s| {
+        matches!(
+            s.behaviour,
+            Behaviour::Backward { .. } | Behaviour::Jump { .. }
+        )
+    }) {
+        tally.reach("a clock ran back");
+    }
+    if clocks.extremes().0 > 0 {
+        tally.reach("a clock passed the last millisecond");
+    }
+    Ok(())
+}
+
+/// Every replica sends and takes everything until a round sends nothing, every replica has
+/// taken all that was sent, and none has anything left to send.
+async fn exchange(
+    nodes: &mut [Node],
+    hub: &mut Vec<fongo_sync_sqlite::core::Change>,
+    tally: &mut Tally,
+) -> Result<(), String> {
+    for _ in 0..40 {
+        let before = hub.len();
+        for (n, node) in nodes.iter_mut().enumerate() {
+            node.push(hub, None, tally)
+                .await
+                .map_err(|e| format!("replica {n}, sending: {e}"))?;
+            node.pull(hub, None, tally)
+                .await
+                .map_err(|e| format!("replica {n}, taking: {e}"))?;
+        }
+        let mut quiet = hub.len() == before && nodes.iter().all(|n| n.cursor == hub.len());
+        for node in nodes.iter_mut() {
+            let left = node
+                .replica
+                .outbox(&mut node.conn, 1)
+                .await
+                .map_err(|e| e.to_string())?;
+            quiet &= left.changes.is_empty();
+        }
+        if quiet {
+            return Ok(());
+        }
+    }
+    Err("the replicas never stopped sending".into())
+}
+
+/// Each behaviour reads as drawn, through `unixepoch('subsec')` as the kernel reads it.
+#[tokio::test]
+async fn each_clock_reads_as_its_behaviour_says() {
+    async fn readings(setups: &[Setup], n: usize, count: usize) -> Vec<i64> {
+        let clocks = Clocks::new(7, setups);
+        let mut conn = clocks.connect(n).await;
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let ms: i64 = sqlx::query_scalar("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            out.push(ms);
+        }
+        out
+    }
+    let one = |behaviour| [Setup { behaviour, skew: 0 }];
+    let steps = |r: &[i64]| r.windows(2).map(|w| w[1] - w[0]).collect::<Vec<i64>>();
+
+    let steady = readings(&one(Behaviour::Steady { every: 1 }), 0, 50).await;
+    assert!(steps(&steady).iter().all(|&d| d == 1), "{steady:?}");
+
+    let frozen = readings(&one(Behaviour::Frozen { runs: 10 }), 0, 100).await;
+    let d = steps(&frozen);
+    assert!(d.iter().all(|&d| d == 0 || d == 1), "{frozen:?}");
+    assert_eq!(d.iter().filter(|&&d| d == 1).count(), 10, "{frozen:?}");
+
+    let back = readings(
+        &one(Behaviour::Backward {
+            back: 40,
+            one_in: 4,
+        }),
+        0,
+        200,
+    )
+    .await;
+    assert!(steps(&back).contains(&-39), "{back:?}");
+
+    let jump = Behaviour::Jump {
+        ahead: 86_400_000,
+        readings: 5,
+    };
+    let jumped = readings(&one(jump), 0, 400).await;
+    let d = steps(&jumped);
+    assert!(d.contains(&86_400_001), "{jumped:?}");
+    assert!(d.contains(&(1 - 86_400_000)), "{jumped:?}");
+
+    let end = readings(&one(Behaviour::NearEnd), 0, 100).await;
+    assert_eq!(end[0], clock::WALL_MAX - 49);
+    assert!(steps(&end).iter().all(|&d| d == 1), "{end:?}");
+    assert!(end.last().copied().unwrap() > clock::WALL_MAX);
+
+    let skewed = [
+        Setup {
+            behaviour: Behaviour::Steady { every: 1 },
+            skew: 0,
+        },
+        Setup {
+            behaviour: Behaviour::Steady { every: 1 },
+            skew: 86_400_000,
+        },
+    ];
+    let (a, b) = (readings(&skewed, 0, 1).await, readings(&skewed, 1, 1).await);
+    assert_eq!(b[0] - a[0], 86_400_000);
 }

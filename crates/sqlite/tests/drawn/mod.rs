@@ -1,5 +1,6 @@
 //! Schemas, registries and writes drawn per case, for `generated.rs`.
 
+pub mod clock;
 pub mod ops;
 pub mod render;
 pub mod run;

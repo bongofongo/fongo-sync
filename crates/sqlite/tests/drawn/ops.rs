@@ -20,6 +20,14 @@ pub const INSERT_OR_REPLACE: bool = false;
 /// (`a_row_referring_to_itself_arrives_on_another_replica`): a write never points a row at itself.
 pub const ROWS_REFERRING_TO_THEMSELVES: bool = false;
 
+/// A natural row moved by an update into a key another row left since the last collect is
+/// collected as an edit of the entity there, not as that entity made again, so a concurrent
+/// removal elsewhere wins over it (`a_natural_row_moved_into_a_key_another_left_is_made_again`).
+pub const NATURAL_MOVES_INTO_KEYS_LEFT: bool = false;
+
+/// Natural keys, as SQL literals by collection, that a row moved away from since the last collect.
+pub type Left = std::collections::BTreeSet<(usize, Vec<String>)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WriteKind {
     Insert,
@@ -320,7 +328,12 @@ async fn row_values(
 }
 
 /// The statements a write runs, its picks read from the tables as they stand.
-pub async fn plan(conn: &mut SqliteConnection, spec: &Spec, w: &Write) -> Result<Plan, String> {
+pub async fn plan(
+    conn: &mut SqliteConnection,
+    spec: &Spec,
+    w: &Write,
+    left: &mut Left,
+) -> Result<Plan, String> {
     let able: Vec<usize> = (0..spec.collections.len())
         .filter(|&ci| allows(spec, ci, w.kind))
         .collect();
@@ -404,6 +417,9 @@ pub async fn plan(conn: &mut SqliteConnection, spec: &Spec, w: &Write) -> Result
             } else {
                 f
             };
+            if c.in_key(f) && !NATURAL_MOVES_INTO_KEYS_LEFT {
+                return Ok(Plan::Skipped);
+            }
             let set = value(conn, spec, ci, f, w.v[1], !c.in_key(f), None).await?;
             let mut filter = format!(
                 "{} = {}",
@@ -435,10 +451,17 @@ pub async fn plan(conn: &mut SqliteConnection, spec: &Spec, w: &Write) -> Result
                 }
                 KeySpec::Natural(fields) => {
                     let k = fields[w.v[0] % fields.len()];
+                    let to = value(conn, spec, ci, k, w.v[1], false, None).await?;
+                    let from: Vec<String> = key.iter().map(lit).collect();
+                    let mut moved = from.clone();
+                    moved[w.v[0] % fields.len()] = to.clone();
+                    if !NATURAL_MOVES_INTO_KEYS_LEFT && left.contains(&(ci, moved)) {
+                        return Ok(Plan::Skipped);
+                    }
+                    left.insert((ci, from));
                     one(format!(
-                        "UPDATE{or} {table} SET {} = {} WHERE {}",
+                        "UPDATE{or} {table} SET {} = {to} WHERE {}",
                         q(&c.fields[k].name),
-                        value(conn, spec, ci, k, w.v[1], false, None).await?,
                         where_key(c, &key)
                     ))
                 }

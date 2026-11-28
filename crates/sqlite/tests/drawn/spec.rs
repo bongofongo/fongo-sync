@@ -46,6 +46,17 @@ pub const NEGATIVE_IDENTITY_VALUES: bool = false;
 /// application cannot make such a row; lifted once the stricter write oracle replaces `Writes`.
 pub const UNINDEXED_IDENTITY_WITH_SETS: bool = false;
 
+/// A row whose reference names its own group, as one does once an identity merges it with the
+/// row it refers to, never arrives on another replica: a collection that refers to itself has no
+/// identity (`a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_replica`).
+pub const SELF_REFERENCES_WITH_IDENTITIES: bool = false;
+
+/// `support::writes::Writes` takes a reference to a row remade at its id as naming only the
+/// entities earlier rows at that id held, so when a collect merges the remade row away by an
+/// identity no index enforces, the correct send, naming the entity minted for it, is refused: a
+/// collection something refers to has its identities enforced by an index.
+pub const UNINDEXED_IDENTITY_ON_REFERENCED: bool = false;
+
 /// Unique constraints outside an identity and partial unique indexes clash across replicas, and
 /// only an application that settles clashes (the resolver, a later stage) lets them converge.
 /// Cases of one replica draw them; cases of several do not.
@@ -790,6 +801,36 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
                 f.reference = Some((t, false));
                 if f.not_null && !NOT_NULL_REFERENCES_THAT_DO_NOT_OWN && !key.contains(&j) {
                     f.not_null = false;
+                }
+            }
+        }
+        let refers_to_itself = c
+            .fields
+            .iter()
+            .any(|f| f.reference.is_some_and(|(t, _)| t == i));
+        if refers_to_itself && !SELF_REFERENCES_WITH_IDENTITIES {
+            c.identities.clear();
+        }
+    }
+    if !UNINDEXED_IDENTITY_ON_REFERENCED {
+        let referenced: BTreeSet<usize> = spec
+            .collections
+            .iter()
+            .flat_map(|c| c.fields.iter().filter_map(|f| f.reference.map(|(t, _)| t)))
+            .collect();
+        for &t in &referenced {
+            let c = &mut spec.collections[t];
+            for id in &mut c.identities {
+                id.unique_index = true;
+                if !UNIQUE_COLUMNS_REFUSING_NULL && id.fields.iter().all(|&j| c.fields[j].not_null)
+                {
+                    let j = id
+                        .fields
+                        .iter()
+                        .copied()
+                        .find(|&j| c.fields[j].reference.is_none())
+                        .unwrap_or(id.fields[0]);
+                    c.fields[j].not_null = false;
                 }
             }
         }

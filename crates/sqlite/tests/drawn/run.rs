@@ -3,7 +3,10 @@
 //! `support::settled` and `support::writes::Writes`). Unlike `support::peer::Peer`, every check
 //! returns its failure, so proptest can shrink it, and the application's writes are counted.
 
-use fongo_sync_sqlite::core::Change;
+use std::collections::BTreeMap;
+
+use fongo_sync_sqlite::core::model;
+use fongo_sync_sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
 use fongo_sync_sqlite::{Replica, Touched};
 use sqlx::SqliteConnection;
 
@@ -22,6 +25,7 @@ pub struct Node {
     pub writes: Writes,
     /// How much of the hub this replica has taken.
     pub cursor: usize,
+    pub left: ops::Left,
 }
 
 fn kernel<T>(what: &str, result: fongo_sync_sqlite::Result<T>) -> Result<T, String> {
@@ -39,6 +43,7 @@ impl Node {
             taken: Vec::new(),
             writes: Writes::default(),
             cursor: 0,
+            left: ops::Left::new(),
         })
     }
 
@@ -56,6 +61,74 @@ impl Node {
 
     pub async fn midway(&mut self) -> Result<(), String> {
         support::midway(&mut self.conn, &self.replica, &self.taken).await
+    }
+
+    /// What `Replica::merged` shows of each greatest-value field of every live group is the
+    /// greatest of its live members' values, as the model merges them.
+    pub async fn greatest(&mut self, tally: &mut Tally) -> Result<(), String> {
+        let seen = support::seen(&mut self.conn, &self.replica, &self.taken).await;
+        let schema = self.replica.registry().model_schema();
+        let merge = model::merge(&schema, &seen);
+        let mut groups: BTreeMap<(String, Gid), Vec<Gid>> = BTreeMap::new();
+        for (gid, e) in &merge.entities {
+            if e.live {
+                groups
+                    .entry((e.collection.clone(), e.canonical))
+                    .or_default()
+                    .push(*gid);
+            }
+        }
+        for ((collection, canonical), live) in groups {
+            let Some(c) = schema.collection(&collection) else {
+                continue;
+            };
+            let greatest: Vec<&str> = c
+                .fields
+                .iter()
+                .filter(|f| f.strategy == Strategy::Max)
+                .map(|f| f.name.as_str())
+                .collect();
+            if greatest.is_empty() {
+                continue;
+            }
+            let shown = kernel(
+                "merged",
+                self.replica
+                    .merged(&mut self.conn, &collection, canonical)
+                    .await,
+            )?;
+            for field in greatest {
+                let mut best: Option<(Value, Hlc)> = None;
+                let mut values: Vec<&Value> = Vec::new();
+                for m in &live {
+                    if let Some((v, k)) = merge.entities[m].registers.get(field) {
+                        if !values.iter().any(|w| w.total_cmp(v).is_eq()) {
+                            values.push(v);
+                        }
+                        if wins(Strategy::Max, best.as_ref().map(|(v, k)| (v, k)), v, k) {
+                            best = Some((v.clone(), *k));
+                        }
+                    }
+                }
+                let want = best.map(|(v, _)| v);
+                let got = shown.get(field).cloned();
+                let same = match (&want, &got) {
+                    (Some(a), Some(b)) => a.total_cmp(b).is_eq(),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    return Err(format!(
+                        "{collection} {canonical:?}.{field}: merged shows {got:?}, the greatest of \
+                         its live members {live:?} in the model is {want:?}"
+                    ));
+                }
+                if values.len() > 1 {
+                    tally.reach("a greatest-value field was read across members");
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn settled(&mut self) -> Result<(), String> {
@@ -129,6 +202,7 @@ impl Node {
         if outbox.changes.iter().any(|c| c.field == "$alias") {
             tally.reach("a collect aliased");
         }
+        self.left.clear();
         hub.extend(outbox.changes.iter().cloned());
         self.taken.extend(outbox.changes);
         kernel(
@@ -137,7 +211,7 @@ impl Node {
                 .acknowledge(&mut self.conn, outbox.through)
                 .await,
         )?;
-        Ok(())
+        self.greatest(tally).await
     }
 
     /// Applies `hub` past the cursor, at most `most` changes of it.
@@ -172,7 +246,8 @@ impl Node {
         if applied.touched.iter().any(|t: &Touched| t.deleted) {
             tally.reach("an apply removed a row");
         }
-        self.midway().await
+        self.midway().await?;
+        self.greatest(tally).await
     }
 
     /// Runs the application's statements, counting what each came to.
@@ -193,7 +268,7 @@ impl Node {
     }
 
     pub async fn write(&mut self, spec: &Spec, w: &Write, tally: &mut Tally) -> Result<(), String> {
-        match ops::plan(&mut self.conn, spec, w).await? {
+        match ops::plan(&mut self.conn, spec, w, &mut self.left).await? {
             Plan::Inapplicable => {}
             Plan::Skipped => {
                 let k = tally.kind(w.kind);
