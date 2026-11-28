@@ -201,6 +201,24 @@ pub trait Source {
     /// The gids that, in `collection`, keep for each pair an entry of that field equal to that
     /// value under `Value::total_cmp`. Must not omit one; may include gids that do not qualify.
     fn holding(&self, collection: &str, fields: &[(&str, &Value)]) -> Vec<Gid>;
+    /// The holders of one of `fields`, which must not be empty: its index, chosen by the source,
+    /// and the gids that answer for it.
+    ///
+    /// A gid qualifies for the field at index `i` if all three hold:
+    /// - it is kept in `collection`: of the claims [`Source::claims`] returns for it, the one in
+    ///   `collection` has the smallest `first`, ties going to the smaller collection name;
+    /// - its entry of [`DELETED`] in `collection`, if it has one, is not `Int(1)`;
+    /// - it has an entry of `fields[i].0` in `collection` whose value equals one of `fields[i].1`
+    ///   under `Value::total_cmp`.
+    ///
+    /// The answer must contain every gid that qualifies for the chosen field, and may contain
+    /// any other gid. The choice must depend only on the facts kept and the arguments, and should
+    /// be the field with the fewest qualifying gids, as far as the source can tell cheaply;
+    /// [`Store`] chooses exactly that, ties to the smaller index. A caller's answer must not
+    /// depend on the choice. The claims of collections the evaluator's schema does not declare,
+    /// which it ignores, would make this definition differ from its own; a source that keeps
+    /// only facts [`admit`] returns has none.
+    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>);
     /// Every gid with a claim.
     fn gids(&self) -> Vec<Gid>;
 }
@@ -274,6 +292,21 @@ impl Store {
         changed
     }
 
+    /// Whether `gid` qualifies for [`Source::holders`] in `collection`, but for holding a value.
+    fn kept_live(&self, collection: &str, gid: Gid) -> bool {
+        let kept = self.claims.get(&gid).and_then(|claims| {
+            claims
+                .iter()
+                .min_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0)))
+                .map(|(c, _)| c.as_str())
+        }) == Some(collection);
+        kept && !self
+            .fields
+            .get(&(collection.to_string(), gid))
+            .and_then(|fields| fields.get(DELETED))
+            .is_some_and(|e| e.iter().any(|(v, _)| matches!(v, Value::Int(1))))
+    }
+
     fn touched(&self, collection: &str) -> Vec<Gid> {
         self.claims
             .iter()
@@ -343,6 +376,31 @@ impl Source for Store {
             .filter(|g| rest.iter().all(|s| s.contains(g)))
             .copied()
             .collect()
+    }
+
+    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>) {
+        let qualifying: Vec<BTreeSet<Gid>> = fields
+            .iter()
+            .map(|(field, values)| {
+                values
+                    .iter()
+                    .filter_map(|v| {
+                        self.index.get(&(
+                            collection.to_string(),
+                            field.to_string(),
+                            Total(v.clone()),
+                        ))
+                    })
+                    .flatten()
+                    .copied()
+                    .filter(|g| self.kept_live(collection, *g))
+                    .collect()
+            })
+            .collect();
+        let Some(i) = (0..qualifying.len()).min_by_key(|&i| (qualifying[i].len(), i)) else {
+            return (0, Vec::new());
+        };
+        (i, qualifying[i].iter().copied().collect())
     }
 
     fn gids(&self) -> Vec<Gid> {
@@ -480,9 +538,144 @@ impl<S: Source> Source for Overlay<'_, S> {
         found.into_iter().collect()
     }
 
+    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>) {
+        // A gid the batch does not touch in `collection` qualifies after the merge as it did
+        // before: no other fact can make it kept here, or delete it here.
+        let (i, base) = self.base.holders(collection, fields);
+        let empty = BTreeSet::new();
+        let touched = self.touched.get(collection).unwrap_or(&empty);
+        let mut found: BTreeSet<Gid> = base.into_iter().filter(|g| !touched.contains(g)).collect();
+        let Some((field, values)) = fields.get(i) else {
+            return (i, found.into_iter().collect());
+        };
+        let mut read = 0;
+        for v in *values {
+            let key = (collection.to_string(), field.to_string(), Total(v.clone()));
+            for &g in self.after.get(&key).unwrap_or(&empty) {
+                read += 1;
+                let kept = self
+                    .claims(g)
+                    .into_iter()
+                    .min_by(|a, b| a.first.cmp(&b.first).then(a.collection.cmp(&b.collection)))
+                    .is_some_and(|c| c.collection == collection);
+                let deleted = self
+                    .entries(collection, g)
+                    .iter()
+                    .any(|e| e.field == DELETED && matches!(e.value, Value::Int(1)));
+                if kept && !deleted {
+                    found.insert(g);
+                }
+            }
+        }
+        crate::work::add(values.len() + read);
+        (i, found.into_iter().collect())
+    }
+
     fn gids(&self) -> Vec<Gid> {
         let mut all: BTreeSet<Gid> = self.base.gids().into_iter().collect();
         all.extend(self.batch.gids());
         all.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::change::{ALIAS, Strategy as Merge};
+    use crate::model::Collection;
+
+    fn schema() -> Schema {
+        Schema::new(vec![
+            Collection::minted("a")
+                .plain("p", Merge::Lww)
+                .reference("r", "a"),
+            Collection::minted("b").plain("p", Merge::Lww),
+        ])
+    }
+
+    fn value(n: u8) -> Value {
+        match n % 5 {
+            0 => Value::Int(0),
+            1 => Value::Int(1),
+            2 => Value::Real(1.0),
+            3 => Value::Null,
+            _ => Value::Ref(Gid([10 + n / 5 % 4; 16])),
+        }
+    }
+
+    fn change((c, g, f, v, wall): (u8, u8, u8, u8, u8)) -> Change {
+        let field = ["p", "r", "p", DELETED, ALIAS][usize::from(f % 5)];
+        let value = match field {
+            DELETED => Value::Int(i64::from(v % 3 == 0)),
+            ALIAS => Value::Ref(Gid([10 + v % 4; 16])),
+            _ => value(v),
+        };
+        Change {
+            collection: ["a", "a", "b"][usize::from(c % 3)].into(),
+            gid: Gid([10 + g % 4; 16]),
+            field: field.into(),
+            value,
+            clock: Hlc {
+                wall_ms: u64::from(wall % 4),
+                counter: 0,
+                node: Gid([0; 16]),
+            },
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 1_000, ..crate::proptest_config() })]
+
+        /// A source as it will be after a batch names, for the field it chooses, every gid that
+        /// qualifies once the batch is merged, and among those it names no other.
+        #[test]
+        fn an_overlay_names_the_holders_the_merged_store_names(
+            base in proptest::collection::vec(any::<(u8, u8, u8, u8, u8)>(), 0..40),
+            batch in proptest::collection::vec(any::<(u8, u8, u8, u8, u8)>(), 0..20),
+            asked in proptest::collection::vec((0..2usize, any::<u8>(), 1..3u8), 1..3),
+            collection in 0..2usize,
+        ) {
+            let schema = schema();
+            let (base, batch): (Vec<Change>, Vec<Change>) = (
+                base.into_iter().map(change).collect(),
+                batch.into_iter().map(change).collect(),
+            );
+            let mut before = Store::default();
+            for c in &base {
+                before.merge(&schema, c);
+            }
+            let mut after = before.clone();
+            for c in &batch {
+                after.merge(&schema, c);
+            }
+            let overlay = Overlay::new(&schema, &before, &batch);
+            let collection = ["a", "b"][collection];
+            let fields: Vec<(&str, Vec<Value>)> = asked
+                .iter()
+                .map(|&(f, v, n)| {
+                    (["p", "r"][f], (0..n).map(|k| value(v.wrapping_add(k))).collect())
+                })
+                .collect();
+            let fields: Vec<(&str, &[Value])> =
+                fields.iter().map(|(f, v)| (*f, v.as_slice())).collect();
+            let (i, found) = overlay.holders(collection, &fields);
+            let found: BTreeSet<Gid> = found.into_iter().collect();
+            let expected: BTreeSet<Gid> =
+                after.holders(collection, &fields[i..=i]).1.into_iter().collect();
+            prop_assert!(expected.is_subset(&found), "{:?} of {:?}", expected, found);
+            let qualifying: BTreeSet<Gid> = found
+                .iter()
+                .copied()
+                .filter(|&g| {
+                    after.kept_live(collection, g)
+                        && after.entries(collection, g).iter().any(|e| {
+                            e.field == fields[i].0 && fields[i].1.iter().any(|v| same(v, &e.value))
+                        })
+                })
+                .collect();
+            prop_assert_eq!(qualifying, expected);
+        }
     }
 }
