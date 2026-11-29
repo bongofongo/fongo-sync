@@ -938,8 +938,8 @@ impl Device {
 }
 
 /// A library of three devices on a server that offers files and takes `max_ids` ids per list.
-async fn library(max_ids: Option<u32>) -> World {
-    let world = World::new(100).await;
+async fn library(max_ids: Option<u32>, seed: u64) -> World {
+    let world = World::new(seed).await;
     world.server.with(|s| {
         s.caps.blobs = true;
         s.caps.max_query_ids = max_ids;
@@ -952,7 +952,7 @@ async fn library(max_ids: Option<u32>) -> World {
 /// position, and no envelope names more ids than the server takes in one list.
 #[tokio::test]
 async fn each_envelope_claims_the_files_it_sets_and_is_cut_at_the_servers_limit() {
-    let mut w = library(Some(2)).await;
+    let mut w = library(Some(2), 1001).await;
     let server = w.server.clone();
     let a = &mut w.devices[0];
     for k in 0..5 {
@@ -991,7 +991,7 @@ async fn each_envelope_claims_the_files_it_sets_and_is_cut_at_the_servers_limit(
 /// that it has settled, and no report comes while that claim is refused.
 #[tokio::test]
 async fn files_appended_without_their_claims_are_claimed_before_the_next_settled_report() {
-    let mut w = library(None).await;
+    let mut w = library(None, 1002).await;
     let server = w.server.clone();
     let id = |k| w.keys.file_name_key().blob_id(&content(k).hash);
     let (one, two) = (id(1), id(2));
@@ -1029,7 +1029,7 @@ async fn files_appended_without_their_claims_are_claimed_before_the_next_settled
 /// has skipped an envelope.
 #[tokio::test]
 async fn a_device_retires_only_through_its_cursor_and_never_once_it_skipped() {
-    let mut w = library(None).await;
+    let mut w = library(None, 1003).await;
     let server = w.server.clone();
     let key = w.keys.file_name_key();
     let (one, two) = (key.blob_id(&content(1).hash), key.blob_id(&content(2).hash));
@@ -1106,7 +1106,7 @@ async fn a_device_retires_only_through_its_cursor_and_never_once_it_skipped() {
 /// though its state no longer refers to it; the next sync sends the change and then retires.
 #[tokio::test]
 async fn a_change_collected_during_a_sync_keeps_it_from_settling_and_retiring() {
-    let mut w = library(None).await;
+    let mut w = library(None, 1004).await;
     let server = w.server.clone();
     let one = w.keys.file_name_key().blob_id(&content(1).hash);
     let a = &mut w.devices[0];
@@ -1149,4 +1149,137 @@ async fn a_change_collected_during_a_sync_keeps_it_from_settling_and_retiring() 
     assert_eq!(report.files.settled, Some(cursor));
     let retired = server.files(w.keys.id).retired;
     assert_eq!((retired[0].0, retired[0].1.through), (one, cursor));
+}
+
+/// What runs on other connections once the server has handled a claim and before its answer.
+struct Race {
+    other: SqliteConnection,
+    other_replica: Replica,
+    other_credentials: Credentials,
+    second: SqliteConnection,
+    second_replica: Replica,
+    credentials: Credentials,
+}
+
+/// Carries a device's requests; once the server has handled its claim, and before the answer
+/// arrives, another device syncs and retires, and a second sync on this device's database sends
+/// an envelope naming the claimed file again, plainly.
+struct RaceWire {
+    server: Arc<Server>,
+    race: tokio::sync::Mutex<Option<Race>>,
+}
+
+impl Transport for RaceWire {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let claim = request.target.ends_with("/blobs/claim");
+        let response = self.server.send(request).await?;
+        if claim && let Some(mut r) = self.race.lock().await.take() {
+            let server = self.server.clone();
+            let clock = || server.time();
+            sqlx::query("INSERT INTO books (title) VALUES ('Emma')")
+                .execute(&mut r.other)
+                .await
+                .unwrap();
+            sync(
+                &mut r.other,
+                &r.other_replica,
+                &*server,
+                &r.other_credentials,
+                clock,
+            )
+            .await
+            .unwrap();
+            for (title, k) in [("Persuasion", 1), ("Mansfield Park", 2)] {
+                sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
+                    .bind(title)
+                    .bind(content(k).encode())
+                    .execute(&mut r.second)
+                    .await
+                    .unwrap();
+            }
+            let report = sync(
+                &mut r.second,
+                &r.second_replica,
+                &*server,
+                &r.credentials,
+                clock,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.files.plain, 1, "the racing envelope went plainly");
+        }
+        Ok(response)
+    }
+}
+
+async fn connect(path: &std::path::Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .foreign_keys(true)
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// An id recorded to claim while a claim of the same id is under way stays recorded: the claim
+/// was made before the envelope that names it again was appended.
+#[tokio::test]
+async fn an_id_added_to_claim_while_it_is_being_claimed_is_claimed_again() {
+    let mut w = library(None, 1100).await;
+    let server = w.server.clone();
+    let x = w.keys.file_name_key().blob_id(&content(1).hash);
+    server.set_blobs(false);
+    w.devices[0]
+        .run(
+            "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+            Some(content(1)),
+        )
+        .await;
+    assert_eq!(w.devices[0].sync(&server).await.unwrap().files.plain, 1);
+    server.set_blobs(true);
+    server.complete_directly(w.keys.id, x);
+    w.devices[1].sync(&server).await.unwrap();
+    // The device replaces X, and its claim of X fails, so X stays to claim.
+    w.devices[0]
+        .run("UPDATE books SET cover = NULL", None)
+        .await;
+    server.fail_if(|r| r.target.ends_with("/blobs/claim"));
+    let _ = w.devices[0].sync(&server).await;
+    server.behave();
+    assert_eq!(server.log(w.keys.id).len(), 2);
+    server.with(|s| s.max_records = Some(1));
+    let race = Race {
+        other: connect(&w.devices[1].path).await,
+        other_replica: Replica::new(registry(1)),
+        other_credentials: w.devices[1].credentials.clone(),
+        second: connect(&w.devices[0].path).await,
+        second_replica: Replica::new(registry(1)),
+        credentials: w.devices[0].credentials.clone(),
+    };
+    let wire = RaceWire {
+        server: server.clone(),
+        race: tokio::sync::Mutex::new(Some(race)),
+    };
+    let a = &mut w.devices[0];
+    let clock = || server.time();
+    sync(&mut a.conn, &a.replica, &wire, &a.credentials, clock)
+        .await
+        .unwrap();
+    assert!(wire.race.lock().await.is_none(), "the race ran");
+    let plain_at = server.log(w.keys.id).len() as u64;
+    server.with(|s| s.max_records = None);
+    for _ in 0..4 {
+        for d in 0..3 {
+            w.devices[d].sync(&server).await.unwrap();
+        }
+        server.advance(DAY);
+        server.sweep(w.keys.id);
+    }
+    let files = server.files(w.keys.id);
+    assert!(
+        files.claimed_at(&x) >= plain_at,
+        "X, appended plainly at {plain_at}, was claimed only at {}",
+        files.claimed_at(&x)
+    );
+    assert!(files.deleted.iter().all(|d| d.id != x), "X was deleted");
 }

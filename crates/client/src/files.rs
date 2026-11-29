@@ -170,7 +170,8 @@ pub(crate) async fn add_candidates(
             "INSERT INTO fongo_client_retiring (library, hash, since)
              SELECT ?1, ?2, ?3 WHERE EXISTS (
                 SELECT 1 FROM fongo_client_state WHERE library = ?1 AND skipped IS NULL)
-             ON CONFLICT (library, hash) DO UPDATE SET sent_at = NULL, sent_through = NULL",
+             ON CONFLICT (library, hash)
+             DO UPDATE SET sent_at = NULL, sent_through = NULL, added = added + 1",
         )
         .bind(&library.0[..])
         .bind(&hash.0[..])
@@ -188,11 +189,14 @@ pub(crate) async fn add_unclaimed(
     ids: &[BlobId],
 ) -> Result<(), Error> {
     for id in ids {
-        sqlx::query("INSERT OR IGNORE INTO fongo_client_unclaimed (library, id) VALUES (?, ?)")
-            .bind(&library.0[..])
-            .bind(&id.0[..])
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(
+            "INSERT INTO fongo_client_unclaimed (library, id) VALUES (?, ?)
+             ON CONFLICT (library, id) DO UPDATE SET added = added + 1",
+        )
+        .bind(&library.0[..])
+        .bind(&id.0[..])
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }
@@ -316,8 +320,19 @@ struct Snapshot {
     unclaimed: bool,
     pending: bool,
     claim: Vec<FileRef>,
-    /// Candidates due, whether the state refers to each, and whether a retirement was sent.
-    due: Vec<(ContentHash, bool, bool)>,
+    due: Vec<Due>,
+}
+
+/// A candidate due, as the snapshot read it.
+struct Due {
+    hash: ContentHash,
+    /// The state refers to it.
+    referred: bool,
+    /// A retirement of it was sent.
+    sent: bool,
+    /// How many times it was recorded: a write that acts on what the snapshot read applies only
+    /// while this is unchanged.
+    added: i64,
 }
 
 async fn snapshot(
@@ -344,7 +359,7 @@ async fn snapshot(
         let settling = replica.settling(&mut tx).await?;
         let cutoff = i64::try_from(now.saturating_sub(RESEND_SECS)).unwrap_or(i64::MAX);
         let rows = sqlx::query(
-            "SELECT hash, sent_through IS NOT NULL FROM fongo_client_retiring
+            "SELECT hash, sent_through IS NOT NULL, added FROM fongo_client_retiring
               WHERE library = ? AND (sent_at IS NULL OR sent_at <= ?)
               ORDER BY sent_at IS NOT NULL, sent_at, hash LIMIT ?",
         )
@@ -354,15 +369,22 @@ async fn snapshot(
         .fetch_all(&mut *tx)
         .await?;
         let mut hashes = Vec::with_capacity(rows.len());
-        let mut sent = Vec::with_capacity(rows.len());
+        let mut due = Vec::with_capacity(rows.len());
         for r in &rows {
             let bytes: Vec<u8> = r.try_get(0)?;
             let hash = <[u8; 32]>::try_from(bytes.as_slice())
                 .map_err(|_| state::corrupt("a candidate is not 32 bytes"))?;
             hashes.push(ContentHash(hash));
-            sent.push(r.try_get::<bool, _>(1)?);
+            due.push(Due {
+                hash: ContentHash(hash),
+                referred: false,
+                sent: r.try_get(1)?,
+                added: r.try_get(2)?,
+            });
         }
-        let refers = replica.refers(&mut tx, &hashes).await?;
+        for (due, referred) in due.iter_mut().zip(replica.refers(&mut tx, &hashes).await?) {
+            due.referred = referred;
+        }
         Ok::<_, Error>(Snapshot {
             cursor: seq_of(row.try_get(0)?)?,
             sending: row.try_get(1)?,
@@ -372,12 +394,7 @@ async fn snapshot(
             unclaimed: row.try_get(5)?,
             pending: settling.pending,
             claim: settling.claim,
-            due: hashes
-                .into_iter()
-                .zip(refers)
-                .zip(sent)
-                .map(|((h, r), s)| (h, r, s))
-                .collect(),
+            due,
         })
     }
     .await;
@@ -483,8 +500,8 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 ) -> Result<bool, Error> {
     let library = credentials.library_id();
     loop {
-        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT id FROM fongo_client_unclaimed WHERE library = ? ORDER BY id LIMIT ?",
+        let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT id, added FROM fongo_client_unclaimed WHERE library = ? ORDER BY id LIMIT ?",
         )
         .bind(&library.0[..])
         .bind(i64::try_from(max).unwrap_or(i64::MAX))
@@ -493,7 +510,9 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         if rows.is_empty() {
             return Ok(true);
         }
-        let ids = state::ids_of(Some(rows.concat()))?.unwrap_or_default();
+        let bytes: Vec<u8> = rows.iter().flat_map(|(id, _)| id.clone()).collect();
+        let ids = state::ids_of(Some(bytes))?.unwrap_or_default();
+        let added: Vec<i64> = rows.iter().map(|(_, added)| *added).collect();
         let claimed = post(
             rpc,
             credentials,
@@ -506,13 +525,17 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         };
         let _: MissingBlobs = json(&body, "a claim's answer is not the documented JSON")?;
         report.claimed += ids.len();
+        // An id recorded again since it was read may name an envelope appended after the claim.
         write(conn, steps, async |tx: &mut SqliteConnection| {
-            for id in &ids {
-                sqlx::query("DELETE FROM fongo_client_unclaimed WHERE library = ? AND id = ?")
-                    .bind(&library.0[..])
-                    .bind(&id.0[..])
-                    .execute(&mut *tx)
-                    .await?;
+            for (id, added) in ids.iter().zip(&added) {
+                sqlx::query(
+                    "DELETE FROM fongo_client_unclaimed WHERE library = ? AND id = ? AND added = ?",
+                )
+                .bind(&library.0[..])
+                .bind(&id.0[..])
+                .bind(added)
+                .execute(&mut *tx)
+                .await?;
             }
             Ok(())
         })
@@ -583,18 +606,13 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 ) -> Result<(), Error> {
     let library = credentials.library_id();
     let key = credentials.library().file_name_key();
-    let referred: Vec<ContentHash> = snap.due.iter().filter(|d| d.1).map(|d| d.0).collect();
-    let rest: Vec<(ContentHash, bool)> = snap
-        .due
-        .iter()
-        .filter(|d| !d.1)
-        .map(|d| (d.0, d.2))
-        .collect();
+    let referred: Vec<&Due> = snap.due.iter().filter(|d| d.referred).collect();
+    let rest: Vec<&Due> = snap.due.iter().filter(|d| !d.referred).collect();
     let mut retired = Vec::new();
     let mut checked = Vec::new();
     let mut gone = Vec::new();
     for list in rest.chunks(max) {
-        let ids: Vec<BlobId> = list.iter().map(|(h, _)| key.blob_id(h)).collect();
+        let ids: Vec<BlobId> = list.iter().map(|d| key.blob_id(&d.hash)).collect();
         let asked = post(
             rpc,
             credentials,
@@ -608,13 +626,13 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         let complete: CompleteBlobs = json(&body, "a query's answer is not the documented JSON")?;
         let complete: HashSet<BlobId> = complete.complete.into_iter().collect();
         let mut to_retire = Vec::new();
-        for (&(hash, sent), id) in list.iter().zip(&ids) {
+        for (&due, id) in list.iter().zip(&ids) {
             if complete.contains(id) {
-                to_retire.push((hash, *id));
-            } else if sent {
-                gone.push(hash);
+                to_retire.push((due, *id));
+            } else if due.sent {
+                gone.push(due);
             } else {
-                checked.push(hash);
+                checked.push(due);
             }
         }
         if to_retire.is_empty() {
@@ -629,31 +647,36 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             break;
         }
         report.retired += to_retire.len();
-        retired.extend(to_retire.into_iter().map(|(h, _)| h));
+        retired.extend(to_retire.into_iter().map(|(d, _)| d));
     }
     let through = as_i64(snap.cursor)?;
     let at = i64::try_from(now).unwrap_or(i64::MAX);
+    // A candidate recorded again since the snapshot is due again, whatever was found here.
     write(conn, steps, async |tx: &mut SqliteConnection| {
-        for hash in referred.iter().chain(&gone) {
-            sqlx::query("DELETE FROM fongo_client_retiring WHERE library = ? AND hash = ?")
-                .bind(&library.0[..])
-                .bind(&hash.0[..])
-                .execute(&mut *tx)
-                .await?;
+        for due in referred.iter().chain(&gone) {
+            sqlx::query(
+                "DELETE FROM fongo_client_retiring WHERE library = ? AND hash = ? AND added = ?",
+            )
+            .bind(&library.0[..])
+            .bind(&due.hash.0[..])
+            .bind(due.added)
+            .execute(&mut *tx)
+            .await?;
         }
-        for (hash, through) in retired
+        for (due, through) in retired
             .iter()
-            .map(|h| (h, Some(through)))
-            .chain(checked.iter().map(|h| (h, None)))
+            .map(|d| (d, Some(through)))
+            .chain(checked.iter().map(|d| (d, None)))
         {
             sqlx::query(
                 "UPDATE fongo_client_retiring SET sent_at = ?, sent_through = coalesce(?, sent_through)
-                  WHERE library = ? AND hash = ?",
+                  WHERE library = ? AND hash = ? AND added = ?",
             )
             .bind(at)
             .bind(through)
             .bind(&library.0[..])
-            .bind(&hash.0[..])
+            .bind(&due.hash.0[..])
+            .bind(due.added)
             .execute(&mut *tx)
             .await?;
         }

@@ -83,20 +83,24 @@ const PASSED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_passed (
     PRIMARY KEY (library, seq))";
 
 /// Ids of files appended without their claims, at the batch path, and not claimed since: each is
-/// claimed before the device next reports that it has settled.
+/// claimed before the device next reports that it has settled. `added` counts the times an id
+/// was recorded, so that a claim forgets only what it read.
 const UNCLAIMED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_unclaimed (
     library BLOB NOT NULL,
     id BLOB NOT NULL,
+    added INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (library, id)) WITHOUT ROWID";
 
 /// Contents the state stopped referring to, to retire once a settled state says nothing refers to
-/// them: since when, and when and through what position a retirement or a query was last sent.
+/// them: since when, when and through what position a retirement or a query was last sent, and
+/// how many times it was recorded, so that what a sync read is not taken for a later record.
 const RETIRING: &str = "CREATE TABLE IF NOT EXISTS fongo_client_retiring (
     library BLOB NOT NULL,
     hash BLOB NOT NULL,
     since INTEGER NOT NULL,
     sent_at INTEGER,
     sent_through INTEGER,
+    added INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (library, hash)) WITHOUT ROWID";
 
 /// What layout 2 adds to layout 1's `fongo_client_state`, after renaming two of its columns.
