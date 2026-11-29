@@ -1473,10 +1473,19 @@ impl Replica {
     }
 
     /// Refuses a registry that declares as naming files a field a registry this database was
-    /// installed under declared otherwise, or the reverse.
+    /// installed under declared otherwise, or the reverse, and one that lacks a field such a
+    /// registry declared for a collection it declares, unless it retires it.
     fn kinds_kept(&self, db: &Db) -> Result<()> {
         for c in self.registry.collections() {
             let (files, other) = declared_before(db, &c.name)?;
+            if let Some(field) = files.iter().chain(&other).find(|name| {
+                !c.fields.iter().any(|f| &f.name == *name) && !self.registry.retired(&c.name, name)
+            }) {
+                return Err(Error::NewerRegistry {
+                    collection: c.name.clone(),
+                    field: field.clone(),
+                });
+            }
             for f in &c.fields {
                 let names_files = matches!(f.kind, Kind::File);
                 let was = if names_files { &other } else { &files };

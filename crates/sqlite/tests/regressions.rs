@@ -705,12 +705,16 @@ async fn a_given_up_row_held_by_another_table_waits_and_its_edits_are_sent() {
 const RATED: &[&str] =
     &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, status TEXT, finished INTEGER)"];
 
+/// Before `finished` was declared, or after it was retired: a registry that leaves out a field
+/// the database knows is refused unless it retires it.
 fn before() -> Registry {
     Registry::new(vec![
         Collection::minted("books", "books", "id")
             .field("title")
             .field("status"),
     ])
+    .unwrap()
+    .retire("books", "finished")
     .unwrap()
 }
 
@@ -778,7 +782,10 @@ async fn a_database_installed_before_fields_were_recorded_adopts_a_new_field() {
         .await;
     settle(&mut peers, &mut hub).await;
     peers[0]
-        .run("DELETE FROM fongo_meta WHERE key LIKE 'fields:%' OR key LIKE 'together:%'")
+        .run(
+            "DELETE FROM fongo_meta WHERE key LIKE 'fields:%' OR key LIKE 'together:%'
+                OR key LIKE 'plain:%' OR key LIKE 'files:%'",
+        )
         .await;
     upgrade(&mut peers[0], after()).await;
     settle(&mut peers, &mut hub).await;
@@ -811,6 +818,7 @@ const WIDE: &[&str] = &[
                                              finished INTEGER, rating INTEGER)",
 ];
 
+/// Before `rating` was declared, or after it was retired.
 fn paired() -> Registry {
     Registry::new(vec![
         Collection::minted("books", "books", "id")
@@ -819,6 +827,8 @@ fn paired() -> Registry {
             .field("finished")
             .together(&["status", "finished"]),
     ])
+    .unwrap()
+    .retire("books", "rating")
     .unwrap()
 }
 
@@ -1639,17 +1649,30 @@ fn found(version: u8) -> Registry {
         .field("title")
         .field("status")
         .field("finished");
-    let books = match version {
-        0 => books.together(&["status", "finished"]),
-        1 => books
-            .field("rating")
-            .together(&["status", "finished", "rating"]),
-        _ => books
-            .field("rating")
-            .field("extra")
-            .together(&["status", "finished", "rating"]),
+    let (books, retired): (_, &[&str]) = match version {
+        0 => (
+            books.together(&["status", "finished"]),
+            &["rating", "extra"],
+        ),
+        1 => (
+            books
+                .field("rating")
+                .together(&["status", "finished", "rating"]),
+            &["extra"],
+        ),
+        _ => (
+            books
+                .field("rating")
+                .field("extra")
+                .together(&["status", "finished", "rating"]),
+            &[],
+        ),
     };
-    Registry::new(vec![books]).unwrap()
+    let mut registry = Registry::new(vec![books]).unwrap();
+    for field in retired {
+        registry = registry.retire("books", field).unwrap();
+    }
+    registry
 }
 
 /// Requires that no two of `sent` give one register one clock.

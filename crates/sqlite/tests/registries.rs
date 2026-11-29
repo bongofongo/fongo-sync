@@ -1,14 +1,16 @@
 //! Two versions of one application, an older registry and a newer one that adds a field or a
-//! collection, installed in turn on one database, as two programs of the application at
-//! different versions sharing one data directory do. An edit the newer one's user makes reaches
-//! every replica, whichever registry's triggers were installed when it was made. A collection the
-//! older registry lacks is left without triggers by its install, so the newer one finds capture
-//! lost and resumes.
+//! collection, used in turn on one database, as two programs of the application at different
+//! versions sharing one data directory do. A registry that lacks a field a registry this database
+//! was installed under declared is refused by every operation, changing nothing, so an edit the
+//! newer one's user makes reaches every replica once the newer program runs again. A collection
+//! the older registry lacks is left without triggers by its install, so the newer one finds
+//! capture lost and resumes.
 
 mod support;
 
-use fongo_sync_sqlite::core::Change;
+use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume};
+use sqlx::SqliteConnection;
 use support::peer::{Peer, later};
 
 const SCHEMA: &[&str] = &[
@@ -60,9 +62,10 @@ enum When {
 }
 
 /// Device `b`, on the newer registry, sets `edited` to 'x', and device `a` takes it. Then on
-/// `a` the user sets it to 'y' while the two registries install in turn, and `a` sends.
-/// Where the newer install refuses, as capture lost, `a` resumes sending what changed. Returns
-/// what `a` shows, what it sent, and what `b` shows after taking it.
+/// `a` the user sets it to 'y' while the older program opens the database, and `a` sends once
+/// the newer program opens it again. Where the newer install refuses, as capture lost, `a`
+/// resumes sending what changed. Returns what `a` shows, what it sent, and what `b` shows after
+/// taking it.
 async fn alternate(
     newer: fn() -> Registry,
     table: &str,
@@ -85,13 +88,14 @@ async fn alternate(
 
     later();
     let edit = format!("UPDATE {table} SET {edited} = 'y'");
+    let lacks_a_field = table == "books";
     match when {
         When::BeforeOlderInstalls => {
             a.run(&edit).await;
-            a.upgrade(older()).await;
+            opens_older(&mut a.conn, lacks_a_field).await;
         }
         When::WhileOlderInstalled => {
-            a.upgrade(older()).await;
+            opens_older(&mut a.conn, lacks_a_field).await;
             a.run(&edit).await;
         }
     }
@@ -113,21 +117,64 @@ async fn assert_kept(newer: fn() -> Registry, table: &str, edited: &str, when: W
     assert_eq!(there, ["y"], "sent {sent:?}");
 }
 
+/// The older program installs its registry: refused, changing nothing, where it lacks a field the
+/// database knows.
+async fn opens_older(conn: &mut SqliteConnection, refused: bool) {
+    let older = Replica::new(older());
+    if refused {
+        let before = dump(conn).await;
+        newer_registry(older.install(conn).await);
+        assert_eq!(dump(conn).await, before);
+    } else {
+        older.install(conn).await.unwrap();
+    }
+}
+
+/// Requires `outcome` to be the refusal of a registry lacking `books.subtitle`.
+#[track_caller]
+fn newer_registry<T: std::fmt::Debug>(outcome: Result<T, Error>) {
+    match outcome {
+        Err(Error::NewerRegistry { collection, field }) => {
+            assert_eq!((collection.as_str(), field.as_str()), ("books", "subtitle"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Every object in the schema and every row of every table, the kernel's included.
+async fn dump(conn: &mut SqliteConnection) -> Vec<String> {
+    let mut out: Vec<String> = support::rows(conn, "SELECT * FROM sqlite_master", &[])
+        .await
+        .into_iter()
+        .map(|row| format!("sqlite_master {row:?}"))
+        .collect();
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY 1",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    for t in tables {
+        for row in support::rows(conn, &format!("SELECT * FROM \"{t}\""), &[]).await {
+            out.push(format!("{t} {row:?}"));
+        }
+    }
+    out.sort();
+    out
+}
+
 #[tokio::test]
-#[ignore = "known fault: an edit to a field the older registry lacks, made before it installs, is adopted at the oldest clock and loses to an earlier write"]
-async fn an_edit_to_a_new_field_made_before_the_older_registry_installs_is_kept() {
+async fn an_edit_to_a_new_field_made_before_the_older_registry_is_refused_is_kept() {
     assert_kept(newer, "books", "subtitle", When::BeforeOlderInstalls).await;
 }
 
 #[tokio::test]
-#[ignore = "known fault: an edit to a field the older registry lacks, made while its triggers are installed, is adopted at the oldest clock and loses to an earlier write"]
-async fn an_edit_to_a_new_field_made_while_the_older_registry_is_installed_is_kept() {
+async fn an_edit_to_a_new_field_made_after_the_older_registry_is_refused_is_kept() {
     assert_kept(newer, "books", "subtitle", When::WhileOlderInstalled).await;
 }
 
 #[tokio::test]
-#[ignore = "known fault: an edit to a field in a set the older registry lacks, made before it installs, is never sent and the row is rewritten to an earlier write"]
-async fn an_edit_to_a_new_field_in_a_set_made_before_the_older_registry_installs_is_kept() {
+async fn an_edit_to_a_new_field_in_a_set_made_before_the_older_registry_is_refused_is_kept() {
     assert_kept(
         newer_together,
         "books",
@@ -138,8 +185,7 @@ async fn an_edit_to_a_new_field_in_a_set_made_before_the_older_registry_installs
 }
 
 #[tokio::test]
-#[ignore = "known fault: an edit to a field in a set the older registry lacks, made while its triggers are installed, is never sent and the row is rewritten to an earlier write"]
-async fn an_edit_to_a_new_field_in_a_set_made_while_the_older_registry_is_installed_is_kept() {
+async fn an_edit_to_a_new_field_in_a_set_made_after_the_older_registry_is_refused_is_kept() {
     assert_kept(
         newer_together,
         "books",
@@ -169,4 +215,148 @@ async fn an_edit_to_a_new_collection_made_while_the_older_registry_is_installed_
         When::WhileOlderInstalled,
     )
     .await;
+}
+
+/// Every operation that reads the registry refuses one lacking a field the database knows, and
+/// changes nothing, suspended or not; the newer registry then goes on as before.
+#[tokio::test]
+async fn every_operation_refuses_a_registry_lacking_a_known_field_and_changes_nothing() {
+    let mut a = Peer::new(SCHEMA, newer()).await;
+    a.run("INSERT INTO books (title, subtitle) VALUES ('Middlemarch', 'A Study')")
+        .await;
+    a.run("INSERT INTO books (title) VALUES ('Romola')").await;
+    a.replica.collect(&mut a.conn).await.unwrap();
+    a.run("UPDATE books SET subtitle = 'of Provincial Life' WHERE id = 1")
+        .await;
+    let older = Replica::new(older());
+    let c = &mut a.conn;
+    let before = dump(c).await;
+    newer_registry(older.install(c).await);
+    newer_registry(older.install_reported(c).await);
+    newer_registry(older.install_step(c, 1).await);
+    newer_registry(older.resume(c, Resume::Send).await);
+    newer_registry(older.resume_reported(c, Resume::Baseline).await);
+    newer_registry(older.suspend(c).await);
+    newer_registry(older.suspend_reported(c).await);
+    newer_registry(older.collect(c).await);
+    newer_registry(older.collect_reported(c).await);
+    newer_registry(older.collect_step(c, 1).await);
+    newer_registry(older.uncollected_rows(c, 10).await);
+    newer_registry(older.apply(c, &[]).await);
+    newer_registry(older.resend(c).await);
+    newer_registry(older.purge_step(c, u64::MAX, None, 10).await);
+    newer_registry(older.declare_same(c, "books", "[1]", "[2]").await);
+    assert_eq!(dump(c).await, before);
+
+    // Suspended, an install is refused as suspended, and suspending again changes nothing.
+    a.replica.suspend(c).await.unwrap();
+    let before = dump(c).await;
+    assert!(matches!(older.install(c).await, Err(Error::Suspended)));
+    newer_registry(older.resume(c, Resume::Send).await);
+    newer_registry(older.resume_reported(c, Resume::Baseline).await);
+    older.suspend(c).await.unwrap();
+    assert_eq!(dump(c).await, before);
+    a.replica.resume(c, Resume::Send).await.unwrap();
+    let mut hub = Vec::new();
+    let sent = a.push(&mut hub).await;
+    assert!(
+        sent.iter()
+            .any(|c| c.field == "subtitle" && c.value == Value::Text("of Provincial Life".into())),
+        "{sent:?}"
+    );
+}
+
+/// An upgrade that only adds fields or collections installs, as does the registry a database was
+/// last installed under, whatever it adds.
+#[tokio::test]
+async fn an_upgrade_that_adds_fields_installs() {
+    let mut a = Peer::new(SCHEMA, older()).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.upgrade(newer_collection()).await;
+    a.upgrade(newer()).await;
+    a.run("UPDATE books SET subtitle = 'A Study'").await;
+    a.upgrade(newer_together()).await;
+    a.install().await;
+    let mut hub = Vec::new();
+    let sent = a.push(&mut hub).await;
+    assert!(sent.iter().any(|c| c.field == "subtitle"), "{sent:?}");
+}
+
+/// A database whose kernel tables an older layout laid recorded only the fields of the registry
+/// it was last installed under: that registry still opens it, upgrading it, and so does one that
+/// adds a field; one lacking a field it recorded is refused.
+#[tokio::test]
+async fn a_database_of_an_older_layout_opens_with_its_own_registry() {
+    for (layout, upgrade) in [(4, false), (4, true), (3, false)] {
+        let mut a = Peer::new(SCHEMA, newer()).await;
+        a.run("INSERT INTO books (title, subtitle) VALUES ('Middlemarch', 'A Study')")
+            .await;
+        a.replica.collect(&mut a.conn).await.unwrap();
+        let mut downgrade = vec![
+            "DROP INDEX fongo_shadow_files".to_string(),
+            "DROP INDEX fongo_foreign_files".to_string(),
+            "DROP INDEX fongo_pins_files".to_string(),
+            "ALTER TABLE fongo_pins DROP COLUMN shown".to_string(),
+            "DELETE FROM fongo_meta WHERE key LIKE 'files:%' OR key LIKE 'plain:%'".to_string(),
+            format!("UPDATE fongo_meta SET value = {layout} WHERE key = 'layout'"),
+        ];
+        if layout == 3 {
+            downgrade.extend([
+                "DROP INDEX fongo_found_batch".to_string(),
+                "DROP TABLE fongo_found".to_string(),
+                "DROP INDEX fongo_dirty_order".to_string(),
+            ]);
+        }
+        for sql in &downgrade {
+            a.run(sql).await;
+        }
+        let c = &mut a.conn;
+        newer_registry(Replica::new(older()).install(c).await);
+        let registry = if upgrade {
+            Registry::new(vec![
+                Collection::minted("books", "books", "id")
+                    .field("title")
+                    .field("subtitle")
+                    .file("cover"),
+            ])
+            .unwrap()
+        } else {
+            newer()
+        };
+        if upgrade {
+            a.run("ALTER TABLE books ADD COLUMN cover BLOB").await;
+        }
+        a.upgrade(registry).await;
+        a.run("UPDATE books SET subtitle = 'of Provincial Life'")
+            .await;
+        let mut hub = Vec::new();
+        let sent = a.push(&mut hub).await;
+        assert!(sent.iter().any(|c| c.field == "subtitle"), "{sent:?}");
+        let refused = Replica::new(older()).install(&mut a.conn).await;
+        assert!(
+            matches!(refused, Err(Error::NewerRegistry { .. })),
+            "{refused:?}"
+        );
+    }
+}
+
+/// A registry that retires the field it lacks installs: the field is neither captured nor shown.
+#[tokio::test]
+async fn a_registry_that_retires_a_known_field_installs() {
+    let mut hub = Vec::new();
+    let mut a = Peer::new(SCHEMA, newer()).await;
+    a.checking = false;
+    a.run("INSERT INTO books (title, subtitle) VALUES ('Middlemarch', 'A Study')")
+        .await;
+    a.push(&mut hub).await;
+    assert!(newer().retire("books", "subtitle").is_err());
+    assert!(older().retire("shelves", "name").is_err());
+    a.upgrade(older().retire("books", "subtitle").unwrap())
+        .await;
+    a.run("UPDATE books SET subtitle = 'of Provincial Life', title = 'Romola'")
+        .await;
+    let sent = a.push(&mut hub).await;
+    assert!(sent.iter().all(|c| c.field != "subtitle"), "{sent:?}");
+    assert!(sent.iter().any(|c| c.field == "title"), "{sent:?}");
 }

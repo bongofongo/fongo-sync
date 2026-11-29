@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use fongo_sync_sqlite::core::{Change, Gid, Strategy as Merge, Value};
 use fongo_sync_sqlite::{
-    Applied, Collection, Conflict, Held, LocalDefault, Registry, Replica, Resume,
+    Applied, Collection, Conflict, Error, Held, LocalDefault, Registry, Replica, Resume,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -1683,7 +1683,7 @@ async fn uninstalling_leaves_only_the_application_tables() {
 }
 
 #[tokio::test]
-async fn a_field_added_later_takes_what_rows_hold_and_one_removed_is_ignored() {
+async fn a_field_added_later_takes_what_rows_hold_and_one_removed_is_refused() {
     let schema =
         ["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, year INTEGER, pages INTEGER)"];
     let before = || {
@@ -1695,6 +1695,15 @@ async fn a_field_added_later_takes_what_rows_hold_and_one_removed_is_ignored() {
         .unwrap()
     };
     let after = || {
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("pages")
+                .field("year"),
+        ])
+        .unwrap()
+    };
+    let without_pages = || {
         Registry::new(vec![
             Collection::minted("books", "books", "id")
                 .field("title")
@@ -1728,7 +1737,27 @@ async fn a_field_added_later_takes_what_rows_hold_and_one_removed_is_ignored() {
         .run("UPDATE books SET year = 1872, pages = 1")
         .await;
     settle(&mut peers, &mut hub).await;
-    assert_eq!(peers[0].lines(years).await, ["1872 880"]);
+    assert_eq!(peers[0].lines(years).await, ["1872 1"]);
+
+    // A field is never left out of a registry.
+    let refused = Replica::new(without_pages())
+        .install(&mut peers[0].conn)
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::NewerRegistry { collection, field })
+            if (collection.as_str(), field.as_str()) == ("books", "pages")),
+        "{refused:?}"
+    );
+    // Retired, it is ignored: what is written to it here is not sent, and what comes from
+    // elsewhere is kept, not shown.
+    assert!(after().retire("books", "pages").is_err());
+    peers[0].replica = Replica::new(without_pages().retire("books", "pages").unwrap());
+    peers[0].install().await;
+    peers[0].run("UPDATE books SET pages = 2").await;
+    peers[1].run("UPDATE books SET pages = 3").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(peers[0].lines(years).await, ["1872 2"]);
+    assert_eq!(peers[1].lines(years).await, ["1872 3"]);
 }
 
 /// Lets the wall clock move on, so the next edit is stamped later than the last.

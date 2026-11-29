@@ -33,6 +33,26 @@ layout in every call, and layouts 3 and 4 in every call but `install`, `install_
 `Error::NotInstalled`, and with some of them missing every call but `uninstall` fails with
 `Error::Corrupt`.
 
+A registry only grows: a field is never left out of one. A field the application no longer uses,
+whose column it drops or renames, is retired with `Registry::retire`: neither captured nor shown,
+and what other devices still write to it kept as for any field the registry does not declare.
+Declaring a retired field again later takes what its column then holds as the oldest
+write, so what the application wrote there while it was retired loses to any write of the field
+made elsewhere. The database records every field a registry it was installed under declared
+for each collection, and every operation that reads the registry (an install, resume, suspend,
+collect, apply, resend, purge or declaration) refuses one that lacks such a field, with
+`Error::NewerRegistry` naming it, before changing anything, unless the registry retires it. On a
+database whose capture is suspended, an install answers `Error::Suspended` first and a suspend
+changes nothing and succeeds, as for any registry; a resume refuses it. That is a program of an older version
+of the application opening a database a newer one used: had it run, it would neither capture nor
+show that field, and edits made to it meanwhile would be lost. The newer program opens the
+database as it was left. A registry that leaves out a whole collection is not refused: the
+changes it receives for that collection are kept for a registry that has it, and a later install
+of such a registry finds the collection's capture lost, refuses with `Error::Suspended`, and
+`Replica::resume` sends what was written meanwhile. A database whose kernel tables an older
+layout laid recorded only the fields of the registry it was last installed under, and is held
+to those.
+
 Each collection in the registry is a table with a key: minted (a local integer id the kernel maps
 to a global one) or natural (key fields every replica derives the same id from). Its fields are
 plain values or references to minted collections, merged by clock or by greatest value; a
