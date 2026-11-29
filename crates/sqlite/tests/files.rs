@@ -2078,3 +2078,67 @@ async fn no_operation_fails_for_what_a_file_column_holds() {
     assert!(replica.files_to_claim(&mut b).await.unwrap().is_empty());
     assert!(every_file(&replica, &mut b, 10).await.is_empty());
 }
+
+/// A row held back that shows a file no change held names, under a registry installed later that
+/// leaves the file field out: the file is still claimed and referred to.
+#[tokio::test]
+async fn a_row_held_back_refers_to_its_file_under_a_registry_that_leaves_the_field_out() {
+    let world = World::new(39);
+    let mut c = world.connect(0).await;
+    run(
+        &mut c,
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT CHECK (title <> 'refused'), cover BLOB)",
+    )
+    .await;
+    let marking = cover(Some(true));
+    marking.install(&mut c).await.unwrap();
+    with_file(
+        &mut c,
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    marking.collect(&mut c).await.unwrap();
+    sent(&marking, &mut c).await;
+    let mine = marking.gid_of(&mut c, "books", 1).await.unwrap().unwrap();
+    let at = |field: &str, value: Value, n: u32| Change {
+        collection: "books".into(),
+        gid: mine,
+        field: field.into(),
+        value,
+        clock: Hlc {
+            wall_ms: 0xFFFF_FFFF_0000,
+            counter: n,
+            node: Gid([200; 16]),
+        },
+    };
+    marking
+        .apply(
+            &mut c,
+            &[
+                at("title", Value::Text("refused".into()), 1),
+                at("cover", Value::Blob(file(2).encode()), 2),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(!marking.inspect(&mut c).await.unwrap().held.is_empty());
+    assert!(
+        marking
+            .files_to_claim(&mut c)
+            .await
+            .unwrap()
+            .contains(&file(1))
+    );
+    let leaving = cover(None);
+    leaving.install(&mut c).await.unwrap();
+    assert!(!leaving.inspect(&mut c).await.unwrap().held.is_empty());
+    assert!(refers(&leaving, &mut c, file(1)).await);
+    assert!(
+        leaving
+            .files_to_claim(&mut c)
+            .await
+            .unwrap()
+            .contains(&file(1))
+    );
+}

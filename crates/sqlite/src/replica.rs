@@ -400,7 +400,7 @@ fn declared_before(db: &Db, collection: &str) -> Result<(BTreeSet<String>, BTree
 pub(crate) fn files_ever_declared(db: &Db) -> Result<BTreeSet<(String, String)>> {
     let mut out = BTreeSet::new();
     for r in db.query(
-        "SELECT key, value FROM fongo_meta WHERE key LIKE 'files:%'",
+        "SELECT key, value FROM fongo_meta WHERE key >= 'files:' AND key < 'files;'",
         &[],
     )? {
         let Some(collection) = as_text(&r[0])?.strip_prefix("files:") else {

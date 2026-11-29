@@ -12,12 +12,12 @@ use fongo_sync_core::{Change, DELETED, Gid, Strategy, Value, wins};
 use fongo_sync_protocol::{ContentHash, FILE_REF_FORMAT, FileRef};
 use sqlx::SqliteConnection;
 
-use crate::db::{Db, as_gid, as_text, loaded};
+use crate::db::{Db, as_gid, as_text, loaded, quoted};
 use crate::error::{Error, Result};
 use crate::registry::{Collection, Key, Kind, file_of};
-use crate::replica::{Ctx, Replica, rows_of, with_db};
+use crate::replica::{Ctx, Replica, files_ever_declared, rows_of, with_db};
 use crate::store::{Facts, MAY_NAME_A_FILE, as_clock, state};
-use crate::tables::read_row;
+use crate::tables::{key_param, where_key};
 
 /// What an operation did to the files this replica refers to, as [`Replica::refers`] counts them,
 /// by content hash.
@@ -238,7 +238,72 @@ fn held_keys(
 
 const PINNED: &str = "shown >= x'01' AND shown < x'02'";
 
+/// The columns of `c`'s table that name files: the fields the registry declares so, and those
+/// any registry the database was installed under declared so that the table still has.
+fn file_columns(db: &Db, c: &Collection, ever: &BTreeSet<(String, String)>) -> Result<Vec<String>> {
+    let mut out: BTreeSet<String> = c
+        .fields
+        .iter()
+        .filter(|f| matches!(f.kind, Kind::File))
+        .map(|f| f.name.clone())
+        .collect();
+    let recorded: Vec<&String> = ever
+        .iter()
+        .filter(|(name, f)| *name == c.name && !out.contains(f))
+        .map(|(_, f)| f)
+        .collect();
+    if !recorded.is_empty() {
+        let columns: BTreeSet<String> = db
+            .query(
+                "SELECT name FROM pragma_table_info(?1)",
+                &[Value::Text(c.table.clone())],
+            )?
+            .iter()
+            .map(|r| as_text(&r[0]).map(str::to_string))
+            .collect::<Result<_>>()?;
+        out.extend(
+            recorded
+                .into_iter()
+                .filter(|f| columns.contains(*f))
+                .cloned(),
+        );
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// Every reference the row at `key` shows in `columns`.
+fn row_files(db: &Db, c: &Collection, columns: &[String], key: &str) -> Result<Vec<FileRef>> {
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let select: Vec<String> = columns.iter().map(|f| quoted(f)).collect();
+    let sql = format!(
+        "SELECT {} FROM {} WHERE {}",
+        select.join(", "),
+        quoted(&c.table),
+        where_key(c)
+    );
+    Ok(db
+        .query(&sql, &[key_param(c, key)?])?
+        .iter()
+        .flatten()
+        .filter_map(file_of)
+        .collect())
+}
+
 impl Replica {
+    /// Whether `collection.field` names files, by this registry or any registry the database
+    /// was installed under.
+    fn names_files_ever(
+        &self,
+        ever: &BTreeSet<(String, String)>,
+        collection: &str,
+        field: &str,
+    ) -> bool {
+        self.registry.is_file(collection, field)
+            || ever.contains(&(collection.to_string(), field.to_string()))
+    }
+
     fn file_set(&self) -> BTreeSet<(String, String)> {
         self.registry
             .file_fields()
@@ -251,6 +316,7 @@ impl Replica {
     /// `hash`.
     fn pinned_holds(&self, db: &Db, hash: &ContentHash) -> Result<bool> {
         let (from, to) = span(hash);
+        let ever = files_ever_declared(db)?;
         let mut read = 0;
         for r in db.query(
             &format!(
@@ -260,7 +326,9 @@ impl Replica {
             &[from, to],
         )? {
             read += 1;
-            if file_of(&r[0]).is_some() && self.registry.is_file(as_text(&r[1])?, as_text(&r[2])?) {
+            if file_of(&r[0]).is_some()
+                && self.names_files_ever(&ever, as_text(&r[1])?, as_text(&r[2])?)
+            {
                 return Ok(true);
             }
         }
@@ -270,7 +338,8 @@ impl Replica {
     /// Calls `each` with every reference the rows of entities held back show in fields declared
     /// as naming files. Reads every row held back.
     fn held_back(&self, db: &Db, mut each: impl FnMut(Vec<u8>)) -> Result<()> {
-        if self.registry.file_fields().is_empty() {
+        let ever = files_ever_declared(db)?;
+        if self.registry.file_fields().is_empty() && ever.is_empty() {
             return Ok(());
         }
         let ev = self.evaluator();
@@ -282,17 +351,13 @@ impl Replica {
                 continue;
             };
             let c = self.collection(idx);
-            if !c.fields.iter().any(|f| matches!(f.kind, Kind::File)) {
+            let columns = file_columns(db, c, &ever)?;
+            if columns.is_empty() {
                 continue;
             }
             for key in held_keys(db, &mut session, name, as_gid(&r[1])?)? {
-                let Some(row) = read_row(db, c, &key)? else {
-                    continue;
-                };
-                for f in c.fields.iter().filter(|f| matches!(f.kind, Kind::File)) {
-                    if let Some(file) = row.get(&f.name).and_then(file_of) {
-                        each(file.encode());
-                    }
+                for file in row_files(db, c, &columns, &key)? {
+                    each(file.encode());
                 }
             }
         }
@@ -483,6 +548,7 @@ impl Replica {
     /// had more, what the other sources hold is not read, so the page ends there.
     fn values_page(&self, db: &Db, after: Vec<u8>, limit: usize) -> Result<FilePage> {
         let n = i64::try_from(limit).unwrap_or(i64::MAX);
+        let ever = files_ever_declared(db)?;
         // Each value read, with whether it is listed if it is a reference: a value held anywhere
         // is, a field kept as this replica's own only where it is declared as naming files.
         let mut candidates: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
@@ -532,7 +598,7 @@ impl Replica {
         read(
             rows.iter()
                 .map(|r| {
-                    let named = self.registry.is_file(as_text(&r[1])?, as_text(&r[2])?);
+                    let named = self.names_files_ever(&ever, as_text(&r[1])?, as_text(&r[2])?);
                     Ok((blob(&r[0])?, named))
                 })
                 .collect::<Result<_>>()?,
@@ -590,6 +656,7 @@ impl Replica {
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
+        let ever = files_ever_declared(db)?;
         let mut last = None;
         for r in &entities {
             let (name, gid) = (as_text(&r[0])?, as_gid(&r[1])?);
@@ -598,14 +665,11 @@ impl Replica {
                 continue;
             };
             let c = self.collection(idx);
+            let columns = file_columns(db, c, &ever)?;
             let mut seen = BTreeSet::new();
             for key in held_keys(db, &mut session, name, gid)? {
-                if let Some(row) = read_row(db, c, &key)? {
-                    for f in c.fields.iter().filter(|f| matches!(f.kind, Kind::File)) {
-                        if let Some(file) = row.get(&f.name).and_then(file_of) {
-                            seen.insert(file.encode());
-                        }
-                    }
+                for file in row_files(db, c, &columns, &key)? {
+                    seen.insert(file.encode());
                 }
             }
             page.files.extend(seen.iter().filter_map(|b| {
@@ -689,6 +753,7 @@ impl Replica {
     }
 
     fn to_claim(&self, db: &Db) -> Result<Vec<FileRef>> {
+        let ever = files_ever_declared(db)?;
         let mut out = BTreeSet::new();
         self.held_back(db, |b| {
             out.insert(b);
@@ -702,7 +767,7 @@ impl Replica {
         )? {
             if let (Value::Blob(b), true) = (
                 &r[0],
-                self.registry.is_file(as_text(&r[1])?, as_text(&r[2])?),
+                self.names_files_ever(&ever, as_text(&r[1])?, as_text(&r[2])?),
             ) && FileRef::decode(b).is_ok()
             {
                 out.insert(b.clone());
