@@ -62,16 +62,18 @@ use crate::error::{Error, Result};
 ///
 /// # Upgrades
 ///
-/// Layouts 3 and 4 are upgraded in place by the next install. Layout 3 gains the empty
+/// Layouts 3 and 4 are upgraded in place by the next install or suspend. Layout 3 gains the empty
 /// `fongo_found` table and the index of marks in collecting order; both gain the indexes of
-/// values that may name files, and the column `shown` of `fongo_pins`, filled from the rows,
-/// with its index; everything else is kept as it was. The move is one way: a build of layout 3
+/// values that may name files, and the column `shown` of `fongo_pins` with its index, filled
+/// from the rows by that install, or by the resume after that suspend (and by the suspend
+/// itself where the tables already hold the pinned column); everything else is kept as it was. The move is one way: a build of layout 3
 /// or 4 refuses to install over layout 5, as over any layout it does not know. It must: besides
 /// the indexes, the registry recorded with found rows (`found_registry`) may now hold a field of
 /// the file kind, which an older build cannot read, and pins it would write leave `shown` empty. Such a
 /// build calling `collect` or `apply` without installing first is not refused; an application
 /// installs at every open. This build refuses every call on a later layout, and every call but
-/// an install, a resume, an uninstall or asking whether capture is suspended on layouts 3 and 4.
+/// an install, a resume, a suspend, an uninstall or asking whether capture is suspended on
+/// layouts 3 and 4.
 pub(crate) const TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS fongo_meta (key TEXT PRIMARY KEY, value)",
     // The smallest clock among a gid's facts in each collection.
@@ -191,6 +193,10 @@ pub(crate) const UPGRADES: &[i64] = &[3, 4];
 /// What makes a kernel value one that may be a file reference: the condition of the indexes of
 /// such values in [`TABLES`], word for word, or a query naming it cannot use them.
 pub(crate) const MAY_NAME_A_FILE: &str = "is_ref = 0 AND value >= x'01' AND value < x'02'";
+
+/// The `fongo_meta` key that records that an upgrade gave `fongo_pins` its column `shown` and the
+/// next install or resume has still to fill it from the rows.
+pub(crate) const PINS_UNSHOWN: &str = "pins_unshown";
 
 /// The `fongo_meta` key that records that capture is suspended: set by `suspend` with dropping
 /// the triggers, removed by `resume` with putting them back.

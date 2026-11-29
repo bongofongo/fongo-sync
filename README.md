@@ -27,9 +27,9 @@ installed in steps are recorded by that install and adopted by the steps after i
 as a whole install at that moment would adopt them; what the application writes meanwhile is
 collected after them as its edits. The kernel's tables are of layout 5: a build that knows only
 layout 3 or 4 refuses to install over them, and this one upgrades layouts 3 and 4 in place at its
-next install. Every call reads the layout first: this build refuses tables of a later layout in
-every call, and layouts 3 and 4 in every call but `install`, `install_step`, `resume`,
-`uninstall` and `Replica::suspended`; with no kernel tables, a call that needs them fails with
+next install or suspend. Every call reads the layout first: this build refuses tables of a later
+layout in every call, and layouts 3 and 4 in every call but `install`, `install_step`, `resume`,
+`suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that needs them fails with
 `Error::NotInstalled`, and with some of them missing every call but `uninstall` fails with
 `Error::Corrupt`.
 
