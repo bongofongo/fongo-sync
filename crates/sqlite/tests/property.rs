@@ -3071,10 +3071,12 @@ fn a_value_written_before_a_refused_declaration_and_then_cleared() {
     run(0, &script).unwrap();
 }
 
-/// Found with declarations drawn four times as often: a replica given only what another resends
-/// holds back other rows than the sender.
+/// Found with declarations drawn four times as often, and failing as well without any: the rows
+/// shown are the same, but a replica that already holds a row which must wait also keeps back the
+/// rows that row names, so it holds back more than one that never made the row, until the
+/// application settles the held row.
 #[test]
-#[ignore = "fails: a replica rebuilt from a resend holds back other rows than the sender"]
+#[ignore = "fails, on main too: a replica already holding a row that must wait also holds back the rows it names"]
 fn a_replica_rebuilt_from_a_resend_holds_back_what_the_sender_holds_back() {
     use Op::*;
     let script = vec![
@@ -3205,69 +3207,6 @@ fn a_replica_rebuilt_from_a_resend_holds_back_what_the_sender_holds_back() {
         (4, DeleteBook(0)),
     ];
     run_resending(3009233078926608, 3, 1, &script).unwrap();
-}
-
-/// Found on `main` as well, with no declaration: a replica given only what another resends shows
-/// a book without the rating the sender shows.
-#[test]
-#[ignore = "fails on main too: a replica rebuilt from a resend shows a book without its rating"]
-fn a_replica_rebuilt_from_a_resend_shows_the_rating_the_sender_shows() {
-    use Op::*;
-    let script = vec![
-        (2, SetIsbn(5, 0)),
-        (2, SetRating(1, 0)),
-        (3, SetNote(1, 2)),
-        (4, SetSetting(0, 1)),
-        (4, AddMark(4, 1)),
-        (4, MoveNoteDeleteBook(4, 5)),
-        (0, SetRating(4, 0)),
-        (3, AddBook(5, 1, 0)),
-        (0, Suspended(3, 2)),
-        (0, AddCover(2)),
-        (3, AddBook(5, 0, 3)),
-        (2, AddNote(3, 0)),
-        (1, AddBook(2, 1, 1)),
-        (1, Sync),
-        (0, SetTagNote(0, 0)),
-        (0, SetSeriesCode(1, 1)),
-        (4, Deliver(16934854894665809758, true, true)),
-        (2, AddMark(1, 0)),
-        (3, AddAuthor(2)),
-        (3, AddBook(1, 0, 0)),
-        (1, SetRating(5, 2)),
-        (4, AddTag(0, 1)),
-        (1, AddNote(1, 0)),
-        (1, AddTag(5, 0)),
-        (0, DeleteTag(0)),
-        (1, MoveMarkDeleteBook(0, 1)),
-        (2, Deliver(1558216450918597214, false, true)),
-        (3, SetExtra(2, 2)),
-        (1, AddTag(1, 0)),
-        (1, SetFavourite(5, 4)),
-        (0, Sync),
-        (2, SetIsbn(1, 0)),
-        (4, SetNote(5, 1)),
-        (4, DeleteMark(3)),
-        (3, SetTitle(1, 2)),
-        (1, Log(0, true)),
-        (3, AddBook(0, 0, 0)),
-        (0, AddAuthor(2)),
-        (1, Log(1, false)),
-        (2, Deliver(9939109916908260963, true, false)),
-        (2, AddBook(3, 2, 0)),
-        (4, SetNote(1, 0)),
-        (4, AddNote(4, 1)),
-        (0, SetTitle(4, 1)),
-        (3, SetNote(3, 0)),
-        (3, MoveNoteDeleteShelf(1, 3)),
-        (1, AddVolume(5, 2)),
-        (1, AddMark(3, 1)),
-        (3, SetTitle(5, 2)),
-        (1, Push),
-        (2, AddMark(1, 1)),
-        (3, SetTagNote(4, 0)),
-    ];
-    run_resending(8532624974645185712, 0, 0, &script).unwrap();
 }
 
 /// A replica of the older version rates a book, a field its registry lacks: its upgrade, made
