@@ -77,6 +77,31 @@ pub struct Collected {
     /// A first step of [`Replica::install_step`] reports what it merges, not the files a field
     /// it newly declares already held, which [`Replica::files`] lists.
     pub files: FileChanges,
+    /// The rows the step held back whole because a change to them is too large to send; see
+    /// [`Replica::with_max_envelope`].
+    pub too_large: Vec<TooLarge>,
+}
+
+/// A row that collecting holds back whole, because one of the changes it would make of the
+/// row's pending write seals, alone, to an envelope longer than the most
+/// [`Replica::with_max_envelope`] allows, so it could never be sent. None of the row's pending
+/// changes is put in the outbox: the row stays marked as written, other devices see none of
+/// that write, and every later collect looks at it again. Once the application shortens the
+/// value, the next collect takes the row whole. Rows that name a new row held so wait with it,
+/// as rows naming a row that cannot be collected yet do; a row naming one that was sent before
+/// is collected as usual.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TooLarge {
+    pub collection: String,
+    /// The row's key, as [`Touched::key`] writes keys.
+    pub key: String,
+    /// The first field, in the registry's order, whose change is too large.
+    pub field: String,
+    /// The length of the envelope that change seals to alone.
+    pub bytes: usize,
+    /// The longest envelope allowed.
+    pub max: u64,
 }
 
 /// Local changes waiting to be sent, oldest first.
@@ -128,6 +153,9 @@ pub struct Applied {
     /// What this apply did to the files this replica refers to, as [`Replica::refers`] counts
     /// them: empty when no field names files.
     pub files: FileChanges,
+    /// The rows the collect that begins this apply held back whole because a change to them is
+    /// too large to send; see [`Replica::with_max_envelope`].
+    pub too_large: Vec<TooLarge>,
 }
 
 /// Evidence that two databases write as one node: a copied database file, or a backup restored
@@ -286,6 +314,7 @@ pub(crate) const RETRY_ROUNDS: usize = 8;
 pub struct Replica {
     pub(crate) registry: Registry,
     pub(crate) schema: Schema,
+    pub(crate) max_envelope: Option<u64>,
 }
 
 /// Whether SQLite can store a change: no text or blob in it is longer than its limit. One that
@@ -633,6 +662,8 @@ pub(crate) struct Ctx<'d> {
     pub keep: Option<(usize, String)>,
     /// What the operation does to the files referred to, when it reports that.
     pub files: Option<FileWatch>,
+    /// Rows collecting held back whole for a change too large to send.
+    pub too_large: Vec<TooLarge>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -652,6 +683,7 @@ struct Saved {
     accepted: usize,
     touched: BTreeMap<(usize, String, Gid), (usize, bool)>,
     bases: usize,
+    too_large: usize,
 }
 
 pub(crate) struct Base {
@@ -687,7 +719,30 @@ impl<'d> Ctx<'d> {
             adopting: false,
             keep: None,
             files: None,
+            too_large: Vec::new(),
         })
+    }
+
+    /// The rows held back for their size, once each, by collection and key.
+    pub(crate) fn too_large(&self) -> Vec<TooLarge> {
+        let mut out: Vec<TooLarge> = Vec::new();
+        for t in &self.too_large {
+            if !out
+                .iter()
+                .any(|o| o.collection == t.collection && o.key == t.key)
+            {
+                out.push(t.clone());
+            }
+        }
+        out.sort_by(|a, b| (&a.collection, &a.key).cmp(&(&b.collection, &b.key)));
+        out
+    }
+
+    /// Whether collecting held back the row at `key` for its size.
+    pub(crate) fn held_for_size(&self, collection: &str, key: &str) -> bool {
+        self.too_large
+            .iter()
+            .any(|t| t.collection == collection && t.key == key)
     }
 
     fn save(&self) -> Saved {
@@ -698,6 +753,7 @@ impl<'d> Ctx<'d> {
             accepted: self.accepted,
             touched: self.touched.clone(),
             bases: self.bases.len(),
+            too_large: self.too_large.len(),
         }
     }
 
@@ -708,6 +764,7 @@ impl<'d> Ctx<'d> {
         self.accepted = saved.accepted;
         self.touched = saved.touched;
         self.bases.truncate(saved.bases);
+        self.too_large.truncate(saved.too_large);
         self.watch = None;
     }
 
@@ -805,7 +862,29 @@ impl<'d> Ctx<'d> {
 impl Replica {
     pub fn new(registry: Registry) -> Replica {
         let schema = registry.model_schema();
-        Replica { registry, schema }
+        Replica {
+            registry,
+            schema,
+            max_envelope: None,
+        }
+    }
+
+    /// This replica, with every collect (of [`Replica::collect`], [`Replica::collect_step`],
+    /// [`Replica::apply`], [`Replica::declare_same`] and the rest) holding back whole each row
+    /// whose pending write includes a change that seals, alone, to an envelope longer than `max`
+    /// bytes, as [`fongo_sync_protocol::sealed_len`] counts it: a change the server, accepting
+    /// envelopes of at most `max` bytes, could never take. They are reported as
+    /// [`TooLarge`]. With `None`, the default, nothing is held back for its size, and a change
+    /// too large for the server stays in the outbox, where nothing after it can be sent.
+    /// `fongo-sync-client`'s sync sets the server's limit on the replica it collects with.
+    pub fn with_max_envelope(mut self, max: Option<u64>) -> Replica {
+        self.max_envelope = max;
+        self
+    }
+
+    /// The longest envelope a change may seal to; see [`Replica::with_max_envelope`].
+    pub fn max_envelope(&self) -> Option<u64> {
+        self.max_envelope
     }
 
     pub fn registry(&self) -> &Registry {
@@ -1462,6 +1541,7 @@ impl Replica {
             rows: cx.collected,
             abandoned: cx.abandoned,
             more,
+            too_large: cx.too_large(),
             touched: self.touched_rows(cx.touched),
             files,
         })
@@ -2138,6 +2218,7 @@ impl Replica {
                     rows: cx.collected,
                     abandoned: cx.abandoned,
                     more: false,
+                    too_large: cx.too_large(),
                     touched: self.touched_rows(cx.touched),
                     files,
                 })
@@ -2223,6 +2304,7 @@ impl Replica {
                     rows: cx.collected,
                     abandoned: cx.abandoned,
                     more,
+                    too_large: cx.too_large(),
                     touched: self.touched_rows(cx.touched),
                     files,
                 })
@@ -2416,6 +2498,7 @@ impl Replica {
         Ok(Applied {
             accepted: cx.accepted,
             waiting: held.len(),
+            too_large: cx.too_large(),
             touched: self.touched_rows(cx.touched),
             conflicts,
             held,

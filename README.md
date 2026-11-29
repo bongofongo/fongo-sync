@@ -287,15 +287,21 @@ device, of its version or an older one later upgraded to it, shows its rows, but
 device holds back for a clash and values it kept as its own on resuming; applying a change twice
 changes nothing. Near the library's storage limit the server refuses part of it, and each sync
 fails with that refusal, losing nothing, until it has room. The device can instead be rebuilt from
-the server, or left stopped. One change larger than the server's largest envelope, such as a very
-long text value, stops a device from sending for good: every sync fails with `ChangeTooLarge`,
-naming the collection, field, entity and local row, while it goes on applying what it receives.
-That change stays at the front of the outbox, so writing the field again, even shorter, does not
-help, and nothing written after it is ever sent; fields of the same row sealed before it reach
-other devices without it, and a row whose missing field is NOT NULL is held back there. Today an
-application can do nothing about it short of uninstalling the kernel from the database and
-installing again, which takes the rows as found rather than as edits, so it should bound the
-values it writes to synced fields well below the server's limit. The client also keeps a fingerprint of the log it has read, a hash
+the server, or left stopped. A row whose pending write holds a change that alone
+seals to an envelope larger than the server's largest, such as a very long text value, is held
+back whole by every collect a sync makes: none of that row's write is put in the outbox, so other
+devices see none of it, rows naming a new row held so wait with it, and everything else is sent.
+The sync succeeds and names the row and field in `SyncReport::applied.too_large`; once the
+application shortens the value, the next sync sends the row whole. Meanwhile an edit from
+elsewhere to another field of the row is shown in it, and the row keeps the application's write.
+The sync sets the server's limit on the replica it collects with
+(`Replica::with_max_envelope`); a collect the application makes itself holds rows back only on a
+replica given that limit. A change put in the outbox by a collect that did not know the limit, or
+before the server lowered it, still stops the device from sending: every sync fails with
+`ChangeTooLarge`, naming the collection, field, entity and local row, and goes on applying what it
+receives; that change stays at the front of the outbox, and only uninstalling the kernel from the
+database and installing again, which takes the rows as found rather than as edits, clears it.
+The client also keeps a fingerprint of the log it has read, a hash
 chained over every envelope in order, which two devices can compare at one position to find a
 server showing them different logs; nothing in this stage compares them by itself or acts on a
 difference, and a rollback to a point at or after everything a device read and wrote, a rewrite

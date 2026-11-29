@@ -27,7 +27,7 @@ use crate::db::{Db, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
 use crate::registry::Key;
-use crate::replica::{Base, Ctx, Mapped, Replica, key_fields, mapping, same};
+use crate::replica::{Base, Ctx, Mapped, Replica, TooLarge, key_fields, mapping, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, read_row};
 
@@ -335,6 +335,17 @@ impl Replica {
                 }
             }
         }
+        // A row with a change too large to send waits whole, as a new row's referrers learn
+        // before they record a reference to it.
+        for item in items.iter_mut() {
+            if item.waits {
+                continue;
+            }
+            if let Some(too) = self.too_large(item) {
+                cx.too_large.push(too);
+                item.waits = true;
+            }
+        }
         // An entity whose target cannot be determined waits, and so does every row naming a row
         // made for it, before anything records a reference to that row's fresh gid.
         let ev = self.evaluator();
@@ -502,6 +513,11 @@ impl Replica {
                     found
                 }
             };
+            if let Some(too) = self.too_large_of(&name, &item.key, &found) {
+                cx.too_large.push(too);
+                items[i].waits = true;
+                continue;
+            }
             if !found.is_empty() {
                 let entity = item.keeps.or(item.old);
                 let old = match entity {
@@ -787,6 +803,58 @@ impl Replica {
             }
         }
         Ok(())
+    }
+
+    /// The first change of `item`'s pending write, in the registry's field order, too large to
+    /// send, read from the row and its image as stored, before references are read as gids.
+    fn too_large(&self, item: &Item) -> Option<TooLarge> {
+        self.max_envelope?;
+        let row = item.row.as_ref()?;
+        let c = self.collection(item.idx);
+        let image = match &item.mapped {
+            Some(m) if item.recorded.is_none() && item.new.is_none() && !item.removed => {
+                Some(&m.image)
+            }
+            _ => None,
+        };
+        let found = plan::edits(&self.schema, &c.name, image, Some(row));
+        self.too_large_of(&c.name, &item.key, &found)
+    }
+
+    /// The first of `found` that seals, alone, to an envelope longer than this replica allows.
+    fn too_large_of(&self, collection: &str, key: &str, found: &[FieldEdit]) -> Option<TooLarge> {
+        let max = self.max_envelope?;
+        found.iter().find_map(|edit| {
+            let FieldEdit::Set(field, value) = edit else {
+                return None;
+            };
+            let long = match value {
+                Value::Text(t) => t.len(),
+                Value::Blob(b) => b.len(),
+                _ => return None,
+            };
+            // Header, signature, tag, clock, gid and lengths take less than 300 bytes.
+            if (long + collection.len() + field.len() + 300) as u64 <= max {
+                return None;
+            }
+            let change = Change {
+                collection: collection.into(),
+                gid: Gid([0; 16]),
+                field: field.clone(),
+                value: value.clone(),
+                clock: Hlc::zero(Gid([0; 16])),
+            };
+            let bytes = fongo_sync_protocol::sealed_len(
+                fongo_sync_protocol::encode_batch(std::slice::from_ref(&change)).len(),
+            );
+            (bytes as u64 > max).then(|| TooLarge {
+                collection: collection.into(),
+                key: key.into(),
+                field: field.clone(),
+                bytes,
+                max,
+            })
+        })
     }
 
     fn item(

@@ -162,5 +162,5 @@ pub use fongo_sync_protocol::{ContentHash, FileRef};
 pub use registry::{Collection, Fetch, Field, Key, Kind, LocalDefault, Registry};
 pub use replica::{
     Applied, COLLECT_ROWS, Collected, Conflict, Declared, Held, Inspection, Made, Outbox, Replica,
-    Resume, SharedNode, Touched, installed,
+    Resume, SharedNode, TooLarge, Touched, installed,
 };

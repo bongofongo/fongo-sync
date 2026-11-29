@@ -282,7 +282,10 @@ pub struct SyncReport {
     /// entity, that entity's last, in the order those entries came: the entities that left the
     /// key come before the one it was left holding. `shared` lists each node some apply found
     /// two databases writing as, such as a database restored from a backup and the one that
-    /// went on without it.
+    /// went on without it. `too_large` lists the rows held back whole because a change to them
+    /// seals to an envelope longer than the server accepts (see
+    /// [`Replica::with_max_envelope`]): everything else was sent, and such a row is sent whole
+    /// once the application shortens the value.
     pub applied: Applied,
     /// The first refusals, at most 100.
     pub refused: Vec<Refused>,
@@ -553,7 +556,12 @@ pub async fn sync<T: Transport>(
 /// Implement it with `async fn`; the futures must be `Send`.
 pub trait Apply: Send {
     /// Applies a batch of received changes and returns what that did, which is merged into
-    /// [`SyncReport::applied`]. By default, `replica.apply(conn, changes)`. An implementation
+    /// [`SyncReport::applied`]. By default, `replica.apply(conn, changes)`. The `replica` given
+    /// here and to [`Apply::collect`] and [`Apply::caught_up`] is the sync's, with the server's
+    /// limit on envelopes set by [`Replica::with_max_envelope`] where it is lower than the one
+    /// the replica had; an implementation applies and collects with it, not with a replica of
+    /// its own, or a row too large to send is put in the outbox, where nothing after it can be
+    /// sent. An implementation
     /// passes `changes` to [`Replica::apply`] once, may apply again with no changes, and returns
     /// those applies combined with [`merge_applied`].
     ///
@@ -830,6 +838,19 @@ async fn run<T: Transport, A: Apply>(
     }
     let caps = rpc.capabilities().await?;
     let started = now();
+    // Every collect holds back whole a row with a change no envelope the server takes can carry;
+    // a limit below any envelope fails as `MaxBatchTooSmall` when sealing instead.
+    let limited;
+    let replica = match caps.max_batch_bytes {
+        Some(max)
+            if replica.max_envelope().is_none_or(|set| set > max)
+                && max >= envelope_len(SMALLEST_BATCH) as u64 =>
+        {
+            limited = replica.clone().with_max_envelope(Some(max));
+            &limited
+        }
+        _ => replica,
+    };
     let cursor = saved.cursor;
     let limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
     let mut keys = Keys::new(credentials);
@@ -1369,12 +1390,25 @@ impl<A: Apply> Steps<'_, A> {
             tx.commit().await?;
             self.committed(began);
             left = left.saturating_sub(collected.rows.max(1));
-            if !collected.touched.is_empty() || collected.files != Default::default() {
+            if !collected.touched.is_empty()
+                || collected.files != Default::default()
+                || !collected.too_large.is_empty()
+            {
                 let mut applied = Applied::default();
                 applied.touched = collected.touched;
                 applied.files = collected.files;
                 applied.waiting = report.applied.waiting;
                 applied.held = report.applied.held.clone();
+                applied.too_large = report.applied.too_large.clone();
+                for too in collected.too_large {
+                    if !applied
+                        .too_large
+                        .iter()
+                        .any(|t| t.collection == too.collection && t.key == too.key)
+                    {
+                        applied.too_large.push(too);
+                    }
+                }
                 merge_applied(&mut report.applied, applied);
             }
             if !collected.more {
@@ -2283,11 +2317,9 @@ fn fitting(changes: &[Change], max: Option<u64>) -> usize {
     n
 }
 
-/// The length of an envelope around a batch of `plaintext` bytes, laid out as the protocol
-/// documents: header, ciphertext with its 16-byte tag, signature.
+/// The length of an envelope around a batch of `plaintext` bytes.
 fn envelope_len(plaintext: usize) -> usize {
-    let ciphertext = plaintext + 16;
-    1 + 16 + 16 + 4 + 24 + varint_len(ciphertext) + ciphertext + 64
+    fongo_sync_protocol::sealed_len(plaintext)
 }
 
 fn varint_len(mut n: usize) -> usize {
@@ -2308,8 +2340,9 @@ fn varint_len(mut n: usize) -> usize {
 ///   and one apply of everything would have reported only that. Each conflict in `from` replaces
 ///   at most one earlier one. A different local edit of the same field, such as one written
 ///   between two applies, is a different conflict, and both are kept.
-/// - `waiting` and `held` are taken from `from`: each apply reports every entity still held, so
-///   the later report replaces the earlier.
+/// - `waiting`, `held` and `too_large` are taken from `from`: each apply reports every entity
+///   still held, and every row its collect held back for its size, so the later report replaces
+///   the earlier.
 /// - `touched` lists keys in the order they were first touched, each key's entries together.
 ///   Within a key it holds one entry per entity, that entity's last, in the order those entries
 ///   came, so the entities that left a key come before the one it was left holding.
@@ -2321,6 +2354,7 @@ pub fn merge_applied(into: &mut Applied, from: Applied) {
     into.accepted += from.accepted;
     into.waiting = from.waiting;
     into.held = from.held;
+    into.too_large = from.too_large;
     merge_conflicts(&mut into.conflicts, from.conflicts);
     for shared in from.shared {
         match into.shared.iter_mut().find(|s| s.node == shared.node) {

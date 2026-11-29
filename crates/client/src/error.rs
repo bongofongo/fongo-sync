@@ -26,9 +26,13 @@ pub enum Error {
     /// The server speaks a protocol version this client does not.
     #[error("the server speaks protocol version {server}; this client speaks {client}")]
     NewerProtocol { server: u32, client: u32 },
-    /// One change is too large for any envelope the server accepts, so it can never be sent. The
-    /// changes before it in the outbox were sent, those after it never are: every later sync
-    /// fails so, while it still applies what it receives. Writing the field again does not help,
+    /// One change is too large for any envelope the server accepts, so it can never be sent. A
+    /// sync holds back at collect every row with such a change (see
+    /// [`SyncReport::applied`](crate::SyncReport::applied)), so this comes only from a change put
+    /// in the outbox before: by a collect on a replica that knew no limit or a larger one, as
+    /// [`Replica::with_max_envelope`](fongo_sync_sqlite::Replica::with_max_envelope) sets it, or
+    /// before the server lowered its limit. The changes before it in the outbox were sent, those
+    /// after it never are: every later sync fails so, while it still applies what it receives. Writing the field again does not help,
     /// as the change stays at the front of the outbox; only uninstalling clears it. `gid` is the
     /// entity the change writes, and `key` the key of the local row holding it, as
     /// [`Replica::key_for_gid`](fongo_sync_sqlite::Replica::key_for_gid) gives it, `None` if no

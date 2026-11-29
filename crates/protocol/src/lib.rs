@@ -125,7 +125,9 @@ mod wire;
 
 pub use batch::{BATCH_FORMAT, decode_batch, encode_batch};
 pub use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
-pub use envelope::{ENVELOPE_FORMAT, Envelope, EnvelopeError, Opened, open, seal, verify_envelope};
+pub use envelope::{
+    ENVELOPE_FORMAT, Envelope, EnvelopeError, Opened, open, seal, sealed_len, verify_envelope,
+};
 pub use file::{
     BlobId, ContentHash, FILE_CHUNK_LEN, FILE_REF_FORMAT, FileError, FileHasher, FileLayout,
     FileOpener, FileRef, FileSealer, SEALED_CHUNK_LEN, SealedChunk, padme,

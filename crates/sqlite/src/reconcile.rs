@@ -657,15 +657,16 @@ impl Replica {
         // Adopting, a field the application wrote since is left as it wrote it: the image takes
         // the target, so the collect after finds the application's value as its edit.
         let mut values = values;
+        // So is a field of a row collecting held back for its size: the write it holds back is
+        // the application's, collected once it fits.
+        let keeping = cx.adopting || cx.held_for_size(&c.name, &key);
         // A row removed or made again since stands for no recorded entity: it is left to the
         // collect of its mark.
-        let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
+        let remade = keeping && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if remade {
             image.extend(values.clone());
             values.clear();
-        } else if cx.adopting
-            && let Some(row) = tables::read_row(db, c, &key)?
-        {
+        } else if keeping && let Some(row) = tables::read_row(db, c, &key)? {
             let was = image.clone();
             let key_field = |f: &str| matches!(&c.key, Key::Natural { fields } if fields.iter().any(|k| k == f));
             let kept: Vec<String> = values
