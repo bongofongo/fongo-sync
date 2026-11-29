@@ -179,11 +179,16 @@ impl Replica {
             let mut wanted: Wanted = BTreeMap::new();
             // Rows to remove: the entity held if that fails, and the entity reported.
             let mut doomed: BTreeMap<(usize, String), (Gid, Gid)> = BTreeMap::new();
+            // Rows a merge gave up before, which the row kept may share its entity with.
+            let mut given_up: BTreeSet<(usize, String)> = BTreeSet::new();
             for (c, g) in &set {
                 let idx = self.registry.index(c).expect("only registered collections");
                 let mine = rows_of(db, c, *g)?;
-                for (key, _) in &mine {
+                for (key, was_doomed) in &mine {
                     cx.looked_at(c, key);
+                    if *was_doomed {
+                        given_up.insert((idx, key.clone()));
+                    }
                 }
                 let t = match session.target(c, *g) {
                     Ok(t) => t,
@@ -207,8 +212,11 @@ impl Replica {
                 for (key, _) in mine {
                     entry.1.insert(key, *g);
                 }
-                for (key, _) in rows_of(db, c, t.canonical)? {
+                for (key, was_doomed) in rows_of(db, c, t.canonical)? {
                     cx.looked_at(c, &key);
+                    if was_doomed {
+                        given_up.insert((idx, key.clone()));
+                    }
                     entry.1.insert(key, t.canonical);
                 }
             }
@@ -220,9 +228,14 @@ impl Replica {
                     }
                     continue;
                 }
+                let asked = |k: &String| cx.keep.as_ref() == Some(&(*idx, k.clone()));
+                let kept_before = |k: &String| !given_up.contains(&(*idx, k.clone()));
                 let keep = keys
                     .iter()
-                    .find(|(_, was)| *was == canon)
+                    .find(|(k, _)| asked(k))
+                    .or_else(|| keys.iter().find(|(k, was)| *was == canon && kept_before(k)))
+                    .or_else(|| keys.iter().find(|(k, _)| kept_before(k)))
+                    .or_else(|| keys.iter().find(|(_, was)| *was == canon))
                     .or_else(|| keys.iter().next())
                     .map(|(k, _)| k.clone());
                 for (key, was) in keys {
@@ -750,10 +763,10 @@ impl Replica {
         };
         let kept = row_for
             .get(&(idx, rows.slots[i].report))
-            .and_then(|&k| rows.slots[k].key.as_deref())
-            .and_then(local_of);
-        if let (true, Some(kept), Some(gone), Key::Minted { .. }) =
-            (rows.slots[i].doomed, kept, local_of(&key), &c.key)
+            .and_then(|&k| rows.slots[k].key.clone())
+            .filter(|_| rows.slots[i].doomed);
+        if let (Some(kept), Some(gone), Key::Minted { .. }) =
+            (kept.as_deref().and_then(local_of), local_of(&key), &c.key)
         {
             self.repoint(db, idx, gone, kept)?;
         }
@@ -788,6 +801,11 @@ impl Replica {
         s.key = None;
         let report = s.report;
         cx.touch(idx, &key, report, true);
+        // Rows outside the registry that named the row removed now name the row kept: reported
+        // with it, under one entity, the two say which moved where.
+        if let Some(kept) = kept {
+            cx.touch(idx, &kept, report, false);
+        }
         Ok(true)
     }
 

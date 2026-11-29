@@ -1,6 +1,6 @@
 //! Replicas that use every feature at once, some holding rows before the kernel is installed,
-//! exchange changes in any order, part by part and more than once, and change their registry
-//! midway, agree with the reference model after every step and show exactly its view once
+//! exchange changes in any order, part by part and more than once, declare two rows one by hand,
+//! and change their registry midway, agree with the reference model after every step and show exactly its view once
 //! everything is exchanged. Each replica collects whole or in bounded steps of a size its world
 //! picks, with the application writing between some steps; every other time it collects in steps
 //! with no writes between, a copy of its database made at the start collects whole, and the two
@@ -14,8 +14,10 @@ mod support;
 
 use std::collections::BTreeSet;
 
-use fongo_sync_sqlite::core::{Change, Gid};
-use fongo_sync_sqlite::{COLLECT_ROWS, Collection, LocalDefault, Made, Registry, Replica, Resume};
+use fongo_sync_sqlite::core::{Change, Gid, Hlc, Value, model};
+use fongo_sync_sqlite::{
+    COLLECT_ROWS, Collection, Error, LocalDefault, Made, Registry, Replica, Resume,
+};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use sqlx::SqliteConnection;
@@ -124,7 +126,7 @@ fn registry(upgraded: bool) -> Registry {
 }
 
 /// What must hold on every replica once everything is exchanged, of the application's own
-/// tables: a book holds a finish date exactly when it is done.
+/// tables: a book holds a finish date exactly when it is done, except as [`excused_mixes`] allows.
 const MIXED: &str = "
     SELECT 'mixed ' || id FROM books
      WHERE (COALESCE(status, '') = 'done') <> (finished IS NOT NULL)";
@@ -138,6 +140,8 @@ struct Peer {
     seed: u64,
     steps: usize,
     upgraded: bool,
+    /// What the replica held when it installed the upgraded registry.
+    held_at_upgrade: Option<Vec<Change>>,
     seen: Vec<bool>,
     sent: Option<(usize, i64)>,
     /// Every change applied here or sent from here.
@@ -197,6 +201,7 @@ impl Peer {
             n,
             pushes: 0,
             upgraded: false,
+            held_at_upgrade: None,
             seen: Vec::new(),
             sent: None,
             taken: Vec::new(),
@@ -222,6 +227,7 @@ impl Peer {
             seed: self.seed,
             steps: self.steps,
             upgraded: self.upgraded,
+            held_at_upgrade: self.held_at_upgrade.clone(),
             seen: self.seen.clone(),
             sent: self.sent,
             taken: self.taken.clone(),
@@ -368,6 +374,7 @@ impl Peer {
     async fn upgrade(&mut self) -> Result<(), String> {
         if !self.upgraded {
             self.upgraded = true;
+            self.held_at_upgrade = Some(self.holding().await);
             self.replica = Replica::new(registry(true));
             self.install().await?;
             self.midway().await?;
@@ -426,6 +433,82 @@ impl Peer {
                 "no two databases share a node, yet an apply reports {:?}",
                 applied.shared
             ));
+        }
+        self.midway().await
+    }
+
+    /// Declares two rows of a minted collection one record. A refusal must leave everything as
+    /// it was, what the application wrote since the last collect still to be collected.
+    async fn declare(&mut self, which: usize, n: usize, m: usize) -> Result<(), String> {
+        let collection = ["shelves", "authors", "books", "notes", "series"][which % 5];
+        let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM {collection} ORDER BY 1"))
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        if ids.len() < 2 {
+            return Ok(());
+        }
+        let keep = ids[n % ids.len()];
+        let others: Vec<i64> = ids.into_iter().filter(|id| *id != keep).collect();
+        let fold = others[m % others.len()];
+        // Every other draw clears the folded row's identity first, so that more of them merge.
+        let identity = match collection {
+            "shelves" => Some("name"),
+            "books" => Some("isbn"),
+            "series" => Some("code"),
+            _ => None,
+        };
+        if let Some(column) = identity.filter(|_| m % 2 == 1) {
+            self.run(&format!(
+                "UPDATE {collection} SET {column} = NULL WHERE id = {fold}"
+            ))
+            .await;
+        }
+        let unwritten = self.writes.clone();
+        self.writes
+            .before(&mut self.conn, &self.replica, &self.taken)
+            .await;
+        let before = (
+            self.state().await,
+            self.holding().await,
+            self.replica
+                .inspect(&mut self.conn)
+                .await
+                .unwrap()
+                .uncollected,
+        );
+        let declared = self
+            .replica
+            .declare_same(
+                &mut self.conn,
+                collection,
+                &format!("[{keep}]"),
+                &format!("[{fold}]"),
+            )
+            .await;
+        match declared {
+            Ok(declared) => {
+                self.writes.touched(&declared.touched);
+                self.writes.after(&mut self.conn, &self.replica).await;
+            }
+            Err(Error::Refused(why)) => {
+                self.writes = unwritten;
+                let after = (
+                    self.state().await,
+                    self.holding().await,
+                    self.replica
+                        .inspect(&mut self.conn)
+                        .await
+                        .unwrap()
+                        .uncollected,
+                );
+                if after != before {
+                    return Err(format!(
+                        "declaring {collection} {keep} and {fold} refused ({why}) and changed what the replica holds"
+                    ));
+                }
+            }
+            Err(e) => return Err(format!("declaring {collection} {keep} and {fold}: {e}")),
         }
         self.midway().await
     }
@@ -712,6 +795,9 @@ enum Op {
     AddSeries(u8, u8),
     SetSeriesCode(usize, u8),
     AddVolume(usize, u8),
+    /// Declares the `.1`th row of the `.0`th minted collection and the `.2`th of the others one
+    /// record.
+    Declare(usize, usize, usize),
     /// A write with the triggers suspended, sent on resuming.
     Suspended(usize, u8),
     Upgrade,
@@ -768,6 +854,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         3 => (0u8..2, v.clone()).prop_map(|(a, b)| Op::AddSeries(a, b)),
         2 => (n.clone(), 0u8..2).prop_map(|(a, b)| Op::SetSeriesCode(a, b)),
         2 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::AddVolume(a, b)),
+        3 => (0usize..5, n.clone(), n.clone()).prop_map(|(a, b, c)| Op::Declare(a, b, c)),
         1 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::Suspended(a, b)),
         1 => Just(Op::Upgrade),
         4 => Just(Op::Sync),
@@ -822,6 +909,7 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
             return peer.deliver(hub, |_| true, false, false).await;
         }
         Op::Push => return peer.push(hub).await,
+        Op::Declare(which, n, m) => return peer.declare(which, n, m).await,
         Op::Deliver(seed, reverse, twice) => {
             return peer
                 .deliver(hub, |i| !mix(seed, i).is_multiple_of(3), reverse, twice)
@@ -1144,13 +1232,18 @@ async fn check(peers: &mut [Peer], copied: bool) -> Result<(), String> {
             .kept(peer.replica.registry(), &everything)
             .map_err(|e| format!("peer {i}: {e}"))?;
     }
+    let excused = if copied {
+        usize::MAX
+    } else {
+        excused_mixes(peers, &everything)?
+    };
     let mut first: Option<fongo_sync_sqlite::core::model::View> = None;
     for (i, peer) in peers.iter_mut().enumerate() {
         support::settled(&mut peer.conn, &peer.replica, &peer.taken)
             .await
             .map_err(|e| format!("peer {i}: {e}"))?;
         let mixed = peer.lines(MIXED).await;
-        if !mixed.is_empty() && !copied {
+        if mixed.len() > excused {
             return Err(format!("peer {i}: {mixed:#?}"));
         }
         let view = support::read(&mut peer.conn, &peer.replica).await.view;
@@ -1163,6 +1256,57 @@ async fn check(peers: &mut [Peer], copied: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// How many books the model shows with their status apart from their finish date, each by the
+/// loss an upgrade that redraws their set is documented to cause: the set shows the record a
+/// replica made on install just past a write of which a part was still on its way to it, so the
+/// record holds the part that arrived and NULL for the rest. Any other such book is an error.
+fn excused_mixes(peers: &[Peer], everything: &[Change]) -> Result<usize, String> {
+    let schema = registry(true).model_schema();
+    let merge = model::merge(&schema, everything);
+    let mut excused = 0;
+    for (gid, row) in model::view(&schema, everything).rows("books") {
+        let done = row.get("status") == Some(&Value::Text("done".into()));
+        if done != (row.get("finished").unwrap_or(&Value::Null) != &Value::Null) {
+            let group: Vec<_> = merge
+                .entities
+                .iter()
+                .filter(|(_, e)| e.collection == "books" && e.canonical == *gid)
+                .collect();
+            let shown = group
+                .iter()
+                .filter(|(_, e)| e.live)
+                .flat_map(|(_, e)| {
+                    ["status", "finished", "rating"]
+                        .iter()
+                        .filter_map(|f| e.registers.get(*f).map(|(_, k)| *k))
+                })
+                .max();
+            let on_its_way = |at: Hlc, held: &[Change]| {
+                everything.iter().any(|c| {
+                    ["status", "finished"].contains(&c.field.as_str())
+                        && group.iter().any(|(g, _)| **g == c.gid)
+                        && c.clock < at
+                        && c.clock.wall_ms == at.wall_ms
+                        && !held.contains(c)
+                })
+            };
+            let recorded = shown.is_some_and(|at| {
+                peers.iter().any(|p| {
+                    p.node == at.node
+                        && p.held_at_upgrade
+                            .as_ref()
+                            .is_some_and(|held| on_its_way(at, held))
+                })
+            });
+            if !recorded {
+                return Err(format!("book {gid:?} shows its status apart: {row:?}"));
+            }
+            excused += 1;
+        }
+    }
+    Ok(excused)
 }
 
 /// Rows each replica holds before the kernel is installed: the same shelf, setting and book on
@@ -1509,10 +1653,15 @@ async fn resent_shows_the_same(
         .iter()
         .any(|c| c.name == "series");
     let target = from.upgraded || older;
-    if older {
+    // The upgrade writes changes of its own, such as values it adopts into a field the older
+    // registry lacked; every receiver is given them with what was resent.
+    let outbox = if older {
         from.replica = Replica::new(registry(true));
         from.replica.install(&mut from.conn).await.unwrap();
-    }
+        from.replica.outbox(&mut from.conn, u32::MAX).await.unwrap()
+    } else {
+        outbox
+    };
     let want = shown(&mut from.conn, &from.replica).await;
     let registry_of = |upgraded| Replica::new(registry(upgraded));
     let no_shared = |applied: &fongo_sync_sqlite::Applied, who: &str| {
@@ -2886,4 +3035,185 @@ fn a_note_on_a_book_found_to_be_one_names_its_group_in_steps() {
 #[test]
 fn rows_a_first_install_in_steps_adopts_after_it_are_its_adoptions() {
     run_found(8319302663633078794, &[]).unwrap();
+}
+
+/// An upgrade redraws the books' set while the latest write to it, from another replica, has
+/// arrived only in part: the record holds the status that arrived and NULL for the finish date
+/// still on its way, which it replaces for good.
+#[test]
+fn a_set_recorded_again_while_part_of_its_latest_write_is_on_its_way() {
+    use Op::*;
+    let script = vec![
+        (2, AddBook(2, 2, 1)),
+        (1, DeleteShelf(2)),
+        (0, SetStatus(5, 3)),
+        (2, SetRating(4, 1)),
+        (2, SetIsbn(3, 0)),
+        (0, Push),
+        (2, Deliver(13562993401052007814, true, true)),
+    ];
+    run_found(263561128484309, &script).unwrap();
+}
+
+/// A declaration is refused, and the application then clears a value it wrote before it: what
+/// it wrote is still its own to collect, and the value cleared is owed nothing.
+#[test]
+fn a_value_written_before_a_refused_declaration_and_then_cleared() {
+    use Op::*;
+    let script = vec![
+        (0, AddShelf(0)),
+        (0, AddBook(0, 0, 0)),
+        (0, AddBook(0, 0, 1)),
+        (0, Declare(2, 0, 0)),
+        (0, SetIsbn(1, 3)),
+        (0, Push),
+    ];
+    run(0, &script).unwrap();
+}
+
+/// Found with declarations drawn four times as often, and failing as well without any: the rows
+/// shown are the same, but a replica that already holds a row which must wait also keeps back the
+/// rows that row names, so it holds back more than one that never made the row, until the
+/// application settles the held row.
+#[test]
+#[ignore = "fails, on main too: a replica already holding a row that must wait also holds back the rows it names"]
+fn a_replica_rebuilt_from_a_resend_holds_back_what_the_sender_holds_back() {
+    use Op::*;
+    let script = vec![
+        (4, Log(2, false)),
+        (3, AddShelf(0)),
+        (0, AddVolume(5, 1)),
+        (3, Upgrade),
+        (4, Declare(4, 3, 5)),
+        (2, Log(3, true)),
+        (1, Declare(0, 4, 0)),
+        (4, AddAuthor(2)),
+        (3, SetFavourite(4, 2)),
+        (4, SetSeriesCode(1, 0)),
+        (4, SetTagNote(3, 1)),
+        (1, AddAuthor(0)),
+        (4, Deliver(6291829925013468779, true, false)),
+        (3, AddBook(4, 1, 2)),
+        (2, AddShelf(0)),
+        (1, AddTag(3, 0)),
+        (3, Declare(4, 4, 3)),
+        (4, MoveBookDeleteShelf(3, 2)),
+        (1, SetTagNote(3, 0)),
+        (2, Declare(0, 1, 2)),
+        (0, SetAuthor(4, 5)),
+        (1, SetSeriesCode(0, 0)),
+        (2, SetIsbn(3, 2)),
+        (3, AddBook(1, 1, 3)),
+        (1, AddShelf(0)),
+        (2, AddMark(4, 0)),
+        (1, DeleteBook(4)),
+        (2, DeleteSetting(1)),
+        (1, Log(4, true)),
+        (2, SetIsbn(4, 1)),
+        (2, AddNote(4, 2)),
+        (0, SetStatus(2, 2)),
+        (0, SetIsbn(4, 3)),
+        (4, Deliver(7151907552733146077, true, false)),
+        (3, Deliver(4733378602745516183, false, true)),
+        (0, SetIsbn(4, 3)),
+        (1, DeleteBook(1)),
+        (1, SetFavourite(0, 4)),
+        (0, AddAuthor(1)),
+        (4, Log(0, false)),
+        (0, AddBook(2, 1, 0)),
+        (1, SetTitle(4, 2)),
+        (3, SetStatus(0, 2)),
+        (4, Declare(0, 0, 0)),
+        (4, Declare(2, 1, 2)),
+        (0, Sync),
+        (2, DeleteNote(1)),
+        (2, AddTag(3, 0)),
+        (4, SetNote(4, 1)),
+        (2, SetNote(4, 0)),
+        (0, Deliver(15321710951784482354, false, false)),
+        (3, Log(4, true)),
+        (4, RenameShelf(2, 1)),
+        (2, SetFavourite(5, 1)),
+        (0, MoveMarkDeleteBook(0, 2)),
+        (4, AddNote(5, 1)),
+        (0, Declare(2, 3, 0)),
+        (3, Deliver(11662388834666297287, false, false)),
+        (0, AddTag(4, 0)),
+        (0, Declare(4, 4, 0)),
+        (3, Declare(3, 4, 3)),
+        (2, Declare(1, 3, 1)),
+        (0, Sync),
+        (3, Log(1, true)),
+        (0, DeleteNote(3)),
+        (1, SetSeriesCode(1, 0)),
+        (2, SetSeriesCode(5, 1)),
+        (2, AddSeries(0, 0)),
+        (1, SetExtra(5, 0)),
+        (2, Upgrade),
+        (2, SetFavourite(3, 1)),
+        (1, MoveNoteDeleteShelf(0, 0)),
+        (3, SetSeriesCode(3, 1)),
+        (2, Declare(1, 3, 4)),
+        (4, AddBook(1, 0, 0)),
+        (0, Declare(1, 4, 2)),
+        (1, AddNote(2, 0)),
+        (0, SetTagNote(1, 1)),
+        (3, AddMark(0, 2)),
+        (2, AddMark(4, 1)),
+        (2, AddSeries(1, 2)),
+        (3, SetSetting(1, 2)),
+        (1, Declare(0, 2, 5)),
+        (4, Deliver(3718867300513873530, true, true)),
+        (3, DeleteTag(4)),
+        (3, DeleteMark(4)),
+        (3, Upgrade),
+        (3, Push),
+        (1, DeleteShelf(3)),
+        (1, Declare(0, 2, 0)),
+        (2, SetTitle(3, 2)),
+        (1, Declare(2, 1, 0)),
+        (3, DeleteAuthor(3)),
+        (1, AddSeries(0, 0)),
+        (3, SetIsbn(5, 0)),
+        (0, SetStatus(2, 3)),
+        (3, Upgrade),
+        (0, Declare(3, 3, 2)),
+        (4, SetIsbn(0, 0)),
+        (0, AddBook(0, 0, 3)),
+        (4, AddBook(1, 1, 2)),
+        (0, AddMark(4, 2)),
+        (3, SetAuthor(0, 0)),
+        (4, SetTitle(3, 2)),
+        (0, AddTag(5, 1)),
+        (0, Log(2, false)),
+        (4, Sync),
+        (2, Upgrade),
+        (2, Declare(4, 3, 4)),
+        (4, AddShelf(0)),
+        (2, Log(0, true)),
+        (3, SetSetting(1, 2)),
+        (0, Upgrade),
+        (2, SetNote(4, 1)),
+        (0, SetNote(0, 0)),
+        (4, SetStatus(5, 0)),
+        (1, Declare(3, 0, 1)),
+        (1, SetRating(5, 1)),
+        (1, SetSeriesCode(3, 1)),
+        (2, SetTitle(5, 2)),
+        (2, DeleteMark(1)),
+        (3, SetTitle(5, 1)),
+        (0, AddMark(5, 0)),
+        (1, Deliver(6160497210038618644, true, true)),
+        (4, DeleteBook(0)),
+    ];
+    run_resending(3009233078926608, 3, 1, &script).unwrap();
+}
+
+/// A replica of the older version rates a book, a field its registry lacks: its upgrade, made
+/// after it resends, adopts the rating and sends it itself, as what it resent before cannot.
+#[test]
+fn an_older_replica_resends_a_book_it_rated_before_its_registry_had_ratings() {
+    use Op::*;
+    let script = vec![(1, AddBook(2, 1, 1)), (1, SetRating(5, 2))];
+    run_resending(8532624974645185712, 0, 0, &script).unwrap();
 }

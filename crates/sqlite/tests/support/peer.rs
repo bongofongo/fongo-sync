@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fongo_sync_sqlite::core::{Change, Gid};
-use fongo_sync_sqlite::{Applied, Registry, Replica, Resume};
+use fongo_sync_sqlite::{Applied, Declared, Registry, Replica, Resume};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
 
@@ -240,6 +240,39 @@ impl Peer {
         self.writes.after(&mut self.conn, &self.replica).await;
         self.midway().await;
         applied
+    }
+
+    /// Declares the rows `keep` and `fold` of `collection` one record. A refusal leaves what the
+    /// application wrote since the last collect its own, still to be collected.
+    pub async fn declare(
+        &mut self,
+        collection: &str,
+        keep: i64,
+        fold: i64,
+    ) -> fongo_sync_sqlite::Result<Declared> {
+        let unwritten = self.writes.clone();
+        self.writes
+            .before(&mut self.conn, &self.replica, &self.taken)
+            .await;
+        let declared = self
+            .replica
+            .declare_same(
+                &mut self.conn,
+                collection,
+                &format!("[{keep}]"),
+                &format!("[{fold}]"),
+            )
+            .await;
+        match &declared {
+            Ok(declared) => {
+                self.writes.touched(&declared.touched);
+                self.writes.after(&mut self.conn, &self.replica).await;
+            }
+            // What the application wrote since the last collect is still to be collected.
+            Err(_) => self.writes = unwritten,
+        }
+        self.midway().await;
+        declared
     }
 
     /// Takes what `hub` holds past this peer's cursor.

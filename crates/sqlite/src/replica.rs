@@ -20,7 +20,7 @@ use sqlx::{Connection, SqliteConnection};
 use crate::adopt;
 use crate::collect::{Edits, Minted, Place, last_adopted, marked_at, marked_past, marked_through};
 use crate::db::{Db, as_gid, as_int, as_text, loaded, quoted, stored};
-use crate::error::{Error, Result};
+use crate::error::{Error, Refusal, Result};
 use crate::image;
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::store::{Facts, Kernel, LAYOUT, SUSPENDED, State, TABLES, as_clock, read, state};
@@ -86,7 +86,11 @@ pub struct Applied {
     /// They are retried on every later apply.
     pub waiting: usize,
     /// The rows this apply wrote or removed, by collection in registry order, then by key. A key
-    /// whose entity was removed and whose local id went to another lists both, in that order.
+    /// whose entity was removed and whose local id went to another lists both, in that order. A
+    /// row given up because its entity was found to be one with another's is listed removed,
+    /// and the row kept for the two with it, under the same gid, whether or not the row kept
+    /// changed: rows of tables outside the registry ([`Collection::local_dependent`]) and rows
+    /// not yet collected that named the one now name the other.
     pub touched: Vec<Touched>,
     /// Fields flagged to report conflicts that were edited here and elsewhere concurrently. Every
     /// collect remembers the base of each local edit to such a field, and every apply compares
@@ -224,6 +228,23 @@ pub struct Touched {
     pub key: String,
     pub gid: Gid,
     pub deleted: bool,
+}
+
+/// What [`Replica::declare_same`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Declared {
+    /// The key of the row that now stands for both, as [`Touched::key`] writes keys: `keep`'s,
+    /// unless the call's own first collect found the two one and kept `fold`'s.
+    pub kept: String,
+    /// The other row's key once it is removed: `fold`'s, or `keep`'s when that collect kept
+    /// `fold`'s. `None` when the two were one before the call, or when the row's removal waits on
+    /// a table that still holds it; its entity is then in `held`.
+    pub removed: Option<String>,
+    /// The rows the call wrote or removed, as [`Applied::touched`] lists them.
+    pub touched: Vec<Touched>,
+    /// Every entity whose rows wait, as [`Applied::held`] lists them.
+    pub held: Vec<Held>,
 }
 
 /// The most rounds of writing one operation makes; see [`Replica::step`].
@@ -408,6 +429,9 @@ pub(crate) struct Ctx<'d> {
     pub issued: Hlc,
     /// Nodes two databases write as, each with the earliest clock that shows it.
     pub shared: BTreeMap<Gid, Hlc>,
+    /// The row, by collection and key, to keep for its entity where a merge leaves it more than
+    /// one.
+    pub keep: Option<(usize, String)>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -460,6 +484,7 @@ impl<'d> Ctx<'d> {
             abandoned: 0,
             watch: None,
             adopting: false,
+            keep: None,
         })
     }
 
@@ -1938,6 +1963,28 @@ impl Replica {
         self.step(&mut cx, changes, BTreeSet::new(), None)?;
         let conflicts = self.conflicts(&mut cx, changes)?;
         cx.finish()?;
+        let held = self.held(db)?;
+        let shared = cx
+            .shared
+            .iter()
+            .map(|(&node, &clock)| SharedNode {
+                node,
+                here: node == cx.node,
+                clock,
+            })
+            .collect();
+        Ok(Applied {
+            accepted: cx.accepted,
+            waiting: held.len(),
+            touched: self.touched_rows(cx.touched),
+            conflicts,
+            held,
+            shared,
+        })
+    }
+
+    /// Every entity whose rows wait, by its group's id.
+    fn held(&self, db: &Db) -> Result<Vec<Held>> {
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
@@ -1971,22 +2018,201 @@ impl Replica {
             }
         }
         db.check()?;
-        let shared = cx
-            .shared
-            .iter()
-            .map(|(&node, &clock)| SharedNode {
-                node,
-                here: node == cx.node,
-                clock,
+        Ok(held)
+    }
+
+    /// Declares that the rows `keep` and `fold` of a minted collection hold one record, as the
+    /// application's user says when they merge two by hand. Keys are as [`Touched::key`] writes
+    /// them: `[7]` for the row whose id is 7.
+    ///
+    /// In one transaction, like [`Replica::apply`]: it collects what was written since the last
+    /// collect, refuses if it must (see [`Refusal`]), then records one change, an
+    /// alias joining the two records, at a fresh tick of this replica's clock, and sends it like
+    /// any local change. It writes no field value and deletes nothing. Every replica then holds
+    /// the two as one record, with one row:
+    ///
+    /// - Here the row kept is `keep`'s and `fold`'s is removed. Elsewhere the row kept is the one
+    ///   that stands there for the record's id, the smaller of the two, whichever was `keep`.
+    /// - Rows owned by or naming either record, those that arrive later from replicas that had not
+    ///   heard of this among them, belong to the one record and name its row on every replica.
+    ///   Rows of tables outside the registry declared with [`Collection::local_dependent`], and
+    ///   rows written here and not yet collected, that named the removed row are moved to the row
+    ///   kept where their constraints allow, as when two records are found to be one by an
+    ///   identity. [`Declared::touched`], and [`Applied::touched`] where the declaration arrives,
+    ///   list the row removed and the row kept under one gid, and each row rewritten because it
+    ///   named the one removed.
+    /// - Each field shows the latest write to it on either record, by the field's strategy: a
+    ///   `Max` field the greater value, and a set written together the latest write to the set,
+    ///   whole. To show what its user chose, the application writes those values afterwards, as
+    ///   ordinary edits; a `Max` field cannot be lowered that way.
+    /// - Two rows that a unique index allows once per parent, one under each record, both now
+    ///   name one row: one is written and the other waits, reported in [`Declared::held`] and
+    ///   [`Applied::held`] on every replica, until the application settles it as it settles any
+    ///   held row ([`Held`]).
+    ///
+    /// It cannot be undone: the two stay one record. A replica that deletes either record before
+    /// it hears of this does not delete the one record, which stays shown, with the values of
+    /// the record not deleted; its row is removed only by a delete made after hearing of it.
+    ///
+    /// Two rows that already hold one record, or one key given twice, succeed and record nothing.
+    /// So do two rows the collect it makes first finds to be one by an identity, which keeps the
+    /// row that collect keeps, `fold`'s as it may be: [`Declared::kept`] and [`Declared::removed`]
+    /// say which.
+    /// An unregistered collection is [`Error::Registry`].
+    pub async fn declare_same(
+        &self,
+        conn: &mut SqliteConnection,
+        collection: &str,
+        keep: &str,
+        fold: &str,
+    ) -> Result<Declared> {
+        with_db(conn, |db| {
+            db.atomically_writing(|db| {
+                self.ready(db)?.current()?;
+                self.declare_in(db, collection, keep, fold)
             })
-            .collect();
-        Ok(Applied {
-            accepted: cx.accepted,
-            waiting: held.len(),
+        })
+        .await
+    }
+
+    fn declare_in(&self, db: &Db, collection: &str, keep: &str, fold: &str) -> Result<Declared> {
+        let Some(idx) = self.registry.index(collection) else {
+            return Err(Error::Registry(format!(
+                "no collection is named {collection}"
+            )));
+        };
+        let c = self.collection(idx);
+        if !matches!(c.key, Key::Minted { .. }) {
+            return Err(Refusal::Natural {
+                collection: collection.into(),
+            }
+            .into());
+        }
+        let mut cx = Ctx::begin(db)?;
+        self.step(&mut cx, &[], BTreeSet::new(), None)?;
+        let ev = self.evaluator();
+        let facts = Facts { db };
+        let mut session = ev.session(&facts);
+        let held: BTreeSet<Gid> = db
+            .query(
+                "SELECT gid FROM fongo_held WHERE collection = ?1",
+                &[Value::Text(collection.into())],
+            )?
+            .iter()
+            .map(|r| as_gid(&r[0]))
+            .collect::<Result<_>>()?;
+        // The collect may itself have found the two one, by an identity, and removed one row.
+        if let (Some(a), Some(b)) = (tables::local_of(keep), tables::local_of(fold))
+            && a != b
+        {
+            let (a, b) = (tables::minted_key(a), tables::minted_key(b));
+            for (stays, went) in [(&a, &b), (&b, &a)] {
+                let removed = cx
+                    .touched
+                    .iter()
+                    .find(|((i, k, _), (_, deleted))| *i == idx && k == went && *deleted)
+                    .map(|((_, _, g), _)| *g);
+                let (Some(removed), Some(m)) = (removed, mapping(db, collection, stays)?) else {
+                    continue;
+                };
+                if read_row(db, c, went)?.is_some() {
+                    continue;
+                }
+                let one = match (
+                    session.target(collection, removed),
+                    session.target(collection, m.gid),
+                ) {
+                    (Ok(t), Ok(u)) => t.canonical == u.canonical && !u.members.is_empty(),
+                    _ => false,
+                };
+                if one {
+                    db.check()?;
+                    cx.finish()?;
+                    return Ok(Declared {
+                        kept: stays.clone(),
+                        removed: Some(went.clone()),
+                        touched: self.touched_rows(cx.touched),
+                        held: self.held(db)?,
+                    });
+                }
+            }
+        }
+        let mut sides = Vec::new();
+        for given in [keep, fold] {
+            let key = match tables::local_of(given) {
+                Some(local) if read_row(db, c, &tables::minted_key(local))?.is_some() => {
+                    tables::minted_key(local)
+                }
+                _ => {
+                    return Err(Refusal::Missing { key: given.into() }.into());
+                }
+            };
+            let Some(m) = mapping(db, collection, &key)? else {
+                return Err(Refusal::NotShown { key }.into());
+            };
+            let target = match session.target(collection, m.gid) {
+                Ok(t) if !m.doomed && !t.members.iter().any(|g| held.contains(g)) => t,
+                _ => return Err(Refusal::Held { key }.into()),
+            };
+            let Some(row) = target.row else {
+                return Err(Refusal::NotShown { key }.into());
+            };
+            sides.push((key, m.gid, target.canonical, row));
+        }
+        db.check()?;
+        let (kept, fold) = (sides[0].0.clone(), sides[1].0.clone());
+        if sides[0].2 == sides[1].2 {
+            cx.finish()?;
+            return Ok(Declared {
+                kept,
+                removed: None,
+                touched: self.touched_rows(cx.touched),
+                held: self.held(db)?,
+            });
+        }
+        let null = Value::Null;
+        for fields in &c.identity {
+            let values = |row: &Row| -> Vec<Value> {
+                fields
+                    .iter()
+                    .map(|f| row.get(f).unwrap_or(&null).clone())
+                    .collect()
+            };
+            let (a, b) = (values(&sides[0].3), values(&sides[1].3));
+            if !a.contains(&null)
+                && !b.contains(&null)
+                && a.iter().zip(&b).any(|(a, b)| !same(a, b))
+            {
+                return Err(Refusal::Identity {
+                    fields: fields.clone(),
+                }
+                .into());
+            }
+        }
+        let (small, large) = (sides[0].2.min(sides[1].2), sides[0].2.max(sides[1].2));
+        let alias = Change {
+            collection: collection.into(),
+            gid: large,
+            field: ALIAS.into(),
+            value: Value::Ref(small),
+            clock: cx.clock.tick(cx.wall),
+        };
+        let mut set = self.merge(&mut cx, &[alias], true)?;
+        for (_, gid, canonical, _) in &sides {
+            set.insert((collection.into(), *gid));
+            set.insert((collection.into(), *canonical));
+        }
+        cx.keep = Some((idx, kept.clone()));
+        self.settle(&mut cx, set)?;
+        cx.finish()?;
+        let removed = (mapping(db, collection, &fold)?.is_none()
+            && read_row(db, c, &fold)?.is_none())
+        .then_some(fold);
+        Ok(Declared {
+            kept,
+            removed,
             touched: self.touched_rows(cx.touched),
-            conflicts,
-            held,
-            shared,
+            held: self.held(db)?,
         })
     }
 
