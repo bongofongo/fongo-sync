@@ -750,10 +750,10 @@ impl Replica {
         };
         let kept = row_for
             .get(&(idx, rows.slots[i].report))
-            .and_then(|&k| rows.slots[k].key.as_deref())
-            .and_then(local_of);
-        if let (true, Some(kept), Some(gone), Key::Minted { .. }) =
-            (rows.slots[i].doomed, kept, local_of(&key), &c.key)
+            .and_then(|&k| rows.slots[k].key.clone())
+            .filter(|_| rows.slots[i].doomed);
+        if let (Some(kept), Some(gone), Key::Minted { .. }) =
+            (kept.as_deref().and_then(local_of), local_of(&key), &c.key)
         {
             self.repoint(db, idx, gone, kept)?;
         }
@@ -788,6 +788,11 @@ impl Replica {
         s.key = None;
         let report = s.report;
         cx.touch(idx, &key, report, true);
+        // Rows outside the registry that named the row removed now name the row kept: reported
+        // with it, under one entity, the two say which moved where.
+        if let Some(kept) = kept {
+            cx.touch(idx, &kept, report, false);
+        }
         Ok(true)
     }
 

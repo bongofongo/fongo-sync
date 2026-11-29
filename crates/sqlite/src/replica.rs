@@ -86,7 +86,11 @@ pub struct Applied {
     /// They are retried on every later apply.
     pub waiting: usize,
     /// The rows this apply wrote or removed, by collection in registry order, then by key. A key
-    /// whose entity was removed and whose local id went to another lists both, in that order.
+    /// whose entity was removed and whose local id went to another lists both, in that order. A
+    /// row given up because its entity was found to be one with another's is listed removed,
+    /// and the row kept for the two with it, under the same gid, whether or not the row kept
+    /// changed: rows of tables outside the registry ([`Collection::local_dependent`]) and rows
+    /// not yet collected that named the one now name the other.
     pub touched: Vec<Touched>,
     /// Fields flagged to report conflicts that were edited here and elsewhere concurrently. Every
     /// collect remembers the base of each local edit to such a field, and every apply compares
