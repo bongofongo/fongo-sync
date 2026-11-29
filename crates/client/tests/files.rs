@@ -818,6 +818,23 @@ impl World {
                 .await
                 .unwrap();
         }
+        // Ids appended plainly are claimed at the head once their envelopes are answered; until
+        // the log grows past that claim every retirement through it is void, so the days below
+        // begin once none is left to claim.
+        for _ in 0..10 {
+            let mut left = 0;
+            for d in 0..self.devices.len() {
+                assert!(self.sync(rng, d, false).await, "a quiet sync failed");
+                let n: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_client_unclaimed")
+                    .fetch_one(&mut self.devices[d].conn)
+                    .await
+                    .unwrap();
+                left += n;
+            }
+            if left == 0 {
+                break;
+            }
+        }
         let wait = self.server.with(|s| s.caps.blob_wait_days.unwrap_or(7)) as u64;
         for day in 0..wait + 4 {
             // A claim at the head voids every retirement through it, so the log grows each day.
@@ -885,7 +902,20 @@ impl World {
                     .fetch_one(&mut device.conn)
                     .await
                     .unwrap();
-                    why.push(format!("{hash:?}: candidate {rows:?}, state {state:?}"));
+                    let unclaimed: Vec<(Vec<u8>, i64)> =
+                        sqlx::query_as("SELECT id, added FROM fongo_client_unclaimed")
+                            .fetch_all(&mut device.conn)
+                            .await
+                            .unwrap();
+                    let held = device
+                        .replica
+                        .files_to_claim(&mut device.conn)
+                        .await
+                        .unwrap();
+                    why.push(format!(
+                        "{hash:?}: candidate {rows:?}, state {state:?}, unclaimed {}, held {held:?}",
+                        unclaimed.len()
+                    ));
                 }
                 let id = self.keys.file_name_key().blob_id(hash);
                 let files = self.server.files(self.keys.id);
