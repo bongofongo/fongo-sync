@@ -78,7 +78,8 @@
 //! device. A server names a file by its content hash alone, so every answer is about a
 //! [`ContentHash`]: a content is referred to while any value held names it, at any size.
 //!
-//! - [`Registry::files_set`]: the files an outgoing batch sets, the ids to claim with it.
+//! - [`Outbox::files`]: the files an outgoing batch sets, the ids to claim with it, by the
+//!   fields the database recorded as naming files under any registry it was installed under.
 //! - [`Replica::refers`] and [`Replica::files`]: the contents the state may refer to, counted
 //!   beyond the protocol's definition for data the registry cannot interpret, so that a replica
 //!   of an older registry never reports as unreferred a content a later one's field names. A
@@ -87,6 +88,8 @@
 //!   grounds for retiring one: that is decided with `refers` while `nothing_pending` holds.
 //! - [`Replica::files_to_claim`]: the files rows held back and fields kept as this replica's own
 //!   show, which no change it holds may set, to claim before each report that it has settled.
+//!   [`Replica::settling`] reads them with whether anything is pending from one state; nothing
+//!   that writes may run between that read and the report.
 //! - [`Applied::files`] and [`Collected::files`]: what an operation did to the contents referred
 //!   to. Every operation that can change them reports it: `apply`, `collect_step`,
 //!   `install_step` and `purge_step` always; a whole collect, install or resume through
@@ -96,7 +99,8 @@
 //!   [`Replica::files`] after it.
 //! - [`Replica::nothing_pending`]: whether the state is exactly what the replica has merged,
 //!   with nothing of its own pending. The answers above are about what it holds now; only while
-//!   this holds are they about the changes through the last envelope it merged.
+//!   this holds, and every envelope before the last one it merged is merged too, are they about
+//!   the changes through that envelope.
 //! - [`Replica::purge_step`]: clears, as local writes, the file fields of minted entities
 //!   deleted long enough ago, in a way that never changes what any row shows.
 //!
@@ -112,9 +116,13 @@
 //!   ([`Error::FileKind`]).
 //! - a device retires a file only with a `through` at or before which it has merged every
 //!   envelope: one that skipped, refused or stepped past an envelope at or below `through`
-//!   holds none of its changes, and cannot know whether they refer to the file. It retires only
-//!   while [`Replica::nothing_pending`] holds, with `through` the last envelope it merged, its
-//!   own appends included.
+//!   holds none of its changes, and cannot know whether they refer to the file. Nor may it
+//!   have merged anything past `through`: a device whose own envelope landed past an envelope
+//!   it has not merged holds the changes through no position of the log, and retires nothing
+//!   until it has merged every envelope before its own. It retires only while
+//!   [`Replica::nothing_pending`] holds, with `through` the last envelope it merged when every
+//!   envelope before it is merged too. This crate does not know where envelopes landed; the
+//!   device that sends them does.
 //!
 //! # What is supported and tested
 //!
@@ -143,7 +151,7 @@ mod store;
 mod tables;
 
 pub use error::{Error, Refusal, Result};
-pub use files::{FileChanges, FilePage, FilesFrom, PurgeFrom, Purged, Referred};
+pub use files::{FileChanges, FilePage, FilesFrom, PurgeFrom, Purged, Referred, Settling};
 pub use fongo_sync_core as core;
 pub use fongo_sync_protocol::{ContentHash, FileRef};
 pub use registry::{Collection, Field, Key, Kind, LocalDefault, Registry};

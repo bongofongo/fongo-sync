@@ -22,6 +22,7 @@ use crate::tables::read_row;
 /// What an operation did to the files this replica refers to, as [`Replica::refers`] counts them,
 /// by content hash.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FileChanges {
     /// References to contents that a field declared as naming files, among the changes held or
     /// in a row held back, names after the operation and none did before it: files to fetch.
@@ -38,6 +39,7 @@ pub struct FileChanges {
 
 /// One reference of [`Replica::files`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Referred {
     pub file: FileRef,
     /// Whether a field this registry declares as naming files, among the changes held or in a
@@ -48,6 +50,7 @@ pub struct Referred {
 
 /// Where a page of [`Replica::files`] ended, to ask for the next. Ordered as the listing goes:
 /// every page's [`FilePage::next`] is greater than the cursor it was asked from.
+/// It lives only in memory: after a restart a listing begins again from `None`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FilesFrom(Run);
 
@@ -61,6 +64,7 @@ enum Run {
 
 /// A page of [`Replica::files`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FilePage {
     pub files: Vec<Referred>,
     /// Whether the page lists what rows held back show, by entity, rather than values held, in
@@ -70,11 +74,24 @@ pub struct FilePage {
     pub next: Option<FilesFrom>,
 }
 
-/// Where a run of [`Replica::purge_step`] stopped, to go on from.
+/// Where a run of [`Replica::purge_step`] stopped, to go on from. It lives only in memory: after
+/// a restart a run begins again from `None`, and looks again at what the run before had looked
+/// at, clearing nothing twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgeFrom {
     collection: String,
     gid: Gid,
+}
+
+/// What [`Replica::settling`] read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Settling {
+    /// Whether anything of this replica's own is pending: the opposite of
+    /// [`Replica::nothing_pending`].
+    pub pending: bool,
+    /// What [`Replica::files_to_claim`] answers.
+    pub claim: Vec<FileRef>,
 }
 
 /// What one step of [`Replica::purge_step`] did.
@@ -195,6 +212,25 @@ fn declared_holds<'f>(
     Ok(false)
 }
 
+/// The keys of the rows mapped to an entity held back or to any member of its group: an entity
+/// is held under its group's canonical gid while its row may be mapped under another member.
+fn held_keys(
+    db: &Db,
+    session: &mut fongo_sync_core::eval::Session<'_, Facts<'_>>,
+    collection: &str,
+    gid: Gid,
+) -> Result<BTreeSet<String>> {
+    let mut gids = vec![gid];
+    if let Ok(t) = session.target(collection, gid) {
+        gids.extend(t.members);
+    }
+    let mut keys = BTreeSet::new();
+    for g in gids {
+        keys.extend(rows_of(db, collection, g)?.into_iter().map(|(k, _)| k));
+    }
+    Ok(keys)
+}
+
 const PINNED: &str = "shown >= x'01' AND shown < x'02'";
 
 impl Replica {
@@ -232,6 +268,9 @@ impl Replica {
         if self.registry.file_fields().is_empty() {
             return Ok(());
         }
+        let ev = self.evaluator();
+        let facts = Facts { db };
+        let mut session = ev.session(&facts);
         for r in db.query("SELECT collection, gid FROM fongo_held", &[])? {
             let name = as_text(&r[0])?;
             let Some(idx) = self.registry.index(name) else {
@@ -241,7 +280,7 @@ impl Replica {
             if !c.fields.iter().any(|f| matches!(f.kind, Kind::File)) {
                 continue;
             }
-            for (key, _) in rows_of(db, name, as_gid(&r[1])?)? {
+            for key in held_keys(db, &mut session, name, as_gid(&r[1])?)? {
                 let Some(row) = read_row(db, c, &key)? else {
                     continue;
                 };
@@ -548,6 +587,9 @@ impl Replica {
                 ],
             )?,
         };
+        let ev = self.evaluator();
+        let facts = Facts { db };
+        let mut session = ev.session(&facts);
         let mut last = None;
         for r in &entities {
             let (name, gid) = (as_text(&r[0])?, as_gid(&r[1])?);
@@ -557,7 +599,7 @@ impl Replica {
             };
             let c = self.collection(idx);
             let mut seen = BTreeSet::new();
-            for (key, _) in rows_of(db, name, gid)? {
+            for key in held_keys(db, &mut session, name, gid)? {
                 if let Some(row) = read_row(db, c, &key)? {
                     for f in c.fields.iter().filter(|f| matches!(f.kind, Kind::File)) {
                         if let Some(file) = row.get(&f.name).and_then(file_of) {
@@ -640,58 +682,84 @@ impl Replica {
         with_db(conn, |db| {
             db.atomically(|db| {
                 state(db)?.current()?;
-                let mut out = BTreeSet::new();
-                self.held_back(db, |b| {
-                    out.insert(b);
-                })?;
-                for r in db.query(
-                    &format!(
-                        "SELECT shown, collection, field FROM fongo_pins INDEXED BY fongo_pins_files
-                          WHERE {PINNED}"
-                    ),
-                    &[],
-                )? {
-                    if let (Value::Blob(b), true) = (
-                        &r[0],
-                        self.registry.is_file(as_text(&r[1])?, as_text(&r[2])?),
-                    ) && FileRef::decode(b).is_ok()
-                    {
-                        out.insert(b.clone());
-                    }
-                }
-                Ok(out.iter().filter_map(|b| FileRef::decode(b).ok()).collect())
+                self.to_claim(db)
             })
         })
         .await
+    }
+
+    fn to_claim(&self, db: &Db) -> Result<Vec<FileRef>> {
+        let mut out = BTreeSet::new();
+        self.held_back(db, |b| {
+            out.insert(b);
+        })?;
+        for r in db.query(
+            &format!(
+                "SELECT shown, collection, field FROM fongo_pins INDEXED BY fongo_pins_files
+                  WHERE {PINNED}"
+            ),
+            &[],
+        )? {
+            if let (Value::Blob(b), true) = (
+                &r[0],
+                self.registry.is_file(as_text(&r[1])?, as_text(&r[2])?),
+            ) && FileRef::decode(b).is_ok()
+            {
+                out.insert(b.clone());
+            }
+        }
+        Ok(out.iter().filter_map(|b| FileRef::decode(b).ok()).collect())
     }
 
     /// Whether nothing of this replica's own is pending: capture is not suspended, no row is
     /// written and not yet collected, no row a first install in steps found waits to be adopted,
     /// and the outbox is empty. Rows held back and fields kept as this replica's own may remain:
     /// they are not changes, [`Replica::refers`] counts their files, and a device claims them
-    /// ([`Replica::files_to_claim`]). A device may retire a file only while this holds, with
-    /// `through` the last envelope it has merged, its own included; the changes [`Replica::refers`]
-    /// answers about are then exactly those through it. A few indexed reads; a read that writes
-    /// nothing.
+    /// ([`Replica::files_to_claim`]). A device may retire a file only while this holds, and only
+    /// with a `through` such that it has merged every envelope at or before `through` and
+    /// nothing past it: never while an envelope of its own lies past an envelope it has not
+    /// merged, since this replica holds that envelope's changes and not the other's, so its
+    /// state is the changes through no position of the log. This replica does not know where
+    /// envelopes landed; the device that sends them does. Read with [`Replica::files_to_claim`]
+    /// through [`Replica::settling`]. A few indexed reads; a read that writes nothing.
     pub async fn nothing_pending(&self, conn: &mut SqliteConnection) -> Result<bool> {
+        with_db(conn, |db| db.atomically(|db| Ok(!self.pending(db)?))).await
+    }
+
+    fn pending(&self, db: &Db) -> Result<bool> {
+        if let Err(e) = self.ready(db).and_then(|s| s.current()) {
+            return match e {
+                Error::Suspended => Ok(true),
+                e => Err(e),
+            };
+        }
+        for sql in [
+            "SELECT 1 FROM fongo_dirty LIMIT 1",
+            "SELECT 1 FROM fongo_found WHERE batch >= 0 LIMIT 1",
+            "SELECT 1 FROM fongo_outbox LIMIT 1",
+        ] {
+            if !db.query(sql, &[])?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// [`Replica::files_to_claim`] and whether anything is pending
+    /// ([`Replica::nothing_pending`]), read from one state, for a device about to report that it
+    /// has settled: it claims [`Settling::claim`] and reports only if [`Settling::pending`] is
+    /// false. No apply, collect, install, resume, suspend or purge may run on the database
+    /// between this read and the report; after one, read again. Reads every row held back. A
+    /// read that writes nothing.
+    pub async fn settling(&self, conn: &mut SqliteConnection) -> Result<Settling> {
         with_db(conn, |db| {
             db.atomically(|db| {
-                if let Err(e) = self.ready(db).and_then(|s| s.current()) {
-                    return match e {
-                        Error::Suspended => Ok(false),
-                        e => Err(e),
-                    };
-                }
-                for sql in [
-                    "SELECT 1 FROM fongo_dirty LIMIT 1",
-                    "SELECT 1 FROM fongo_found WHERE batch >= 0 LIMIT 1",
-                    "SELECT 1 FROM fongo_outbox LIMIT 1",
-                ] {
-                    if !db.query(sql, &[])?.is_empty() {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                let pending = self.pending(db)?;
+                state(db)?.current()?;
+                Ok(Settling {
+                    pending,
+                    claim: self.to_claim(db)?,
+                })
             })
         })
         .await

@@ -81,6 +81,13 @@ pub struct Outbox {
     pub changes: Vec<Change>,
     /// Pass to [`Replica::acknowledge`] once `changes` are safely delivered.
     pub through: i64,
+    /// The files `changes` set references to, the ids to claim with them: each value that is a
+    /// [`FileRef`](fongo_sync_protocol::FileRef) of a change to a field that any registry this
+    /// database was installed under declared as naming files, once, in the order of the changes.
+    /// It is read from what the database recorded, not from this replica's registry, so a batch
+    /// collected under a registry that marked a field claims its files whatever registry hands
+    /// it out.
+    pub files: Vec<fongo_sync_protocol::FileRef>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -386,6 +393,45 @@ fn declared_before(db: &Db, collection: &str) -> Result<(BTreeSet<String>, BTree
             .filter(|f| !files.contains(f)),
     );
     Ok((files, other))
+}
+
+/// Every field, as (collection, field), that a registry this database was installed under
+/// declared as naming files.
+pub(crate) fn files_ever_declared(db: &Db) -> Result<BTreeSet<(String, String)>> {
+    let mut out = BTreeSet::new();
+    for r in db.query(
+        "SELECT key, value FROM fongo_meta WHERE key LIKE 'files:%'",
+        &[],
+    )? {
+        let Some(collection) = as_text(&r[0])?.strip_prefix("files:") else {
+            continue;
+        };
+        if let Value::Text(names) = &r[1] {
+            for n in names.split(',').filter(|n| !n.is_empty()) {
+                out.insert((collection.to_string(), n.to_string()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The files that `changes` set references to in the fields of `named`, once each, in the order
+/// the changes give them.
+fn files_set(
+    named: &BTreeSet<(String, String)>,
+    changes: &[Change],
+) -> Vec<fongo_sync_protocol::FileRef> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for change in changes {
+        if let Some(file) = crate::registry::file_of(&change.value)
+            && named.contains(&(change.collection.clone(), change.field.clone()))
+            && seen.insert(file.encode())
+        {
+            out.push(file);
+        }
+    }
+    out
 }
 
 /// Refuses where a trigger of the application's has the name of a capture trigger `registry`
@@ -1105,6 +1151,8 @@ impl Replica {
     /// fields that change together, or removes one, writes every row of that collection again,
     /// which for a hundred thousand rows takes seconds with the write lock held (see
     /// [`Collection::together`]).
+    ///
+    /// It drops what it did to the files referred to; [`Replica::install_reported`] reports it.
     pub async fn install(&self, conn: &mut SqliteConnection) -> Result<()> {
         self.install_reported(conn).await.map(drop)
     }
@@ -1634,6 +1682,8 @@ impl Replica {
     /// [`Error::Suspended`], so an application that ends while suspended resumes when it opens
     /// again. Suspending again changes nothing, and with no kernel tables there is nothing to
     /// suspend.
+    ///
+    /// It drops what it did to the files referred to; [`Replica::suspend_reported`] reports it.
     pub async fn suspend(&self, conn: &mut SqliteConnection) -> Result<()> {
         self.suspend_reported(conn).await.map(drop)
     }
@@ -1765,6 +1815,8 @@ impl Replica {
     ///
     /// A collection the registry gained meanwhile is adopted as an install adopts it: its rows
     /// are the oldest writes, filling gaps but never overwriting.
+    ///
+    /// It drops what it did to the files referred to; [`Replica::resume_reported`] reports it.
     pub async fn resume(&self, conn: &mut SqliteConnection, how: Resume) -> Result<()> {
         self.resume_reported(conn, how).await.map(drop)
     }
@@ -1921,6 +1973,8 @@ impl Replica {
 
     /// Turns the local writes made since the last call into changes in the outbox, and brings
     /// the rows they affect up to date. Returns how many changes were produced.
+    ///
+    /// It drops what it did to the files referred to; [`Replica::collect_reported`] reports it.
     pub async fn collect(&self, conn: &mut SqliteConnection) -> Result<usize> {
         Ok(self.collect_reported(conn).await?.produced)
     }
@@ -2072,6 +2126,7 @@ impl Replica {
                     &[Value::Int(i64::from(limit))],
                 )?;
                 let mut outbox = Outbox::default();
+                let named = files_ever_declared(db)?;
                 for r in rows {
                     outbox.through = as_int(&r[0])?;
                     outbox.changes.push(Change {
@@ -2082,6 +2137,7 @@ impl Replica {
                         clock: as_clock(&r[6])?,
                     });
                 }
+                outbox.files = files_set(&named, &outbox.changes);
                 Ok(outbox)
             })
         })

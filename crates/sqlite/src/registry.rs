@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use fongo_sync_core::model;
-use fongo_sync_core::{Change, DELETED, Strategy, Value};
+use fongo_sync_core::{DELETED, Strategy, Value};
 use fongo_sync_protocol::FileRef;
 
 use crate::error::{Error, Result};
@@ -529,24 +529,6 @@ impl Registry {
                     .map(|f| (c.name.as_str(), f.name.as_str()))
             })
             .collect()
-    }
-
-    /// The files that `changes` set references to: each value of a change to a field declared as
-    /// naming files that is a [`FileRef`], once, in the order the changes give them. A function of
-    /// the registry and the changes alone, so an outgoing batch gives the same files however
-    /// often it is sealed or sent: they are the files the batch claims.
-    pub fn files_set(&self, changes: &[Change]) -> Vec<FileRef> {
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
-        for change in changes {
-            if let Some(file) = file_of(&change.value)
-                && self.is_file(&change.collection, &change.field)
-                && seen.insert(file)
-            {
-                out.push(file);
-            }
-        }
-        out
     }
 }
 

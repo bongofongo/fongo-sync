@@ -79,6 +79,16 @@ async fn sent(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {
     outbox.changes
 }
 
+/// [`sent`], with the files the batch claims.
+async fn sent_claiming(
+    replica: &Replica,
+    conn: &mut SqliteConnection,
+) -> (Vec<Change>, Vec<FileRef>) {
+    let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
+    replica.acknowledge(conn, outbox.through).await.unwrap();
+    (outbox.changes, outbox.files)
+}
+
 async fn refers(replica: &Replica, conn: &mut SqliteConnection, f: FileRef) -> bool {
     replica.refers(conn, &[f.hash]).await.unwrap()[0]
 }
@@ -108,10 +118,9 @@ async fn every_file(
 }
 
 fn changes(added: &[FileRef], dropped: &[FileRef]) -> FileChanges {
-    let mut files = FileChanges {
-        added: added.to_vec(),
-        dropped: dropped.iter().map(|f| f.hash).collect(),
-    };
+    let mut files = FileChanges::default();
+    files.added = added.to_vec();
+    files.dropped = dropped.iter().map(|f| f.hash).collect();
     files.added.sort_by_key(|f| f.encode());
     files.dropped.sort();
     files
@@ -216,13 +225,13 @@ async fn a_local_write_of_something_else_is_refused_until_the_row_holds_a_refere
     }
     with_file(&mut a, "UPDATE books SET cover = ?1", file(1)).await;
     replica.collect(&mut a).await.unwrap();
-    let out = sent(&replica, &mut a).await;
-    assert_eq!(replica.registry().files_set(&out), vec![file(1)]);
+    let (_, claimed) = sent_claiming(&replica, &mut a).await;
+    assert_eq!(claimed, vec![file(1)]);
     run(&mut a, "UPDATE books SET cover = NULL").await;
     replica.collect(&mut a).await.unwrap();
-    let out = sent(&replica, &mut a).await;
+    let (out, claimed) = sent_claiming(&replica, &mut a).await;
     assert_eq!(out.len(), 1);
-    assert!(replica.registry().files_set(&out).is_empty());
+    assert!(claimed.is_empty());
 }
 
 /// A value from elsewhere that is not a reference is kept and shown, and names no file.
@@ -263,12 +272,12 @@ async fn a_value_from_elsewhere_that_is_not_a_reference_is_kept_and_names_nothin
         .unwrap();
     assert_eq!(shown, vec![longer]);
     assert!(!refers(&replica, &mut b, f).await);
-    assert!(replica.registry().files_set(&batch).is_empty());
     // Editing another field of the row sends nothing of the cover.
     run(&mut b, "UPDATE books SET title = 'Romola!'").await;
     replica.collect(&mut b).await.unwrap();
-    let out = sent(&replica, &mut b).await;
+    let (out, claimed) = sent_claiming(&replica, &mut b).await;
     assert!(out.iter().all(|c| c.field != "cover"), "{out:?}");
+    assert!(claimed.is_empty());
 }
 
 /// What a batch sets is a function of the batch, whenever it is read; what refers follows the
@@ -295,10 +304,10 @@ async fn the_set_follows_each_fields_winner_whatever_the_rows_liveness() {
     let collected = replica.collect_step(&mut a, 100).await.unwrap();
     assert_eq!(collected.files, changes(&[file(1)], &[]));
     let outbox = replica.outbox(&mut a, u32::MAX).await.unwrap();
-    assert_eq!(replica.registry().files_set(&outbox.changes), vec![file(1)]);
-    let first = sent(&replica, &mut a).await;
+    assert_eq!(outbox.files, vec![file(1)]);
+    let (first, claimed) = sent_claiming(&replica, &mut a).await;
     assert_eq!(first, outbox.changes);
-    assert_eq!(replica.registry().files_set(&first), vec![file(1)]);
+    assert_eq!(claimed, vec![file(1)]);
     let applied = replica.apply(&mut b, &first).await.unwrap();
     assert_eq!(applied.files, changes(&[file(1)], &[]));
     let applied = replica.apply(&mut b, &first).await.unwrap();
@@ -366,8 +375,8 @@ async fn an_older_registry_counts_what_it_cannot_interpret() {
     )
     .await;
     newer.collect(&mut a).await.unwrap();
-    let first = sent(&newer, &mut a).await;
-    assert_eq!(newer.registry().files_set(&first), vec![file(7)]);
+    let (first, claimed) = sent_claiming(&newer, &mut a).await;
+    assert_eq!(claimed, vec![file(7)]);
     for (replica, conn) in [(&one, &mut b), (&zero, &mut c)] {
         let applied = replica.apply(conn, &first).await.unwrap();
         assert_eq!(applied.files, FileChanges::default(), "not declared here");
@@ -606,10 +615,10 @@ async fn purging_clears_the_files_of_rows_deleted_before_a_time() {
             .all(|p| p.cleared == 0)
     );
 
-    let out = sent(&replica, &mut a).await;
+    let (out, claimed) = sent_claiming(&replica, &mut a).await;
     assert_eq!(out.len(), 4);
     assert!(out.iter().all(|c| c.value == Value::Null));
-    assert!(replica.registry().files_set(&out).is_empty());
+    assert!(claimed.is_empty());
     let applied = replica.apply(&mut b, &out).await.unwrap();
     assert_eq!(applied.files, changes(&[], &[file(3), file(4), file(9)]));
     assert_eq!(
@@ -1887,5 +1896,181 @@ async fn an_upgrade_records_which_fields_name_files_with_it() {
             eprintln!("upgrade from layout {layout}: {} statements", n - 1);
             break;
         }
+    }
+}
+
+/// A change collected under a registry that marks a field as naming files claims its file
+/// whatever registry hands the batch out: one installed later that leaves the field out, or
+/// another process's on the same database that never declared it.
+#[tokio::test]
+async fn an_outgoing_batch_claims_what_the_database_recorded_as_naming_files() {
+    let world = World::new(37);
+    let mut c = world.connect(0).await;
+    run(
+        &mut c,
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB)",
+    )
+    .await;
+    let marking = cover(Some(true));
+    marking.install(&mut c).await.unwrap();
+    sent(&marking, &mut c).await;
+    with_file(
+        &mut c,
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    marking.collect(&mut c).await.unwrap();
+    let leaving = cover(None);
+    // Another process on the database, with a registry that never declared the field.
+    let outbox = leaving.outbox(&mut c, u32::MAX).await.unwrap();
+    assert!(outbox.changes.iter().any(|ch| ch.field == "cover"));
+    assert_eq!(outbox.files, vec![file(1)]);
+    // The same registry installed.
+    leaving.install(&mut c).await.unwrap();
+    let outbox = leaving.outbox(&mut c, u32::MAX).await.unwrap();
+    assert!(outbox.changes.iter().any(|ch| ch.field == "cover"));
+    assert_eq!(outbox.files, vec![file(1)]);
+    assert_eq!(
+        marking.outbox(&mut c, u32::MAX).await.unwrap().files,
+        vec![file(1)]
+    );
+}
+
+/// Nothing pending is not enough to retire with the last envelope merged: A sets F, landing at
+/// 1; B sets F on a row of its own, landing at 2; A, not having pulled 2, sets G over F, landing
+/// at 3. A has nothing pending and its state refers to F no more, yet the changes through 1 set
+/// F, and so do those through 3. A's state is the changes through no position of the log until
+/// it has merged 2: only then may it retire, with `through` 3, and by then it refers to F again.
+#[tokio::test]
+async fn an_own_envelope_past_one_not_merged_leaves_no_position_to_retire_through() {
+    let world = World::new(38);
+    let replica = Replica::new(registry(0));
+    let mut a = database(&world, 0, &replica).await;
+    let mut b = database(&world, 1, &replica).await;
+    let mut log: Vec<Vec<Change>> = Vec::new();
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    replica.collect(&mut a).await.unwrap();
+    log.push(sent(&replica, &mut a).await);
+    with_file(
+        &mut b,
+        "INSERT INTO books (title, cover) VALUES ('Romola', ?1)",
+        file(1),
+    )
+    .await;
+    replica.collect(&mut b).await.unwrap();
+    log.push(sent(&replica, &mut b).await);
+    with_file(&mut a, "UPDATE books SET cover = ?1", file(2)).await;
+    replica.collect(&mut a).await.unwrap();
+    log.push(sent(&replica, &mut a).await);
+    let through = |n: usize| -> Vec<Change> { log[..n].concat() };
+    let settling = replica.settling(&mut a).await.unwrap();
+    assert!(!settling.pending);
+    assert!(!refers(&replica, &mut a, file(1)).await);
+    for n in [1, 3] {
+        let referred = support::files::referred(replica.registry(), &through(n));
+        assert!(referred.contains(&hash(1)), "through {n}");
+    }
+    replica.apply(&mut a, &log[1]).await.unwrap();
+    assert!(!replica.settling(&mut a).await.unwrap().pending);
+    assert!(refers(&replica, &mut a, file(1)).await);
+    assert!(support::files::referred(replica.registry(), &through(3)).contains(&hash(1)));
+}
+
+/// A row held back while its group's canonical entity is another member's: the file only that
+/// row shows still counts and is claimed, whichever member the group's canonical entity is.
+#[tokio::test]
+async fn a_row_held_back_under_another_member_of_its_group_refers_to_its_file() {
+    for (remote, apart) in [(1u8, false), (250, false), (1, true), (250, true)] {
+        let world = World::new(35);
+        let mut c = world.connect(0).await;
+        run(
+            &mut c,
+            "CREATE TABLE books (
+                id INTEGER PRIMARY KEY,
+                title TEXT CHECK (title <> 'refused'),
+                isbn TEXT UNIQUE,
+                cover BLOB)",
+        )
+        .await;
+        let replica = Replica::new(
+            Registry::new(vec![
+                Collection::minted("books", "books", "id")
+                    .field("title")
+                    .field("isbn")
+                    .file("cover")
+                    .identity(&["isbn"]),
+            ])
+            .unwrap(),
+        );
+        replica.install(&mut c).await.unwrap();
+        with_file(
+            &mut c,
+            "INSERT INTO books (title, isbn, cover) VALUES ('Middlemarch', 'i', ?1)",
+            file(1),
+        )
+        .await;
+        replica.collect(&mut c).await.unwrap();
+        sent(&replica, &mut c).await;
+        let mine = replica.gid_of(&mut c, "books", 1).await.unwrap().unwrap();
+        // Elsewhere, later: an entity of the same isbn whose title the table refuses, and a new
+        // cover for this replica's own entity, so that only the row shows the first.
+        let far = |counter| Hlc {
+            wall_ms: 0xFFFF_FFFF_0000,
+            counter,
+            node: Gid([200; 16]),
+        };
+        let at = |gid: Gid, field: &str, value: Value, n: u32| Change {
+            collection: "books".into(),
+            gid,
+            field: field.into(),
+            value,
+            clock: far(n),
+        };
+        let theirs = Gid([remote; 16]);
+        let batch = [
+            at(theirs, DELETED, Value::Int(0), 1),
+            at(theirs, "title", Value::Text("refused".into()), 3),
+            at(theirs, "cover", Value::Blob(file(2).encode()), 4),
+            at(theirs, "isbn", Value::Text("i".into()), 2),
+            at(mine, "cover", Value::Blob(file(3).encode()), 5),
+        ];
+        // Apart: their entity is held back before its isbn joins it to this replica's, whose
+        // row stays mapped under its own id while the group is held under the canonical one.
+        let applied = if apart {
+            replica.apply(&mut c, &batch[..3]).await.unwrap();
+            replica.apply(&mut c, &batch[3..]).await.unwrap()
+        } else {
+            replica.apply(&mut c, &batch).await.unwrap()
+        };
+        let shown: Vec<u8> = sqlx::query_scalar("SELECT cover FROM books")
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(shown, file(1).encode(), "{applied:?}");
+        assert!(!replica.inspect(&mut c).await.unwrap().held.is_empty());
+        assert!(
+            refers(&replica, &mut c, file(1)).await,
+            "remote {remote}, apart {apart}"
+        );
+        assert!(
+            replica
+                .files_to_claim(&mut c)
+                .await
+                .unwrap()
+                .contains(&file(1)),
+            "remote {remote}, apart {apart}"
+        );
+        assert!(
+            every_file(&replica, &mut c, 10)
+                .await
+                .contains(&(file(1), true)),
+            "remote {remote}, apart {apart}"
+        );
     }
 }
