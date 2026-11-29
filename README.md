@@ -96,6 +96,45 @@ guarantees the maker or the latest writer ever acts: it may be gone, may no long
 collection, or may have uninstalled and installed again under a new id, so an application that
 waits for it needs its own way on.
 
+When a user says two records of a minted collection are one, the application calls
+`Replica::declare_same(conn, collection, keep, fold)` with the two rows' keys. In one transaction
+it collects what was written since the last collect and records a single change, an alias joining
+the two records, which every replica treats as it treats two records found to be one by an
+identity. It writes no field and deletes nothing, so it differs from moving `fold`'s children to
+`keep` and deleting `fold`, which loses whatever another replica adds to `fold` before it hears of
+the delete. What it promises:
+
+- On every replica the two are one record with one row: here `keep`'s, elsewhere the row that
+  stands there for the smaller of the two ids. Everything owned by or naming either record,
+  including what other replicas add later without having heard of the declaration, belongs to the
+  one record and names that row. Rows of tables outside the registry declared as local
+  dependents, and rows not yet collected, that named the row removed are moved to the row kept.
+  `Declared` and `Applied::touched` list the row removed and the row kept under one id, and every
+  row rewritten because it named the row removed.
+- Each field shows the latest write to it on either record: the greater of two values for a field
+  merged by greatest value, and the latest write to a set of fields that change together, whole.
+  To show what its user chose, the application writes those values afterwards, as edits. A field
+  merged by greatest value cannot be lowered so.
+- Two children that the application's own unique index allows once per parent, one under each
+  record, cannot both follow the row kept. The one under the row a replica removes waits there,
+  with that row, reported in `held` on every replica, until the application settles it as it
+  settles any held row. Which of the two waits follows the row each replica keeps, so two replicas
+  can hold back different ones. Children in a natural collection keyed by their parent, such as
+  tags, become one instead.
+- It cannot be undone. Declarations that share a record join everything they name: one replica's
+  A and B with another's B and C make one record of three.
+- The record outlives a delete of either side made on a replica that had not heard of the
+  declaration, in either order of arrival, and then shows the values of the side not deleted; what
+  that delete removed with it, such as rows it owned, stays removed. Only a delete made after
+  hearing of the declaration removes the record.
+
+It refuses, with an `Error::Refused` naming the reason and writing nothing, a natural collection,
+a row that is missing, held back, or stands for no record shown, and two rows that each show a
+value in every field of an identity, none of them null, and differ in at least one. Two rows
+already one record, or one key given twice, succeed and record nothing; so do two rows that the
+collect it makes first finds to be one by an identity, and then the row kept is the one that
+collect keeps, which may be `fold`'s.
+
 The merge rules are a function of the set of changes seen, with no condition on clocks, and so
 are `model::view` and a replica whose registry had a collection when that collection's changes
 arrived. A field merged by clock takes the change with the later clock and, of two at exactly one

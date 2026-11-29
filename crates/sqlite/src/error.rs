@@ -37,6 +37,37 @@ pub enum Error {
         "the sync kernel's tables are of layout {found:?}, which this build cannot upgrade to layout {known}; uninstall them first"
     )]
     UnknownLayout { found: Option<i64>, known: i64 },
+    /// [`crate::Replica::declare_same`] refused to make two rows one; nothing was written.
+    #[error("two rows cannot be declared the same: {0}")]
+    Refused(#[from] Refusal),
+}
+
+/// Why [`crate::Replica::declare_same`] refused. What concerns the rows is checked after the rows
+/// written since the last collect are collected, so a row the application has just written
+/// counts as written.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// The collection is keyed by its fields: two keys made one would both answer for the one
+    /// record, and a row later inserted at either key would vanish into it.
+    #[error(
+        "{collection} is keyed by its fields; only rows of a minted collection can be made one"
+    )]
+    Natural { collection: String },
+    /// No row of the collection has this key.
+    #[error("no row has the key {key}")]
+    Missing { key: String },
+    /// The row waits: its entity is held back ([`crate::Applied::held`]), or it is a row a
+    /// merge gave up that another table still holds. Settle it first.
+    #[error("the row {key} is held back")]
+    Held { key: String },
+    /// The row stands for nothing shown: it could not be collected, or its entity is not live.
+    #[error("the row {key} stands for no record shown")]
+    NotShown { key: String },
+    /// For some identity, each of the two rows shows a value in every one of its fields, none of
+    /// them null, and the two differ in at least one field: they name two different things.
+    #[error("the two rows differ on the identity {fields:?}")]
+    Identity { fields: Vec<String> },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

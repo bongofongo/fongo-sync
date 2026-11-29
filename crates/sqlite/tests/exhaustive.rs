@@ -1,5 +1,5 @@
 //! Every script up to a small length, rather than a sample of long ones: replicas of a tiny
-//! library write and send each write as a batch, and take one another's batches in any order,
+//! library write, or declare two shelves one, and send each write as a batch, and take one another's batches in any order,
 //! any number of times. Then every replica sends and takes what it lacks, odd ones newest first, until no one
 //! sends anything. After every apply and collect each replica must agree with the reference model,
 //! and at the end each must show the model's view.
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fongo_sync_sqlite::core::Change;
-use fongo_sync_sqlite::{Collection, Registry, Replica};
+use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use sqlx::SqliteConnection;
 use support::world::World;
 
@@ -66,6 +66,8 @@ enum Write {
     DeleteBook,
     NoteTag,
     DeleteTag,
+    /// Makes a shelf with no code and a book on it, then declares the first shelf and it one.
+    Fold,
 }
 
 const WRITES: &[Write] = &[
@@ -78,6 +80,7 @@ const WRITES: &[Write] = &[
     Write::DeleteBook,
     Write::NoteTag,
     Write::DeleteTag,
+    Write::Fold,
 ];
 
 impl Write {
@@ -118,6 +121,14 @@ impl Write {
             ),
             Write::DeleteTag => {
                 "DELETE FROM tags WHERE rowid = (SELECT min(rowid) FROM tags)".into()
+            }
+            Write::Fold => {
+                return vec![
+                    format!("INSERT INTO shelves (name) VALUES ('folded by {replica}')"),
+                    "INSERT INTO books (shelf_id, title)
+                     SELECT max(id), 'folded' FROM shelves"
+                        .into(),
+                ];
             }
         };
         vec![one]
@@ -196,6 +207,46 @@ impl Peer {
             has: Vec::new(),
             writes: Default::default(),
         }
+    }
+
+    /// Declares the first and the last shelf one; a refusal must leave everything as it was.
+    async fn fold(&mut self) -> Result<(), String> {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM shelves ORDER BY id")
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        let (Some(keep), Some(fold)) = (ids.first(), ids.last()) else {
+            return Ok(());
+        };
+        self.writes
+            .before(&mut self.conn, &self.replica, &self.taken)
+            .await;
+        let before = self.replica.inspect(&mut self.conn).await.unwrap();
+        match self
+            .replica
+            .declare_same(
+                &mut self.conn,
+                "shelves",
+                &format!("[{keep}]"),
+                &format!("[{fold}]"),
+            )
+            .await
+        {
+            Ok(declared) => {
+                self.writes.touched(&declared.touched);
+                self.writes.after(&mut self.conn, &self.replica).await;
+            }
+            Err(Error::Refused(why)) => {
+                if self.replica.inspect(&mut self.conn).await.unwrap() != before {
+                    return Err(format!("a refusal ({why}) changed what the replica holds"));
+                }
+            }
+            Err(e) => return Err(format!("declaring: {e}")),
+        }
+        let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
+        let mut seen = self.taken.clone();
+        seen.extend(outbox.changes);
+        support::midway(&mut self.conn, &self.replica, &seen).await
     }
 
     async fn send(&mut self, batches: &mut Vec<Vec<Change>>) -> Result<(), String> {
@@ -307,7 +358,13 @@ async fn run(
                 for sql in w.sql(r) {
                     let _ = sqlx::query(&sql).execute(&mut peers[r].conn).await;
                 }
-                peers[r].send(&mut batches).await
+                if w == Write::Fold
+                    && let Err(e) = peers[r].fold().await
+                {
+                    Err(e)
+                } else {
+                    peers[r].send(&mut batches).await
+                }
             }
             Op::Take(r, n) => peers[r].take(&batches, first + n, !copied).await,
         };
