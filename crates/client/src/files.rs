@@ -69,6 +69,9 @@ pub struct FilesReport {
     /// This device has skipped an envelope, or cannot tell whether it did, so it never retires
     /// a file again until it joins the library afresh.
     pub skipped: bool,
+    /// Claiming, settling or retiring stopped on this failure, such as a lost answer, after the
+    /// rows were exchanged; the sync still succeeds, and the next one tries again.
+    pub failed: Option<String>,
 }
 
 /// Ids per list, at least one.

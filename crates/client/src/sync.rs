@@ -966,7 +966,7 @@ async fn run<T: Transport, A: Apply>(
         report.head = report.head.max(seq);
     }
     if !hashing {
-        files::settle_and_retire(
+        let files = files::settle_and_retire(
             &rpc,
             conn,
             &mut steps,
@@ -975,7 +975,17 @@ async fn run<T: Transport, A: Apply>(
             now(),
             &mut report.files,
         )
-        .await?;
+        .await;
+        // The rows went through: a failure here waits for the next sync, unless it left the
+        // connection unsound.
+        if let Err(error) = files {
+            if matches!(error, Error::ConnectionUnsound { .. })
+                || check_connection(conn).await.is_err()
+            {
+                return Err(error);
+            }
+            report.files.failed = Some(error.to_string());
+        }
     }
     let mut conflicts = Vec::new();
     for mut applied in std::mem::take(&mut steps.conflicts) {

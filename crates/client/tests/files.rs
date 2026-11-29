@@ -1283,3 +1283,45 @@ async fn an_id_added_to_claim_while_it_is_being_claimed_is_claimed_again() {
     );
     assert!(files.deleted.iter().all(|d| d.id != x), "X was deleted");
 }
+
+/// A failure while claiming, settling or retiring does not fail a sync whose rows went through:
+/// it is reported, and the next sync settles.
+#[tokio::test]
+async fn a_failure_after_the_rows_went_through_is_reported_and_tried_again() {
+    let mut w = library(None, 1005).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(content(1)),
+    )
+    .await;
+    server.fail_if(|r| r.target.ends_with("/settled"));
+    let report = a.sync(&server).await.unwrap();
+    server.behave();
+    assert_eq!(server.log(w.keys.id).len(), 1);
+    assert!(report.files.failed.is_some(), "{report:?}");
+    assert_eq!(report.files.settled, None);
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.files.failed, report.files.settled), (None, Some(1)));
+}
+
+/// A server that does not offer files is sent nothing about them.
+#[tokio::test]
+async fn a_server_without_files_is_sent_nothing_about_them() {
+    let mut w = library(None, 1006).await;
+    let server = w.server.clone();
+    server.set_blobs(false);
+    let a = &mut w.devices[0];
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')", None)
+        .await;
+    a.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    let requests = server.with(|s| s.requests.clone());
+    assert!(
+        requests.iter().all(|(_, t)| !t.contains("/blobs/")
+            && !t.ends_with("/settled")
+            && !t.ends_with("/claiming")),
+        "{requests:?}"
+    );
+}
