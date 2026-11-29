@@ -1953,8 +1953,19 @@ async fn resent_shows_the_same(
     upgraded.install(&mut old).await.unwrap();
     let applied = upgraded.apply(&mut old, &[]).await.unwrap();
     no_shared(&applied, "a replica of an older version, upgraded")?;
+    // Its upgrade records again, from what it holds, each set it widens, which the sender's own
+    // upgrade recorded before it held all it resent; it is compared with the sender once the
+    // sender has that record.
+    let recorded = upgraded.outbox(&mut old, u32::MAX).await.unwrap().changes;
+    *databases += 1;
+    let mut sender = from.copy(*databases).await;
+    sender
+        .replica
+        .apply(&mut sender.conn, &recorded)
+        .await
+        .unwrap();
     same_rows(
-        &want,
+        &apart(shown(&mut sender.conn, &sender.replica).await),
         &apart(shown(&mut old, &upgraded).await),
         "a replica of an older version, upgraded",
     )?;
@@ -3648,4 +3659,29 @@ fn a_copy_and_two_covers_drop_only_files_no_longer_referred_to() {
         (3, Copy(2, 0)),
     ];
     run(12009312642255426968, &script).unwrap();
+}
+
+/// The sender's upgrade widens the books' set before a write of the set by a replica not yet
+/// upgraded reaches it, so it shows that write, without the rating; a replica of the older version
+/// given the resend and then upgraded records the set again with the rating it holds, and the
+/// sender shows that record once it has it.
+#[test]
+fn an_older_replica_upgraded_after_a_resend_shows_the_senders_set() {
+    use Op::*;
+    let script = vec![
+        (2, AddBook(3, 2, 2)),
+        (2, AddTag(2, 0)),
+        (3, Upgrade),
+        (2, Sync),
+        (3, Log(2, false)),
+        (3, AddAuthor(2)),
+        (1, Sync),
+        (3, SetRating(4, 1)),
+        (3, Push),
+        (1, Upgrade),
+        (2, SetStatus(3, 2)),
+        (2, Sync),
+        (1, Deliver(5419845675064037728, true, false)),
+    ];
+    run_resending(5656282482561251473, 0, 0, &script).unwrap();
 }
