@@ -540,7 +540,8 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
         },
         Laid::Newer => refused("NewerLayout { found: 6, known: 5 }"),
         Laid::Older | Laid::OlderFour => match call {
-            Install | InstallStep | Resume | Uninstall => ok(false),
+            // A suspend upgrades the layout, as an install does.
+            Install | InstallStep | Resume | Uninstall | Suspend => ok(false),
             Suspended => ("Ok(false)".into(), true),
             _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 5 }"),
             _ => refused("OlderLayout { found: 4, known: 5 }"),
@@ -1706,5 +1707,235 @@ async fn a_trigger_named_as_a_capture_trigger_is_refused() {
         replica.collect(&mut c).await.unwrap();
         let sent = sent(&replica, &mut c).await;
         assert!(sends(&sent, "ROMOLA"), "{sent:?}");
+    }
+}
+
+/// The registry after the application's migration that adds `year` to `books`.
+fn with_year() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field("isbn")
+            .field("year")
+            .identity(&["isbn"]),
+        Collection::minted("notes", "notes", "id")
+            .owner("book_id", "books")
+            .field("body"),
+    ])
+    .unwrap()
+}
+
+/// `books` rebuilt with a new column, as an SQLite migration rebuilds a table: made anew,
+/// filled, the old one dropped and the new one renamed into its place.
+const ADD_YEAR: &[&str] = &[
+    "PRAGMA foreign_keys = OFF",
+    "CREATE TABLE books_new (
+        id INTEGER PRIMARY KEY, title TEXT NOT NULL, isbn TEXT UNIQUE, year INTEGER)",
+    "INSERT INTO books_new (id, title, isbn) SELECT id, title, isbn FROM books",
+    "DROP TABLE books",
+    "ALTER TABLE books_new RENAME TO books",
+    "PRAGMA foreign_keys = ON",
+];
+
+/// An application update brings both a kernel of a later layout and a migration of its own, so
+/// the first call on its database, at layout 4 or 3, is a suspend. It suspends, the migration
+/// runs, and the resume keeps everything: a write captured before and not collected is sent,
+/// what came from elsewhere stays, a write made while suspended is sent or kept as asked, and
+/// capture works after.
+#[tokio::test]
+async fn an_older_layout_suspends_for_a_migration_and_resumes() {
+    for layout in [4, 3] {
+        for how in [Resume::Send, Resume::Baseline] {
+            let at = format!("layout {layout}, {how:?}");
+            let world = World::new(12);
+            let mut c = database(&world, 0).await;
+            let mut other = database(&world, 1).await;
+            let replica = Replica::new(registry());
+            replica.install(&mut c).await.unwrap();
+            replica.install(&mut other).await.unwrap();
+            run(&mut c, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+            replica.collect(&mut c).await.unwrap();
+            sent(&replica, &mut c).await;
+            run(&mut other, "INSERT INTO books (title) VALUES ('Romola')").await;
+            replica.collect(&mut other).await.unwrap();
+            let remote = sent(&replica, &mut other).await;
+            replica.apply(&mut c, &remote).await.unwrap();
+            let romola = replica.gid_of(&mut c, "books", 2).await.unwrap();
+            assert!(romola.is_some(), "{at}");
+            run(
+                &mut c,
+                "UPDATE books SET title = 'Middlemarch, a study' WHERE id = 1",
+            )
+            .await;
+            run(&mut c, "DROP INDEX fongo_shadow_files").await;
+            run(&mut c, "DROP INDEX fongo_foreign_files").await;
+            run(&mut c, "DROP INDEX fongo_pins_files").await;
+            run(&mut c, "ALTER TABLE fongo_pins DROP COLUMN shown").await;
+            run(
+                &mut c,
+                &format!("UPDATE fongo_meta SET value = {layout} WHERE key = 'layout'"),
+            )
+            .await;
+            if layout == 3 {
+                run(&mut c, "DROP TABLE fongo_found").await;
+            }
+
+            let replica = Replica::new(with_year());
+            let early = replica.install(&mut c).await;
+            assert!(matches!(early, Err(Error::Registry(_))), "{at}: {early:?}");
+            replica.suspend(&mut c).await.unwrap();
+            assert!(replica.suspended(&mut c).await.unwrap(), "{at}");
+            for sql in ADD_YEAR {
+                run(&mut c, sql).await;
+            }
+            run(&mut c, "UPDATE books SET year = 1871 WHERE id = 1").await;
+            run(&mut c, "UPDATE books SET title = 'Felix Holt' WHERE id = 2").await;
+            let installed = replica.install(&mut c).await;
+            assert!(
+                matches!(installed, Err(Error::Suspended)),
+                "{at}: {installed:?}"
+            );
+            replica.resume(&mut c, how).await.unwrap();
+            assert!(!replica.suspended(&mut c).await.unwrap(), "{at}");
+            replica.collect(&mut c).await.unwrap();
+            let out = sent(&replica, &mut c).await;
+            assert!(sends(&out, "Middlemarch, a study"), "{at}: {out:?}");
+            assert!(
+                out.iter()
+                    .any(|c| c.field == "year" && c.value == Value::Int(1871)),
+                "{at}: {out:?}"
+            );
+            assert_eq!(
+                replica.gid_of(&mut c, "books", 2).await.unwrap(),
+                romola,
+                "{at}"
+            );
+            match how {
+                Resume::Send => assert!(sends(&out, "Felix Holt"), "{at}: {out:?}"),
+                Resume::Baseline => {
+                    assert!(!sends(&out, "Felix Holt"), "{at}: {out:?}");
+                    let inspection = replica.inspect(&mut c).await.unwrap();
+                    assert!(pinned(&inspection, "title"), "{at}: {inspection:?}");
+                }
+            }
+            run(
+                &mut c,
+                "UPDATE books SET title = 'Daniel Deronda' WHERE id = 1",
+            )
+            .await;
+            replica.collect(&mut c).await.unwrap();
+            assert!(
+                sends(&sent(&replica, &mut c).await, "Daniel Deronda"),
+                "{at}"
+            );
+            assert_eq!(
+                titles(&mut c).await,
+                ["Daniel Deronda", "Felix Holt"],
+                "{at}"
+            );
+        }
+    }
+}
+
+/// Turns off SQLite's reading of a double-quoted name that names no column as a string, as an
+/// application or an SQLite build may.
+async fn strict_quotes(conn: &mut SqliteConnection) {
+    let mut handle = support::lock(conn).await;
+    for op in [ffi::SQLITE_DBCONFIG_DQS_DML, ffi::SQLITE_DBCONFIG_DQS_DDL] {
+        // SAFETY: the handle is locked, and the option takes an int and an out-pointer that may
+        // be null.
+        let status = unsafe {
+            ffi::sqlite3_db_config(
+                handle.as_raw_handle().as_ptr(),
+                op,
+                0 as c_int,
+                std::ptr::null_mut::<c_int>(),
+            )
+        };
+        assert_eq!(status, ffi::SQLITE_OK);
+    }
+}
+
+/// The registry after a migration that renames `books` to `titles`.
+fn renamed() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "titles", "id")
+            .field("title")
+            .field("isbn")
+            .identity(&["isbn"]),
+        Collection::minted("notes", "notes", "id")
+            .owner("book_id", "books")
+            .field("body"),
+    ])
+    .unwrap()
+}
+
+async fn shown(conn: &mut SqliteConnection) -> Vec<Option<String>> {
+    sqlx::query_scalar("SELECT shown FROM fongo_pins")
+        .fetch_all(conn)
+        .await
+        .unwrap()
+}
+
+/// A pin made on layout 4 or 3 is shown, by the suspend that upgrades the layout where the
+/// tables already hold its column, and by the resume after the application's migration, which
+/// adds a column the registry names or renames the table, with SQLite reading no unknown name as
+/// a string.
+#[tokio::test]
+async fn pins_of_an_older_layout_are_shown_across_a_suspended_migration() {
+    for layout in [4, 3] {
+        for rename in [false, true] {
+            let at = format!("layout {layout}, rename {rename}");
+            let world = World::new(13);
+            let mut c = database(&world, 0).await;
+            strict_quotes(&mut c).await;
+            let replica = Replica::new(registry());
+            replica.install(&mut c).await.unwrap();
+            run(&mut c, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+            replica.collect(&mut c).await.unwrap();
+            sent(&replica, &mut c).await;
+            replica.suspend(&mut c).await.unwrap();
+            run(&mut c, "UPDATE books SET title = 'Romola'").await;
+            replica.resume(&mut c, Resume::Baseline).await.unwrap();
+            assert!(pinned(&replica.inspect(&mut c).await.unwrap(), "title"));
+            for sql in [
+                "DROP INDEX fongo_shadow_files",
+                "DROP INDEX fongo_foreign_files",
+                "DROP INDEX fongo_pins_files",
+                "ALTER TABLE fongo_pins DROP COLUMN shown",
+                &format!("UPDATE fongo_meta SET value = {layout} WHERE key = 'layout'"),
+            ] {
+                run(&mut c, sql).await;
+            }
+            if layout == 3 {
+                run(&mut c, "DROP TABLE fongo_found").await;
+            }
+
+            let replica = Replica::new(if rename { renamed() } else { with_year() });
+            replica.suspend(&mut c).await.unwrap();
+            let before: &[Option<String>] = if rename {
+                &[None]
+            } else {
+                &[Some("Romola".into())]
+            };
+            assert_eq!(shown(&mut c).await, before, "{at}");
+            if rename {
+                run(&mut c, "ALTER TABLE books RENAME TO titles").await;
+            } else {
+                for sql in ADD_YEAR {
+                    run(&mut c, sql).await;
+                }
+            }
+            replica.resume(&mut c, Resume::Send).await.unwrap();
+            assert_eq!(shown(&mut c).await, [Some("Romola".into())], "{at}");
+            assert!(
+                pinned(&replica.inspect(&mut c).await.unwrap(), "title"),
+                "{at}"
+            );
+            let table = if rename { "titles" } else { "books" };
+            run(&mut c, &format!("UPDATE {table} SET title = 'Felix Holt'")).await;
+            replica.collect(&mut c).await.unwrap();
+            assert!(sends(&sent(&replica, &mut c).await, "Felix Holt"), "{at}");
+        }
     }
 }

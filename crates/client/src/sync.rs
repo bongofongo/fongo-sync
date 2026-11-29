@@ -1005,9 +1005,15 @@ impl Sealing<'_> {
                 if internal || max < envelope_len(SMALLEST_BATCH) as u64 {
                     return Err(Error::MaxBatchTooSmall { max });
                 }
+                let key = self
+                    .replica
+                    .key_for_gid(conn, &first.collection, first.gid)
+                    .await?;
                 return Err(Error::ChangeTooLarge {
                     collection: first.collection.clone(),
                     field: first.field.clone(),
+                    gid: first.gid,
+                    key,
                     bytes: envelope_len(encode_batch(std::slice::from_ref(first)).len()),
                     max,
                 });

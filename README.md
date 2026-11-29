@@ -27,9 +27,9 @@ installed in steps are recorded by that install and adopted by the steps after i
 as a whole install at that moment would adopt them; what the application writes meanwhile is
 collected after them as its edits. The kernel's tables are of layout 5: a build that knows only
 layout 3 or 4 refuses to install over them, and this one upgrades layouts 3 and 4 in place at its
-next install. Every call reads the layout first: this build refuses tables of a later layout in
-every call, and layouts 3 and 4 in every call but `install`, `install_step`, `resume`,
-`uninstall` and `Replica::suspended`; with no kernel tables, a call that needs them fails with
+next install or suspend. Every call reads the layout first: this build refuses tables of a later
+layout in every call, and layouts 3 and 4 in every call but `install`, `install_step`, `resume`,
+`suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that needs them fails with
 `Error::NotInstalled`, and with some of them missing every call but `uninstall` fails with
 `Error::Corrupt`.
 
@@ -252,7 +252,15 @@ device, of its version or an older one later upgraded to it, shows its rows, but
 device holds back for a clash and values it kept as its own on resuming; applying a change twice
 changes nothing. Near the library's storage limit the server refuses part of it, and each sync
 fails with that refusal, losing nothing, until it has room. The device can instead be rebuilt from
-the server, or left stopped. The client also keeps a fingerprint of the log it has read, a hash
+the server, or left stopped. One change larger than the server's largest envelope, such as a very
+long text value, stops a device from sending for good: every sync fails with `ChangeTooLarge`,
+naming the collection, field, entity and local row, while it goes on applying what it receives.
+That change stays at the front of the outbox, so writing the field again, even shorter, does not
+help, and nothing written after it is ever sent; fields of the same row sealed before it reach
+other devices without it, and a row whose missing field is NOT NULL is held back there. Today an
+application can do nothing about it short of uninstalling the kernel from the database and
+installing again, which takes the rows as found rather than as edits, so it should bound the
+values it writes to synced fields well below the server's limit. The client also keeps a fingerprint of the log it has read, a hash
 chained over every envelope in order, which two devices can compare at one position to find a
 server showing them different logs; nothing in this stage compares them by itself or acts on a
 difference, and a rollback to a point at or after everything a device read and wrote, a rewrite

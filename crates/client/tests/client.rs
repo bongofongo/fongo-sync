@@ -12,13 +12,15 @@ use fongo_sync_client::protocol::{
     DeviceId, LibraryId, LibraryKeys, SigningKey, generate_signing_key, random_nonce, seal,
 };
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
-use fongo_sync_client::sqlite::{Conflict, Held, Replica};
+use fongo_sync_client::sqlite::{Applied, Conflict, Held, Replica};
 use fongo_sync_client::{
-    Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, Transport,
-    TransportError, add_device, create_library, join_library, sync, worth_syncing,
+    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, Transport,
+    TransportError, add_device, create_library, join_library, sync, sync_with, worth_syncing,
 };
 use sqlx::SqliteConnection;
-use support::{Peer, Server, assert_converged, assert_no_change_sent_twice, now, scratch, settle};
+use support::{
+    Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, scratch, settle,
+};
 
 /// A library made on one device and joined from its recovery code on another.
 async fn pair(server: &Server) -> [Peer; 2] {
@@ -927,13 +929,19 @@ async fn a_change_too_large_for_any_envelope_is_an_error_naming_it() {
             Err(Error::ChangeTooLarge {
                 collection,
                 field,
+                gid,
+                key,
                 bytes,
                 max,
+                ..
             }) => {
                 assert_eq!(
                     (collection.as_str(), field.as_str(), max),
                     ("notes", "body", 400)
                 );
+                assert_eq!(key.as_deref(), Some("[1]"));
+                let note = a.replica.gid_of(&mut a.conn, "notes", 1).await.unwrap();
+                assert_eq!(Some(gid), note);
                 assert!(bytes > 400);
             }
             other => panic!("{other:?}"),
@@ -941,6 +949,50 @@ async fn a_change_too_large_for_any_envelope_is_an_error_naming_it() {
     }
     b.sync(&server).await.unwrap();
     assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+}
+
+#[tokio::test]
+#[ignore = "known fault: a change too large to send stays at the front of the outbox after its field is shortened, so nothing written later is ever sent"]
+async fn shortening_a_field_too_large_to_send_lets_later_edits_leave() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    a.run(&format!(
+        "INSERT INTO notes (id, book_id, body) VALUES (1, 1, '{}')",
+        "x".repeat(500)
+    ))
+    .await;
+    a.sync(&server).await.unwrap_err();
+    a.run("UPDATE books SET year = 1871").await;
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    b.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    b.sync(&server).await.unwrap();
+    for _ in 0..3 {
+        assert!(matches!(
+            a.sync(&server).await,
+            Err(Error::ChangeTooLarge { ref collection, ref field, .. })
+                if (collection.as_str(), field.as_str()) == ("notes", "body")
+        ));
+    }
+    assert_eq!(a.settings().await.len(), 2);
+    b.sync(&server).await.unwrap();
+    assert!(
+        b.lines("SELECT title FROM books WHERE year IS NOT NULL")
+            .await
+            .is_empty()
+    );
+    assert_eq!(b.settings().await.len(), 1);
+
+    a.run("UPDATE notes SET body = 'short' WHERE id = 1").await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT body FROM notes").await, ["short"]);
+    assert_eq!(b.settings().await.len(), 2);
+    assert_converged(&mut [a, b]).await;
 }
 
 #[tokio::test]
@@ -991,6 +1043,78 @@ async fn a_concurrent_edit_to_a_field_that_reports_conflicts_reaches_the_report(
     assert!(report.applied.conflicts.is_empty(), "{report:#?}");
     assert_eq!(a.lines("SELECT body FROM notes").await, ["two"]);
     settle(&mut [a, b], &server).await;
+}
+
+/// `b` holds an unsent edit to a note that `a` edited too, and `a`'s edit lands first.
+async fn conflicting(server: &Server) -> [Peer; 2] {
+    let [mut a, mut b] = pair(server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'base')")
+        .await;
+    a.sync(server).await.unwrap();
+    b.sync(server).await.unwrap();
+    a.run("UPDATE notes SET body = 'one'").await;
+    later();
+    b.run("UPDATE notes SET body = 'two'").await;
+    a.sync(server).await.unwrap();
+    [a, b]
+}
+
+#[tokio::test]
+#[ignore = "known fault: a conflict the pull of a sync finds is lost when that sync's send fails, and no later sync reports it"]
+async fn a_conflict_found_by_a_sync_whose_send_fails_is_reported() {
+    let server = Server::new();
+    let [_, mut b] = conflicting(&server).await;
+    server.fail_if(is_append);
+    assert!(matches!(b.sync(&server).await, Err(Error::Transport(_))));
+    assert_eq!(b.lines("SELECT body FROM notes").await, ["two"]);
+    server.behave();
+    let report = b.sync(&server).await.unwrap();
+    assert_eq!(report.sent, 1);
+    assert_eq!(report.applied.conflicts.len(), 1, "{report:#?}");
+}
+
+/// Keeps every conflict its applies report.
+#[derive(Default)]
+struct Keeping(Vec<Conflict>);
+
+impl Apply for Keeping {
+    async fn apply(
+        &mut self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        changes: &[Change],
+    ) -> Result<Applied, Error> {
+        let applied = replica.apply(conn, changes).await?;
+        self.0.extend(applied.conflicts.iter().cloned());
+        Ok(applied)
+    }
+}
+
+/// An application that takes conflicts as each apply reports them has them, whatever the send
+/// does after.
+#[tokio::test]
+async fn a_conflict_an_apply_reports_is_kept_by_the_application_when_the_send_fails() {
+    let server = Server::new();
+    let [_, mut b] = conflicting(&server).await;
+    server.fail_if(is_append);
+    let mut keeping = Keeping::default();
+    let synced = sync_with(
+        &mut b.conn,
+        &b.replica,
+        &server,
+        &b.credentials,
+        now,
+        &mut keeping,
+    )
+    .await;
+    assert!(matches!(synced, Err(Error::Transport(_))), "{synced:?}");
+    assert_eq!(keeping.0.len(), 1);
+    assert_eq!(
+        (keeping.0[0].local.clone(), keeping.0[0].remote.clone()),
+        (Value::Text("two".into()), Value::Text("one".into()))
+    );
 }
 
 /// Runs a sync until it ends or a request hangs, then drops it. Whether it ended.
@@ -1443,4 +1567,44 @@ async fn a_fresh_install_removes_client_tables_left_without_the_kernel() {
     peer.replica.install(&mut peer.conn).await.unwrap();
     assert_eq!(peer.cursor().await, 0);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+#[ignore = "known fault: the fields of a row sealed before its change too large to send reach other devices, which show the row without that field"]
+async fn a_row_with_a_change_too_large_to_send_is_not_shown_in_part() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.sync(&server).await.unwrap();
+    a.run(&format!(
+        "INSERT INTO notes (book_id, body) VALUES (1, '{}')",
+        "x".repeat(500)
+    ))
+    .await;
+    a.sync(&server).await.unwrap_err();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+    assert!(
+        b.lines("SELECT 'note' FROM notes").await.is_empty(),
+        "{:?}",
+        b.dump().await
+    );
+}
+
+#[tokio::test]
+#[ignore = "known fault: the fields of a row sealed before its change too large to send reach other devices, which hold the row for good where the field is NOT NULL"]
+async fn a_row_with_a_change_too_large_to_send_is_not_held_elsewhere() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let [mut a, mut b] = pair(&server).await;
+    a.run(&format!(
+        "INSERT INTO books (title, year) VALUES ('{}', 1871)",
+        "x".repeat(500)
+    ))
+    .await;
+    a.sync(&server).await.unwrap_err();
+    let report = b.sync(&server).await.unwrap();
+    assert!(report.applied.held.is_empty(), "{report:#?}");
 }

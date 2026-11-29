@@ -24,7 +24,9 @@ use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
 use crate::registry::{Collection, Key, Kind, Registry};
-use crate::store::{Facts, Kernel, LAYOUT, SUSPENDED, State, TABLES, as_clock, read, state};
+use crate::store::{
+    Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, as_clock, read, state,
+};
 use crate::tables::{self, NOW, every_row, read_row};
 
 /// What [`Replica::resume`] makes of rows changed while the triggers were suspended.
@@ -1255,22 +1257,17 @@ impl Replica {
         if kernel.state != State::Absent {
             self.kinds_kept(db)?;
         }
-        if matches!(kernel.state, State::Older(_)) {
-            self.show_pins(db)?;
-        }
         // The client's tables, left without the kernel's, describe a state that is gone.
         if kernel.state == State::Absent {
             drop_made(db, "table", |name, _| name.starts_with(CLIENT))?;
         }
-        for sql in TABLES {
-            db.exec(sql, &[])?;
-        }
-        meta_set(db, "layout", Value::Int(LAYOUT))?;
+        self.lay_tables(db, kernel.state)?;
         db.exec(
             "INSERT OR IGNORE INTO fongo_meta (key, value) VALUES ('node', randomblob(16))",
             &[],
         )?;
         tables::columns(db, &self.registry)?;
+        self.fill_pins(db, true)?;
         drop_kernel(db, "trigger")?;
         for c in self.registry.collections() {
             for sql in tables::triggers(c) {
@@ -1453,6 +1450,17 @@ impl Replica {
         })
     }
 
+    /// Lays the kernel's tables at [`LAYOUT`], upgrading an older layout in place.
+    fn lay_tables(&self, db: &Db, state: State) -> Result<()> {
+        if matches!(state, State::Older(_)) {
+            self.show_pins(db)?;
+        }
+        for sql in TABLES {
+            db.exec(sql, &[])?;
+        }
+        meta_set(db, "layout", Value::Int(LAYOUT))
+    }
+
     /// Refuses a registry that declares as naming files a field a registry this database was
     /// installed under declared otherwise, or the reverse.
     fn kinds_kept(&self, db: &Db) -> Result<()> {
@@ -1473,20 +1481,48 @@ impl Replica {
         Ok(())
     }
 
-    /// Gives the pins of an older layout the column layout 5 added: the value each pinned field
-    /// shows, read from its row.
+    /// Gives the pins of an older layout the column layout 5 added, and records that it is still
+    /// to be filled from the rows.
     fn show_pins(&self, db: &Db) -> Result<()> {
         let columns = db.query("SELECT name FROM pragma_table_info('fongo_pins')", &[])?;
         if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("shown".into())) {
             return Ok(());
         }
         db.exec("ALTER TABLE fongo_pins ADD COLUMN shown", &[])?;
+        meta_set(db, PINS_UNSHOWN, Value::Int(1))
+    }
+
+    /// While an upgrade's record says the pins are still to be shown, fills each pin's `shown`
+    /// with the value its field holds in its row, reading only that column, and only where the
+    /// registry's table holds it and the key's columns: a suspend fills them before the
+    /// application's migration, whose tables may not match the registry yet. With `whole`, the
+    /// tables are known to match the registry, and the record is cleared.
+    fn fill_pins(&self, db: &Db, whole: bool) -> Result<()> {
+        if meta_get(db, PINS_UNSHOWN)?.is_none() {
+            return Ok(());
+        }
         for r in db.query("SELECT collection, key, field FROM fongo_pins", &[])? {
             let (name, key, field) = (as_text(&r[0])?, as_text(&r[1])?, as_text(&r[2])?);
             let Some(idx) = self.registry.index(name) else {
                 continue;
             };
-            if let Some(row) = read_row(db, self.collection(idx), key)?
+            let mut pinned = self.collection(idx).clone();
+            pinned.fields.retain(|f| f.name == field);
+            let mut present = BTreeSet::new();
+            for c in db.query(
+                "SELECT name FROM pragma_table_info(?1)",
+                &[Value::Text(pinned.table.clone())],
+            )? {
+                present.insert(as_text(&c[0])?.to_string());
+            }
+            let keyed = match &pinned.key {
+                Key::Minted { column } => present.contains(column),
+                Key::Natural { fields } => fields.iter().all(|f| present.contains(f)),
+            };
+            if pinned.fields.is_empty() || !keyed || !present.contains(field) {
+                continue;
+            }
+            if let Some(row) = read_row(db, &pinned, key)?
                 && let Some(value) = row.get(field)
             {
                 db.exec(
@@ -1494,6 +1530,12 @@ impl Replica {
                     &[r[0].clone(), r[1].clone(), r[2].clone(), stored(value).0],
                 )?;
             }
+        }
+        if whole {
+            db.exec(
+                "DELETE FROM fongo_meta WHERE key = ?1",
+                &[Value::Text(PINS_UNSHOWN.into())],
+            )?;
         }
         Ok(())
     }
@@ -1713,7 +1755,10 @@ impl Replica {
     /// `install_step`, `collect`, `collect_step`, `apply` and `uncollected_rows` refuse with
     /// [`Error::Suspended`], so an application that ends while suspended resumes when it opens
     /// again. Suspending again changes nothing, and with no kernel tables there is nothing to
-    /// suspend.
+    /// suspend. Kernel tables of an earlier layout that [`Replica::install`] upgrades are
+    /// upgraded first, in the same transaction, so an application can suspend before its own
+    /// migration on the first open after an update. An edit captured and not collected before a
+    /// suspend, to a field the registry given to the resume drops or renames, is never sent.
     ///
     /// It drops what it did to the files referred to; [`Replica::suspend_reported`] reports it.
     pub async fn suspend(&self, conn: &mut SqliteConnection) -> Result<()> {
@@ -1725,7 +1770,13 @@ impl Replica {
     pub async fn suspend_reported(&self, conn: &mut SqliteConnection) -> Result<FileChanges> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                let kernel = read(db)?;
+                let mut kernel = read(db)?;
+                if let State::Older(_) = kernel.state {
+                    self.kinds_kept(db)?;
+                    self.lay_tables(db, kernel.state)?;
+                    self.fill_pins(db, false)?;
+                    kernel = read(db)?;
+                }
                 match kernel.state {
                     State::Absent => return Ok(FileChanges::default()),
                     other if other.current()? => return Ok(FileChanges::default()),
