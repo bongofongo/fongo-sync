@@ -1665,3 +1665,28 @@ async fn an_envelope_naming_more_ids_than_the_server_now_takes_is_sealed_again()
     assert_eq!((report.files.plain, report.files.claimed), (0, 3));
     assert_eq!(server.log(id).len(), 3);
 }
+
+/// A device that resolved a fault in the log by resending everything holds changes from a log
+/// the server no longer serves, so it counts as having skipped an envelope.
+#[tokio::test]
+async fn resolving_a_fault_by_resending_everything_counts_as_having_skipped() {
+    let mut w = library(None, 1014).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(content(1)),
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    sqlx::query("UPDATE fongo_client_state SET fault_kind = 2, fault_seq = 1")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    let library = a.library();
+    fongo_sync_client::resend_all(&mut a.conn, &a.replica, library)
+        .await
+        .unwrap();
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.files.skipped, "{report:?}");
+}
