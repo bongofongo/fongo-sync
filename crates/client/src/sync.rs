@@ -1122,7 +1122,7 @@ pub(crate) struct Steps<'a, A> {
     pub(crate) replica: &'a Replica,
     library: fongo_sync_protocol::LibraryId,
     /// How many faults were resolved when this sync loaded its state.
-    resets: i64,
+    pub(crate) resets: i64,
     apply: &'a mut A,
     pace: Pace,
     /// A transaction of this sync committed since the last turn was given.

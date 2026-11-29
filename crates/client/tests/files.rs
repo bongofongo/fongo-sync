@@ -1503,3 +1503,75 @@ async fn files_appended_without_their_claims_outlive_an_uninstall() {
         "Y, appended plainly at {at}, was claimed at {claimed:?}"
     );
 }
+
+/// Carries a device's requests; before the first whose target ends with `at`, runs `sql` on a
+/// second connection to the device's database.
+struct Hooked {
+    server: Arc<Server>,
+    at: &'static str,
+    sql: tokio::sync::Mutex<Option<(SqliteConnection, &'static str)>>,
+}
+
+impl Transport for Hooked {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if request.target.ends_with(self.at)
+            && let Some((mut conn, sql)) = self.sql.lock().await.take()
+        {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        self.server.send(request).await
+    }
+}
+
+/// A device with a candidate due, complete on the server, and a sync through `hooked`.
+async fn due_candidate(seed: u64, at: &'static str, sql: &'static str) -> (World, SyncReport) {
+    let mut w = library(None, seed).await;
+    let server = w.server.clone();
+    let one = w.keys.file_name_key().blob_id(&content(1).hash);
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(content(1)),
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    server.complete_directly(w.keys.id, one);
+    a.run("UPDATE books SET cover = NULL", None).await;
+    let wire = Hooked {
+        server: server.clone(),
+        at,
+        sql: tokio::sync::Mutex::new(Some((connect(&a.path).await, sql))),
+    };
+    let clock = || server.time();
+    let report = sync(&mut a.conn, &a.replica, &wire, &a.credentials, clock)
+        .await
+        .unwrap();
+    assert!(wire.sql.lock().await.is_none(), "the hook ran");
+    (w, report)
+}
+
+/// A write on another connection after the state was read keeps the sync from reporting that it
+/// has settled; a retirement, a fact about the changes through the cursor, still goes.
+#[tokio::test]
+async fn a_write_after_the_state_was_read_keeps_the_settled_report_back() {
+    let (_w, report) = due_candidate(
+        1010,
+        "/blobs/query",
+        "INSERT INTO books (title) VALUES ('Emma')",
+    )
+    .await;
+    assert_eq!((report.files.retired, report.files.settled), (1, None));
+}
+
+/// A fault stored by another connection after the state was read stops retiring and settling.
+#[tokio::test]
+async fn a_fault_stored_after_the_state_was_read_stops_retiring_and_settling() {
+    let (w, report) = due_candidate(
+        1011,
+        "/blobs/query",
+        "UPDATE fongo_client_state SET fault_kind = 2, fault_seq = 1",
+    )
+    .await;
+    assert_eq!((report.files.retired, report.files.settled), (0, None));
+    assert!(w.server.files(w.keys.id).retired.is_empty());
+}

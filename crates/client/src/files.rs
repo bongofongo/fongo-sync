@@ -20,6 +20,13 @@
 //!   whether anything is pending and which files rows held back name
 //!   ([`Replica::settling`]), and which candidates the state refers to
 //!   ([`Replica::refers`]). Nothing is written between that read and the requests it decides.
+//!   No claim is made while an envelope is recorded as being sent, since its plain append may not
+//!   have landed. A stored or resolved fault in the log stops every request of this phase.
+//! - Other connections may write, collect, apply or resume while a sync runs. Just before the
+//!   settled report, the client checks that no other connection has committed since that read,
+//!   and leaves the report to a later sync if one has. What remains is the protocol's first
+//!   limit: a write made between that check and the server's recording of the report counts as
+//!   made after the report, so a file it names can be deleted if it is sent without its claim.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -330,6 +337,10 @@ struct Snapshot {
     pending: bool,
     claim: Vec<FileRef>,
     due: Vec<Due>,
+    /// A fault in the log is stored, or one was resolved since the sync began.
+    fault: bool,
+    /// SQLite's count of commits other connections made, to tell whether any came since.
+    version: i64,
 }
 
 /// A candidate due, as the snapshot read it.
@@ -347,6 +358,7 @@ struct Due {
 async fn snapshot(
     conn: &mut SqliteConnection,
     replica: &Replica,
+    resets: i64,
     library: LibraryId,
     due: usize,
     now: u64,
@@ -359,12 +371,17 @@ async fn snapshot(
                     EXISTS (SELECT 1 FROM fongo_client_appended a
                              WHERE a.library = s.library
                                AND a.seq > min(s.cursor, coalesce(s.anchor_seq, s.cursor))),
-                    EXISTS (SELECT 1 FROM fongo_client_unclaimed u WHERE u.library = s.library)
+                    EXISTS (SELECT 1 FROM fongo_client_unclaimed u WHERE u.library = s.library),
+                    s.fault_kind IS NOT NULL OR s.resets != ?
                FROM fongo_client_state s WHERE s.library = ?",
         )
+        .bind(resets)
         .bind(&library.0[..])
         .fetch_one(&mut *tx)
         .await?;
+        let version: i64 = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut *tx)
+            .await?;
         let settling = replica.settling(&mut tx).await?;
         let cutoff = i64::try_from(now.saturating_sub(RESEND_SECS)).unwrap_or(i64::MAX);
         let rows = sqlx::query(
@@ -401,6 +418,8 @@ async fn snapshot(
             settled_sent: seq_of(row.try_get(3)?)?,
             past: row.try_get(4)?,
             unclaimed: row.try_get(5)?,
+            fault: row.try_get(6)?,
+            version,
             pending: settling.pending,
             claim: settling.claim,
             due,
@@ -485,16 +504,43 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     }
     let max = id_limit(caps);
     let claimed = claim_unclaimed(rpc, conn, steps, credentials, max, report).await?;
-    let snap = snapshot(conn, steps.replica, library, max * DUE_LISTS, now).await?;
+    let resets = steps.resets;
+    let snap = snapshot(conn, steps.replica, resets, library, max * DUE_LISTS, now).await?;
     report.skipped = snap.skipped;
-    let quiet = !snap.sending && !snap.pending;
-    if claimed && quiet && !snap.unclaimed && snap.cursor > snap.settled_sent {
-        settle(rpc, conn, steps, credentials, max, &snap, report).await?;
-    }
+    let quiet = !snap.sending && !snap.pending && !snap.fault;
     if quiet && !snap.skipped && !snap.past && snap.cursor > 0 && !snap.due.is_empty() {
         retire(rpc, conn, steps, credentials, max, &snap, now, report).await?;
     }
+    if claimed && quiet && !snap.unclaimed && snap.cursor > snap.settled_sent {
+        settle(rpc, conn, steps, credentials, max, &snap, report).await?;
+    }
     Ok(())
+}
+
+/// Whether the database is as the snapshot read it, as far as a request about to go depends on
+/// it: with `any`, no other connection has committed since; otherwise no fault was stored or
+/// resolved since.
+async fn unchanged(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    resets: i64,
+    snap: &Snapshot,
+    any: bool,
+) -> Result<bool, Error> {
+    if any {
+        let version: i64 = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut *conn)
+            .await?;
+        return Ok(version == snap.version);
+    }
+    let fault: bool = sqlx::query_scalar(
+        "SELECT fault_kind IS NOT NULL OR resets != ? FROM fongo_client_state WHERE library = ?",
+    )
+    .bind(resets)
+    .bind(&library.0[..])
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(!fault)
 }
 
 /// Claims every id appended without its claim, forgetting each list once claimed. Returns
@@ -598,6 +644,11 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         let _: MissingBlobs = json(&body, "a claim's answer is not the documented JSON")?;
         report.claimed += list.len();
     }
+    // The report asserts that nothing is unsent now: a write, apply or fault on another
+    // connection since the snapshot leaves it to the next sync.
+    if !unchanged(conn, library, steps.resets, snap, true).await? {
+        return Ok(());
+    }
     let seq = snap.cursor;
     let sent = post(rpc, credentials, Route::Settled(library), &Settled { seq }).await;
     if refused(sent, report)?.is_none() {
@@ -665,6 +716,9 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         }
         if to_retire.is_empty() {
             continue;
+        }
+        if !unchanged(conn, library, steps.resets, snap, false).await? {
+            break;
         }
         let retire = RetireBlobs {
             through: snap.cursor,
