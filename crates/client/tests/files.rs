@@ -93,15 +93,51 @@ fn keyed(seed: u64, n: u64) -> [u8; 32] {
 /// Carries a device's requests to the server; once told to, damages one envelope of another
 /// device's in the next page that holds one between its first and its last, as a server or network that
 /// corrupted it would, so that the device refuses it.
+///
+/// Once armed, it also appends another device's envelope just before this device's next append,
+/// so that this device's lands past its cursor; and, before this device's next claim, has the
+/// application clear a file field and collect on a second connection, so that the sync finds a
+/// change pending that it did not send.
 struct Wire {
     server: Arc<Server>,
     me: DeviceId,
     damage: AtomicBool,
+    race: std::sync::Mutex<Option<(LibraryId, Vec<u8>)>>,
+    meddle: tokio::sync::Mutex<Option<Meddle>>,
+}
+
+/// The application on a second connection to a device's database.
+struct Meddle {
+    conn: SqliteConnection,
+    replica: Replica,
+    library: LibraryId,
+    now: u64,
 }
 
 impl Transport for Wire {
     async fn send(&self, request: Request) -> Result<Response, TransportError> {
         let reading = request.method == Method::Get && request.target.contains("/batches?");
+        if request.method == Method::Post
+            && (request.target.ends_with("/batches") || request.target.ends_with("/claiming"))
+            && let Some((library, envelope)) = self.race.lock().unwrap().take()
+        {
+            self.server.inject(library, envelope);
+        }
+        if request.target.ends_with("/blobs/claim")
+            && let Some(mut m) = self.meddle.lock().await.take()
+        {
+            sqlx::query(
+                "UPDATE books SET cover = NULL
+                  WHERE id = (SELECT min(id) FROM books WHERE cover IS NOT NULL)",
+            )
+            .execute(&mut m.conn)
+            .await
+            .unwrap();
+            let collected = m.replica.collect_reported(&mut m.conn).await.unwrap();
+            note_files(&mut m.conn, m.library, &collected.files, m.now)
+                .await
+                .unwrap();
+        }
         let mut response = self.server.send(request).await?;
         if reading && response.status == 200 && self.damage.load(Ordering::SeqCst) {
             let mut page = BatchPage::decode(&response.body).unwrap();
@@ -122,6 +158,7 @@ impl Transport for Wire {
 }
 
 struct Device {
+    path: std::path::PathBuf,
     conn: SqliteConnection,
     replica: Replica,
     credentials: Credentials,
@@ -136,9 +173,16 @@ struct Device {
 }
 
 impl Device {
-    async fn new(server: &Arc<Server>, credentials: Credentials, version: u8) -> Device {
+    async fn new(
+        server: &Arc<Server>,
+        credentials: Credentials,
+        version: u8,
+        path: std::path::PathBuf,
+    ) -> Device {
         let mut conn = SqliteConnectOptions::new()
-            .in_memory(true)
+            .filename(&path)
+            .create_if_missing(true)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Off)
             .foreign_keys(true)
             .connect()
             .await
@@ -150,8 +194,11 @@ impl Device {
             server: server.clone(),
             me: credentials.device_id(),
             damage: AtomicBool::new(false),
+            race: std::sync::Mutex::new(None),
+            meddle: tokio::sync::Mutex::new(None),
         };
         Device {
+            path,
             conn,
             replica,
             credentials,
@@ -367,9 +414,11 @@ impl World {
         )
         .await
         .unwrap();
+        let dir = support::scratch(&format!("files-{seed}"));
         let mut devices = Vec::new();
         for (i, c) in credentials.into_iter().enumerate() {
-            devices.push(Device::new(&server, c, if i == 2 { 2 } else { 1 }).await);
+            let version = if i == 2 { 2 } else { 1 };
+            devices.push(Device::new(&server, c, version, dir.join(format!("{i}.db"))).await);
         }
         let key = keys.file_name_key();
         let names = (0..8)
@@ -672,8 +721,31 @@ impl World {
             91..93 if faults && self.skips => {
                 self.devices[d].wire.damage.store(true, Ordering::SeqCst);
             }
+            96..98 if faults => {
+                let e = (d + 1) % self.devices.len();
+                let nonce = fongo_sync_client::protocol::random_nonce().unwrap();
+                let signer = self.devices[e].credentials.device();
+                let envelope = fongo_sync_client::protocol::seal(&[], &self.keys, 0, signer, nonce);
+                *self.devices[d].wire.race.lock().unwrap() = Some((self.keys.id, envelope));
+            }
+            98..100 => {
+                let device = &self.devices[d];
+                let conn = SqliteConnectOptions::new()
+                    .filename(&device.path)
+                    .foreign_keys(true)
+                    .connect()
+                    .await
+                    .unwrap();
+                *device.wire.meddle.lock().await = Some(Meddle {
+                    conn,
+                    replica: Replica::new(registry(device.version)),
+                    library: device.library(),
+                    now: self.server.time(),
+                });
+            }
             93..96 if self.devices[d].version == 1 => {
                 let device = &mut self.devices[d];
+                device.wire.meddle.lock().await.take();
                 device.version = 2;
                 device.replica = Replica::new(registry(2));
                 let collected = device
@@ -705,6 +777,8 @@ impl World {
         self.server.with(|s| s.max_records = None);
         for device in &self.devices {
             device.wire.damage.store(false, Ordering::SeqCst);
+            device.wire.race.lock().unwrap().take();
+            device.wire.meddle.lock().await.take();
         }
         for id in self.sent().await {
             self.upload(id).await;
@@ -1025,4 +1099,54 @@ async fn a_device_retires_only_through_its_cursor_and_never_once_it_skipped() {
     let report = a.sync(&server).await.unwrap();
     assert_eq!((report.files.retired, report.files.skipped), (0, true));
     assert_eq!(server.files(w.keys.id).retired.len(), 1);
+}
+
+/// A change the application collects on another connection while a sync runs is pending: the
+/// sync neither reports that it has settled nor retires the file that change stopped naming,
+/// though its state no longer refers to it; the next sync sends the change and then retires.
+#[tokio::test]
+async fn a_change_collected_during_a_sync_keeps_it_from_settling_and_retiring() {
+    let mut w = library(None).await;
+    let server = w.server.clone();
+    let one = w.keys.file_name_key().blob_id(&content(1).hash);
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(content(1)),
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    server.complete_directly(w.keys.id, one);
+    // An envelope appended plainly leaves an id to claim, before the sync reads its state.
+    server.set_blobs(false);
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)",
+        Some(content(2)),
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    server.set_blobs(true);
+    let conn = SqliteConnectOptions::new()
+        .filename(&a.path)
+        .foreign_keys(true)
+        .connect()
+        .await
+        .unwrap();
+    *a.wire.meddle.lock().await = Some(Meddle {
+        conn,
+        replica: Replica::new(registry(a.version)),
+        library: a.library(),
+        now: server.time(),
+    });
+    let settled = server.files(w.keys.id).settled.clone();
+    let report = a.sync(&server).await.unwrap();
+    assert!(a.wire.meddle.lock().await.is_none(), "the claim was made");
+    assert_eq!((report.files.settled, report.files.retired), (None, 0));
+    assert_eq!(server.files(w.keys.id).settled, settled);
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.retired, 1);
+    let cursor = a.cursor().await;
+    assert_eq!(report.files.settled, Some(cursor));
+    let retired = server.files(w.keys.id).retired;
+    assert_eq!((retired[0].0, retired[0].1.through), (one, cursor));
 }
