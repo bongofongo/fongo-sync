@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
-use fongo_sync_client::protocol::api::{BatchPage, ErrorCode};
+use fongo_sync_client::protocol::api::{BatchPage, ErrorBody, ErrorCode};
 use fongo_sync_client::protocol::{
     BlobId, ContentHash, DeviceId, Envelope, FileRef, LibraryId, LibraryKeys, SigningKey,
     WrapSecret, open,
@@ -102,6 +102,8 @@ struct Wire {
     server: Arc<Server>,
     me: DeviceId,
     damage: AtomicBool,
+    /// Refuses the next claiming append with `library_full`, as a full library would.
+    full_once: AtomicBool,
     race: std::sync::Mutex<Option<(LibraryId, Vec<u8>)>>,
     meddle: tokio::sync::Mutex<Option<Meddle>>,
 }
@@ -122,6 +124,13 @@ impl Transport for Wire {
             && let Some((library, envelope)) = self.race.lock().unwrap().take()
         {
             self.server.inject(library, envelope);
+        }
+        if request.target.ends_with("/claiming") && self.full_once.swap(false, Ordering::SeqCst) {
+            return Ok(Response {
+                status: ErrorCode::LibraryFull.status(),
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&ErrorBody::new(ErrorCode::LibraryFull)).unwrap(),
+            });
         }
         if request.target.ends_with("/blobs/claim")
             && let Some(mut m) = self.meddle.lock().await.take()
@@ -194,6 +203,7 @@ impl Device {
             server: server.clone(),
             me: credentials.device_id(),
             damage: AtomicBool::new(false),
+            full_once: AtomicBool::new(false),
             race: std::sync::Mutex::new(None),
             meddle: tokio::sync::Mutex::new(None),
         };
@@ -613,10 +623,16 @@ impl World {
         for deletion in &deleted {
             self.tally.deleted += 1;
             let hash = self.names[&deletion.id];
+            let through = deletion.retirement.through;
+            // The retiring device judged exactly the changes through `through`: no excuse.
+            assert!(
+                through == 0 || !referred[through as usize - 1].contains(&hash),
+                "deleted {hash:?} under a retirement through {through}, which the changes through \
+                 {through} refer to"
+            );
             if excused.contains(&hash) {
                 continue;
             }
-            let through = deletion.retirement.through;
             for (at, set) in referred
                 .iter()
                 .enumerate()
@@ -710,7 +726,7 @@ impl World {
                     self.upload(id).await;
                 }
             }
-            76..90 => {
+            76..87 => {
                 self.server.advance(DAY / 2 + rng.below(DAY));
                 self.sweep().await;
             }
@@ -728,7 +744,19 @@ impl World {
                 let envelope = fongo_sync_client::protocol::seal(&[], &self.keys, 0, signer, nonce);
                 *self.devices[d].wire.race.lock().unwrap() = Some((self.keys.id, envelope));
             }
-            98..100 => {
+            87..90 | 98..100 => {
+                // A new reference whose claiming append is refused for want of room leaves an
+                // id to claim, so the meddling comes before the sync reads its state.
+                let k = rng.below(8);
+                let device = &mut self.devices[d];
+                device.since_report.insert(content(k).hash);
+                device
+                    .run(
+                        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+                        Some(content(k)),
+                    )
+                    .await;
+                device.wire.full_once.store(true, Ordering::SeqCst);
                 let device = &self.devices[d];
                 let conn = SqliteConnectOptions::new()
                     .filename(&device.path)
@@ -778,6 +806,7 @@ impl World {
         for device in &self.devices {
             device.wire.damage.store(false, Ordering::SeqCst);
             device.wire.race.lock().unwrap().take();
+            device.wire.full_once.store(false, Ordering::SeqCst);
             device.wire.meddle.lock().await.take();
         }
         for id in self.sent().await {
