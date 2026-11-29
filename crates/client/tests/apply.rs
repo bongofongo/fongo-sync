@@ -129,6 +129,7 @@ fn copy_of(server: &Server) -> Server {
                 let copied = Library {
                     devices: library.devices.clone(),
                     log: library.log.clone(),
+                    files: library.files.clone(),
                 };
                 (*id, copied)
             })

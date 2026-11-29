@@ -2,16 +2,19 @@
 //! be told to misbehave; replicas over in-memory SQLite to sync through it; and a writer of
 //! envelopes in formats this build does not read.
 
-use std::collections::{HashMap, HashSet};
+pub mod blobs;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use fongo_sync_client::protocol::api::{
-    AddDevice, Appended, BatchPage, Capabilities, CreateLibrary, DeviceRecord, Devices, ErrorBody,
-    ErrorCode, ReadBatches, Route, SignedWrapKey, StoredBatch,
+    AddDevice, Appended, BatchPage, BlobIds, Capabilities, ClaimingAppend, CompleteBlobs,
+    CreateLibrary, DeviceRecord, Devices, ErrorBody, ErrorCode, MissingBlobs, ReadBatches,
+    RetireBlobs, Route, Settled, SignedWrapKey, StoredBatch,
 };
 use fongo_sync_client::protocol::{
-    BATCH_FORMAT, DeviceId, Envelope, HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE,
+    BATCH_FORMAT, BlobId, DeviceId, Envelope, HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE,
     HEADER_TIMESTAMP, LibraryId, LibraryKeys, ListedMemberProof, PROTOCOL_VERSION, RequestAuth,
     SigningKey, VerifyingKey, encode_batch, open, verify_envelope, verify_request,
 };
@@ -36,6 +39,7 @@ type Lose = Box<dyn FnMut(&Request) -> bool + Send>;
 pub struct Library {
     pub devices: Vec<DeviceRecord>,
     pub log: Vec<Vec<u8>>,
+    pub files: blobs::Files,
 }
 
 pub struct State {
@@ -80,6 +84,8 @@ pub struct State {
     /// Holds the first request it returns true for, before the server handles it or, when set,
     /// after, until released.
     hold: Option<(Lose, bool, Arc<Hold>)>,
+    /// Most blob records a library may have; `library_full` past it.
+    pub max_records: Option<usize>,
 }
 
 /// A request held in the transport: [`Hold::reached`] returns once it is, and [`Hold::release`]
@@ -175,6 +181,7 @@ impl Server {
                 stored_proof: None,
                 stored_wrap: None,
                 hold: None,
+                max_records: None,
             }),
         }
     }
@@ -267,6 +274,7 @@ impl Server {
             s.fail_at = None;
             s.lose_at = None;
             s.hang_at = None;
+            s.hung = false;
             s.tamper = None;
             s.respond = None;
             s.lose_if = None;
@@ -383,6 +391,69 @@ impl Server {
         })
     }
 
+    /// The server's clock, which requests must be stamped near.
+    pub fn time(&self) -> u64 {
+        self.with(|s| s.now)
+    }
+
+    /// Moves the server's clock on.
+    pub fn advance(&self, secs: u64) {
+        self.with(|s| s.now += secs);
+    }
+
+    /// Offers files or stops; on beginning to offer them, every library counts each id as claimed
+    /// at its head.
+    pub fn set_blobs(&self, on: bool) {
+        self.with(|s| {
+            if on && !s.caps.blobs {
+                for library in s.libraries.values_mut() {
+                    library.files.floor = library.files.floor.max(library.log.len() as u64);
+                }
+            }
+            s.caps.blobs = on;
+        });
+    }
+
+    /// Holds `id` complete, as an upload that ended would leave it.
+    pub fn complete_directly(&self, library: LibraryId, id: BlobId) {
+        self.with(|s| {
+            let library = s.libraries.get_mut(&library).unwrap();
+            library.files.complete.insert(id);
+        });
+    }
+
+    /// Deletes what the rule lets the server delete now, and returns what it deleted. Nothing,
+    /// while files are not offered.
+    pub fn sweep(&self, library: LibraryId) -> Vec<blobs::Deletion> {
+        self.with(|s| {
+            if !s.caps.blobs {
+                return Vec::new();
+            }
+            let wait = u64::from(s.caps.blob_wait_days.unwrap_or(7)) * blobs::DAY;
+            let idle = s
+                .caps
+                .blob_incomplete_days
+                .map(|d| s.now.saturating_sub(u64::from(d) * blobs::DAY));
+            let now = s.now;
+            let library = s.libraries.get_mut(&library).unwrap();
+            let settling: Vec<DeviceId> = Devices {
+                devices: library.devices.clone(),
+            }
+            .settling()
+            .map(|d| DeviceId::of(&d.public_key))
+            .collect();
+            let head = library.log.len() as u64;
+            library
+                .files
+                .sweep(&settling, head, now, now.saturating_sub(wait), idle)
+        })
+    }
+
+    /// A library's files as the server holds them.
+    pub fn files(&self, library: LibraryId) -> blobs::Files {
+        self.with(|s| s.libraries[&library].files.clone())
+    }
+
     pub fn count(&self, method: Method, path: &str) -> usize {
         self.with(|s| {
             s.requests
@@ -461,7 +532,102 @@ impl Server {
     }
 }
 
+/// Whether a route is served only while files are offered.
+fn blob_route(route: &Route) -> bool {
+    matches!(
+        route,
+        Route::BatchesClaiming(_)
+            | Route::Blob(..)
+            | Route::BlobChunk(..)
+            | Route::BlobComplete(..)
+            | Route::BlobWhole(..)
+            | Route::BlobsQuery(_)
+            | Route::BlobsClaim(_)
+            | Route::BlobsRetire(_)
+            | Route::Settled(_)
+            | Route::Status(_)
+            | Route::Entitlement(_)
+    )
+}
+
 impl State {
+    /// The record of the device that signed a request to a route for devices only.
+    fn device(&mut self, request: &Request, id: LibraryId) -> Result<DeviceRecord, ErrorCode> {
+        let record = self.member(request, id)?;
+        if record.recovery {
+            return Err(ErrorCode::Forbidden);
+        }
+        if record.removed {
+            return Err(ErrorCode::DeviceRemoved);
+        }
+        Ok(record)
+    }
+
+    /// Refuses a list of more distinct ids than the server takes.
+    fn id_list(&self, ids: &[BlobId]) -> Result<(), ErrorCode> {
+        let distinct = ids.iter().collect::<BTreeSet<_>>().len();
+        match self.caps.max_query_ids {
+            Some(max) if distinct > max as usize => Err(ErrorCode::MalformedRequest),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses ids that need records the library has no room for.
+    fn room(&self, id: LibraryId, ids: &[BlobId]) -> Result<(), ErrorCode> {
+        let files = &self.libraries[&id].files;
+        let new = files.new_records(ids);
+        match self.max_records {
+            Some(max) if new > 0 && files.records() + new > max => Err(ErrorCode::LibraryFull),
+            _ => Ok(()),
+        }
+    }
+
+    /// Appends `envelope`, signed by `record`'s key, claiming `ids` at its position, or at the
+    /// head for a copy of an envelope the log holds; returns its position and whether it is new.
+    fn append(
+        &mut self,
+        id: LibraryId,
+        record: &DeviceRecord,
+        envelope: &[u8],
+        ids: &[BlobId],
+    ) -> Result<(u64, bool), ErrorCode> {
+        if self
+            .caps
+            .max_batch_bytes
+            .is_some_and(|max| envelope.len() as u64 > max)
+        {
+            return Err(ErrorCode::TooLarge);
+        }
+        let opened = verify_envelope(envelope, &record.public_key)?;
+        if opened.library != id {
+            return Err(ErrorCode::EnvelopeWrongLibrary);
+        }
+        let log = &self.libraries[&id].log;
+        let stored = log.iter().position(|stored| *stored == envelope);
+        let held: usize = log.iter().map(Vec::len).sum();
+        let full = self
+            .caps
+            .max_library_bytes
+            .is_some_and(|max| (held + envelope.len()) as u64 > max);
+        if full && (stored.is_none() || self.store_again) {
+            return Err(ErrorCode::LibraryFull);
+        }
+        self.room(id, ids)?;
+        let now = self.now;
+        let store_again = self.store_again;
+        let library = self.libraries.get_mut(&id).unwrap();
+        let (seq, new) = match stored.filter(|_| !store_again) {
+            Some(at) => (at as u64 + 1, false),
+            None => {
+                library.log.push(envelope.to_vec());
+                (library.log.len() as u64, true)
+            }
+        };
+        let at = if new { seq } else { library.log.len() as u64 };
+        library.files.claim(ids, at, now);
+        Ok((seq, new))
+    }
+
     fn hang(&mut self) {
         self.hung = true;
         if let Some(waker) = self.hung_waker.take() {
@@ -545,6 +711,7 @@ impl State {
                     Library {
                         devices: devices.clone(),
                         log: Vec::new(),
+                        files: blobs::Files::default(),
                     },
                 );
                 Ok(json(201, &Devices { devices }))
@@ -612,35 +779,97 @@ impl State {
                 if record.recovery {
                     return Err(ErrorCode::Forbidden);
                 }
-                if self
-                    .caps
-                    .max_batch_bytes
-                    .is_some_and(|max| request.body.len() as u64 > max)
-                {
-                    return Err(ErrorCode::TooLarge);
+                let (seq, _) = self.append(id, &record, &request.body, &[])?;
+                Ok(json(200, &Appended { seq }))
+            }
+            (route, _) if !self.caps.blobs && blob_route(&route) => Err(ErrorCode::NotFound),
+            (Route::BatchesClaiming(id), Method::Post) => {
+                let record = self.device(request, id)?;
+                let claiming = ClaimingAppend::decode(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                self.id_list(&claiming.ids)?;
+                let (seq, _) = self.append(id, &record, &claiming.envelope, &claiming.ids)?;
+                Ok(json(200, &Appended { seq }))
+            }
+            (Route::BlobsClaim(id), Method::Post) => {
+                self.device(request, id)?;
+                let asked: BlobIds = serde_json::from_slice(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                self.id_list(&asked.ids)?;
+                self.room(id, &asked.ids)?;
+                let now = self.now;
+                let library = self.libraries.get_mut(&id).unwrap();
+                let head = library.log.len() as u64;
+                library.files.claim(&asked.ids, head, now);
+                let missing = asked
+                    .ids
+                    .iter()
+                    .filter(|i| !library.files.complete.contains(i))
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                Ok(json(200, &MissingBlobs { missing }))
+            }
+            (Route::BlobsQuery(id), Method::Post) => {
+                self.device(request, id)?;
+                let asked: BlobIds = serde_json::from_slice(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                self.id_list(&asked.ids)?;
+                let files = &self.libraries[&id].files;
+                let complete = asked
+                    .ids
+                    .iter()
+                    .filter(|i| files.complete.contains(i))
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                Ok(json(200, &CompleteBlobs { complete }))
+            }
+            (Route::BlobsRetire(id), Method::Post) => {
+                let record = self.device(request, id)?;
+                let retire: RetireBlobs = serde_json::from_slice(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                self.id_list(&retire.ids)?;
+                let now = self.now;
+                let library = self.libraries.get_mut(&id).unwrap();
+                if retire.through > library.log.len() as u64 {
+                    return Err(ErrorCode::MalformedRequest);
                 }
-                let envelope = verify_envelope(&request.body, &record.public_key)?;
-                if envelope.library != id {
-                    return Err(ErrorCode::EnvelopeWrongLibrary);
-                }
-                let log = &mut self.libraries.get_mut(&id).unwrap().log;
-                let stored = log.iter().position(|stored| *stored == request.body);
-                let held: usize = log.iter().map(Vec::len).sum();
-                let full = self
-                    .caps
-                    .max_library_bytes
-                    .is_some_and(|max| (held + request.body.len()) as u64 > max);
-                if full && (stored.is_none() || self.store_again) {
-                    return Err(ErrorCode::LibraryFull);
-                }
-                let seq = match stored.filter(|_| !self.store_again) {
-                    Some(at) => at + 1,
-                    None => {
-                        log.push(request.body.clone());
-                        log.len()
-                    }
+                let retirement = blobs::Retirement {
+                    through: retire.through,
+                    arrived: now,
+                    device: DeviceId::of(&record.public_key),
                 };
-                Ok(json(200, &Appended { seq: seq as u64 }))
+                for blob in retire.ids.iter().collect::<BTreeSet<_>>() {
+                    library.files.retire(*blob, retirement);
+                }
+                Ok(Response {
+                    status: 204,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            }
+            (Route::Settled(id), Method::Post) => {
+                let record = self.device(request, id)?;
+                let settled: Settled = serde_json::from_slice(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                let library = self.libraries.get_mut(&id).unwrap();
+                if settled.seq > library.log.len() as u64 {
+                    return Err(ErrorCode::MalformedRequest);
+                }
+                let at = library
+                    .files
+                    .settled
+                    .entry(DeviceId::of(&record.public_key))
+                    .or_default();
+                *at = (*at).max(settled.seq);
+                Ok(Response {
+                    status: 204,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
             }
             (Route::Batches(id), Method::Get) => {
                 if self.member(request, id)?.recovery {
