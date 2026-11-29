@@ -1575,3 +1575,39 @@ async fn a_fault_stored_after_the_state_was_read_stops_retiring_and_settling() {
     assert_eq!((report.files.retired, report.files.settled), (0, None));
     assert!(w.server.files(w.keys.id).retired.is_empty());
 }
+
+/// An envelope recorded by an earlier layout, which kept no record of its claims, that the pull
+/// finds landed has its files claimed before the device settles.
+#[tokio::test]
+async fn an_earlier_layouts_envelope_found_landed_has_its_files_claimed() {
+    let mut w = library(None, 1012).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = w.keys.file_name_key().blob_id(&content(3).hash);
+    server.set_blobs(false);
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(3)),
+    )
+    .await;
+    server.lose_if(|r| r.method == Method::Post && r.target.ends_with("/batches"));
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+    let at = server.log(id).len() as u64;
+    for sql in [
+        "UPDATE fongo_client_state SET sending_claims = NULL",
+        "DELETE FROM fongo_client_unclaimed",
+    ] {
+        sqlx::query(sql).execute(&mut a.conn).await.unwrap();
+    }
+    server.set_blobs(true);
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(server.log(id).len() as u64, at, "found, not sent again");
+    assert_eq!(report.files.settled, Some(at));
+    let claimed = server.files(id).claims.get(&y).map(|c| c.0);
+    assert!(
+        claimed >= Some(at),
+        "Y, appended plainly at {at}, was claimed at {claimed:?}"
+    );
+}

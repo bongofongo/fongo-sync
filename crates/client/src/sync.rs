@@ -810,6 +810,23 @@ async fn run<T: Transport, A: Apply>(
         conflicts: Vec::new(),
         now: started,
     };
+    // An envelope recorded by an earlier layout carries no record of its claims, and may be
+    // found landed, plainly, without being sent again: its ids are kept to claim first.
+    if let Some(sending) = pull.sending.as_mut().filter(|s| s.claims.is_none()) {
+        let claims = files::envelope_claims(credentials, &sending.envelope)?;
+        let (mut tx, began) = steps.begin(conn).await?;
+        let written = async {
+            files::add_unclaimed(&mut tx, library, &claims).await?;
+            state::record_claims(&mut tx, library, &sending.envelope, &claims).await
+        }
+        .await;
+        if let Err(error) = written {
+            return Err(abandon(tx, error).await);
+        }
+        tx.commit().await?;
+        steps.committed(began);
+        sending.claims = Some(claims);
+    }
     let pulled = read_pages(
         &rpc,
         conn,

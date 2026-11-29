@@ -956,6 +956,25 @@ pub(crate) async fn record_sending(
     Ok(())
 }
 
+/// Records the ids `envelope`, recorded as being sent, claims, where it is still the one.
+pub(crate) async fn record_claims(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    envelope: &[u8],
+    claims: &[BlobId],
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE fongo_client_state SET sending_claims = ?
+         WHERE library = ? AND sending_envelope = ?",
+    )
+    .bind(ids_bytes(claims))
+    .bind(&library.0[..])
+    .bind(envelope)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Forgets `envelope` as being sent; another envelope recorded since stays.
 pub(crate) async fn clear_sending(
     conn: &mut SqliteConnection,
