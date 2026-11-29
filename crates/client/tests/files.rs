@@ -1385,3 +1385,88 @@ async fn an_earlier_layouts_envelope_that_does_not_open_is_not_appended() {
     assert!(matches!(a.sync(&server).await, Err(Error::Database(_))));
     assert!(server.log(w.keys.id).is_empty());
 }
+
+/// Polls `future` until `hold` is reached; it must not end first.
+async fn until_reached<F: Future + Unpin>(future: &mut F, hold: &support::Hold) {
+    let mut reached = pin!(hold.reached());
+    std::future::poll_fn(|cx| {
+        if std::pin::Pin::new(&mut *future).poll(cx).is_ready() {
+            panic!("the future ended before the hold");
+        }
+        reached.as_mut().poll(cx)
+    })
+    .await
+}
+
+type Racing = std::pin::Pin<Box<dyn Future<Output = Result<SyncReport, Error>> + Send>>;
+
+/// Carries a device's requests; at its first read of the log, after it has loaded its state,
+/// stops offering files and runs another sync on the same database until its plain append is
+/// held, then offers files again.
+struct GateWire {
+    server: Arc<Server>,
+    other: tokio::sync::Mutex<Option<(Racing, Arc<support::Hold>)>>,
+    parked: tokio::sync::Mutex<Option<Racing>>,
+}
+
+impl Transport for GateWire {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if request.target.contains("/batches?")
+            && let Some((mut other, hold)) = self.other.lock().await.take()
+        {
+            self.server.set_blobs(false);
+            until_reached(&mut other, &hold).await;
+            self.server.set_blobs(true);
+            *self.parked.lock().await = Some(other);
+        }
+        self.server.send(request).await
+    }
+}
+
+/// An id recorded to claim for a plain append still under way is not claimed before that append
+/// lands, where a claim would be recorded below the envelope it covers.
+#[tokio::test]
+async fn a_claim_waits_for_the_plain_append_it_covers() {
+    let mut w = library(None, 1008).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = w.keys.file_name_key().blob_id(&content(3).hash);
+    w.devices[0].sync(&server).await.unwrap();
+    let mut second = connect(&w.devices[0].path).await;
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Emma', ?)")
+        .bind(content(3).encode())
+        .execute(&mut second)
+        .await
+        .unwrap();
+    let hold = server.hold_if(
+        |r| r.method == Method::Post && r.target.ends_with("/batches"),
+        false,
+    );
+    let (srv, credentials) = (server.clone(), w.devices[0].credentials.clone());
+    let other: Racing = Box::pin(async move {
+        let replica = Replica::new(registry(1));
+        let clock = || srv.time();
+        sync(&mut second, &replica, &*srv, &credentials, clock).await
+    });
+    let wire = GateWire {
+        server: server.clone(),
+        other: tokio::sync::Mutex::new(Some((other, hold.clone()))),
+        parked: tokio::sync::Mutex::new(None),
+    };
+    let a = &mut w.devices[0];
+    let clock = || server.time();
+    sync(&mut a.conn, &a.replica, &wire, &a.credentials, clock)
+        .await
+        .unwrap();
+    hold.release();
+    let other = wire.parked.lock().await.take().expect("the other sync ran");
+    assert_eq!(other.await.unwrap().files.plain, 1);
+    let at = server.log(id).len() as u64;
+    w.devices[0].sync(&server).await.unwrap();
+    assert_eq!(server.files(id).settled.values().max(), Some(&at));
+    assert!(
+        server.files(id).claimed_at(&y) >= at,
+        "Y, appended plainly at {at}, is claimed only at {}",
+        server.files(id).claimed_at(&y)
+    );
+}

@@ -509,15 +509,34 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 ) -> Result<bool, Error> {
     let library = credentials.library_id();
     loop {
-        let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
-            "SELECT id, added FROM fongo_client_unclaimed WHERE library = ? ORDER BY id LIMIT ?",
-        )
-        .bind(&library.0[..])
-        .bind(i64::try_from(max).unwrap_or(i64::MAX))
-        .fetch_all(&mut *conn)
-        .await?;
+        // An id is recorded before its plain append is sent, so while an envelope is recorded as
+        // being sent its append may not have landed yet, and a claim now would be recorded below
+        // it. The rows and that record are read in one transaction.
+        let mut tx = conn.begin().await?;
+        let read = async {
+            let sending: bool = sqlx::query_scalar(
+                "SELECT sending_envelope IS NOT NULL FROM fongo_client_state WHERE library = ?",
+            )
+            .bind(&library.0[..])
+            .fetch_one(&mut *tx)
+            .await?;
+            let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+                "SELECT id, added FROM fongo_client_unclaimed WHERE library = ? ORDER BY id LIMIT ?",
+            )
+            .bind(&library.0[..])
+            .bind(i64::try_from(max).unwrap_or(i64::MAX))
+            .fetch_all(&mut *tx)
+            .await?;
+            Ok::<_, Error>((sending, rows))
+        }
+        .await;
+        tx.rollback().await?;
+        let (sending, rows) = read?;
         if rows.is_empty() {
             return Ok(true);
+        }
+        if sending {
+            return Ok(false);
         }
         let bytes: Vec<u8> = rows.iter().flat_map(|(id, _)| id.clone()).collect();
         let ids = state::ids_of(Some(bytes))?.unwrap_or_default();
