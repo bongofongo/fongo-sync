@@ -2123,6 +2123,10 @@ fn run_resending(seed: u64, every: u64, back: u64, script: &[(usize, Op)]) -> Re
                     | Op::SetSeriesCode(..)
                     | Op::AddVolume(..)
                     | Op::SetExtra(..)
+                    | Op::SetScan(..)
+                    | Op::AddAttachment(..)
+                    | Op::SetAttachment(..)
+                    | Op::DeleteAttachment(..)
                     | Op::Upgrade
             );
             if older && who == 1 && unknown {
