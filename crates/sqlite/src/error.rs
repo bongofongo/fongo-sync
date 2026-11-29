@@ -8,21 +8,6 @@ pub enum Error {
     Sqlite { code: i32, message: String },
     #[error("registry: {0}")]
     Registry(String),
-    /// The application wrote a value other than an encoded
-    /// [`FileRef`](fongo_sync_protocol::FileRef) or NULL to a field that names files
-    /// ([`crate::Collection::file`]), and a collect, or the collect an apply or a resume begins
-    /// with, met the write. Nothing was collected; the write stays to be collected, and once the
-    /// row at `key` holds a reference or NULL there, or is removed, the next call takes it.
-    /// Values adopted from rows already there at an install, and values from elsewhere, are
-    /// never refused.
-    #[error(
-        "`{collection}.{field}` names files, and a row holds a value that is not a file reference"
-    )]
-    NotAFile {
-        collection: String,
-        field: String,
-        key: Option<String>,
-    },
     /// A trigger of the application's has the name of a capture trigger the kernel makes for a
     /// collection of the registry, `fongo_<collection>_ai`, `_au` or `_ad` in any case. An
     /// install or resume refused it before changing anything; renaming the trigger lets it run.

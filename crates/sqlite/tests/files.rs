@@ -189,39 +189,31 @@ fn a_file_field_is_a_plain_field_merged_by_clock_outside_keys_and_sets() {
     assert_eq!(schema, plain, "to the model a file field is a plain one");
 }
 
-/// A local write of anything but a reference or NULL to a file field is refused, naming the
-/// row, and leaves the database as it was; once the row holds a reference it is collected.
+/// A local write of anything but a reference or NULL to a file field is data: collected whole,
+/// in steps and by the collect an apply begins with, sent, naming no file, and reported with the
+/// row, so an application can repair it.
 #[tokio::test]
-async fn a_local_write_of_something_else_is_refused_until_the_row_holds_a_reference() {
+async fn a_local_write_of_something_else_is_sent_as_data_and_reported() {
     let world = World::new(1);
     let replica = Replica::new(registry(1));
     let mut a = database(&world, 0, &replica).await;
     run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
     replica.collect(&mut a).await.unwrap();
     sent(&replica, &mut a).await;
-    for bad in ["'cover.jpg'", "x'0102'", "42"] {
+    let reported = vec![("books".to_string(), "[1]".to_string(), "cover".to_string())];
+    for (n, bad) in ["'cover.jpg'", "x'0102'", "42"].into_iter().enumerate() {
         run(&mut a, &format!("UPDATE books SET cover = {bad}")).await;
-        let before = dump(&mut a).await;
-        for refused in [
-            replica.collect(&mut a).await.map(|_| ()),
-            replica.collect_step(&mut a, 10).await.map(|_| ()),
-            replica.apply(&mut a, &[]).await.map(|_| ()),
-        ] {
-            match refused {
-                Err(Error::NotAFile {
-                    collection,
-                    field,
-                    key,
-                }) => {
-                    assert_eq!(
-                        (collection.as_str(), field.as_str(), key.as_deref()),
-                        ("books", "cover", Some("[1]"))
-                    );
-                }
-                other => panic!("{bad}: {other:?}"),
-            }
-            assert_eq!(dump(&mut a).await, before, "{bad}");
-        }
+        let files = match n {
+            0 => replica.collect_reported(&mut a).await.unwrap().files,
+            1 => replica.collect_step(&mut a, 10).await.unwrap().files,
+            _ => replica.apply(&mut a, &[]).await.unwrap().files,
+        };
+        assert_eq!(files.not_references, reported, "{bad}");
+        assert!(files.added.is_empty() && files.dropped.is_empty(), "{bad}");
+        let (out, claimed) = sent_claiming(&replica, &mut a).await;
+        assert!(out.iter().any(|c| c.field == "cover"), "{bad}: {out:?}");
+        assert!(claimed.is_empty(), "{bad}");
+        assert!(replica.files_to_claim(&mut a).await.unwrap().is_empty());
     }
     with_file(&mut a, "UPDATE books SET cover = ?1", file(1)).await;
     replica.collect(&mut a).await.unwrap();
@@ -1225,7 +1217,7 @@ async fn nothing_pending_holds_only_when_the_state_is_what_was_merged() {
 
 /// Rows already there when they are adopted are adopted as data whatever their file fields
 /// hold, by a whole install and by one in steps alike: a value that is not a reference names no
-/// file. Only a write the application makes afterwards is refused, and correcting it clears it.
+/// file. A write of the same kind the application makes afterwards is collected and reported.
 #[tokio::test]
 async fn found_rows_are_adopted_whatever_their_file_fields_hold() {
     for stepped in [false, true] {
@@ -1269,93 +1261,14 @@ async fn found_rows_are_adopted_whatever_their_file_fields_hold() {
             !refers(&replica, &mut c, file(4)).await,
             "row 5 no longer holds it"
         );
-        // The application's own write of the same kind is refused, and its correction taken.
+        // The application's own write of the same kind is collected and reported.
         run(&mut c, "UPDATE books SET cover = X'0103' WHERE id = 4").await;
-        assert!(matches!(
-            replica.collect(&mut c).await,
-            Err(Error::NotAFile { .. })
-        ));
-        run(&mut c, "UPDATE books SET cover = NULL WHERE id = 4").await;
-        replica.collect(&mut c).await.unwrap();
-        assert!(!replica.nothing_pending(&mut c).await.unwrap());
-    }
-}
-
-/// A refused write is always cleared by correcting or deleting the row, whatever happened
-/// between: a suspend and resume, an uninstall and install, or a write made while suspended.
-#[tokio::test]
-async fn a_refused_write_is_cleared_by_correcting_or_deleting_the_row() {
-    let replica = Replica::new(registry(1));
-    let bad = "UPDATE books SET cover = X'0102' WHERE id = 1";
-    for path in 0..5 {
-        let world = World::new(20);
-        let mut a = database(&world, 0, &replica).await;
-        run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
-        replica.collect(&mut a).await.unwrap();
-        sent(&replica, &mut a).await;
-        if path == 4 {
-            replica.suspend(&mut a).await.unwrap();
-            run(&mut a, bad).await;
-            let resumed = replica
-                .resume(&mut a, fongo_sync_sqlite::Resume::Send)
-                .await;
-            assert!(
-                matches!(resumed, Err(Error::NotAFile { .. })),
-                "{resumed:?}"
-            );
-            run(&mut a, "UPDATE books SET cover = NULL WHERE id = 1").await;
-            replica
-                .resume(&mut a, fongo_sync_sqlite::Resume::Send)
-                .await
-                .unwrap();
-            assert!(
-                sent(&replica, &mut a)
-                    .await
-                    .iter()
-                    .all(|c| c.field != "cover")
-            );
-            continue;
-        }
-        run(&mut a, bad).await;
-        assert!(matches!(
-            replica.collect_step(&mut a, 10).await,
-            Err(Error::NotAFile { .. })
-        ));
-        match path {
-            0 => run(&mut a, "UPDATE books SET cover = NULL WHERE id = 1").await,
-            1 => run(&mut a, "DELETE FROM books WHERE id = 1").await,
-            2 => {
-                replica.suspend(&mut a).await.unwrap();
-                replica
-                    .resume(&mut a, fongo_sync_sqlite::Resume::Send)
-                    .await
-                    .unwrap_err();
-                replica.suspend(&mut a).await.unwrap();
-                with_file(&mut a, "UPDATE books SET cover = ?1 WHERE id = 1", file(1)).await;
-                replica
-                    .resume(&mut a, fongo_sync_sqlite::Resume::Send)
-                    .await
-                    .unwrap();
-            }
-            _ => {
-                // Installed again, the row is found and adopted as data.
-                replica.uninstall(&mut a).await.unwrap();
-                replica.install(&mut a).await.unwrap();
-            }
-        }
-        replica.collect(&mut a).await.unwrap();
-        replica.apply(&mut a, &[]).await.unwrap();
-        replica.collect_step(&mut a, 10).await.unwrap();
-        replica.suspend(&mut a).await.unwrap();
-        replica
-            .resume(&mut a, fongo_sync_sqlite::Resume::Send)
-            .await
-            .unwrap();
-        sent(&replica, &mut a).await;
-        assert!(
-            replica.nothing_pending(&mut a).await.unwrap(),
-            "path {path}"
+        let files = replica.collect_reported(&mut c).await.unwrap().files;
+        assert_eq!(
+            files.not_references,
+            [("books".to_string(), "[4]".to_string(), "cover".to_string())]
         );
+        assert!(!replica.nothing_pending(&mut c).await.unwrap());
     }
 }
 
@@ -2073,4 +1986,95 @@ async fn a_row_held_back_under_another_member_of_its_group_refers_to_its_file() 
             "remote {remote}, apart {apart}"
         );
     }
+}
+
+/// Whatever a file column holds, no operation fails for it: a value that is not a reference is
+/// collected and sent as data, written locally, while suspended, found at an install or
+/// arriving from elsewhere, and names no file.
+#[tokio::test]
+async fn no_operation_fails_for_what_a_file_column_holds() {
+    let world = World::new(36);
+    let replica = Replica::new(registry(1));
+    let values = ["'covers/1.jpg'", "42", "1.5", "x'0102'", "x'01'", "NULL"];
+    // Found at a first install, whole and in steps.
+    for (n, stepped) in [(0, false), (1, true)] {
+        let mut c = world.connect(n).await;
+        for sql in SCHEMA {
+            run(&mut c, sql).await;
+        }
+        for v in values {
+            run(
+                &mut c,
+                &format!("INSERT INTO books (title, cover) VALUES ('t', {v})"),
+            )
+            .await;
+        }
+        if stepped {
+            while replica.install_step(&mut c, 1).await.unwrap().more {}
+        } else {
+            replica.install(&mut c).await.unwrap();
+        }
+        assert_eq!(sent(&replica, &mut c).await.len(), 3 * values.len() - 1);
+    }
+    let mut a = database(&world, 2, &replica).await;
+    let mut b = database(&world, 3, &replica).await;
+    run(&mut b, "INSERT INTO books (title) VALUES ('Romola')").await;
+    replica.collect(&mut b).await.unwrap();
+    let from_b = sent(&replica, &mut b).await;
+    for (i, v) in values.iter().enumerate() {
+        run(
+            &mut a,
+            &format!("INSERT INTO books (title, cover) VALUES ('t{i}', {v})"),
+        )
+        .await;
+    }
+    // An apply collects first; then collects whole and in steps.
+    replica.apply(&mut a, &from_b).await.unwrap();
+    let out = sent(&replica, &mut a).await;
+    assert_eq!(
+        out.iter().filter(|c| c.field == "cover").count(),
+        values.len() - 1,
+        "{out:?}"
+    );
+    for v in values {
+        run(
+            &mut a,
+            &format!("UPDATE books SET cover = {v} WHERE id = 1"),
+        )
+        .await;
+        replica.collect_step(&mut a, 1).await.unwrap();
+        run(
+            &mut a,
+            &format!("UPDATE books SET cover = {v} WHERE id = 2"),
+        )
+        .await;
+        replica.collect(&mut a).await.unwrap();
+    }
+    // Written while suspended, sent or kept as this replica's own on resuming.
+    for how in [
+        fongo_sync_sqlite::Resume::Send,
+        fongo_sync_sqlite::Resume::Baseline,
+    ] {
+        replica.suspend(&mut a).await.unwrap();
+        run(
+            &mut a,
+            "UPDATE books SET cover = 'covers/2.jpg' WHERE id = 3",
+        )
+        .await;
+        replica.resume(&mut a, how).await.unwrap();
+        run(&mut a, "UPDATE books SET cover = 7 WHERE id = 4").await;
+    }
+    let out = sent(&replica, &mut a).await;
+    replica.apply(&mut b, &out).await.unwrap();
+    replica.collect(&mut b).await.unwrap();
+    run(&mut a, "DELETE FROM books").await;
+    replica.collect(&mut a).await.unwrap();
+    replica
+        .purge_step(&mut a, u64::MAX, None, 100)
+        .await
+        .unwrap();
+    replica.uninstall(&mut a).await.unwrap();
+    replica.install(&mut b).await.unwrap();
+    assert!(replica.files_to_claim(&mut b).await.unwrap().is_empty());
+    assert!(every_file(&replica, &mut b, 10).await.is_empty());
 }

@@ -70,10 +70,10 @@
 //! # Files
 //!
 //! A field declared with [`Collection::file`] names a file with an encoded [`FileRef`]; merging
-//! treats it as a plain field merged by clock. Every change this build collects from a write of
-//! the application's to such a field is a reference or NULL ([`Error::NotAFile`] otherwise);
-//! values adopted from rows already there and values from elsewhere may be anything, and name a
-//! file only if they are references. The kernel answers, from the changes it holds, what the
+//! treats it as a plain field merged by clock. A value in it that is not a reference, written by
+//! the application, adopted from rows already there or from elsewhere, is data: collected, sent
+//! and shown as any value is, naming no file, and each operation that collects one reports it
+//! ([`FileChanges::not_references`]) so that an application can repair it. The kernel answers, from the changes it holds, what the
 //! protocol's rules for deleting files (`fongo_sync_protocol::api`, "Deleting files") ask of a
 //! device. A server names a file by its content hash alone, so every answer is about a
 //! [`ContentHash`]: a content is referred to while any value held names it, at any size.

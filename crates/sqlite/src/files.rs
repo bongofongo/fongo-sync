@@ -35,6 +35,10 @@ pub struct FileChanges {
     /// or a row held back named before the operation is reported; one that only data this
     /// registry cannot interpret, or a field kept as this replica's own, named may not be.
     pub dropped: Vec<ContentHash>,
+    /// Values the operation collected into a field naming files that are neither a reference
+    /// nor NULL, as (collection, key, field), in that order: data, sent and shown as any value
+    /// is, naming no file, which an application may want to log or repair.
+    pub not_references: Vec<(String, String, String)>,
 }
 
 /// One reference of [`Replica::files`].
@@ -122,6 +126,7 @@ struct Seen {
 pub(crate) struct FileWatch {
     fields: BTreeSet<(String, String)>,
     seen: BTreeMap<ContentHash, Seen>,
+    not_references: BTreeSet<(String, String, String)>,
 }
 
 impl FileWatch {
@@ -324,38 +329,32 @@ impl Replica {
                 (hash, seen)
             })
             .collect();
-        cx.files = Some(FileWatch { fields, seen });
+        cx.files = Some(FileWatch {
+            fields,
+            seen,
+            not_references: BTreeSet::new(),
+        });
         Ok(())
     }
 
-    /// Refuses the changes collected from a write of the application's to the row at `key` that
-    /// put in a field the operation's registry declares as naming files anything but a reference
-    /// or NULL, unless the row's image already held that value: one adopted or from elsewhere,
-    /// which the application did not write.
-    pub(crate) fn only_files(
-        &self,
-        cx: &Ctx,
-        key: &str,
-        image: Option<&fongo_sync_core::model::Row>,
-        changes: &[Change],
-    ) -> Result<()> {
-        let Some(watch) = &cx.files else {
-            return Ok(());
+    /// Notes each change collected from the row at `key` that puts in a field naming files a
+    /// value that is neither a reference nor NULL: it is data, sent as any value is.
+    pub(crate) fn saw_collected(&self, cx: &mut Ctx, key: &str, changes: &[Change]) {
+        let Some(watch) = &mut cx.files else {
+            return;
         };
         for change in changes {
             if watch.names_files(change)
                 && change.value != Value::Null
                 && file_of(&change.value).is_none()
-                && image.and_then(|i| i.get(&change.field)) != Some(&change.value)
             {
-                return Err(Error::NotAFile {
-                    collection: change.collection.clone(),
-                    field: change.field.clone(),
-                    key: Some(key.to_string()),
-                });
+                watch.not_references.insert((
+                    change.collection.clone(),
+                    key.to_string(),
+                    change.field.clone(),
+                ));
             }
         }
-        Ok(())
     }
 
     /// Notes, before its fact is kept, a file a change brings to any field: what referred to it
@@ -426,6 +425,7 @@ impl Replica {
             }
         }
         out.added.sort_by_key(FileRef::encode);
+        out.not_references = watch.not_references.into_iter().collect();
         Ok(out)
     }
 

@@ -200,12 +200,10 @@ impl Collection {
 
     /// A field that names a file stored beside the changes, holding an encoded [`FileRef`]
     /// ([`FileRef::encode`]) or NULL. It merges as a plain field merged by clock does, and the
-    /// changes carry it as an ordinary blob. Every change this build collects from a write of
-    /// the application's to the field is a reference or NULL: a collect refuses any other value
-    /// the application wrote with [`Error::NotAFile`], until it corrects or removes the row.
-    /// Values adopted from rows already there when a collection or field is first installed, and
-    /// values from elsewhere, may be anything: they are kept and shown as any value is, and name
-    /// a file only if they are references. A file field is not part of a natural key, whose
+    /// changes carry it as an ordinary blob. Any other value, whether the application wrote it, it
+    /// was adopted from rows already there or it came from elsewhere, is kept, sent and shown as
+    /// any value is, and names no file; an operation that collects one reports it in
+    /// [`crate::FileChanges::not_references`]. A file field is not part of a natural key, whose
     /// entries are kept otherwise than by their winner, nor of a set of fields that change
     /// together, which a write to any of its fields records whole, and does not report conflicts.
     ///
