@@ -1325,3 +1325,34 @@ async fn a_server_without_files_is_sent_nothing_about_them() {
         "{requests:?}"
     );
 }
+
+/// An envelope recorded by an earlier layout, with no record of its claims, that does not open is
+/// refused rather than appended without them.
+#[tokio::test]
+async fn an_earlier_layouts_envelope_that_does_not_open_is_not_appended() {
+    let mut w = library(None, 1007).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(content(1)),
+    )
+    .await;
+    server.fail_if(|r| r.target.ends_with("/batches/claiming"));
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+    let envelope: Vec<u8> = sqlx::query_scalar("SELECT sending_envelope FROM fongo_client_state")
+        .fetch_one(&mut a.conn)
+        .await
+        .unwrap();
+    let mut damaged = envelope.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 0x20;
+    sqlx::query("UPDATE fongo_client_state SET sending_claims = NULL, sending_envelope = ?")
+        .bind(damaged)
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    assert!(matches!(a.sync(&server).await, Err(Error::Database(_))));
+    assert!(server.log(w.keys.id).is_empty());
+}

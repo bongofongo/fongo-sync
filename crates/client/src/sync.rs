@@ -1967,7 +1967,7 @@ async fn deliver<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 ) -> Result<u64, Error> {
     let claims = match &sending.claims {
         Some(claims) => claims.clone(),
-        None => files::envelope_claims(credentials, &sending.envelope),
+        None => files::envelope_claims(credentials, &sending.envelope)?,
     };
     if claims.is_empty() {
         return append(rpc, credentials, sending.envelope.clone()).await;

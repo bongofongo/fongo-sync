@@ -119,14 +119,20 @@ pub(crate) fn claim_cut(
 }
 
 /// The ids an envelope recorded by an earlier layout claims: every value of its changes that is
-/// a reference, in any field, which is never fewer than the outbox gave.
-pub(crate) fn envelope_claims(credentials: &Credentials, envelope: &[u8]) -> Vec<BlobId> {
+/// a reference, in any field, which is never fewer than the outbox gave. One that does not open is
+/// refused: what it names cannot be claimed, and it must not be appended without its claims.
+pub(crate) fn envelope_claims(
+    credentials: &Credentials,
+    envelope: &[u8],
+) -> Result<Vec<BlobId>, Error> {
     let opened = open(envelope, credentials.library(), |_| {
         Some(credentials.device().verifying_key())
-    });
-    let Ok(opened) = opened else {
-        return Vec::new();
-    };
+    })
+    .map_err(|_| {
+        state::corrupt(
+            "the envelope recorded as being sent does not open, so its files are unknown",
+        )
+    })?;
     let files: Vec<FileRef> = opened
         .changes
         .iter()
@@ -135,7 +141,7 @@ pub(crate) fn envelope_claims(credentials: &Credentials, envelope: &[u8]) -> Vec
             _ => None,
         })
         .collect();
-    ids_of(credentials, &files)
+    Ok(ids_of(credentials, &files))
 }
 
 /// Records that the device skipped the envelope at `seq`, keeping the lowest, and forgets every
