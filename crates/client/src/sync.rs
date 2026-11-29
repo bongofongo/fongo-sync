@@ -922,7 +922,12 @@ async fn run<T: Transport, A: Apply>(
                     report.sent += count;
                     report.head = report.head.max(seq);
                 }
-                Err(Error::Server { code, .. }) if refuses_the_envelope(code) => {
+                Err(Error::Server { code, .. })
+                    if refuses_the_envelope(code)
+                        || (caps.blobs && code == ErrorCode::MalformedRequest) =>
+                {
+                    // Its changes are still in the outbox, and are sealed again under the
+                    // server's limits, ids per request included.
                     clear_sending(conn, &mut steps, library, &sending.envelope).await?;
                 }
                 Err(error) => return Err(error),
@@ -1992,7 +1997,14 @@ async fn deliver<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     let fits = caps
         .max_query_ids
         .is_none_or(|max| claims.len() <= usize::try_from(max).unwrap_or(usize::MAX));
-    if caps.blobs && fits {
+    if caps.blobs && !fits {
+        // Sealed under a larger limit than the server states now: sealed again, not sent plainly.
+        return Err(Error::Server {
+            status: ErrorCode::MalformedRequest.status(),
+            code: ErrorCode::MalformedRequest,
+        });
+    }
+    if caps.blobs {
         let claiming =
             files::append_claiming(rpc, credentials, &claims, sending.envelope.clone()).await;
         match claiming {

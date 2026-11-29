@@ -298,14 +298,12 @@ pub(crate) async fn append_claiming<T: Transport, N: Fn() -> u64 + Sync>(
     Ok(appended.seq)
 }
 
-/// Whether a claiming append was refused for its claims, so that the same envelope goes to the
-/// plain append: the library has no room for a new record, the list is longer than the server
-/// takes now, or the route is not served.
+/// Whether a claiming append was refused in one of the two ways the protocol lets the same
+/// envelope go to the plain append, to be claimed before the next settled report: the library has
+/// no room for a new record, or the route is not served, as it is not while the server does not
+/// offer files. Any other refusal fails the sync.
 pub(crate) fn refuses_the_claims(code: ErrorCode) -> bool {
-    matches!(
-        code,
-        ErrorCode::LibraryFull | ErrorCode::MalformedRequest | ErrorCode::NotFound
-    )
+    matches!(code, ErrorCode::LibraryFull | ErrorCode::NotFound)
 }
 
 async fn post<T: Transport, N: Fn() -> u64 + Sync, B: serde::Serialize>(

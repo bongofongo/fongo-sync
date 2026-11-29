@@ -1611,3 +1611,27 @@ async fn an_earlier_layouts_envelope_found_landed_has_its_files_claimed() {
         "Y, appended plainly at {at}, was claimed at {claimed:?}"
     );
 }
+
+/// An envelope recorded with more ids than the server now takes in one list is sealed again
+/// under the new limit, every part with its claims, not appended without them.
+#[tokio::test]
+async fn an_envelope_naming_more_ids_than_the_server_now_takes_is_sealed_again() {
+    let mut w = library(None, 1013).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let a = &mut w.devices[0];
+    for k in 0..3 {
+        a.run(
+            "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+            Some(content(k)),
+        )
+        .await;
+    }
+    server.fail_if(|r| r.target.ends_with("/batches/claiming"));
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+    server.with(|s| s.caps.max_query_ids = Some(1));
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.files.plain, report.files.claimed), (0, 3));
+    assert_eq!(server.log(id).len(), 3);
+}
