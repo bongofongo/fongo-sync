@@ -354,6 +354,14 @@ any value held names it, at any size.
   pages can keep it from naming a file referred to throughout, so it serves to show files and
   find candidates, never to decide that one may be retired; that is `refers`, asked while
   nothing is pending.
+- Each file field is fetched either automatically, as soon as a reference to a file arrives
+  (`Collection::file`), or only when the application asks (`Collection::file_fetched` with
+  `Fetch::OnDemand`). `Replica::fetch_of` answers, for each content, `None` where `refers` says
+  nothing refers to it, automatic where some automatic field, or a row held back in one, names
+  it, and on demand otherwise, including data the registry cannot interpret. The mode is this
+  device's behaviour, not merging: it is not recorded with the fields that name files, a later
+  registry may change it, and it changes nothing that is claimed, referred to or retired.
+  `Registry::fetch_modes` lists the modes, so a device can tell that they changed.
 - `Replica::files_to_claim` names the files rows held back and fields kept as this replica's
   own show, which a device claims before it reports that it has settled; `Replica::settling`
   reads them with whether anything is pending from one state, and nothing that writes may run

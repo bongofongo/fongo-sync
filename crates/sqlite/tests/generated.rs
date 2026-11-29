@@ -877,6 +877,7 @@ async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
         },
         strategy: fongo_sync_sqlite::core::Strategy::Max,
         reports_conflicts: false,
+        fetch: Default::default(),
     });
     let registry = fongo_sync_sqlite::Registry::new(vec![c]).unwrap();
     let schema =

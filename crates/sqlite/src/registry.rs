@@ -40,6 +40,22 @@ pub struct Field {
     pub strategy: Strategy,
     /// Whether an apply reports a local edit and a remote one made without seeing each other.
     pub reports_conflicts: bool,
+    /// For a field naming files, when a device that lacks a file it names fetches it; ignored
+    /// for any other field. See [`Collection::file_fetched`].
+    pub fetch: Fetch,
+}
+
+/// When a device fetches a file a field names, as [`Replica::fetch_of`](crate::Replica::fetch_of)
+/// answers for a content. It is this device's behaviour, not merging: it is not recorded with
+/// the fields that name files, and a registry may change it in any version.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Fetch {
+    /// As soon as a reference to it arrives, such as a cover image.
+    #[default]
+    Automatic,
+    /// Only when the application asks for it, such as a large document.
+    OnDemand,
 }
 
 /// One synced table.
@@ -111,6 +127,7 @@ impl Collection {
             kind: Kind::Plain,
             strategy,
             reports_conflicts: false,
+            fetch: Fetch::Automatic,
         });
         self
     }
@@ -124,6 +141,7 @@ impl Collection {
             kind: Kind::Plain,
             strategy: Strategy::Lww,
             reports_conflicts: true,
+            fetch: Fetch::Automatic,
         });
         self
     }
@@ -219,12 +237,21 @@ impl Collection {
     /// are declarations made on other databases, those removed with an `uninstall`, and, on a
     /// database upgraded from layout 3 or 4, those of any registry but the last installed under
     /// the older layout, which recorded only that registry's fields.
-    pub fn file(mut self, name: &str) -> Collection {
+    pub fn file(self, name: &str) -> Collection {
+        self.file_fetched(name, Fetch::Automatic)
+    }
+
+    /// [`Collection::file`], with when a device fetches the files the field names. The mode is
+    /// local behaviour: it is not recorded with the fields that name files, so a later registry
+    /// may change it, and it changes nothing that is claimed, referred to or retired. A content
+    /// named by fields of both modes is fetched automatically.
+    pub fn file_fetched(mut self, name: &str, fetch: Fetch) -> Collection {
         self.fields.push(Field {
             name: name.into(),
             kind: Kind::File,
             strategy: Strategy::Lww,
             reports_conflicts: false,
+            fetch,
         });
         self
     }
@@ -248,6 +275,7 @@ impl Collection {
             },
             strategy: Strategy::Lww,
             reports_conflicts: false,
+            fetch: Fetch::Automatic,
         });
         self
     }
@@ -567,6 +595,38 @@ impl Registry {
     }
 }
 
+impl Registry {
+    /// Every field declared as naming files with its fetch mode, as (collection, field, mode), in
+    /// registry order: what a device compares to tell that a mode changed.
+    pub fn fetch_modes(&self) -> Vec<(&str, &str, Fetch)> {
+        self.collections
+            .iter()
+            .flat_map(|c| {
+                c.fields
+                    .iter()
+                    .filter(|f| matches!(f.kind, Kind::File))
+                    .map(|f| (c.name.as_str(), f.name.as_str(), f.fetch))
+            })
+            .collect()
+    }
+
+    /// The fields declared as naming files and fetched automatically, as (collection, field).
+    pub(crate) fn automatic_fields(&self) -> Vec<(&str, &str)> {
+        self.fetch_modes()
+            .into_iter()
+            .filter(|(_, _, m)| *m == Fetch::Automatic)
+            .map(|(c, f, _)| (c, f))
+            .collect()
+    }
+
+    /// Whether `collection.field` is declared as naming files fetched automatically.
+    pub(crate) fn is_automatic(&self, collection: &str, field: &str) -> bool {
+        self.fetch_modes()
+            .iter()
+            .any(|&(c, f, m)| c == collection && f == field && m == Fetch::Automatic)
+    }
+}
+
 /// The file a value names, if it is an encoded [`FileRef`].
 pub(crate) fn file_of(value: &Value) -> Option<FileRef> {
     match value {
@@ -673,6 +733,7 @@ impl Registry {
                         _ => return Err(bad()),
                     },
                     reports_conflicts: *reports == "1",
+                    fetch: Fetch::Automatic,
                 }),
                 ["I", set] => c.identity.push(list(set)),
                 ["T", set] => c.together.push(list(set)),

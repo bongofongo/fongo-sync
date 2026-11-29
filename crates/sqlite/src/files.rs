@@ -14,7 +14,7 @@ use sqlx::SqliteConnection;
 
 use crate::db::{Db, as_gid, as_text, loaded, quoted};
 use crate::error::{Error, Result};
-use crate::registry::{Collection, Key, Kind, file_of};
+use crate::registry::{Collection, Fetch, Key, Kind, file_of};
 use crate::replica::{Ctx, Replica, files_ever_declared, rows_of, with_db};
 use crate::store::{Facts, MAY_NAME_A_FILE, as_clock, state};
 use crate::tables::{key_param, where_key};
@@ -343,7 +343,18 @@ impl Replica {
 
     /// Calls `each` with every reference the rows of entities held back show in fields declared
     /// as naming files. Reads every row held back.
-    fn held_back(&self, db: &Db, mut each: impl FnMut(Vec<u8>)) -> Result<()> {
+    fn held_back(&self, db: &Db, each: impl FnMut(Vec<u8>)) -> Result<()> {
+        self.held_back_in(db, |_, _| true, each)
+    }
+
+    /// [`Replica::held_back`], reading only the columns `keep` takes, given the collection and
+    /// the column.
+    fn held_back_in(
+        &self,
+        db: &Db,
+        keep: impl Fn(&str, &str) -> bool,
+        mut each: impl FnMut(Vec<u8>),
+    ) -> Result<()> {
         let ever = files_ever_declared(db)?;
         if self.registry.file_fields().is_empty() && ever.is_empty() {
             return Ok(());
@@ -357,7 +368,8 @@ impl Replica {
                 continue;
             };
             let c = self.collection(idx);
-            let columns = file_columns(db, c, &ever)?;
+            let mut columns = file_columns(db, c, &ever)?;
+            columns.retain(|f| keep(&c.name, f));
             if columns.is_empty() {
                 continue;
             }
@@ -741,6 +753,93 @@ impl Replica {
             })
         })
         .await
+    }
+
+    /// For each content of `hashes`, in their order, when this device fetches it: `None` where
+    /// [`Replica::refers`] answers that the state does not refer to it; [`Fetch::Automatic`]
+    /// where the entry kept of a field this registry declares as naming files fetched
+    /// automatically names it, or a row held back or a field kept as this replica's own on
+    /// resuming shows it in such a field; otherwise [`Fetch::OnDemand`], which is also the answer
+    /// for a content only fields this registry does not declare name. It answers from the same
+    /// lookups as `refers`, about what this replica holds now. A read that writes nothing.
+    ///
+    /// The mode is the device's choice of what to fetch; it never changes what `refers` answers,
+    /// what is claimed or what is retired.
+    pub async fn fetch_of(
+        &self,
+        conn: &mut SqliteConnection,
+        hashes: &[ContentHash],
+    ) -> Result<Vec<Option<Fetch>>> {
+        with_db(conn, |db| {
+            db.atomically(|db| {
+                state(db)?.current()?;
+                let asked: BTreeSet<ContentHash> = hashes.iter().copied().collect();
+                let mut shown = BTreeSet::new();
+                self.held_back(db, |b| {
+                    if let Ok(f) = FileRef::decode(&b)
+                        && asked.contains(&f.hash)
+                    {
+                        shown.insert(f.hash);
+                    }
+                })?;
+                let mut automatic = BTreeSet::new();
+                self.held_back_in(
+                    db,
+                    |c, f| self.registry.is_automatic(c, f),
+                    |b| {
+                        if let Ok(f) = FileRef::decode(&b)
+                            && asked.contains(&f.hash)
+                        {
+                            automatic.insert(f.hash);
+                        }
+                    },
+                )?;
+                let fields = self.registry.automatic_fields();
+                hashes
+                    .iter()
+                    .map(|hash| {
+                        let referred = shown.contains(hash)
+                            || held_anywhere(db, hash)?
+                            || self.pinned_holds(db, hash)?;
+                        if !referred {
+                            return Ok(None);
+                        }
+                        let auto = automatic.contains(hash)
+                            || declared_holds(db, fields.iter().copied(), hash)?
+                            || self.pinned_automatic(db, hash)?;
+                        Ok(Some(if auto {
+                            Fetch::Automatic
+                        } else {
+                            Fetch::OnDemand
+                        }))
+                    })
+                    .collect()
+            })
+        })
+        .await
+    }
+
+    /// Whether a field kept as this replica's own on resuming, declared as naming files fetched
+    /// automatically, shows `hash`.
+    fn pinned_automatic(&self, db: &Db, hash: &ContentHash) -> Result<bool> {
+        let (from, to) = span(hash);
+        let mut read = 0;
+        for r in db.query(
+            &format!(
+                "SELECT shown, collection, field FROM fongo_pins INDEXED BY fongo_pins_files
+                  WHERE shown >= ?1 AND shown < ?2 AND {PINNED} LIMIT {AT_MOST}"
+            ),
+            &[from, to],
+        )? {
+            read += 1;
+            if file_of(&r[0]).is_some()
+                && self.registry.is_automatic(as_text(&r[1])?, as_text(&r[2])?)
+            {
+                return Ok(true);
+            }
+        }
+        // Too many to tell: fetching a file not needed costs less than missing one.
+        Ok(read >= AT_MOST)
     }
 
     /// The references that rows this replica holds back, and fields it keeps as its own on
