@@ -927,13 +927,19 @@ async fn a_change_too_large_for_any_envelope_is_an_error_naming_it() {
             Err(Error::ChangeTooLarge {
                 collection,
                 field,
+                gid,
+                key,
                 bytes,
                 max,
+                ..
             }) => {
                 assert_eq!(
                     (collection.as_str(), field.as_str(), max),
                     ("notes", "body", 400)
                 );
+                assert_eq!(key.as_deref(), Some("[1]"));
+                let note = a.replica.gid_of(&mut a.conn, "notes", 1).await.unwrap();
+                assert_eq!(Some(gid), note);
                 assert!(bytes > 400);
             }
             other => panic!("{other:?}"),

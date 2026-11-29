@@ -26,13 +26,21 @@ pub enum Error {
     #[error("the server speaks protocol version {server}; this client speaks {client}")]
     NewerProtocol { server: u32, client: u32 },
     /// One change is too large for any envelope the server accepts, so it can never be sent. The
-    /// changes before it in the outbox were sent.
+    /// changes before it in the outbox were sent, those after it never are: every later sync
+    /// fails so, while it still applies what it receives. Writing the field again does not help,
+    /// as the change stays at the front of the outbox; only uninstalling clears it. `gid` is the
+    /// entity the change writes, and `key` the key of the local row holding it, as
+    /// [`Replica::key_for_gid`](fongo_sync_sqlite::Replica::key_for_gid) gives it, `None` if no
+    /// row does. Being `#[non_exhaustive]`, it is matched with `..` and built only by this crate.
     #[error(
         "a change to `{collection}.{field}` seals to {bytes} bytes; the server accepts at most {max}"
     )]
+    #[non_exhaustive]
     ChangeTooLarge {
         collection: String,
         field: String,
+        gid: fongo_sync_sqlite::core::Gid,
+        key: Option<String>,
         bytes: usize,
         max: u64,
     },
