@@ -188,6 +188,9 @@ pub struct Held {
 /// report can come even where nobody else edited the field. A three-way merge of `base`,
 /// `local` and a `remote` equal to `base` gives `local` back, so these reports are harmless;
 /// `remote` equal to `base` is not an error.
+///
+/// A device that keeps conflicts until it has reported them, as the client's sync does, can
+/// report one twice after a crash or a failed sync.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conflict {
     pub collection: String,

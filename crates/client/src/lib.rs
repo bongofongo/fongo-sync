@@ -81,6 +81,7 @@
 //! author had seen, so of two concurrent edits only the device whose envelope lands later in the
 //! log is told of the conflict; the other takes the winning value without a report.
 
+mod conflicts;
 mod credentials;
 mod error;
 mod fault;

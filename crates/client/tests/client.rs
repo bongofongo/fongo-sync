@@ -1062,17 +1062,29 @@ async fn conflicting(server: &Server) -> [Peer; 2] {
 }
 
 #[tokio::test]
-#[ignore = "known fault: a conflict the pull of a sync finds is lost when that sync's send fails, and no later sync reports it"]
 async fn a_conflict_found_by_a_sync_whose_send_fails_is_reported() {
     let server = Server::new();
     let [_, mut b] = conflicting(&server).await;
     server.fail_if(is_append);
     assert!(matches!(b.sync(&server).await, Err(Error::Transport(_))));
     assert_eq!(b.lines("SELECT body FROM notes").await, ["two"]);
+    assert!(matches!(b.sync(&server).await, Err(Error::Transport(_))));
     server.behave();
     let report = b.sync(&server).await.unwrap();
     assert_eq!(report.sent, 1);
     assert_eq!(report.applied.conflicts.len(), 1, "{report:#?}");
+    let c = &report.applied.conflicts[0];
+    assert_eq!(
+        (c.local.clone(), c.remote.clone(), c.key.as_deref()),
+        (
+            Value::Text("two".into()),
+            Value::Text("one".into()),
+            Some("[1]")
+        )
+    );
+    // Returned once, it is forgotten.
+    let report = b.sync(&server).await.unwrap();
+    assert!(report.applied.conflicts.is_empty(), "{report:#?}");
 }
 
 /// Keeps every conflict its applies report.
@@ -1115,6 +1127,11 @@ async fn a_conflict_an_apply_reports_is_kept_by_the_application_when_the_send_fa
         (keeping.0[0].local.clone(), keeping.0[0].remote.clone()),
         (Value::Text("two".into()), Value::Text("one".into()))
     );
+    // The application has it, so no later sync reports it again.
+    server.behave();
+    let report = b.sync(&server).await.unwrap();
+    assert_eq!(report.sent, 1);
+    assert!(report.applied.conflicts.is_empty(), "{report:#?}");
 }
 
 /// Runs a sync until it ends or a request hangs, then drops it. Whether it ended.

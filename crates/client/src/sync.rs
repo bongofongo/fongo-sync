@@ -15,6 +15,7 @@ use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Value};
 use fongo_sync_sqlite::{Applied, COLLECT_ROWS, Collected, Conflict, Replica, Touched};
 use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 
+use crate::conflicts;
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::fault::LogFault;
@@ -326,6 +327,13 @@ pub struct SyncReport {
 /// the apply itself. A local edit to a field that reports conflicts is compared with every remote
 /// change to it until the pull has read past the envelope that carried it, and a remote change
 /// met before that point is reported in [`SyncReport::applied`].
+///
+/// Each apply's conflicts are kept in the database, in the transaction of that apply, until a
+/// sync returns them: a sync that fails after its pull, as when its send fails, reports nothing,
+/// and the next sync that returns `Ok` reports them, before its own, and then forgets them. Should
+/// forgetting them fail, or another sync on this database return them at the same time, they are
+/// reported twice. [`sync_with`] keeps none of its own, as its [`Apply`] is given each apply's
+/// conflicts in that apply's transaction, but reports and forgets those a plain sync kept.
 ///
 /// Conflicts are reported on one side only. Of two concurrent edits, only the device whose
 /// envelope lands later in the log is told; the device whose envelope landed first has released
@@ -652,7 +660,11 @@ impl Apply for () {}
 
 /// [`sync`], with the application's own [`Apply`] in place of [`Replica::apply`] alone. Nothing
 /// else changes: the order of pull and append, the cursor, the conflict bases, and the connection
-/// it needs, with no transaction open, are as `sync` keeps them.
+/// it needs, with no transaction open, are as `sync` keeps them, but for conflicts: it keeps none
+/// of its own in the database, since [`Apply::apply`] is given each apply's in the transaction
+/// that applies them, so a conflict a failed `sync_with` found is not reported by a later sync.
+/// Its report still lists this sync's conflicts after those an earlier [`sync`] kept, which it
+/// then forgets.
 ///
 /// What the client guarantees about atomicity with its cursor: what [`Apply::apply`] writes is
 /// committed in one transaction with the changes it applied and the cursor past them, and with the
@@ -808,6 +820,7 @@ async fn run<T: Transport, A: Apply>(
         failed: false,
         held,
         conflicts: Vec::new(),
+        keeps_conflicts: !settles,
         now: started,
     };
     // An envelope recorded by an earlier layout carries no record of its claims, and may be
@@ -866,6 +879,9 @@ async fn run<T: Transport, A: Apply>(
             end_watch(&mut tx).await?;
             if let Some(settled) = &settled {
                 files::add_candidates(&mut tx, library, &settled.files.dropped, started).await?;
+                if steps.keeps_conflicts {
+                    conflicts::keep(&mut tx, library, &settled.conflicts).await?;
+                }
             }
             Ok(settled)
         }
@@ -877,7 +893,9 @@ async fn run<T: Transport, A: Apply>(
         tx.commit().await?;
         steps.committed(began);
         if let Some(settled) = settled {
-            steps.conflicts.push(settled.conflicts.clone());
+            if !steps.keeps_conflicts {
+                steps.conflicts.push(settled.conflicts.clone());
+            }
             merge_applied(&mut report.applied, settled);
         }
     }
@@ -1009,8 +1027,11 @@ async fn run<T: Transport, A: Apply>(
             report.files.failed = Some(error.to_string());
         }
     }
+    // Those an earlier sync kept and did not return come first; then, where this sync keeps none,
+    // its own.
+    let (kept, through) = conflicts::pending(conn, library).await?;
     let mut conflicts = Vec::new();
-    for mut applied in std::mem::take(&mut steps.conflicts) {
+    for mut applied in kept.into_iter().chain(std::mem::take(&mut steps.conflicts)) {
         for conflict in &mut applied {
             if let Ok((gid, key)) = replica
                 .group_of(conn, &conflict.collection, conflict.gid)
@@ -1023,6 +1044,33 @@ async fn run<T: Transport, A: Apply>(
         merge_conflicts(&mut conflicts, applied);
     }
     report.applied.conflicts = conflicts;
+    if let Some(through) = through {
+        // Should this fail, the conflicts stay kept, and the next sync reports them again.
+        let (mut tx, began) = match steps.begin(conn).await {
+            Ok(begun) => begun,
+            Err(Error::ConnectionUnsound { source }) => {
+                return Err(Error::ConnectionUnsound { source });
+            }
+            Err(_) => {
+                report.held = steps.held;
+                return Ok(report);
+            }
+        };
+        match conflicts::forget(&mut tx, library, through).await {
+            Ok(()) => {
+                tx.commit().await?;
+                steps.committed(began);
+            }
+            Err(error) => {
+                let error = abandon(tx, error).await;
+                if matches!(error, Error::ConnectionUnsound { .. })
+                    || check_connection(conn).await.is_err()
+                {
+                    return Err(error);
+                }
+            }
+        }
+    }
     report.held = steps.held;
     Ok(report)
 }
@@ -1153,8 +1201,11 @@ pub(crate) struct Steps<'a, A> {
     failed: bool,
     /// How long this sync held the write lock since it last paused.
     held: Duration,
-    /// The conflicts each apply reported, in order.
+    /// The conflicts each apply reported, in order, where this sync does not keep them.
     conflicts: Vec<Vec<Conflict>>,
+    /// Each apply's conflicts are kept in its transaction until a sync returns them: [`sync`]
+    /// keeps them, while [`sync_with`] leaves them to the application's [`Apply`].
+    keeps_conflicts: bool,
     /// The unix time in seconds when the sync began.
     now: u64,
 }
@@ -1413,6 +1464,9 @@ impl Pull {
             if let Some(applied) = &applied {
                 let dropped = &applied.files.dropped;
                 files::add_candidates(&mut tx, library, dropped, steps.now).await?;
+                if steps.keeps_conflicts {
+                    conflicts::keep(&mut tx, library, &applied.conflicts).await?;
+                }
             }
             state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
             if let Some((through, envelope)) = &self.landed {
@@ -1452,7 +1506,9 @@ impl Pull {
         if let Some(applied) = applied {
             self.applied = true;
             report.received += self.held.len();
-            steps.conflicts.push(applied.conflicts.clone());
+            if !steps.keeps_conflicts {
+                steps.conflicts.push(applied.conflicts.clone());
+            }
             merge_applied(&mut report.applied, applied);
         }
         self.held.clear();
