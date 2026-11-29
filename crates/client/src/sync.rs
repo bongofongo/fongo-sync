@@ -4,7 +4,8 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use fongo_sync_protocol::api::{
-    Appended, BatchPage, Devices, ErrorCode, ReadBatches, StoredBatch, batches_path, devices_path,
+    Appended, BatchPage, Capabilities, Devices, ErrorCode, ReadBatches, StoredBatch, batches_path,
+    devices_path,
 };
 use fongo_sync_protocol::{
     BATCH_FORMAT, DecodeError, DeviceId, ENVELOPE_FORMAT, Envelope, EnvelopeError, VerifyingKey,
@@ -17,6 +18,7 @@ use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::fault::LogFault;
+use crate::files::{self, FilesReport};
 use crate::rpc::{Body, Rpc, json};
 use crate::state::{self, Digest32, Sending};
 use crate::transport::{Method, Transport};
@@ -307,6 +309,8 @@ pub struct SyncReport {
     /// How long this sync held the write lock since it last paused, counting [`Pace::held`] when
     /// it did not pause; give it as [`Pace::held`] to a sync that follows at once.
     pub held: Duration,
+    /// What the sync did about files: claims, the settled report and retirements.
+    pub files: FilesReport,
 }
 
 /// One round with the server: reads the envelopes after the stored cursor, applies what other
@@ -761,10 +765,12 @@ async fn run<T: Transport, A: Apply>(
         return Err(Error::LogFault(fault));
     }
     let caps = rpc.capabilities().await?;
+    let started = now();
     let cursor = saved.cursor;
     let limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
     let mut keys = Keys::new(credentials);
     let mut report = SyncReport::default();
+    report.files.offered = caps.blobs;
 
     let mut own: HashMap<Digest32, Vec<u64>> = HashMap::new();
     for &(seq, digest) in &saved.appended {
@@ -790,6 +796,7 @@ async fn run<T: Transport, A: Apply>(
         reach: saved.reach,
         stopped: None,
         passing: saved.passing,
+        skipped: None,
     };
     let mut steps = Steps {
         replica,
@@ -801,6 +808,7 @@ async fn run<T: Transport, A: Apply>(
         failed: false,
         held,
         conflicts: Vec::new(),
+        now: started,
     };
     let pulled = read_pages(
         &rpc,
@@ -839,6 +847,9 @@ async fn run<T: Transport, A: Apply>(
             begin_watch(&mut tx).await?;
             let settled = steps.apply.caught_up(&mut tx, replica).await?;
             end_watch(&mut tx).await?;
+            if let Some(settled) = &settled {
+                files::add_candidates(&mut tx, library, &settled.files.dropped, started).await?;
+            }
             Ok(settled)
         }
         .await;
@@ -875,7 +886,17 @@ async fn run<T: Transport, A: Apply>(
                 Some(seq) => Ok(seq),
                 None => {
                     state::check_turn(conn, library, steps.resets).await?;
-                    append(&rpc, credentials, sending.envelope.clone()).await
+                    deliver(
+                        &rpc,
+                        conn,
+                        &mut steps,
+                        credentials,
+                        &caps,
+                        &sending,
+                        false,
+                        &mut report.files,
+                    )
+                    .await
                 }
             };
             match appended {
@@ -902,6 +923,11 @@ async fn run<T: Transport, A: Apply>(
         library,
         max,
         seal_at_most,
+        blobs: caps.blobs,
+        max_ids: caps
+            .max_query_ids
+            .filter(|_| caps.blobs)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
     };
     loop {
         if hashing || replica.outbox(conn, 1).await?.changes.is_empty() {
@@ -924,10 +950,32 @@ async fn run<T: Transport, A: Apply>(
             }
         };
         state::check_turn(conn, library, steps.resets).await?;
-        let seq = append(&rpc, credentials, sending.envelope.clone()).await?;
+        let seq = deliver(
+            &rpc,
+            conn,
+            &mut steps,
+            credentials,
+            &caps,
+            &sending,
+            !caps.blobs,
+            &mut report.files,
+        )
+        .await?;
         confirm(&rpc, credentials, conn, &mut steps, &sending, seq).await?;
         report.sent += count;
         report.head = report.head.max(seq);
+    }
+    if !hashing {
+        files::settle_and_retire(
+            &rpc,
+            conn,
+            &mut steps,
+            credentials,
+            &caps,
+            now(),
+            &mut report.files,
+        )
+        .await?;
     }
     let mut conflicts = Vec::new();
     for mut applied in std::mem::take(&mut steps.conflicts) {
@@ -981,6 +1029,10 @@ struct Sealing<'a> {
     library: fongo_sync_protocol::LibraryId,
     max: Option<u64>,
     seal_at_most: u32,
+    /// The server offers files: an envelope is to be appended with its claims.
+    blobs: bool,
+    /// Most ids one claiming append may name.
+    max_ids: Option<usize>,
 }
 
 impl Sealing<'_> {
@@ -998,6 +1050,10 @@ impl Sealing<'_> {
         };
         let max = self.max;
         let mut n = fitting(&full.changes, max);
+        if let Some(max_ids) = self.max_ids {
+            let cut = files::claim_cut(self.credentials, &full.changes, &full.files, max_ids);
+            n = n.min(cut);
+        }
         let (outbox, envelope) = loop {
             if n == 0 {
                 let max = max.unwrap_or(u64::MAX);
@@ -1036,10 +1092,15 @@ impl Sealing<'_> {
             }
             n -= 1;
         };
+        let claims = files::ids_of(self.credentials, &outbox.files);
+        if !self.blobs {
+            files::add_unclaimed(conn, self.library, &claims).await?;
+        }
         let sending = Sending {
             through: outbox.through,
             envelope,
             after: Some(head),
+            claims: Some(claims),
         };
         state::record_sending(conn, self.library, &sending).await?;
         Ok(Claim::Sealed(sending, outbox.changes.len()))
@@ -1047,8 +1108,8 @@ impl Sealing<'_> {
 }
 
 /// The replica received changes are applied to, how, and the turns the sync takes at writing.
-struct Steps<'a, A> {
-    replica: &'a Replica,
+pub(crate) struct Steps<'a, A> {
+    pub(crate) replica: &'a Replica,
     library: fongo_sync_protocol::LibraryId,
     /// How many faults were resolved when this sync loaded its state.
     resets: i64,
@@ -1062,6 +1123,8 @@ struct Steps<'a, A> {
     held: Duration,
     /// The conflicts each apply reported, in order.
     conflicts: Vec<Vec<Conflict>>,
+    /// The unix time in seconds when the sync began.
+    now: u64,
 }
 
 impl<A: Apply> Steps<'_, A> {
@@ -1091,7 +1154,7 @@ impl<A: Apply> Steps<'_, A> {
     /// can leave the transaction open with nothing to end it.
     ///
     /// Fails, writing nothing, once a fault is stored or one was resolved since this sync began.
-    async fn begin<'c>(
+    pub(crate) async fn begin<'c>(
         &mut self,
         conn: &'c mut SqliteConnection,
     ) -> Result<(Transaction<'c, Sqlite>, Instant), Error> {
@@ -1109,7 +1172,7 @@ impl<A: Apply> Steps<'_, A> {
     }
 
     /// A write that began at `began` has committed.
-    fn committed(&mut self, began: Instant) {
+    pub(crate) fn committed(&mut self, began: Instant) {
         self.committed = true;
         self.held += began.elapsed();
     }
@@ -1132,6 +1195,8 @@ impl<A: Apply> Steps<'_, A> {
                 begin_watch(&mut tx).await?;
                 let collected = self.apply.collect(&mut tx, replica, rows).await?;
                 end_watch(&mut tx).await?;
+                let dropped = &collected.files.dropped;
+                files::add_candidates(&mut tx, self.library, dropped, self.now).await?;
                 Ok(collected)
             }
             .await;
@@ -1142,9 +1207,10 @@ impl<A: Apply> Steps<'_, A> {
             tx.commit().await?;
             self.committed(began);
             left = left.saturating_sub(collected.rows.max(1));
-            if !collected.touched.is_empty() {
+            if !collected.touched.is_empty() || collected.files != Default::default() {
                 let mut applied = Applied::default();
                 applied.touched = collected.touched;
+                applied.files = collected.files;
                 applied.waiting = report.applied.waiting;
                 applied.held = report.applied.held.clone();
                 merge_applied(&mut report.applied, applied);
@@ -1197,7 +1263,7 @@ async fn end_watch(conn: &mut SqliteConnection) -> Result<(), Error> {
 /// none, and sqlx would then go on counting the transaction open, so that every later one on the
 /// connection was a savepoint that never reached the file. `BEGIN` opens one when SQLite has none,
 /// and fails, changing nothing, when it has.
-async fn abandon(mut tx: Transaction<'_, Sqlite>, error: Error) -> Error {
+pub(crate) async fn abandon(mut tx: Transaction<'_, Sqlite>, error: Error) -> Error {
     let _ = sqlx::query("BEGIN").execute(&mut *tx).await;
     drop(tx);
     error
@@ -1261,6 +1327,9 @@ struct Pull {
     stopped: Option<(u64, Digest32)>,
     /// An envelope the application chose to step past.
     passing: Option<(u64, Digest32)>,
+    /// The first envelope this sync refused or stepped past, until the cursor is stored past it
+    /// with the record that the device skipped it.
+    skipped: Option<u64>,
 }
 
 impl Pull {
@@ -1306,6 +1375,13 @@ impl Pull {
             } else {
                 None
             };
+            if let Some(seq) = self.skipped.filter(|&seq| seq <= self.read) {
+                files::record_skipped(&mut tx, library, seq).await?;
+            }
+            if let Some(applied) = &applied {
+                let dropped = &applied.files.dropped;
+                files::add_candidates(&mut tx, library, dropped, steps.now).await?;
+            }
             state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
             if let Some((through, envelope)) = &self.landed {
                 replica.acknowledge(&mut tx, *through).await?;
@@ -1334,6 +1410,10 @@ impl Pull {
         steps.committed(began);
         self.landed = None;
         self.moved.clear();
+        if self.skipped.is_some_and(|seq| seq <= self.read) {
+            self.skipped = None;
+            report.files.skipped = true;
+        }
         if self.passing.is_some_and(|(seq, _)| seq <= self.read) {
             self.passing = None;
         }
@@ -1458,6 +1538,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             match opened {
                 Opened::Changes(changes) => pull.held.extend(changes),
                 Opened::Refused(refused) => {
+                    pull.skipped.get_or_insert(batch.seq);
                     report.refused_total += 1;
                     if report.refused.len() < REFUSALS_LISTED {
                         report.refused.push(refused);
@@ -1860,6 +1941,57 @@ async fn append<T: Transport, N: Fn() -> u64 + Sync>(
     Ok(appended.seq)
 }
 
+/// Appends `sending`: with its claims where the server offers files and takes that many ids at
+/// once, and otherwise, or where the server refuses the claims, plainly, once its ids are recorded
+/// to claim before the next settled report, unless `unclaimed` says they are already.
+#[allow(clippy::too_many_arguments)]
+async fn deliver<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
+    rpc: &Rpc<'_, T, N>,
+    conn: &mut SqliteConnection,
+    steps: &mut Steps<'_, A>,
+    credentials: &Credentials,
+    caps: &Capabilities,
+    sending: &Sending,
+    unclaimed: bool,
+    report: &mut FilesReport,
+) -> Result<u64, Error> {
+    let claims = match &sending.claims {
+        Some(claims) => claims.clone(),
+        None => files::envelope_claims(credentials, &sending.envelope),
+    };
+    if claims.is_empty() {
+        return append(rpc, credentials, sending.envelope.clone()).await;
+    }
+    let fits = caps
+        .max_query_ids
+        .is_none_or(|max| claims.len() <= usize::try_from(max).unwrap_or(usize::MAX));
+    if caps.blobs && fits {
+        let claiming =
+            files::append_claiming(rpc, credentials, &claims, sending.envelope.clone()).await;
+        match claiming {
+            Ok(seq) => {
+                report.claimed += claims.len();
+                return Ok(seq);
+            }
+            Err(Error::Server { code, .. }) if files::refuses_the_claims(code) => {
+                report.claims_refused = Some(code);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !unclaimed {
+        let (mut tx, began) = steps.begin(conn).await?;
+        let library = credentials.library_id();
+        if let Err(error) = files::add_unclaimed(&mut tx, library, &claims).await {
+            return Err(abandon(tx, error).await);
+        }
+        tx.commit().await?;
+        steps.committed(began);
+    }
+    report.plain += 1;
+    append(rpc, credentials, sending.envelope.clone()).await
+}
+
 /// Drops what the server confirmed from the outbox and records where the envelope landed. When it
 /// landed right after the stored cursor, nothing came between, so the cursor moves past it too.
 /// The bases of its edits are released at once when the cursor is past it, which is also the case
@@ -1998,7 +2130,10 @@ fn varint_len(mut n: usize) -> usize {
 ///   Within a key it holds one entry per entity, that entity's last, in the order those entries
 ///   came, so the entities that left a key come before the one it was left holding.
 /// - `shared` holds each node either reports, once, by node, with the earlier clock.
+/// - `files` is merged by net effect: a content dropped and then referred to again is not
+///   dropped, and one added and then dropped is not added.
 pub fn merge_applied(into: &mut Applied, from: Applied) {
+    files::merge_files(&mut into.files, from.files);
     into.accepted += from.accepted;
     into.waiting = from.waiting;
     into.held = from.held;

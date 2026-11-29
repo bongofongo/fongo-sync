@@ -1,0 +1,1028 @@
+//! Files beside the rows: claims sent with appends, the settled report and retirements, against
+//! the in-memory server's rule for deleting files.
+//!
+//! The random schedules are the test that matters. Several devices write references to a few
+//! contents, overwrite and delete them, merge records, clear deleted rows' files and change their
+//! registry, and sync through a server that fails a request, loses an answer or never answers
+//! (the sync is then dropped), that stops offering files and offers them again, refuses claims
+//! for want of room, and serves a device one envelope damaged, which it skips. Time moves on by
+//! days and the server deletes what its rule lets it. At every deletion, no file deleted may be
+//! named by the log from the deletion's `through` on, by any device's rows or outbox, outside the
+//! protocol's limits: a value a device wrote after it last reported that it has settled, and
+//! what a device that skipped an envelope shows. A device that skipped never retires again. Once
+//! the schedule goes quiet, in a schedule where no device skipped, every complete file nothing
+//! names is deleted.
+
+#[allow(dead_code)]
+mod support;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
+
+use fongo_sync_client::protocol::api::{BatchPage, ErrorCode};
+use fongo_sync_client::protocol::{
+    BlobId, ContentHash, DeviceId, Envelope, FileRef, LibraryId, LibraryKeys, SigningKey,
+    WrapSecret, open,
+};
+use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
+use fongo_sync_client::sqlite::{Collection, Registry, Replica};
+use fongo_sync_client::{
+    Credentials, Error, Method, Request, Response, SyncReport, Transport, TransportError,
+    add_device, create_library_with, join_library_with, note_files, sync,
+};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions, SqliteConnection};
+use support::Server;
+use support::blobs::DAY;
+
+const SCHEMA: &str =
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB, back BLOB)";
+
+/// The first version declares `cover` as naming files; the second adds `back`, naming files from
+/// the first version that declares it.
+fn registry(version: u8) -> Registry {
+    let mut books = Collection::minted("books", "books", "id")
+        .field("title")
+        .file("cover");
+    if version >= 2 {
+        books = books.file("back");
+    }
+    Registry::new(vec![books]).unwrap()
+}
+
+fn content(k: u64) -> FileRef {
+    FileRef::of(format!("content {k}").as_bytes())
+}
+
+fn env(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+}
+
+/// 32 bytes fixed by `seed` and `n`.
+fn keyed(seed: u64, n: u64) -> [u8; 32] {
+    let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(n));
+    std::array::from_fn(|_| rng.below(256) as u8)
+}
+
+/// Carries a device's requests to the server; once told to, damages one envelope of another
+/// device's in the next page that holds one between its first and its last, as a server or network that
+/// corrupted it would, so that the device refuses it.
+struct Wire {
+    server: Arc<Server>,
+    me: DeviceId,
+    damage: AtomicBool,
+}
+
+impl Transport for Wire {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let reading = request.method == Method::Get && request.target.contains("/batches?");
+        let mut response = self.server.send(request).await?;
+        if reading && response.status == 200 && self.damage.load(Ordering::SeqCst) {
+            let mut page = BatchPage::decode(&response.body).unwrap();
+            let last = page.batches.len().saturating_sub(1);
+            let other = page.batches[..last]
+                .iter_mut()
+                .skip(1)
+                .find(|b| Envelope::decode(&b.envelope).is_ok_and(|e| e.device != self.me));
+            if let Some(batch) = other {
+                let middle = batch.envelope.len() / 2;
+                batch.envelope[middle] ^= 0x20;
+                self.damage.store(false, Ordering::SeqCst);
+                response.body = page.encode();
+            }
+        }
+        Ok(response)
+    }
+}
+
+struct Device {
+    conn: SqliteConnection,
+    replica: Replica,
+    credentials: Credentials,
+    version: u8,
+    wire: Wire,
+    /// Contents this device wrote a reference to since it last reported that it has settled.
+    since_report: BTreeSet<ContentHash>,
+    /// The position the server last held as this device's settled report.
+    settled: u64,
+    /// Where the server's record of retirements stood when this device skipped an envelope.
+    skipped_from: Option<usize>,
+}
+
+impl Device {
+    async fn new(server: &Arc<Server>, credentials: Credentials, version: u8) -> Device {
+        let mut conn = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(SCHEMA).execute(&mut conn).await.unwrap();
+        let replica = Replica::new(registry(version));
+        replica.install(&mut conn).await.unwrap();
+        let wire = Wire {
+            server: server.clone(),
+            me: credentials.device_id(),
+            damage: AtomicBool::new(false),
+        };
+        Device {
+            conn,
+            replica,
+            credentials,
+            version,
+            wire,
+            since_report: BTreeSet::new(),
+            settled: 0,
+            skipped_from: None,
+        }
+    }
+
+    fn library(&self) -> LibraryId {
+        self.credentials.library_id()
+    }
+
+    async fn sync(&mut self, server: &Server) -> Result<SyncReport, Error> {
+        let clock = || server.time();
+        sync(
+            &mut self.conn,
+            &self.replica,
+            &self.wire,
+            &self.credentials,
+            clock,
+        )
+        .await
+    }
+
+    async fn books(&mut self) -> Vec<i64> {
+        sqlx::query_scalar("SELECT id FROM books ORDER BY id")
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap()
+    }
+
+    /// Every reference the rows show.
+    async fn shown(&mut self) -> Vec<FileRef> {
+        let rows: Vec<Pair> = sqlx::query_as("SELECT cover, back FROM books")
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        rows.into_iter()
+            .flat_map(|(a, b)| [a, b])
+            .flatten()
+            .filter_map(|b| FileRef::decode(&b).ok())
+            .collect()
+    }
+
+    /// Every reference the outbox and the envelope recorded as being sent carry.
+    async fn unsent(&mut self) -> Vec<FileRef> {
+        let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
+        let mut changes = outbox.changes;
+        let synced: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_state'",
+        )
+        .fetch_optional(&mut self.conn)
+        .await
+        .unwrap();
+        let mut recorded: Option<Vec<u8>> = None;
+        if synced.is_some() {
+            recorded = sqlx::query_scalar("SELECT sending_envelope FROM fongo_client_state")
+                .fetch_optional(&mut self.conn)
+                .await
+                .unwrap()
+                .flatten();
+        }
+        if let Some(envelope) = recorded {
+            let key = self.credentials.device().verifying_key();
+            changes.extend(
+                open(&envelope, self.credentials.library(), |_| Some(key))
+                    .unwrap()
+                    .changes,
+            );
+        }
+        changes.iter().filter_map(|c| reference(&c.value)).collect()
+    }
+
+    async fn recorded_skipped(&mut self) -> bool {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT skipped FROM fongo_client_state")
+            .fetch_optional(&mut self.conn)
+            .await
+            .unwrap()
+            .flatten()
+            .is_some()
+    }
+}
+
+/// A row's `cover` and `back`.
+type Pair = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+fn reference(value: &Value) -> Option<FileRef> {
+    match value {
+        Value::Blob(b) => FileRef::decode(b).ok(),
+        _ => None,
+    }
+}
+
+/// The changes of each envelope of the log, by position from 1; one that does not open holds none.
+fn envelopes(server: &Server, keys: &LibraryKeys) -> Vec<Vec<Change>> {
+    server.with(|s| {
+        let library = &s.libraries[&keys.id];
+        library
+            .log
+            .iter()
+            .map(|bytes| {
+                open(bytes, keys, |id| {
+                    library
+                        .devices
+                        .iter()
+                        .find(|d| !d.recovery && DeviceId::of(&d.public_key) == id)
+                        .map(|d| d.public_key)
+                })
+                .map_or(Vec::new(), |o| o.changes)
+            })
+            .collect()
+    })
+}
+
+/// The contents each prefix of the log refers to by the protocol's definition, under the
+/// registry that marks the most fields: for each position from 1, the set through it.
+fn referred_by_prefix(log: &[Vec<Change>]) -> Vec<BTreeSet<ContentHash>> {
+    let files = registry(2);
+    let mut winners: BTreeMap<(String, Gid, String), (Value, Hlc)> = BTreeMap::new();
+    let mut out = Vec::with_capacity(log.len());
+    for changes in log {
+        for c in changes {
+            if !c.clock.encodable() || !files.is_file(&c.collection, &c.field) {
+                continue;
+            }
+            let slot = (c.collection.clone(), c.gid, c.field.clone());
+            let held = winners.get(&slot).map(|(v, h)| (v, h));
+            if wins(Strategy::Lww, held, &c.value, &c.clock) {
+                winners.insert(slot, (c.value.clone(), c.clock));
+            }
+        }
+        out.push(
+            winners
+                .values()
+                .filter_map(|(v, _)| reference(v).map(|f| f.hash))
+                .collect(),
+        );
+    }
+    out
+}
+
+/// Polls `future` until it ends, or until the server holds a request it never answers; then
+/// drops it, as a crash would.
+async fn until_hung<F: Future>(server: &Server, future: F) -> Option<F::Output> {
+    let mut future = pin!(future);
+    let mut hung = pin!(server.hung());
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(out) = future.as_mut().poll(cx) {
+            return Poll::Ready(Some(out));
+        }
+        if hung.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+#[derive(Debug, Default)]
+struct Tally {
+    steps: usize,
+    syncs: usize,
+    failed: usize,
+    retired: usize,
+    deleted: usize,
+    skips: usize,
+    plain: usize,
+    claims_refused: usize,
+    /// Deletions before the schedule went quiet.
+    early: usize,
+}
+
+struct World {
+    server: Arc<Server>,
+    keys: LibraryKeys,
+    devices: Vec<Device>,
+    /// Ids of the contents, to name what was deleted.
+    names: HashMap<BlobId, ContentHash>,
+    /// Devices may be served a damaged envelope.
+    skips: bool,
+    tally: Tally,
+}
+
+impl World {
+    async fn new(seed: u64) -> World {
+        let server = Arc::new(Server::new());
+        let keys = LibraryKeys::new(
+            LibraryId(keyed(seed, 0)[..16].try_into().unwrap()),
+            keyed(seed, 1),
+        );
+        let credentials: Vec<Credentials> = [2, 4, 6]
+            .iter()
+            .map(|&n| {
+                Credentials::new(keys.clone(), SigningKey::from_bytes(&keyed(seed, n)), 0)
+                    .with_wrap_secret(WrapSecret::from_bytes(&keyed(seed, n + 1)))
+            })
+            .collect();
+        let clock = || server.time();
+        create_library_with(&*server, &credentials[0], clock)
+            .await
+            .unwrap();
+        join_library_with(&*server, &credentials[1], clock)
+            .await
+            .unwrap();
+        add_device(
+            &*server,
+            &credentials[0],
+            &credentials[2].device_offer().unwrap(),
+            clock,
+        )
+        .await
+        .unwrap();
+        let mut devices = Vec::new();
+        for (i, c) in credentials.into_iter().enumerate() {
+            devices.push(Device::new(&server, c, if i == 2 { 2 } else { 1 }).await);
+        }
+        let key = keys.file_name_key();
+        let names = (0..8)
+            .map(|k| (key.blob_id(&content(k).hash), content(k).hash))
+            .collect();
+        World {
+            server,
+            keys,
+            devices,
+            names,
+            skips: false,
+            tally: Tally::default(),
+        }
+    }
+
+    /// Completes `id` as an upload would. An uploader that no longer refers to the file keeps it
+    /// as a candidate to retire, as a file it sent and then replaced before any operation saw it
+    /// referred to was never reported dropped.
+    async fn upload(&mut self, id: BlobId) {
+        self.server.complete_directly(self.keys.id, id);
+        let hash = self.names[&id];
+        let now = self.server.time();
+        for device in &mut self.devices {
+            if !device
+                .replica
+                .refers(&mut device.conn, &[hash])
+                .await
+                .unwrap()[0]
+            {
+                let mut dropped = fongo_sync_client::sqlite::FileChanges::default();
+                dropped.dropped.push(hash);
+                let library = device.library();
+                note_files(&mut device.conn, library, &dropped, now)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    /// The files the log's changes set references to, which the devices that sent them upload,
+    /// but for one deleted that no device names: a device uploads a file again only for a
+    /// reference it holds.
+    async fn sent(&mut self) -> Vec<BlobId> {
+        let key = self.keys.file_name_key();
+        let deleted: BTreeSet<BlobId> = self
+            .server
+            .files(self.keys.id)
+            .deleted
+            .iter()
+            .map(|d| d.id)
+            .collect();
+        let mut named = BTreeSet::new();
+        for device in &mut self.devices {
+            let files = [device.shown().await, device.unsent().await].concat();
+            named.extend(files.iter().map(|f| key.blob_id(&f.hash)));
+        }
+        envelopes(&self.server, &self.keys)
+            .iter()
+            .flatten()
+            .filter_map(|c| reference(&c.value))
+            .map(|f| key.blob_id(&f.hash))
+            .filter(|id| !deleted.contains(id) || named.contains(id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    async fn write(&mut self, rng: &mut Rng, d: usize) {
+        let books = self.devices[d].books().await;
+        let field = if self.devices[d].version >= 2 && rng.one_in(3) {
+            "back"
+        } else {
+            "cover"
+        };
+        let value: Option<Vec<u8>> = match rng.below(10) {
+            0..4 => {
+                let k = rng.below(8);
+                self.devices[d].since_report.insert(content(k).hash);
+                Some(content(k).encode())
+            }
+            4..7 => {
+                let shown = self.devices[d].shown().await;
+                match shown.get(rng.below(shown.len().max(1) as u64) as usize) {
+                    Some(file) => {
+                        self.devices[d].since_report.insert(file.hash);
+                        Some(file.encode())
+                    }
+                    None => None,
+                }
+            }
+            7..9 => None,
+            _ => Some(b"not a reference".to_vec()),
+        };
+        let conn = &mut self.devices[d].conn;
+        if books.is_empty() || rng.one_in(4) {
+            sqlx::query(&format!(
+                "INSERT INTO books (title, {field}) VALUES ('Middlemarch', ?)"
+            ))
+            .bind(value)
+            .execute(conn)
+            .await
+            .unwrap();
+        } else if rng.one_in(5) {
+            let id = books[rng.below(books.len() as u64) as usize];
+            sqlx::query("DELETE FROM books WHERE id = ?")
+                .bind(id)
+                .execute(conn)
+                .await
+                .unwrap();
+        } else {
+            let id = books[rng.below(books.len() as u64) as usize];
+            sqlx::query(&format!("UPDATE books SET {field} = ? WHERE id = ?"))
+                .bind(value)
+                .bind(id)
+                .execute(conn)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Syncs a device, with a fault at a random request or none; returns whether it was clean.
+    async fn sync(&mut self, rng: &mut Rng, d: usize, faults: bool) -> bool {
+        let server = self.server.clone();
+        let fault = if faults { rng.below(8) } else { 7 };
+        let at = 1 + rng.below(10) as usize;
+        match fault {
+            0 => server.fail_at(at),
+            1 => server.lose_at(at),
+            2 => server.hang_at(at, rng.one_in(2)),
+            _ => {}
+        }
+        let retired_before = server.files(self.keys.id).retired.len();
+        let device = &mut self.devices[d];
+        let result = until_hung(&server, device.sync(&server)).await;
+        server.behave();
+        self.tally.syncs += 1;
+        let clean = match result {
+            Some(Ok(report)) => {
+                self.tally.plain += report.files.plain;
+                self.tally.claims_refused += usize::from(report.files.claims_refused.is_some());
+                true
+            }
+            Some(Err(Error::Transport(error))) => {
+                assert!(fault != 7, "a sync with no fault failed: {error}");
+                self.tally.failed += 1;
+                false
+            }
+            Some(Err(Error::Server { code, .. })) if fault != 7 => {
+                panic!("a sync failed with {code:?}")
+            }
+            Some(Err(error)) => panic!("a sync failed: {error}"),
+            None => {
+                assert!(fault != 7, "a sync with no fault hung");
+                self.tally.failed += 1;
+                fongo_sync_client::check_connection(&mut device.conn)
+                    .await
+                    .unwrap();
+                false
+            }
+        };
+        let files = server.files(self.keys.id);
+        let me = device.credentials.device_id();
+        let now = files.settled.get(&me).copied().unwrap_or(0);
+        if now > device.settled {
+            device.settled = now;
+            device.since_report.clear();
+        }
+        if device.skipped_from.is_none() && device.recorded_skipped().await {
+            device.skipped_from = Some(retired_before);
+            self.tally.skips += 1;
+        }
+        if let Some(from) = device.skipped_from {
+            let retired = files.retired[from..].iter().any(|(_, r)| r.device == me);
+            assert!(!retired, "a device that skipped an envelope retired a file");
+        }
+        clean
+    }
+
+    /// Checks every deletion the sweep makes against the log and every device.
+    async fn sweep(&mut self) {
+        let deleted = self.server.sweep(self.keys.id);
+        if deleted.is_empty() {
+            return;
+        }
+        let log = envelopes(&self.server, &self.keys);
+        let referred = referred_by_prefix(&log);
+        let excused: BTreeSet<ContentHash> = self
+            .devices
+            .iter()
+            .flat_map(|d| d.since_report.iter().copied())
+            .collect();
+        for deletion in &deleted {
+            self.tally.deleted += 1;
+            let hash = self.names[&deletion.id];
+            if excused.contains(&hash) {
+                continue;
+            }
+            let through = deletion.retirement.through;
+            for (at, set) in referred
+                .iter()
+                .enumerate()
+                .skip(through.saturating_sub(1) as usize)
+            {
+                assert!(
+                    !set.contains(&hash),
+                    "deleted {hash:?} under a retirement through {through}, which the log refers \
+                     to through {}",
+                    at + 1
+                );
+            }
+            for (i, device) in self.devices.iter_mut().enumerate() {
+                let shown = device.shown().await;
+                assert!(
+                    device.skipped_from.is_some() || !shown.iter().any(|f| f.hash == hash),
+                    "device {i} shows {hash:?}, deleted under a retirement through {through}"
+                );
+                let unsent = device.unsent().await;
+                assert!(
+                    !unsent.iter().any(|f| f.hash == hash),
+                    "device {i} holds unsent {hash:?}, deleted under a retirement through {through}"
+                );
+            }
+        }
+    }
+
+    async fn step(&mut self, rng: &mut Rng, faults: bool) {
+        self.tally.steps += 1;
+        let d = rng.below(self.devices.len() as u64) as usize;
+        match rng.below(100) {
+            0..25 => self.write(rng, d).await,
+            25..55 => {
+                self.sync(rng, d, faults).await;
+            }
+            55..63 => {
+                for d in 0..self.devices.len() {
+                    self.sync(rng, d, faults).await;
+                }
+            }
+            63..67 => {
+                let books = self.devices[d].books().await;
+                if books.len() >= 2 {
+                    let keep = books[rng.below(books.len() as u64) as usize];
+                    let fold = books[rng.below(books.len() as u64) as usize];
+                    let device = &mut self.devices[d];
+                    let declared = device
+                        .replica
+                        .declare_same(
+                            &mut device.conn,
+                            "books",
+                            &format!("[{keep}]"),
+                            &format!("[{fold}]"),
+                        )
+                        .await
+                        .unwrap();
+                    let library = device.library();
+                    note_files(
+                        &mut device.conn,
+                        library,
+                        &declared.files,
+                        self.server.time(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            67..70 => {
+                let device = &mut self.devices[d];
+                let library = device.library();
+                let mut from = None;
+                loop {
+                    let purged = device
+                        .replica
+                        .purge_step(&mut device.conn, u64::MAX / 2, from.as_ref(), 3)
+                        .await
+                        .unwrap();
+                    note_files(&mut device.conn, library, &purged.files, self.server.time())
+                        .await
+                        .unwrap();
+                    from = purged.next;
+                    if from.is_none() {
+                        break;
+                    }
+                }
+            }
+            70..76 => {
+                let sent = self.sent().await;
+                if !sent.is_empty() {
+                    let id = sent[rng.below(sent.len() as u64) as usize];
+                    self.upload(id).await;
+                }
+            }
+            76..90 => {
+                self.server.advance(DAY / 2 + rng.below(DAY));
+                self.sweep().await;
+            }
+            90..91 if faults => {
+                let on = !self.server.with(|s| s.caps.blobs);
+                self.server.set_blobs(on);
+            }
+            91..93 if faults && self.skips => {
+                self.devices[d].wire.damage.store(true, Ordering::SeqCst);
+            }
+            93..96 if self.devices[d].version == 1 => {
+                let device = &mut self.devices[d];
+                device.version = 2;
+                device.replica = Replica::new(registry(2));
+                let collected = device
+                    .replica
+                    .install_reported(&mut device.conn)
+                    .await
+                    .unwrap();
+                let library = device.library();
+                note_files(
+                    &mut device.conn,
+                    library,
+                    &collected.files,
+                    self.server.time(),
+                )
+                .await
+                .unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    /// No faults from here on: every file the log names is complete, every device writes once more so that the
+    /// log grows past any floor, and every device syncs every day until well past the wait. Then
+    /// every complete file that no device that never skipped refers to, and no device claims, is
+    /// deleted, where some device never skipped.
+    async fn quiet(&mut self, rng: &mut Rng) {
+        self.server.behave();
+        self.server.set_blobs(true);
+        self.server.with(|s| s.max_records = None);
+        for device in &self.devices {
+            device.wire.damage.store(false, Ordering::SeqCst);
+        }
+        for id in self.sent().await {
+            self.upload(id).await;
+        }
+        for d in 0..self.devices.len() {
+            sqlx::query("INSERT INTO books (title) VALUES ('Persuasion')")
+                .execute(&mut self.devices[d].conn)
+                .await
+                .unwrap();
+        }
+        let wait = self.server.with(|s| s.caps.blob_wait_days.unwrap_or(7)) as u64;
+        for day in 0..wait + 4 {
+            // A claim at the head voids every retirement through it, so the log grows each day.
+            let d = day as usize % self.devices.len();
+            sqlx::query("UPDATE books SET title = 'Emma' WHERE id = (SELECT max(id) FROM books)")
+                .execute(&mut self.devices[d].conn)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                for d in 0..self.devices.len() {
+                    assert!(self.sync(rng, d, false).await, "a quiet sync failed");
+                }
+            }
+            self.server.advance(DAY);
+            self.sweep().await;
+        }
+        // Only the devices whose state a content passed through record it as a candidate: where
+        // all of them skipped an envelope, nothing retires it.
+        if self.devices.iter().any(|d| d.skipped_from.is_some()) {
+            return;
+        }
+        let complete: Vec<BlobId> = self
+            .server
+            .files(self.keys.id)
+            .complete
+            .into_iter()
+            .collect();
+        let mut expected = Vec::new();
+        for id in complete {
+            let hash = self.names[&id];
+            let mut named = false;
+            for device in &mut self.devices {
+                if device.skipped_from.is_none() {
+                    named |= device
+                        .replica
+                        .refers(&mut device.conn, &[hash])
+                        .await
+                        .unwrap()[0];
+                }
+                let claim = device
+                    .replica
+                    .files_to_claim(&mut device.conn)
+                    .await
+                    .unwrap();
+                named |= claim.iter().any(|f| f.hash == hash);
+            }
+            if !named {
+                expected.push(hash);
+            }
+        }
+        if !expected.is_empty() {
+            let mut why = Vec::new();
+            for hash in &expected {
+                for device in &mut self.devices {
+                    let rows: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
+                        "SELECT sent_at, sent_through FROM fongo_client_retiring WHERE hash = ?",
+                    )
+                    .bind(&hash.0[..])
+                    .fetch_all(&mut device.conn)
+                    .await
+                    .unwrap();
+                    let state: (Option<i64>, i64, i64) = sqlx::query_as(
+                        "SELECT skipped, settled_sent, cursor FROM fongo_client_state",
+                    )
+                    .fetch_one(&mut device.conn)
+                    .await
+                    .unwrap();
+                    why.push(format!("{hash:?}: candidate {rows:?}, state {state:?}"));
+                }
+                let id = self.keys.file_name_key().blob_id(hash);
+                let files = self.server.files(self.keys.id);
+                why.push(format!(
+                    "server: claimed at {}, floor {}, kept {:?}, settled {:?}, head {}, now {}",
+                    files.claimed_at(&id),
+                    files.floor,
+                    files.retirements.get(&id),
+                    files.settled.values().collect::<Vec<_>>(),
+                    self.server.log(self.keys.id).len(),
+                    self.server.time(),
+                ));
+            }
+            panic!(
+                "complete files nothing names were never deleted:\n{}",
+                why.join("\n")
+            );
+        }
+    }
+}
+
+/// `FONGO_FILES_CASES` seeds from `FONGO_FILES_SEED` (8 from 1 by default), each of
+/// `FONGO_FILES_STEPS` random steps (300 by default) and a quiet end.
+#[tokio::test]
+async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_names_is() {
+    let first = env("FONGO_FILES_SEED", 1);
+    let steps = env("FONGO_FILES_STEPS", 300);
+    let mut total = Tally::default();
+    for seed in first..first + env("FONGO_FILES_CASES", 8) {
+        let mut rng = Rng::new(seed);
+        let mut world = World::new(seed).await;
+        world.server.with(|s| {
+            s.caps.blobs = true;
+            s.caps.max_query_ids = Some(1 + (seed % 3) as u32);
+            s.caps.blob_wait_days = Some(1 + (seed % 2) as u32);
+            s.caps.max_page_batches = Some(1 + (seed % 4) as u32);
+            s.store_again = seed % 5 == 0;
+            if seed % 3 == 0 {
+                s.max_records = Some(6);
+            }
+        });
+        world.skips = seed % 3 == 2;
+        for _ in 0..steps {
+            world.step(&mut rng, true).await;
+        }
+        world.tally.early = world.tally.deleted;
+        world.quiet(&mut rng).await;
+        let tally = &world.tally;
+        println!("seed {seed}: {tally:?}");
+        total.steps += tally.steps;
+        total.syncs += tally.syncs;
+        total.failed += tally.failed;
+        total.deleted += tally.deleted;
+        total.skips += tally.skips;
+        total.plain += tally.plain;
+        total.claims_refused += tally.claims_refused;
+        total.retired += world.server.files(world.keys.id).retired.len();
+        total.early += tally.early;
+    }
+    println!("all: {total:?}");
+    assert!(total.deleted > 0, "the schedules deleted nothing");
+}
+
+impl Device {
+    async fn run(&mut self, sql: &str, value: Option<FileRef>) {
+        sqlx::query(sql)
+            .bind(value.map(|f| f.encode()))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+    }
+
+    async fn cursor(&mut self) -> u64 {
+        let library = self.library();
+        fongo_sync_client::cursor(&mut self.conn, library)
+            .await
+            .unwrap()
+    }
+}
+
+/// A library of three devices on a server that offers files and takes `max_ids` ids per list.
+async fn library(max_ids: Option<u32>) -> World {
+    let world = World::new(100).await;
+    world.server.with(|s| {
+        s.caps.blobs = true;
+        s.caps.max_query_ids = max_ids;
+        s.caps.blob_wait_days = Some(1);
+    });
+    world
+}
+
+/// Each envelope that sets references to files is appended with their ids, claimed at its
+/// position, and no envelope names more ids than the server takes in one list.
+#[tokio::test]
+async fn each_envelope_claims_the_files_it_sets_and_is_cut_at_the_servers_limit() {
+    let mut w = library(Some(2)).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    for k in 0..5 {
+        a.run(
+            "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+            Some(content(k)),
+        )
+        .await;
+    }
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.files.claimed, report.files.plain), (5, 0));
+    assert_eq!(
+        server.count(
+            Method::Post,
+            &format!("/v1/libraries/{}/batches/claiming", w.keys.id.to_hex())
+        ),
+        3
+    );
+    let files = server.files(w.keys.id);
+    let key = w.keys.file_name_key();
+    for (seq, changes) in envelopes(&server, &w.keys).iter().enumerate() {
+        let ids: BTreeSet<BlobId> = changes
+            .iter()
+            .filter_map(|c| reference(&c.value))
+            .map(|f| key.blob_id(&f.hash))
+            .collect();
+        assert!(ids.len() <= 2);
+        for id in ids {
+            assert_eq!(files.claims[&id].0, seq as u64 + 1);
+        }
+    }
+}
+
+/// An envelope appended without its claims, because the server did not offer files or had no
+/// room for them, keeps its rows moving; its ids are claimed before the device next reports
+/// that it has settled, and no report comes while that claim is refused.
+#[tokio::test]
+async fn files_appended_without_their_claims_are_claimed_before_the_next_settled_report() {
+    let mut w = library(None).await;
+    let server = w.server.clone();
+    let id = |k| w.keys.file_name_key().blob_id(&content(k).hash);
+    let (one, two) = (id(1), id(2));
+    server.set_blobs(false);
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(content(1)),
+    )
+    .await;
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.files.plain, report.files.settled), (1, None));
+    server.set_blobs(true);
+    server.with(|s| s.max_records = Some(0));
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)",
+        Some(content(2)),
+    )
+    .await;
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.claims_refused, Some(ErrorCode::LibraryFull));
+    assert_eq!(report.files.plain, 1);
+    assert_eq!(report.files.refused, Some(ErrorCode::LibraryFull));
+    assert_eq!(report.files.settled, None);
+    assert_eq!(server.log(w.keys.id).len(), 2, "the rows were appended");
+    server.with(|s| s.max_records = None);
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.settled, Some(2));
+    let files = server.files(w.keys.id);
+    assert_eq!((files.claims[&one].0, files.claims[&two].0), (2, 2));
+}
+
+/// A device retires a content only through the last envelope its state includes, never while an
+/// envelope of its own is unanswered or lies in the log past its cursor, and never again once it
+/// has skipped an envelope.
+#[tokio::test]
+async fn a_device_retires_only_through_its_cursor_and_never_once_it_skipped() {
+    let mut w = library(None).await;
+    let server = w.server.clone();
+    let key = w.keys.file_name_key();
+    let (one, two) = (key.blob_id(&content(1).hash), key.blob_id(&content(2).hash));
+    let other = w.devices[1].credentials.device().clone();
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(content(1)),
+    )
+    .await;
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)",
+        Some(content(2)),
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    server.complete_directly(w.keys.id, one);
+    server.complete_directly(w.keys.id, two);
+
+    // Unanswered, the append may have landed anywhere: nothing is retired.
+    a.run(
+        "UPDATE books SET cover = NULL WHERE title = 'Middlemarch'",
+        None,
+    )
+    .await;
+    server.lose_if(|r| r.target.ends_with("/batches/claiming") || r.target.ends_with("/batches"));
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+    assert!(server.files(w.keys.id).retired.is_empty());
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.retired, 1);
+    let cursor = a.cursor().await;
+    let retired = server.files(w.keys.id).retired;
+    assert_eq!((retired[0].0, retired[0].1.through), (one, cursor));
+
+    // A later version's envelope stops the pull; this device's own append lands past it.
+    let newer = support::seal_as(
+        fongo_sync_client::protocol::ENVELOPE_FORMAT + 1,
+        &fongo_sync_client::protocol::encode_batch(&[]),
+        &w.keys,
+        0,
+        &other,
+        [7; 24],
+    );
+    server.inject(w.keys.id, newer);
+    a.run(
+        "UPDATE books SET cover = NULL WHERE title = 'Persuasion'",
+        None,
+    )
+    .await;
+    let report = a.sync(&server).await.unwrap();
+    let stop = report
+        .newer
+        .expect("the pull stops at the later version's envelope");
+    assert_eq!((report.files.retired, report.files.skipped), (0, false));
+    server.advance(2 * DAY);
+    assert_eq!(a.sync(&server).await.unwrap().files.retired, 0);
+
+    // Stepping past it skips it: the device never retires again.
+    let library = a.library();
+    fongo_sync_client::step_past(&mut a.conn, library, stop.seq, stop.digest)
+        .await
+        .unwrap();
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.files.skipped);
+    server.advance(2 * DAY);
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.files.retired, report.files.skipped), (0, true));
+    assert_eq!(server.files(w.keys.id).retired.len(), 1);
+}

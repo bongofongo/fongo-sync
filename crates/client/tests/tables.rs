@@ -1,6 +1,7 @@
-//! The client's own tables: layouts 1, which recorded no layout, and 2 are upgraded in place; a
+//! The client's own tables: layouts 1, which recorded no layout, 2 and 3 are upgraded in place; a
 //! build of layout 1 fails on later tables, and one of layout 2 refuses them by their recorded
-//! layout; and this build refuses a later layout.
+//! layout; this build refuses a later layout; and a device whose tables were upgraded counts as
+//! having skipped an envelope.
 
 #[allow(dead_code)]
 mod support;
@@ -98,7 +99,7 @@ async fn tables_of_layout_one_are_upgraded_in_place_and_a_build_of_it_then_fails
     assert_eq!(
         a.lines("SELECT CAST(layout AS TEXT) FROM fongo_client_meta")
             .await,
-        ["3"]
+        ["4"]
     );
     // The recorded envelope was found in the log, not sent again.
     assert_eq!(server.log(id).len(), 3);
@@ -123,13 +124,13 @@ async fn tables_of_a_later_layout_are_refused_before_reaching_the_server() {
     let server = Server::new();
     let [mut a, _b] = pair(&server).await;
     a.sync(&server).await.unwrap();
-    a.run("UPDATE fongo_client_meta SET layout = 4").await;
+    a.run("UPDATE fongo_client_meta SET layout = 5").await;
     let asked = server.count(Method::Get, CAPABILITIES_PATH);
     let refused = a.sync(&server).await;
     assert!(
         matches!(
             refused,
-            Err(Error::NewerClientTables { found: 4, known: 3 })
+            Err(Error::NewerClientTables { found: 5, known: 4 })
         ),
         "{refused:?}"
     );
@@ -176,6 +177,8 @@ async fn as_layout_two(peer: &mut Peer) {
         "DROP TABLE fongo_client_state".to_string(),
         "DROP TABLE fongo_client_appended".to_string(),
         "DROP TABLE fongo_client_passed".to_string(),
+        "DROP TABLE fongo_client_unclaimed".to_string(),
+        "DROP TABLE fongo_client_retiring".to_string(),
     ]
     .into_iter()
     .chain(LAYOUT_TWO.map(String::from))
@@ -189,6 +192,46 @@ async fn as_layout_two(peer: &mut Peer) {
     ]) {
         peer.run(&sql).await;
     }
+}
+
+/// Puts the client's tables back to layout 3, as a build of that layout would have left them.
+async fn as_layout_three(peer: &mut Peer) {
+    for sql in [
+        "ALTER TABLE fongo_client_state DROP COLUMN sending_claims",
+        "ALTER TABLE fongo_client_state DROP COLUMN skipped",
+        "ALTER TABLE fongo_client_state DROP COLUMN settled_sent",
+        "ALTER TABLE fongo_client_state DROP COLUMN blobs_seen",
+        "DROP TABLE fongo_client_unclaimed",
+        "DROP TABLE fongo_client_retiring",
+        "UPDATE fongo_client_meta SET layout = 3",
+    ] {
+        peer.run(sql).await;
+    }
+}
+
+async fn skipped_of(peer: &mut Peer) -> Vec<String> {
+    peer.lines("SELECT coalesce(CAST(skipped AS TEXT), 'never') FROM fongo_client_state")
+        .await
+}
+
+#[tokio::test]
+async fn tables_of_layout_three_are_upgraded_in_place_and_count_as_having_skipped() {
+    let server = Server::new();
+    server.with(|s| s.caps.blobs = true);
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(skipped_of(&mut a).await, ["never"]);
+    as_layout_three(&mut a).await;
+    assert_eq!(layout_of(&mut a).await, ["3"]);
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(layout_of(&mut a).await, ["4"]);
+    assert_eq!(skipped_of(&mut a).await, ["0"]);
+    assert!(report.files.skipped, "{report:?}");
+    // The device that never upgraded did not skip.
+    assert!(!b.sync(&server).await.unwrap().files.skipped);
 }
 
 async fn layout_of(peer: &mut Peer) -> Vec<String> {
@@ -236,7 +279,7 @@ async fn tables_of_layout_two_are_upgraded_in_place_and_hash_the_log_read_so_far
     assert_eq!(columns.join(", "), STATE_TWO);
 
     a.sync(&server).await.unwrap();
-    assert_eq!(layout_of(&mut a).await, ["3"]);
+    assert_eq!(layout_of(&mut a).await, ["4"]);
     // The recorded envelope was found in the log, not sent again.
     assert_eq!(server.log(id).len(), 4);
     assert_eq!(a.cursor().await, 4);
@@ -245,7 +288,7 @@ async fn tables_of_layout_two_are_upgraded_in_place_and_hash_the_log_read_so_far
     assert_eq!(ours.seq, 4);
     assert_eq!(ours, fingerprint(&mut b.conn, id).await.unwrap());
     // A build of layout 2 reads the recorded layout first and refuses any but its own.
-    assert_eq!(layout_of(&mut a).await, ["3"]);
+    assert_eq!(layout_of(&mut a).await, ["4"]);
     assert_converged(&mut [a, b]).await;
 }
 
@@ -312,7 +355,7 @@ fn connections_upgrading_at_once_all_succeed() {
             });
             runtime().block_on(async {
                 let mut a = Peer::open(&path, made).await;
-                assert_eq!(layout_of(&mut a).await, ["3"]);
+                assert_eq!(layout_of(&mut a).await, ["4"]);
             });
         }
     }
@@ -352,7 +395,7 @@ async fn a_build_of_layout_two_refuses_upgraded_tables() {
     as_layout_two(&mut a).await;
     assert_eq!(as_layout_two_reads_it(&mut a.conn).await, Ok(()));
     a.sync(&server).await.unwrap();
-    assert_eq!(as_layout_two_reads_it(&mut a.conn).await, Err((3, 2)));
+    assert_eq!(as_layout_two_reads_it(&mut a.conn).await, Err((4, 2)));
 }
 
 fn chain(library: [u8; 16], log: &[Vec<u8>]) -> [u8; 32] {
