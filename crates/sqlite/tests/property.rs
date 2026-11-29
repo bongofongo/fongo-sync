@@ -1653,10 +1653,15 @@ async fn resent_shows_the_same(
         .iter()
         .any(|c| c.name == "series");
     let target = from.upgraded || older;
-    if older {
+    // The upgrade writes changes of its own, such as values it adopts into a field the older
+    // registry lacked; every receiver is given them with what was resent.
+    let outbox = if older {
         from.replica = Replica::new(registry(true));
         from.replica.install(&mut from.conn).await.unwrap();
-    }
+        from.replica.outbox(&mut from.conn, u32::MAX).await.unwrap()
+    } else {
+        outbox
+    };
     let want = shown(&mut from.conn, &from.replica).await;
     let registry_of = |upgraded| Replica::new(registry(upgraded));
     let no_shared = |applied: &fongo_sync_sqlite::Applied, who: &str| {
@@ -3262,5 +3267,14 @@ fn a_replica_rebuilt_from_a_resend_shows_the_rating_the_sender_shows() {
         (2, AddMark(1, 1)),
         (3, SetTagNote(4, 0)),
     ];
+    run_resending(8532624974645185712, 0, 0, &script).unwrap();
+}
+
+/// A replica of the older version rates a book, a field its registry lacks: its upgrade, made
+/// after it resends, adopts the rating and sends it itself, as what it resent before cannot.
+#[test]
+fn an_older_replica_resends_a_book_it_rated_before_its_registry_had_ratings() {
+    use Op::*;
+    let script = vec![(1, AddBook(2, 1, 1)), (1, SetRating(5, 2))];
     run_resending(8532624974645185712, 0, 0, &script).unwrap();
 }
