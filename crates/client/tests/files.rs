@@ -1470,3 +1470,36 @@ async fn a_claim_waits_for_the_plain_append_it_covers() {
         server.files(id).claimed_at(&y)
     );
 }
+
+/// Files appended without their claims are still claimed after the device uninstalls and joins
+/// again on the same key, before it settles.
+#[tokio::test]
+async fn files_appended_without_their_claims_outlive_an_uninstall() {
+    let mut w = library(None, 1009).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = w.keys.file_name_key().blob_id(&content(3).hash);
+    server.set_blobs(false);
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(3)),
+    )
+    .await;
+    assert_eq!(a.sync(&server).await.unwrap().files.plain, 1);
+    let at = server.log(id).len() as u64;
+    a.replica.uninstall(&mut a.conn).await.unwrap();
+    sqlx::query("DELETE FROM books")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    a.replica.install(&mut a.conn).await.unwrap();
+    server.set_blobs(true);
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.settled, Some(at));
+    let claimed = server.files(id).claims.get(&y).map(|c| c.0);
+    assert!(
+        claimed >= Some(at),
+        "Y, appended plainly at {at}, was claimed at {claimed:?}"
+    );
+}

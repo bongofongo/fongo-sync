@@ -39,6 +39,8 @@
 //!   `uninstall` refuses ([`Error::NotInstalled`]). An install that finds no kernel tables
 //!   first removes the client's own `fongo_client_` tables, which alone do not count as the
 //!   kernel's and describe a state that is gone; `uninstall` removes them with the kernel's.
+//!   Neither removes `fongo_client_unclaimed` while it holds a row: it lists files the device
+//!   appended without claiming them, which it must still claim whatever state it goes on with.
 //! - While capture is suspended (a suspend is recorded, or a collection that was installed
 //!   lacks a trigger on its table; see [`Replica::resume`]), `install`, `install_step`,
 //!   `collect`, `collect_step`, `apply`, `purge_step` and `uncollected_rows` refuse
