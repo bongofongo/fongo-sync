@@ -3610,3 +3610,28 @@ fn a_baseline_resume_sends_an_edit_captured_before_it() {
         run(seed, &script).unwrap();
     }
 }
+
+/// A copied database, a field kept as one copy's own and two writes of a book's cover: taking
+/// everything in, no replica reports dropped a file it still refers to.
+#[test]
+fn a_copy_and_two_covers_drop_only_files_no_longer_referred_to() {
+    use Op::*;
+    let script = vec![
+        (0, AddShelf(0)),
+        (0, AddShelf(0)),
+        (0, AddShelf(0)),
+        (4, AddShelf(0)),
+        (4, Sync),
+        (1, AddShelf(0)),
+        (1, AddBook(0, 0, 0)),
+        (1, Sync),
+        (2, Deliver(2882088239095575907, false, false)),
+        (2, SetCover(0, 1)),
+        (0, AddShelf(0)),
+        (2, Pinned(0, 0)),
+        (3, Sync),
+        (1, SetCover(0, 2)),
+        (3, Copy(2, 0)),
+    ];
+    run(12009312642255426968, &script).unwrap();
+}

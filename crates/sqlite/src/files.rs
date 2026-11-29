@@ -319,14 +319,16 @@ impl Replica {
         Ok(())
     }
 
-    /// Notes, before its fact is kept, a file a change brings to a field naming files.
+    /// Notes, before its fact is kept, a file a change brings to any field: what referred to it
+    /// is read before the first fact of the operation that names it, in whatever field, is kept.
     pub(crate) fn saw_brought(&self, cx: &mut Ctx, change: &Change) -> Result<()> {
         let Some(watch) = &cx.files else {
             return Ok(());
         };
-        let (Some(file), true) = (file_of(&change.value), watch.names_files(change)) else {
+        let Some(file) = file_of(&change.value) else {
             return Ok(());
         };
+        let named = watch.names_files(change);
         if !watch.seen.contains_key(&file.hash) {
             let fields = watch.fields.iter().map(|(c, f)| (c.as_str(), f.as_str()));
             let declared = declared_holds(cx.db, fields, &file.hash)?;
@@ -342,7 +344,7 @@ impl Replica {
                 watch.seen.insert(file.hash, seen);
             }
         }
-        if let Some(seen) = cx.files.as_mut().and_then(|w| w.seen.get_mut(&file.hash)) {
+        if named && let Some(seen) = cx.files.as_mut().and_then(|w| w.seen.get_mut(&file.hash)) {
             seen.met.insert(file.encode());
         }
         Ok(())
