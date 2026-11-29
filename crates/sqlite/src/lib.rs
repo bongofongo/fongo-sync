@@ -78,8 +78,9 @@
 //! device. A server names a file by its content hash alone, so every answer is about a
 //! [`ContentHash`]: a content is referred to while any value held names it, at any size.
 //!
-//! - [`Outbox::files`]: the files an outgoing batch sets, the ids to claim with it, by the
-//!   fields the database recorded as naming files under any registry it was installed under.
+//! - [`Outbox::files`]: the files an outgoing batch sets, the ids to claim with it: every
+//!   reference in any field but those the database recorded as naming no file, so a field or
+//!   collection this registry does not declare is claimed as one naming files would be.
 //! - [`Replica::refers`] and [`Replica::files`]: the contents the state may refer to, counted
 //!   beyond the protocol's definition for data the registry cannot interpret, so that a replica
 //!   of an older registry never reports as unreferred a content a later one's field names. A
@@ -111,9 +112,11 @@
 //!
 //! - a field marked as naming files is marked so in every version of the application that
 //!   writes it, merged by clock, never part of a key, and never unmarked. A replica that does
-//!   not know the field keeps only its winner by clock. An install refuses what it can tell
-//!   breaks this, a field that a registry it was installed under declared otherwise
-//!   ([`Error::FileKind`]).
+//!   not know the field keeps only its winner by clock. Every operation that reads the registry
+//!   (an install, resume, suspend, collect, apply, resend, purge or declaration) refuses what it can tell breaks
+//!   this, a field that a registry the database was installed under declared otherwise
+//!   ([`Error::FileKind`]). An application installs its registry each time it opens the
+//!   database, so that what the database records is the registry it uses.
 //! - a device retires a file only with a `through` at or before which it has merged every
 //!   envelope: one that skipped, refused or stepped past an envelope at or below `through`
 //!   holds none of its changes, and cannot know whether they refer to the file. Nor may it

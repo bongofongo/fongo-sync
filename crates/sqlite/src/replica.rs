@@ -77,16 +77,22 @@ pub struct Collected {
 
 /// Local changes waiting to be sent, oldest first.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Outbox {
     pub changes: Vec<Change>,
     /// Pass to [`Replica::acknowledge`] once `changes` are safely delivered.
     pub through: i64,
     /// The files `changes` set references to, the ids to claim with them: each value that is a
-    /// [`FileRef`](fongo_sync_protocol::FileRef) of a change to a field that any registry this
-    /// database was installed under declared as naming files, once, in the order of the changes.
-    /// It is read from what the database recorded, not from this replica's registry, so a batch
-    /// collected under a registry that marked a field claims its files whatever registry hands
-    /// it out.
+    /// [`FileRef`](fongo_sync_protocol::FileRef), once, in the order of the changes, of any
+    /// field but those a registry this database was installed under declared as naming no
+    /// file. Computed from `changes` and what the database recorded, not from this replica's
+    /// registry, so a field this registry does not declare, or a collection it lacks, is claimed
+    /// as a field naming files would be: claiming more only keeps a file longer.
+    ///
+    /// It is the set to claim, not a list of files to upload: a device can claim a file it never
+    /// held, one a field or collection this registry does not declare names, or one a value
+    /// that only looks like a reference names in a field not recorded as plain. Each id claimed
+    /// counts toward the server's limit on ids per request.
     pub files: Vec<fongo_sync_protocol::FileRef>,
 }
 
@@ -415,17 +421,41 @@ pub(crate) fn files_ever_declared(db: &Db) -> Result<BTreeSet<(String, String)>>
     Ok(out)
 }
 
-/// The files that `changes` set references to in the fields of `named`, once each, in the order
-/// the changes give them.
+/// Every field, as (collection, field), that a registry this database was installed under
+/// declared as a field naming no file.
+fn recorded_plain(db: &Db) -> Result<BTreeSet<(String, String)>> {
+    let mut collections = BTreeSet::new();
+    for (from, to) in [("plain:", "plain;"), ("fields:", "fields;")] {
+        for r in db.query(
+            "SELECT key FROM fongo_meta WHERE key >= ?1 AND key < ?2",
+            &[Value::Text(from.into()), Value::Text(to.into())],
+        )? {
+            if let Some(c) = as_text(&r[0])?.strip_prefix(from) {
+                collections.insert(c.to_string());
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for c in collections {
+        let (_, plain) = declared_before(db, &c)?;
+        out.extend(plain.into_iter().map(|f| (c.clone(), f)));
+    }
+    Ok(out)
+}
+
+/// The files that `changes` set references to, once each, in the order the changes give them:
+/// every value that is a reference, of any field the database did not record as naming no file.
+/// A field no registry this database was installed under declared, and every field of a
+/// collection none declared, may name files under some registry, so its references are claimed.
 fn files_set(
-    named: &BTreeSet<(String, String)>,
+    plain: &BTreeSet<(String, String)>,
     changes: &[Change],
 ) -> Vec<fongo_sync_protocol::FileRef> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for change in changes {
         if let Some(file) = crate::registry::file_of(&change.value)
-            && named.contains(&(change.collection.clone(), change.field.clone()))
+            && !plain.contains(&(change.collection.clone(), change.field.clone()))
             && seen.insert(file.encode())
         {
             out.push(file);
@@ -1699,6 +1729,7 @@ impl Replica {
                     other if other.current()? => return Ok(FileChanges::default()),
                     _ => {}
                 }
+                self.kinds_kept(db)?;
                 let mut files = FileChanges::default();
                 if adopt::recorded(db)? {
                     let mut cx = Ctx::begin(db)?;
@@ -1772,6 +1803,7 @@ impl Replica {
         if kernel.state.current()? || !self.lost(&kernel).is_empty() {
             return Err(Error::Suspended);
         }
+        self.kinds_kept(db)?;
         Ok(kernel.state)
     }
 
@@ -2126,7 +2158,7 @@ impl Replica {
                     &[Value::Int(i64::from(limit))],
                 )?;
                 let mut outbox = Outbox::default();
-                let named = files_ever_declared(db)?;
+                let plain = recorded_plain(db)?;
                 for r in rows {
                     outbox.through = as_int(&r[0])?;
                     outbox.changes.push(Change {
@@ -2137,7 +2169,7 @@ impl Replica {
                         clock: as_clock(&r[6])?,
                     });
                 }
-                outbox.files = files_set(&named, &outbox.changes);
+                outbox.files = files_set(&plain, &outbox.changes);
                 Ok(outbox)
             })
         })

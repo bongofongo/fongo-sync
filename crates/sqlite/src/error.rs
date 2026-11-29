@@ -17,8 +17,9 @@ pub enum Error {
     /// was installed under declared it as a field that names none, or the reverse
     /// (`names_files` says which the registry asks for). A version that wrote references to a
     /// plain field sent them with no claim on their files, so a field never becomes one that
-    /// names files, nor stops being one: use a new field. `install`, `install_step` and `resume`
-    /// refuse before changing anything; see [`crate::Collection::file`] for what is recorded.
+    /// names files, nor stops being one: use a new field. Every operation that reads the registry,
+    /// `install`, `install_step`, `resume`, `suspend`, `collect`, `collect_step`, `apply`,
+    /// `resend`, `purge_step` and `declare_same` among them, refuses before changing anything; see [`crate::Collection::file`] for what is recorded.
     #[error(
         "`{collection}.{field}` was declared otherwise by a registry this database was installed under; a field never becomes or stops being one that names files, so use a new field"
     )]

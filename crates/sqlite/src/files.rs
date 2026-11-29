@@ -34,6 +34,12 @@ pub struct FileChanges {
     /// it: files to consider retiring. Every such content that a field declared as naming files
     /// or a row held back named before the operation is reported; one that only data this
     /// registry cannot interpret, or a field kept as this replica's own, named may not be.
+    ///
+    /// A candidate, never a decision: a device retires one only from a settled state
+    /// ([`Replica::settling`] reports nothing pending), with `through` such that it has merged
+    /// every envelope at or before it and nothing past it, and after asking
+    /// [`Replica::refers`] again. A content listed here may still be shown by a row written and
+    /// not yet collected, or by a row found at a first install and not yet adopted.
     pub dropped: Vec<ContentHash>,
     /// Values the operation collected into a field naming files that are neither a reference
     /// nor NULL, as (collection, key, field), in that order: data, sent and shown as any value

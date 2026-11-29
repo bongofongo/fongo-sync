@@ -52,10 +52,10 @@ reference may own its row, which then goes with its target. A collection can als
 - columns it fills when inserting a row, and tables outside the registry whose rows follow a
   merged row.
 - fields that name files (`Collection::file`), holding a `FileRef` from `fongo-sync-protocol` or
-  NULL. They merge as plain fields merged by clock. A collect refuses a write of the
-  application's of anything else, until the row is corrected or removed; values adopted from
-  rows already there, and values from elsewhere, are kept whatever they are and name a file only
-  if they are references. See [Files](#files).
+  NULL. They merge as plain fields merged by clock. Anything else in such a field, written by
+  the application, adopted from rows already there or from elsewhere, is data: collected, sent
+  and shown as any value is, naming no file, and reported by the operation that collects it so
+  that the application can repair it. See [Files](#files).
 
 A set of fields that change together should hold only fields a person edits as one decision. A
 write to any field of a set records the whole set at one clock, so a field the application writes
@@ -300,9 +300,14 @@ to it is a reference to the file, whatever the row's liveness or group. A server
 its content hash alone, so every answer is about a content hash: a content is referred to while
 any value held names it, at any size.
 
-- `Registry::files_set` gives the files the changes of one outgoing batch set, the ids to claim
-  with it; it is a function of the registry and the changes, so a batch sealed or sent again
-  claims the same.
+- `Outbox::files` gives the files the changes of one outgoing batch set, the ids to claim with
+  it: every reference in any field but those the database recorded as naming no file, so a
+  field or collection the replica's registry does not declare is claimed too. It is a function
+  of the changes and what the database recorded, so a batch sealed or sent again claims the
+  same. It is the set to claim, not a list of files to upload: a device can claim a file it
+  never held, named in a field or collection its registry does not declare or by a value that
+  only looks like a reference, and each id claimed counts toward the server's limit on ids per
+  request.
 - `Replica::refers` says whether the replica's state may refer to each of a list of contents,
   and `Replica::files` lists every reference held in pages, each marked as named by a field this
   registry declares or only by data it cannot interpret; one content held at two sizes is
@@ -311,22 +316,31 @@ any value held names it, at any size.
   its winner by clock, and changes to a collection it lacks are held whole. So a replica whose
   registry predates a field marked as naming files never reports a content that field refers
   to as unreferred, as long as every field ever marked as naming files is marked so, merged by
-  clock and outside any key in every version that writes it; an install or resume refuses a
-  registry that marks a field a registry the database was installed under declared otherwise,
-  or the reverse, since a plain field's references were sent with no claim on their files.
+  clock and outside any key in every version that writes it. Every operation that reads the
+  registry, an install, resume, suspend, collect, apply, resend, purge or declaration, refuses
+  one that marks a field a registry the database was installed under declared otherwise, or
+  the reverse, since a plain field's references were sent with no claim on their files. An
+  application installs its registry each time it opens the database, so that what the database
+  records is what it uses.
   Rows held back and fields kept as this replica's own on resuming count too. A listing is not a snapshot: writes between its
   pages can keep it from naming a file referred to throughout, so it serves to show files and
   find candidates, never to decide that one may be retired; that is `refers`, asked while
-  `nothing_pending` holds.
+  nothing is pending.
 - `Replica::files_to_claim` names the files rows held back and fields kept as this replica's
-  own show, which a device claims before it reports that it has settled.
+  own show, which a device claims before it reports that it has settled; `Replica::settling`
+  reads them with whether anything is pending from one state, and nothing that writes may run
+  between that read and the report.
 - `Applied::files`, and `Collected::files` of a step or of `collect_reported`,
   `install_reported` and `resume_reported`, say which files the operation made the state refer
-  to (to fetch) and which contents nothing refers to any more (to consider retiring).
+  to (to fetch) and which contents nothing refers to any more: candidates to retire, under the
+  rule below, never a decision. Each also lists the values it collected into a file field that
+  are not references.
 - `Replica::nothing_pending` says whether the state is exactly what the replica has merged, with
-  nothing of its own pending; a device retires only while it holds, with `through` the last
-  envelope it merged. A device that skipped, refused or stepped past an envelope at or below
-  `through` holds none of its changes and must not retire with it.
+  nothing of its own pending. A device retires only while it holds, and only with a `through`
+  such that it has merged every envelope at or before it and nothing past it: never while an
+  envelope of its own lies past one it has not merged, and never with a `through` at or above
+  an envelope it skipped, refused or stepped past. The replica does not know where envelopes
+  landed; the device that sends them does.
 - Deleting a row does not clear its file fields, which would change what is sent and merged: a
   deleted row refers to its file until the field is written. `Replica::purge_step` clears, in
   bounded steps, the file fields of minted entities deleted before a time the application

@@ -1,4 +1,4 @@
-//! Fields that name files: what a replica refuses to collect into one, which files the changes it
+//! Fields that name files: what a replica collects from one and claims, which files the changes it
 //! holds refer to, by the protocol's definition and conservatively beyond it for data its
 //! registry cannot interpret, what each apply, collect and purge does to that set, and the
 //! clearing of deleted rows' files.
@@ -413,7 +413,7 @@ async fn an_older_registry_counts_what_it_cannot_interpret() {
     }
 }
 
-/// A row held back shows the file it held: it refers to it, `held_files` names it, and once
+/// A row held back shows the file it held: it refers to it, `files_to_claim` names it, and once
 /// the row is written the file drops out.
 #[tokio::test]
 async fn a_row_held_back_refers_to_the_file_it_shows() {
@@ -2141,4 +2141,102 @@ async fn a_row_held_back_refers_to_its_file_under_a_registry_that_leaves_the_fie
             .unwrap()
             .contains(&file(1))
     );
+}
+
+/// A device whose registry never declared `notes.scan`, or lacks notes altogether, resends what it
+/// keeps: the batch carries the reference in `scan` and claims it.
+#[tokio::test]
+async fn a_resend_by_an_older_registry_claims_the_files_it_resends() {
+    let world = World::new(40);
+    let newer = Replica::new(registry(2));
+    let mut a = database(&world, 0, &newer).await;
+    for (n, version) in [(1u64, 1u8), (2, 0)] {
+        let older = Replica::new(registry(version));
+        let mut b = database(&world, n, &older).await;
+        run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+        with_file(
+            &mut a,
+            "INSERT INTO notes (book_id, body, scan) VALUES (1, 'x', ?1)",
+            file(7),
+        )
+        .await;
+        newer.collect(&mut a).await.unwrap();
+        let batch = sent(&newer, &mut a).await;
+        older.apply(&mut b, &batch).await.unwrap();
+        sent(&older, &mut b).await;
+        assert!(refers(&older, &mut b, file(7)).await);
+        older.resend(&mut b).await.unwrap();
+        let (out, claimed) = sent_claiming(&older, &mut b).await;
+        assert!(
+            out.iter()
+                .any(|c| c.field == "scan" && c.value == Value::Blob(file(7).encode())),
+            "version {version}"
+        );
+        assert!(claimed.contains(&file(7)), "version {version}: {claimed:?}");
+        run(&mut a, "DELETE FROM books").await;
+        newer.collect(&mut a).await.unwrap();
+        sent(&newer, &mut a).await;
+    }
+}
+
+/// A replica whose registry marks a field the database never recorded collects without
+/// installing first: what it collects is claimed.
+#[tokio::test]
+async fn a_collect_under_an_uninstalled_registry_claims_what_it_collects() {
+    let world = World::new(41);
+    let mut c = world.connect(0).await;
+    run(
+        &mut c,
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB)",
+    )
+    .await;
+    cover(None).install(&mut c).await.unwrap();
+    let marking = cover(Some(true));
+    with_file(
+        &mut c,
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    marking.collect(&mut c).await.unwrap();
+    let (out, claimed) = sent_claiming(&marking, &mut c).await;
+    assert!(out.iter().any(|ch| ch.field == "cover"), "{out:?}");
+    assert_eq!(claimed, vec![file(1)]);
+}
+
+/// A registry that marks as naming files a field the database recorded as plain, or the reverse,
+/// is refused by every operation that reads it, not only by an install, and changes nothing.
+#[tokio::test]
+async fn every_operation_refuses_a_registry_the_database_recorded_otherwise() {
+    for (installed, used) in [(Some(false), Some(true)), (Some(true), Some(false))] {
+        let world = World::new(42);
+        let mut c = world.connect(0).await;
+        run(
+            &mut c,
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB)",
+        )
+        .await;
+        cover(installed).install(&mut c).await.unwrap();
+        with_file(
+            &mut c,
+            "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+            file(1),
+        )
+        .await;
+        let other = cover(used);
+        let names_files = used == Some(true);
+        let before = dump(&mut c).await;
+        refused(other.collect(&mut c).await, names_files);
+        refused(other.collect_reported(&mut c).await, names_files);
+        refused(other.collect_step(&mut c, 10).await, names_files);
+        refused(other.apply(&mut c, &[]).await, names_files);
+        refused(other.resend(&mut c).await, names_files);
+        refused(
+            other.purge_step(&mut c, u64::MAX, None, 10).await,
+            names_files,
+        );
+        refused(other.suspend(&mut c).await, names_files);
+        refused(other.suspend_reported(&mut c).await, names_files);
+        assert_eq!(dump(&mut c).await, before);
+    }
 }
