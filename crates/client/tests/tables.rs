@@ -913,3 +913,223 @@ async fn the_cursor_reported_inside_a_gap_is_where_this_build_has_read() {
     assert!(!fongo_sync_client::worth_syncing(&head, a.cursor().await));
     assert_eq!(fingerprint(&mut a.conn, id).await.unwrap().seq, 4);
 }
+
+/// The tables as a build of layout 3 makes them, and its record of their layout.
+const LAYOUT_THREE: [&str; 5] = [
+    "CREATE TABLE IF NOT EXISTS fongo_client_meta (layout INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS fongo_client_state (
+    library BLOB PRIMARY KEY,
+    cursor INTEGER NOT NULL DEFAULT 0,
+    sending_through INTEGER,
+    sending_envelope BLOB,
+    sending_after INTEGER,
+    stopped_seq INTEGER,
+    stopped_digest BLOB,
+    passing_seq INTEGER,
+    passing_digest BLOB,
+    anchor BLOB,
+    anchor_seq INTEGER,
+    chain_seq INTEGER NOT NULL DEFAULT 0,
+    chain BLOB,
+    fault_kind INTEGER,
+    fault_seq INTEGER,
+    fault_other INTEGER,
+    resets INTEGER NOT NULL DEFAULT 0,
+    tracked_from INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS fongo_client_appended (
+    library BLOB NOT NULL,
+    seq INTEGER NOT NULL,
+    through INTEGER NOT NULL,
+    digest BLOB,
+    PRIMARY KEY (library, seq))",
+    "CREATE TABLE IF NOT EXISTS fongo_client_passed (
+    library BLOB NOT NULL,
+    seq INTEGER NOT NULL,
+    digest BLOB,
+    PRIMARY KEY (library, seq))",
+    "INSERT INTO fongo_client_meta (layout) VALUES (3)",
+];
+
+/// The columns of `fongo_client_state` that layout 3 has.
+const STATE_THREE: &str = "library, cursor, sending_through, sending_envelope, sending_after, \
+                           stopped_seq, stopped_digest, passing_seq, passing_digest, anchor, \
+                           anchor_seq, chain_seq, chain, fault_kind, fault_seq, fault_other, \
+                           resets, tracked_from";
+
+/// Rewrites the client's rows into tables made by layout 3's own statements, as a build of that
+/// layout would have written them.
+async fn written_by_layout_three(peer: &mut Peer) {
+    for sql in [
+        "CREATE TEMP TABLE old_state AS SELECT * FROM fongo_client_state".to_string(),
+        "CREATE TEMP TABLE old_appended AS SELECT * FROM fongo_client_appended".to_string(),
+        "CREATE TEMP TABLE old_passed AS SELECT * FROM fongo_client_passed".to_string(),
+    ]
+    .into_iter()
+    .chain(
+        [
+            "meta",
+            "state",
+            "appended",
+            "passed",
+            "unclaimed",
+            "retiring",
+        ]
+        .map(|t| format!("DROP TABLE fongo_client_{t}")),
+    )
+    .chain(LAYOUT_THREE.map(String::from))
+    .chain([
+        format!("INSERT INTO fongo_client_state SELECT {STATE_THREE} FROM temp.old_state"),
+        "INSERT INTO fongo_client_appended SELECT library, seq, through, digest
+         FROM temp.old_appended"
+            .to_string(),
+        "INSERT INTO fongo_client_passed SELECT library, seq, digest FROM temp.old_passed"
+            .to_string(),
+        "DROP TABLE temp.old_state".to_string(),
+        "DROP TABLE temp.old_appended".to_string(),
+        "DROP TABLE temp.old_passed".to_string(),
+    ]) {
+        peer.run(&sql).await;
+    }
+}
+
+/// Every row of the tables layout 3 has, as text.
+async fn rows_of_layout_three(peer: &mut Peer) -> Vec<String> {
+    let mut out = peer
+        .lines(&format!(
+            "SELECT quote({}) FROM fongo_client_state",
+            STATE_THREE.replace(", ", ") || ' ' || quote(")
+        ))
+        .await;
+    out.extend(
+        peer.lines(
+            "SELECT 'appended ' || seq || ' ' || through || ' ' || quote(digest)
+               FROM fongo_client_appended ORDER BY seq",
+        )
+        .await,
+    );
+    out.extend(
+        peer.lines(
+            "SELECT 'passed ' || seq || ' ' || quote(digest) FROM fongo_client_passed ORDER BY seq",
+        )
+        .await,
+    );
+    out
+}
+
+/// A later version's envelope, signed by `device`.
+fn newer_envelope(peer: &Peer, device: &fongo_sync_client::protocol::SigningKey) -> Vec<u8> {
+    support::seal_as(
+        fongo_sync_client::protocol::ENVELOPE_FORMAT + 1,
+        &fongo_sync_client::protocol::encode_batch(&[]),
+        peer.credentials.library(),
+        0,
+        device,
+        [9; 24],
+    )
+}
+
+#[tokio::test]
+async fn tables_written_by_layout_three_keep_every_row_through_the_upgrade() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let id = a.credentials.library_id();
+    for key in ["b1", "b2"] {
+        b.run(&format!("INSERT INTO settings VALUES ('{key}', 'x')"))
+            .await;
+        b.sync(&server).await.unwrap();
+    }
+    // An append read past leaves a passed position; one landing past a stopped pull, a landing.
+    a.run("INSERT INTO settings VALUES ('a1', 'x')").await;
+    a.sync(&server).await.unwrap();
+    server.inject(id, newer_envelope(&b, b.credentials.device()));
+    a.run("INSERT INTO settings VALUES ('a2', 'x')").await;
+    let stop = a.sync(&server).await.unwrap().newer.unwrap();
+    // An append whose answer is lost leaves its envelope recorded.
+    a.run("INSERT INTO settings VALUES ('a3', 'x')").await;
+    let mut once = true;
+    server.lose_if(move |r| r.method == Method::Post && std::mem::take(&mut once));
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+    fongo_sync_client::step_past(&mut a.conn, id, stop.seq, stop.digest)
+        .await
+        .unwrap();
+
+    written_by_layout_three(&mut a).await;
+    let before = rows_of_layout_three(&mut a).await;
+    for line in ["appended ", "passed "] {
+        assert!(before.iter().any(|r| r.starts_with(line)), "{before:#?}");
+    }
+    for column in [
+        "sending_envelope",
+        "stopped_seq",
+        "passing_seq",
+        "anchor",
+        "chain",
+    ] {
+        let set: Vec<String> = a
+            .lines(&format!(
+                "SELECT CAST({column} IS NOT NULL AS TEXT) FROM fongo_client_state"
+            ))
+            .await;
+        assert_eq!(set, ["1"], "{column} is filled");
+    }
+
+    // A failure part-way through the upgrade leaves layout 3 as it was.
+    a.run(
+        "CREATE TEMP TRIGGER crash BEFORE UPDATE ON fongo_client_state
+         BEGIN SELECT RAISE(ABORT, 'crash'); END",
+    )
+    .await;
+    assert!(matches!(a.sync(&server).await, Err(Error::Database(_))));
+    a.run("DROP TRIGGER temp.crash").await;
+    assert_eq!(layout_of(&mut a).await, ["3"]);
+    assert_eq!(rows_of_layout_three(&mut a).await, before);
+
+    // Upgraded without a sync, every row is kept, and the device counts as having skipped.
+    let mut dropped = fongo_sync_client::sqlite::FileChanges::default();
+    dropped
+        .dropped
+        .push(fongo_sync_client::protocol::ContentHash([1; 32]));
+    fongo_sync_client::note_files(&mut a.conn, id, &dropped, now())
+        .await
+        .unwrap();
+    assert_eq!(layout_of(&mut a).await, ["4"]);
+    assert_eq!(rows_of_layout_three(&mut a).await, before);
+    assert_eq!(skipped_of(&mut a).await, ["0"]);
+    assert_eq!(
+        a.lines("SELECT CAST(count(*) AS TEXT) FROM fongo_client_retiring")
+            .await,
+        ["0"]
+    );
+
+    // A sync goes on: it steps past the envelope, finds its recorded envelope in the log and
+    // sends nothing twice.
+    let length = server.log(id).len();
+    a.sync(&server).await.unwrap();
+    assert_eq!(server.log(id).len(), length);
+    assert_eq!(a.cursor().await, length as u64);
+    let stop = b.sync(&server).await.unwrap().newer.unwrap();
+    fongo_sync_client::step_past(&mut b.conn, id, stop.seq, stop.digest)
+        .await
+        .unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(skipped_of(&mut a).await, ["0"]);
+    assert_converged(&mut [a, b]).await;
+}
+
+#[tokio::test]
+async fn a_fault_stored_by_layout_three_is_kept_through_the_upgrade() {
+    let server = Server::new();
+    let [mut a, _b] = pair(&server).await;
+    a.run("INSERT INTO settings VALUES ('a1', 'x')").await;
+    a.sync(&server).await.unwrap();
+    written_by_layout_three(&mut a).await;
+    a.run("UPDATE fongo_client_state SET fault_kind = 2, fault_seq = 1")
+        .await;
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::LogFault(LogFault::Rewritten { seq: 1 }))
+    ));
+    assert_eq!(layout_of(&mut a).await, ["4"]);
+    assert_eq!(skipped_of(&mut a).await, ["0"]);
+}
