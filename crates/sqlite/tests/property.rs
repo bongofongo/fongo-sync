@@ -1,6 +1,6 @@
 //! Replicas that use every feature at once, some holding rows before the kernel is installed,
-//! exchange changes in any order, part by part and more than once, and change their registry
-//! midway, agree with the reference model after every step and show exactly its view once
+//! exchange changes in any order, part by part and more than once, declare two rows one by hand,
+//! and change their registry midway, agree with the reference model after every step and show exactly its view once
 //! everything is exchanged. Each replica collects whole or in bounded steps of a size its world
 //! picks, with the application writing between some steps; every other time it collects in steps
 //! with no writes between, a copy of its database made at the start collects whole, and the two
@@ -15,7 +15,9 @@ mod support;
 use std::collections::BTreeSet;
 
 use fongo_sync_sqlite::core::{Change, Gid};
-use fongo_sync_sqlite::{COLLECT_ROWS, Collection, LocalDefault, Made, Registry, Replica, Resume};
+use fongo_sync_sqlite::{
+    COLLECT_ROWS, Collection, Error, LocalDefault, Made, Registry, Replica, Resume,
+};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use sqlx::SqliteConnection;
@@ -430,6 +432,82 @@ impl Peer {
         self.midway().await
     }
 
+    /// Declares two rows of a minted collection one record. A refusal must leave everything as
+    /// it was, what the application wrote since the last collect still to be collected.
+    async fn declare(&mut self, which: usize, n: usize, m: usize) -> Result<(), String> {
+        let collection = ["shelves", "authors", "books", "notes", "series"][which % 5];
+        let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM {collection} ORDER BY 1"))
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        if ids.len() < 2 {
+            return Ok(());
+        }
+        let keep = ids[n % ids.len()];
+        let others: Vec<i64> = ids.into_iter().filter(|id| *id != keep).collect();
+        let fold = others[m % others.len()];
+        // Every other draw clears the folded row's identity first, so that more of them merge.
+        let identity = match collection {
+            "shelves" => Some("name"),
+            "books" => Some("isbn"),
+            "series" => Some("code"),
+            _ => None,
+        };
+        if let Some(column) = identity.filter(|_| m % 2 == 1) {
+            self.run(&format!(
+                "UPDATE {collection} SET {column} = NULL WHERE id = {fold}"
+            ))
+            .await;
+        }
+        let unwritten = self.writes.clone();
+        self.writes
+            .before(&mut self.conn, &self.replica, &self.taken)
+            .await;
+        let before = (
+            self.state().await,
+            self.holding().await,
+            self.replica
+                .inspect(&mut self.conn)
+                .await
+                .unwrap()
+                .uncollected,
+        );
+        let declared = self
+            .replica
+            .declare_same(
+                &mut self.conn,
+                collection,
+                &format!("[{keep}]"),
+                &format!("[{fold}]"),
+            )
+            .await;
+        match declared {
+            Ok(declared) => {
+                self.writes.touched(&declared.touched);
+                self.writes.after(&mut self.conn, &self.replica).await;
+            }
+            Err(Error::Refused(why)) => {
+                self.writes = unwritten;
+                let after = (
+                    self.state().await,
+                    self.holding().await,
+                    self.replica
+                        .inspect(&mut self.conn)
+                        .await
+                        .unwrap()
+                        .uncollected,
+                );
+                if after != before {
+                    return Err(format!(
+                        "declaring {collection} {keep} and {fold} refused ({why}) and changed what the replica holds"
+                    ));
+                }
+            }
+            Err(e) => return Err(format!("declaring {collection} {keep} and {fold}: {e}")),
+        }
+        self.midway().await
+    }
+
     async fn push(&mut self, hub: &mut Vec<Change>) -> Result<(), String> {
         self.writes
             .before(&mut self.conn, &self.replica, &self.taken)
@@ -712,6 +790,9 @@ enum Op {
     AddSeries(u8, u8),
     SetSeriesCode(usize, u8),
     AddVolume(usize, u8),
+    /// Declares the `.1`th row of the `.0`th minted collection and the `.2`th of the others one
+    /// record.
+    Declare(usize, usize, usize),
     /// A write with the triggers suspended, sent on resuming.
     Suspended(usize, u8),
     Upgrade,
@@ -768,6 +849,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         3 => (0u8..2, v.clone()).prop_map(|(a, b)| Op::AddSeries(a, b)),
         2 => (n.clone(), 0u8..2).prop_map(|(a, b)| Op::SetSeriesCode(a, b)),
         2 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::AddVolume(a, b)),
+        3 => (0usize..5, n.clone(), n.clone()).prop_map(|(a, b, c)| Op::Declare(a, b, c)),
         1 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::Suspended(a, b)),
         1 => Just(Op::Upgrade),
         4 => Just(Op::Sync),
@@ -822,6 +904,7 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
             return peer.deliver(hub, |_| true, false, false).await;
         }
         Op::Push => return peer.push(hub).await,
+        Op::Declare(which, n, m) => return peer.declare(which, n, m).await,
         Op::Deliver(seed, reverse, twice) => {
             return peer
                 .deliver(hub, |i| !mix(seed, i).is_multiple_of(3), reverse, twice)
@@ -2886,4 +2969,282 @@ fn a_note_on_a_book_found_to_be_one_names_its_group_in_steps() {
 #[test]
 fn rows_a_first_install_in_steps_adopts_after_it_are_its_adoptions() {
     run_found(8319302663633078794, &[]).unwrap();
+}
+
+/// Found on `main` as well: once everything is exchanged, a book shows a finish date without
+/// being done, a set written together shown apart. No declaration takes part.
+#[test]
+#[ignore = "fails on main too: a set written together shows apart after this script"]
+fn a_book_shows_its_status_apart_from_its_finish_date_at_seed_263561128484309() {
+    use Op::*;
+    let script = vec![
+        (2, AddBook(2, 2, 1)),
+        (1, DeleteShelf(2)),
+        (0, SetStatus(5, 3)),
+        (1, SetSetting(0, 0)),
+        (0, AddBook(1, 2, 3)),
+        (2, Log(1, false)),
+        (2, SetRating(4, 1)),
+        (1, MoveBookDeleteShelf(5, 5)),
+        (4, SetRating(0, 0)),
+        (2, AddTag(2, 1)),
+        (2, SetSeriesCode(3, 1)),
+        (1, SetSetting(1, 0)),
+        (1, SetSeriesCode(3, 1)),
+        (2, SetTitle(4, 2)),
+        (3, SetTagNote(3, 1)),
+        (2, AddVolume(3, 0)),
+        (2, AddVolume(0, 0)),
+        (0, DeleteBook(5)),
+        (1, AddMark(3, 0)),
+        (3, AddBook(0, 2, 0)),
+        (2, AddMark(2, 0)),
+        (3, Deliver(3163993000291588261, true, false)),
+        (2, SetIsbn(3, 0)),
+        (1, SetStatus(0, 2)),
+        (0, Push),
+        (4, AddShelf(2)),
+        (3, SetNote(4, 0)),
+        (0, AddSeries(1, 2)),
+        (4, SetNote(4, 0)),
+        (0, AddBook(1, 1, 0)),
+        (2, SetTagNote(2, 1)),
+        (1, AddShelf(0)),
+        (4, AddVolume(4, 1)),
+        (3, AddNote(4, 1)),
+        (3, AddCover(4)),
+        (0, SetTitle(1, 1)),
+        (2, Deliver(13562993401052007814, true, true)),
+        (1, AddBook(3, 1, 1)),
+        (4, SetTagNote(3, 0)),
+        (1, AddBook(5, 1, 1)),
+        (2, SetSeriesCode(2, 1)),
+        (4, MoveNoteDeleteShelf(4, 1)),
+        (2, SetAuthor(2, 2)),
+        (3, Deliver(18071474413124780618, false, true)),
+        (3, Sync),
+        (4, MoveMarkDeleteBook(0, 5)),
+        (0, AddNote(5, 2)),
+        (3, AddBook(5, 1, 3)),
+        (3, Sync),
+        (3, Deliver(14341860455265138749, true, true)),
+        (2, AddMark(0, 2)),
+        (4, AddVolume(3, 0)),
+    ];
+    run_found(263561128484309, &script).unwrap();
+}
+
+/// A declaration is refused, and the application then clears a value it wrote before it: what
+/// it wrote is still its own to collect, and the value cleared is owed nothing.
+#[test]
+fn a_value_written_before_a_refused_declaration_and_then_cleared() {
+    use Op::*;
+    let script = vec![
+        (0, AddShelf(0)),
+        (0, AddBook(0, 0, 0)),
+        (0, AddBook(0, 0, 1)),
+        (0, Declare(2, 0, 0)),
+        (0, SetIsbn(1, 3)),
+        (0, Push),
+    ];
+    run(0, &script).unwrap();
+}
+
+/// Found with declarations drawn four times as often: a replica given only what another resends
+/// holds back other rows than the sender.
+#[test]
+#[ignore = "fails: a replica rebuilt from a resend holds back other rows than the sender"]
+fn a_replica_rebuilt_from_a_resend_holds_back_what_the_sender_holds_back() {
+    use Op::*;
+    let script = vec![
+        (4, Log(2, false)),
+        (3, AddShelf(0)),
+        (0, AddVolume(5, 1)),
+        (3, Upgrade),
+        (4, Declare(4, 3, 5)),
+        (2, Log(3, true)),
+        (1, Declare(0, 4, 0)),
+        (4, AddAuthor(2)),
+        (3, SetFavourite(4, 2)),
+        (4, SetSeriesCode(1, 0)),
+        (4, SetTagNote(3, 1)),
+        (1, AddAuthor(0)),
+        (4, Deliver(6291829925013468779, true, false)),
+        (3, AddBook(4, 1, 2)),
+        (2, AddShelf(0)),
+        (1, AddTag(3, 0)),
+        (3, Declare(4, 4, 3)),
+        (4, MoveBookDeleteShelf(3, 2)),
+        (1, SetTagNote(3, 0)),
+        (2, Declare(0, 1, 2)),
+        (0, SetAuthor(4, 5)),
+        (1, SetSeriesCode(0, 0)),
+        (2, SetIsbn(3, 2)),
+        (3, AddBook(1, 1, 3)),
+        (1, AddShelf(0)),
+        (2, AddMark(4, 0)),
+        (1, DeleteBook(4)),
+        (2, DeleteSetting(1)),
+        (1, Log(4, true)),
+        (2, SetIsbn(4, 1)),
+        (2, AddNote(4, 2)),
+        (0, SetStatus(2, 2)),
+        (0, SetIsbn(4, 3)),
+        (4, Deliver(7151907552733146077, true, false)),
+        (3, Deliver(4733378602745516183, false, true)),
+        (0, SetIsbn(4, 3)),
+        (1, DeleteBook(1)),
+        (1, SetFavourite(0, 4)),
+        (0, AddAuthor(1)),
+        (4, Log(0, false)),
+        (0, AddBook(2, 1, 0)),
+        (1, SetTitle(4, 2)),
+        (3, SetStatus(0, 2)),
+        (4, Declare(0, 0, 0)),
+        (4, Declare(2, 1, 2)),
+        (0, Sync),
+        (2, DeleteNote(1)),
+        (2, AddTag(3, 0)),
+        (4, SetNote(4, 1)),
+        (2, SetNote(4, 0)),
+        (0, Deliver(15321710951784482354, false, false)),
+        (3, Log(4, true)),
+        (4, RenameShelf(2, 1)),
+        (2, SetFavourite(5, 1)),
+        (0, MoveMarkDeleteBook(0, 2)),
+        (4, AddNote(5, 1)),
+        (0, Declare(2, 3, 0)),
+        (3, Deliver(11662388834666297287, false, false)),
+        (0, AddTag(4, 0)),
+        (0, Declare(4, 4, 0)),
+        (3, Declare(3, 4, 3)),
+        (2, Declare(1, 3, 1)),
+        (0, Sync),
+        (3, Log(1, true)),
+        (0, DeleteNote(3)),
+        (1, SetSeriesCode(1, 0)),
+        (2, SetSeriesCode(5, 1)),
+        (2, AddSeries(0, 0)),
+        (1, SetExtra(5, 0)),
+        (2, Upgrade),
+        (2, SetFavourite(3, 1)),
+        (1, MoveNoteDeleteShelf(0, 0)),
+        (3, SetSeriesCode(3, 1)),
+        (2, Declare(1, 3, 4)),
+        (4, AddBook(1, 0, 0)),
+        (0, Declare(1, 4, 2)),
+        (1, AddNote(2, 0)),
+        (0, SetTagNote(1, 1)),
+        (3, AddMark(0, 2)),
+        (2, AddMark(4, 1)),
+        (2, AddSeries(1, 2)),
+        (3, SetSetting(1, 2)),
+        (1, Declare(0, 2, 5)),
+        (4, Deliver(3718867300513873530, true, true)),
+        (3, DeleteTag(4)),
+        (3, DeleteMark(4)),
+        (3, Upgrade),
+        (3, Push),
+        (1, DeleteShelf(3)),
+        (1, Declare(0, 2, 0)),
+        (2, SetTitle(3, 2)),
+        (1, Declare(2, 1, 0)),
+        (3, DeleteAuthor(3)),
+        (1, AddSeries(0, 0)),
+        (3, SetIsbn(5, 0)),
+        (0, SetStatus(2, 3)),
+        (3, Upgrade),
+        (0, Declare(3, 3, 2)),
+        (4, SetIsbn(0, 0)),
+        (0, AddBook(0, 0, 3)),
+        (4, AddBook(1, 1, 2)),
+        (0, AddMark(4, 2)),
+        (3, SetAuthor(0, 0)),
+        (4, SetTitle(3, 2)),
+        (0, AddTag(5, 1)),
+        (0, Log(2, false)),
+        (4, Sync),
+        (2, Upgrade),
+        (2, Declare(4, 3, 4)),
+        (4, AddShelf(0)),
+        (2, Log(0, true)),
+        (3, SetSetting(1, 2)),
+        (0, Upgrade),
+        (2, SetNote(4, 1)),
+        (0, SetNote(0, 0)),
+        (4, SetStatus(5, 0)),
+        (1, Declare(3, 0, 1)),
+        (1, SetRating(5, 1)),
+        (1, SetSeriesCode(3, 1)),
+        (2, SetTitle(5, 2)),
+        (2, DeleteMark(1)),
+        (3, SetTitle(5, 1)),
+        (0, AddMark(5, 0)),
+        (1, Deliver(6160497210038618644, true, true)),
+        (4, DeleteBook(0)),
+    ];
+    run_resending(3009233078926608, 3, 1, &script).unwrap();
+}
+
+/// Found on `main` as well, with no declaration: a replica given only what another resends shows
+/// a book without the rating the sender shows.
+#[test]
+#[ignore = "fails on main too: a replica rebuilt from a resend shows a book without its rating"]
+fn a_replica_rebuilt_from_a_resend_shows_the_rating_the_sender_shows() {
+    use Op::*;
+    let script = vec![
+        (2, SetIsbn(5, 0)),
+        (2, SetRating(1, 0)),
+        (3, SetNote(1, 2)),
+        (4, SetSetting(0, 1)),
+        (4, AddMark(4, 1)),
+        (4, MoveNoteDeleteBook(4, 5)),
+        (0, SetRating(4, 0)),
+        (3, AddBook(5, 1, 0)),
+        (0, Suspended(3, 2)),
+        (0, AddCover(2)),
+        (3, AddBook(5, 0, 3)),
+        (2, AddNote(3, 0)),
+        (1, AddBook(2, 1, 1)),
+        (1, Sync),
+        (0, SetTagNote(0, 0)),
+        (0, SetSeriesCode(1, 1)),
+        (4, Deliver(16934854894665809758, true, true)),
+        (2, AddMark(1, 0)),
+        (3, AddAuthor(2)),
+        (3, AddBook(1, 0, 0)),
+        (1, SetRating(5, 2)),
+        (4, AddTag(0, 1)),
+        (1, AddNote(1, 0)),
+        (1, AddTag(5, 0)),
+        (0, DeleteTag(0)),
+        (1, MoveMarkDeleteBook(0, 1)),
+        (2, Deliver(1558216450918597214, false, true)),
+        (3, SetExtra(2, 2)),
+        (1, AddTag(1, 0)),
+        (1, SetFavourite(5, 4)),
+        (0, Sync),
+        (2, SetIsbn(1, 0)),
+        (4, SetNote(5, 1)),
+        (4, DeleteMark(3)),
+        (3, SetTitle(1, 2)),
+        (1, Log(0, true)),
+        (3, AddBook(0, 0, 0)),
+        (0, AddAuthor(2)),
+        (1, Log(1, false)),
+        (2, Deliver(9939109916908260963, true, false)),
+        (2, AddBook(3, 2, 0)),
+        (4, SetNote(1, 0)),
+        (4, AddNote(4, 1)),
+        (0, SetTitle(4, 1)),
+        (3, SetNote(3, 0)),
+        (3, MoveNoteDeleteShelf(1, 3)),
+        (1, AddVolume(5, 2)),
+        (1, AddMark(3, 1)),
+        (3, SetTitle(5, 2)),
+        (1, Push),
+        (2, AddMark(1, 1)),
+        (3, SetTagNote(4, 0)),
+    ];
+    run_resending(8532624974645185712, 0, 0, &script).unwrap();
 }
