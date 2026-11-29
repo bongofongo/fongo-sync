@@ -762,6 +762,11 @@ impl Replica {
         let Some(key) = rows.slots[i].key.clone() else {
             return Ok(true);
         };
+        // A row a merge gives up that holds a write back for its size waits, as one another table
+        // holds does, until the write fits and is collected onto its entity.
+        if rows.slots[i].doomed && cx.held_for_size(&c.name, &key) {
+            return Ok(false);
+        }
         let kept = row_for
             .get(&(idx, rows.slots[i].report))
             .and_then(|&k| rows.slots[k].key.clone())

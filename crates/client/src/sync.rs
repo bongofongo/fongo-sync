@@ -283,9 +283,10 @@ pub struct SyncReport {
     /// key come before the one it was left holding. `shared` lists each node some apply found
     /// two databases writing as, such as a database restored from a backup and the one that
     /// went on without it. `too_large` lists the rows held back whole because a change to them
-    /// seals to an envelope longer than the server accepts (see
-    /// [`Replica::with_max_envelope`]): everything else was sent, and such a row is sent whole
-    /// once the application shortens the value.
+    /// seals to an envelope longer than the server accepts, which the sync records in the
+    /// database as it begins ([`Replica::record_max_envelope`]) for every collect there, the
+    /// application's own included: everything else was sent, and such a row is sent whole once
+    /// the application shortens the value.
     pub applied: Applied,
     /// The first refusals, at most 100.
     pub refused: Vec<Refused>,
@@ -556,12 +557,7 @@ pub async fn sync<T: Transport>(
 /// Implement it with `async fn`; the futures must be `Send`.
 pub trait Apply: Send {
     /// Applies a batch of received changes and returns what that did, which is merged into
-    /// [`SyncReport::applied`]. By default, `replica.apply(conn, changes)`. The `replica` given
-    /// here and to [`Apply::collect`] and [`Apply::caught_up`] is the sync's, with the server's
-    /// limit on envelopes set by [`Replica::with_max_envelope`] where it is lower than the one
-    /// the replica had; an implementation applies and collects with it, not with a replica of
-    /// its own, or a row too large to send is put in the outbox, where nothing after it can be
-    /// sent. An implementation
+    /// [`SyncReport::applied`]. By default, `replica.apply(conn, changes)`. An implementation
     /// passes `changes` to [`Replica::apply`] once, may apply again with no changes, and returns
     /// those applies combined with [`merge_applied`].
     ///
@@ -838,19 +834,6 @@ async fn run<T: Transport, A: Apply>(
     }
     let caps = rpc.capabilities().await?;
     let started = now();
-    // Every collect holds back whole a row with a change no envelope the server takes can carry;
-    // a limit below any envelope fails as `MaxBatchTooSmall` when sealing instead.
-    let limited;
-    let replica = match caps.max_batch_bytes {
-        Some(max)
-            if replica.max_envelope().is_none_or(|set| set > max)
-                && max >= envelope_len(SMALLEST_BATCH) as u64 =>
-        {
-            limited = replica.clone().with_max_envelope(Some(max));
-            &limited
-        }
-        _ => replica,
-    };
     let cursor = saved.cursor;
     let limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
     let mut keys = Keys::new(credentials);
@@ -897,6 +880,30 @@ async fn run<T: Transport, A: Apply>(
         keeps_conflicts,
         now: started,
     };
+    // Every collect on this database, this sync's and the application's, holds back whole a row
+    // with a change no envelope the server takes can carry; a limit below any envelope fails as
+    // `MaxBatchTooSmall` when sealing instead. Written in an sqlx transaction, which waits for
+    // the write lock without blocking the thread; only when the limit changed, so it is not
+    // counted as one of the sync's turns at writing.
+    if caps
+        .max_batch_bytes
+        .is_none_or(|max| max >= envelope_len(SMALLEST_BATCH) as u64)
+        && replica.recorded_max_envelope(conn).await? != caps.max_batch_bytes
+    {
+        let mut tx = conn.begin().await?;
+        let recorded = async {
+            state::check_turn(&mut tx, library, steps.resets).await?;
+            replica
+                .record_max_envelope(&mut tx, caps.max_batch_bytes)
+                .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = recorded {
+            return Err(abandon(tx, error).await);
+        }
+        tx.commit().await?;
+    }
     // An envelope recorded by an earlier layout carries no record of its claims, and may be
     // found landed, plainly, without being sent again: its ids are kept to claim first.
     if let Some(sending) = pull.sending.as_mut().filter(|s| s.claims.is_none()) {

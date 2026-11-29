@@ -337,11 +337,12 @@ impl Replica {
         }
         // A row with a change too large to send waits whole, as a new row's referrers learn
         // before they record a reference to it.
+        let max = self.envelope_limit(db)?;
         for item in items.iter_mut() {
             if item.waits {
                 continue;
             }
-            if let Some(too) = self.too_large(item) {
+            if let Some(too) = self.too_large(item, max) {
                 cx.too_large.push(too);
                 item.waits = true;
             }
@@ -513,7 +514,7 @@ impl Replica {
                     found
                 }
             };
-            if let Some(too) = self.too_large_of(&name, &item.key, &found) {
+            if let Some(too) = self.too_large_of(&name, &item.key, &found, max) {
                 cx.too_large.push(too);
                 items[i].waits = true;
                 continue;
@@ -807,8 +808,8 @@ impl Replica {
 
     /// The first change of `item`'s pending write, in the registry's field order, too large to
     /// send, read from the row and its image as stored, before references are read as gids.
-    fn too_large(&self, item: &Item) -> Option<TooLarge> {
-        self.max_envelope?;
+    fn too_large(&self, item: &Item, max: Option<u64>) -> Option<TooLarge> {
+        max?;
         let row = item.row.as_ref()?;
         let c = self.collection(item.idx);
         let image = match &item.mapped {
@@ -818,12 +819,18 @@ impl Replica {
             _ => None,
         };
         let found = plan::edits(&self.schema, &c.name, image, Some(row));
-        self.too_large_of(&c.name, &item.key, &found)
+        self.too_large_of(&c.name, &item.key, &found, max)
     }
 
-    /// The first of `found` that seals, alone, to an envelope longer than this replica allows.
-    fn too_large_of(&self, collection: &str, key: &str, found: &[FieldEdit]) -> Option<TooLarge> {
-        let max = self.max_envelope?;
+    /// The first of `found` that seals, alone, to an envelope longer than `max`.
+    fn too_large_of(
+        &self,
+        collection: &str,
+        key: &str,
+        found: &[FieldEdit],
+        max: Option<u64>,
+    ) -> Option<TooLarge> {
+        let max = max?;
         found.iter().find_map(|edit| {
             let FieldEdit::Set(field, value) = edit else {
                 return None;

@@ -6,7 +6,7 @@ mod support;
 use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collection, Error, FileRef, Refusal, Registry, Replica, TooLarge};
 use sqlx::SqliteConnection;
-use support::peer::Peer;
+use support::peer::{Peer, later, same_everywhere, settle};
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT, cover BLOB)",
@@ -109,8 +109,8 @@ async fn a_collect_holds_the_row_back_whole_until_it_fits() {
     );
 }
 
-/// A row held back takes part in no declaration and no merge by identity, and a resend sends
-/// nothing of its pending write.
+/// A row held back takes part in no declaration, either kept or folded, and no merge by
+/// identity, and a resend sends nothing of its pending write.
 #[tokio::test]
 async fn a_row_held_for_its_size_is_neither_declared_nor_resent() {
     let mut a = peer().await;
@@ -135,11 +135,20 @@ async fn a_row_held_for_its_size_is_neither_declared_nor_resent() {
         .await
         .unwrap();
     // The new row shares an identity with book 1, but is merged with nothing while held.
-    let refused = replica.declare_same(c, "books", "[1]", "[3]").await;
-    assert!(
-        matches!(refused, Err(Error::Refused(Refusal::NotShown { .. }))),
-        "{refused:?}"
-    );
+    let before = dump(c).await;
+    for (keep, fold, held) in [
+        ("[1]", "[3]", "[3]"),
+        ("[3]", "[1]", "[3]"),
+        ("[1]", "[2]", "[2]"),
+        ("[2]", "[1]", "[2]"),
+    ] {
+        let refused = replica.declare_same(c, "books", keep, fold).await;
+        assert!(
+            matches!(&refused, Err(Error::Refused(Refusal::TooLarge { key })) if key == held),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(dump(c).await, before);
     assert_eq!(replica.uncollected_rows(c, 10).await.unwrap(), 2);
     let resent = replica.resend(c).await.unwrap();
     let out = sent(&replica, c).await;
@@ -155,28 +164,357 @@ async fn a_row_held_for_its_size_is_neither_declared_nor_resent() {
             .unwrap();
     assert_eq!(shown, ["11", "500", "500"]);
 
-    // Declaring the row sent before whose edit is held keeps that edit held.
-    let declared = replica
-        .declare_same(c, "books", "[1]", "[2]")
-        .await
-        .unwrap();
-    assert_eq!(declared.kept, "[1]");
-    let out = sent(&replica, c).await;
-    assert!(
-        out.iter().all(|ch| ch.value != Value::Text(long())),
-        "{out:?}"
-    );
-
-    sqlx::query("UPDATE books SET title = 'Felix Holt' WHERE id = 3")
+    // Shortened, the new row is one with book 1 by its identity, and book 2 can be declared.
+    sqlx::query("UPDATE books SET title = 'Felix Holt' WHERE id IN (2, 3)")
         .execute(&mut *c)
         .await
         .unwrap();
     let collected = replica.collect_reported(c).await.unwrap();
     assert!(collected.too_large.is_empty(), "{collected:?}");
     assert_eq!(replica.uncollected_rows(c, 10).await.unwrap(), 0);
+    // The merge keeps either row, by the order of the two ids.
+    let kept: Vec<String> =
+        sqlx::query_scalar("SELECT '[' || id || ']' FROM books WHERE isbn = 'a'")
+            .fetch_all(&mut *c)
+            .await
+            .unwrap();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    replica
+        .declare_same(c, "books", &kept[0], "[2]")
+        .await
+        .unwrap();
     let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books ORDER BY id")
         .fetch_all(&mut *c)
         .await
         .unwrap();
-    assert_eq!(titles.len(), 1, "{titles:?}");
+    assert_eq!(titles, ["Felix Holt"]);
+}
+
+/// Every object in the schema and every row of every table, the kernel's included.
+async fn dump(conn: &mut SqliteConnection) -> Vec<String> {
+    let mut out: Vec<String> = support::rows(conn, "SELECT * FROM sqlite_master", &[])
+        .await
+        .into_iter()
+        .map(|row| format!("sqlite_master {row:?}"))
+        .collect();
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY 1",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    for t in tables {
+        for row in support::rows(conn, &format!("SELECT * FROM \"{t}\""), &[]).await {
+            out.push(format!("{t} {row:?}"));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Whether the outbox holds a text longer than the limit allows.
+async fn long_in_outbox(replica: &Replica, conn: &mut SqliteConnection) -> bool {
+    let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
+    outbox
+        .changes
+        .iter()
+        .any(|ch| matches!(&ch.value, Value::Text(t) if t.len() > 400))
+}
+
+/// The limit a sync records holds for every collect on the database, by a replica that sets
+/// none of its own, as the application's is on its next open: an install, an install in steps, a
+/// suspend and resume, a declaration, a collect and a step of one.
+#[tokio::test]
+async fn a_recorded_limit_holds_for_every_replica() {
+    for what in [
+        "install",
+        "install_step",
+        "resume",
+        "declare",
+        "collect",
+        "collect_step",
+        "apply",
+    ] {
+        let mut a = Peer::new(SCHEMA, registry()).await;
+        a.checking = false;
+        let app = Replica::new(registry());
+        let c = &mut a.conn;
+        assert_eq!(app.recorded_max_envelope(c).await.unwrap(), None);
+        assert!(app.record_max_envelope(c, Some(MAX)).await.unwrap());
+        assert!(!app.record_max_envelope(c, Some(MAX)).await.unwrap());
+        assert_eq!(app.recorded_max_envelope(c).await.unwrap(), Some(MAX));
+        for sql in [
+            "INSERT INTO books (title) VALUES ('Romola')",
+            "INSERT INTO books (title) VALUES ('Felix')",
+        ] {
+            sqlx::query(sql).execute(&mut *c).await.unwrap();
+        }
+        app.collect(c).await.unwrap();
+        sent(&app, c).await;
+        sqlx::query("UPDATE books SET title = ?1 WHERE id = 1")
+            .bind(long())
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        match what {
+            "install" => {
+                let installed = app.install_reported(c).await.unwrap();
+                assert_eq!(names(&installed.too_large), [("books", "[1]", "title")]);
+            }
+            "install_step" => while app.install_step(c, 1).await.unwrap().more {},
+            "resume" => {
+                app.suspend(c).await.unwrap();
+                app.resume(c, fongo_sync_sqlite::Resume::Send)
+                    .await
+                    .unwrap();
+            }
+            "declare" => {
+                app.declare_same(c, "books", "[2]", "[1]")
+                    .await
+                    .unwrap_err();
+                app.declare_same(c, "books", "[1]", "[2]")
+                    .await
+                    .unwrap_err();
+            }
+            "collect" => {
+                let collected = app.collect_reported(c).await.unwrap();
+                assert_eq!(names(&collected.too_large), [("books", "[1]", "title")]);
+            }
+            "collect_step" => while app.collect_step(c, 1).await.unwrap().more {},
+            _ => {
+                let applied = app.apply(c, &[]).await.unwrap();
+                assert_eq!(names(&applied.too_large), [("books", "[1]", "title")]);
+            }
+        }
+        assert!(!long_in_outbox(&app, c).await, "{what}");
+        assert_eq!(app.uncollected_rows(c, 10).await.unwrap(), 1, "{what}");
+        // The smaller of the two limits counts; a larger one recorded lets the row go.
+        let wider = Replica::new(registry()).with_max_envelope(Some(10_000));
+        assert_eq!(wider.collect_reported(c).await.unwrap().too_large.len(), 1);
+        assert!(app.record_max_envelope(c, Some(10_000)).await.unwrap());
+        let narrower = Replica::new(registry()).with_max_envelope(Some(MAX));
+        assert_eq!(
+            narrower.collect_reported(c).await.unwrap().too_large.len(),
+            1
+        );
+        assert!(app.record_max_envelope(c, None).await.unwrap());
+        assert_eq!(app.recorded_max_envelope(c).await.unwrap(), None);
+        assert!(app.collect_reported(c).await.unwrap().too_large.is_empty());
+        assert!(long_in_outbox(&app, c).await, "{what}");
+    }
+}
+
+/// A first install over rows already in the tables holds a long one back by the replica's own
+/// limit, whole or in steps. With none, as before any sync has recorded one, the long value is
+/// collected into the outbox: the case `ChangeTooLarge` stays for.
+#[tokio::test]
+async fn a_first_install_over_long_rows() {
+    for (limit, steps) in [(Some(MAX), false), (Some(MAX), true), (None, false)] {
+        let mut a = Peer::bare(SCHEMA, registry()).await;
+        let c = &mut a.conn;
+        sqlx::query("INSERT INTO books (title) VALUES (?1), ('short')")
+            .bind(long())
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        let replica = Replica::new(registry()).with_max_envelope(limit);
+        let mut held = Vec::new();
+        if steps {
+            let mut step = replica.install_step(c, 1).await.unwrap();
+            held.extend(step.too_large);
+            while step.more {
+                step = replica.collect_step(c, 1).await.unwrap();
+                held.extend(step.too_large);
+            }
+        } else {
+            held = replica.install_reported(c).await.unwrap().too_large;
+        }
+        let long = long_in_outbox(&replica, c).await;
+        if limit.is_some() {
+            assert!(!held.is_empty() && !long, "{held:?}");
+            assert_eq!(replica.uncollected_rows(c, 10).await.unwrap(), 1);
+            sqlx::query("UPDATE books SET title = 'fixed' WHERE length(title) > 400")
+                .execute(&mut *c)
+                .await
+                .unwrap();
+            assert!(
+                replica
+                    .collect_reported(c)
+                    .await
+                    .unwrap()
+                    .too_large
+                    .is_empty()
+            );
+            assert_eq!(replica.uncollected_rows(c, 10).await.unwrap(), 0);
+        } else {
+            assert!(held.is_empty() && long, "{held:?}");
+        }
+    }
+}
+
+const BOOKS: &str =
+    "SELECT COALESCE(title, '-') || ' ' || COALESCE(isbn, '-') FROM books ORDER BY 1";
+
+/// Two devices on the same limit, recorded in each database, holding book 1 between them.
+async fn pair() -> (Vec<Peer>, Vec<Change>) {
+    let mut peers = vec![
+        Peer::new(SCHEMA, registry()).await,
+        Peer::new(SCHEMA, registry()).await,
+    ];
+    for p in peers.iter_mut() {
+        p.checking = false;
+        p.replica
+            .record_max_envelope(&mut p.conn, Some(MAX))
+            .await
+            .unwrap();
+    }
+    let mut hub = Vec::new();
+    peers[0]
+        .run("INSERT INTO books (title, isbn) VALUES ('Middlemarch', 'a')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    (peers, hub)
+}
+
+/// A merge by identity from another device that gives up the local row holding a write back for
+/// its size waits, reported as held, and the write is kept; once shortened it reaches every
+/// device on the one record. Whichever row the merge keeps, by the order of the two ids, the
+/// write survives; the trials see both.
+#[tokio::test]
+async fn a_merge_by_identity_keeps_a_held_write() {
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..24 {
+        let (mut peers, mut hub) = pair().await;
+        peers[0]
+            .run("INSERT INTO books (title) VALUES ('Romola')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[0]
+            .run(&format!(
+                "UPDATE books SET title = '{}' WHERE title = 'Romola'",
+                long()
+            ))
+            .await;
+        assert!(peers[0].push(&mut hub).await.is_empty());
+        later();
+        peers[1]
+            .run("UPDATE books SET isbn = 'a' WHERE title = 'Romola'")
+            .await;
+        peers[1].push(&mut hub).await;
+        let applied = peers[0].pull(&hub).await;
+        assert_eq!(
+            peers[0]
+                .lines("SELECT CAST(count(*) AS TEXT) FROM books WHERE length(title) = 500")
+                .await,
+            ["1"]
+        );
+        seen.insert(applied.held.is_empty());
+        settle(&mut peers, &mut hub).await;
+        assert!(
+            hub.iter()
+                .all(|ch| !matches!(&ch.value, Value::Text(t) if t.len() > 400))
+        );
+        peers[0]
+            .run("UPDATE books SET title = 'Felix Holt' WHERE length(title) > 400")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, BOOKS).await, ["Felix Holt a"]);
+        if seen.len() == 2 {
+            return;
+        }
+    }
+    panic!("only one order of the two rows was seen: {seen:?}");
+}
+
+/// The same write, short, and declared: the ordinary path keeps it, and the held one is refused
+/// until shortened, after which the declaration keeps it too.
+#[tokio::test]
+async fn a_declaration_keeps_a_write_once_it_fits() {
+    for (keep, fold) in [(2, 3), (3, 2)] {
+        for title in ["edited".to_string(), long()] {
+            let (mut peers, mut hub) = pair().await;
+            peers[0]
+                .run("INSERT INTO books (title) VALUES ('Romola'), ('Felix')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            later();
+            peers[0]
+                .run(&format!(
+                    "UPDATE books SET title = '{title}', isbn = 'held' WHERE id = 2"
+                ))
+                .await;
+            let declared = peers[0].declare("books", keep, fold).await;
+            if title.len() > 400 {
+                assert!(
+                    matches!(&declared, Err(Error::Refused(Refusal::TooLarge { key })) if key == "[2]"),
+                    "{declared:?}"
+                );
+                peers[0]
+                    .run("UPDATE books SET title = 'edited' WHERE id = 2")
+                    .await;
+                peers[0].declare("books", keep, fold).await.unwrap();
+            } else {
+                declared.unwrap();
+            }
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, BOOKS).await,
+                ["Middlemarch a", "edited held"],
+                "keep {keep}, fold {fold}, {} long",
+                title.len()
+            );
+        }
+    }
+}
+
+/// A row held back whose pending write replaces its file: the old file is still referred to and
+/// not reported dropped, the new one is neither added nor to be claimed, and the database has
+/// something pending, so a device neither settles nor retires as though nothing were unsent.
+#[tokio::test]
+async fn a_row_held_for_its_size_keeps_its_files_as_they_were_and_is_pending() {
+    let mut a = peer().await;
+    let replica = a.replica.clone();
+    let c = &mut a.conn;
+    let (old, new) = (FileRef::of(&[1; 3]), FileRef::of(&[2; 3]));
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)")
+        .bind(old.encode())
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    replica.collect(c).await.unwrap();
+    sent(&replica, c).await;
+    assert!(replica.nothing_pending(c).await.unwrap());
+    sqlx::query("UPDATE books SET title = ?1, cover = ?2")
+        .bind(long())
+        .bind(new.encode())
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let collected = replica.collect_reported(c).await.unwrap();
+    assert_eq!(collected.too_large.len(), 1);
+    assert_eq!(collected.files, Default::default());
+    let applied = replica.apply(c, &[]).await.unwrap();
+    assert_eq!(applied.files, Default::default());
+    assert!(!replica.nothing_pending(c).await.unwrap());
+    let settling = replica.settling(c).await.unwrap();
+    assert!(
+        settling.pending && settling.claim.is_empty(),
+        "{settling:?}"
+    );
+    let refers = replica.refers(c, &[old.hash, new.hash]).await.unwrap();
+    assert_eq!(refers, [true, false]);
+    assert!(replica.outbox(c, u32::MAX).await.unwrap().files.is_empty());
+
+    sqlx::query("UPDATE books SET title = 'Middlemarch'")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let collected = replica.collect_reported(c).await.unwrap();
+    assert_eq!(collected.files.added, [new]);
+    assert_eq!(collected.files.dropped, [old.hash]);
+    assert_eq!(replica.outbox(c, u32::MAX).await.unwrap().files, [new]);
+    assert!(!replica.nothing_pending(c).await.unwrap());
+    sent(&replica, c).await;
+    assert!(replica.nothing_pending(c).await.unwrap());
 }

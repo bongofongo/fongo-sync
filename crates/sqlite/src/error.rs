@@ -95,6 +95,10 @@ pub enum Refusal {
     /// merge gave up that another table still holds. Settle it first.
     #[error("the row {key} is held back")]
     Held { key: String },
+    /// The row has a write held back for its size ([`crate::TooLarge`]): declaring it would
+    /// leave that write with nowhere to go. The application shortens the value first.
+    #[error("the row {key} has a write too large to send")]
+    TooLarge { key: String },
     /// The row stands for nothing shown: it could not be collected, or its entity is not live.
     #[error("the row {key} stands for no record shown")]
     NotShown { key: String },

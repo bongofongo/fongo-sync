@@ -2139,3 +2139,56 @@ async fn retirements_accepted_before_a_rate_limit_are_kept() {
     assert_eq!(sent, 1);
     assert_eq!(server.files(w.keys.id).retired.len(), 2);
 }
+
+/// A row held back for its size whose pending write names a file: the file is not claimed while
+/// the row is held, the old one it replaces is neither retired nor its record settled past, as
+/// the held write is pending, and once the row is sent the new file is claimed with it.
+#[tokio::test]
+async fn a_row_held_for_its_size_claims_its_file_only_when_it_is_sent() {
+    let mut w = library(None, 1100).await;
+    let server = w.server.clone();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let key = w.keys.file_name_key();
+    let (one, two) = (key.blob_id(&content(1).hash), key.blob_id(&content(2).hash));
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(content(1)),
+    )
+    .await;
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.claimed, 1);
+    server.complete_directly(w.keys.id, one);
+    a.sync(&server).await.unwrap();
+    let settled = server.files(w.keys.id).settled.clone();
+    a.run(
+        &format!("UPDATE books SET title = '{}', cover = ?", "x".repeat(500)),
+        Some(content(2)),
+    )
+    .await;
+    for _ in 0..2 {
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.applied.too_large.len(), 1, "{report:#?}");
+        assert_eq!(report.sent, 0);
+        assert_eq!(
+            (
+                report.files.claimed,
+                report.files.settled,
+                report.files.retired
+            ),
+            (0, None, 0),
+            "{report:#?}"
+        );
+        let settling = a.replica.settling(&mut a.conn).await.unwrap();
+        assert!(settling.pending);
+        assert!(!settling.claim.contains(&content(2)));
+        assert!(!server.files(w.keys.id).claims.contains_key(&two));
+        assert_eq!(server.files(w.keys.id).settled, settled);
+        assert!(server.files(w.keys.id).retired.is_empty());
+    }
+    a.run("UPDATE books SET title = 'Middlemarch'", None).await;
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.applied.too_large.is_empty(), "{report:#?}");
+    assert_eq!(report.files.claimed, 1, "{report:#?}");
+    assert!(server.files(w.keys.id).claims.contains_key(&two));
+}

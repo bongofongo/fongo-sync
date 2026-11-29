@@ -28,10 +28,13 @@ pub enum Error {
     NewerProtocol { server: u32, client: u32 },
     /// One change is too large for any envelope the server accepts, so it can never be sent. A
     /// sync holds back at collect every row with such a change (see
-    /// [`SyncReport::applied`](crate::SyncReport::applied)), so this comes only from a change put
-    /// in the outbox before: by a collect on a replica that knew no limit or a larger one, as
-    /// [`Replica::with_max_envelope`](fongo_sync_sqlite::Replica::with_max_envelope) sets it, or
-    /// before the server lowered its limit. The changes before it in the outbox were sent, those
+    /// [`SyncReport::applied`](crate::SyncReport::applied)), and records the server's limit for
+    /// every collect on the database
+    /// ([`Replica::record_max_envelope`](fongo_sync_sqlite::Replica::record_max_envelope)), so
+    /// this comes only from a change collected before the first sync recorded the limit, as by a
+    /// first install over rows already in the tables, or before the server lowered it. Such a
+    /// change is already this replica's own, merged and shown, and other rows may have been
+    /// collected naming its entity, so it is not taken back out of the outbox. The changes before it in the outbox were sent, those
     /// after it never are: every later sync fails so, while it still applies what it receives. Writing the field again does not help,
     /// as the change stays at the front of the outbox; only uninstalling clears it. `gid` is the
     /// entity the change writes, and `key` the key of the local row holding it, as

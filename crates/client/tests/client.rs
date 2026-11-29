@@ -1835,6 +1835,51 @@ async fn a_row_with_a_change_too_large_to_send_is_not_held_elsewhere() {
     assert!(b.lines("SELECT title FROM books").await.is_empty());
 }
 
+/// The limit a sync learns lasts across opens: the application opens again and installs with
+/// its own replica, which sets no limit, and the row stays held; once shortened it is sent.
+#[tokio::test]
+async fn a_row_held_for_its_size_stays_held_when_the_application_opens_again() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let [mut a, mut b] = pair(&server).await;
+    a.run(&format!(
+        "INSERT INTO books (title) VALUES ('{}')",
+        "x".repeat(500)
+    ))
+    .await;
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.applied.too_large.len(), 1, "{report:#?}");
+    assert_eq!(
+        a.replica.recorded_max_envelope(&mut a.conn).await.unwrap(),
+        Some(400)
+    );
+    for _ in 0..2 {
+        assert_eq!(a.replica.max_envelope(), None);
+        let installed = a.replica.install_reported(&mut a.conn).await.unwrap();
+        assert_eq!(installed.too_large.len(), 1);
+        a.run("INSERT OR REPLACE INTO settings VALUES ('theme', 'dark')")
+            .await;
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.applied.too_large.len(), 1, "{report:#?}");
+    }
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.settings().await, ["theme=dark"]);
+    assert!(b.lines("SELECT title FROM books").await.is_empty());
+    a.run("UPDATE books SET title = 'Middlemarch'").await;
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.applied.too_large.is_empty(), "{report:#?}");
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+    // The server lifting its limit lifts the record.
+    server.with(|s| s.caps.max_batch_bytes = None);
+    a.sync(&server).await.unwrap();
+    assert_eq!(
+        a.replica.recorded_max_envelope(&mut a.conn).await.unwrap(),
+        None
+    );
+    assert_converged(&mut [a, b]).await;
+}
+
 /// The notes of a new book held back for its size wait with it, so no device holds them for a
 /// book it lacks; a note added to a book sent before leaves at once, and the book's held edit
 /// keeps a remote edit to its other field. Shortened, everything arrives.

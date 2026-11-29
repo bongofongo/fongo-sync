@@ -89,7 +89,9 @@ pub struct Collected {
 /// that write, and every later collect looks at it again. Once the application shortens the
 /// value, the next collect takes the row whole. Rows that name a new row held so wait with it,
 /// as rows naming a row that cannot be collected yet do; a row naming one that was sent before
-/// is collected as usual.
+/// is collected as usual. A declaration naming the row is refused ([`Refusal::TooLarge`]), and
+/// a merge from elsewhere that would give the row up waits, reported in [`Applied::held`],
+/// until the write fits. A delete of its record from elsewhere removes the row with the write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TooLarge {
@@ -347,6 +349,17 @@ pub(crate) fn meta_set(db: &Db, key: &str, value: Value) -> Result<()> {
         &[Value::Text(key.into()), value],
     )?;
     Ok(())
+}
+
+/// The `fongo_meta` key of the longest envelope the server accepts, as
+/// [`Replica::record_max_envelope`] records it.
+const MAX_ENVELOPE: &str = "max_envelope";
+
+fn recorded_max_envelope(db: &Db) -> Result<Option<u64>> {
+    Ok(match meta_get(db, MAX_ENVELOPE)? {
+        Some(Value::Int(n)) => Some(u64::try_from(n).unwrap_or(0)),
+        _ => None,
+    })
 }
 
 fn node_of(db: &Db) -> Result<Gid> {
@@ -869,22 +882,90 @@ impl Replica {
         }
     }
 
-    /// This replica, with every collect (of [`Replica::collect`], [`Replica::collect_step`],
-    /// [`Replica::apply`], [`Replica::declare_same`] and the rest) holding back whole each row
-    /// whose pending write includes a change that seals, alone, to an envelope longer than `max`
-    /// bytes, as [`fongo_sync_protocol::sealed_len`] counts it: a change the server, accepting
-    /// envelopes of at most `max` bytes, could never take. They are reported as
-    /// [`TooLarge`]. With `None`, the default, nothing is held back for its size, and a change
-    /// too large for the server stays in the outbox, where nothing after it can be sent.
-    /// `fongo-sync-client`'s sync sets the server's limit on the replica it collects with.
+    /// This replica, with every collect it makes holding back whole each row whose pending
+    /// write includes a change that seals, alone, to an envelope longer than `max` bytes, as
+    /// [`fongo_sync_protocol::sealed_len`] counts it. Every collect, by any replica, also holds
+    /// rows back by the limit recorded in the database ([`Replica::record_max_envelope`]), and
+    /// takes the smaller of the two. With `None`, the default, this replica sets no limit of its
+    /// own. An application that knows its server's limit before it first syncs, as at a first
+    /// install over rows already in its tables, gives it here.
     pub fn with_max_envelope(mut self, max: Option<u64>) -> Replica {
         self.max_envelope = max;
         self
     }
 
-    /// The longest envelope a change may seal to; see [`Replica::with_max_envelope`].
+    /// The longest envelope a change may seal to that this replica sets; see
+    /// [`Replica::with_max_envelope`].
     pub fn max_envelope(&self) -> Option<u64> {
         self.max_envelope
+    }
+
+    /// Records in the database that the server it syncs through accepts envelopes of at most
+    /// `max` bytes, or, with `None`, states no limit. From then on every collect on this
+    /// database, by any replica and in any operation (an install, a first install over rows
+    /// already in the tables, a resume, a suspend, a collect or a step of one, an apply, a
+    /// declaration), holds back whole each row whose pending write includes a change that seals,
+    /// alone, to a longer envelope ([`TooLarge`]), taking the smaller of this and the replica's
+    /// own [`Replica::with_max_envelope`]. Kept in the kernel's tables, it lasts across opens
+    /// until recorded again; uninstalling forgets it. `fongo-sync-client`'s sync records the
+    /// server's limit as it begins, before it collects anything. Returns whether the record
+    /// changed; a record already right is only read, taking no write lock. Refused, changing
+    /// nothing, unless the kernel is installed, of this build's layout.
+    ///
+    /// A change collected before the limit was recorded, or before it was lowered, is already in
+    /// the outbox and stays there; see `fongo-sync-client`'s `ChangeTooLarge`.
+    pub async fn record_max_envelope(
+        &self,
+        conn: &mut SqliteConnection,
+        max: Option<u64>,
+    ) -> Result<bool> {
+        // Read first, so that a record already right takes no write lock.
+        if self.recorded_max_envelope(conn).await? == max {
+            return Ok(false);
+        }
+        with_db(conn, |db| {
+            db.atomically_writing(|db| {
+                state(db)?.current()?;
+                if recorded_max_envelope(db)? == max {
+                    return Ok(false);
+                }
+                match max {
+                    Some(max) => meta_set(
+                        db,
+                        MAX_ENVELOPE,
+                        Value::Int(i64::try_from(max).unwrap_or(i64::MAX)),
+                    )?,
+                    None => {
+                        db.exec(
+                            "DELETE FROM fongo_meta WHERE key = ?1",
+                            &[Value::Text(MAX_ENVELOPE.into())],
+                        )?;
+                    }
+                }
+                Ok(true)
+            })
+        })
+        .await
+    }
+
+    /// The limit [`Replica::record_max_envelope`] recorded, `None` if none is.
+    pub async fn recorded_max_envelope(&self, conn: &mut SqliteConnection) -> Result<Option<u64>> {
+        with_db(conn, |db| {
+            db.atomically(|db| {
+                state(db)?.current()?;
+                recorded_max_envelope(db)
+            })
+        })
+        .await
+    }
+
+    /// The longest envelope a collect lets a change seal to: the smaller of this replica's and
+    /// the database's limits.
+    pub(crate) fn envelope_limit(&self, db: &Db) -> Result<Option<u64>> {
+        Ok(match (self.max_envelope, recorded_max_envelope(db)?) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
     }
 
     pub fn registry(&self) -> &Registry {
@@ -2615,6 +2696,11 @@ impl Replica {
         let mut cx = Ctx::begin(db)?;
         self.watch_files(&mut cx)?;
         self.step(&mut cx, &[], BTreeSet::new(), None)?;
+        for key in [keep, fold] {
+            if cx.held_for_size(collection, key) {
+                return Err(Refusal::TooLarge { key: key.into() }.into());
+            }
+        }
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
