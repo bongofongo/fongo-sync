@@ -267,6 +267,8 @@ pub struct Declared {
     pub touched: Vec<Touched>,
     /// Every entity whose rows wait, as [`Applied::held`] lists them.
     pub held: Vec<Held>,
+    /// What the call, its first collect included, did to the files this replica refers to.
+    pub files: FileChanges,
 }
 
 /// The most rounds of writing one operation makes; see [`Replica::step`].
@@ -2416,6 +2418,7 @@ impl Replica {
             .into());
         }
         let mut cx = Ctx::begin(db)?;
+        self.watch_files(&mut cx)?;
         self.step(&mut cx, &[], BTreeSet::new(), None)?;
         let ev = self.evaluator();
         let facts = Facts { db };
@@ -2454,12 +2457,14 @@ impl Replica {
                 };
                 if one {
                     db.check()?;
+                    let files = self.file_changes(&mut cx)?;
                     cx.finish()?;
                     return Ok(Declared {
                         kept: stays.clone(),
                         removed: Some(went.clone()),
                         touched: self.touched_rows(cx.touched),
                         held: self.held(db)?,
+                        files,
                     });
                 }
             }
@@ -2489,12 +2494,14 @@ impl Replica {
         db.check()?;
         let (kept, fold) = (sides[0].0.clone(), sides[1].0.clone());
         if sides[0].2 == sides[1].2 {
+            let files = self.file_changes(&mut cx)?;
             cx.finish()?;
             return Ok(Declared {
                 kept,
                 removed: None,
                 touched: self.touched_rows(cx.touched),
                 held: self.held(db)?,
+                files,
             });
         }
         let null = Value::Null;
@@ -2531,6 +2538,7 @@ impl Replica {
         }
         cx.keep = Some((idx, kept.clone()));
         self.settle(&mut cx, set)?;
+        let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         let removed = (mapping(db, collection, &fold)?.is_none()
             && read_row(db, c, &fold)?.is_none())
@@ -2540,6 +2548,7 @@ impl Replica {
             removed,
             touched: self.touched_rows(cx.touched),
             held: self.held(db)?,
+            files,
         })
     }
 

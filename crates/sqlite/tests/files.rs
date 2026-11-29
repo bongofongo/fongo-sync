@@ -2240,3 +2240,44 @@ async fn every_operation_refuses_a_registry_the_database_recorded_otherwise() {
         assert_eq!(dump(&mut c).await, before);
     }
 }
+
+/// A declaration collects what was written first, and reports what that collect did to the
+/// files: a reference it replaces is dropped, a new one added, and a value that is not a
+/// reference is reported as such.
+#[tokio::test]
+async fn a_declaration_reports_what_its_collect_does_to_the_files() {
+    let world = World::new(43);
+    let replica = Replica::new(registry(0));
+    let mut c = database(&world, 0, &replica).await;
+    with_file(
+        &mut c,
+        "INSERT INTO books (title, cover) VALUES ('a', ?1)",
+        file(1),
+    )
+    .await;
+    with_file(
+        &mut c,
+        "INSERT INTO books (title, cover) VALUES ('b', ?1)",
+        file(2),
+    )
+    .await;
+    replica.collect(&mut c).await.unwrap();
+    with_file(&mut c, "UPDATE books SET cover = ?1 WHERE id = 1", file(3)).await;
+    run(&mut c, "UPDATE books SET cover = x'0102' WHERE id = 2").await;
+    let declared = replica
+        .declare_same(&mut c, "books", "[1]", "[2]")
+        .await
+        .unwrap();
+    assert_eq!(
+        replica
+            .refers(&mut c, &[hash(1), hash(2), hash(3)])
+            .await
+            .unwrap(),
+        [false, false, true]
+    );
+    let mut want = changes(&[file(3)], &[file(1), file(2)]);
+    want.not_references = vec![("books".into(), "[2]".into(), "cover".into())];
+    let mut got = declared.files;
+    got.dropped.sort();
+    assert_eq!(got, want);
+}

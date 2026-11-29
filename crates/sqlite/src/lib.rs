@@ -93,7 +93,7 @@
 //!   that writes may run between that read and the report.
 //! - [`Applied::files`] and [`Collected::files`]: what an operation did to the contents referred
 //!   to. Every operation that can change them reports it: `apply`, `collect_step`,
-//!   `install_step` and `purge_step` always; a whole collect, install or resume through
+//!   `install_step`, `purge_step` and `declare_same` ([`Declared::files`]) always; a whole collect, install or resume through
 //!   [`Replica::collect_reported`], [`Replica::install_reported`] and
 //!   [`Replica::resume_reported`], and a suspend through [`Replica::suspend_reported`]. An
 //!   install that newly declares a field over values already held does not report them: read
