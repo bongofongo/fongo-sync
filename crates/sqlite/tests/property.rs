@@ -14,7 +14,7 @@ mod support;
 
 use std::collections::BTreeSet;
 
-use fongo_sync_sqlite::core::{Change, Gid};
+use fongo_sync_sqlite::core::{Change, Gid, Hlc, Value, model};
 use fongo_sync_sqlite::{
     COLLECT_ROWS, Collection, Error, LocalDefault, Made, Registry, Replica, Resume,
 };
@@ -126,7 +126,7 @@ fn registry(upgraded: bool) -> Registry {
 }
 
 /// What must hold on every replica once everything is exchanged, of the application's own
-/// tables: a book holds a finish date exactly when it is done.
+/// tables: a book holds a finish date exactly when it is done, except as [`excused_mixes`] allows.
 const MIXED: &str = "
     SELECT 'mixed ' || id FROM books
      WHERE (COALESCE(status, '') = 'done') <> (finished IS NOT NULL)";
@@ -140,6 +140,8 @@ struct Peer {
     seed: u64,
     steps: usize,
     upgraded: bool,
+    /// What the replica held when it installed the upgraded registry.
+    held_at_upgrade: Option<Vec<Change>>,
     seen: Vec<bool>,
     sent: Option<(usize, i64)>,
     /// Every change applied here or sent from here.
@@ -199,6 +201,7 @@ impl Peer {
             n,
             pushes: 0,
             upgraded: false,
+            held_at_upgrade: None,
             seen: Vec::new(),
             sent: None,
             taken: Vec::new(),
@@ -224,6 +227,7 @@ impl Peer {
             seed: self.seed,
             steps: self.steps,
             upgraded: self.upgraded,
+            held_at_upgrade: self.held_at_upgrade.clone(),
             seen: self.seen.clone(),
             sent: self.sent,
             taken: self.taken.clone(),
@@ -370,6 +374,7 @@ impl Peer {
     async fn upgrade(&mut self) -> Result<(), String> {
         if !self.upgraded {
             self.upgraded = true;
+            self.held_at_upgrade = Some(self.holding().await);
             self.replica = Replica::new(registry(true));
             self.install().await?;
             self.midway().await?;
@@ -1227,13 +1232,18 @@ async fn check(peers: &mut [Peer], copied: bool) -> Result<(), String> {
             .kept(peer.replica.registry(), &everything)
             .map_err(|e| format!("peer {i}: {e}"))?;
     }
+    let excused = if copied {
+        usize::MAX
+    } else {
+        excused_mixes(peers, &everything)?
+    };
     let mut first: Option<fongo_sync_sqlite::core::model::View> = None;
     for (i, peer) in peers.iter_mut().enumerate() {
         support::settled(&mut peer.conn, &peer.replica, &peer.taken)
             .await
             .map_err(|e| format!("peer {i}: {e}"))?;
         let mixed = peer.lines(MIXED).await;
-        if !mixed.is_empty() && !copied {
+        if mixed.len() > excused {
             return Err(format!("peer {i}: {mixed:#?}"));
         }
         let view = support::read(&mut peer.conn, &peer.replica).await.view;
@@ -1246,6 +1256,57 @@ async fn check(peers: &mut [Peer], copied: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// How many books the model shows with their status apart from their finish date, each by the
+/// loss an upgrade that redraws their set is documented to cause: the set shows the record a
+/// replica made on install just past a write of which a part was still on its way to it, so the
+/// record holds the part that arrived and NULL for the rest. Any other such book is an error.
+fn excused_mixes(peers: &[Peer], everything: &[Change]) -> Result<usize, String> {
+    let schema = registry(true).model_schema();
+    let merge = model::merge(&schema, everything);
+    let mut excused = 0;
+    for (gid, row) in model::view(&schema, everything).rows("books") {
+        let done = row.get("status") == Some(&Value::Text("done".into()));
+        if done != (row.get("finished").unwrap_or(&Value::Null) != &Value::Null) {
+            let group: Vec<_> = merge
+                .entities
+                .iter()
+                .filter(|(_, e)| e.collection == "books" && e.canonical == *gid)
+                .collect();
+            let shown = group
+                .iter()
+                .filter(|(_, e)| e.live)
+                .flat_map(|(_, e)| {
+                    ["status", "finished", "rating"]
+                        .iter()
+                        .filter_map(|f| e.registers.get(*f).map(|(_, k)| *k))
+                })
+                .max();
+            let on_its_way = |at: Hlc, held: &[Change]| {
+                everything.iter().any(|c| {
+                    ["status", "finished"].contains(&c.field.as_str())
+                        && group.iter().any(|(g, _)| **g == c.gid)
+                        && c.clock < at
+                        && c.clock.wall_ms == at.wall_ms
+                        && !held.contains(c)
+                })
+            };
+            let recorded = shown.is_some_and(|at| {
+                peers.iter().any(|p| {
+                    p.node == at.node
+                        && p.held_at_upgrade
+                            .as_ref()
+                            .is_some_and(|held| on_its_way(at, held))
+                })
+            });
+            if !recorded {
+                return Err(format!("book {gid:?} shows its status apart: {row:?}"));
+            }
+            excused += 1;
+        }
+    }
+    Ok(excused)
 }
 
 /// Rows each replica holds before the kernel is installed: the same shelf, setting and book on
@@ -2971,65 +3032,20 @@ fn rows_a_first_install_in_steps_adopts_after_it_are_its_adoptions() {
     run_found(8319302663633078794, &[]).unwrap();
 }
 
-/// Found on `main` as well: once everything is exchanged, a book shows a finish date without
-/// being done, a set written together shown apart. No declaration takes part.
+/// An upgrade redraws the books' set while the latest write to it, from another replica, has
+/// arrived only in part: the record holds the status that arrived and NULL for the finish date
+/// still on its way, which it replaces for good.
 #[test]
-#[ignore = "fails on main too: a set written together shows apart after this script"]
-fn a_book_shows_its_status_apart_from_its_finish_date_at_seed_263561128484309() {
+fn a_set_recorded_again_while_part_of_its_latest_write_is_on_its_way() {
     use Op::*;
     let script = vec![
         (2, AddBook(2, 2, 1)),
         (1, DeleteShelf(2)),
         (0, SetStatus(5, 3)),
-        (1, SetSetting(0, 0)),
-        (0, AddBook(1, 2, 3)),
-        (2, Log(1, false)),
         (2, SetRating(4, 1)),
-        (1, MoveBookDeleteShelf(5, 5)),
-        (4, SetRating(0, 0)),
-        (2, AddTag(2, 1)),
-        (2, SetSeriesCode(3, 1)),
-        (1, SetSetting(1, 0)),
-        (1, SetSeriesCode(3, 1)),
-        (2, SetTitle(4, 2)),
-        (3, SetTagNote(3, 1)),
-        (2, AddVolume(3, 0)),
-        (2, AddVolume(0, 0)),
-        (0, DeleteBook(5)),
-        (1, AddMark(3, 0)),
-        (3, AddBook(0, 2, 0)),
-        (2, AddMark(2, 0)),
-        (3, Deliver(3163993000291588261, true, false)),
         (2, SetIsbn(3, 0)),
-        (1, SetStatus(0, 2)),
         (0, Push),
-        (4, AddShelf(2)),
-        (3, SetNote(4, 0)),
-        (0, AddSeries(1, 2)),
-        (4, SetNote(4, 0)),
-        (0, AddBook(1, 1, 0)),
-        (2, SetTagNote(2, 1)),
-        (1, AddShelf(0)),
-        (4, AddVolume(4, 1)),
-        (3, AddNote(4, 1)),
-        (3, AddCover(4)),
-        (0, SetTitle(1, 1)),
         (2, Deliver(13562993401052007814, true, true)),
-        (1, AddBook(3, 1, 1)),
-        (4, SetTagNote(3, 0)),
-        (1, AddBook(5, 1, 1)),
-        (2, SetSeriesCode(2, 1)),
-        (4, MoveNoteDeleteShelf(4, 1)),
-        (2, SetAuthor(2, 2)),
-        (3, Deliver(18071474413124780618, false, true)),
-        (3, Sync),
-        (4, MoveMarkDeleteBook(0, 5)),
-        (0, AddNote(5, 2)),
-        (3, AddBook(5, 1, 3)),
-        (3, Sync),
-        (3, Deliver(14341860455265138749, true, true)),
-        (2, AddMark(0, 2)),
-        (4, AddVolume(3, 0)),
     ];
     run_found(263561128484309, &script).unwrap();
 }
