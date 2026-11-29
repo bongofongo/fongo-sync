@@ -944,6 +944,50 @@ async fn a_change_too_large_for_any_envelope_is_an_error_naming_it() {
 }
 
 #[tokio::test]
+#[ignore = "known fault: a change too large to send stays at the front of the outbox after its field is shortened, so nothing written later is ever sent"]
+async fn shortening_a_field_too_large_to_send_lets_later_edits_leave() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    a.run(&format!(
+        "INSERT INTO notes (id, book_id, body) VALUES (1, 1, '{}')",
+        "x".repeat(500)
+    ))
+    .await;
+    a.sync(&server).await.unwrap_err();
+    a.run("UPDATE books SET year = 1871").await;
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    b.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    b.sync(&server).await.unwrap();
+    for _ in 0..3 {
+        assert!(matches!(
+            a.sync(&server).await,
+            Err(Error::ChangeTooLarge { ref collection, ref field, .. })
+                if (collection.as_str(), field.as_str()) == ("notes", "body")
+        ));
+    }
+    assert_eq!(a.settings().await.len(), 2);
+    b.sync(&server).await.unwrap();
+    assert!(
+        b.lines("SELECT title FROM books WHERE year IS NOT NULL")
+            .await
+            .is_empty()
+    );
+    assert_eq!(b.settings().await.len(), 1);
+
+    a.run("UPDATE notes SET body = 'short' WHERE id = 1").await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT body FROM notes").await, ["short"]);
+    assert_eq!(b.settings().await.len(), 2);
+    assert_converged(&mut [a, b]).await;
+}
+
+#[tokio::test]
 async fn a_maximum_below_any_envelope_is_named_as_such() {
     let server = Server::new();
     server.with(|s| s.caps.max_batch_bytes = Some(100));
