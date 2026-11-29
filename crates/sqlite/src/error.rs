@@ -8,6 +8,26 @@ pub enum Error {
     Sqlite { code: i32, message: String },
     #[error("registry: {0}")]
     Registry(String),
+    /// A trigger of the application's has the name of a capture trigger the kernel makes for a
+    /// collection of the registry, `fongo_<collection>_ai`, `_au` or `_ad` in any case. An
+    /// install or resume refused it before changing anything; renaming the trigger lets it run.
+    #[error("the trigger `{name}` has a name reserved to the sync kernel's capture triggers")]
+    Reserved { name: String },
+    /// The registry declares `collection.field` as naming files where a registry this database
+    /// was installed under declared it as a field that names none, or the reverse
+    /// (`names_files` says which the registry asks for). A version that wrote references to a
+    /// plain field sent them with no claim on their files, so a field never becomes one that
+    /// names files, nor stops being one: use a new field. Every operation that reads the registry,
+    /// `install`, `install_step`, `resume`, `suspend`, `collect`, `collect_step`, `apply`,
+    /// `resend`, `purge_step` and `declare_same` among them, refuses before changing anything; see [`crate::Collection::file`] for what is recorded.
+    #[error(
+        "`{collection}.{field}` was declared otherwise by a registry this database was installed under; a field never becomes or stops being one that names files, so use a new field"
+    )]
+    FileKind {
+        collection: String,
+        field: String,
+        names_files: bool,
+    },
     #[error("sync state is corrupt: {0}")]
     Corrupt(String),
     /// The database holds none of the kernel's tables: it was never installed, or was

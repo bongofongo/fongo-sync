@@ -148,6 +148,7 @@ impl Peer {
     }
 
     pub async fn suspend(&mut self) {
+        self.writes.suspending(&mut self.conn, &self.replica).await;
         self.replica.suspend(&mut self.conn).await.unwrap();
         self.suspended = true;
     }

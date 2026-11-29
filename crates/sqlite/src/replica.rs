@@ -21,6 +21,7 @@ use crate::adopt;
 use crate::collect::{Edits, Minted, Place, last_adopted, marked_at, marked_past, marked_through};
 use crate::db::{Db, as_gid, as_int, as_text, loaded, quoted, stored};
 use crate::error::{Error, Refusal, Result};
+use crate::files::{FileChanges, FileWatch};
 use crate::image;
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::store::{Facts, Kernel, LAYOUT, SUSPENDED, State, TABLES, as_clock, read, state};
@@ -68,17 +69,35 @@ pub struct Collected {
     /// that it could write at last, and the like. A row it collected is among them when bringing
     /// rows up to date wrote or removed it, as one a merge gives up; one only collected is not.
     pub touched: Vec<Touched>,
+    /// What the step did to the files this replica refers to: empty when no field names files.
+    /// A first step of [`Replica::install_step`] reports what it merges, not the files a field
+    /// it newly declares already held, which [`Replica::files`] lists.
+    pub files: FileChanges,
 }
 
 /// Local changes waiting to be sent, oldest first.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Outbox {
     pub changes: Vec<Change>,
     /// Pass to [`Replica::acknowledge`] once `changes` are safely delivered.
     pub through: i64,
+    /// The files `changes` set references to, the ids to claim with them: each value that is a
+    /// [`FileRef`](fongo_sync_protocol::FileRef), once, in the order of the changes, of any
+    /// field but those a registry this database was installed under declared as naming no
+    /// file. Computed from `changes` and what the database recorded, not from this replica's
+    /// registry, so a field this registry does not declare, or a collection it lacks, is claimed
+    /// as a field naming files would be: claiming more only keeps a file longer.
+    ///
+    /// It is the set to claim, not a list of files to upload: a device can claim a file it never
+    /// held, one a field or collection this registry does not declare names, or one a value
+    /// that only looks like a reference names in a field not recorded as plain. Each id claimed
+    /// counts toward the server's limit on ids per request.
+    pub files: Vec<fongo_sync_protocol::FileRef>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Applied {
     /// Incoming changes that replaced what this replica held.
     pub accepted: usize,
@@ -102,6 +121,9 @@ pub struct Applied {
     /// Nodes this apply found evidence that two databases write as, by node. Nothing is held
     /// back or refused for it; see [`SharedNode`].
     pub shared: Vec<SharedNode>,
+    /// What this apply did to the files this replica refers to, as [`Replica::refers`] counts
+    /// them: empty when no field names files.
+    pub files: FileChanges,
 }
 
 /// Evidence that two databases write as one node: a copied database file, or a backup restored
@@ -245,6 +267,8 @@ pub struct Declared {
     pub touched: Vec<Touched>,
     /// Every entity whose rows wait, as [`Applied::held`] lists them.
     pub held: Vec<Held>,
+    /// What the call, its first collect included, did to the files this replica refers to.
+    pub files: FileChanges,
 }
 
 /// The most rounds of writing one operation makes; see [`Replica::step`].
@@ -317,15 +341,169 @@ fn set_aside(db: &Db, collection: &str) -> Result<()> {
     Ok(())
 }
 
-/// Drops every object of a type the kernel made: its triggers, or its tables.
+/// Every table any layout of the kernel has made. Names beginning `fongo_` are reserved to the
+/// kernel and its client, but only these, the client's, and the capture triggers are touched.
+const EVER_MADE: &[&str] = &[
+    "fongo_alias",
+    "fongo_alias_pairs",
+    "fongo_bases",
+    "fongo_claims",
+    "fongo_deviations",
+    "fongo_dirty",
+    "fongo_foreign",
+    "fongo_found",
+    "fongo_held",
+    "fongo_ids",
+    "fongo_leftover",
+    "fongo_meta",
+    "fongo_outbox",
+    "fongo_pending",
+    "fongo_pins",
+    "fongo_shadow",
+];
+
+/// The prefix of the client's own tables, matched exactly.
+const CLIENT: &str = "fongo_client_";
+
+/// Whether an object of the schema is one the kernel made: a table of [`EVER_MADE`], one of the
+/// client's (with `client`), or a capture trigger, named `fongo_<collection>_ai`, `_au` or `_ad`
+/// and marking rows in `fongo_dirty`.
+fn made_here(kind: &str, name: &str, sql: &str, client: bool) -> bool {
+    match kind {
+        "table" => EVER_MADE.contains(&name) || (client && name.starts_with(CLIENT)),
+        _ => {
+            name.starts_with("fongo_")
+                && ["_ai", "_au", "_ad"].iter().any(|s| name.ends_with(s))
+                && sql.contains("INTO fongo_dirty")
+        }
+    }
+}
+
+/// The fields of `collection` that registries this database was installed under declared as
+/// naming files, and those they declared otherwise. Both records only grow; layouts 3 and 4,
+/// which had no file fields, recorded only the last registry's fields.
+fn declared_before(db: &Db, collection: &str) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let list = |key: String| -> Result<BTreeSet<String>> {
+        Ok(match meta_get(db, &key)? {
+            Some(Value::Text(names)) => names
+                .split(',')
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => BTreeSet::new(),
+        })
+    };
+    let files = list(format!("files:{collection}"))?;
+    let mut other = list(format!("plain:{collection}"))?;
+    other.extend(
+        list(format!("fields:{collection}"))?
+            .into_iter()
+            .filter(|f| !files.contains(f)),
+    );
+    Ok((files, other))
+}
+
+/// Every field, as (collection, field), that a registry this database was installed under
+/// declared as naming files.
+pub(crate) fn files_ever_declared(db: &Db) -> Result<BTreeSet<(String, String)>> {
+    let mut out = BTreeSet::new();
+    for r in db.query(
+        "SELECT key, value FROM fongo_meta WHERE key >= 'files:' AND key < 'files;'",
+        &[],
+    )? {
+        let Some(collection) = as_text(&r[0])?.strip_prefix("files:") else {
+            continue;
+        };
+        if let Value::Text(names) = &r[1] {
+            for n in names.split(',').filter(|n| !n.is_empty()) {
+                out.insert((collection.to_string(), n.to_string()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every field, as (collection, field), that a registry this database was installed under
+/// declared as a field naming no file.
+fn recorded_plain(db: &Db) -> Result<BTreeSet<(String, String)>> {
+    let mut collections = BTreeSet::new();
+    for (from, to) in [("plain:", "plain;"), ("fields:", "fields;")] {
+        for r in db.query(
+            "SELECT key FROM fongo_meta WHERE key >= ?1 AND key < ?2",
+            &[Value::Text(from.into()), Value::Text(to.into())],
+        )? {
+            if let Some(c) = as_text(&r[0])?.strip_prefix(from) {
+                collections.insert(c.to_string());
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for c in collections {
+        let (_, plain) = declared_before(db, &c)?;
+        out.extend(plain.into_iter().map(|f| (c.clone(), f)));
+    }
+    Ok(out)
+}
+
+/// The files that `changes` set references to, once each, in the order the changes give them:
+/// every value that is a reference, of any field the database did not record as naming no file.
+/// A field no registry this database was installed under declared, and every field of a
+/// collection none declared, may name files under some registry, so its references are claimed.
+fn files_set(
+    plain: &BTreeSet<(String, String)>,
+    changes: &[Change],
+) -> Vec<fongo_sync_protocol::FileRef> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for change in changes {
+        if let Some(file) = crate::registry::file_of(&change.value)
+            && !plain.contains(&(change.collection.clone(), change.field.clone()))
+            && seen.insert(file.encode())
+        {
+            out.push(file);
+        }
+    }
+    out
+}
+
+/// Refuses where a trigger of the application's has the name of a capture trigger `registry`
+/// needs, which creating the kernel's would fail on.
+fn capture_names_free(db: &Db, registry: &Registry) -> Result<()> {
+    let needed: BTreeSet<String> = registry
+        .collections()
+        .iter()
+        .flat_map(|c| ["ai", "au", "ad"].map(|s| format!("fongo_{}_{s}", c.name).to_lowercase()))
+        .collect();
+    for row in db.query(
+        "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'fongo%'",
+        &[],
+    )? {
+        let name = as_text(&row[0])?;
+        if needed.contains(&name.to_lowercase())
+            && !made_here("trigger", name, as_text(&row[1])?, false)
+        {
+            return Err(Error::Reserved { name: name.into() });
+        }
+    }
+    Ok(())
+}
+
+/// Drops every object of a type the kernel made, its capture triggers or its tables and the
+/// client's, and nothing else.
 fn drop_kernel(db: &Db, kind: &str) -> Result<()> {
+    drop_made(db, kind, |name, sql| made_here(kind, name, sql, true))
+}
+
+fn drop_made(db: &Db, kind: &str, made: impl Fn(&str, &str) -> bool) -> Result<()> {
     let names = db.query(
-        "SELECT name FROM sqlite_master WHERE type = ?1 AND name LIKE 'fongo!_%' ESCAPE '!'",
+        "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = ?1 AND name LIKE 'fongo%'",
         &[Value::Text(kind.into())],
     )?;
     for row in names {
-        let name = quoted(as_text(&row[0])?);
-        db.exec(&format!("DROP {kind} IF EXISTS {name}"), &[])?;
+        let name = as_text(&row[0])?;
+        if made(name, as_text(&row[1])?) {
+            db.exec(&format!("DROP {kind} IF EXISTS {}", quoted(name)), &[])?;
+        }
     }
     Ok(())
 }
@@ -334,7 +512,10 @@ fn drop_kernel(db: &Db, kind: &str) -> Result<()> {
 /// once it has run every earlier command and holds the handle, which it keeps until our unlock
 /// arrives, so `lock_handle` cannot find the lock free and leave that unlock behind (see the
 /// crate documentation).
-async fn with_db<T>(conn: &mut SqliteConnection, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+pub(crate) async fn with_db<T>(
+    conn: &mut SqliteConnection,
+    work: impl FnOnce(&Db) -> Result<T>,
+) -> Result<T> {
     conn.ping().await?;
     let mut handle = conn.lock_handle().await?;
     // SAFETY: the handle is locked for as long as `db` lives, and nothing else uses it meanwhile.
@@ -432,6 +613,8 @@ pub(crate) struct Ctx<'d> {
     /// The row, by collection and key, to keep for its entity where a merge leaves it more than
     /// one.
     pub keep: Option<(usize, String)>,
+    /// What the operation does to the files referred to, when it reports that.
+    pub files: Option<FileWatch>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -462,7 +645,7 @@ pub(crate) struct Base {
 }
 
 impl<'d> Ctx<'d> {
-    fn begin(db: &'d Db) -> Result<Ctx<'d>> {
+    pub(crate) fn begin(db: &'d Db) -> Result<Ctx<'d>> {
         let node = node_of(db)?;
         let clock = match meta_get(db, "clock")? {
             Some(clock) => Clock::resume(as_clock(&clock)?),
@@ -485,6 +668,7 @@ impl<'d> Ctx<'d> {
             watch: None,
             adopting: false,
             keep: None,
+            files: None,
         })
     }
 
@@ -516,7 +700,7 @@ impl<'d> Ctx<'d> {
         }
     }
 
-    fn finish(&self) -> Result<()> {
+    pub(crate) fn finish(&self) -> Result<()> {
         meta_set(self.db, "clock", Value::Text(self.clock.last().encode()))?;
         meta_set(self.db, "applying", Value::Int(0))
     }
@@ -639,7 +823,7 @@ impl Replica {
             .find(|f| f.name == field)
             .and_then(|f| match &f.kind {
                 Kind::Ref { collection, .. } => self.registry.index(collection),
-                Kind::Plain => None,
+                Kind::Plain | Kind::File => None,
             })
     }
 
@@ -716,7 +900,11 @@ impl Replica {
             let Some(fact) = admit(&self.schema, change) else {
                 continue;
             };
+            self.saw_brought(cx, change)?;
             let kept = facts.keep(&fact)?;
+            if let Some(replaced) = &kept.replaced {
+                self.saw_replaced(cx, change, replaced);
+            }
             if local {
                 continue;
             }
@@ -987,15 +1175,25 @@ impl Replica {
     /// possible writes, so they fill gaps in a library but never overwrite it. Refuses a
     /// registry whose tables lack a column it names, or whose natural key columns accept NULL,
     /// and kernel tables of a layout it cannot upgrade, which [`Replica::uninstall`] removes;
-    /// layout 3 is upgraded in place. Refuses with [`Error::Suspended`] while capture is
+    /// layouts 3 and 4 are upgraded in place. Where there are no kernel tables, the client's own
+    /// tables (named `fongo_client_...`) are removed first: they describe a state that is gone.
+    /// Refuses with [`Error::Suspended`] while capture is
     /// suspended: only [`Replica::resume`] puts the triggers back then, having compared the
     /// tables with what the kernel last saw of them. An install whose registry narrows a set of
     /// fields that change together, or removes one, writes every row of that collection again,
     /// which for a hundred thousand rows takes seconds with the write lock held (see
     /// [`Collection::together`]).
+    ///
+    /// It drops what it did to the files referred to; [`Replica::install_reported`] reports it.
     pub async fn install(&self, conn: &mut SqliteConnection) -> Result<()> {
+        self.install_reported(conn).await.map(drop)
+    }
+
+    /// [`Replica::install`], reporting what it did as [`Replica::install_step`] does, with
+    /// [`Collected::more`] false.
+    pub async fn install_reported(&self, conn: &mut SqliteConnection) -> Result<Collected> {
         with_db(conn, |db| {
-            db.atomically_writing(|db| self.install_in(db, None, None).map(|_| ()))
+            db.atomically_writing(|db| self.install_in(db, None, None))
         })
         .await
     }
@@ -1053,6 +1251,17 @@ impl Replica {
                 None
             }
         };
+        capture_names_free(db, &self.registry)?;
+        if kernel.state != State::Absent {
+            self.kinds_kept(db)?;
+        }
+        if matches!(kernel.state, State::Older(_)) {
+            self.show_pins(db)?;
+        }
+        // The client's tables, left without the kernel's, describe a state that is gone.
+        if kernel.state == State::Absent {
+            drop_made(db, "table", |name, _| name.starts_with(CLIENT))?;
+        }
         for sql in TABLES {
             db.exec(sql, &[])?;
         }
@@ -1069,6 +1278,7 @@ impl Replica {
             }
         }
         let mut cx = Ctx::begin(db)?;
+        self.watch_files(&mut cx)?;
         let mut set = BTreeSet::new();
         let mut adopted = Vec::new();
         cx.collected += self.adopt_as_recorded(&mut cx)?;
@@ -1090,6 +1300,21 @@ impl Replica {
             let known = format!("fields:{}", c.name);
             let sets = format!("together:{}", c.name);
             let adoption = format!("adopted:{}", c.name);
+            let (mut files, mut other) = declared_before(db, &c.name)?;
+            for f in &c.fields {
+                match f.kind {
+                    Kind::File => files.insert(f.name.clone()),
+                    _ => other.insert(f.name.clone()),
+                };
+            }
+            for (key, names) in [("files", files), ("plain", other)] {
+                let names: Vec<String> = names.into_iter().collect();
+                meta_set(
+                    db,
+                    &format!("{key}:{}", c.name),
+                    Value::Text(names.join(",")),
+                )?;
+            }
             let was_known = meta_get(db, &known)?;
             let was_together = meta_get(db, &sets)?;
             meta_set(db, &known, fields)?;
@@ -1180,6 +1405,7 @@ impl Replica {
         let mut foreign = Vec::new();
         for c in self.registry.collections() {
             let at = [Value::Text(c.name.clone())];
+            let start = foreign.len();
             for r in db.query(
                 "SELECT gid, field, value, is_ref, clock FROM fongo_foreign WHERE collection = ?1",
                 &at,
@@ -1191,6 +1417,9 @@ impl Replica {
                     value: loaded(&r[2], &r[3])?,
                     clock: as_clock(&r[4])?,
                 });
+            }
+            for change in &foreign[start..] {
+                self.saw_brought(&mut cx, change)?;
             }
             db.exec("DELETE FROM fongo_foreign WHERE collection = ?1", &at)?;
         }
@@ -1212,6 +1441,7 @@ impl Replica {
         }
         self.record_found(db, &to_record)?;
         let more = self.step(&mut cx, &[], set, take)?;
+        let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         Ok(Collected {
             produced: cx.produced,
@@ -1219,7 +1449,53 @@ impl Replica {
             abandoned: cx.abandoned,
             more,
             touched: self.touched_rows(cx.touched),
+            files,
         })
+    }
+
+    /// Refuses a registry that declares as naming files a field a registry this database was
+    /// installed under declared otherwise, or the reverse.
+    fn kinds_kept(&self, db: &Db) -> Result<()> {
+        for c in self.registry.collections() {
+            let (files, other) = declared_before(db, &c.name)?;
+            for f in &c.fields {
+                let names_files = matches!(f.kind, Kind::File);
+                let was = if names_files { &other } else { &files };
+                if was.contains(&f.name) {
+                    return Err(Error::FileKind {
+                        collection: c.name.clone(),
+                        field: f.name.clone(),
+                        names_files,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the pins of an older layout the column layout 5 added: the value each pinned field
+    /// shows, read from its row.
+    fn show_pins(&self, db: &Db) -> Result<()> {
+        let columns = db.query("SELECT name FROM pragma_table_info('fongo_pins')", &[])?;
+        if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("shown".into())) {
+            return Ok(());
+        }
+        db.exec("ALTER TABLE fongo_pins ADD COLUMN shown", &[])?;
+        for r in db.query("SELECT collection, key, field FROM fongo_pins", &[])? {
+            let (name, key, field) = (as_text(&r[0])?, as_text(&r[1])?, as_text(&r[2])?);
+            let Some(idx) = self.registry.index(name) else {
+                continue;
+            };
+            if let Some(row) = read_row(db, self.collection(idx), key)?
+                && let Some(value) = row.get(field)
+            {
+                db.exec(
+                    "UPDATE fongo_pins SET shown = ?4 WHERE collection = ?1 AND key = ?2 AND field = ?3",
+                    &[r[0].clone(), r[1].clone(), r[2].clone(), stored(value).0],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Records the values rows hold for fields new to an adopted collection, as the oldest
@@ -1438,19 +1714,31 @@ impl Replica {
     /// [`Error::Suspended`], so an application that ends while suspended resumes when it opens
     /// again. Suspending again changes nothing, and with no kernel tables there is nothing to
     /// suspend.
+    ///
+    /// It drops what it did to the files referred to; [`Replica::suspend_reported`] reports it.
     pub async fn suspend(&self, conn: &mut SqliteConnection) -> Result<()> {
+        self.suspend_reported(conn).await.map(drop)
+    }
+
+    /// [`Replica::suspend`], reporting what adopting the rows a first install in steps found
+    /// did to the files referred to.
+    pub async fn suspend_reported(&self, conn: &mut SqliteConnection) -> Result<FileChanges> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = read(db)?;
                 match kernel.state {
-                    State::Absent => return Ok(()),
-                    other if other.current()? => return Ok(()),
+                    State::Absent => return Ok(FileChanges::default()),
+                    other if other.current()? => return Ok(FileChanges::default()),
                     _ => {}
                 }
+                self.kinds_kept(db)?;
+                let mut files = FileChanges::default();
                 if adopt::recorded(db)? {
                     let mut cx = Ctx::begin(db)?;
+                    self.watch_files(&mut cx)?;
                     cx.collected += self.adopt_as_recorded(&mut cx)?;
                     cx.collected += self.adopt(&mut cx, None)?;
+                    files = self.file_changes(&mut cx)?;
                     cx.finish()?;
                 }
                 // Once recorded, the suspension vouches for every mark, so those that may stand
@@ -1459,7 +1747,8 @@ impl Replica {
                     set_aside(db, &self.collection(idx).name)?;
                 }
                 drop_kernel(db, "trigger")?;
-                meta_set(db, SUSPENDED, Value::Int(1))
+                meta_set(db, SUSPENDED, Value::Int(1))?;
+                Ok(files)
             })
         })
         .await
@@ -1508,7 +1797,7 @@ impl Replica {
     /// Fails unless the kernel's tables are of this build's layout with capture running: not
     /// suspended, and every collection ever adopted with its triggers in place; or there are
     /// none, which it returns for the caller to decide.
-    fn ready(&self, db: &Db) -> Result<State> {
+    pub(crate) fn ready(&self, db: &Db) -> Result<State> {
         let kernel = read(db)?;
         if kernel.state == State::Absent {
             return Ok(kernel.state);
@@ -1516,6 +1805,7 @@ impl Replica {
         if kernel.state.current()? || !self.lost(&kernel).is_empty() {
             return Err(Error::Suspended);
         }
+        self.kinds_kept(db)?;
         Ok(kernel.state)
     }
 
@@ -1559,9 +1849,21 @@ impl Replica {
     ///
     /// A collection the registry gained meanwhile is adopted as an install adopts it: its rows
     /// are the oldest writes, filling gaps but never overwriting.
+    ///
+    /// It drops what it did to the files referred to; [`Replica::resume_reported`] reports it.
     pub async fn resume(&self, conn: &mut SqliteConnection, how: Resume) -> Result<()> {
+        self.resume_reported(conn, how).await.map(drop)
+    }
+
+    /// [`Replica::resume`], reporting what it did as [`Replica::install_step`] does, with
+    /// [`Collected::more`] false.
+    pub async fn resume_reported(
+        &self,
+        conn: &mut SqliteConnection,
+        how: Resume,
+    ) -> Result<Collected> {
         with_db(conn, |db| {
-            db.atomically_writing(|db| self.install_in(db, Some(how), None).map(|_| ()))
+            db.atomically_writing(|db| self.install_in(db, Some(how), None))
         })
         .await
     }
@@ -1650,14 +1952,15 @@ impl Replica {
                                 .unwrap_or(Value::Null);
                             let (against, kind) = stored(&against);
                             db.exec(
-                                "INSERT OR REPLACE INTO fongo_pins (collection, key, field, against, is_ref)
-                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                "INSERT OR REPLACE INTO fongo_pins (collection, key, field, against, is_ref, shown)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                                 &[
                                     Value::Text(c.name.clone()),
                                     Value::Text(key.clone()),
                                     Value::Text(f.to_string()),
                                     against,
                                     kind,
+                                    stored(&row[f]).0,
                                 ],
                             )?;
                             image.insert(f.to_string(), row[f].clone());
@@ -1679,8 +1982,9 @@ impl Replica {
         db.check()
     }
 
-    /// Removes the triggers and every table the kernel keeps, leaving the application's own.
-    /// Installing again afterwards is a fresh join: every row becomes a new entity, so syncing
+    /// Removes the capture triggers, every table any layout of the kernel made and the client's
+    /// tables (`fongo_client_...`), leaving the application's own, even those whose names begin
+    /// `fongo_`. Installing again afterwards is a fresh join: every row becomes a new entity, so syncing
     /// with replicas that knew the old ones gives two copies of each row that has no identity.
     /// Ends a suspension with the rest. Removes tables of an earlier layout too, whatever it
     /// was, but refuses those of a later one ([`Error::NewerLayout`]), which may hold what this
@@ -1703,14 +2007,31 @@ impl Replica {
 
     /// Turns the local writes made since the last call into changes in the outbox, and brings
     /// the rows they affect up to date. Returns how many changes were produced.
+    ///
+    /// It drops what it did to the files referred to; [`Replica::collect_reported`] reports it.
     pub async fn collect(&self, conn: &mut SqliteConnection) -> Result<usize> {
+        Ok(self.collect_reported(conn).await?.produced)
+    }
+
+    /// [`Replica::collect`], reporting what it did as a step of [`Replica::collect_step`] does,
+    /// with [`Collected::more`] false.
+    pub async fn collect_reported(&self, conn: &mut SqliteConnection) -> Result<Collected> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
                 self.ready(db)?.current()?;
                 let mut cx = Ctx::begin(db)?;
+                self.watch_files(&mut cx)?;
                 self.step(&mut cx, &[], BTreeSet::new(), None)?;
+                let files = self.file_changes(&mut cx)?;
                 cx.finish()?;
-                Ok(cx.produced)
+                Ok(Collected {
+                    produced: cx.produced,
+                    rows: cx.collected,
+                    abandoned: cx.abandoned,
+                    more: false,
+                    touched: self.touched_rows(cx.touched),
+                    files,
+                })
             })
         })
         .await
@@ -1781,7 +2102,9 @@ impl Replica {
             db.atomically_writing(|db| {
                 self.ready(db)?.current()?;
                 let mut cx = Ctx::begin(db)?;
+                self.watch_files(&mut cx)?;
                 let more = self.step(&mut cx, &[], BTreeSet::new(), Some(rows))?;
+                let files = self.file_changes(&mut cx)?;
                 cx.finish()?;
                 Ok(Collected {
                     produced: cx.produced,
@@ -1789,6 +2112,7 @@ impl Replica {
                     abandoned: cx.abandoned,
                     more,
                     touched: self.touched_rows(cx.touched),
+                    files,
                 })
             })
         })
@@ -1836,6 +2160,7 @@ impl Replica {
                     &[Value::Int(i64::from(limit))],
                 )?;
                 let mut outbox = Outbox::default();
+                let plain = recorded_plain(db)?;
                 for r in rows {
                     outbox.through = as_int(&r[0])?;
                     outbox.changes.push(Change {
@@ -1846,6 +2171,7 @@ impl Replica {
                         clock: as_clock(&r[6])?,
                     });
                 }
+                outbox.files = files_set(&plain, &outbox.changes);
                 Ok(outbox)
             })
         })
@@ -1960,8 +2286,10 @@ impl Replica {
 
     fn apply_in(&self, db: &Db, changes: &[Change]) -> Result<Applied> {
         let mut cx = Ctx::begin(db)?;
+        self.watch_files(&mut cx)?;
         self.step(&mut cx, changes, BTreeSet::new(), None)?;
         let conflicts = self.conflicts(&mut cx, changes)?;
+        let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         let held = self.held(db)?;
         let shared = cx
@@ -1980,6 +2308,7 @@ impl Replica {
             conflicts,
             held,
             shared,
+            files,
         })
     }
 
@@ -2089,6 +2418,7 @@ impl Replica {
             .into());
         }
         let mut cx = Ctx::begin(db)?;
+        self.watch_files(&mut cx)?;
         self.step(&mut cx, &[], BTreeSet::new(), None)?;
         let ev = self.evaluator();
         let facts = Facts { db };
@@ -2127,12 +2457,14 @@ impl Replica {
                 };
                 if one {
                     db.check()?;
+                    let files = self.file_changes(&mut cx)?;
                     cx.finish()?;
                     return Ok(Declared {
                         kept: stays.clone(),
                         removed: Some(went.clone()),
                         touched: self.touched_rows(cx.touched),
                         held: self.held(db)?,
+                        files,
                     });
                 }
             }
@@ -2162,12 +2494,14 @@ impl Replica {
         db.check()?;
         let (kept, fold) = (sides[0].0.clone(), sides[1].0.clone());
         if sides[0].2 == sides[1].2 {
+            let files = self.file_changes(&mut cx)?;
             cx.finish()?;
             return Ok(Declared {
                 kept,
                 removed: None,
                 touched: self.touched_rows(cx.touched),
                 held: self.held(db)?,
+                files,
             });
         }
         let null = Value::Null;
@@ -2204,6 +2538,7 @@ impl Replica {
         }
         cx.keep = Some((idx, kept.clone()));
         self.settle(&mut cx, set)?;
+        let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         let removed = (mapping(db, collection, &fold)?.is_none()
             && read_row(db, c, &fold)?.is_none())
@@ -2213,6 +2548,7 @@ impl Replica {
             removed,
             touched: self.touched_rows(cx.touched),
             held: self.held(db)?,
+            files,
         })
     }
 

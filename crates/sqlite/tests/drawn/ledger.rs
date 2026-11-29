@@ -396,7 +396,7 @@ impl Book {
                 .and_then(|x| x.fields.iter().find(|y| y.name == f))
                 .and_then(|y| match &y.kind {
                     Kind::Ref { collection, .. } => Some(collection.clone()),
-                    Kind::Plain => None,
+                    _ => None,
                 })
         };
         let mut deleted: Vec<((String, String), Gid)> = Vec::new();
@@ -617,7 +617,7 @@ impl Book {
                     .find(|x| x.name == *f)
                     .and_then(|x| match &x.kind {
                         Kind::Ref { collection, .. } => Some(collection.clone()),
-                        Kind::Plain => None,
+                        _ => None,
                     });
                 let cell = match (target, v) {
                     (Some(t), Value::Int(local)) => {

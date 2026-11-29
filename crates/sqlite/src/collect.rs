@@ -509,6 +509,7 @@ impl Replica {
                     None => None,
                 };
                 let recorded = plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
+                self.saw_collected(cx, &item.key, &recorded);
                 if let (Some(_), Some(t)) = (item.keeps, &old) {
                     let members = if t.live.is_empty() {
                         t.members.clone()

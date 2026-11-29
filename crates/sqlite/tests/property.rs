@@ -9,6 +9,12 @@
 //! of another's, or by a backup of its own, which then issues clocks already issued, so changes
 //! to one field share a clock and differ. Until that first happens in a run, no apply may report
 //! a shared node.
+//!
+//! Books name a cover file, and the upgrade marks a field of notes and a new collection as naming
+//! files, so that a replica not yet upgraded holds references it cannot interpret. After every
+//! step the files a replica reports are checked against the protocol's definition computed from
+//! the changes it holds (`support::files`), under its registry and the upgraded one, and what each
+//! apply, collect and purge reports doing to them against what it did.
 
 mod support;
 
@@ -42,11 +48,17 @@ const SCHEMA: &[&str] = &[
         finished INTEGER,
         extra TEXT,
         rating INTEGER,
-        seen INTEGER NOT NULL)",
+        seen INTEGER NOT NULL,
+        cover BLOB)",
     "CREATE TABLE notes (
         id INTEGER PRIMARY KEY,
         book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-        body TEXT)",
+        body TEXT,
+        scan BLOB)",
+    "CREATE TABLE attachments (
+        id INTEGER PRIMARY KEY,
+        note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+        file BLOB)",
     "CREATE TABLE marks (
         id INTEGER PRIMARY KEY,
         note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
@@ -69,7 +81,8 @@ const SCHEMA: &[&str] = &[
         title TEXT)",
 ];
 
-/// The registry before and after an upgrade that adds a field and widens a set with another.
+/// The registry before and after an upgrade that adds a field, widens a set with another, and
+/// adds a field naming files and a collection whose field names files.
 fn registry(upgraded: bool) -> Registry {
     let mut books = Collection::minted("books", "books", "id")
         .owner("shelf_id", "shelves")
@@ -78,21 +91,32 @@ fn registry(upgraded: bool) -> Registry {
         .reference("author_id", "authors")
         .field("status")
         .field("finished")
+        .file("cover")
         .identity(&["isbn"])
         .local_default(
             "seen",
             LocalDefault::Sql("SELECT COALESCE(max(seen), 0) + 1 FROM books".into()),
         )
         .local_dependent("covers", "book_id");
-    books = if upgraded {
-        books
+    let mut notes = Collection::minted("notes", "notes", "id")
+        .owner("book_id", "books")
+        .field_reporting_conflicts("body");
+    let mut later = Vec::new();
+    if upgraded {
+        books = books
             .field("extra")
             .field("rating")
-            .together(&["status", "finished", "rating"])
+            .together(&["status", "finished", "rating"]);
+        notes = notes.file("scan");
+        later.push(
+            Collection::minted("attachments", "attachments", "id")
+                .owner("note_id", "notes")
+                .file("file"),
+        );
     } else {
-        books.together(&["status", "finished"])
-    };
-    Registry::new(vec![
+        books = books.together(&["status", "finished"]);
+    }
+    let mut collections = vec![
         Collection::minted("shelves", "shelves", "id")
             .field("name")
             .identity(&["name"]),
@@ -100,9 +124,7 @@ fn registry(upgraded: bool) -> Registry {
             .field("name")
             .reference("favourite", "books"),
         books,
-        Collection::minted("notes", "notes", "id")
-            .owner("book_id", "books")
-            .field_reporting_conflicts("body"),
+        notes,
         Collection::minted("marks", "marks", "id")
             .owner("note_id", "notes")
             .field("place")
@@ -121,8 +143,36 @@ fn registry(upgraded: bool) -> Registry {
         Collection::minted("volumes", "volumes", "id")
             .owner("series_id", "series")
             .field("title"),
-    ])
-    .unwrap()
+    ];
+    collections.extend(later);
+    Registry::new(collections).unwrap()
+}
+
+/// A file reference as an SQL literal: the `n`th file, or NULL for 3.
+fn file_sql(n: u8) -> String {
+    if n == 3 {
+        return "NULL".into();
+    }
+    let bytes = fongo_sync_sqlite::FileRef::of(&[n; 3]).encode();
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!("X'{hex}'")
+}
+
+/// A blob beginning with the byte file references begin with, as an SQL literal: a reference to
+/// the first file, which covers also name, one that does not decode, or the second file's hash
+/// with no size.
+fn lookalike_sql(v: u8) -> String {
+    let bytes = match v {
+        0 => fongo_sync_sqlite::FileRef::of(&[1; 3]).encode(),
+        1 => vec![1, 0],
+        _ => {
+            let mut b = vec![1];
+            b.extend_from_slice(&fongo_sync_sqlite::FileRef::of(&[2; 3]).hash.0);
+            b
+        }
+    };
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!("X'{hex}'")
 }
 
 /// What must hold on every replica once everything is exchanged, of the application's own
@@ -156,6 +206,10 @@ struct Peer {
     pushes: usize,
     /// The node the replica's clocks carry, which a copy of its database shares.
     node: Gid,
+    /// The files it reported at its last check.
+    files: support::files::Reported,
+    /// The changes its purges sent, which must never show.
+    purged: Vec<Change>,
 }
 
 impl Peer {
@@ -208,6 +262,8 @@ impl Peer {
             writes: Default::default(),
             origins: None,
             node: Gid([0; 16]),
+            files: Default::default(),
+            purged: Vec::new(),
         };
         peer.install().await.unwrap();
         let node = peer.replica.inspect(&mut peer.conn).await.unwrap().node;
@@ -237,6 +293,8 @@ impl Peer {
             n,
             pushes: self.pushes,
             node: self.node,
+            files: self.files.clone(),
+            purged: self.purged.clone(),
         }
     }
 
@@ -302,7 +360,62 @@ impl Peer {
     /// holds.
     async fn collected(&mut self) -> Result<(), String> {
         let seen = self.holding().await;
-        support::midway(&mut self.conn, &self.replica, &seen).await
+        support::midway(&mut self.conn, &self.replica, &seen).await?;
+        self.files = self.files_now().await?;
+        Ok(())
+    }
+
+    /// The files the replica reports, checked against the changes it holds under its registry
+    /// and, before it upgrades, the upgraded one.
+    async fn files_now(&mut self) -> Result<support::files::Reported, String> {
+        let seen = self.holding().await;
+        let later = if self.upgraded {
+            Vec::new()
+        } else {
+            vec![registry(true)]
+        };
+        support::files::check(&mut self.conn, &self.replica, &seen, &later)
+            .await
+            .map_err(|e| format!("files: {e}"))
+    }
+
+    /// Clears the files of every deleted entity, in steps of a few, each checked: a local write
+    /// the application asks for, though no row of its own changes.
+    async fn purge(&mut self) -> Result<(), String> {
+        let mut from = None;
+        loop {
+            let before = self.files_now().await?;
+            let waiting = self
+                .replica
+                .outbox(&mut self.conn, u32::MAX)
+                .await
+                .unwrap()
+                .changes
+                .len();
+            let step = self
+                .replica
+                .purge_step(&mut self.conn, u64::MAX, from.as_ref(), 2)
+                .await
+                .unwrap();
+            let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
+            let cleared = &outbox.changes[waiting..];
+            if cleared.len() != step.cleared
+                || cleared
+                    .iter()
+                    .any(|c| c.value != fongo_sync_sqlite::core::Value::Null)
+            {
+                return Err(format!("a purge step sent {cleared:?}, reporting {step:?}"));
+            }
+            self.writes.asked(cleared);
+            self.purged.extend(cleared.iter().cloned());
+            self.collected().await?;
+            support::files::reported(&before, &self.files, &step.files, None)
+                .map_err(|e| format!("purging: {e}"))?;
+            match step.next {
+                Some(next) => from = Some(next),
+                None => return Ok(()),
+            }
+        }
     }
 
     /// Before a step of collecting that follows another.
@@ -368,6 +481,7 @@ impl Peer {
         let mut held: BTreeSet<String> = seen.iter().map(|c| format!("{c:?}")).collect();
         held.insert(format!("upgraded {}", self.upgraded));
         self.origins = Some((held, answers));
+        self.files = self.files_now().await?;
         Ok(())
     }
 
@@ -421,6 +535,14 @@ impl Peer {
     }
 
     async fn apply(&mut self, batch: &[Change]) -> Result<(), String> {
+        let before = self.files_now().await?;
+        let waiting = self
+            .replica
+            .outbox(&mut self.conn, u32::MAX)
+            .await
+            .unwrap()
+            .changes
+            .len();
         self.taken.extend(batch.iter().cloned());
         self.writes
             .before(&mut self.conn, &self.replica, &self.taken)
@@ -434,7 +556,12 @@ impl Peer {
                 applied.shared
             ));
         }
-        self.midway().await
+        self.midway().await?;
+        let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
+        let mut brought = support::files::carried(batch);
+        brought.extend(support::files::carried(&outbox.changes[waiting..]));
+        support::files::reported(&before, &self.files, &applied.files, Some(&brought))
+            .map_err(|e| format!("applying: {e}"))
     }
 
     /// Declares two rows of a minted collection one record. A refusal must leave everything as
@@ -540,6 +667,14 @@ impl Peer {
                 self.replica.collect(&mut self.conn).await.unwrap();
             }
             Some(rows) => loop {
+                let before = self.files_now().await?;
+                let waiting = self
+                    .replica
+                    .outbox(&mut self.conn, u32::MAX)
+                    .await
+                    .unwrap()
+                    .changes
+                    .len();
                 let collected = self
                     .replica
                     .collect_step(&mut self.conn, rows)
@@ -552,6 +687,10 @@ impl Peer {
                     self.writes.after(&mut self.conn, &self.replica).await;
                 }
                 self.collected().await?;
+                let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
+                let brought = support::files::carried(&outbox.changes[waiting..]);
+                support::files::reported(&before, &self.files, &collected.files, Some(&brought))
+                    .map_err(|e| format!("collecting a step: {e}"))?;
                 if !collected.more {
                     break;
                 }
@@ -651,8 +790,17 @@ struct Left {
 async fn collected_whole(conn: &mut SqliteConnection, replica: &Replica) -> Left {
     let mut rows = Vec::new();
     for table in [
-        "shelves", "authors", "books", "notes", "marks", "tags", "settings", "covers", "series",
+        "shelves",
+        "authors",
+        "books",
+        "notes",
+        "marks",
+        "tags",
+        "settings",
+        "covers",
+        "series",
         "volumes",
+        "attachments",
     ] {
         let sql = format!("SELECT * FROM {table} ORDER BY rowid");
         for row in support::rows(conn, &sql, &[]).await {
@@ -798,8 +946,18 @@ enum Op {
     /// Declares the `.1`th row of the `.0`th minted collection and the `.2`th of the others one
     /// record.
     Declare(usize, usize, usize),
+    SetCover(usize, u8),
+    SetScan(usize, u8),
+    AddAttachment(usize, u8),
+    SetAttachment(usize, u8),
+    DeleteAttachment(usize),
+    /// Clears the files of every deleted entity.
+    Purge,
     /// A write with the triggers suspended, sent on resuming.
     Suspended(usize, u8),
+    /// A title written with the triggers suspended as a blob that begins as a file reference
+    /// does, kept as this replica's own on resuming.
+    Pinned(usize, u8),
     Upgrade,
     Sync,
     Push,
@@ -855,7 +1013,14 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => (n.clone(), 0u8..2).prop_map(|(a, b)| Op::SetSeriesCode(a, b)),
         2 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::AddVolume(a, b)),
         3 => (0usize..5, n.clone(), n.clone()).prop_map(|(a, b, c)| Op::Declare(a, b, c)),
+        4 => (n.clone(), 0u8..4).prop_map(|(a, b)| Op::SetCover(a, b)),
+        3 => (n.clone(), 0u8..4).prop_map(|(a, b)| Op::SetScan(a, b)),
+        3 => (n.clone(), 0u8..4).prop_map(|(a, b)| Op::AddAttachment(a, b)),
+        2 => (n.clone(), 0u8..4).prop_map(|(a, b)| Op::SetAttachment(a, b)),
+        1 => n.clone().prop_map(Op::DeleteAttachment),
+        1 => Just(Op::Purge),
         1 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::Suspended(a, b)),
+        1 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::Pinned(a, b)),
         1 => Just(Op::Upgrade),
         4 => Just(Op::Sync),
         2 => Just(Op::Push),
@@ -885,8 +1050,10 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
     let sql = match op {
         Op::Upgrade => return peer.upgrade().await,
         Op::Copy(..) | Op::Backup | Op::Restore => unreachable!("done by the run"),
+        Op::Purge => return peer.purge().await,
         Op::Suspended(n, v) => {
             let replica = peer.replica.clone();
+            peer.writes.suspending(&mut peer.conn, &replica).await;
             replica.suspend(&mut peer.conn).await.unwrap();
             if let Some(id) = peer.pick("books", n).await {
                 peer.run(&format!(
@@ -899,6 +1066,30 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
                 .installing(&mut peer.conn, &peer.replica, &peer.taken)
                 .await;
             replica.resume(&mut peer.conn, Resume::Send).await.unwrap();
+            peer.writes
+                .installed(&mut peer.conn, &peer.replica, waiting)
+                .await;
+            return peer.midway().await;
+        }
+        Op::Pinned(n, v) => {
+            let replica = peer.replica.clone();
+            peer.writes.suspending(&mut peer.conn, &replica).await;
+            replica.suspend(&mut peer.conn).await.unwrap();
+            if let Some(id) = peer.pick("books", n).await {
+                peer.run(&format!(
+                    "UPDATE books SET title = {} WHERE id = {id}",
+                    lookalike_sql(v)
+                ))
+                .await;
+            }
+            let waiting = peer
+                .writes
+                .installing(&mut peer.conn, &peer.replica, &peer.taken)
+                .await;
+            replica
+                .resume(&mut peer.conn, Resume::Baseline)
+                .await
+                .unwrap();
             peer.writes
                 .installed(&mut peer.conn, &peer.replica, waiting)
                 .await;
@@ -1123,6 +1314,32 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
             Some(id) => format!("INSERT INTO volumes (series_id, title) VALUES ({id}, 'v{v}')"),
             None => return Ok(()),
         },
+        Op::SetCover(n, v) => match peer.pick("books", n).await {
+            Some(id) => format!("UPDATE books SET cover = {} WHERE id = {id}", file_sql(v)),
+            None => return Ok(()),
+        },
+        Op::SetScan(n, v) => match peer.pick("notes", n).await {
+            Some(id) => format!("UPDATE notes SET scan = {} WHERE id = {id}", file_sql(v)),
+            None => return Ok(()),
+        },
+        Op::AddAttachment(n, v) => match peer.pick("notes", n).await {
+            Some(id) => format!(
+                "INSERT INTO attachments (note_id, file) VALUES ({id}, {})",
+                file_sql(if v == 3 { 3 } else { 4 + v })
+            ),
+            None => return Ok(()),
+        },
+        Op::SetAttachment(n, v) => match peer.pick("attachments", n).await {
+            Some(id) => format!(
+                "UPDATE attachments SET file = {} WHERE id = {id}",
+                file_sql(if v == 3 { 3 } else { 4 + v })
+            ),
+            None => return Ok(()),
+        },
+        Op::DeleteAttachment(n) => match peer.pick("attachments", n).await {
+            Some(id) => format!("DELETE FROM attachments WHERE id = {id}"),
+            None => return Ok(()),
+        },
     };
     peer.run(&sql).await;
     Ok(())
@@ -1237,7 +1454,14 @@ async fn check(peers: &mut [Peer], copied: bool) -> Result<(), String> {
     } else {
         excused_mixes(peers, &everything)?
     };
-    let mut first: Option<fongo_sync_sqlite::core::model::View> = None;
+    // A purge's clearing is written only to a member that never shows again.
+    let merged = fongo_sync_sqlite::core::model::merge(&registry(true).model_schema(), &everything);
+    for clearing in peers.iter().flat_map(|p| &p.purged) {
+        if merged.entities.get(&clearing.gid).is_some_and(|e| e.live) {
+            return Err(format!("a purge cleared a member that shows: {clearing:?}"));
+        }
+    }
+    let mut views = Vec::new();
     for (i, peer) in peers.iter_mut().enumerate() {
         support::settled(&mut peer.conn, &peer.replica, &peer.taken)
             .await
@@ -1246,13 +1470,22 @@ async fn check(peers: &mut [Peer], copied: bool) -> Result<(), String> {
         if mixed.len() > excused {
             return Err(format!("peer {i}: {mixed:#?}"));
         }
-        let view = support::read(&mut peer.conn, &peer.replica).await.view;
-        match &first {
-            None => first = Some(view),
-            Some(first) if *first != view => {
-                return Err(format!("rows differ, 0 and {i}:\n{first:#?}\n{view:#?}"));
+        let kernel = support::read(&mut peer.conn, &peer.replica).await;
+        let pinned = support::pinned(&kernel);
+        views.push((kernel.view, pinned));
+    }
+    // A field kept as one replica's own shows its own value there until it is next written:
+    // it is left out of that replica's comparisons, and every other replica's still compare.
+    for (i, (a, pinned_a)) in views.iter().enumerate() {
+        for (j, (b, pinned_b)) in views.iter().enumerate().skip(i + 1) {
+            let mut kept = pinned_a.clone();
+            kept.extend(pinned_b.iter().cloned());
+            let (mut a, mut b) = (a.clone(), b.clone());
+            support::without(&mut a, &kept);
+            support::without(&mut b, &kept);
+            if a != b {
+                return Err(format!("rows differ, {i} and {j}:\n{a:#?}\n{b:#?}"));
             }
-            Some(_) => {}
         }
     }
     Ok(())
@@ -1662,7 +1895,17 @@ async fn resent_shows_the_same(
     } else {
         outbox
     };
-    let want = shown(&mut from.conn, &from.replica).await;
+    // A field the sender keeps as its own on resuming shows its own value there and is not
+    // resent: it is left out of every comparison of rows.
+    let pinned = support::pinned(&support::read(&mut from.conn, &from.replica).await);
+    let apart = |mut shown: (
+        fongo_sync_sqlite::core::model::View,
+        BTreeSet<(String, Gid)>,
+    )| {
+        support::without(&mut shown.0, &pinned);
+        shown
+    };
+    let want = apart(shown(&mut from.conn, &from.replica).await);
     let registry_of = |upgraded| Replica::new(registry(upgraded));
     let no_shared = |applied: &fongo_sync_sqlite::Applied, who: &str| {
         if !copied && !applied.shared.is_empty() {
@@ -1688,7 +1931,7 @@ async fn resent_shows_the_same(
         .await
         .unwrap();
     no_shared(&applied, "a new replica")?;
-    let got = shown(&mut fresh.conn, &fresh.replica).await;
+    let got = apart(shown(&mut fresh.conn, &fresh.replica).await);
     same_rows(&want, &got, "a new replica")?;
     same_facts(&mut from, &mut fresh, &want, &got).await?;
     if got.1.is_empty() {
@@ -1710,9 +1953,20 @@ async fn resent_shows_the_same(
     upgraded.install(&mut old).await.unwrap();
     let applied = upgraded.apply(&mut old, &[]).await.unwrap();
     no_shared(&applied, "a replica of an older version, upgraded")?;
+    // Its upgrade records again, from what it holds, each set it widens, which the sender's own
+    // upgrade recorded before it held all it resent; it is compared with the sender once the
+    // sender has that record.
+    let recorded = upgraded.outbox(&mut old, u32::MAX).await.unwrap().changes;
+    *databases += 1;
+    let mut sender = from.copy(*databases).await;
+    sender
+        .replica
+        .apply(&mut sender.conn, &recorded)
+        .await
+        .unwrap();
     same_rows(
-        &want,
-        &shown(&mut old, &upgraded).await,
+        &apart(shown(&mut sender.conn, &sender.replica).await),
+        &apart(shown(&mut old, &upgraded).await),
         "a replica of an older version, upgraded",
     )?;
 
@@ -1740,7 +1994,7 @@ async fn resent_shows_the_same(
     no_shared(&applied, "a replica holding what was taken")?;
     same_rows(
         &want,
-        &shown(&mut holding.conn, &holding.replica).await,
+        &apart(shown(&mut holding.conn, &holding.replica).await),
         "a replica holding what was taken",
     )?;
     Ok(())
@@ -1890,6 +2144,10 @@ fn run_resending(seed: u64, every: u64, back: u64, script: &[(usize, Op)]) -> Re
                     | Op::SetSeriesCode(..)
                     | Op::AddVolume(..)
                     | Op::SetExtra(..)
+                    | Op::SetScan(..)
+                    | Op::AddAttachment(..)
+                    | Op::SetAttachment(..)
+                    | Op::DeleteAttachment(..)
                     | Op::Upgrade
             );
             if older && who == 1 && unknown {
@@ -3216,4 +3474,214 @@ fn an_older_replica_resends_a_book_it_rated_before_its_registry_had_ratings() {
     use Op::*;
     let script = vec![(1, AddBook(2, 1, 1)), (1, SetRating(5, 2))];
     run_resending(8532624974645185712, 0, 0, &script).unwrap();
+}
+
+/// Three titles kept as one replica's own, each a blob below every reference held: the pins fill
+/// a page and must neither be listed nor keep the listing from moving on.
+#[test]
+fn titles_kept_as_a_replicas_own_never_stall_the_listing() {
+    use Op::*;
+    let script = vec![
+        (0, AddShelf(0)),
+        (0, AddBook(0, 0, 3)),
+        (0, AddBook(0, 1, 3)),
+        (0, AddBook(0, 2, 3)),
+        (0, SetCover(0, 0)),
+        (0, SetCover(1, 2)),
+        (0, Push),
+        (0, Pinned(0, 1)),
+        (0, Pinned(1, 1)),
+        (0, Pinned(2, 1)),
+        (0, Pinned(1, 0)),
+        (0, Sync),
+        (1, Sync),
+        (1, SetTitle(0, 1)),
+        (1, Sync),
+        (0, Sync),
+    ];
+    for seed in 0..4 {
+        run(seed, &script).unwrap();
+    }
+}
+
+/// Found at 32 cases: a title kept as peer 0's own is released by a write delivered later, and
+/// was never owed to any send.
+#[test]
+fn a_title_kept_as_its_own_and_later_released_is_owed_nothing() {
+    use Op::*;
+    let script = vec![
+        (2, Sync),
+        (3, Sync),
+        (2, Sync),
+        (3, AddBook(4, 2, 2)),
+        (0, AddTag(1, 0)),
+        (4, SetStatus(5, 3)),
+        (3, Deliver(4019901953634309706, false, true)),
+        (2, Purge),
+        (0, SetSeriesCode(0, 0)),
+        (4, RenameShelf(5, 0)),
+        (4, Log(4, false)),
+        (3, AddMark(3, 1)),
+        (4, SetNote(2, 1)),
+        (4, Log(3, true)),
+        (1, Purge),
+        (0, Log(0, true)),
+        (1, SetFavourite(1, 0)),
+        (0, SetSeriesCode(1, 0)),
+        (1, AddAttachment(3, 1)),
+        (3, AddBook(0, 1, 2)),
+        (4, AddMark(3, 2)),
+        (3, SetScan(4, 0)),
+        (4, SetCover(0, 0)),
+        (0, DeleteMark(4)),
+        (1, AddShelf(0)),
+        (1, SetExtra(5, 0)),
+        (1, AddVolume(5, 2)),
+        (1, AddAttachment(1, 0)),
+        (0, SetCover(0, 0)),
+        (1, AddAuthor(2)),
+        (3, Log(1, true)),
+        (2, AddBook(2, 0, 2)),
+        (3, SetSetting(1, 2)),
+        (4, SetCover(1, 0)),
+        (0, AddShelf(0)),
+        (1, AddAuthor(0)),
+        (0, SetTitle(0, 2)),
+        (3, AddAttachment(0, 3)),
+        (4, AddTag(1, 1)),
+        (3, DeleteTag(5)),
+        (2, AddTag(4, 0)),
+        (0, Log(0, true)),
+        (3, SetStatus(2, 0)),
+        (4, Deliver(9893601081946180798, false, false)),
+        (1, AddBook(2, 2, 2)),
+        (2, SetCover(4, 2)),
+        (0, AddAttachment(3, 1)),
+        (0, AddNote(5, 1)),
+        (3, AddMark(5, 2)),
+        (1, Deliver(18138133055768263563, false, true)),
+        (0, Pinned(0, 2)),
+        (4, Deliver(4223627420028885671, true, false)),
+        (4, AddAttachment(0, 0)),
+        (0, DeleteShelf(2)),
+        (0, AddTag(5, 0)),
+        (1, SetNote(1, 2)),
+        (4, AddVolume(3, 1)),
+        (4, SetSetting(1, 1)),
+        (4, SetScan(3, 0)),
+        (3, AddBook(3, 2, 0)),
+        (1, Deliver(15420451650328217620, false, true)),
+        (0, AddAuthor(0)),
+        (0, AddTag(4, 0)),
+        (0, Deliver(16942152408861462063, false, true)),
+        (4, SetIsbn(0, 3)),
+        (0, AddAuthor(2)),
+        (1, AddAttachment(3, 3)),
+        (0, MoveBookDeleteShelf(4, 1)),
+        (4, RenameShelf(5, 2)),
+        (3, SetExtra(3, 1)),
+        (4, Deliver(15089938181745806929, true, false)),
+        (3, SetScan(1, 0)),
+        (3, SetIsbn(5, 3)),
+        (0, SetTitle(0, 1)),
+        (3, AddTag(4, 0)),
+        (2, SetTagNote(1, 0)),
+        (0, Log(2, true)),
+        (4, RenameShelf(3, 1)),
+        (2, Deliver(10024521848954104531, false, false)),
+        (3, AddSeries(1, 1)),
+        (3, AddBook(2, 2, 1)),
+        (3, SetScan(0, 1)),
+        (2, SetExtra(2, 0)),
+        (4, SetTitle(1, 1)),
+        (2, AddVolume(5, 0)),
+        (4, SetStatus(2, 3)),
+        (0, Sync),
+        (4, Deliver(14531169433190373776, true, false)),
+        (0, AddMark(2, 2)),
+        (0, Log(2, false)),
+        (1, Deliver(14067599918911493962, true, false)),
+        (1, AddCover(2)),
+        (0, Deliver(4500746534554028341, false, false)),
+        (4, SetScan(4, 2)),
+        (3, SetExtra(3, 2)),
+        (2, AddNote(0, 2)),
+        (1, AddSeries(0, 2)),
+        (4, AddMark(5, 0)),
+        (0, Log(2, false)),
+        (3, AddCover(5)),
+    ];
+    run_found(143749082451908664, &script).unwrap();
+}
+
+/// An edit captured before a suspend that a baseline resume ends is the application's, and is
+/// sent: only what was written while capture was suspended is kept as the replica's own.
+#[test]
+fn a_baseline_resume_sends_an_edit_captured_before_it() {
+    use Op::*;
+    let script = vec![
+        (0, AddShelf(0)),
+        (0, AddBook(0, 0, 3)),
+        (0, AddBook(0, 1, 3)),
+        (0, Push),
+        (0, SetIsbn(0, 1)),
+        (0, Pinned(0, 1)),
+        (0, Pinned(1, 1)),
+        (0, Push),
+        (1, Sync),
+        (0, Sync),
+    ];
+    for seed in 0..4 {
+        run(seed, &script).unwrap();
+    }
+}
+
+/// A copied database, a field kept as one copy's own and two writes of a book's cover: taking
+/// everything in, no replica reports dropped a file it still refers to.
+#[test]
+fn a_copy_and_two_covers_drop_only_files_no_longer_referred_to() {
+    use Op::*;
+    let script = vec![
+        (0, AddShelf(0)),
+        (0, AddShelf(0)),
+        (0, AddShelf(0)),
+        (4, AddShelf(0)),
+        (4, Sync),
+        (1, AddShelf(0)),
+        (1, AddBook(0, 0, 0)),
+        (1, Sync),
+        (2, Deliver(2882088239095575907, false, false)),
+        (2, SetCover(0, 1)),
+        (0, AddShelf(0)),
+        (2, Pinned(0, 0)),
+        (3, Sync),
+        (1, SetCover(0, 2)),
+        (3, Copy(2, 0)),
+    ];
+    run(12009312642255426968, &script).unwrap();
+}
+
+/// The sender's upgrade widens the books' set before a write of the set by a replica not yet
+/// upgraded reaches it, so it shows that write, without the rating; a replica of the older version
+/// given the resend and then upgraded records the set again with the rating it holds, and the
+/// sender shows that record once it has it.
+#[test]
+fn an_older_replica_upgraded_after_a_resend_shows_the_senders_set() {
+    use Op::*;
+    let script = vec![
+        (2, AddBook(3, 2, 2)),
+        (2, AddTag(2, 0)),
+        (3, Upgrade),
+        (2, Sync),
+        (3, Log(2, false)),
+        (3, AddAuthor(2)),
+        (1, Sync),
+        (3, SetRating(4, 1)),
+        (3, Push),
+        (1, Upgrade),
+        (2, SetStatus(3, 2)),
+        (2, Sync),
+        (1, Deliver(5419845675064037728, true, false)),
+    ];
+    run_resending(5656282482561251473, 0, 0, &script).unwrap();
 }

@@ -289,6 +289,11 @@ enum Call {
     GroupOf,
     GidOf,
     Inspect,
+    Files,
+    Refers,
+    HeldFiles,
+    NothingPending,
+    PurgeStep,
 }
 
 const CALLS: &[Call] = &[
@@ -314,6 +319,11 @@ const CALLS: &[Call] = &[
     Call::GroupOf,
     Call::GidOf,
     Call::Inspect,
+    Call::Files,
+    Call::Refers,
+    Call::HeldFiles,
+    Call::NothingPending,
+    Call::PurgeStep,
 ];
 
 /// What a call returned: `Ok`, with the answer where it is a count or a flag, or the error.
@@ -374,6 +384,17 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .await
             .map(|_| String::new()),
         Call::Inspect => replica.inspect(conn).await.map(|_| String::new()),
+        Call::Files => replica.files(conn, None, 10).await.map(|_| String::new()),
+        Call::Refers => replica
+            .refers(conn, &[fongo_sync_sqlite::FileRef::of(b"Middlemarch").hash])
+            .await
+            .map(|_| String::new()),
+        Call::HeldFiles => replica.files_to_claim(conn).await.map(|_| String::new()),
+        Call::NothingPending => replica.nothing_pending(conn).await.map(|v| v.to_string()),
+        Call::PurgeStep => replica
+            .purge_step(conn, u64::MAX, None, 10)
+            .await
+            .map(|_| String::new()),
     })
 }
 
@@ -386,6 +407,8 @@ enum Laid {
     Newer,
     /// Kernel tables of layout 3, laid down as the upgrade tests lay them.
     Older,
+    /// Kernel tables of layout 4, laid down as the upgrade tests lay them.
+    OlderFour,
     /// Kernel tables of layout 2, which this build does not upgrade.
     Unknown,
     /// Kernel tables that record no layout.
@@ -449,10 +472,21 @@ async fn laid(state: Laid) -> (SqliteConnection, Replica) {
             replica.suspend(&mut c).await.unwrap();
             &["UPDATE books SET title = 'Romola!' WHERE id = 2"]
         }
-        Laid::Newer => &["UPDATE fongo_meta SET value = 5 WHERE key = 'layout'"],
+        Laid::Newer => &["UPDATE fongo_meta SET value = 6 WHERE key = 'layout'"],
         Laid::Older => &[
             "DROP TABLE fongo_found",
+            "DROP INDEX fongo_shadow_files",
+            "DROP INDEX fongo_foreign_files",
+            "DROP INDEX fongo_pins_files",
+            "ALTER TABLE fongo_pins DROP COLUMN shown",
             "UPDATE fongo_meta SET value = 3 WHERE key = 'layout'",
+        ],
+        Laid::OlderFour => &[
+            "DROP INDEX fongo_shadow_files",
+            "DROP INDEX fongo_foreign_files",
+            "DROP INDEX fongo_pins_files",
+            "ALTER TABLE fongo_pins DROP COLUMN shown",
+            "UPDATE fongo_meta SET value = 4 WHERE key = 'layout'",
         ],
         Laid::Unknown => &["UPDATE fongo_meta SET value = 2 WHERE key = 'layout'"],
         Laid::Unrecorded => &["DELETE FROM fongo_meta WHERE key = 'layout'"],
@@ -470,19 +504,32 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
     let ok = |unchanged: bool| ("Ok".to_string(), unchanged);
     let read = matches!(
         call,
-        Outbox | Merged | Made | WrittenHere | GidForKey | KeyForGid | GroupOf | GidOf | Inspect
+        Outbox
+            | Merged
+            | Made
+            | WrittenHere
+            | GidForKey
+            | KeyForGid
+            | GroupOf
+            | GidOf
+            | Inspect
+            | Files
+            | Refers
+            | HeldFiles
     );
     match state {
         Laid::Installed => match call {
             Installed | Suspended => (format!("Ok({})", call == Installed), true),
             UncollectedRows => ("Ok(1)".into(), true),
+            NothingPending => ("Ok(false)".into(), true),
             _ => ok(read),
         },
         Laid::Suspended | Laid::TriggersLost | Laid::OddFlag => match call {
-            Install | InstallStep | Collect | CollectStep | Apply | UncollectedRows => {
+            Install | InstallStep | Collect | CollectStep | Apply | UncollectedRows | PurgeStep => {
                 refused("Suspended")
             }
             Installed | Suspended => ("Ok(true)".into(), true),
+            NothingPending => ("Ok(false)".into(), true),
             // Without a record, suspending records one.
             Suspend => ok(!matches!(state, Laid::TriggersLost)),
             _ => ok(read),
@@ -491,19 +538,20 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Uninstall => ok(false),
             _ => ("Err(Corrupt(".into(), true),
         },
-        Laid::Newer => refused("NewerLayout { found: 5, known: 4 }"),
-        Laid::Older => match call {
+        Laid::Newer => refused("NewerLayout { found: 6, known: 5 }"),
+        Laid::Older | Laid::OlderFour => match call {
             Install | InstallStep | Resume | Uninstall => ok(false),
             Suspended => ("Ok(false)".into(), true),
-            _ => refused("OlderLayout { found: 3, known: 4 }"),
+            _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 5 }"),
+            _ => refused("OlderLayout { found: 4, known: 5 }"),
         },
         Laid::Unknown => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: Some(2), known: 4 }"),
+            _ => refused("UnknownLayout { found: Some(2), known: 5 }"),
         },
         Laid::Unrecorded => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: None, known: 4 }"),
+            _ => refused("UnknownLayout { found: None, known: 5 }"),
         },
         Laid::Absent | Laid::ClientOnly => match call {
             Install | InstallStep | Resume => ok(false),
@@ -526,6 +574,7 @@ async fn every_call_in_every_state() {
         Laid::Suspended,
         Laid::Newer,
         Laid::Older,
+        Laid::OlderFour,
         Laid::Unknown,
         Laid::Unrecorded,
         Laid::Absent,
@@ -556,14 +605,16 @@ async fn every_call_in_every_state() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Layout 3 is upgraded by an install, and only then do the other calls work on it.
+/// Layouts 3 and 4 are upgraded by an install, and only then do the other calls work on them.
 #[tokio::test]
 async fn an_older_layout_works_once_installed() {
-    for &c in CALLS {
-        let (mut conn, replica) = laid(Laid::Older).await;
-        replica.install(&mut conn).await.unwrap();
-        let got = call(c, &replica, &mut conn).await;
-        assert!(got.starts_with("Ok"), "{c:?}: {got}");
+    for state in [Laid::Older, Laid::OlderFour] {
+        for &c in CALLS {
+            let (mut conn, replica) = laid(state).await;
+            replica.install(&mut conn).await.unwrap();
+            let got = call(c, &replica, &mut conn).await;
+            assert!(got.starts_with("Ok"), "{state:?} {c:?}: {got}");
+        }
     }
 }
 
@@ -653,6 +704,7 @@ enum Writer {
     Uninstall,
     Acknowledge,
     ReleaseBases,
+    PurgeStep,
 }
 
 const WRITERS: &[Writer] = &[
@@ -666,6 +718,7 @@ const WRITERS: &[Writer] = &[
     Writer::Uninstall,
     Writer::Acknowledge,
     Writer::ReleaseBases,
+    Writer::PurgeStep,
 ];
 
 async fn write(w: Writer, replica: &Replica, conn: &mut SqliteConnection) -> Result<(), Error> {
@@ -680,6 +733,7 @@ async fn write(w: Writer, replica: &Replica, conn: &mut SqliteConnection) -> Res
         Writer::Uninstall => replica.uninstall(conn).await,
         Writer::Acknowledge => replica.acknowledge(conn, i64::MAX).await,
         Writer::ReleaseBases => replica.release_bases(conn, i64::MAX).await,
+        Writer::PurgeStep => replica.purge_step(conn, u64::MAX, None, 10).await.map(drop),
     }
 }
 
@@ -811,11 +865,11 @@ fn pinned(inspection: &fongo_sync_sqlite::Inspection, field: &str) -> bool {
 }
 
 /// Capture dropped without a suspend being recorded, as a build that recorded none left it, at
-/// this layout or at layout 3: an install is refused, and a resume compares the tables as after
-/// a suspend, sending or keeping what was written meanwhile as asked.
+/// this layout or at layouts 4 and 3: an install is refused, and a resume compares the tables as
+/// after a suspend, sending or keeping what was written meanwhile as asked.
 #[tokio::test]
 async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
-    for layout in [4, 3] {
+    for layout in [5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let world = World::new(10);
             let mut c = database(&world, 0).await;
@@ -826,13 +880,19 @@ async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
             sent(&replica, &mut c).await;
             drop_triggers(&mut c, "fongo%").await;
             run(&mut c, "UPDATE books SET title = 'Romola'").await;
-            if layout == 3 {
-                run(&mut c, "DROP TABLE fongo_found").await;
+            if layout < 5 {
+                run(&mut c, "DROP INDEX fongo_shadow_files").await;
+                run(&mut c, "DROP INDEX fongo_foreign_files").await;
+                run(&mut c, "DROP INDEX fongo_pins_files").await;
+                run(&mut c, "ALTER TABLE fongo_pins DROP COLUMN shown").await;
                 run(
                     &mut c,
-                    "UPDATE fongo_meta SET value = 3 WHERE key = 'layout'",
+                    &format!("UPDATE fongo_meta SET value = {layout} WHERE key = 'layout'"),
                 )
                 .await;
+            }
+            if layout == 3 {
+                run(&mut c, "DROP TABLE fongo_found").await;
             }
             let at = format!("layout {layout}, {how:?}");
             let before = dump(&mut c).await;
@@ -1531,5 +1591,120 @@ async fn a_found_row_that_waits_keeps_the_oldest_clock_through_a_resume() {
     );
     for lose in [false, true] {
         assert_eq!(adopted(Some(lose)).await, installed, "lost by hand: {lose}");
+    }
+}
+
+/// Names beginning `fongo_` are the kernel's and its client's, but only its own objects are
+/// touched: an application's tables and triggers of such names, and tables whose names merely
+/// look like the client's, survive a first install, a suspend and resume, and an uninstall. A
+/// collection on a table so named is refused.
+#[tokio::test]
+async fn only_the_kernels_own_objects_are_touched() {
+    let world = World::new(30);
+    let mut c = database(&world, 0).await;
+    for sql in [
+        "CREATE TABLE fongo_cache (k TEXT, v TEXT)",
+        "INSERT INTO fongo_cache VALUES ('reading list', 'Middlemarch')",
+        "CREATE TABLE Fongo_Archive (k TEXT)",
+        "INSERT INTO Fongo_Archive VALUES ('kept')",
+        "CREATE TABLE fongo_clientele (k TEXT)",
+        "CREATE TABLE fongoXclient_y (k TEXT)",
+        "CREATE TABLE audit (title TEXT)",
+        "CREATE TRIGGER fongo_audit_ai AFTER INSERT ON books BEGIN
+            INSERT INTO audit VALUES (NEW.title); END",
+        "CREATE TABLE fongo_client_state (library BLOB PRIMARY KEY)",
+    ] {
+        run(&mut c, sql).await;
+    }
+    let replica = Replica::new(registry());
+    let theirs = async |c: &mut SqliteConnection| -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT type || ' ' || name FROM sqlite_master
+              WHERE name IN ('fongo_cache', 'Fongo_Archive', 'fongo_clientele', 'fongoXclient_y',
+                             'fongo_audit_ai', 'fongo_client_state')
+              ORDER BY name",
+        )
+        .fetch_all(c)
+        .await
+        .unwrap()
+    };
+    let mine = [
+        "table Fongo_Archive",
+        "table fongoXclient_y",
+        "trigger fongo_audit_ai",
+        "table fongo_cache",
+        "table fongo_clientele",
+    ];
+    replica.install(&mut c).await.unwrap();
+    // The client's tables, left without the kernel's, are gone; the application's stay.
+    assert_eq!(theirs(&mut c).await, mine);
+    run(&mut c, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+    replica.collect(&mut c).await.unwrap();
+    replica.suspend(&mut c).await.unwrap();
+    replica.resume(&mut c, Resume::Send).await.unwrap();
+    replica.install(&mut c).await.unwrap();
+    run(&mut c, "INSERT INTO books (title) VALUES ('Romola')").await;
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(audited, 2, "the application's trigger still runs");
+    replica.uninstall(&mut c).await.unwrap();
+    assert_eq!(theirs(&mut c).await, mine);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_cache")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    let named = Registry::new(vec![
+        Collection::minted("books", "fongo_books", "id").field("title"),
+    ]);
+    match named {
+        Err(Error::Registry(message)) => assert!(message.contains("reserved"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A trigger of the application's named as a capture trigger the registry needs is refused by
+/// name, by a first install, an install in steps and a resume alike, leaving the database as it
+/// was; renamed, it is left alone.
+#[tokio::test]
+async fn a_trigger_named_as_a_capture_trigger_is_refused() {
+    let world = World::new(31);
+    let replica = Replica::new(registry());
+    let mine = |name: &str| {
+        format!(
+            "CREATE TRIGGER {name} AFTER INSERT ON books BEGIN
+                UPDATE books SET title = upper(NEW.title) WHERE id = NEW.id; END"
+        )
+    };
+    let refused = |outcome: Result<(), Error>, name: &str| match outcome {
+        Err(Error::Reserved { name: named }) => assert_eq!(named, name),
+        other => panic!("{name}: {other:?}"),
+    };
+    for (n, name) in ["fongo_books_ai", "FONGO_notes_AD"].into_iter().enumerate() {
+        let mut c = database(&world, n as u64).await;
+        run(&mut c, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+        run(&mut c, &mine(name)).await;
+        let before = dump(&mut c).await;
+        refused(replica.install(&mut c).await, name);
+        refused(replica.install_step(&mut c, 1).await.map(drop), name);
+        assert_eq!(dump(&mut c).await, before, "{name}");
+        run(&mut c, &format!("DROP TRIGGER {name}")).await;
+        replica.install(&mut c).await.unwrap();
+        replica.collect(&mut c).await.unwrap();
+        replica.suspend(&mut c).await.unwrap();
+        run(&mut c, &mine(name)).await;
+        let before = dump(&mut c).await;
+        refused(replica.resume(&mut c, Resume::Send).await, name);
+        assert_eq!(dump(&mut c).await, before, "{name}");
+        run(&mut c, &format!("DROP TRIGGER {name}")).await;
+        run(&mut c, &mine("books_upper")).await;
+        replica.resume(&mut c, Resume::Send).await.unwrap();
+        run(&mut c, "INSERT INTO books (title) VALUES ('Romola')").await;
+        assert_eq!(titles(&mut c).await, ["Middlemarch", "ROMOLA"]);
+        replica.collect(&mut c).await.unwrap();
+        let sent = sent(&replica, &mut c).await;
+        assert!(sends(&sent, "ROMOLA"), "{sent:?}");
     }
 }
