@@ -1895,7 +1895,17 @@ async fn resent_shows_the_same(
     } else {
         outbox
     };
-    let want = shown(&mut from.conn, &from.replica).await;
+    // A field the sender keeps as its own on resuming shows its own value there and is not
+    // resent: it is left out of every comparison of rows.
+    let pinned = support::pinned(&support::read(&mut from.conn, &from.replica).await);
+    let apart = |mut shown: (
+        fongo_sync_sqlite::core::model::View,
+        BTreeSet<(String, Gid)>,
+    )| {
+        support::without(&mut shown.0, &pinned);
+        shown
+    };
+    let want = apart(shown(&mut from.conn, &from.replica).await);
     let registry_of = |upgraded| Replica::new(registry(upgraded));
     let no_shared = |applied: &fongo_sync_sqlite::Applied, who: &str| {
         if !copied && !applied.shared.is_empty() {
@@ -1921,7 +1931,7 @@ async fn resent_shows_the_same(
         .await
         .unwrap();
     no_shared(&applied, "a new replica")?;
-    let got = shown(&mut fresh.conn, &fresh.replica).await;
+    let got = apart(shown(&mut fresh.conn, &fresh.replica).await);
     same_rows(&want, &got, "a new replica")?;
     same_facts(&mut from, &mut fresh, &want, &got).await?;
     if got.1.is_empty() {
@@ -1945,7 +1955,7 @@ async fn resent_shows_the_same(
     no_shared(&applied, "a replica of an older version, upgraded")?;
     same_rows(
         &want,
-        &shown(&mut old, &upgraded).await,
+        &apart(shown(&mut old, &upgraded).await),
         "a replica of an older version, upgraded",
     )?;
 
@@ -1973,7 +1983,7 @@ async fn resent_shows_the_same(
     no_shared(&applied, "a replica holding what was taken")?;
     same_rows(
         &want,
-        &shown(&mut holding.conn, &holding.replica).await,
+        &apart(shown(&mut holding.conn, &holding.replica).await),
         "a replica holding what was taken",
     )?;
     Ok(())
