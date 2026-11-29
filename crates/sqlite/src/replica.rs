@@ -367,6 +367,10 @@ const EVER_MADE: &[&str] = &[
 /// The prefix of the client's own tables, matched exactly.
 const CLIENT: &str = "fongo_client_";
 
+/// The client's table of files appended without their claims: an obligation to the server that
+/// outlives the state, so it is never dropped while it holds a row.
+const CLIENT_UNCLAIMED: &str = "fongo_client_unclaimed";
+
 /// Whether an object of the schema is one the kernel made: a table of [`EVER_MADE`], one of the
 /// client's (with `client`), or a capture trigger, named `fongo_<collection>_ai`, `_au` or `_ad`
 /// and marking rows in `fongo_dirty`.
@@ -503,6 +507,13 @@ fn drop_made(db: &Db, kind: &str, made: impl Fn(&str, &str) -> bool) -> Result<(
     )?;
     for row in names {
         let name = as_text(&row[0])?;
+        if name == CLIENT_UNCLAIMED
+            && !db
+                .query(&format!("SELECT 1 FROM {} LIMIT 1", quoted(name)), &[])?
+                .is_empty()
+        {
+            continue;
+        }
         if made(name, as_text(&row[1])?) {
             db.exec(&format!("DROP {kind} IF EXISTS {}", quoted(name)), &[])?;
         }

@@ -84,6 +84,7 @@
 mod credentials;
 mod error;
 mod fault;
+mod files;
 mod library;
 mod notify;
 mod rpc;
@@ -96,6 +97,7 @@ pub use credentials::{
 };
 pub use error::Error;
 pub use fault::{Fingerprint, LogFault, fingerprint, log_fault, resend_all};
+pub use files::{FilesReport, note_files};
 pub use fongo_sync_protocol as protocol;
 pub use fongo_sync_sqlite as sqlite;
 pub use library::{

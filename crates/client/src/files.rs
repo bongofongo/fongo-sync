@@ -1,0 +1,766 @@
+//! Files beside the rows: claiming the files each envelope sets references to, recording the
+//! contents the state stops referring to, reporting the position the device has settled at, and
+//! retiring contents nothing refers to. No file's bytes move here.
+//!
+//! The rules are the protocol's (`fongo_sync_protocol::api`, "Deleting files"). How this client
+//! keeps them:
+//!
+//! - An envelope whose changes set references to files goes to the claiming append with the ids
+//!   of those files, which [`fongo_sync_sqlite::Outbox::files`] gives, and is cut so that it names
+//!   no more than the server's [`Capabilities::max_query_ids`]. One sent to the plain append
+//!   instead, because the server does not offer files or refused the claiming append, has its
+//!   ids written to `fongo_client_unclaimed` before it is sent, and they are claimed before the
+//!   device next reports that it has settled.
+//! - Every operation of a sync that merges reports the contents its state stopped referring to,
+//!   which are kept as candidates in the transaction of that operation. An envelope refused or
+//!   stepped past is recorded as skipped in the transaction that moves the cursor past it; from
+//!   then on the device records and retires nothing, until it joins afresh.
+//! - The settled report and the retirements are judged from one read of the database: the cursor,
+//!   whether an envelope is being sent or one of this device's lies in the log past the cursor,
+//!   whether anything is pending and which files rows held back name
+//!   ([`Replica::settling`]), and which candidates the state refers to
+//!   ([`Replica::refers`]). Nothing is written between that read and the requests it decides.
+//!   No claim is made while an envelope is recorded as being sent, since its plain append may not
+//!   have landed. A stored or resolved fault in the log stops every request of this phase.
+//! - Other connections may write, collect, apply or resume while a sync runs. Just before the
+//!   settled report, the client checks that no other connection has committed since that read,
+//!   and leaves the report to a later sync if one has. What remains is the protocol's first
+//!   limit: a write made between that check and the server's recording of the report counts as
+//!   made after the report, so a file it names can be deleted if it is sent without its claim.
+
+use std::collections::{BTreeSet, HashSet};
+
+use fongo_sync_protocol::api::{
+    Appended, BlobIds, Capabilities, ClaimingAppend, CompleteBlobs, ErrorCode, MissingBlobs,
+    RetireBlobs, Route, Settled,
+};
+use fongo_sync_protocol::{BlobId, ContentHash, FileRef, LibraryId, open};
+use fongo_sync_sqlite::core::{Change, Value};
+use fongo_sync_sqlite::{FileChanges, Replica};
+use sqlx::{Connection, Row, SqliteConnection};
+
+use crate::credentials::Credentials;
+use crate::error::Error;
+use crate::rpc::{Body, Rpc, json};
+use crate::state::{self, as_i64, seq_of};
+use crate::sync::{Apply, Steps, abandon};
+use crate::transport::{Method, Transport};
+
+/// Seconds between two retirements, or two queries, of one candidate.
+pub(crate) const RESEND_SECS: u64 = 86_400;
+/// Ids per list where the server states no maximum.
+const DEFAULT_IDS: usize = 1_000;
+/// Lists of candidates one sync looks at.
+const DUE_LISTS: usize = 4;
+
+/// What one sync did about files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FilesReport {
+    /// The server offered files ([`Capabilities::blobs`]) when the sync began.
+    pub offered: bool,
+    /// Ids claimed, with an append or at the claim route, counted once per request.
+    pub claimed: usize,
+    /// Envelopes setting references to files that were appended without their claims, to be
+    /// claimed before the next settled report.
+    pub plain: usize,
+    /// Why the server refused a claiming append, which was then appended plainly.
+    pub claims_refused: Option<ErrorCode>,
+    /// The position this sync reported the device settled at.
+    pub settled: Option<u64>,
+    /// Ids this sync asked the server to retire.
+    pub retired: usize,
+    /// The server refused a claim, a settled report, a query or a retirement with this code:
+    /// what depended on it waits for a later sync.
+    pub refused: Option<ErrorCode>,
+    /// This device has skipped an envelope, or cannot tell whether it did, so it never retires
+    /// a file again until it joins the library afresh.
+    pub skipped: bool,
+    /// Claiming, settling or retiring stopped on this failure, such as a lost answer, after the
+    /// rows were exchanged; the sync still succeeds, and the next one tries again.
+    pub failed: Option<String>,
+}
+
+/// Ids per list, at least one.
+pub(crate) fn id_limit(caps: &Capabilities) -> usize {
+    caps.max_query_ids
+        .map_or(DEFAULT_IDS, |n| usize::try_from(n).unwrap_or(usize::MAX))
+        .max(1)
+}
+
+/// The ids of `files`, once each, in their order.
+pub(crate) fn ids_of(credentials: &Credentials, files: &[FileRef]) -> Vec<BlobId> {
+    let key = credentials.library().file_name_key();
+    let mut seen = HashSet::new();
+    files
+        .iter()
+        .map(|f| key.blob_id(&f.hash))
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// How many of `changes`, from the front, set references to at most `max` distinct ids, where
+/// `files` is what the outbox gives for all of them: a change counts when its value is one of
+/// those references. At least 1 when `changes` is not empty, as one change sets at most one.
+pub(crate) fn claim_cut(
+    credentials: &Credentials,
+    changes: &[Change],
+    files: &[FileRef],
+    max: usize,
+) -> usize {
+    let key = credentials.library().file_name_key();
+    let named: HashSet<Vec<u8>> = files.iter().map(FileRef::encode).collect();
+    let mut ids = HashSet::new();
+    for (n, change) in changes.iter().enumerate() {
+        if let Value::Blob(bytes) = &change.value
+            && named.contains(bytes)
+            && let Ok(file) = FileRef::decode(bytes)
+        {
+            ids.insert(key.blob_id(&file.hash));
+            if ids.len() > max.max(1) {
+                return n;
+            }
+        }
+    }
+    changes.len()
+}
+
+/// The ids an envelope recorded by an earlier layout claims: every value of its changes that is
+/// a reference, in any field, which is never fewer than the outbox gave. One that does not open is
+/// refused: what it names cannot be claimed, and it must not be appended without its claims.
+pub(crate) fn envelope_claims(
+    credentials: &Credentials,
+    envelope: &[u8],
+) -> Result<Vec<BlobId>, Error> {
+    let opened = open(envelope, credentials.library(), |_| {
+        Some(credentials.device().verifying_key())
+    })
+    .map_err(|_| {
+        state::corrupt(
+            "the envelope recorded as being sent does not open, so its files are unknown",
+        )
+    })?;
+    let files: Vec<FileRef> = opened
+        .changes
+        .iter()
+        .filter_map(|c| match &c.value {
+            Value::Blob(b) => FileRef::decode(b).ok(),
+            _ => None,
+        })
+        .collect();
+    Ok(ids_of(credentials, &files))
+}
+
+/// Records that the device skipped the envelope at `seq`, keeping the lowest, and forgets every
+/// candidate, since the device never retires again.
+pub(crate) async fn record_skipped(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    seq: u64,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE fongo_client_state SET skipped = min(coalesce(skipped, ?1), ?1) WHERE library = ?2",
+    )
+    .bind(as_i64(seq)?)
+    .bind(&library.0[..])
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM fongo_client_retiring WHERE library = ?")
+        .bind(&library.0[..])
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Keeps `hashes` as candidates to retire, due at once, unless the device has skipped an
+/// envelope. A candidate kept already begins again: what a retirement sent before found, such as
+/// a file since deleted and uploaded again, no longer stands.
+pub(crate) async fn add_candidates(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    hashes: &[ContentHash],
+    now: u64,
+) -> Result<(), Error> {
+    for hash in hashes {
+        sqlx::query(
+            "INSERT INTO fongo_client_retiring (library, hash, since)
+             SELECT ?1, ?2, ?3 WHERE EXISTS (
+                SELECT 1 FROM fongo_client_state WHERE library = ?1 AND skipped IS NULL)
+             ON CONFLICT (library, hash)
+             DO UPDATE SET sent_at = NULL, sent_through = NULL, added = added + 1",
+        )
+        .bind(&library.0[..])
+        .bind(&hash.0[..])
+        .bind(i64::try_from(now).unwrap_or(i64::MAX))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Keeps `ids` to claim before the next settled report.
+pub(crate) async fn add_unclaimed(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    ids: &[BlobId],
+) -> Result<(), Error> {
+    for id in ids {
+        sqlx::query(
+            "INSERT INTO fongo_client_unclaimed (library, id) VALUES (?, ?)
+             ON CONFLICT (library, id) DO UPDATE SET added = added + 1",
+        )
+        .bind(&library.0[..])
+        .bind(&id.0[..])
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Takes from what an operation the application ran itself reports, such as
+/// [`Replica::collect_reported`], [`Replica::purge_step`] or [`Replica::declare_same`], the
+/// contents the state stopped referring to, as candidates to retire. A sync takes them from its
+/// own operations. A content left out is never retired by this device, which is never unsafe:
+/// the file stays on the server.
+///
+/// It may run inside the caller's transaction, ideally the one of the operation it reports on.
+/// `now` is the current unix time in seconds.
+pub async fn note_files(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    changes: &FileChanges,
+    now: u64,
+) -> Result<(), Error> {
+    if changes.dropped.is_empty() {
+        return Ok(());
+    }
+    let mut tx = conn.begin().await?;
+    state::ensure(&mut tx, library).await?;
+    add_candidates(&mut tx, library, &changes.dropped, now).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Adds what a later operation did to the files to what earlier ones did, by net effect: a
+/// content dropped and then referred to again is neither dropped nor, if it was referred to
+/// before, added; one added and then dropped is dropped.
+pub(crate) fn merge_files(into: &mut FileChanges, from: FileChanges) {
+    let dropped: HashSet<ContentHash> = from.dropped.iter().copied().collect();
+    let added: HashSet<ContentHash> = from.added.iter().map(|f| f.hash).collect();
+    let before: HashSet<ContentHash> = into.dropped.iter().copied().collect();
+    into.added.retain(|f| !dropped.contains(&f.hash));
+    into.dropped.retain(|h| !added.contains(h));
+    let mut known: BTreeSet<Vec<u8>> = into.added.iter().map(FileRef::encode).collect();
+    for file in from.added {
+        if !before.contains(&file.hash) && known.insert(file.encode()) {
+            into.added.push(file);
+        }
+    }
+    into.added.sort_by_key(FileRef::encode);
+    for hash in from.dropped {
+        if !into.dropped.contains(&hash) {
+            into.dropped.push(hash);
+        }
+    }
+    for value in from.not_references {
+        if !into.not_references.contains(&value) {
+            into.not_references.push(value);
+        }
+    }
+}
+
+/// Appends `envelope` claiming `ids`.
+pub(crate) async fn append_claiming<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    ids: &[BlobId],
+    envelope: Vec<u8>,
+) -> Result<u64, Error> {
+    let body = ClaimingAppend {
+        ids: ids.to_vec(),
+        envelope,
+    }
+    .encode();
+    let body = rpc
+        .call(
+            Method::Post,
+            Route::BatchesClaiming(credentials.library_id()).path(),
+            Body::Binary(body),
+            Some(credentials.device()),
+        )
+        .await?;
+    let appended: Appended = json(&body, "an append's answer is not the documented JSON")?;
+    if appended.seq == 0 || i64::try_from(appended.seq).is_err() {
+        return Err(Error::MalformedResponse(
+            "an append's sequence number is out of range",
+        ));
+    }
+    Ok(appended.seq)
+}
+
+/// Whether a claiming append was refused in one of the two ways the protocol lets the same
+/// envelope go to the plain append, to be claimed before the next settled report: the library has
+/// no room for a new record, or the route is not served, as it is not while the server does not
+/// offer files. Any other refusal fails the sync.
+pub(crate) fn refuses_the_claims(code: ErrorCode) -> bool {
+    matches!(code, ErrorCode::LibraryFull | ErrorCode::NotFound)
+}
+
+async fn post<T: Transport, N: Fn() -> u64 + Sync, B: serde::Serialize>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    route: Route,
+    body: &B,
+) -> Result<Vec<u8>, Error> {
+    let body = serde_json::to_vec(body).map_err(|_| Error::MalformedResponse("unserialisable"))?;
+    rpc.call(
+        Method::Post,
+        route.path(),
+        Body::Json(body),
+        Some(credentials.device()),
+    )
+    .await
+}
+
+/// What one read of the database says the device may report and retire.
+struct Snapshot {
+    /// The last envelope every envelope through which the state has dealt with.
+    cursor: u64,
+    sending: bool,
+    /// An envelope of this device's lies in the log past `cursor`.
+    past: bool,
+    skipped: bool,
+    settled_sent: u64,
+    unclaimed: bool,
+    pending: bool,
+    claim: Vec<FileRef>,
+    due: Vec<Due>,
+    /// A fault in the log is stored, or one was resolved since the sync began.
+    fault: bool,
+    /// SQLite's count of commits other connections made, to tell whether any came since.
+    version: i64,
+}
+
+/// A candidate due, as the snapshot read it.
+struct Due {
+    hash: ContentHash,
+    /// The state refers to it.
+    referred: bool,
+    /// A retirement of it was sent.
+    sent: bool,
+    /// How many times it was recorded: a write that acts on what the snapshot read applies only
+    /// while this is unchanged.
+    added: i64,
+}
+
+async fn snapshot(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    resets: i64,
+    library: LibraryId,
+    due: usize,
+    now: u64,
+) -> Result<Snapshot, Error> {
+    let mut tx = conn.begin().await?;
+    let read = async {
+        let row = sqlx::query(
+            "SELECT min(s.cursor, coalesce(s.anchor_seq, s.cursor)),
+                    s.sending_envelope IS NOT NULL, s.skipped IS NOT NULL, s.settled_sent,
+                    EXISTS (SELECT 1 FROM fongo_client_appended a
+                             WHERE a.library = s.library
+                               AND a.seq > min(s.cursor, coalesce(s.anchor_seq, s.cursor))),
+                    EXISTS (SELECT 1 FROM fongo_client_unclaimed u WHERE u.library = s.library),
+                    s.fault_kind IS NOT NULL OR s.resets != ?
+               FROM fongo_client_state s WHERE s.library = ?",
+        )
+        .bind(resets)
+        .bind(&library.0[..])
+        .fetch_one(&mut *tx)
+        .await?;
+        let version: i64 = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut *tx)
+            .await?;
+        let settling = replica.settling(&mut tx).await?;
+        let cutoff = i64::try_from(now.saturating_sub(RESEND_SECS)).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            "SELECT hash, sent_through IS NOT NULL, added FROM fongo_client_retiring
+              WHERE library = ? AND (sent_at IS NULL OR sent_at <= ?)
+              ORDER BY sent_at IS NOT NULL, sent_at, hash LIMIT ?",
+        )
+        .bind(&library.0[..])
+        .bind(cutoff)
+        .bind(i64::try_from(due).unwrap_or(i64::MAX))
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut hashes = Vec::with_capacity(rows.len());
+        let mut due = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let bytes: Vec<u8> = r.try_get(0)?;
+            let hash = <[u8; 32]>::try_from(bytes.as_slice())
+                .map_err(|_| state::corrupt("a candidate is not 32 bytes"))?;
+            hashes.push(ContentHash(hash));
+            due.push(Due {
+                hash: ContentHash(hash),
+                referred: false,
+                sent: r.try_get(1)?,
+                added: r.try_get(2)?,
+            });
+        }
+        for (due, referred) in due.iter_mut().zip(replica.refers(&mut tx, &hashes).await?) {
+            due.referred = referred;
+        }
+        Ok::<_, Error>(Snapshot {
+            cursor: seq_of(row.try_get(0)?)?,
+            sending: row.try_get(1)?,
+            skipped: row.try_get(2)?,
+            settled_sent: seq_of(row.try_get(3)?)?,
+            past: row.try_get(4)?,
+            unclaimed: row.try_get(5)?,
+            fault: row.try_get(6)?,
+            version,
+            pending: settling.pending,
+            claim: settling.claim,
+            due,
+        })
+    }
+    .await;
+    tx.rollback().await?;
+    read
+}
+
+/// Runs `write` in a write transaction of the sync's.
+async fn write<A: Apply, F>(
+    conn: &mut SqliteConnection,
+    steps: &mut Steps<'_, A>,
+    write: F,
+) -> Result<(), Error>
+where
+    F: AsyncFnOnce(&mut SqliteConnection) -> Result<(), Error>,
+{
+    let (mut tx, began) = steps.begin(conn).await?;
+    if let Err(error) = write(&mut tx).await {
+        return Err(abandon(tx, error).await);
+    }
+    tx.commit().await?;
+    steps.committed(began);
+    Ok(())
+}
+
+/// Turns a server's refusal into `Ok(None)`, noting it in the report.
+fn refused<V>(result: Result<V, Error>, report: &mut FilesReport) -> Result<Option<V>, Error> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(Error::Server { code, .. }) => {
+            report.refused = Some(code);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// After the outbox is sent: notes whether the server offers files, and where it does, claims
+/// the ids appended without their claims, reports the position the device settled at and retires
+/// the candidates its state does not refer to.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
+    rpc: &Rpc<'_, T, N>,
+    conn: &mut SqliteConnection,
+    steps: &mut Steps<'_, A>,
+    credentials: &Credentials,
+    caps: &Capabilities,
+    now: u64,
+    report: &mut FilesReport,
+) -> Result<(), Error> {
+    let library = credentials.library_id();
+    let seen: Option<i64> =
+        sqlx::query_scalar("SELECT blobs_seen FROM fongo_client_state WHERE library = ?")
+            .bind(&library.0[..])
+            .fetch_one(&mut *conn)
+            .await?;
+    let offered = i64::from(caps.blobs);
+    // A server never seen offering files needs no record that it does not.
+    if seen != Some(offered) && (caps.blobs || seen.is_some()) {
+        write(conn, steps, async |tx: &mut SqliteConnection| {
+            // A server that begins to offer files again voids every retirement through its head.
+            if offered == 1 && seen == Some(0) {
+                sqlx::query("UPDATE fongo_client_retiring SET sent_at = NULL WHERE library = ?")
+                    .bind(&library.0[..])
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("UPDATE fongo_client_state SET blobs_seen = ? WHERE library = ?")
+                .bind(offered)
+                .bind(&library.0[..])
+                .execute(&mut *tx)
+                .await?;
+            Ok(())
+        })
+        .await?;
+    }
+    if !caps.blobs {
+        return Ok(());
+    }
+    let max = id_limit(caps);
+    let claimed = claim_unclaimed(rpc, conn, steps, credentials, max, report).await?;
+    let resets = steps.resets;
+    let snap = snapshot(conn, steps.replica, resets, library, max * DUE_LISTS, now).await?;
+    report.skipped = snap.skipped;
+    let quiet = !snap.sending && !snap.pending && !snap.fault;
+    if quiet && !snap.skipped && !snap.past && snap.cursor > 0 && !snap.due.is_empty() {
+        retire(rpc, conn, steps, credentials, max, &snap, now, report).await?;
+    }
+    if claimed && quiet && !snap.unclaimed && snap.cursor > snap.settled_sent {
+        settle(rpc, conn, steps, credentials, max, &snap, report).await?;
+    }
+    Ok(())
+}
+
+/// Whether the database is as the snapshot read it, as far as a request about to go depends on
+/// it: with `any`, no other connection has committed since; otherwise no fault was stored or
+/// resolved since.
+async fn unchanged(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    resets: i64,
+    snap: &Snapshot,
+    any: bool,
+) -> Result<bool, Error> {
+    if any {
+        let version: i64 = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut *conn)
+            .await?;
+        return Ok(version == snap.version);
+    }
+    let fault: bool = sqlx::query_scalar(
+        "SELECT fault_kind IS NOT NULL OR resets != ? FROM fongo_client_state WHERE library = ?",
+    )
+    .bind(resets)
+    .bind(&library.0[..])
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(!fault)
+}
+
+/// Claims every id appended without its claim, forgetting each list once claimed. Returns
+/// whether all were.
+async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
+    rpc: &Rpc<'_, T, N>,
+    conn: &mut SqliteConnection,
+    steps: &mut Steps<'_, A>,
+    credentials: &Credentials,
+    max: usize,
+    report: &mut FilesReport,
+) -> Result<bool, Error> {
+    let library = credentials.library_id();
+    loop {
+        // An id is recorded before its plain append is sent, so while an envelope is recorded as
+        // being sent its append may not have landed yet, and a claim now would be recorded below
+        // it. The rows and that record are read in one transaction.
+        let mut tx = conn.begin().await?;
+        let read = async {
+            let sending: bool = sqlx::query_scalar(
+                "SELECT sending_envelope IS NOT NULL FROM fongo_client_state WHERE library = ?",
+            )
+            .bind(&library.0[..])
+            .fetch_one(&mut *tx)
+            .await?;
+            let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+                "SELECT id, added FROM fongo_client_unclaimed WHERE library = ? ORDER BY id LIMIT ?",
+            )
+            .bind(&library.0[..])
+            .bind(i64::try_from(max).unwrap_or(i64::MAX))
+            .fetch_all(&mut *tx)
+            .await?;
+            Ok::<_, Error>((sending, rows))
+        }
+        .await;
+        tx.rollback().await?;
+        let (sending, rows) = read?;
+        if rows.is_empty() {
+            return Ok(true);
+        }
+        if sending {
+            return Ok(false);
+        }
+        let bytes: Vec<u8> = rows.iter().flat_map(|(id, _)| id.clone()).collect();
+        let ids = state::ids_of(Some(bytes))?.unwrap_or_default();
+        let added: Vec<i64> = rows.iter().map(|(_, added)| *added).collect();
+        let claimed = post(
+            rpc,
+            credentials,
+            Route::BlobsClaim(library),
+            &BlobIds { ids: ids.clone() },
+        )
+        .await;
+        let Some(body) = refused(claimed, report)? else {
+            return Ok(false);
+        };
+        let _: MissingBlobs = json(&body, "a claim's answer is not the documented JSON")?;
+        report.claimed += ids.len();
+        // An id recorded again since it was read may name an envelope appended after the claim.
+        write(conn, steps, async |tx: &mut SqliteConnection| {
+            for (id, added) in ids.iter().zip(&added) {
+                sqlx::query(
+                    "DELETE FROM fongo_client_unclaimed WHERE library = ? AND id = ? AND added = ?",
+                )
+                .bind(&library.0[..])
+                .bind(&id.0[..])
+                .bind(added)
+                .execute(&mut *tx)
+                .await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+}
+
+/// Claims what rows held back and values kept as the device's own name, and then reports the
+/// snapshot's cursor as settled.
+async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
+    rpc: &Rpc<'_, T, N>,
+    conn: &mut SqliteConnection,
+    steps: &mut Steps<'_, A>,
+    credentials: &Credentials,
+    max: usize,
+    snap: &Snapshot,
+    report: &mut FilesReport,
+) -> Result<(), Error> {
+    let library = credentials.library_id();
+    let ids = ids_of(credentials, &snap.claim);
+    for list in ids.chunks(max) {
+        let claimed = post(
+            rpc,
+            credentials,
+            Route::BlobsClaim(library),
+            &BlobIds { ids: list.to_vec() },
+        )
+        .await;
+        let Some(body) = refused(claimed, report)? else {
+            return Ok(());
+        };
+        let _: MissingBlobs = json(&body, "a claim's answer is not the documented JSON")?;
+        report.claimed += list.len();
+    }
+    // The report asserts that nothing is unsent now: a write, apply or fault on another
+    // connection since the snapshot leaves it to the next sync.
+    if !unchanged(conn, library, steps.resets, snap, true).await? {
+        return Ok(());
+    }
+    let seq = snap.cursor;
+    let sent = post(rpc, credentials, Route::Settled(library), &Settled { seq }).await;
+    if refused(sent, report)?.is_none() {
+        return Ok(());
+    }
+    report.settled = Some(seq);
+    write(conn, steps, async |tx: &mut SqliteConnection| {
+        sqlx::query(
+            "UPDATE fongo_client_state SET settled_sent = max(settled_sent, ?) WHERE library = ?",
+        )
+        .bind(as_i64(seq)?)
+        .bind(&library.0[..])
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Forgets the due candidates the snapshot's state refers to, asks the server which of the rest
+/// it holds complete, and retires those through the snapshot's cursor. A candidate retired
+/// before that the server no longer holds complete is forgotten; one never complete is kept, to
+/// look at again a day later.
+#[allow(clippy::too_many_arguments)]
+async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
+    rpc: &Rpc<'_, T, N>,
+    conn: &mut SqliteConnection,
+    steps: &mut Steps<'_, A>,
+    credentials: &Credentials,
+    max: usize,
+    snap: &Snapshot,
+    now: u64,
+    report: &mut FilesReport,
+) -> Result<(), Error> {
+    let library = credentials.library_id();
+    let key = credentials.library().file_name_key();
+    let referred: Vec<&Due> = snap.due.iter().filter(|d| d.referred).collect();
+    let rest: Vec<&Due> = snap.due.iter().filter(|d| !d.referred).collect();
+    let mut retired = Vec::new();
+    let mut checked = Vec::new();
+    let mut gone = Vec::new();
+    for list in rest.chunks(max) {
+        let ids: Vec<BlobId> = list.iter().map(|d| key.blob_id(&d.hash)).collect();
+        let asked = post(
+            rpc,
+            credentials,
+            Route::BlobsQuery(library),
+            &BlobIds { ids: ids.clone() },
+        )
+        .await;
+        let Some(body) = refused(asked, report)? else {
+            break;
+        };
+        let complete: CompleteBlobs = json(&body, "a query's answer is not the documented JSON")?;
+        let complete: HashSet<BlobId> = complete.complete.into_iter().collect();
+        let mut to_retire = Vec::new();
+        for (&due, id) in list.iter().zip(&ids) {
+            if complete.contains(id) {
+                to_retire.push((due, *id));
+            } else if due.sent {
+                gone.push(due);
+            } else {
+                checked.push(due);
+            }
+        }
+        if to_retire.is_empty() {
+            continue;
+        }
+        if !unchanged(conn, library, steps.resets, snap, false).await? {
+            break;
+        }
+        let retire = RetireBlobs {
+            through: snap.cursor,
+            ids: to_retire.iter().map(|(_, id)| *id).collect(),
+        };
+        let sent = post(rpc, credentials, Route::BlobsRetire(library), &retire).await;
+        if refused(sent, report)?.is_none() {
+            break;
+        }
+        report.retired += to_retire.len();
+        retired.extend(to_retire.into_iter().map(|(d, _)| d));
+    }
+    let through = as_i64(snap.cursor)?;
+    let at = i64::try_from(now).unwrap_or(i64::MAX);
+    // A candidate recorded again since the snapshot is due again, whatever was found here.
+    write(conn, steps, async |tx: &mut SqliteConnection| {
+        for due in referred.iter().chain(&gone) {
+            sqlx::query(
+                "DELETE FROM fongo_client_retiring WHERE library = ? AND hash = ? AND added = ?",
+            )
+            .bind(&library.0[..])
+            .bind(&due.hash.0[..])
+            .bind(due.added)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (due, through) in retired
+            .iter()
+            .map(|d| (d, Some(through)))
+            .chain(checked.iter().map(|d| (d, None)))
+        {
+            sqlx::query(
+                "UPDATE fongo_client_retiring SET sent_at = ?, sent_through = coalesce(?, sent_through)
+                  WHERE library = ? AND hash = ? AND added = ?",
+            )
+            .bind(at)
+            .bind(through)
+            .bind(&library.0[..])
+            .bind(&due.hash.0[..])
+            .bind(due.added)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+}
