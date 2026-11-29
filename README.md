@@ -84,7 +84,9 @@ install in steps does this in its first step, as it adopts any change of the reg
 
 When two replicas each make a row that is valid alone and together break a rule of the
 application's own, such as a partial unique index, the kernel holds one of them back and the
-application settles it. `Replica::made` says which replica made an entity and
+application settles it. One device's own identity merge can produce such a clash too, as the
+merge takes each field from the member that wrote it last and a unique index over several fields
+can receive a combination no row held. `Replica::made` says which replica made an entity and
 `Replica::written_here` whether this replica made the latest write among a list of its fields,
 such as those a unique index reads. Each is read from
 the merged changes alone, so that one replica decides and the others wait for its write. The

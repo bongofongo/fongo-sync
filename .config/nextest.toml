@@ -4,3 +4,29 @@
 slow-timeout = { period = "60s", terminate-after = 10 }
 # A test that passes only when tried again is a failing test.
 retries = 0
+
+# These take one to four minutes of CPU each and up to four times that when the machine is busy,
+# so they are killed after thirty minutes instead.
+[[profile.default.overrides]]
+filter = '''
+package(fongo-sync-sqlite) & (
+    (binary(property) & (
+        test(=replicas_agree_with_the_model_at_every_step_and_show_its_view_at_the_end)
+        | test(=replicas_sharing_a_node_agree_with_the_model_at_every_step_and_show_its_view_at_the_end)
+        | test(=what_a_replica_resends_shows_its_rows_elsewhere)
+        | test(=a_half_delivered_set_is_not_sent_by_an_unrelated_edit)))
+    | (binary(exhaustive) & (
+        test(=every_short_script_agrees_with_the_model_at_every_step)
+        | test(=every_short_script_over_a_copied_database_agrees_with_the_model_at_every_step)))
+    | (binary(origins) & (
+        test(=the_latest_writer_among_the_indexed_fields_gives_way_in_every_order)
+        | test(=only_the_maker_of_the_losing_row_decides_and_the_users_edit_stands)))
+    | (binary(steps) & (
+        test(=every_kind_of_write_collects_alike_in_steps)
+        | test(=steps_over_many_rows_and_rows_that_wait_cost_at_most_twice_one_collect)))
+    | (binary(placings) & test(=steps_land_where_some_placing_of_collects_does))
+    | (binary(regressions) & test(=deleting_an_owner_of_many_rows_takes_work_in_proportion))
+    | (binary(crash) & test(=a_step_of_installing_stopped_at_any_statement_changes_nothing_and_the_steps_finish))
+)
+'''
+slow-timeout = { period = "60s", terminate-after = 30 }
