@@ -6,13 +6,19 @@
 //! it reads the log past it; and where its latest appends that it has read past landed. For files:
 //! the ids the envelope being sent claims, ids appended without their claims and not claimed since,
 //! whether the device ever skipped an envelope, the last position it reported settled at, whether
-//! the server last offered files, and the contents it may retire. No secret is stored here.
+//! the server last offered files, the contents it may retire, the files it is to upload and to
+//! download, whether the state's references are to be walked into those queues and the fetch
+//! modes they were last walked under. And the conflicts applies found that no sync has returned
+//! yet. No secret is stored here.
 //!
-//! The tables are of layout 4, recorded in `fongo_client_meta`. Layouts 1, 2 and 3 are upgraded in
-//! place, in one transaction. A device whose tables are upgraded counts as having skipped an
-//! envelope, since an earlier layout kept no record of it: it never retires a file again until it
-//! joins afresh. Layout 1 kept no record of its layout: a sync of a layout-1 build on
-//! these tables asks the server for its capabilities, adds a row with cursor 0 for a library that
+//! The tables are of layout 5, recorded in `fongo_client_meta`. Layouts 1 to 4 are upgraded in
+//! place, in one transaction. A device whose tables are upgraded from before layout 4 counts as
+//! having skipped an envelope, since an earlier layout kept no record of it: it never retires a
+//! file again until it joins afresh. One upgraded from before layout 5 is marked (`rescan`) to have
+//! the state's references walked into the file queues, since no earlier layout queued them; this
+//! build does not walk them, so a file named before the upgrade is queued for upload only if the
+//! server's answer to a claim names it missing. Layout 1 kept no record of its layout: a sync of a
+//! layout-1 build on these tables asks the server for its capabilities, adds a row with cursor 0 for a library that
 //! has none, and then fails reading the column `through`, which layout 2 renamed, before it reads
 //! the log or writes anything else. A build of layout 2 reads the layout first, so every sync of it
 //! that begins after the upgrade refuses these tables with [`Error::NewerClientTables`].
@@ -41,7 +47,7 @@ use crate::error::Error;
 use crate::fault::LogFault;
 
 /// The layout of the client's tables this build reads and writes.
-pub(crate) const LAYOUT: i64 = 4;
+pub(crate) const LAYOUT: i64 = 5;
 
 const META: &str = "CREATE TABLE IF NOT EXISTS fongo_client_meta (layout INTEGER NOT NULL)";
 
@@ -67,7 +73,9 @@ const STATE: &str = "CREATE TABLE IF NOT EXISTS fongo_client_state (
     sending_claims BLOB,
     skipped INTEGER,
     settled_sent INTEGER NOT NULL DEFAULT 0,
-    blobs_seen INTEGER)";
+    blobs_seen INTEGER,
+    rescan INTEGER NOT NULL DEFAULT 0,
+    fetch_digest BLOB)";
 
 const APPENDED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_appended (
     library BLOB NOT NULL,
@@ -103,6 +111,62 @@ const RETIRING: &str = "CREATE TABLE IF NOT EXISTS fongo_client_retiring (
     added INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (library, hash)) WITHOUT ROWID";
 
+/// Files to upload, by content and size: when first queued, not before when to try again, how
+/// many tries in a row failed, the last refusal, how many times it was queued, so that a run
+/// forgets only what it read, and which run works on it until when, so that one run at a time
+/// does, across connections and processes.
+const UPLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_uploads (
+    library BLOB NOT NULL,
+    hash BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    queued_at INTEGER NOT NULL,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    tries INTEGER NOT NULL DEFAULT 0,
+    refusal INTEGER,
+    added INTEGER NOT NULL DEFAULT 0,
+    lease_owner BLOB,
+    lease_until INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (library, hash, size)) WITHOUT ROWID";
+
+/// Files to download, as uploads, with how many chunks are written to the partial file and made
+/// durable, and whether the application asked for the file.
+const DOWNLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_downloads (
+    library BLOB NOT NULL,
+    hash BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    queued_at INTEGER NOT NULL,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    tries INTEGER NOT NULL DEFAULT 0,
+    refusal INTEGER,
+    added INTEGER NOT NULL DEFAULT 0,
+    chunks_done INTEGER NOT NULL DEFAULT 0,
+    requested INTEGER NOT NULL DEFAULT 0,
+    lease_owner BLOB,
+    lease_until INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (library, hash, size)) WITHOUT ROWID";
+
+const UPLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS fongo_client_uploads_due
+    ON fongo_client_uploads (library, retry_at)";
+
+const DOWNLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS fongo_client_downloads_due
+    ON fongo_client_downloads (library, retry_at, size)";
+
+/// Conflicts applies found that no sync has returned yet, in order; `batch` is the `id` of the
+/// first conflict its apply found. Ids are never used twice, so a sync forgets only what it read.
+/// Values are encoded as [`crate::conflicts`] encodes them; `base` is NULL where the field had none.
+pub(crate) const CONFLICTS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    library BLOB NOT NULL,
+    batch INTEGER NOT NULL,
+    collection TEXT NOT NULL,
+    gid BLOB NOT NULL,
+    key TEXT,
+    field TEXT NOT NULL,
+    base BLOB,
+    local BLOB NOT NULL,
+    remote BLOB NOT NULL,
+    remote_won INTEGER NOT NULL)";
+
 /// What layout 2 adds to layout 1's `fongo_client_state`, after renaming two of its columns.
 const ADDED_IN_TWO: [(&str, &str); 5] = [
     ("sending_after", "INTEGER"),
@@ -131,6 +195,12 @@ const ADDED_IN_FOUR: [(&str, &str); 4] = [
     ("skipped", "INTEGER"),
     ("settled_sent", "INTEGER NOT NULL DEFAULT 0"),
     ("blobs_seen", "INTEGER"),
+];
+
+/// What layout 5 adds to layout 4's `fongo_client_state`.
+const ADDED_IN_FIVE: [(&str, &str); 2] = [
+    ("rescan", "INTEGER NOT NULL DEFAULT 0"),
+    ("fetch_digest", "BLOB"),
 ];
 
 /// How many of this database's appends it keeps a record of once read past, so that an append
@@ -227,6 +297,7 @@ enum Layout {
     One,
     Two,
     Three,
+    Four,
     Current,
 }
 
@@ -265,6 +336,7 @@ async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
         [] => Ok(Layout::None),
         [2] => Ok(Layout::Two),
         [3] => Ok(Layout::Three),
+        [4] => Ok(Layout::Four),
         [LAYOUT] => Ok(Layout::Current),
         [later] if later > LAYOUT => Err(Error::NewerClientTables {
             found: later,
@@ -307,7 +379,7 @@ async fn add_columns(
     Ok(())
 }
 
-/// Makes the client's tables of [`LAYOUT`], upgrading layouts 1, 2 and 3 in place, in one
+/// Makes the client's tables of [`LAYOUT`], upgrading layouts 1 to 4 in place, in one
 /// transaction.
 async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     // Made on its own first, as an empty table records no layout: creating a table that exists
@@ -338,7 +410,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
                 .await?;
         }
     }
-    if !matches!(found, Layout::Three | Layout::Current)
+    if !matches!(found, Layout::Three | Layout::Four | Layout::Current)
         && exists(&mut tx, "fongo_client_state").await?
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_THREE).await?;
@@ -347,15 +419,35 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             .execute(&mut *tx)
             .await?;
     }
+    if !matches!(found, Layout::Four | Layout::Current)
+        && exists(&mut tx, "fongo_client_state").await?
+    {
+        add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FOUR).await?;
+        // An earlier layout kept no record of envelopes skipped, so each may have been.
+        sqlx::query("UPDATE fongo_client_state SET skipped = 0")
+            .execute(&mut *tx)
+            .await?;
+    }
     if !matches!(found, Layout::Current) {
         if exists(&mut tx, "fongo_client_state").await? {
-            add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FOUR).await?;
-            // An earlier layout kept no record of envelopes skipped, so each may have been.
-            sqlx::query("UPDATE fongo_client_state SET skipped = 0")
+            add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FIVE).await?;
+            // No earlier layout queued files: the state's references are walked into the queues.
+            sqlx::query("UPDATE fongo_client_state SET rescan = 1")
                 .execute(&mut *tx)
                 .await?;
         }
-        for sql in [STATE, APPENDED, PASSED, UNCLAIMED, RETIRING] {
+        for sql in [
+            STATE,
+            APPENDED,
+            PASSED,
+            UNCLAIMED,
+            RETIRING,
+            UPLOADS,
+            DOWNLOADS,
+            UPLOADS_DUE,
+            DOWNLOADS_DUE,
+            CONFLICTS,
+        ] {
             sqlx::query(sql).execute(&mut *tx).await?;
         }
         sqlx::query("DELETE FROM fongo_client_meta")
@@ -1207,7 +1299,7 @@ async fn read_cursor(
         return Ok(None);
     }
     let sql = match layout(conn).await? {
-        Layout::Three | Layout::Current => {
+        Layout::Three | Layout::Four | Layout::Current => {
             "SELECT CASE WHEN anchor_seq < cursor AND chain_seq <= anchor_seq THEN anchor_seq
                          ELSE cursor END
              FROM fongo_client_state WHERE library = ?"
