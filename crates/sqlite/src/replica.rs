@@ -88,11 +88,18 @@ pub struct Collected {
 /// changes is put in the outbox: the row stays marked as written, other devices see none of
 /// that write, and every later collect looks at it again. Once the application shortens the
 /// value, the next collect takes the row whole. Rows that name a new row held so wait with it,
-/// as rows naming a row that cannot be collected yet do; a row naming one that was sent before
-/// is collected as usual. A declaration naming the row is refused ([`Refusal::TooLarge`]), and
-/// a merge from elsewhere that would give the row up waits, reported in [`Applied::held`],
-/// until the write fits. A delete of its record from elsewhere waits too, reported in
-/// [`Applied::held`], and removes the row once the write fits.
+/// as rows naming a row that cannot be collected yet do, and an apply keeps what the application
+/// wrote to them as it keeps the held row's write; a row naming one that was sent before is
+/// collected as usual. A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
+/// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
+/// reported in [`Applied::held`], until the write fits; a delete then removes the row. A field a
+/// registry declares over a column already holding such a value holds the row back the same
+/// way. A natural row moved to another key is two rows here: the removal at the old key is
+/// collected, and only the row at the new key is held.
+///
+/// While a row is held the database has a write not yet sent, so the device never settles: no
+/// file retired anywhere in the library is deleted, and `fongo-sync-client`'s `may_drop`
+/// answers no on this device, until the value is shortened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TooLarge {
@@ -196,8 +203,10 @@ pub struct SharedNode {
     pub clock: Hlc,
 }
 
-/// An entity whose row could not be written, or a row a merge gave up that another table will
-/// not let go of. When the kernel cannot resolve what holds it back, such as a partial unique
+/// An entity whose row could not be written, a row a merge gave up that another table will not
+/// let go of, or a row a merge or a delete from elsewhere would give up while it holds a write
+/// back for its size ([`TooLarge`]) or waits behind one that does; that last waits until the
+/// application shortens the value, and needs nothing else. When the kernel cannot resolve what holds it back, such as a partial unique
 /// index another row already satisfies, the application can read the entity's merged values with
 /// [`Replica::merged`], change its own rows, and call [`Replica::apply`] with no changes to try
 /// again. [`Replica::made`] and [`Replica::written_here`] let one replica alone make that change.

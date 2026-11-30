@@ -567,3 +567,56 @@ async fn a_delete_from_elsewhere_of_a_held_row_waits_until_it_fits() {
             .all(|ch| !matches!(&ch.value, Value::Text(t) if t.len() > 400))
     );
 }
+
+/// The envelope a change of `books.title` to a text of `len` bytes alone seals to.
+fn sealed_title(len: usize) -> u64 {
+    use fongo_sync_sqlite::core::{Gid, Hlc};
+    let change = Change {
+        collection: "books".into(),
+        gid: Gid([0; 16]),
+        field: "title".into(),
+        value: Value::Text("x".repeat(len)),
+        clock: Hlc::zero(Gid([0; 16])),
+    };
+    fongo_sync_protocol::sealed_len(fongo_sync_protocol::encode_batch(&[change]).len()) as u64
+}
+
+/// A value whose change seals to exactly the limit is sent; one byte longer, it is held.
+#[tokio::test]
+async fn a_value_is_held_from_the_first_byte_past_the_limit() {
+    let fits = (0..MAX as usize)
+        .rev()
+        .find(|&n| sealed_title(n) <= MAX)
+        .unwrap();
+    assert_eq!(sealed_title(fits), MAX);
+    let mut a = peer().await;
+    let replica = a.replica.clone();
+    let c = &mut a.conn;
+    sqlx::query("INSERT INTO books (title) VALUES (?1)")
+        .bind("x".repeat(fits))
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    assert!(
+        replica
+            .collect_reported(c)
+            .await
+            .unwrap()
+            .too_large
+            .is_empty()
+    );
+    let out = sent(&replica, c).await;
+    assert!(
+        out.iter()
+            .any(|ch| ch.value == Value::Text("x".repeat(fits)))
+    );
+    sqlx::query("UPDATE books SET title = ?1")
+        .bind("x".repeat(fits + 1))
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let collected = replica.collect_reported(c).await.unwrap();
+    assert_eq!(names(&collected.too_large), [("books", "[1]", "title")]);
+    assert_eq!(collected.too_large[0].bytes as u64, MAX + 1);
+    assert!(sent(&replica, c).await.is_empty());
+}
