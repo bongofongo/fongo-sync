@@ -741,8 +741,9 @@ async fn idle_calls_in_a_large_schema() {
 
 /// What capturing writes and collecting them cost, by how many rows are marked: statements
 /// started and SQLite's work (units of 64 instructions) for one statement editing every book,
-/// whose capture triggers each mark one row, for one collect of those rows, and for collecting
-/// them in steps of [`COLLECT_ROWS`]. `make bench` prints it.
+/// whose capture triggers each mark one row, for one collect of those rows, for collecting them
+/// in steps of [`COLLECT_ROWS`], and for a suspend that finds them marked, on this layout or on
+/// layout 5, which it upgrades first. `make bench` prints it.
 #[tokio::test]
 #[ignore = "a benchmark: make bench"]
 async fn capture_and_collect_by_rows_marked() {
@@ -751,7 +752,7 @@ async fn capture_and_collect_by_rows_marked() {
         "rows marked", "statements", "work", "work per row"
     );
     for n in [10_000i64, 100_000] {
-        for stepped in [false, true] {
+        for how in ["whole", "steps", "suspend", "upgrade"] {
             let replica = Replica::new(registry());
             let mut a = database().await;
             run(
@@ -778,19 +779,31 @@ async fn capture_and_collect_by_rows_marked() {
             };
             report("setup");
             run(&mut a, "UPDATE books SET year = year + 1").await;
-            if stepped {
-                report("capture again");
-                while replica
-                    .collect_step(&mut a, COLLECT_ROWS)
-                    .await
-                    .unwrap()
-                    .more
-                {}
-                report("collect in steps of 1,000");
-            } else {
-                report("capture");
-                replica.collect(&mut a).await.unwrap();
-                report("collect");
+            report(&format!("capture ({how})"));
+            match how {
+                "whole" => {
+                    replica.collect(&mut a).await.unwrap();
+                    report("collect");
+                }
+                "steps" => {
+                    while replica
+                        .collect_step(&mut a, COLLECT_ROWS)
+                        .await
+                        .unwrap()
+                        .more
+                    {}
+                    report("collect in steps of 1,000");
+                }
+                "suspend" => {
+                    replica.suspend(&mut a).await.unwrap();
+                    report("suspend");
+                }
+                _ => {
+                    support::unnumbered_marks(&mut a).await;
+                    report("lay layout 5 down again");
+                    replica.suspend(&mut a).await.unwrap();
+                    report("suspend, upgrading layout 5");
+                }
             }
         }
     }

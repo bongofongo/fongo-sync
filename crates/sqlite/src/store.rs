@@ -71,10 +71,9 @@ use crate::error::{Error, Result};
 /// the index of marks in collecting order on it: the rows marked then are numbered in the order
 /// they were collected in before (by the time of their last write, then by collection and key),
 /// rows marked with one time sharing one number, found rows (time 0) taking 0 and any marked
-/// before that time less, so the upgrade changes
-/// nothing about how they are collected; [`WRITTEN`] starts past the greatest number, and the
-/// install puts back every capture trigger, now numbering writes. Everything else is kept as it
-/// was. The move is one way: a build of layout 3, 4 or 5 refuses to install over layout 6, as
+/// before that time less, so the upgrade changes nothing about how they are collected;
+/// [`WRITTEN`] starts past the greatest number, and the install puts back every capture trigger,
+/// now numbering writes. Everything else is kept as it was. The move is one way: a build of layout 3, 4 or 5 refuses to install over layout 6, as
 /// over any layout it does not know. It must: its capture triggers would mark rows without a
 /// number; besides, the registry recorded with found rows (`found_registry`) may hold a field of
 /// the file kind, which a build of layout 3 or 4 cannot read, and pins it would write leave

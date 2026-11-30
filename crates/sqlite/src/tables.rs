@@ -22,7 +22,7 @@ pub(crate) const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 const QUIET: &str = "WHEN COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
 
 /// Counts one write in [`crate::store::WRITTEN`], the first making the count.
-pub(crate) const COUNT_WRITE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 1)
+const COUNT_WRITE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 1)
      ON CONFLICT (key) DO UPDATE SET value = value + 1";
 
 /// The number of the write last counted.
