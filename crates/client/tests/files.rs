@@ -426,8 +426,11 @@ struct World {
     lost: BTreeSet<ContentHash>,
     /// Contents some device put into its store; others were only ever named.
     held_once: BTreeSet<ContentHash>,
-    /// Contents a device wrote a reference to that it never held.
-    bare: BTreeSet<ContentHash>,
+    /// Contents a device let go of on `may_drop`'s advice.
+    evicted: BTreeSet<ContentHash>,
+    /// Contents a device wrote a reference to, without their bytes, after some device let go of
+    /// them: the rule that bytes come before the reference was broken, so nobody may hold them.
+    bare_after_eviction: BTreeSet<ContentHash>,
     tally: Tally,
 }
 
@@ -478,7 +481,8 @@ impl World {
             skips: false,
             lost: BTreeSet::new(),
             held_once: BTreeSet::new(),
-            bare: BTreeSet::new(),
+            evicted: BTreeSet::new(),
+            bare_after_eviction: BTreeSet::new(),
             tally: Tally::default(),
         }
     }
@@ -617,6 +621,7 @@ impl World {
                 .is_complete(&self.keys.file_name_key().blob_id(&file.hash));
             assert!(complete, "may_drop let a copy go that the server lacks");
             device.store.evict(&file);
+            self.evicted.insert(file.hash);
             self.tally.evicted += 1;
         }
     }
@@ -970,7 +975,9 @@ impl World {
                 // A new reference whose claiming append is refused for want of room leaves an
                 // id to claim, so the meddling comes before the sync reads its state.
                 let k = rng.below(8);
-                self.bare.insert(content(k).hash);
+                if self.evicted.contains(&content(k).hash) {
+                    self.bare_after_eviction.insert(content(k).hash);
+                }
                 let device = &mut self.devices[d];
                 device.since_report.insert(content(k).hash);
                 device
@@ -1030,7 +1037,8 @@ impl World {
     /// complete is held once asked again; no upload row is left for a file its device holds and
     /// the server holds complete; and every content a device names that some device once held is
     /// held by some device or complete on the server, unless it was deleted within a limit of the
-    /// protocol or a device wrote a reference to it without its bytes.
+    /// protocol or a device wrote a reference to it without its bytes after some device let go of
+    /// it.
     async fn available(&mut self) {
         for _ in 0..3 {
             for d in 0..self.devices.len() {
@@ -1116,7 +1124,7 @@ impl World {
                     || held
                     || self.lost.contains(&file.hash)
                     || !self.held_once.contains(&file.hash)
-                    || self.bare.contains(&file.hash),
+                    || self.bare_after_eviction.contains(&file.hash),
                 "content {k} is named and held nowhere"
             );
         }
