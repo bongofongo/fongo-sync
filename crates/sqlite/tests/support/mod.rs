@@ -38,6 +38,44 @@ pub async fn lock(conn: &mut SqliteConnection) -> LockedSqliteHandle<'_> {
     conn.lock_handle().await.unwrap()
 }
 
+/// Takes the kernel's tables back to how layout 5 laid them down, which an older layout's
+/// downgrade starts from: marks without the number of their write, indexed by time, and capture
+/// triggers that number none. The layout recorded is left for the caller to set.
+pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
+    let triggers = rows(
+        conn,
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%INTO fongo_dirty%'",
+        &[],
+    )
+    .await;
+    for t in triggers {
+        let (Value::Text(name), Value::Text(sql)) = (&t[0], &t[1]) else {
+            panic!("a trigger without a name or text");
+        };
+        let count = sql
+            .find("INSERT INTO fongo_meta")
+            .expect("a trigger that counts no write");
+        let end = count + sql[count..].find(';').unwrap() + 1;
+        let old = format!("{}{}", &sql[..count], &sql[end..])
+            .replace(", (SELECT value FROM fongo_meta WHERE key = 'written')", "")
+            .replace(", seq = excluded.seq", "")
+            .replace(", seq)", ")");
+        assert!(!old.contains("seq") && !old.contains("written"), "{old}");
+        for sql in [format!("DROP TRIGGER \"{name}\""), old] {
+            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+        }
+    }
+    for sql in [
+        "DROP INDEX fongo_dirty_order",
+        "ALTER TABLE fongo_dirty DROP COLUMN seq",
+        "CREATE INDEX fongo_dirty_order ON fongo_dirty (at, collection, key)",
+        "DELETE FROM fongo_meta WHERE key = 'written'",
+        "UPDATE fongo_meta SET value = 5 WHERE key = 'layout'",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.unwrap();
+    }
+}
+
 pub(crate) async fn rows(
     conn: &mut SqliteConnection,
     sql: &str,

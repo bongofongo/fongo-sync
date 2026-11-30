@@ -10,10 +10,12 @@
 //! joined: its edits are that entity's, and a row that names it names that entity. A row that names
 //! a row the kernel has not yet given an entity is not collected: it stays marked until it has one.
 //!
-//! Marked rows are collected in the order they were last written, then by collection and key. A
-//! bounded step takes a prefix of that order, and only one whose collecting reads no marked row
-//! past it: a row it names that collecting could give another entity, or one naming a row it
-//! gives a new entity, is collected with it, or the prefix grows to reach it.
+//! Marked rows are collected in the order the application last wrote them, by the number the
+//! capture triggers gave that write, then by collection and key (rows one write marks, and rows
+//! the kernel marks together, share a number), and dated in that order, whatever the wall clock
+//! read for each. A bounded step takes a prefix of that order, and only one whose collecting
+//! reads no marked row past it: a row it names that collecting could give another entity, or one
+//! naming a row it gives a new entity, is collected with it, or the prefix grows to reach it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,8 +31,8 @@ use crate::replica::{Base, Ctx, Mapped, Replica, key_fields, mapping, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, read_row};
 
-/// Where a marked row stands in the order rows are collected in: when it was last written, then
-/// its collection and key.
+/// Where a marked row stands in the order rows are collected in: the number of its last write,
+/// then its collection and key.
 pub(crate) type Place = (i64, String, String);
 
 /// Entities minted for rows by an earlier try of the same step, so that trying again mints the
@@ -63,10 +65,11 @@ impl Names {
     }
 }
 
-/// When the row at `key` was marked, if it is, and whether a row left the key since.
+/// The number of the write that last marked the row at `key`, if it is marked, and whether a row
+/// left the key since.
 pub(crate) fn marked_at(db: &Db, collection: &str, key: &str) -> Result<Option<(i64, bool)>> {
     let rows = db.query(
-        "SELECT at, gone FROM fongo_dirty WHERE collection = ?1 AND key = ?2",
+        "SELECT seq, gone FROM fongo_dirty WHERE collection = ?1 AND key = ?2",
         &[Value::Text(collection.into()), Value::Text(key.into())],
     )?;
     rows.first()
@@ -74,14 +77,23 @@ pub(crate) fn marked_at(db: &Db, collection: &str, key: &str) -> Result<Option<(
         .transpose()
 }
 
+/// When the clock read at the last write of the row marked at `place`, if it is marked.
+pub(crate) fn written_at(db: &Db, place: &Place) -> Result<Option<i64>> {
+    let rows = db.query(
+        "SELECT at FROM fongo_dirty WHERE collection = ?1 AND key = ?2",
+        &[Value::Text(place.1.clone()), Value::Text(place.2.clone())],
+    )?;
+    rows.first().map(|r| as_int(&r[0])).transpose()
+}
+
 /// How many rows are marked up to `place`, or in all with `None`.
 pub(crate) fn marked_through(db: &Db, place: &Option<Place>) -> Result<i64> {
     let rows = match place {
         None => db.query("SELECT count(*) FROM fongo_dirty", &[])?,
-        Some((at, collection, key)) => db.query(
-            "SELECT count(*) FROM fongo_dirty WHERE (at, collection, key) <= (?1, ?2, ?3)",
+        Some((seq, collection, key)) => db.query(
+            "SELECT count(*) FROM fongo_dirty WHERE (seq, collection, key) <= (?1, ?2, ?3)",
             &[
-                Value::Int(*at),
+                Value::Int(*seq),
                 Value::Text(collection.clone()),
                 Value::Text(key.clone()),
             ],
@@ -93,8 +105,8 @@ pub(crate) fn marked_through(db: &Db, place: &Option<Place>) -> Result<i64> {
 /// The place of the last row of `collection` marked.
 fn last_of(db: &Db, collection: &str) -> Result<Option<Place>> {
     let rows = db.query(
-        "SELECT at, collection, key FROM fongo_dirty WHERE collection = ?1
-          ORDER BY at DESC, key DESC LIMIT 1",
+        "SELECT seq, collection, key FROM fongo_dirty WHERE collection = ?1
+          ORDER BY seq DESC, key DESC LIMIT 1",
         &[Value::Text(collection.into())],
     )?;
     let Some(r) = rows.first() else {
@@ -107,11 +119,12 @@ fn last_of(db: &Db, collection: &str) -> Result<Option<Place>> {
     )))
 }
 
-/// The place of the last row marked as found when its collection was first installed.
+/// The place of the last row marked as found when its collection was first installed: those
+/// take no number of a write, and come first.
 pub(crate) fn last_adopted(db: &Db) -> Result<Option<Place>> {
     let rows = db.query(
-        "SELECT at, collection, key FROM fongo_dirty WHERE at <= 0
-          ORDER BY at DESC, collection DESC, key DESC LIMIT 1",
+        "SELECT seq, collection, key FROM fongo_dirty WHERE seq <= 0
+          ORDER BY seq DESC, collection DESC, key DESC LIMIT 1",
         &[],
     )?;
     let Some(r) = rows.first() else {
@@ -126,12 +139,12 @@ pub(crate) fn last_adopted(db: &Db) -> Result<Option<Place>> {
 
 /// Whether any row is marked past `place`.
 pub(crate) fn marked_past(db: &Db, place: &Place) -> Result<bool> {
-    let (at, collection, key) = place;
+    let (seq, collection, key) = place;
     Ok(!db
         .query(
-            "SELECT 1 FROM fongo_dirty WHERE (at, collection, key) > (?1, ?2, ?3) LIMIT 1",
+            "SELECT 1 FROM fongo_dirty WHERE (seq, collection, key) > (?1, ?2, ?3) LIMIT 1",
             &[
-                Value::Int(*at),
+                Value::Int(*seq),
                 Value::Text(collection.clone()),
                 Value::Text(key.clone()),
             ],
@@ -142,7 +155,10 @@ pub(crate) fn marked_past(db: &Db, place: &Place) -> Result<bool> {
 struct Item {
     idx: usize,
     key: String,
+    /// When the clock read at the row's last write, which dates it no earlier.
     at: i64,
+    /// The number of the row's last write, which orders it.
+    seq: i64,
     gone: bool,
     /// The key's row was removed, not only moved to another key: a row there again is new.
     removed: bool,
@@ -212,14 +228,14 @@ impl Replica {
         let marked = match through {
             _ if !records.is_empty() => Vec::new(),
             None => db.query(
-                "SELECT collection, key, at, gone FROM fongo_dirty ORDER BY at, collection, key",
+                "SELECT collection, key, at, gone, seq FROM fongo_dirty ORDER BY seq, collection, key",
                 &[],
             )?,
-            Some((at, collection, key)) => db.query(
-                "SELECT collection, key, at, gone FROM fongo_dirty
-                  WHERE (at, collection, key) <= (?1, ?2, ?3) ORDER BY at, collection, key",
+            Some((seq, collection, key)) => db.query(
+                "SELECT collection, key, at, gone, seq FROM fongo_dirty
+                  WHERE (seq, collection, key) <= (?1, ?2, ?3) ORDER BY seq, collection, key",
                 &[
-                    Value::Int(*at),
+                    Value::Int(*seq),
                     Value::Text(collection.clone()),
                     Value::Text(key.clone()),
                 ],
@@ -246,7 +262,14 @@ impl Replica {
                 )?;
                 continue;
             };
-            let item = self.item(db, idx, key, as_int(&r[2])?, as_int(&r[3])?, false)?;
+            let item = self.item(
+                db,
+                idx,
+                key,
+                (as_int(&r[2])?, as_int(&r[4])?),
+                as_int(&r[3])?,
+                false,
+            )?;
             index.insert((idx, item.key.clone()), items.len());
             items.push(item);
         }
@@ -262,6 +285,7 @@ impl Replica {
                 mapped: None,
                 key: f.key.clone(),
                 at: 0,
+                seq: 0,
                 gone: false,
                 removed: false,
                 found: false,
@@ -291,7 +315,7 @@ impl Replica {
                 else {
                     continue;
                 };
-                let at = item.at;
+                let written = (item.at, item.seq);
                 for (referrer, field) in self.referring(item.idx) {
                     let c = self.collection(referrer);
                     for key in tables::rows_naming(db, c, &field, local)? {
@@ -299,12 +323,12 @@ impl Replica {
                             continue;
                         }
                         if names.bounded
-                            && let Some((at, _)) = marked_at(db, &c.name, &key)?
+                            && let Some((seq, _)) = marked_at(db, &c.name, &key)?
                         {
-                            names.past((at, c.name.clone(), key));
+                            names.past((seq, c.name.clone(), key));
                             continue;
                         }
-                        let found = self.item(db, referrer, key, at, 0, true)?;
+                        let found = self.item(db, referrer, key, written, 0, true)?;
                         index.insert((referrer, found.key.clone()), items.len());
                         items.push(found);
                     }
@@ -445,7 +469,7 @@ impl Replica {
 
         // Record, in the order the application wrote.
         let mut order: Vec<usize> = (0..items.len()).collect();
-        order.sort_by_key(|&i| (items[i].at, i));
+        order.sort_by_key(|&i| (items[i].seq, i));
         let mut changes: Vec<Change> = Vec::new();
         let mut touched = BTreeSet::new();
         let mut done = Vec::new();
@@ -622,17 +646,18 @@ impl Replica {
                 &at,
             )?;
             db.exec(
-                "INSERT OR IGNORE INTO fongo_dirty (collection, key, at) VALUES (?1, ?2, 0)",
+                "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, 0, 0)",
                 &at,
             )?;
         }
         for item in items.iter().filter(|i| i.waits && i.found) {
             db.exec(
-                "INSERT OR IGNORE INTO fongo_dirty (collection, key, at) VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
                 &[
                     Value::Text(self.collection(item.idx).name.clone()),
                     Value::Text(item.key.clone()),
                     Value::Int(item.at),
+                    Value::Int(item.seq),
                 ],
             )?;
         }
@@ -663,14 +688,14 @@ impl Replica {
         loop {
             let marked = match &after {
                 None => db.query(
-                    "SELECT collection, key, at, gone FROM fongo_dirty
-                      ORDER BY at, collection, key LIMIT ?1",
+                    "SELECT collection, key, seq, gone FROM fongo_dirty
+                      ORDER BY seq, collection, key LIMIT ?1",
                     &[Value::Int(chunk)],
                 )?,
                 Some(after) => db.query(
-                    "SELECT collection, key, at, gone FROM fongo_dirty
-                      WHERE (at, collection, key) > (?1, ?2, ?3)
-                      ORDER BY at, collection, key LIMIT ?4",
+                    "SELECT collection, key, seq, gone FROM fongo_dirty
+                      WHERE (seq, collection, key) > (?1, ?2, ?3)
+                      ORDER BY seq, collection, key LIMIT ?4",
                     &[
                         Value::Int(after.0),
                         Value::Text(after.1.clone()),
@@ -686,8 +711,8 @@ impl Replica {
             for r in marked {
                 let name = as_text(&r[0])?.to_string();
                 let key = as_text(&r[1])?.to_string();
-                let (at, gone) = (as_int(&r[2])?, as_int(&r[3])? > 0);
-                let place = (at, name.clone(), key.clone());
+                let (seq, gone) = (as_int(&r[2])?, as_int(&r[3])? > 0);
+                let place = (seq, name.clone(), key.clone());
                 taken += 1;
                 if taken <= rows && to.as_ref().is_none_or(|to| *to < place) {
                     to = Some(place.clone());
@@ -695,8 +720,8 @@ impl Replica {
                 let Some(edge) = to.clone() else {
                     continue;
                 };
-                // A prefix ends between two milliseconds: inside one, rows are in no order of
-                // writing, so a step there could take a row without one written before it.
+                // A prefix ends between two numbers of writes: rows that share one are in no
+                // order of writing, so a step there could take a row without one written before it.
                 if place.0 > edge.0 {
                     return Ok(Some(edge));
                 }
@@ -721,7 +746,7 @@ impl Replica {
                         let rc = self.collection(referrer);
                         for k in tables::rows_naming(db, rc, &field, local)? {
                             match marked_at(db, &rc.name, &k)? {
-                                Some((when, _)) => to_now = to_now.max((when, rc.name.clone(), k)),
+                                Some((seq, _)) => to_now = to_now.max((seq, rc.name.clone(), k)),
                                 None => {
                                     if let Some(found) = read_row(db, rc, &k)? {
                                         self.named_past(db, referrer, &found, &mut to_now)?;
@@ -747,10 +772,10 @@ impl Replica {
             };
             let tc = self.collection(t);
             let key = minted_key(*local);
-            let Some((at, gone)) = marked_at(db, &tc.name, &key)? else {
+            let Some((seq, gone)) = marked_at(db, &tc.name, &key)? else {
                 continue;
             };
-            let place = (at, tc.name.clone(), key);
+            let place = (seq, tc.name.clone(), key);
             if place <= *to {
                 continue;
             }
@@ -769,7 +794,7 @@ impl Replica {
         db: &Db,
         idx: usize,
         key: String,
-        at: i64,
+        (at, seq): (i64, i64),
         gone: i64,
         found: bool,
     ) -> Result<Item> {
@@ -780,6 +805,7 @@ impl Replica {
             mapped: mapping(db, &c.name, &key)?,
             key,
             at,
+            seq,
             gone: gone >= tables::MOVED,
             removed: gone == tables::REMOVED,
             found,

@@ -11,9 +11,10 @@ use fongo_sync_core::{Gid, Hlc, Value};
 use crate::db::{Db, as_gid, as_text, loaded, stored};
 use crate::error::{Error, Result};
 
-/// The kernel's own tables. Layout 5: facts as `source::admit` keeps them, a row image and the
-/// entity each local row stands for, what waits, the rows a first install found that it has not
-/// adopted yet, and indexes of the values kept that may be file references.
+/// The kernel's own tables. Layout 6: facts as `source::admit` keeps them, a row image and the
+/// entity each local row stands for, the rows written since the last collect with the number of
+/// each one's last write, what waits, the rows a first install found that it has not adopted
+/// yet, and indexes of the values kept that may be file references.
 ///
 /// # Adopting found rows in steps
 ///
@@ -62,18 +63,26 @@ use crate::error::{Error, Result};
 ///
 /// # Upgrades
 ///
-/// Layouts 3 and 4 are upgraded in place by the next install or suspend. Layout 3 gains the empty
-/// `fongo_found` table and the index of marks in collecting order; both gain the indexes of
-/// values that may name files, and the column `shown` of `fongo_pins` with its index, filled
-/// from the rows by that install, or by the resume after that suspend (and by the suspend
-/// itself where the tables already hold the pinned column); everything else is kept as it was. The move is one way: a build of layout 3
-/// or 4 refuses to install over layout 5, as over any layout it does not know. It must: besides
-/// the indexes, the registry recorded with found rows (`found_registry`) may now hold a field of
-/// the file kind, which an older build cannot read, and pins it would write leave `shown` empty. Such a
-/// build calling `collect` or `apply` without installing first is not refused; an application
-/// installs at every open. This build refuses every call on a later layout, and every call but
-/// an install, a resume, a suspend, an uninstall or asking whether capture is suspended on
-/// layouts 3 and 4.
+/// Layouts 3, 4 and 5 are upgraded in place by the next install or suspend, in its transaction.
+/// Layout 3 gains the empty `fongo_found` table; layouts 3 and 4 gain the indexes of values that
+/// may name files, and the column `shown` of `fongo_pins` with its index, filled from the rows
+/// by that install, or by the resume after that suspend (and by the suspend itself where the
+/// tables already hold the pinned column). All three gain the column `seq` of `fongo_dirty` and
+/// the index of marks in collecting order on it: the rows marked then are numbered in the order
+/// they were collected in before (by the time of their last write, then by collection and key),
+/// rows marked with one time sharing one number, found rows (time 0) taking 0 and any marked
+/// before that time less, so the upgrade changes
+/// nothing about how they are collected; [`WRITTEN`] starts past the greatest number, and the
+/// install puts back every capture trigger, now numbering writes. Everything else is kept as it
+/// was. The move is one way: a build of layout 3, 4 or 5 refuses to install over layout 6, as
+/// over any layout it does not know. It must: its capture triggers would mark rows without a
+/// number; besides, the registry recorded with found rows (`found_registry`) may hold a field of
+/// the file kind, which a build of layout 3 or 4 cannot read, and pins it would write leave
+/// `shown` empty. A build of layout 3 or 4 calling `collect` or `apply` without installing
+/// first is not refused; an application installs at every open. A build of layout 5 refuses
+/// every call on layout 6, changing nothing. This build refuses every call on a later layout,
+/// and every call but an install, a resume, a suspend, an uninstall or asking whether capture is
+/// suspended on layouts 3, 4 and 5.
 pub(crate) const TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS fongo_meta (key TEXT PRIMARY KEY, value)",
     // The smallest clock among a gid's facts in each collection.
@@ -123,15 +132,17 @@ pub(crate) const TABLES: &[&str] = &[
         PRIMARY KEY (collection, key))",
     "CREATE INDEX IF NOT EXISTS fongo_ids_gid ON fongo_ids (collection, gid)",
     "CREATE INDEX IF NOT EXISTS fongo_ids_local ON fongo_ids (collection, local)",
+    // A row marked as written since the last collect: when the clock read at its last write,
+    // and `seq`, the number of that write (see [`WRITTEN`]); 0 for a row found at a first install.
     "CREATE TABLE IF NOT EXISTS fongo_dirty (
         collection TEXT NOT NULL,
         key TEXT NOT NULL,
         at INTEGER NOT NULL,
         gone INTEGER NOT NULL DEFAULT 0,
+        seq INTEGER NOT NULL,
         PRIMARY KEY (collection, key))",
-    // The order rows are collected in, so a bounded step reads only the rows it takes. A
-    // database made without it gains it at its next install; one with it works as before.
-    "CREATE INDEX IF NOT EXISTS fongo_dirty_order ON fongo_dirty (at, collection, key)",
+    // The order rows are collected in, so a bounded step reads only the rows it takes.
+    "CREATE INDEX IF NOT EXISTS fongo_dirty_order ON fongo_dirty (seq, collection, key)",
     "CREATE TABLE IF NOT EXISTS fongo_outbox (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         collection TEXT NOT NULL,
@@ -185,10 +196,15 @@ pub(crate) const TABLES: &[&str] = &[
         PRIMARY KEY (collection, gid, field))",
 ];
 
-pub(crate) const LAYOUT: i64 = 5;
+pub(crate) const LAYOUT: i64 = 6;
 
 /// Earlier layouts the next install upgrades in place, adding what `TABLES` adds.
-pub(crate) const UPGRADES: &[i64] = &[3, 4];
+pub(crate) const UPGRADES: &[i64] = &[3, 4, 5];
+
+/// The `fongo_meta` key that counts the writes the capture triggers mark: each one adds one and
+/// stamps the row it marks with the count, in the transaction of the write. Nothing lowers it,
+/// so of two marks the later write's has the greater number, whatever the wall clock read.
+pub(crate) const WRITTEN: &str = "written";
 
 /// What makes a kernel value one that may be a file reference: the condition of the indexes of
 /// such values in [`TABLES`], word for word, or a query naming it cannot use them.
@@ -252,7 +268,8 @@ pub(crate) fn kernel_tables() -> impl Iterator<Item = &'static str> {
     })
 }
 
-/// The table layout 4 added to layout 3; layout 5 added indexes and a column of `fongo_pins`.
+/// The table layout 4 added to layout 3; layout 5 added indexes and a column of `fongo_pins`;
+/// layout 6 the column `seq` of `fongo_dirty`.
 const ADDED: &str = "fongo_found";
 
 /// The suffixes of the three triggers that capture a collection's writes, named

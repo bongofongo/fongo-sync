@@ -841,10 +841,11 @@ async fn a_step_takes_as_many_independent_rows_as_asked() {
     assert_eq!(left, want);
 }
 
-/// Rows written in one millisecond, as one statement writes many, are taken by one step: a step
-/// never ends inside a millisecond, however few rows it was asked for.
+/// Rows written in one millisecond, as one statement writes many, are numbered one by one as
+/// written, so steps take them a few at a time, in that order, and the row written after them
+/// comes last.
 #[tokio::test]
-async fn rows_written_in_one_millisecond_are_one_step() {
+async fn rows_written_in_one_millisecond_are_taken_in_steps_in_the_order_written() {
     let world = World::new(3);
     let mut conn = world.connect(0).await;
     for sql in SCHEMA {
@@ -861,15 +862,32 @@ async fn rows_written_in_one_millisecond_are_one_step() {
     .await
     .unwrap();
     world.hold(false);
-    world.later(1);
+    world.earlier(1_000);
     sqlx::query("INSERT INTO settings VALUES ('later', 'value')")
         .execute(&mut conn)
         .await
         .unwrap();
-    let first = replica.collect_step(&mut conn, 10).await.unwrap();
-    assert_eq!((first.rows, first.more), (95, true));
-    let second = replica.collect_step(&mut conn, 10).await.unwrap();
-    assert_eq!((second.rows, second.more), (1, false));
+    let mut taken = Vec::new();
+    loop {
+        let step = replica.collect_step(&mut conn, 10).await.unwrap();
+        taken.push(step.rows);
+        if !step.more {
+            break;
+        }
+    }
+    assert_eq!(taken, [10, 10, 10, 10, 10, 10, 10, 10, 10, 6]);
+    let sent: Vec<Value> = replica
+        .outbox(&mut conn, u32::MAX)
+        .await
+        .unwrap()
+        .changes
+        .into_iter()
+        .filter(|c| c.field == "key")
+        .map(|c| c.value)
+        .collect();
+    let mut written: Vec<Value> = (1..=95).map(|i| Value::Text(format!("key {i}"))).collect();
+    written.push(Value::Text("later".into()));
+    assert_eq!(sent, written);
 }
 
 /// Hard shapes, each collected a row at a time: a book removed and made again at its id with

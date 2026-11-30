@@ -1461,7 +1461,7 @@ async fn a_sync_refuses_a_suspended_or_newer_kernel_before_reaching_the_server()
         .unwrap();
     assert!(peer.sync(&server).await.unwrap().sent > 0);
 
-    peer.run("UPDATE fongo_meta SET value = 6 WHERE key = 'layout'")
+    peer.run("UPDATE fongo_meta SET value = 7 WHERE key = 'layout'")
         .await;
     let requests = server.with(|s| s.requests.len());
     let file = std::fs::read(&path).unwrap();
@@ -1469,7 +1469,7 @@ async fn a_sync_refuses_a_suspended_or_newer_kernel_before_reaching_the_server()
     assert!(
         matches!(
             refused,
-            Err(Error::Database(Kernel::NewerLayout { found: 6, known: 5 }))
+            Err(Error::Database(Kernel::NewerLayout { found: 7, known: 6 }))
         ),
         "{refused:?}"
     );
@@ -1477,7 +1477,7 @@ async fn a_sync_refuses_a_suspended_or_newer_kernel_before_reaching_the_server()
     assert!(
         matches!(
             read,
-            Err(Error::Database(Kernel::NewerLayout { found: 6, known: 5 }))
+            Err(Error::Database(Kernel::NewerLayout { found: 7, known: 6 }))
         ),
         "{read:?}"
     );
@@ -1508,7 +1508,7 @@ async fn a_sync_refuses_a_database_not_installed_or_of_layout_three() {
                 "ALTER TABLE fongo_pins DROP COLUMN shown",
                 "UPDATE fongo_meta SET value = 3 WHERE key = 'layout'",
             ][..],
-            "OlderLayout { found: 3, known: 5 }",
+            "OlderLayout { found: 3, known: 6 }",
         ),
         (&[][..], "NotInstalled"),
     ] {

@@ -1459,12 +1459,9 @@ async fn an_edit_after_a_row_made_into_its_entity_wins() {
     assert_eq!(rows, ["0second"]);
 }
 
-/// The two writes of the test above in one millisecond. The capture triggers stamp a row with
-/// the millisecond it was written in and nothing finer, so a collect orders rows written in one
-/// millisecond by collection and key, and of two that turn out to be one entity the earlier
-/// write can win. Telling them apart needs a sequence per write in the capture triggers.
+/// The two writes of the test above in one millisecond: the capture triggers number each write,
+/// so a collect dates them in the order written, not by collection and key.
 #[tokio::test]
-#[ignore = "known fault: of two rows written in one millisecond that turn out to be one entity, the earlier write can win"]
 async fn the_later_of_two_writes_in_one_millisecond_wins_when_their_rows_merge() {
     let setups = [Setup {
         behaviour: Behaviour::Frozen { runs: 1_000_000 },
@@ -1489,11 +1486,9 @@ async fn the_later_of_two_writes_in_one_millisecond_wins_when_their_rows_merge()
 }
 
 /// The two writes of `the_later_of_two_writes_in_one_collect_wins_when_their_rows_merge` with the
-/// clock set back between them. The capture triggers stamp the later write with the earlier
-/// time, so a collect takes it first, and of two rows that turn out to be one entity the earlier
-/// write wins. Telling them apart needs a sequence per write in the capture triggers.
+/// clock set back between them: the later write is stamped with the earlier time, but numbered
+/// after the other, so a collect dates it after.
 #[tokio::test]
-#[ignore = "known fault: of two writes across a step back of the clock whose rows turn out to be one entity, the earlier write can win"]
 async fn the_later_of_two_writes_across_a_step_back_wins_when_their_rows_merge() {
     let setups = [Setup {
         behaviour: Behaviour::Steady { every: 1 },

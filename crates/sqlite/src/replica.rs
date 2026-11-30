@@ -18,14 +18,16 @@ use fongo_sync_core::{ALIAS, Change, Clock, Gid, Hlc, Value, wins};
 use sqlx::{Connection, SqliteConnection};
 
 use crate::adopt;
-use crate::collect::{Edits, Minted, Place, last_adopted, marked_at, marked_past, marked_through};
+use crate::collect::{
+    Edits, Minted, Place, last_adopted, marked_at, marked_past, marked_through, written_at,
+};
 use crate::db::{Db, as_gid, as_int, as_text, loaded, quoted, stored};
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::store::{
-    Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, as_clock, read, state,
+    Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock, read, state,
 };
 use crate::tables::{self, NOW, every_row, read_row};
 
@@ -46,7 +48,7 @@ pub enum Resume {
 /// a step of 1,000 rows that depend on no later ones took 65 to 230 ms in a library of tens of
 /// thousands of changes, and up to 340 ms in rollback-journal mode and 0.6 s in WAL mode in one of
 /// a million, by how wide the rows are; a step takes more rows where they depend on later ones,
-/// share a millisecond, or follow rows that cannot be collected yet.
+/// share the number of a write, or follow rows that cannot be collected yet.
 pub const COLLECT_ROWS: usize = 1_000;
 
 /// What one bounded step of collecting did; see [`Replica::collect_step`].
@@ -1103,7 +1105,8 @@ impl Replica {
             let saved = cx.save();
             // As a collect made just after the prefix's last write: rows written later that it
             // leaves are stamped after anything it records, as they would be after that collect.
-            cx.wall = wall.min(u64::try_from(place.0).unwrap_or(0));
+            let last = written_at(db, &place)?.map_or(wall, |at| u64::try_from(at).unwrap_or(0));
+            cx.wall = wall.min(last);
             db.exec("SAVEPOINT fongo_step", &[])?;
             let need = match self.collect_edits(cx, Some(&place), &mut minted)? {
                 Edits::Beyond(past) => Some(past),
@@ -1166,7 +1169,7 @@ impl Replica {
         };
         for (collection, gid) in &watch.entities {
             for r in db.query(
-                "SELECT d.at, d.key FROM fongo_ids AS i INDEXED BY fongo_ids_gid
+                "SELECT d.seq, d.key FROM fongo_ids AS i INDEXED BY fongo_ids_gid
                    JOIN fongo_dirty AS d ON d.collection = i.collection AND d.key = i.key
                   WHERE i.collection = ?1 AND i.gid = ?2",
                 &[Value::Text(collection.clone()), Value::Ref(*gid)],
@@ -1179,8 +1182,8 @@ impl Replica {
             }
         }
         for (collection, key) in &watch.keys {
-            if let Some((at, _)) = marked_at(db, collection, key)? {
-                see((at, collection.clone(), key.clone()));
+            if let Some((seq, _)) = marked_at(db, collection, key)? {
+                see((seq, collection.clone(), key.clone()));
             }
         }
         Ok(beyond)
@@ -1191,7 +1194,7 @@ impl Replica {
     /// possible writes, so they fill gaps in a library but never overwrite it. Refuses a
     /// registry whose tables lack a column it names, or whose natural key columns accept NULL,
     /// and kernel tables of a layout it cannot upgrade, which [`Replica::uninstall`] removes;
-    /// layouts 3 and 4 are upgraded in place. Where there are no kernel tables, the client's own
+    /// layouts 3, 4 and 5 are upgraded in place. Where there are no kernel tables, the client's own
     /// tables (named `fongo_client_...`) are removed first: they describe a state that is gone.
     /// Refuses with [`Error::Suspended`] while capture is
     /// suspended: only [`Replica::resume`] puts the triggers back then, having compared the
@@ -1341,8 +1344,8 @@ impl Replica {
             if meta_get(db, &adoption)?.is_none() {
                 db.exec(
                     &format!(
-                        "INSERT OR IGNORE INTO fongo_dirty (collection, key, at)
-                         SELECT ?1, {}, 0 FROM {}",
+                        "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
+                         SELECT ?1, {}, 0, 0 FROM {}",
                         tables::key_json(c, ""),
                         quoted(&c.table)
                     ),
@@ -1468,6 +1471,7 @@ impl Replica {
     fn lay_tables(&self, db: &Db, state: State) -> Result<()> {
         if matches!(state, State::Older(_)) {
             self.show_pins(db)?;
+            number_marks(db)?;
         }
         for sql in TABLES {
             db.exec(sql, &[])?;
@@ -1890,7 +1894,10 @@ impl Replica {
     /// row changed meanwhile is, by `how`, an edit to send, or the replica's own baseline. A row
     /// found at a first install and still waiting to be adopted that the application edits
     /// meanwhile is sent with the oldest clock, as found rows are: the kernel holds no image of a
-    /// waiting row to tell the edit by.
+    /// waiting row to tell the edit by. The order of writing meanwhile is not known: the rows
+    /// changed meanwhile are dated after every write captured before the suspend, all as one
+    /// write, and a row captured before keeps its place among the writes captured, even if it
+    /// was written again meanwhile (see [`Replica::collect`]).
     ///
     /// Unlike [`Replica::install_step`], it collects every marked row before it returns, in the
     /// transaction that puts the triggers back: a row written back to its image before a later
@@ -1956,17 +1963,22 @@ impl Replica {
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
+        // What was written while capture was off is in no known order, and after everything
+        // captured: its rows share one number, past every mark. A row a trigger marked keeps
+        // its place among the writes captured.
+        let written = Value::Int(tables::next_write(db)?);
         let mark = |collection: &str, key: &str, removed: bool| {
             db.exec(
                 &format!(
-                    "INSERT INTO fongo_dirty (collection, key, at, gone) VALUES (?1, ?2, {NOW}, ?3)
-                     ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at,
-                        gone = max(gone, excluded.gone)"
+                    "INSERT INTO fongo_dirty (collection, key, at, gone, seq)
+                     VALUES (?1, ?2, {NOW}, ?3, ?4)
+                     ON CONFLICT (collection, key) DO UPDATE SET gone = max(gone, excluded.gone)"
                 ),
                 &[
                     Value::Text(collection.into()),
                     Value::Text(key.into()),
                     Value::Int(if removed { tables::REMOVED } else { 0 }),
+                    written.clone(),
                 ],
             )
         };
@@ -2047,9 +2059,14 @@ impl Replica {
             for key in rows.keys().filter(|k| !known.contains(*k)) {
                 db.exec(
                     &format!(
-                        "INSERT OR IGNORE INTO fongo_dirty (collection, key, at) VALUES (?1, ?2, {NOW})"
+                        "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
+                         VALUES (?1, ?2, {NOW}, ?3)"
                     ),
-                    &[Value::Text(c.name.clone()), Value::Text(key.clone())],
+                    &[
+                        Value::Text(c.name.clone()),
+                        Value::Text(key.clone()),
+                        written.clone(),
+                    ],
                 )?;
             }
         }
@@ -2081,6 +2098,21 @@ impl Replica {
 
     /// Turns the local writes made since the last call into changes in the outbox, and brings
     /// the rows they affect up to date. Returns how many changes were produced.
+    ///
+    /// Rows are dated in the order the application wrote them. The capture triggers number every
+    /// write to a synced row, in the write's own transaction, and a collect dates the rows it
+    /// takes in the order of their last writes, whatever the wall clock read for each: two writes
+    /// in one millisecond, or on either side of the clock being set back, keep their order, and
+    /// the clocks issued still never go back. So when rows written before one collect turn out to
+    /// be one record, because an identity or a natural key makes them one, the later write wins
+    /// where they disagree. A row is dated by its last write, with every value it holds: a row
+    /// written, then another, then the first again, comes after the other. This holds for the
+    /// writes made on this database; writes on different devices are ordered by their clocks, as
+    /// every change is. It does not order rows found in a table when its collection is first
+    /// installed, which are adopted as the oldest writes there are, nor writes made while capture
+    /// is suspended, which [`Replica::resume`] dates after every write captured before the
+    /// suspend, in no known order among themselves; a row captured before the suspend keeps its
+    /// place, even if it was written again while suspended.
     ///
     /// It drops what it did to the files referred to; [`Replica::collect_reported`] reports it.
     pub async fn collect(&self, conn: &mut SqliteConnection) -> Result<usize> {
@@ -2116,10 +2148,13 @@ impl Replica {
     /// caller that loops until none are, leaving the database free between calls, holds SQLite's
     /// write lock for one step at a time; see [`COLLECT_ROWS`] for how long one takes.
     ///
-    /// A step ends only between two times: the next row marked after it was marked with a later
-    /// time. Within one millisecond the order of writing is not known, so rows marked with one
-    /// time are taken together: one statement that writes 50,000 rows is one step of 50,000 rows,
-    /// as long as one collect of them, whatever `rows` asks.
+    /// Steps take the rows in the order [`Replica::collect`] dates them, the earliest written
+    /// first, and date them as it would: of two rows that turn out to be one record, the later
+    /// written wins, whichever step takes either. A step ends only between two writes. Rows that
+    /// share a write's number are taken together: both keys of a row moved to another key, the
+    /// rows a resume finds written while capture was suspended, and the rows found at a first
+    /// install. Rows one statement writes are numbered one by one, so they may be taken by
+    /// several steps.
     ///
     /// What the steps send, hold and show is what some placing of ordinary collects among the
     /// same writes gives: a step leaves the rows past it, and all that collecting them reads, as
@@ -3271,6 +3306,41 @@ pub(crate) fn key_fields(c: &Collection) -> &[String] {
         Key::Natural { fields } => fields,
         Key::Minted { .. } => &[],
     }
+}
+
+/// Gives the marks of an older layout the number of a write, in the order they were collected in
+/// (by time, then by collection and key): marks of one time share a number, found rows (time 0)
+/// take 0 and marks before that time less, and writes from now on are numbered past them all.
+fn number_marks(db: &Db) -> Result<()> {
+    let columns = db.query("SELECT name FROM pragma_table_info('fongo_dirty')", &[])?;
+    if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("seq".into())) {
+        return Ok(());
+    }
+    db.exec("DROP INDEX IF EXISTS fongo_dirty_order", &[])?;
+    db.exec(
+        "ALTER TABLE fongo_dirty ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
+        &[],
+    )?;
+    db.exec(
+        "UPDATE fongo_dirty SET seq = numbered.seq
+           FROM (SELECT rowid AS id,
+                        CASE WHEN at > 0
+                             THEN dense_rank() OVER (PARTITION BY at > 0 ORDER BY at)
+                             ELSE 1 - dense_rank() OVER (PARTITION BY at > 0 ORDER BY at DESC)
+                        END AS seq
+                   FROM fongo_dirty) AS numbered
+          WHERE fongo_dirty.rowid = numbered.id",
+        &[],
+    )?;
+    db.exec(
+        &format!(
+            "INSERT INTO fongo_meta (key, value)
+             SELECT '{WRITTEN}', max(0, COALESCE(max(seq), 0)) FROM fongo_dirty WHERE true
+             ON CONFLICT (key) DO UPDATE SET value = max(value, excluded.value)"
+        ),
+        &[],
+    )?;
+    Ok(())
 }
 
 /// Whether any row is marked.
