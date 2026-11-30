@@ -300,8 +300,8 @@ the smaller counts. Meanwhile an edit from elsewhere to another field of the row
 and the row keeps the application's write. Declaring such a row the same as another is refused
 (`Refusal::TooLarge`) until the value is shortened, and a merge by identity from elsewhere that
 would give the row up waits, reported in `Applied::held`, until it is. A delete of the row's
-record from elsewhere removes the row with the write it holds back, as it removes a row written
-and not yet collected, reported only as the row removed in `Applied::touched`.
+record from elsewhere waits too, reported in `Applied::held`, with the row and the write it holds
+back left as they are; once the value is shortened, the delete removes the row.
 
 Before any sync has recorded a limit, a collect knows only the replica's own, none by default:
 a first install over rows already in the tables, or any collect made before the first sync,

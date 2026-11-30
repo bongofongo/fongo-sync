@@ -518,3 +518,52 @@ async fn a_row_held_for_its_size_keeps_its_files_as_they_were_and_is_pending() {
     sent(&replica, c).await;
     assert!(replica.nothing_pending(c).await.unwrap());
 }
+
+/// A delete from another device of a row holding a write back for its size waits, reported as
+/// held, with the row and its write kept as the application left them; the delete takes the row
+/// once the application shortens the value. Its notes, which hold nothing back, go at once.
+#[tokio::test]
+async fn a_delete_from_elsewhere_of_a_held_row_waits_until_it_fits() {
+    let (mut peers, mut hub) = pair().await;
+    peers[0]
+        .run("INSERT INTO notes (book_id, body) VALUES (1, 'a note')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[0]
+        .run(&format!(
+            "UPDATE books SET title = '{}' WHERE id = 1",
+            long()
+        ))
+        .await;
+    assert!(peers[0].push(&mut hub).await.is_empty());
+    later();
+    peers[1].run("DELETE FROM books WHERE id = 1").await;
+    peers[1].push(&mut hub).await;
+    let applied = peers[0].pull(&hub).await;
+    assert_eq!(
+        applied
+            .held
+            .iter()
+            .map(|h| (h.collection.as_str(), h.key.as_deref()))
+            .collect::<Vec<_>>(),
+        [("books", Some("[1]"))]
+    );
+    assert_eq!(names(&applied.too_large), [("books", "[1]", "title")]);
+    assert!(applied.touched.iter().all(|t| t.collection == "notes"));
+    let row = "SELECT id || ' ' || length(title) FROM books";
+    assert_eq!(peers[0].lines(row).await, ["1 500"]);
+    assert!(peers[0].lines("SELECT body FROM notes").await.is_empty());
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(peers[0].lines(row).await, ["1 500"]);
+
+    peers[0]
+        .run("UPDATE books SET title = 'Middlemarch, shortened' WHERE id = 1")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    assert!(same_everywhere(&mut peers, BOOKS).await.is_empty());
+    assert!(
+        hub.iter()
+            .all(|ch| !matches!(&ch.value, Value::Text(t) if t.len() > 400))
+    );
+}

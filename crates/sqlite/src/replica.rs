@@ -91,7 +91,8 @@ pub struct Collected {
 /// as rows naming a row that cannot be collected yet do; a row naming one that was sent before
 /// is collected as usual. A declaration naming the row is refused ([`Refusal::TooLarge`]), and
 /// a merge from elsewhere that would give the row up waits, reported in [`Applied::held`],
-/// until the write fits. A delete of its record from elsewhere removes the row with the write.
+/// until the write fits. A delete of its record from elsewhere waits too, reported in
+/// [`Applied::held`], and removes the row once the write fits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TooLarge {
