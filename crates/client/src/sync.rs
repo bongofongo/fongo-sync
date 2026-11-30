@@ -882,25 +882,19 @@ async fn run<T: Transport, A: Apply>(
     };
     // Every collect on this database, this sync's and the application's, holds back whole a row
     // with a change no envelope the server takes can carry; a limit below any envelope fails as
-    // `MaxBatchTooSmall` when sealing instead. Written in an sqlx transaction, which waits for
-    // the write lock without blocking the thread; only when the limit changed, so it is not
-    // counted as one of the sync's turns at writing.
+    // `MaxBatchTooSmall` when sealing instead. Only when the limit changed, and not counted as
+    // one of the sync's turns at writing.
     if caps
         .max_batch_bytes
         .is_none_or(|max| max >= envelope_len(SMALLEST_BATCH) as u64)
         && replica.recorded_max_envelope(conn).await? != caps.max_batch_bytes
     {
-        let mut tx = conn.begin().await?;
-        let recorded = async {
-            state::check_turn(&mut tx, library, steps.resets).await?;
-            replica
-                .record_max_envelope(&mut tx, caps.max_batch_bytes)
-                .await?;
-            Ok(())
-        }
-        .await;
-        if let Err(error) = recorded {
-            return Err(abandon(tx, error).await);
+        let (mut tx, _) = steps.begin(conn).await?;
+        if let Err(error) = replica
+            .record_max_envelope(&mut tx, caps.max_batch_bytes)
+            .await
+        {
+            return Err(abandon(tx, error.into()).await);
         }
         tx.commit().await?;
     }
