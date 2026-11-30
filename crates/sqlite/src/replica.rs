@@ -907,7 +907,10 @@ impl Replica {
     /// rows back by the limit recorded in the database ([`Replica::record_max_envelope`]), and
     /// takes the smaller of the two. With `None`, the default, this replica sets no limit of its
     /// own. An application that knows its server's limit before it first syncs, as at a first
-    /// install over rows already in its tables, gives it here.
+    /// install over rows already in its tables, gives it here. The first collect by such a
+    /// replica (its install's included) on a database that records no limit yet records this
+    /// one, so that a collect by a replica opened later without it, before any sync records the
+    /// server's, holds rows back by it too.
     pub fn with_max_envelope(mut self, max: Option<u64>) -> Replica {
         self.max_envelope = max;
         self
@@ -954,12 +957,7 @@ impl Replica {
                         MAX_ENVELOPE,
                         Value::Int(i64::try_from(max).unwrap_or(i64::MAX)),
                     )?,
-                    None => {
-                        db.exec(
-                            "DELETE FROM fongo_meta WHERE key = ?1",
-                            &[Value::Text(MAX_ENVELOPE.into())],
-                        )?;
-                    }
+                    None => meta_set(db, MAX_ENVELOPE, Value::Null)?,
                 }
                 Ok(true)
             })
@@ -979,8 +977,18 @@ impl Replica {
     }
 
     /// The longest envelope a collect lets a change seal to: the smaller of this replica's and
-    /// the database's limits.
+    /// the database's limits. Where the database records none yet, this replica's is recorded,
+    /// so that a collect by a replica opened later without it still holds rows back by it.
     pub(crate) fn envelope_limit(&self, db: &Db) -> Result<Option<u64>> {
+        if let Some(own) = self.max_envelope
+            && meta_get(db, MAX_ENVELOPE)?.is_none()
+        {
+            meta_set(
+                db,
+                MAX_ENVELOPE,
+                Value::Int(i64::try_from(own).unwrap_or(i64::MAX)),
+            )?;
+        }
         Ok(match (self.max_envelope, recorded_max_envelope(db)?) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

@@ -536,7 +536,8 @@ pub async fn sync<T: Transport>(
 /// replica that first installs over rows already in the tables
 /// ([`Replica::with_max_envelope`]), so that a row too long to send is held back there rather
 /// than collected into the outbox, where it would stop every later sync with
-/// [`Error::ChangeTooLarge`]. Sends one unsigned request and changes nothing.
+/// [`Error::ChangeTooLarge`]. That install records it in the database, so a later open with a
+/// replica given no limit holds the row back too. Sends one unsigned request and changes nothing.
 ///
 /// Fails with [`Error::MaxBatchTooSmall`] where the limit is below any envelope, as a sync does.
 pub async fn max_envelope<T: Transport>(transport: &T) -> Result<Option<u64>, Error> {

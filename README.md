@@ -314,7 +314,9 @@ change nobody else is sent, which a resend would send again. Only uninstalling t
 database and installing again, which takes the rows as found rather than as edits, clears it. To
 avoid it, an application reads the limit the server states before it first installs
 (`fongo_sync_client::max_envelope`, which needs no sign-in) and gives it to the replica it first
-installs with (`Replica::with_max_envelope`).
+installs with (`Replica::with_max_envelope`). That install records the limit in the database
+where none is recorded yet, so the application's later opens, with replicas given no limit,
+hold the row back too until the first sync records the server's.
 The client also keeps a fingerprint of the log it has read, a hash
 chained over every envelope in order, which two devices can compare at one position to find a
 server showing them different logs; nothing in this stage compares them by itself or acts on a

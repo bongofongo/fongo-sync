@@ -2053,3 +2053,36 @@ async fn the_limit_the_server_states_is_read_before_any_sync() {
         Err(Error::MaxBatchTooSmall { max: 10 })
     ));
 }
+
+/// The application gives the limit the server states to its first install over a long row, and
+/// opens again, installing with a replica given no limit, before its first sync: the row stays
+/// held, and the first sync sends everything else.
+#[tokio::test]
+async fn a_first_install_given_the_limit_holds_a_long_row_back_through_a_reopen() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let long = format!("INSERT INTO books (title) VALUES ('{}')", "x".repeat(500));
+    let rows = [
+        long.as_str(),
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+    ];
+    let limit = max_envelope(&server).await.unwrap();
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut a = Peer::new_over(
+        made,
+        &rows,
+        Replica::new(registry()).with_max_envelope(limit),
+    )
+    .await;
+    a.replica = Replica::new(registry());
+    let installed = a.replica.install_reported(&mut a.conn).await.unwrap();
+    assert_eq!(installed.too_large.len(), 1);
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.applied.too_large.len(), 1, "{report:#?}");
+    let mut b = Peer::new(joined).await;
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+}
