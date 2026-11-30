@@ -1609,6 +1609,36 @@ fn cover(how: Option<bool>) -> Replica {
     )
 }
 
+/// Books with no cover, its column retired.
+fn cover_retired() -> Replica {
+    Replica::new(
+        Registry::new(vec![
+            Collection::minted("books", "books", "id").field("title"),
+        ])
+        .unwrap()
+        .retire("books", "cover")
+        .unwrap(),
+    )
+}
+
+/// Requires `replica`'s install and stepped install to be refused as lacking `books.cover`,
+/// changing nothing.
+async fn newer_registry(replica: &Replica, c: &mut SqliteConnection) {
+    let before = dump(c).await;
+    for outcome in [
+        replica.install(c).await,
+        replica.install_step(c, 1).await.map(drop),
+    ] {
+        match outcome {
+            Err(Error::NewerRegistry { collection, field }) => {
+                assert_eq!((collection.as_str(), field.as_str()), ("books", "cover"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(dump(c).await, before);
+}
+
 /// Requires `outcome` to be the refusal of `books.cover` as naming files or not.
 fn refused<T: std::fmt::Debug>(outcome: Result<T, Error>, names_files: bool) {
     match outcome {
@@ -1625,9 +1655,10 @@ fn refused<T: std::fmt::Debug>(outcome: Result<T, Error>, names_files: bool) {
 }
 
 /// A field a registry this database was installed under declared as plain is never marked as
-/// naming files, nor is a field one marked declared otherwise, even after a registry that left
-/// it out: install, a stepped install and resume refuse, leaving the database as it was, and the
-/// registry before still installs. A field no registry declared may be marked.
+/// naming files, nor is a field one marked declared otherwise: install, a stepped install and
+/// resume refuse, leaving the database as it was, and the registry before still installs. A
+/// registry that leaves the field out is refused as well, as one of an older version. A field no
+/// registry declared may be marked.
 #[tokio::test]
 async fn a_field_never_becomes_or_stops_being_one_that_names_files() {
     let world = World::new(33);
@@ -1660,7 +1691,8 @@ async fn a_field_never_becomes_or_stops_being_one_that_names_files() {
         plain.install(&mut c).await.unwrap();
         sent(&plain, &mut c).await;
         if leave_out {
-            none.install(&mut c).await.unwrap();
+            newer_registry(&none, &mut c).await;
+            cover_retired().install(&mut c).await.unwrap();
         }
         every(&marked, &mut c, true).await;
         plain.install(&mut c).await.unwrap();
@@ -1681,11 +1713,12 @@ async fn a_field_never_becomes_or_stops_being_one_that_names_files() {
             .unwrap();
     }
 
-    // Marked, then declared plain, directly or after a registry that left it out.
+    // Marked, then declared plain, or left out.
     let mut c = fresh(2).await;
     marked.install(&mut c).await.unwrap();
     every(&plain, &mut c, false).await;
-    none.install(&mut c).await.unwrap();
+    newer_registry(&none, &mut c).await;
+    cover_retired().install(&mut c).await.unwrap();
     every(&plain, &mut c, false).await;
     marked.install(&mut c).await.unwrap();
     assert!(refers(&marked, &mut c, file(1)).await);
@@ -1813,8 +1846,8 @@ async fn an_upgrade_records_which_fields_name_files_with_it() {
 }
 
 /// A change collected under a registry that marks a field as naming files claims its file
-/// whatever registry hands the batch out: one installed later that leaves the field out, or
-/// another process's on the same database that never declared it.
+/// whatever registry hands the batch out: another process's on the same database that never
+/// declared it, whose install is refused, or one installed later that retires the field.
 #[tokio::test]
 async fn an_outgoing_batch_claims_what_the_database_recorded_as_naming_files() {
     let world = World::new(37);
@@ -1839,9 +1872,12 @@ async fn an_outgoing_batch_claims_what_the_database_recorded_as_naming_files() {
     let outbox = leaving.outbox(&mut c, u32::MAX).await.unwrap();
     assert!(outbox.changes.iter().any(|ch| ch.field == "cover"));
     assert_eq!(outbox.files, vec![file(1)]);
-    // The same registry installed.
-    leaving.install(&mut c).await.unwrap();
-    let outbox = leaving.outbox(&mut c, u32::MAX).await.unwrap();
+    // The same registry, installed, is refused as one of an older version; one that retires the
+    // field installs and claims it all the same.
+    newer_registry(&leaving, &mut c).await;
+    let retiring = cover_retired();
+    retiring.install(&mut c).await.unwrap();
+    let outbox = retiring.outbox(&mut c, u32::MAX).await.unwrap();
     assert!(outbox.changes.iter().any(|ch| ch.field == "cover"));
     assert_eq!(outbox.files, vec![file(1)]);
     assert_eq!(
@@ -2079,8 +2115,9 @@ async fn no_operation_fails_for_what_a_file_column_holds() {
     assert!(every_file(&replica, &mut b, 10).await.is_empty());
 }
 
-/// A row held back that shows a file no change held names, under a registry installed later that
-/// leaves the file field out: the file is still claimed and referred to.
+/// A row held back that shows a file no change held names, asked through a registry that leaves
+/// the file field out, which every install refuses, or installed with one that retires it: the
+/// file is still claimed and referred to.
 #[tokio::test]
 async fn a_row_held_back_refers_to_its_file_under_a_registry_that_leaves_the_field_out() {
     let world = World::new(39);
@@ -2131,16 +2168,22 @@ async fn a_row_held_back_refers_to_its_file_under_a_registry_that_leaves_the_fie
             .contains(&file(1))
     );
     let leaving = cover(None);
-    leaving.install(&mut c).await.unwrap();
-    assert!(!leaving.inspect(&mut c).await.unwrap().held.is_empty());
-    assert!(refers(&leaving, &mut c, file(1)).await);
-    assert!(
-        leaving
-            .files_to_claim(&mut c)
-            .await
-            .unwrap()
-            .contains(&file(1))
-    );
+    newer_registry(&leaving, &mut c).await;
+    let retiring = cover_retired();
+    for (replica, install) in [(leaving, false), (retiring, true)] {
+        if install {
+            replica.install(&mut c).await.unwrap();
+        }
+        assert!(!replica.inspect(&mut c).await.unwrap().held.is_empty());
+        assert!(refers(&replica, &mut c, file(1)).await);
+        assert!(
+            replica
+                .files_to_claim(&mut c)
+                .await
+                .unwrap()
+                .contains(&file(1))
+        );
+    }
 }
 
 /// A device whose registry never declared `notes.scan`, or lacks notes altogether, resends what it

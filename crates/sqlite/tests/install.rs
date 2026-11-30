@@ -837,7 +837,7 @@ async fn recording_takes_a_small_part_of_a_whole_install() {
 }
 
 /// The library's registry as it was before a change, and as it is after: a field added, a
-/// collection added, a field removed, an identity added, a reference added.
+/// collection added, a field retired, an identity added, a reference added.
 fn registries(change: &str) -> (fongo_sync_sqlite::Registry, fongo_sync_sqlite::Registry) {
     let full = registry();
     let mut fewer: Vec<fongo_sync_sqlite::Collection> = full.collections().to_vec();
@@ -854,7 +854,7 @@ fn registries(change: &str) -> (fongo_sync_sqlite::Registry, fongo_sync_sqlite::
     }
     let fewer = fongo_sync_sqlite::Registry::new(fewer).unwrap();
     if change == "removed" {
-        (full, fewer)
+        (full, fewer.retire("books", "title").unwrap())
     } else {
         (fewer, full)
     }
@@ -920,7 +920,8 @@ fn a_registry_changed_while_records_wait() {
     });
 }
 
-/// The library's registry with its books collection changed by `change`, or without its tags.
+/// The library's registry with its books collection changed by `change`, or without its tags. A
+/// field whose column is dropped or renamed is retired.
 fn migrated(change: &str) -> fongo_sync_sqlite::Registry {
     let mut collections: Vec<fongo_sync_sqlite::Collection> = registry().collections().to_vec();
     let books = collections.iter().position(|c| c.name == "books").unwrap();
@@ -939,7 +940,11 @@ fn migrated(change: &str) -> fongo_sync_sqlite::Registry {
         "table rebuilt" => collections[books] = collections[books].clone().field("subtitle"),
         _ => unreachable!(),
     }
-    fongo_sync_sqlite::Registry::new(collections).unwrap()
+    let registry = fongo_sync_sqlite::Registry::new(collections).unwrap();
+    match change {
+        "table dropped" | "table rebuilt" => registry,
+        _ => registry.retire("books", "title").unwrap(),
+    }
 }
 
 /// A migration while a first install's records wait, on the application's path: suspend, change

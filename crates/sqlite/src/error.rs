@@ -28,6 +28,20 @@ pub enum Error {
         field: String,
         names_files: bool,
     },
+    /// The registry lacks `collection.field`, which a registry this database was installed under
+    /// declared for a collection this one declares too: the database was used by a newer version
+    /// of the application, and this registry would neither capture nor show what that version
+    /// wrote there, so the edits made to it meanwhile would be lost. Every operation that reads
+    /// the registry refuses as it refuses [`Error::FileKind`], before changing anything; the newer
+    /// version opens the database as it left it. A field is never left out of a registry: one an
+    /// application no longer uses is retired with [`crate::Registry::retire`]. A collection a registry leaves out is not
+    /// refused: its changes are kept for a registry that has it, and a later install of that
+    /// registry finds the collection's capture lost and refuses with [`Error::Suspended`] until
+    /// [`crate::Replica::resume`] compares its table with what the kernel last saw.
+    #[error(
+        "this database was used by a newer version of the application, whose registry declared `{collection}.{field}`; this registry lacks it"
+    )]
+    NewerRegistry { collection: String, field: String },
     #[error("sync state is corrupt: {0}")]
     Corrupt(String),
     /// The database holds none of the kernel's tables: it was never installed, or was

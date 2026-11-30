@@ -278,6 +278,8 @@ impl Collection {
 #[derive(Debug, Clone)]
 pub struct Registry {
     collections: Vec<Collection>,
+    /// Fields no longer used, as (collection, field); see [`Registry::retire`].
+    retired: BTreeSet<(String, String)>,
 }
 
 fn is_identifier(text: &str) -> bool {
@@ -456,9 +458,44 @@ impl Registry {
             };
             placed[ready] = true;
         }
-        let registry = Registry { collections };
+        let registry = Registry {
+            collections,
+            retired: BTreeSet::new(),
+        };
         registry.model_schema().check().map_err(Error::Registry)?;
         Ok(registry)
+    }
+
+    /// Declares that `collection.field`, which a registry this database was installed under
+    /// declared, is no longer used: its column may be dropped or renamed. A registry lacking a
+    /// field the database knows is otherwise refused, as one of an older version of the
+    /// application ([`Error::NewerRegistry`]). A retired field is neither captured nor shown, and
+    /// what other devices write to it is kept as for any field this registry does not declare.
+    /// `collection` must be declared, and `field` must not be one of its fields or key columns.
+    ///
+    /// Declaring a retired field again later is adding a field: what its column holds then is
+    /// taken as the oldest write, so what the application wrote to that column while the field
+    /// was retired gives way to every write of the field made elsewhere, and is lost where there
+    /// is one.
+    pub fn retire(mut self, collection: &str, field: &str) -> Result<Registry> {
+        let Some(c) = self.collections.iter().find(|c| c.name == collection) else {
+            return Err(Error::Registry(format!(
+                "`{collection}.{field}` is retired, but `{collection}` is not declared"
+            )));
+        };
+        if c.fields.iter().any(|f| f.name == field) || c.key_columns().contains(&field) {
+            return Err(Error::Registry(format!(
+                "`{collection}.{field}` is both declared and retired"
+            )));
+        }
+        self.retired.insert((collection.into(), field.into()));
+        Ok(self)
+    }
+
+    /// Whether `collection.field` is retired; see [`Registry::retire`].
+    pub(crate) fn retired(&self, collection: &str, field: &str) -> bool {
+        self.retired
+            .contains(&(collection.to_string(), field.to_string()))
     }
 
     /// The reference model's schema for these collections, which says what replicas using this
