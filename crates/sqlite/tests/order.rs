@@ -498,3 +498,63 @@ async fn a_write_made_while_suspended_wins_over_one_captured_before() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// The count of writes deleted, set to NULL or to text is put back past every mark by the next
+/// install, whole or in steps: no write fails after it, and a write after it is dated after
+/// writes before it that the install left to collect.
+#[tokio::test]
+async fn a_count_of_writes_lost_is_put_back_by_the_next_install() {
+    let mut failures = Vec::new();
+    for damage in [
+        "DELETE FROM fongo_meta WHERE key = 'written'",
+        "UPDATE fongo_meta SET value = NULL WHERE key = 'written'",
+        "UPDATE fongo_meta SET value = 'many' WHERE key = 'written'",
+    ] {
+        for stepped in [false, true] {
+            let world = World::new(13);
+            let mut peers = vec![
+                Peer::in_world(&world, 0, SCHEMA, registry(false)).await,
+                Peer::in_world(&world, 1, SCHEMA, registry(false)).await,
+            ];
+            peers[0]
+                .run("INSERT INTO t (id, k, v) VALUES (1, 0, 'a'), (2, 1, 'c'), (3, 2, 'e'), (4, 3, 'g')")
+                .await;
+            let mut hub = Vec::new();
+            settle(&mut peers, &mut hub).await;
+            peers[0].checking = false;
+            world.later(1_000);
+            for sql in [
+                "UPDATE t SET v = 'x' WHERE id = 4",
+                "UPDATE t SET v = 'y' WHERE id = 3",
+                "UPDATE t SET k = 0, v = 'first' WHERE id = 2",
+            ] {
+                world.later(5);
+                peers[0].run(sql).await;
+            }
+            peers[0].run(damage).await;
+            let p = &mut peers[0];
+            let installed = if stepped {
+                p.replica.install_step(&mut p.conn, 1).await.map(drop)
+            } else {
+                p.replica.install(&mut p.conn).await
+            };
+            installed.unwrap();
+            world.later(5);
+            let written = sqlx::query("UPDATE t SET v = 'second' WHERE id = 1")
+                .execute(&mut p.conn)
+                .await;
+            if let Err(e) = written {
+                failures.push(format!("{damage}, stepped {stepped}: {e}"));
+                continue;
+            }
+            settle(&mut peers, &mut hub).await;
+            for peer in peers.iter_mut() {
+                let shown = peer.lines("SELECT k || v FROM t ORDER BY k, v").await;
+                if shown != ["0second", "2y", "3x"] {
+                    failures.push(format!("{damage}, stepped {stepped}: {shown:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

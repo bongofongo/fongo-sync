@@ -1476,6 +1476,7 @@ impl Replica {
         for sql in TABLES {
             db.exec(sql, &[])?;
         }
+        count_past_marks(db)?;
         meta_set(db, "layout", Value::Int(LAYOUT))
     }
 
@@ -3309,7 +3310,8 @@ pub(crate) fn key_fields(c: &Collection) -> &[String] {
 
 /// Gives the marks of an older layout the number of a write, in the order they were collected in
 /// (by time, then by collection and key): marks of one time share a number, found rows (time 0)
-/// take 0 and marks before that time less, and writes from now on are numbered past them all.
+/// take 0 and marks before that time less; [`count_past_marks`] then numbers the writes from now
+/// on past them all.
 fn number_marks(db: &Db) -> Result<()> {
     let columns = db.query("SELECT name FROM pragma_table_info('fongo_dirty')", &[])?;
     if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("seq".into())) {
@@ -3331,11 +3333,20 @@ fn number_marks(db: &Db) -> Result<()> {
           WHERE fongo_dirty.rowid = numbered.id",
         &[],
     )?;
+    Ok(())
+}
+
+/// Puts the count of writes past every mark: the greater of itself and the highest number a mark
+/// holds, a count that is missing or not an integer taken as 0. Writes from now on are numbered
+/// past every row marked, whatever became of the count.
+fn count_past_marks(db: &Db) -> Result<()> {
     db.exec(
         &format!(
             "INSERT INTO fongo_meta (key, value)
              SELECT '{WRITTEN}', max(0, COALESCE(max(seq), 0)) FROM fongo_dirty WHERE true
-             ON CONFLICT (key) DO UPDATE SET value = max(value, excluded.value)"
+             ON CONFLICT (key) DO UPDATE SET value = CASE
+                WHEN typeof(value) = 'integer' AND value >= excluded.value THEN value
+                ELSE excluded.value END"
         ),
         &[],
     )?;

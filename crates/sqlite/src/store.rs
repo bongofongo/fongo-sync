@@ -73,15 +73,16 @@ use crate::error::{Error, Result};
 /// rows marked with one time sharing one number, found rows (time 0) taking 0 and any marked
 /// before that time less, so the upgrade changes nothing about how they are collected;
 /// [`WRITTEN`] starts past the greatest number, and the install puts back every capture trigger,
-/// now numbering writes. Everything else is kept as it was. The move is one way: a build of layout 3, 4 or 5 refuses to install over layout 6, as
-/// over any layout it does not know. It must: its capture triggers would mark rows without a
-/// number; besides, the registry recorded with found rows (`found_registry`) may hold a field of
-/// the file kind, which a build of layout 3 or 4 cannot read, and pins it would write leave
-/// `shown` empty. A build of layout 3 or 4 calling `collect` or `apply` without installing
-/// first is not refused; an application installs at every open. A build of layout 5 refuses
-/// every call on layout 6, changing nothing. This build refuses every call on a later layout,
-/// and every call but an install, a resume, a suspend, an uninstall or asking whether capture is
-/// suspended on layouts 3, 4 and 5.
+/// now numbering writes. Every install also puts [`WRITTEN`] back past every mark if it was lost
+/// or is not an integer. Everything else is kept as it was. The move is one way: a build of
+/// layout 3, 4 or 5 refuses to install over layout 6, as over any layout it does not know. It
+/// must: its capture triggers would mark rows without a number; besides, the registry recorded
+/// with found rows (`found_registry`) may hold a field of the file kind, which a build of layout
+/// 3 or 4 cannot read, and pins it would write leave `shown` empty. A build of layout 3 or 4
+/// calling `collect` or `apply` without installing first is not refused; an application installs
+/// at every open. A build of layout 5 refuses every call on layout 6, changing nothing. This
+/// build refuses every call on a later layout, and every call but an install, a resume, a
+/// suspend, an uninstall or asking whether capture is suspended on layouts 3, 4 and 5.
 pub(crate) const TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS fongo_meta (key TEXT PRIMARY KEY, value)",
     // The smallest clock among a gid's facts in each collection.
