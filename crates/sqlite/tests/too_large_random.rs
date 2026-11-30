@@ -1,8 +1,10 @@
 //! Three replicas whose databases record one limit on envelopes, writing long and short values
 //! at random, delivered in part, out of order and more than once, while each reopens (installing
 //! with a replica that sets no limit of its own), declares rows the same and merges rows found one
-//! by an identity. No long value and no part of a write held back for its size ever leaves; once
-//! every long value is shortened, all converge on the model's view.
+//! by an identity. Notes, with a file each, name the rows of `t` under a foreign key, and move
+//! between them. No long value and no part of a write held back for its size ever leaves, and no
+//! write to a note waiting behind a held row is lost to an apply; once every long value is
+//! shortened, all converge.
 //!
 //! `FONGO_LIMIT_CASES` sets how many seeds run, `FONGO_LIMIT_SEED` the first, and
 //! `FONGO_LIMIT_OPS` the operations in each.
@@ -16,6 +18,11 @@ use support::peer::{Peer, same_everywhere, settle};
 const SCHEMA: &[&str] = &[
     "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, n TEXT)",
     "CREATE TABLE u (k TEXT PRIMARY KEY NOT NULL, v TEXT)",
+    "CREATE TABLE w (
+        id INTEGER PRIMARY KEY,
+        t_id INTEGER REFERENCES t(id) ON DELETE CASCADE,
+        body TEXT,
+        f BLOB)",
 ];
 
 const MAX: u64 = 400;
@@ -30,6 +37,10 @@ fn registry() -> Registry {
             .together(&["b", "c"])
             .identity(&["n"]),
         Collection::natural("u", "u", &["k"]).field("k").field("v"),
+        Collection::minted("w", "w", "id")
+            .owner("t_id", "t")
+            .field("body")
+            .file("f"),
     ])
     .unwrap()
 }
@@ -144,6 +155,67 @@ async fn kept(p: &mut Peer, before: &[(String, Gid)], what: &str) {
     }
 }
 
+/// Each note `p` shows that names a row of `t` holding a long value and never collected, so that
+/// the note's write waits behind it, with the note's entity if it has one.
+async fn waiting_notes(p: &mut Peer) -> Vec<(String, Option<Gid>)> {
+    let rows = p
+        .lines(
+            "SELECT CAST(w.id AS TEXT) || char(9) || CAST(t.id AS TEXT) || char(9) || COALESCE(w.body, '')
+               FROM w JOIN t ON t.id = w.t_id
+              WHERE length(t.a) > 300 OR length(t.b) > 300 OR length(t.c) > 300",
+        )
+        .await;
+    let mut out = Vec::new();
+    for row in rows {
+        let mut parts = row.splitn(3, '\t');
+        let (w, t, body) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        let held = p
+            .replica
+            .gid_for_key(&mut p.conn, "t", &format!("[{t}]"))
+            .await
+            .unwrap()
+            .is_none();
+        if held && !body.is_empty() {
+            let gid = p
+                .replica
+                .gid_for_key(&mut p.conn, "w", &format!("[{w}]"))
+                .await
+                .unwrap();
+            out.push((body.to_string(), gid));
+        }
+    }
+    out
+}
+
+/// Requires each note of `before` to show its write still, unless its record is gone.
+async fn notes_kept(p: &mut Peer, before: &[(String, Option<Gid>)]) {
+    for (body, gid) in before {
+        let shown = p
+            .lines(&format!("SELECT 'shown' FROM w WHERE body = '{body}'"))
+            .await;
+        if shown.is_empty() {
+            let gone = match gid {
+                Some(gid) => p
+                    .replica
+                    .group_of(&mut p.conn, "w", *gid)
+                    .await
+                    .unwrap()
+                    .1
+                    .is_none(),
+                None => false,
+            };
+            assert!(
+                gone,
+                "an apply lost the write of a note waiting behind a held row"
+            );
+        }
+    }
+}
+
 async fn case(seed: u64, ops: usize) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut log = Log(vec![format!("seed {seed}")]);
@@ -169,7 +241,7 @@ async fn case(seed: u64, ops: usize) {
             .map(|id| id.parse().unwrap())
             .collect();
         let pick = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize];
-        match rng.below(14) {
+        match rng.below(17) {
             0..=2 => {
                 let (a, b, c) = (
                     text(&mut rng, me, &mut seq, 25),
@@ -236,6 +308,38 @@ async fn case(seed: u64, ops: usize) {
                 peers[me].install().await;
             }
             10..=11 => {}
+            14 | 15 if !ids.is_empty() => {
+                // Half the time onto a row holding a long value, so that notes wait behind it.
+                let long = peers[me]
+                    .lines(
+                        "SELECT CAST(id AS TEXT) FROM t
+                          WHERE length(a) > 300 OR length(b) > 300 OR length(c) > 300",
+                    )
+                    .await;
+                let t = if !long.is_empty() && rng.below(2) == 0 {
+                    long[rng.below(long.len() as u64) as usize].parse().unwrap()
+                } else {
+                    pick(&mut rng)
+                };
+                let body = text(&mut rng, me, &mut seq, 0);
+                let file: String = fongo_sync_protocol::FileRef::of(body.as_bytes())
+                    .encode()
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect();
+                let notes = peers[me].lines("SELECT CAST(id AS TEXT) FROM w").await;
+                let sql = if notes.is_empty() || rng.below(2) == 0 {
+                    format!("INSERT INTO w (t_id, body, f) VALUES ({t}, '{body}', X'{file}')")
+                } else {
+                    let w = &notes[rng.below(notes.len() as u64) as usize];
+                    format!(
+                        "UPDATE w SET t_id = {t}, body = '{body}', f = X'{file}' WHERE id = {w}"
+                    )
+                };
+                log.0.push(format!("r{me} {sql}"));
+                peers[me].run(&sql).await;
+            }
+            16 => {}
             _ => {
                 if hub.is_empty() {
                     continue;
@@ -249,8 +353,10 @@ async fn case(seed: u64, ops: usize) {
                 }
                 log.0.push(format!("r{me} applies {} changes", taken.len()));
                 let before = long_values(&mut peers[me]).await;
+                let notes = waiting_notes(&mut peers[me]).await;
                 peers[me].apply(&taken).await;
                 kept(&mut peers[me], &before, "an apply").await;
+                notes_kept(&mut peers[me], &notes).await;
             }
         }
     }
@@ -290,6 +396,12 @@ async fn case(seed: u64, ops: usize) {
         "SELECT k || ' ' || COALESCE(v, '-') FROM u ORDER BY 1",
     )
     .await;
+    same_everywhere(
+        &mut peers,
+        "SELECT COALESCE(t.a, '-') || ' ' || w.body || ' ' || hex(w.f)
+           FROM w LEFT JOIN t ON t.id = w.t_id ORDER BY 1",
+    )
+    .await;
 }
 
 fn env(name: &str, default: u64) -> u64 {
@@ -302,8 +414,8 @@ fn env(name: &str, default: u64) -> u64 {
 #[tokio::test]
 async fn nothing_held_for_its_size_leaves_and_all_converge_once_it_fits() {
     let start = env("FONGO_LIMIT_SEED", 1);
-    let ops = env("FONGO_LIMIT_OPS", 40) as usize;
-    for seed in start..start + env("FONGO_LIMIT_CASES", 60) {
+    let ops = env("FONGO_LIMIT_OPS", 120) as usize;
+    for seed in start..start + env("FONGO_LIMIT_CASES", 30) {
         case(seed, ops).await;
     }
 }
