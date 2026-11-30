@@ -3,20 +3,23 @@
 //! envelopes in formats this build does not read.
 
 pub mod blobs;
+pub mod store;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use fongo_sync_client::protocol::api::{
-    AddDevice, Appended, BatchPage, BlobIds, Capabilities, ClaimingAppend, CompleteBlobs,
-    CreateLibrary, DeviceRecord, Devices, ErrorBody, ErrorCode, MissingBlobs, ReadBatches,
-    RetireBlobs, Route, Settled, SignedWrapKey, StoredBatch,
+    AddDevice, Appended, BatchPage, BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities,
+    ClaimingAppend, CompleteBlob, CompleteBlobs, CreateLibrary, DeviceRecord, Devices, ErrorBody,
+    ErrorCode, HaveChunk, MissingBlobs, ReadBatches, RetireBlobs, Route, Settled, SignedWrapKey,
+    StoredBatch,
 };
 use fongo_sync_client::protocol::{
-    BATCH_FORMAT, BlobId, DeviceId, Envelope, HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE,
-    HEADER_TIMESTAMP, LibraryId, LibraryKeys, ListedMemberProof, PROTOCOL_VERSION, RequestAuth,
-    SigningKey, VerifyingKey, encode_batch, open, verify_envelope, verify_request,
+    BATCH_FORMAT, BlobId, DeviceId, Envelope, FileRef, FileSealer, HEADER_DEVICE, HEADER_NONCE,
+    HEADER_SIGNATURE, HEADER_TIMESTAMP, LibraryId, LibraryKeys, ListedMemberProof,
+    PROTOCOL_VERSION, RequestAuth, SEALED_CHUNK_LEN, SigningKey, VerifyingKey, encode_batch, open,
+    verify_envelope, verify_request,
 };
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
@@ -35,6 +38,10 @@ pub fn now() -> u64 {
 type Tamper = Box<dyn FnMut(BatchPage) -> Vec<u8> + Send>;
 type Respond = Box<dyn FnMut(&Request) -> Option<Response> + Send>;
 type Lose = Box<dyn FnMut(&Request) -> bool + Send>;
+type TamperChunk = Box<dyn FnMut(BlobId, u64, Vec<u8>) -> Vec<u8> + Send>;
+type LieHave = Box<dyn FnMut(BlobId, &mut BlobState) + Send>;
+type LieInfo = Box<dyn FnMut(BlobId) -> Option<BlobInfo> + Send>;
+type StoreWrong = Box<dyn FnMut(BlobId, u64, &mut Vec<u8>) + Send>;
 
 pub struct Library {
     pub devices: Vec<DeviceRecord>,
@@ -86,6 +93,19 @@ pub struct State {
     hold: Option<(Lose, bool, Arc<Hold>)>,
     /// Most blob records a library may have; `library_full` past it.
     pub max_records: Option<usize>,
+    /// Whether libraries are entitled to store files; when not, writes of blobs are refused.
+    pub entitled: bool,
+    /// Most stored blob bytes per library; past it, writes that store bytes are refused.
+    pub allowance: Option<u64>,
+    /// Rewrites each chunk served, given its blob and index.
+    tamper_chunk: Option<TamperChunk>,
+    /// Rewrites the answer to each begin that does not refuse.
+    lie_have: Option<LieHave>,
+    /// Answers each `GET` of a blob, `complete` and `whole` with this shape, where it gives one.
+    lie_info: Option<LieInfo>,
+    /// Rewrites each chunk before it is stored, as a server that keeps other bytes than it was
+    /// sent would; its `have` then reports what it stored.
+    store_wrong: Option<StoreWrong>,
 }
 
 /// A request held in the transport: [`Hold::reached`] returns once it is, and [`Hold::release`]
@@ -182,6 +202,12 @@ impl Server {
                 stored_wrap: None,
                 hold: None,
                 max_records: None,
+                entitled: true,
+                allowance: None,
+                tamper_chunk: None,
+                lie_have: None,
+                lie_info: None,
+                store_wrong: None,
             }),
         }
     }
@@ -283,6 +309,10 @@ impl Server {
             s.stale_devices = false;
             s.hidden.clear();
             s.hold = None;
+            s.tamper_chunk = None;
+            s.lie_have = None;
+            s.lie_info = None;
+            s.store_wrong = None;
         });
     }
 
@@ -422,6 +452,38 @@ impl Server {
         });
     }
 
+    /// Holds `bytes` complete, sealed under `keys`, as an honest upload would leave them.
+    pub fn complete_with(&self, library: LibraryId, keys: &LibraryKeys, bytes: &[u8]) -> BlobId {
+        let (id, blob) = sealed(keys, FileRef::of(bytes), bytes, self.time());
+        self.with(|s| {
+            let files = &mut s.libraries.get_mut(&library).unwrap().files;
+            files.complete.insert(id);
+            files.uploads.insert(id, blob);
+        });
+        id
+    }
+
+    pub fn tamper_chunk(&self, f: impl FnMut(BlobId, u64, Vec<u8>) -> Vec<u8> + Send + 'static) {
+        self.with(|s| s.tamper_chunk = Some(Box::new(f)));
+    }
+
+    pub fn lie_have(&self, f: impl FnMut(BlobId, &mut BlobState) + Send + 'static) {
+        self.with(|s| s.lie_have = Some(Box::new(f)));
+    }
+
+    pub fn lie_info(&self, f: impl FnMut(BlobId) -> Option<BlobInfo> + Send + 'static) {
+        self.with(|s| s.lie_info = Some(Box::new(f)));
+    }
+
+    pub fn store_wrong(&self, f: impl FnMut(BlobId, u64, &mut Vec<u8>) + Send + 'static) {
+        self.with(|s| s.store_wrong = Some(Box::new(f)));
+    }
+
+    /// The stored chunks of `id`, if an upload of it was begun.
+    pub fn blob(&self, library: LibraryId, id: BlobId) -> Option<blobs::Blob> {
+        self.with(|s| s.libraries[&library].files.uploads.get(&id).cloned())
+    }
+
     /// Deletes what the rule lets the server delete now, and returns what it deleted. Nothing,
     /// while files are not offered.
     pub fn sweep(&self, library: LibraryId) -> Vec<blobs::Deletion> {
@@ -532,6 +594,42 @@ impl Server {
     }
 }
 
+/// `file` sealed from `bytes` under `keys`, as an honest uploader stores it.
+pub fn sealed(keys: &LibraryKeys, file: FileRef, bytes: &[u8], now: u64) -> (BlobId, blobs::Blob) {
+    let mut sealer = FileSealer::new(keys, file).unwrap();
+    let info = BlobInfo::from(sealer.layout());
+    let id = sealer.blob_id();
+    let mut chunks = std::collections::BTreeMap::new();
+    let mut rest = bytes;
+    loop {
+        while let Some(chunk) = sealer.next_chunk().unwrap() {
+            chunks.insert(chunk.index, chunk.bytes);
+        }
+        if rest.is_empty() && chunks.len() as u64 == info.chunks {
+            break;
+        }
+        let took = sealer.feed(rest).unwrap();
+        rest = &rest[took..];
+    }
+    sealer.finish().unwrap();
+    (
+        id,
+        blobs::Blob {
+            info,
+            chunks,
+            touched: now,
+        },
+    )
+}
+
+fn no_content() -> Response {
+    Response {
+        status: 204,
+        headers: Vec::new(),
+        body: Vec::new(),
+    }
+}
+
 /// Whether a route is served only while files are offered.
 fn blob_route(route: &Route) -> bool {
     matches!(
@@ -570,6 +668,259 @@ impl State {
             Some(max) if distinct > max as usize => Err(ErrorCode::MalformedRequest),
             _ => Ok(()),
         }
+    }
+
+    /// Refuses a write of a blob that stores bytes while the library is not entitled or over its
+    /// allowance.
+    fn may_store(&self, id: LibraryId, adding: u64) -> Result<(), ErrorCode> {
+        if !self.entitled {
+            return Err(ErrorCode::NotEntitled);
+        }
+        let used = self.libraries[&id].files.used();
+        match self.allowance {
+            Some(max) if used + adding > max => Err(ErrorCode::QuotaExceeded),
+            _ => Ok(()),
+        }
+    }
+
+    /// The shape a complete blob is answered with.
+    fn info_of(&mut self, blob: BlobId, info: BlobInfo) -> BlobInfo {
+        self.lie_info.as_mut().and_then(|f| f(blob)).unwrap_or(info)
+    }
+
+    fn begin(
+        &mut self,
+        id: LibraryId,
+        blob: BlobId,
+        info: BlobInfo,
+    ) -> Result<Response, ErrorCode> {
+        if !info.is_valid() {
+            return Err(ErrorCode::MalformedRequest);
+        }
+        if self.caps.max_blob_bytes.is_some_and(|max| info.size > max) {
+            return Err(ErrorCode::BlobTooLarge);
+        }
+        let files = &self.libraries[&id].files;
+        let complete = files.is_complete(&blob);
+        match files.uploads.get(&blob) {
+            Some(b) if b.info != info => return Err(ErrorCode::BlobMismatch),
+            None if complete => {
+                let mut state = BlobState {
+                    complete: true,
+                    have: Vec::new(),
+                };
+                if let Some(f) = self.lie_have.as_mut() {
+                    f(blob, &mut state);
+                }
+                return Ok(json(200, &state));
+            }
+            _ => {}
+        }
+        if !complete {
+            if !self.entitled {
+                return Err(ErrorCode::NotEntitled);
+            }
+            if !files.uploads.contains_key(&blob) {
+                self.may_store(id, 0)?;
+                self.room(id, &[blob])?;
+            }
+        }
+        let now = self.now;
+        let files = &mut self.libraries.get_mut(&id).unwrap().files;
+        let b = files.uploads.entry(blob).or_insert(blobs::Blob {
+            info,
+            chunks: std::collections::BTreeMap::new(),
+            touched: now,
+        });
+        if !complete {
+            b.touched = now;
+        }
+        let mut state = BlobState {
+            complete,
+            have: b.chunks.iter().map(|(n, c)| HaveChunk::of(*n, c)).collect(),
+        };
+        if let Some(f) = self.lie_have.as_mut() {
+            f(blob, &mut state);
+        }
+        Ok(json(200, &state))
+    }
+
+    fn put_chunk(
+        &mut self,
+        id: LibraryId,
+        blob: BlobId,
+        n: u64,
+        mut body: Vec<u8>,
+    ) -> Result<Response, ErrorCode> {
+        if body.len() > SEALED_CHUNK_LEN {
+            return Err(ErrorCode::TooLarge);
+        }
+        let files = &self.libraries[&id].files;
+        let b = files.uploads.get(&blob).ok_or(ErrorCode::BlobNotFound)?;
+        if b.info.stored_chunk_len(n) != Some(body.len() as u64) {
+            return Err(ErrorCode::MalformedRequest);
+        }
+        if files.is_complete(&blob) {
+            return match b.chunks.get(&n) == Some(&body) {
+                true => Ok(no_content()),
+                false => Err(ErrorCode::BlobMismatch),
+            };
+        }
+        if b.chunks.get(&n) != Some(&body) {
+            let adding = body.len() as u64;
+            let replaced = b.chunks.get(&n).map_or(0, |c| c.len() as u64);
+            self.may_store(id, adding.saturating_sub(replaced))?;
+        } else if !self.entitled {
+            return Err(ErrorCode::NotEntitled);
+        }
+        if let Some(f) = self.store_wrong.as_mut() {
+            f(blob, n, &mut body);
+        }
+        let now = self.now;
+        let b = self
+            .libraries
+            .get_mut(&id)
+            .unwrap()
+            .files
+            .uploads
+            .get_mut(&blob)
+            .unwrap();
+        b.chunks.insert(n, body);
+        b.touched = now;
+        Ok(no_content())
+    }
+
+    fn complete(
+        &mut self,
+        id: LibraryId,
+        blob: BlobId,
+        body: &[u8],
+    ) -> Result<Response, ErrorCode> {
+        let files = &self.libraries[&id].files;
+        let b = files.uploads.get(&blob).ok_or(ErrorCode::BlobNotFound)?;
+        let asked: CompleteBlob =
+            serde_json::from_slice(body).map_err(|_| ErrorCode::MalformedRequest)?;
+        let mut digest = BlobDigest::new(b.info.chunks);
+        for (n, c) in &b.chunks {
+            digest
+                .add(*n, HaveChunk::of(*n, c).sha256)
+                .map_err(|_| ErrorCode::Internal)?;
+        }
+        let info = b.info;
+        if !files.is_complete(&blob) {
+            if !self.entitled {
+                return Err(ErrorCode::NotEntitled);
+            }
+            let Ok(held) = digest.finish() else {
+                return Err(ErrorCode::BlobIncomplete);
+            };
+            if held != asked.digest {
+                return Err(ErrorCode::BlobMismatch);
+            }
+            self.libraries
+                .get_mut(&id)
+                .unwrap()
+                .files
+                .complete
+                .insert(blob);
+        } else if digest.finish().ok() != Some(asked.digest) {
+            return Err(ErrorCode::BlobMismatch);
+        }
+        let info = self.info_of(blob, info);
+        Ok(json(200, &info))
+    }
+
+    fn whole(&mut self, id: LibraryId, blob: BlobId, body: Vec<u8>) -> Result<Response, ErrorCode> {
+        if body.len() > SEALED_CHUNK_LEN {
+            return Err(ErrorCode::TooLarge);
+        }
+        let info = BlobInfo {
+            size: body.len() as u64,
+            chunks: 1,
+        };
+        if !info.is_valid() {
+            return Err(ErrorCode::MalformedRequest);
+        }
+        if self.caps.max_blob_bytes.is_some_and(|max| info.size > max) {
+            return Err(ErrorCode::BlobTooLarge);
+        }
+        let files = &self.libraries[&id].files;
+        if let Some(b) = files.uploads.get(&blob) {
+            if b.info != info {
+                return Err(ErrorCode::BlobMismatch);
+            }
+            if files.is_complete(&blob) {
+                if b.chunks.get(&0) != Some(&body) {
+                    return Err(ErrorCode::BlobMismatch);
+                }
+                let info = self.info_of(blob, info);
+                return Ok(json(200, &info));
+            }
+        } else if files.is_complete(&blob) {
+            return Err(ErrorCode::BlobMismatch);
+        } else {
+            self.room(id, &[blob])?;
+        }
+        let replaced = files
+            .uploads
+            .get(&blob)
+            .and_then(|b| b.chunks.get(&0))
+            .map_or(0, |c| c.len() as u64);
+        self.may_store(id, info.size.saturating_sub(replaced))?;
+        let mut body = body;
+        if let Some(f) = self.store_wrong.as_mut() {
+            f(blob, 0, &mut body);
+        }
+        let now = self.now;
+        let files = &mut self.libraries.get_mut(&id).unwrap().files;
+        files.uploads.insert(
+            blob,
+            blobs::Blob {
+                info,
+                chunks: [(0, body)].into(),
+                touched: now,
+            },
+        );
+        files.complete.insert(blob);
+        let info = self.info_of(blob, info);
+        Ok(json(200, &info))
+    }
+
+    fn get_blob(&mut self, id: LibraryId, blob: BlobId) -> Result<Response, ErrorCode> {
+        let files = &self.libraries[&id].files;
+        let Some(b) = files.uploads.get(&blob) else {
+            return Err(if files.is_complete(&blob) {
+                ErrorCode::BlobIncomplete
+            } else {
+                ErrorCode::BlobNotFound
+            });
+        };
+        if !files.is_complete(&blob) {
+            return Err(ErrorCode::BlobIncomplete);
+        }
+        let info = b.info;
+        let info = self.info_of(blob, info);
+        Ok(json(200, &info))
+    }
+
+    fn get_chunk(&mut self, id: LibraryId, blob: BlobId, n: u64) -> Result<Response, ErrorCode> {
+        let files = &self.libraries[&id].files;
+        let b = files.uploads.get(&blob).ok_or(ErrorCode::BlobNotFound)?;
+        if n >= b.info.chunks {
+            return Err(ErrorCode::MalformedRequest);
+        }
+        if !files.is_complete(&blob) {
+            return Err(ErrorCode::BlobIncomplete);
+        }
+        let mut body = b.chunks.get(&n).cloned().ok_or(ErrorCode::Internal)?;
+        if let Some(f) = self.tamper_chunk.as_mut() {
+            body = f(blob, n, body);
+        }
+        Ok(Response {
+            status: 200,
+            headers: vec![("content-type".into(), "application/octet-stream".into())],
+            body,
+        })
     }
 
     /// Refuses ids that need records the library has no room for.
@@ -790,6 +1141,32 @@ impl State {
                 self.id_list(&claiming.ids)?;
                 let (seq, _) = self.append(id, &record, &claiming.envelope, &claiming.ids)?;
                 Ok(json(200, &Appended { seq }))
+            }
+            (Route::Blob(id, blob), Method::Post) => {
+                self.device(request, id)?;
+                let info: BlobInfo = serde_json::from_slice(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                self.begin(id, blob, info)
+            }
+            (Route::Blob(id, blob), Method::Get) => {
+                self.device(request, id)?;
+                self.get_blob(id, blob)
+            }
+            (Route::BlobChunk(id, blob, n), Method::Post) => {
+                self.device(request, id)?;
+                self.put_chunk(id, blob, n, request.body.clone())
+            }
+            (Route::BlobChunk(id, blob, n), Method::Get) => {
+                self.device(request, id)?;
+                self.get_chunk(id, blob, n)
+            }
+            (Route::BlobComplete(id, blob), Method::Post) => {
+                self.device(request, id)?;
+                self.complete(id, blob, &request.body)
+            }
+            (Route::BlobWhole(id, blob), Method::Post) => {
+                self.device(request, id)?;
+                self.whole(id, blob, request.body.clone())
             }
             (Route::BlobsClaim(id), Method::Post) => {
                 self.device(request, id)?;

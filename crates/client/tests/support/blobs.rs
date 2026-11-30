@@ -4,13 +4,15 @@
 //! are offered again or a claim-only record is dropped, retirements void once a claim at or past
 //! their `through` exists, settled positions per device, and a sweep that deletes a complete blob
 //! only while files are offered, under a retirement that is not void, once every device that
-//! counts has settled at or past its `through` and the wait has passed. Uploads are not served: a
-//! test completes a blob directly.
+//! counts has settled at or past its `through` and the wait has passed. Uploads keep their chunks
+//! until the blob is deleted, or, while incomplete, until they lie idle past
+//! `blob_incomplete_days`; a test may also complete a blob directly, without bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fongo_sync_client::protocol::BlobId;
 use fongo_sync_client::protocol::DeviceId;
+use fongo_sync_client::protocol::api::BlobInfo;
 
 /// Seconds in a day.
 pub const DAY: u64 = 86_400;
@@ -32,11 +34,21 @@ pub struct Deletion {
     pub at: u64,
 }
 
+/// An upload begun: its shape, the chunks stored, and when it was last written to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blob {
+    pub info: BlobInfo,
+    pub chunks: BTreeMap<u64, Vec<u8>>,
+    pub touched: u64,
+}
+
 /// A library's files.
 #[derive(Debug, Clone, Default)]
 pub struct Files {
     /// Blobs held complete.
     pub complete: BTreeSet<BlobId>,
+    /// Uploads begun, complete or not; a blob completed directly has none.
+    pub uploads: BTreeMap<BlobId, Blob>,
     /// The greatest position each id was claimed at, and the server time of that claim.
     pub claims: BTreeMap<BlobId, (u64, u64)>,
     /// Retirements that were not void when they arrived, at most four per id, earliest first.
@@ -65,8 +77,22 @@ impl Files {
         self.claims
             .keys()
             .chain(self.complete.iter())
+            .chain(self.uploads.keys())
             .collect::<BTreeSet<_>>()
             .len()
+    }
+
+    pub fn is_complete(&self, id: &BlobId) -> bool {
+        self.complete.contains(id)
+    }
+
+    /// Stored bytes, complete or not.
+    pub fn used(&self) -> u64 {
+        self.uploads
+            .values()
+            .flat_map(|b| b.chunks.values())
+            .map(|c| c.len() as u64)
+            .sum()
     }
 
     /// How many of `ids` need a record they lack.
@@ -74,7 +100,11 @@ impl Files {
         ids.iter()
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter(|id| !self.claims.contains_key(id) && !self.complete.contains(id))
+            .filter(|id| {
+                !self.claims.contains_key(id)
+                    && !self.complete.contains(id)
+                    && !self.uploads.contains_key(id)
+            })
             .count()
     }
 
@@ -123,6 +153,9 @@ impl Files {
                     self.claims.remove(&id);
                 }
             }
+            let complete = &self.complete;
+            self.uploads
+                .retain(|id, b| complete.contains(id) || b.touched >= idle_before);
         }
         let mut out = Vec::new();
         let ids: Vec<BlobId> = self.complete.iter().copied().collect();
@@ -139,6 +172,7 @@ impl Files {
             });
             if let Some(retirement) = due {
                 self.complete.remove(&id);
+                self.uploads.remove(&id);
                 self.retirements.remove(&id);
                 let deletion = Deletion {
                     id,

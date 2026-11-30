@@ -91,6 +91,7 @@ mod notify;
 mod queue;
 mod rpc;
 mod state;
+mod store;
 mod sync;
 mod transport;
 
@@ -109,6 +110,7 @@ pub use library::{
 pub use notify::{message_worth_syncing, worth_syncing};
 pub use queue::{FileRefusal, FileStatus, file_status};
 pub use state::{cursor, step_past};
+pub use store::{FileReader, FileStore, StoreError};
 pub use sync::{
     Apply, Blocked, Newer, Pace, Refusal, Refused, SyncReport, Unknown, check_connection,
     merge_applied, sync, sync_with,
