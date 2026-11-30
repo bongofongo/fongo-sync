@@ -333,8 +333,9 @@ pub struct SyncReport {
 /// sync returns them: a sync that fails after its pull, as when its send fails, reports nothing,
 /// and the next sync that returns `Ok` reports them, before its own, and then forgets them. Should
 /// forgetting them fail, or another sync on this database return them at the same time, they are
-/// reported twice. [`sync_with`] keeps none of its own, as its [`Apply`] is given each apply's
-/// conflicts in that apply's transaction, but reports and forgets those a plain sync kept.
+/// reported twice. [`sync_with`] keeps them the same way only when its [`Apply`] says so with
+/// [`Apply::keeps_conflicts`]; otherwise it keeps none of its own, as its [`Apply`] is given each
+/// apply's conflicts in that apply's transaction, but reports and forgets those kept before.
 ///
 /// Conflicts are reported on one side only. Of two concurrent edits, only the device whose
 /// envelope lands later in the log is told; the device whose envelope landed first has released
@@ -465,9 +466,10 @@ pub struct SyncReport {
 ///   the first sync after the library is entitled again sends it; until then this device neither
 ///   settles nor retires files. [`Standing::LibraryFull`](crate::Standing::LibraryFull) on an
 ///   append is the same.
-/// - The sync's [`SyncReport`] is lost with the error, though what it applied is kept and the
-///   conflicts it found count as reported. An application that shows conflicts reads them as they
-///   are applied, in [`Apply::apply`] through [`sync_with`].
+/// - The sync's [`SyncReport`] is lost with the error, though what it applied is kept, and the
+///   conflicts it found are reported by the next sync that returns `Ok`, unless it was a
+///   [`sync_with`] whose [`Apply`] keeps none: they then count as reported, and the application
+///   reads them as they are applied, in [`Apply::apply`].
 ///
 /// # What the server is relied on for
 ///
@@ -674,17 +676,39 @@ pub trait Apply: Send {
     fn pace(&self) -> Pace {
         Pace::default()
     }
+
+    /// Whether [`sync_with`] keeps the conflicts each apply and [`Apply::caught_up`] report until
+    /// a sync returns them, as [`sync`] does. By default `false`.
+    ///
+    /// When `true`, the conflicts each apply reports are written in that apply's transaction, and
+    /// those `caught_up` reports in its. A sync that fails after its pull, as when its send fails
+    /// or its answer is lost, then reports nothing, and the next sync that returns `Ok` reports
+    /// every conflict kept, earlier ones first, and then forgets exactly those. Should forgetting
+    /// them fail, or another sync on this database return them at the same time, they are
+    /// reported twice. An application that shows conflicts from [`SyncReport::applied`] alone
+    /// opts in, so that a failed sync loses none.
+    ///
+    /// When `false`, this sync keeps none of its own: its report lists those kept before, then
+    /// its own, and a conflict it found is not reported again should it fail. The application
+    /// has each apply's conflicts in [`Apply::apply`], in the transaction that applies them, and
+    /// keeps them itself.
+    ///
+    /// It is read once, as the sync begins.
+    fn keeps_conflicts(&self) -> bool {
+        false
+    }
 }
 
 impl Apply for () {}
 
 /// [`sync`], with the application's own [`Apply`] in place of [`Replica::apply`] alone. Nothing
 /// else changes: the order of pull and append, the cursor, the conflict bases, and the connection
-/// it needs, with no transaction open, are as `sync` keeps them, but for conflicts: it keeps none
-/// of its own in the database, since [`Apply::apply`] is given each apply's in the transaction
-/// that applies them, so a conflict a failed `sync_with` found is not reported by a later sync.
-/// Its report still lists this sync's conflicts after those an earlier [`sync`] kept, which it
-/// then forgets.
+/// it needs, with no transaction open, are as `sync` keeps them, but for conflicts, unless
+/// [`Apply::keeps_conflicts`] says to keep them as `sync` does. By default it keeps none of its
+/// own in the database, since [`Apply::apply`] is given each apply's in the transaction that
+/// applies them, so a conflict a failed `sync_with` found is not reported by a later sync. Its
+/// report still lists this sync's conflicts after those an earlier sync kept, which it then
+/// forgets.
 ///
 /// What the client guarantees about atomicity with its cursor: what [`Apply::apply`] writes is
 /// committed in one transaction with the changes it applied and the cursor past them, and with the
@@ -830,6 +854,7 @@ async fn run<T: Transport, A: Apply>(
         passing: saved.passing,
         skipped: None,
     };
+    let keeps_conflicts = !settles || apply.keeps_conflicts();
     let mut steps = Steps {
         replica,
         library,
@@ -840,7 +865,7 @@ async fn run<T: Transport, A: Apply>(
         failed: false,
         held,
         conflicts: Vec::new(),
-        keeps_conflicts: !settles,
+        keeps_conflicts,
         now: started,
     };
     // An envelope recorded by an earlier layout carries no record of its claims, and may be
@@ -1247,7 +1272,7 @@ pub(crate) struct Steps<'a, A> {
     /// The conflicts each apply reported, in order, where this sync does not keep them.
     conflicts: Vec<Vec<Conflict>>,
     /// Each apply's conflicts are kept in its transaction until a sync returns them: [`sync`]
-    /// keeps them, while [`sync_with`] leaves them to the application's [`Apply`].
+    /// keeps them, and [`sync_with`] does when [`Apply::keeps_conflicts`] says so.
     keeps_conflicts: bool,
     /// The unix time in seconds when the sync began.
     now: u64,
