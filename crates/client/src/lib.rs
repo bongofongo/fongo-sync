@@ -113,6 +113,7 @@
 
 mod conflicts;
 mod credentials;
+mod devices;
 mod error;
 mod fault;
 mod files;
@@ -131,6 +132,7 @@ mod transport;
 pub use credentials::{
     CREDENTIALS_FORMAT, CREDENTIALS_FORMAT_WITHOUT_WRAP, Credentials, CredentialsError,
 };
+pub use devices::{DeviceInfo, DeviceList, list_devices};
 pub use error::Error;
 pub use fault::{Fingerprint, LogFault, fingerprint, log_fault, resend_all};
 pub use files::{FilesReport, note_files};

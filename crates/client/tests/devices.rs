@@ -5,9 +5,10 @@
 mod support;
 
 use fongo_sync_client::protocol::api::{DeviceRecord, ErrorBody, ErrorCode, devices_path};
-use fongo_sync_client::protocol::{SigningKey, sign_request};
+use fongo_sync_client::protocol::{MemberCheck, SigningKey, sign_request};
 use fongo_sync_client::{
     Credentials, Error, Method, Request, Transport, create_library_with, join_library_with,
+    list_devices,
 };
 use support::{NOW, Peer, Server, now};
 
@@ -145,4 +146,70 @@ async fn a_bound_on_device_records_refuses_a_new_key_but_not_a_restore() {
     assert!(!record(&server, &joined).removed);
     let count = server.with(|s| s.libraries[&made.library_id()].devices.len());
     assert_eq!(count, 3);
+}
+
+fn hour(at: u64) -> Option<u64> {
+    Some(at - at % 3600)
+}
+
+/// The list holds every device but the recovery key, in the order they were added, says which
+/// is this one, which are removed and when each was last seen, checks each membership proof,
+/// and carries the server's bound on devices.
+#[tokio::test]
+async fn the_list_leaves_out_the_recovery_key_and_marks_this_device() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_devices = Some(5));
+    let clock = || server.time();
+    let (made, joined) = two_devices(&server).await;
+    let third = Credentials::for_recovery_code(&made.recovery_code()).unwrap();
+    join_library_with(&server, &third, now).await.unwrap();
+    list_devices(&server, &third, now).await.unwrap();
+    server.mark_removed(made.library_id(), third.device().verifying_key());
+    server.advance(3 * 3600);
+
+    let list = list_devices(&server, &made, clock).await.unwrap();
+    let ids: Vec<_> = list.devices.iter().map(|d| d.id).collect();
+    assert_eq!(
+        ids,
+        [made.device_id(), joined.device_id(), third.device_id()]
+    );
+    let flags: Vec<_> = list
+        .devices
+        .iter()
+        .map(|d| (d.this_device, d.removed, d.last_seen, d.member))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            (true, false, hour(server.time()), MemberCheck::Valid),
+            (false, false, None, MemberCheck::Valid),
+            (false, true, hour(NOW), MemberCheck::Valid),
+        ]
+    );
+    assert_eq!(list.live().count(), 2);
+    assert_eq!(list.max_devices, Some(5));
+}
+
+#[tokio::test]
+async fn a_server_that_keeps_no_proofs_lists_every_member_absent() {
+    let server = Server::new();
+    server.with(|s| s.stored_proof = Some(None));
+    let (made, _) = two_devices(&server).await;
+    let list = list_devices(&server, &made, now).await.unwrap();
+    assert_eq!(list.devices.len(), 2);
+    assert!(list.devices.iter().all(|d| d.member == MemberCheck::Absent));
+}
+
+#[tokio::test]
+async fn a_list_without_this_device_or_the_recovery_key_is_malformed() {
+    let server = Server::new();
+    let (made, _) = two_devices(&server).await;
+    let recovery = made.library().recovery_signing_key().verifying_key();
+    for hidden in [made.device().verifying_key(), recovery] {
+        server.with(|s| s.hidden = vec![hidden]);
+        assert!(matches!(
+            list_devices(&server, &made, now).await,
+            Err(Error::MalformedResponse(_))
+        ));
+    }
 }
