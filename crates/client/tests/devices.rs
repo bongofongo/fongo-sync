@@ -5,9 +5,12 @@
 mod support;
 
 use fongo_sync_client::protocol::api::{
-    CAPABILITIES_PATH, DeviceRecord, Devices, ErrorBody, ErrorCode, devices_path,
+    CAPABILITIES_PATH, DeviceRecord, Devices, ErrorBody, ErrorCode, RetireBlobs, Route,
+    devices_path,
 };
-use fongo_sync_client::protocol::{DeviceId, MemberCheck, SigningKey, sign_request};
+use fongo_sync_client::protocol::{
+    BlobId, DeviceId, MemberCheck, SigningKey, random_request_nonce, sign_request,
+};
 use fongo_sync_client::{
     Credentials, DeviceList, Error, Feature, Method, Removal, Request, Response, Standing,
     Transport, create_library_with, join_library_with, list_devices, remove_device,
@@ -530,4 +533,67 @@ async fn a_backup_twin_is_removed_and_restored_with_its_original() {
         .unwrap();
     original.sync(&server).await.unwrap();
     twin.sync(&server).await.unwrap();
+}
+
+/// Retires `blob` through `through`, signed by `credentials`' device at the server's time.
+async fn retire(server: &Server, credentials: &Credentials, blob: BlobId, through: u64) {
+    let target = Route::BlobsRetire(credentials.library_id()).path();
+    let body = serde_json::to_vec(&RetireBlobs {
+        through,
+        ids: vec![blob],
+    })
+    .unwrap();
+    let nonce = random_request_nonce().unwrap();
+    let auth = sign_request(
+        credentials.device(),
+        "POST",
+        &target,
+        &body,
+        server.time(),
+        nonce,
+    );
+    let mut headers = vec![("content-type", "application/json".to_owned())];
+    headers.extend(auth.headers());
+    let request = Request {
+        method: Method::Post,
+        target,
+        headers,
+        body,
+    };
+    assert_eq!(refusal(server, request).await, None);
+}
+
+/// A device that never settles holds back deleting a retired file for good; once it is removed it
+/// no longer does, and once it is restored the server waits for it again.
+#[tokio::test]
+async fn a_removed_device_no_longer_holds_back_deleting_files() {
+    let server = removing();
+    server.set_blobs(true);
+    let clock = || server.time();
+    let wait = 8 * 86_400;
+    let (made, joined) = two_devices(&server).await;
+    let id = made.library_id();
+    let mut a = Peer::new(made.clone()).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.sync(&server).await.unwrap();
+    let head = server.log(id).len() as u64;
+    assert_eq!(server.files(id).settled.get(&made.device_id()), Some(&head));
+
+    let first = BlobId([1; 32]);
+    server.complete_directly(id, first);
+    retire(&server, &made, first, head).await;
+    server.advance(wait);
+    assert!(server.sweep(id).is_empty());
+
+    removed(remove_device(&server, &made, joined.device_id(), clock).await);
+    let deleted: Vec<_> = server.sweep(id).iter().map(|d| d.id).collect();
+    assert_eq!(deleted, [first]);
+
+    let second = BlobId([2; 32]);
+    server.complete_directly(id, second);
+    retire(&server, &made, second, head).await;
+    join_library_with(&server, &joined, clock).await.unwrap();
+    server.advance(wait);
+    assert!(server.sweep(id).is_empty());
 }

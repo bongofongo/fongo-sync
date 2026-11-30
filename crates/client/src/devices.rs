@@ -148,7 +148,7 @@ pub enum Removal {
 /// Removes `device` from the library, signed by this device, which may name itself.
 ///
 /// From then on the server refuses every request the removed device makes, reads included, and
-/// closes its notification channel; it no longer waits
+/// closes its notification channel ([`crate::ChannelClosed::DeviceRemoved`]); it no longer waits
 /// for that device before deleting retired files. The removed device keeps its database, its
 /// outbox and the envelope it was sending; what it had not sent reaches the others only if it
 /// rejoins, which it can do with [`join_library_with`](crate::join_library_with) and its stored

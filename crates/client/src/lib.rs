@@ -98,6 +98,32 @@
 //! keys with [`Credentials::for_new_device`], stores them and hands over
 //! [`Credentials::device_offer`], which the other passes to [`add_device`].
 //!
+//! A server may require an entitlement to create a library, a token its operator issues for the
+//! library id: make and store the credentials first, then obtain the token and pass it to
+//! [`create_library_with_entitlement`]. [`Error::standing`] says what a refusal means for the
+//! device, and [`Standing`] what to tell the user and do; a library that is not entitled is
+//! read-only, its syncs receiving while the device's edits wait. [`library_status`] and
+//! [`present_entitlement`] read the status and hand the server a renewed token, where the server
+//! offers them.
+//!
+//! # Devices and removal
+//!
+//! [`list_devices`] lists the library's devices, and [`remove_device`] removes one, this device
+//! included, such as a lost phone. The server then refuses every request the removed device makes,
+//! closes its notification channel ([`channel_closed`]), and no longer waits for it before
+//! deleting retired files; a lost device that is not removed holds that back for good. The removed
+//! device keeps its database and what it had not sent, which reaches the others if it rejoins with
+//! [`join_library_with`] and its stored credentials, restoring its key into a free slot.
+//!
+//! That is all removal does, and it rests on the server. The removed device still holds the
+//! library secret: it can derive the recovery key and add itself back, read anything sealed under
+//! the secret that it obtains, and sign envelopes that the other devices apply wherever the server
+//! places them in the log, as they apply those it appended before its removal. Removing a lost
+//! phone protects the library only from someone who can neither use the application on it nor
+//! extract its stored secrets. An application therefore offers rejoining only behind the recovery
+//! code or the operating system's own lock, never repeats it by itself, and warns before removing
+//! the last device, after which only the recovery code adds one.
+//!
 //! Native targets only: keys and nonces come from the operating system.
 //!
 //! # Shaped by the kernel as it stands
@@ -142,7 +168,7 @@ pub use library::{
     DeviceOffer, Registered, WrapListing, add_device, create_library, create_library_with,
     create_library_with_entitlement, join_library, join_library_with,
 };
-pub use notify::{message_worth_syncing, worth_syncing};
+pub use notify::{ChannelClosed, channel_closed, message_worth_syncing, worth_syncing};
 pub use queue::{FileRefusal, FileStatus, file_status};
 pub use standing::{Feature, Standing};
 pub use state::{cursor, step_past};

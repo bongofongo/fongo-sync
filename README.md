@@ -303,6 +303,19 @@ what to tell the user and do. A library that is not entitled is read-only: its s
 receive, and the device's own edits wait in its outbox until a renewed entitlement lets the next
 sync send them. Where the server offers files, `library_status` reads whether the library is
 entitled and `present_entitlement` hands the server a renewed token.
+`list_devices` lists the library's devices, and `remove_device` removes one, such as a lost phone,
+or this device as it leaves: the server refuses every request of the removed device, closes its
+notification channel, which `channel_closed` says not to open again, and stops waiting for it
+before deleting files, which a lost device left in the library would hold back for good. The
+removed device keeps what it had not sent, and sends it if it rejoins with its stored
+credentials; the application tells the user that until then it will not arrive. Removal is all
+the protection there is, and the server provides it: the removed device still holds the library
+secret, so it can add itself back, read what it obtains, and sign envelopes the others still
+apply wherever the server places them. It protects the library only from someone who can neither
+use the application on that device nor extract its stored secrets, so the application offers a
+rejoin only behind the recovery code or the device's own lock, never by itself, and warns before
+removing the last device, after which only the recovery code adds one. The protocol carries no
+device names; an application keeps them in its own synced data.
 `sync_with` takes an `Apply` that applies each batch in the client's transaction, so what an
 application derives from the rows an apply touched is committed with them and the cursor, and that
 is called once a pull has read the whole log, before the outbox is sent.
