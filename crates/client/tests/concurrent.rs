@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use fongo_sync_client::protocol::api::{ReadBatches, Route};
+use fongo_sync_client::protocol::api::{CAPABILITIES_PATH, ReadBatches, Route};
 use fongo_sync_client::protocol::{ENVELOPE_FORMAT, encode_batch, random_nonce};
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Replica};
@@ -862,4 +862,36 @@ async fn a_conflict_kept_by_one_sync_with_is_reported_by_another_running_at_once
     let report = b.sync(&server).await.unwrap();
     assert!(report.applied.conflicts.is_empty(), "{report:#?}");
     assert_no_change_sent_twice(&server, a.credentials.library());
+}
+
+/// Another connection holds the write lock when a sync, having read the server's limit on
+/// envelopes, records it in the database: the sync waits for the lock, as its other writes do,
+/// rather than failing with the database locked.
+#[tokio::test]
+async fn a_sync_recording_the_server_limit_waits_for_another_writer() {
+    let dir = scratch("limit-waits");
+    let path = dir.join("x.db");
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Peer::new_at(&path, made.clone()).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    let mut other = Peer::open(&path, made.clone()).await;
+    let hold = server.hold_if(|request| request.target == CAPABILITIES_PATH, true);
+    let writer = async {
+        hold.reached().await;
+        other.run("BEGIN IMMEDIATE").await;
+        other
+            .run("INSERT INTO books (title) VALUES ('Romola')")
+            .await;
+        hold.release();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        other.run("COMMIT").await;
+    };
+    let (synced, ()) = tokio::join!(a.sync(&server), writer);
+    synced.unwrap();
+    assert_eq!(
+        a.replica.recorded_max_envelope(&mut a.conn).await.unwrap(),
+        Some(1 << 20)
+    );
 }

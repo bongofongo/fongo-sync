@@ -15,12 +15,13 @@ use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Conflict, Held, Replica};
 use fongo_sync_client::{
     Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, SyncReport,
-    Transport, TransportError, add_device, create_library, join_library, sync, sync_with,
-    worth_syncing,
+    Transport, TransportError, add_device, create_library, join_library, max_envelope, sync,
+    sync_with, worth_syncing,
 };
 use sqlx::SqliteConnection;
 use support::{
-    Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, scratch, settle,
+    Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, registry, scratch,
+    settle,
 };
 
 /// A library made on one device and joined from its recovery code on another.
@@ -946,6 +947,7 @@ async fn a_large_outbox_is_split_to_fit_the_servers_limit() {
     assert_converged(&mut [a, b]).await;
 }
 
+/// A change too large for the server, put in the outbox by a collect that knew no limit.
 #[tokio::test]
 async fn a_change_too_large_for_any_envelope_is_an_error_naming_it() {
     let server = Server::new();
@@ -958,6 +960,8 @@ async fn a_change_too_large_for_any_envelope_is_an_error_naming_it() {
         "x".repeat(500)
     ))
     .await;
+    assert_eq!(a.replica.max_envelope(), None);
+    a.replica.collect(&mut a.conn).await.unwrap();
     for _ in 0..2 {
         match a.sync(&server).await {
             Err(Error::ChangeTooLarge {
@@ -985,8 +989,27 @@ async fn a_change_too_large_for_any_envelope_is_an_error_naming_it() {
     assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
 }
 
+/// Requires `report` to name the one row held back for its size: note 1's body.
+#[track_caller]
+fn holds_the_note(report: &fongo_sync_client::SyncReport) {
+    let held: Vec<_> = report
+        .applied
+        .too_large
+        .iter()
+        .map(|t| {
+            (
+                t.collection.as_str(),
+                t.key.as_str(),
+                t.field.as_str(),
+                t.max,
+            )
+        })
+        .collect();
+    assert_eq!(held, [("notes", "[1]", "body", 400)], "{report:#?}");
+    assert!(report.applied.too_large[0].bytes > 400);
+}
+
 #[tokio::test]
-#[ignore = "known fault: a change too large to send stays at the front of the outbox after its field is shortened, so nothing written later is ever sent"]
 async fn shortening_a_field_too_large_to_send_lets_later_edits_leave() {
     let server = Server::new();
     server.with(|s| s.caps.max_batch_bytes = Some(400));
@@ -1000,29 +1023,26 @@ async fn shortening_a_field_too_large_to_send_lets_later_edits_leave() {
         "x".repeat(500)
     ))
     .await;
-    a.sync(&server).await.unwrap_err();
+    holds_the_note(&a.sync(&server).await.unwrap());
     a.run("UPDATE books SET year = 1871").await;
     a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
     b.run("INSERT INTO settings VALUES ('font', 'serif')").await;
     b.sync(&server).await.unwrap();
     for _ in 0..3 {
-        assert!(matches!(
-            a.sync(&server).await,
-            Err(Error::ChangeTooLarge { ref collection, ref field, .. })
-                if (collection.as_str(), field.as_str()) == ("notes", "body")
-        ));
+        holds_the_note(&a.sync(&server).await.unwrap());
     }
     assert_eq!(a.settings().await.len(), 2);
     b.sync(&server).await.unwrap();
-    assert!(
-        b.lines("SELECT title FROM books WHERE year IS NOT NULL")
-            .await
-            .is_empty()
+    assert_eq!(
+        b.lines("SELECT title FROM books WHERE year = 1871").await,
+        ["Middlemarch"]
     );
-    assert_eq!(b.settings().await.len(), 1);
+    assert_eq!(b.settings().await.len(), 2);
+    assert!(b.lines("SELECT body FROM notes").await.is_empty());
 
     a.run("UPDATE notes SET body = 'short' WHERE id = 1").await;
-    a.sync(&server).await.unwrap();
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.applied.too_large.is_empty(), "{report:#?}");
     b.sync(&server).await.unwrap();
     assert_eq!(b.lines("SELECT body FROM notes").await, ["short"]);
     assert_eq!(b.settings().await.len(), 2);
@@ -1776,7 +1796,6 @@ async fn a_fresh_install_removes_client_tables_left_without_the_kernel() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: the fields of a row sealed before its change too large to send reach other devices, which show the row without that field"]
 async fn a_row_with_a_change_too_large_to_send_is_not_shown_in_part() {
     let server = Server::new();
     server.with(|s| s.caps.max_batch_bytes = Some(400));
@@ -1789,7 +1808,7 @@ async fn a_row_with_a_change_too_large_to_send_is_not_shown_in_part() {
         "x".repeat(500)
     ))
     .await;
-    a.sync(&server).await.unwrap_err();
+    holds_the_note(&a.sync(&server).await.unwrap());
     b.sync(&server).await.unwrap();
     assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
     assert!(
@@ -1800,7 +1819,6 @@ async fn a_row_with_a_change_too_large_to_send_is_not_shown_in_part() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: the fields of a row sealed before its change too large to send reach other devices, which hold the row for good where the field is NOT NULL"]
 async fn a_row_with_a_change_too_large_to_send_is_not_held_elsewhere() {
     let server = Server::new();
     server.with(|s| s.caps.max_batch_bytes = Some(400));
@@ -1810,7 +1828,336 @@ async fn a_row_with_a_change_too_large_to_send_is_not_held_elsewhere() {
         "x".repeat(500)
     ))
     .await;
-    a.sync(&server).await.unwrap_err();
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.applied.too_large.len(), 1, "{report:#?}");
+    assert_eq!(report.sent, 0);
     let report = b.sync(&server).await.unwrap();
     assert!(report.applied.held.is_empty(), "{report:#?}");
+    assert!(b.lines("SELECT title FROM books").await.is_empty());
+}
+
+/// The limit a sync learns lasts across opens: the application opens again and installs with
+/// its own replica, which sets no limit, and the row stays held; once shortened it is sent.
+#[tokio::test]
+async fn a_row_held_for_its_size_stays_held_when_the_application_opens_again() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let [mut a, mut b] = pair(&server).await;
+    a.run(&format!(
+        "INSERT INTO books (title) VALUES ('{}')",
+        "x".repeat(500)
+    ))
+    .await;
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.applied.too_large.len(), 1, "{report:#?}");
+    assert_eq!(
+        a.replica.recorded_max_envelope(&mut a.conn).await.unwrap(),
+        Some(400)
+    );
+    for _ in 0..2 {
+        assert_eq!(a.replica.max_envelope(), None);
+        let installed = a.replica.install_reported(&mut a.conn).await.unwrap();
+        assert_eq!(installed.too_large.len(), 1);
+        a.run("INSERT OR REPLACE INTO settings VALUES ('theme', 'dark')")
+            .await;
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.applied.too_large.len(), 1, "{report:#?}");
+    }
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.settings().await, ["theme=dark"]);
+    assert!(b.lines("SELECT title FROM books").await.is_empty());
+    a.run("UPDATE books SET title = 'Middlemarch'").await;
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.applied.too_large.is_empty(), "{report:#?}");
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+    // The server lifting its limit lifts the record.
+    server.with(|s| s.caps.max_batch_bytes = None);
+    a.sync(&server).await.unwrap();
+    assert_eq!(
+        a.replica.recorded_max_envelope(&mut a.conn).await.unwrap(),
+        None
+    );
+    assert_converged(&mut [a, b]).await;
+}
+
+/// The notes of a new book held back for its size wait with it, so no device holds them for a
+/// book it lacks; a note added to a book sent before leaves at once, and the book's held edit
+/// keeps a remote edit to its other field. Shortened, everything arrives.
+#[tokio::test]
+async fn rows_naming_a_row_held_for_its_size() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (id, title) VALUES (1, 'Middlemarch')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let long = "x".repeat(500);
+    a.run(&format!(
+        "INSERT INTO books (id, title) VALUES (2, '{long}')"
+    ))
+    .await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (2, 'on the new one')")
+        .await;
+    a.run(&format!("UPDATE books SET title = '{long}' WHERE id = 1"))
+        .await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'on the old one')")
+        .await;
+    b.run("UPDATE books SET year = 1871 WHERE id = 1").await;
+    b.sync(&server).await.unwrap();
+    let report = a.sync(&server).await.unwrap();
+    let held: Vec<_> = report
+        .applied
+        .too_large
+        .iter()
+        .map(|t| (t.collection.as_str(), t.key.as_str(), t.field.as_str()))
+        .collect();
+    assert_eq!(
+        held,
+        [("books", "[1]", "title"), ("books", "[2]", "title")],
+        "{report:#?}"
+    );
+    assert_eq!(
+        a.lines("SELECT length(title) || ' ' || COALESCE(year, '-') FROM books WHERE id = 1")
+            .await,
+        ["500 1871"]
+    );
+    let report = b.sync(&server).await.unwrap();
+    assert!(report.applied.held.is_empty(), "{report:#?}");
+    assert_eq!(
+        b.lines("SELECT b.title || ': ' || n.body FROM notes n JOIN books b ON b.id = n.book_id")
+            .await,
+        ["Middlemarch: on the old one"]
+    );
+    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+
+    a.run("UPDATE books SET title = 'Romola' WHERE id = 2")
+        .await;
+    a.run("UPDATE books SET title = 'Middlemarch, revised' WHERE id = 1")
+        .await;
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.applied.too_large.is_empty(), "{report:#?}");
+    b.sync(&server).await.unwrap();
+    assert_eq!(
+        b.lines(
+            "SELECT b.title || ' ' || COALESCE(b.year, '-') || ': ' || n.body
+               FROM notes n JOIN books b ON b.id = n.book_id ORDER BY 1"
+        )
+        .await,
+        [
+            "Middlemarch, revised 1871: on the old one",
+            "Romola -: on the new one"
+        ]
+    );
+    assert_converged(&mut [a, b]).await;
+}
+
+/// A row held back for its size and then deleted sends nothing of it, and a setting, keyed by
+/// its fields, is held back as any row is.
+#[tokio::test]
+async fn a_row_held_for_its_size_then_deleted_leaves_nothing() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let [mut a, mut b] = pair(&server).await;
+    let long = "x".repeat(500);
+    a.run(&format!("INSERT INTO books (title) VALUES ('{long}')"))
+        .await;
+    a.run(&format!("INSERT INTO settings VALUES ('theme', '{long}')"))
+        .await;
+    a.run(&format!("INSERT INTO settings VALUES ('{long}', 'dark')"))
+        .await;
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.applied.too_large.len(), 3, "{report:#?}");
+    a.run("DELETE FROM books").await;
+    a.run("DELETE FROM settings").await;
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.applied.too_large.is_empty(), "{report:#?}");
+    assert_eq!(report.sent, 0);
+    assert_eq!(
+        a.replica.uncollected_rows(&mut a.conn, 10).await.unwrap(),
+        0
+    );
+    b.sync(&server).await.unwrap();
+    assert!(b.lines("SELECT title FROM books").await.is_empty());
+    assert!(b.settings().await.is_empty());
+    assert_converged(&mut [a, b]).await;
+}
+
+/// A first install over rows already in the tables, before any sync has recorded the server's
+/// limit. Given the limit the server states, the long row is held back there and everything else
+/// is sent; once shortened it is sent too. Without it the long value is collected into the
+/// outbox, and every sync fails.
+#[tokio::test]
+async fn a_first_install_given_the_limit_the_server_states_holds_a_long_row_back() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let long = format!("INSERT INTO books (title) VALUES ('{}')", "x".repeat(500));
+    let rows = [
+        long.as_str(),
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+        "INSERT INTO settings VALUES ('theme', 'dark')",
+    ];
+
+    let made = create_library(&server, now).await.unwrap();
+    let mut bare = Peer::new_over(made, &rows, Replica::new(registry())).await;
+    for _ in 0..2 {
+        assert!(matches!(
+            bare.sync(&server).await,
+            Err(Error::ChangeTooLarge { .. })
+        ));
+    }
+
+    let limit = max_envelope(&server).await.unwrap();
+    assert_eq!(limit, Some(400));
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut a = Peer::new_over(
+        made,
+        &rows,
+        Replica::new(registry()).with_max_envelope(limit),
+    )
+    .await;
+    let mut b = Peer::new(joined).await;
+    let report = a.sync(&server).await.unwrap();
+    let held: Vec<_> = report
+        .applied
+        .too_large
+        .iter()
+        .map(|t| (t.collection.as_str(), t.field.as_str()))
+        .collect();
+    assert_eq!(held, [("books", "title")], "{report:#?}");
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+    assert_eq!(b.settings().await, ["theme=dark"]);
+
+    a.run("UPDATE books SET title = 'Romola' WHERE length(title) > 400")
+        .await;
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.applied.too_large.is_empty(), "{report:#?}");
+    b.sync(&server).await.unwrap();
+    assert_converged(&mut [a, b]).await;
+}
+
+#[tokio::test]
+async fn the_limit_the_server_states_is_read_before_any_sync() {
+    let server = Server::new();
+    assert_eq!(max_envelope(&server).await.unwrap(), Some(1 << 20));
+    server.with(|s| s.caps.max_batch_bytes = None);
+    assert_eq!(max_envelope(&server).await.unwrap(), None);
+    server.with(|s| s.caps.max_batch_bytes = Some(10));
+    assert!(matches!(
+        max_envelope(&server).await,
+        Err(Error::MaxBatchTooSmall { max: 10 })
+    ));
+}
+
+/// The application gives the limit the server states to its first install over a long row, and
+/// opens again, installing with a replica given no limit, before its first sync: the row stays
+/// held, and the first sync sends everything else.
+#[tokio::test]
+async fn a_first_install_given_the_limit_holds_a_long_row_back_through_a_reopen() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let long = format!("INSERT INTO books (title) VALUES ('{}')", "x".repeat(500));
+    let rows = [
+        long.as_str(),
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+    ];
+    let limit = max_envelope(&server).await.unwrap();
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut a = Peer::new_over(
+        made,
+        &rows,
+        Replica::new(registry()).with_max_envelope(limit),
+    )
+    .await;
+    a.replica = Replica::new(registry());
+    let installed = a.replica.install_reported(&mut a.conn).await.unwrap();
+    assert_eq!(installed.too_large.len(), 1);
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.applied.too_large.len(), 1, "{report:#?}");
+    let mut b = Peer::new(joined).await;
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+}
+
+/// The application's next version declares `notes.body`, whose column already holds a value too
+/// long to send: the upgrade adopts the value found, as the oldest write, without regard to the
+/// limit, so every sync then stops with `ChangeTooLarge` naming the note, shortened or not, and
+/// loses nothing: this device keeps its rows and goes on applying, and the other goes on syncing.
+#[tokio::test]
+async fn an_upgrade_declaring_a_field_over_a_long_value_stops_the_sync_and_loses_nothing() {
+    use fongo_sync_client::sqlite::{Collection, Registry};
+    let without_body = || {
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("year"),
+            Collection::minted("notes", "notes", "id").owner("book_id", "books"),
+            Collection::natural("settings", "settings", &["key"])
+                .field("key")
+                .field("value"),
+        ])
+        .unwrap()
+    };
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut a = Peer::new_over(made, &[], Replica::new(without_body())).await;
+    let mut b = Peer::new_over(joined, &[], Replica::new(registry())).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.run(&format!(
+        "INSERT INTO notes (book_id, body) VALUES (1, '{}')",
+        "x".repeat(500)
+    ))
+    .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    a.replica = Replica::new(registry());
+    let installed = a.replica.install_reported(&mut a.conn).await.unwrap();
+    assert!(installed.too_large.is_empty());
+    for _ in 0..2 {
+        match a.sync(&server).await {
+            Err(Error::ChangeTooLarge {
+                collection, key, ..
+            }) => assert_eq!(
+                (collection.as_str(), key.as_deref()),
+                ("notes", Some("[1]"))
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    b.run("UPDATE books SET year = 1871").await;
+    b.sync(&server).await.unwrap();
+    assert!(a.sync(&server).await.is_err());
+    assert_eq!(
+        a.lines("SELECT title || ' ' || year || ' ' || length(n.body) FROM books JOIN notes n")
+            .await,
+        ["Middlemarch 1871 500"]
+    );
+    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+
+    // The change is already in the outbox: shortening the value does not clear it.
+    a.run("UPDATE notes SET body = 'short'").await;
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::ChangeTooLarge { .. })
+    ));
+    assert_eq!(a.lines("SELECT body FROM notes").await, ["short"]);
+    assert_eq!(a.settings().await, ["theme=dark"]);
+    assert_eq!(
+        b.lines("SELECT COALESCE(body, '-') FROM notes").await,
+        ["-"]
+    );
 }

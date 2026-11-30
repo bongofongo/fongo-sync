@@ -77,6 +77,42 @@ pub struct Collected {
     /// A first step of [`Replica::install_step`] reports what it merges, not the files a field
     /// it newly declares already held, which [`Replica::files`] lists.
     pub files: FileChanges,
+    /// The rows the step held back whole because a change to them is too large to send; see
+    /// [`Replica::with_max_envelope`].
+    pub too_large: Vec<TooLarge>,
+}
+
+/// A row that collecting holds back whole, because one of the changes it would make of the
+/// row's pending write seals, alone, to an envelope longer than the most
+/// [`Replica::with_max_envelope`] allows, so it could never be sent. None of the row's pending
+/// changes is put in the outbox: the row stays marked as written, other devices see none of
+/// that write, and every later collect looks at it again. Once the application shortens the
+/// value, the next collect takes the row whole. Rows that name a new row held so wait with it,
+/// as rows naming a row that cannot be collected yet do, and an apply keeps what the application
+/// wrote to them as it keeps the held row's write; a row naming one that was sent before is
+/// collected as usual. A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
+/// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
+/// reported in [`Applied::held`], until the write fits; a delete then removes the row. A field a
+/// registry upgrade declares over a column already holding such a value does not hold the row
+/// back: the upgrade adopts the value into the outbox, where it stops the device's sync (see
+/// `fongo-sync-client`'s `ChangeTooLarge`). A natural row moved to another key is two rows here: the removal at the old key is
+/// collected, and only the row at the new key is held.
+///
+/// While a row is held the database has a write not yet sent, so the device never settles: no
+/// file retired anywhere in the library is deleted, and `fongo-sync-client`'s `may_drop`
+/// answers no on this device, until the value is shortened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TooLarge {
+    pub collection: String,
+    /// The row's key, as [`Touched::key`] writes keys.
+    pub key: String,
+    /// The first field, in the registry's order, whose change is too large.
+    pub field: String,
+    /// The length of the envelope that change seals to alone.
+    pub bytes: usize,
+    /// The longest envelope allowed.
+    pub max: u64,
 }
 
 /// Local changes waiting to be sent, oldest first.
@@ -128,6 +164,9 @@ pub struct Applied {
     /// What this apply did to the files this replica refers to, as [`Replica::refers`] counts
     /// them: empty when no field names files.
     pub files: FileChanges,
+    /// The rows the collect that begins this apply held back whole because a change to them is
+    /// too large to send; see [`Replica::with_max_envelope`].
+    pub too_large: Vec<TooLarge>,
 }
 
 /// Evidence that two databases write as one node: a copied database file, or a backup restored
@@ -165,8 +204,10 @@ pub struct SharedNode {
     pub clock: Hlc,
 }
 
-/// An entity whose row could not be written, or a row a merge gave up that another table will
-/// not let go of. When the kernel cannot resolve what holds it back, such as a partial unique
+/// An entity whose row could not be written, a row a merge gave up that another table will not
+/// let go of, or a row a merge or a delete from elsewhere would give up while it holds a write
+/// back for its size ([`TooLarge`]) or waits behind one that does; that last waits until the
+/// application shortens the value, and needs nothing else. When the kernel cannot resolve what holds it back, such as a partial unique
 /// index another row already satisfies, the application can read the entity's merged values with
 /// [`Replica::merged`], change its own rows, and call [`Replica::apply`] with no changes to try
 /// again. [`Replica::made`] and [`Replica::written_here`] let one replica alone make that change.
@@ -286,6 +327,7 @@ pub(crate) const RETRY_ROUNDS: usize = 8;
 pub struct Replica {
     pub(crate) registry: Registry,
     pub(crate) schema: Schema,
+    pub(crate) max_envelope: Option<u64>,
 }
 
 /// Whether SQLite can store a change: no text or blob in it is longer than its limit. One that
@@ -318,6 +360,17 @@ pub(crate) fn meta_set(db: &Db, key: &str, value: Value) -> Result<()> {
         &[Value::Text(key.into()), value],
     )?;
     Ok(())
+}
+
+/// The `fongo_meta` key of the longest envelope the server accepts, as
+/// [`Replica::record_max_envelope`] records it.
+const MAX_ENVELOPE: &str = "max_envelope";
+
+fn recorded_max_envelope(db: &Db) -> Result<Option<u64>> {
+    Ok(match meta_get(db, MAX_ENVELOPE)? {
+        Some(Value::Int(n)) => Some(u64::try_from(n).unwrap_or(0)),
+        _ => None,
+    })
 }
 
 fn node_of(db: &Db) -> Result<Gid> {
@@ -633,6 +686,10 @@ pub(crate) struct Ctx<'d> {
     pub keep: Option<(usize, String)>,
     /// What the operation does to the files referred to, when it reports that.
     pub files: Option<FileWatch>,
+    /// Rows collecting held back whole for a change too large to send.
+    pub too_large: Vec<TooLarge>,
+    /// Rows collecting left waiting behind one of `too_large`, by collection and key.
+    pub behind: Vec<(String, String)>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -652,6 +709,8 @@ struct Saved {
     accepted: usize,
     touched: BTreeMap<(usize, String, Gid), (usize, bool)>,
     bases: usize,
+    too_large: usize,
+    behind: usize,
 }
 
 pub(crate) struct Base {
@@ -687,7 +746,43 @@ impl<'d> Ctx<'d> {
             adopting: false,
             keep: None,
             files: None,
+            too_large: Vec::new(),
+            behind: Vec::new(),
         })
+    }
+
+    /// The rows held back for their size, once each, by collection and key.
+    pub(crate) fn too_large(&self) -> Vec<TooLarge> {
+        let mut out: Vec<TooLarge> = Vec::new();
+        for t in &self.too_large {
+            if !out
+                .iter()
+                .any(|o| o.collection == t.collection && o.key == t.key)
+            {
+                out.push(t.clone());
+            }
+        }
+        out.sort_by(|a, b| (&a.collection, &a.key).cmp(&(&b.collection, &b.key)));
+        out
+    }
+
+    /// Whether collecting held back the row at `key` for its size.
+    pub(crate) fn held_for_size(&self, collection: &str, key: &str) -> bool {
+        self.too_large
+            .iter()
+            .any(|t| t.collection == collection && t.key == key)
+    }
+
+    /// Notes that collecting left the row at `key` waiting behind a row held back for its size.
+    pub(crate) fn waits_behind(&mut self, collection: &str, key: &str) {
+        self.behind.push((collection.to_string(), key.to_string()));
+    }
+
+    /// Whether the row at `key` holds a write back that an apply must keep: held back for its
+    /// size, or waiting behind such a row.
+    pub(crate) fn keeps_write(&self, collection: &str, key: &str) -> bool {
+        self.held_for_size(collection, key)
+            || self.behind.iter().any(|(c, k)| c == collection && k == key)
     }
 
     fn save(&self) -> Saved {
@@ -698,6 +793,8 @@ impl<'d> Ctx<'d> {
             accepted: self.accepted,
             touched: self.touched.clone(),
             bases: self.bases.len(),
+            too_large: self.too_large.len(),
+            behind: self.behind.len(),
         }
     }
 
@@ -708,6 +805,8 @@ impl<'d> Ctx<'d> {
         self.accepted = saved.accepted;
         self.touched = saved.touched;
         self.bases.truncate(saved.bases);
+        self.too_large.truncate(saved.too_large);
+        self.behind.truncate(saved.behind);
         self.watch = None;
     }
 
@@ -805,7 +904,107 @@ impl<'d> Ctx<'d> {
 impl Replica {
     pub fn new(registry: Registry) -> Replica {
         let schema = registry.model_schema();
-        Replica { registry, schema }
+        Replica {
+            registry,
+            schema,
+            max_envelope: None,
+        }
+    }
+
+    /// This replica, with every collect it makes holding back whole each row whose pending
+    /// write includes a change that seals, alone, to an envelope longer than `max` bytes, as
+    /// [`fongo_sync_protocol::sealed_len`] counts it, though not a value a registry upgrade
+    /// adopts from a column it newly declares. Every collect, by any replica, also holds
+    /// rows back by the limit recorded in the database ([`Replica::record_max_envelope`]), and
+    /// takes the smaller of the two. With `None`, the default, this replica sets no limit of its
+    /// own. An application that knows its server's limit before it first syncs, as at a first
+    /// install over rows already in its tables, gives it here. The first collect by such a
+    /// replica (its install's included) on a database that records no limit yet records this
+    /// one, so that a collect by a replica opened later without it, before any sync records the
+    /// server's, holds rows back by it too.
+    pub fn with_max_envelope(mut self, max: Option<u64>) -> Replica {
+        self.max_envelope = max;
+        self
+    }
+
+    /// The longest envelope a change may seal to that this replica sets; see
+    /// [`Replica::with_max_envelope`].
+    pub fn max_envelope(&self) -> Option<u64> {
+        self.max_envelope
+    }
+
+    /// Records in the database that the server it syncs through accepts envelopes of at most
+    /// `max` bytes, or, with `None`, states no limit. From then on every collect on this
+    /// database, by any replica and in any operation (an install, a first install over rows
+    /// already in the tables, a resume, a suspend, a collect or a step of one, an apply, a
+    /// declaration), holds back whole each row whose pending write includes a change that seals,
+    /// alone, to a longer envelope ([`TooLarge`]), taking the smaller of this and the replica's
+    /// own [`Replica::with_max_envelope`]. A registry upgrade declaring a field over a column
+    /// already holding such a value holds no row back: it adopts the value into the outbox. Kept in the kernel's tables, it lasts across opens
+    /// until recorded again; uninstalling forgets it. `fongo-sync-client`'s sync records the
+    /// server's limit as it begins, before it collects anything. Returns whether the record
+    /// changed; a record already right is only read, taking no write lock. Refused, changing
+    /// nothing, unless the kernel is installed, of this build's layout.
+    ///
+    /// A change collected before the limit was recorded, or before it was lowered, is already in
+    /// the outbox and stays there; see `fongo-sync-client`'s `ChangeTooLarge`.
+    pub async fn record_max_envelope(
+        &self,
+        conn: &mut SqliteConnection,
+        max: Option<u64>,
+    ) -> Result<bool> {
+        // Read first, so that a record already right takes no write lock.
+        if self.recorded_max_envelope(conn).await? == max {
+            return Ok(false);
+        }
+        with_db(conn, |db| {
+            db.atomically_writing(|db| {
+                state(db)?.current()?;
+                if recorded_max_envelope(db)? == max {
+                    return Ok(false);
+                }
+                match max {
+                    Some(max) => meta_set(
+                        db,
+                        MAX_ENVELOPE,
+                        Value::Int(i64::try_from(max).unwrap_or(i64::MAX)),
+                    )?,
+                    None => meta_set(db, MAX_ENVELOPE, Value::Null)?,
+                }
+                Ok(true)
+            })
+        })
+        .await
+    }
+
+    /// The limit [`Replica::record_max_envelope`] recorded, `None` if none is.
+    pub async fn recorded_max_envelope(&self, conn: &mut SqliteConnection) -> Result<Option<u64>> {
+        with_db(conn, |db| {
+            db.atomically(|db| {
+                state(db)?.current()?;
+                recorded_max_envelope(db)
+            })
+        })
+        .await
+    }
+
+    /// The longest envelope a collect lets a change seal to: the smaller of this replica's and
+    /// the database's limits. Where the database records none yet, this replica's is recorded,
+    /// so that a collect by a replica opened later without it still holds rows back by it.
+    pub(crate) fn envelope_limit(&self, db: &Db) -> Result<Option<u64>> {
+        if let Some(own) = self.max_envelope
+            && meta_get(db, MAX_ENVELOPE)?.is_none()
+        {
+            meta_set(
+                db,
+                MAX_ENVELOPE,
+                Value::Int(i64::try_from(own).unwrap_or(i64::MAX)),
+            )?;
+        }
+        Ok(match (self.max_envelope, recorded_max_envelope(db)?) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
     }
 
     pub fn registry(&self) -> &Registry {
@@ -1462,6 +1661,7 @@ impl Replica {
             rows: cx.collected,
             abandoned: cx.abandoned,
             more,
+            too_large: cx.too_large(),
             touched: self.touched_rows(cx.touched),
             files,
         })
@@ -2138,6 +2338,7 @@ impl Replica {
                     rows: cx.collected,
                     abandoned: cx.abandoned,
                     more: false,
+                    too_large: cx.too_large(),
                     touched: self.touched_rows(cx.touched),
                     files,
                 })
@@ -2223,6 +2424,7 @@ impl Replica {
                     rows: cx.collected,
                     abandoned: cx.abandoned,
                     more,
+                    too_large: cx.too_large(),
                     touched: self.touched_rows(cx.touched),
                     files,
                 })
@@ -2416,6 +2618,7 @@ impl Replica {
         Ok(Applied {
             accepted: cx.accepted,
             waiting: held.len(),
+            too_large: cx.too_large(),
             touched: self.touched_rows(cx.touched),
             conflicts,
             held,
@@ -2532,6 +2735,11 @@ impl Replica {
         let mut cx = Ctx::begin(db)?;
         self.watch_files(&mut cx)?;
         self.step(&mut cx, &[], BTreeSet::new(), None)?;
+        for key in [keep, fold] {
+            if cx.held_for_size(collection, key) {
+                return Err(Refusal::TooLarge { key: key.into() }.into());
+            }
+        }
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);

@@ -110,6 +110,20 @@ pub struct Opened {
     pub changes: Vec<Change>,
 }
 
+/// The length of the envelope [`seal`] makes of a batch whose encoding
+/// ([`encode_batch`](crate::encode_batch)) is `batch_len` bytes long, whatever the keys, epoch
+/// and nonce: the header, the ciphertext with its 16-byte tag and its length, and the signature.
+pub fn sealed_len(batch_len: usize) -> usize {
+    let ciphertext = batch_len + 16;
+    let mut length = 1;
+    let mut n = ciphertext;
+    while n >= 0x80 {
+        n >>= 7;
+        length += 1;
+    }
+    1 + 16 + 16 + 4 + 24 + length + ciphertext + 64
+}
+
 /// Encrypts `changes` under the library's key for `epoch` and signs the result as `device`.
 ///
 /// `nonce` must never repeat for one library and epoch; 24 random bytes satisfy that.
@@ -244,6 +258,17 @@ mod tests {
 
     fn sealed() -> Vec<u8> {
         seal(&changes(), &library(), 0, &device(), [9; 24])
+    }
+
+    #[test]
+    fn sealed_len_is_the_length_seal_gives() {
+        for len in [0usize, 1, 90, 100, 20_000] {
+            let mut changes = changes();
+            changes[0].value = Value::Text("x".repeat(len));
+            let batch = crate::batch::encode_batch(&changes).len();
+            let sealed = seal(&changes, &library(), 0, &device(), [9; 24]).len();
+            assert_eq!(sealed_len(batch), sealed, "{len}");
+        }
     }
 
     fn known(id: DeviceId) -> Option<VerifyingKey> {

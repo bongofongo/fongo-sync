@@ -26,11 +26,24 @@ pub enum Error {
     /// The server speaks a protocol version this client does not.
     #[error("the server speaks protocol version {server}; this client speaks {client}")]
     NewerProtocol { server: u32, client: u32 },
-    /// One change is too large for any envelope the server accepts, so it can never be sent. The
-    /// changes before it in the outbox were sent, those after it never are: every later sync
-    /// fails so, while it still applies what it receives. Writing the field again does not help,
-    /// as the change stays at the front of the outbox; only uninstalling clears it. `gid` is the
-    /// entity the change writes, and `key` the key of the local row holding it, as
+    /// One change is too large for any envelope the server accepts, so it can never be sent. A
+    /// sync holds back at collect every row with such a change (see
+    /// [`SyncReport::applied`](crate::SyncReport::applied)), and records the server's limit for
+    /// every collect on the database
+    /// ([`Replica::record_max_envelope`](fongo_sync_sqlite::Replica::record_max_envelope)), so
+    /// this comes only from a change put in the outbox without regard to the server's limit:
+    /// collected before the first sync recorded it, as by a first install over rows already in
+    /// the tables made without the limit [`max_envelope`](crate::max_envelope) reads; adopted by
+    /// a registry upgrade from a column it newly declares, which holds no row back; collected
+    /// before the server lowered it; or put there again by [`crate::resend_all`] after the
+    /// server lowered it, which resends every value the device holds, those it received
+    /// included, as they were sent while the limit was higher. Such a
+    /// change is already this replica's own, merged and shown, and other rows may have been
+    /// collected naming its entity, so it is not taken back out of the outbox. The changes before
+    /// it in the outbox were sent, those after it never are: every later sync fails so, while it
+    /// still applies what it receives. Writing the field again does not help, as the change stays
+    /// at the front of the outbox; only uninstalling clears it. `gid` is the entity the change
+    /// writes, and `key` the key of the local row holding it, as
     /// [`Replica::key_for_gid`](fongo_sync_sqlite::Replica::key_for_gid) gives it, `None` if no
     /// row does. Being `#[non_exhaustive]`, it is matched with `..` and built only by this crate.
     #[error(

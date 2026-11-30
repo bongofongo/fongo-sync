@@ -287,15 +287,47 @@ device, of its version or an older one later upgraded to it, shows its rows, but
 device holds back for a clash and values it kept as its own on resuming; applying a change twice
 changes nothing. Near the library's storage limit the server refuses part of it, and each sync
 fails with that refusal, losing nothing, until it has room. The device can instead be rebuilt from
-the server, or left stopped. One change larger than the server's largest envelope, such as a very
-long text value, stops a device from sending for good: every sync fails with `ChangeTooLarge`,
-naming the collection, field, entity and local row, while it goes on applying what it receives.
-That change stays at the front of the outbox, so writing the field again, even shorter, does not
-help, and nothing written after it is ever sent; fields of the same row sealed before it reach
-other devices without it, and a row whose missing field is NOT NULL is held back there. Today an
-application can do nothing about it short of uninstalling the kernel from the database and
-installing again, which takes the rows as found rather than as edits, so it should bound the
-values it writes to synced fields well below the server's limit. The client also keeps a fingerprint of the log it has read, a hash
+the server, or left stopped. A row whose pending write holds a change that alone
+seals to an envelope larger than the server's largest, such as a very long text value, is held
+back whole by every collect: none of that row's write is put in the outbox, so other devices see
+none of it, rows naming a new row held so wait with it, keeping what the application wrote to
+them as the held row keeps its own, and everything else is sent. The sync
+succeeds and names the row and field in `SyncReport::applied.too_large`; once the application
+shortens the value, the next collect takes the row whole. The sync records the server's limit in
+the database as it begins (`Replica::record_max_envelope`), so every later collect there, by any
+replica, the application's own install, resume, suspend and declarations included, holds rows
+back by it; a replica can also be given a limit of its own (`Replica::with_max_envelope`), and
+the smaller counts. Meanwhile an edit from elsewhere to another field of the row is shown in it,
+and the row keeps the application's write. Declaring such a row the same as another is refused
+(`Refusal::TooLarge`) until the value is shortened, and a merge by identity from elsewhere that
+would give the row up waits, reported in `Applied::held`, until it is. A delete of the row's
+record from elsewhere waits too, reported in `Applied::held`, with the row and the write it holds
+back left as they are; once the value is shortened, the delete removes the row. A registry that
+declares a field over a column already holding such a value does not hold that row back: the
+upgrade adopts the value found, as the oldest write, into the outbox, and the device's sync stops
+with `ChangeTooLarge` as described below. A row of a natural collection moved to another key is
+two rows to the kernel: the removal at the old key is sent, and only the row at the new key is
+held. While any row is held the device has a write it has not sent, so it never settles: no file
+retired anywhere in the library is deleted, and `may_drop` answers no on that device, until the
+value is shortened.
+
+Before any sync has recorded a limit, a collect knows only the replica's own, none by default:
+a first install over rows already in the tables, or any collect made before the first sync,
+collects a long value into the outbox. Such a change, one a registry upgrade adopted from a column
+it newly declares, one collected before the server lowered its limit, and one put in the outbox again by `resend_all` after the server lowered it (a value
+of this device's or one it received, sent while the limit was higher), stops the device from
+sending: every sync fails with `ChangeTooLarge`, naming the
+collection, field, entity and local row, and goes on applying what it receives. It cannot be
+taken back to wait in its row, because collecting made it this replica's own: merged into what
+the replica holds and shows, and named by rows collected after it, so the replica would hold a
+change nobody else is sent, which a resend would send again. Only uninstalling the kernel from the
+database and installing again, which takes the rows as found rather than as edits, clears it. To
+avoid it, an application reads the limit the server states before it first installs
+(`fongo_sync_client::max_envelope`, which needs no sign-in) and gives it to the replica it first
+installs with (`Replica::with_max_envelope`). That install records the limit in the database
+where none is recorded yet, so the application's later opens, with replicas given no limit,
+hold the row back too until the first sync records the server's.
+The client also keeps a fingerprint of the log it has read, a hash
 chained over every envelope in order, which two devices can compare at one position to find a
 server showing them different logs; nothing in this stage compares them by itself or acts on a
 difference, and a rollback to a point at or after everything a device read and wrote, a rewrite

@@ -282,7 +282,11 @@ pub struct SyncReport {
     /// entity, that entity's last, in the order those entries came: the entities that left the
     /// key come before the one it was left holding. `shared` lists each node some apply found
     /// two databases writing as, such as a database restored from a backup and the one that
-    /// went on without it.
+    /// went on without it. `too_large` lists the rows held back whole because a change to them
+    /// seals to an envelope longer than the server accepts, which the sync records in the
+    /// database as it begins ([`Replica::record_max_envelope`]) for every collect there, the
+    /// application's own included: everything else was sent, and such a row is sent whole once
+    /// the application shortens the value.
     pub applied: Applied,
     /// The first refusals, at most 100.
     pub refused: Vec<Refused>,
@@ -524,6 +528,29 @@ pub async fn sync<T: Transport>(
     .await;
     let result = store_fault(conn, credentials.library_id(), resets, result).await;
     finish(conn, result).await
+}
+
+/// The longest envelope the server accepts, as it states it to anyone before any sign-in, or
+/// `None` where it states no limit: the limit a sync records in the database as it begins
+/// ([`Replica::record_max_envelope`]). Before the first sync has recorded it, give it to the
+/// replica that first installs over rows already in the tables
+/// ([`Replica::with_max_envelope`]), so that a row too long to send is held back there rather
+/// than collected into the outbox, where it would stop every later sync with
+/// [`Error::ChangeTooLarge`]. That install records it in the database, so a later open with a
+/// replica given no limit holds the row back too. Sends one unsigned request and changes nothing.
+///
+/// Fails with [`Error::MaxBatchTooSmall`] where the limit is below any envelope, as a sync does.
+pub async fn max_envelope<T: Transport>(transport: &T) -> Result<Option<u64>, Error> {
+    let rpc = Rpc {
+        transport,
+        now: &|| 0,
+    };
+    match rpc.capabilities().await?.max_batch_bytes {
+        Some(max) if max < envelope_len(SMALLEST_BATCH) as u64 => {
+            Err(Error::MaxBatchTooSmall { max })
+        }
+        max => Ok(max),
+    }
 }
 
 /// How [`sync_with`] applies what it receives, what it does once a pull has read the whole log,
@@ -876,6 +903,24 @@ async fn run<T: Transport, A: Apply>(
         keeps_conflicts,
         now: started,
     };
+    // Every collect on this database, this sync's and the application's, holds back whole a row
+    // with a change no envelope the server takes can carry; a limit below any envelope fails as
+    // `MaxBatchTooSmall` when sealing instead. Only when the limit changed, and not counted as
+    // one of the sync's turns at writing.
+    if caps
+        .max_batch_bytes
+        .is_none_or(|max| max >= envelope_len(SMALLEST_BATCH) as u64)
+        && replica.recorded_max_envelope(conn).await? != caps.max_batch_bytes
+    {
+        let (mut tx, _) = steps.begin(conn).await?;
+        if let Err(error) = replica
+            .record_max_envelope(&mut tx, caps.max_batch_bytes)
+            .await
+        {
+            return Err(abandon(tx, error.into()).await);
+        }
+        tx.commit().await?;
+    }
     // An envelope recorded by an earlier layout carries no record of its claims, and may be
     // found landed, plainly, without being sent again: its ids are kept to claim first.
     if let Some(sending) = pull.sending.as_mut().filter(|s| s.claims.is_none()) {
@@ -1369,12 +1414,25 @@ impl<A: Apply> Steps<'_, A> {
             tx.commit().await?;
             self.committed(began);
             left = left.saturating_sub(collected.rows.max(1));
-            if !collected.touched.is_empty() || collected.files != Default::default() {
+            if !collected.touched.is_empty()
+                || collected.files != Default::default()
+                || !collected.too_large.is_empty()
+            {
                 let mut applied = Applied::default();
                 applied.touched = collected.touched;
                 applied.files = collected.files;
                 applied.waiting = report.applied.waiting;
                 applied.held = report.applied.held.clone();
+                applied.too_large = report.applied.too_large.clone();
+                for too in collected.too_large {
+                    if !applied
+                        .too_large
+                        .iter()
+                        .any(|t| t.collection == too.collection && t.key == too.key)
+                    {
+                        applied.too_large.push(too);
+                    }
+                }
                 merge_applied(&mut report.applied, applied);
             }
             if !collected.more {
@@ -2283,11 +2341,9 @@ fn fitting(changes: &[Change], max: Option<u64>) -> usize {
     n
 }
 
-/// The length of an envelope around a batch of `plaintext` bytes, laid out as the protocol
-/// documents: header, ciphertext with its 16-byte tag, signature.
+/// The length of an envelope around a batch of `plaintext` bytes.
 fn envelope_len(plaintext: usize) -> usize {
-    let ciphertext = plaintext + 16;
-    1 + 16 + 16 + 4 + 24 + varint_len(ciphertext) + ciphertext + 64
+    fongo_sync_protocol::sealed_len(plaintext)
 }
 
 fn varint_len(mut n: usize) -> usize {
@@ -2308,8 +2364,9 @@ fn varint_len(mut n: usize) -> usize {
 ///   and one apply of everything would have reported only that. Each conflict in `from` replaces
 ///   at most one earlier one. A different local edit of the same field, such as one written
 ///   between two applies, is a different conflict, and both are kept.
-/// - `waiting` and `held` are taken from `from`: each apply reports every entity still held, so
-///   the later report replaces the earlier.
+/// - `waiting`, `held` and `too_large` are taken from `from`: each apply reports every entity
+///   still held, and every row its collect held back for its size, so the later report replaces
+///   the earlier.
 /// - `touched` lists keys in the order they were first touched, each key's entries together.
 ///   Within a key it holds one entry per entity, that entity's last, in the order those entries
 ///   came, so the entities that left a key come before the one it was left holding.
@@ -2321,6 +2378,7 @@ pub fn merge_applied(into: &mut Applied, from: Applied) {
     into.accepted += from.accepted;
     into.waiting = from.waiting;
     into.held = from.held;
+    into.too_large = from.too_large;
     merge_conflicts(&mut into.conflicts, from.conflicts);
     for shared in from.shared {
         match into.shared.iter_mut().find(|s| s.node == shared.node) {

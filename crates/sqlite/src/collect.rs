@@ -27,7 +27,7 @@ use crate::db::{Db, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
 use crate::registry::Key;
-use crate::replica::{Base, Ctx, Mapped, Replica, key_fields, mapping, same};
+use crate::replica::{Base, Ctx, Mapped, Replica, TooLarge, key_fields, mapping, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, read_row};
 
@@ -335,6 +335,18 @@ impl Replica {
                 }
             }
         }
+        // A row with a change too large to send waits whole, as a new row's referrers learn
+        // before they record a reference to it.
+        let max = self.envelope_limit(db)?;
+        for item in items.iter_mut() {
+            if item.waits {
+                continue;
+            }
+            if let Some(too) = self.too_large(item, max) {
+                cx.too_large.push(too);
+                item.waits = true;
+            }
+        }
         // An entity whose target cannot be determined waits, and so does every row naming a row
         // made for it, before anything records a reference to that row's fresh gid.
         let ev = self.evaluator();
@@ -502,6 +514,11 @@ impl Replica {
                     found
                 }
             };
+            if let Some(too) = self.too_large_of(&name, &item.key, &found, max) {
+                cx.too_large.push(too);
+                items[i].waits = true;
+                continue;
+            }
             if !found.is_empty() {
                 let entity = item.keeps.or(item.old);
                 let old = match entity {
@@ -568,6 +585,7 @@ impl Replica {
         }
         db.check()?;
         drop(session);
+        self.wait_behind(cx, &items, &index);
 
         for i in done {
             let item = &items[i];
@@ -787,6 +805,104 @@ impl Replica {
             }
         }
         Ok(())
+    }
+
+    /// Notes in `cx` each row left waiting because it names, itself or through other waiting
+    /// rows, a row held back for its size, so that an apply keeps its write as it keeps the held
+    /// row's.
+    fn wait_behind(&self, cx: &mut Ctx, items: &[Item], index: &BTreeMap<(usize, String), usize>) {
+        let mut behind: BTreeSet<usize> = (0..items.len())
+            .filter(|&i| {
+                items[i].waits
+                    && cx.held_for_size(&self.collection(items[i].idx).name, &items[i].key)
+            })
+            .collect();
+        if behind.is_empty() {
+            return;
+        }
+        loop {
+            let mut changed = false;
+            for (i, item) in items.iter().enumerate() {
+                if !item.waits || behind.contains(&i) {
+                    continue;
+                }
+                let Some(row) = &item.row else { continue };
+                let c = self.collection(item.idx);
+                let names_one = c.fields.iter().any(|f| {
+                    matches!(
+                        (self.target_of(c, &f.name), row.get(&f.name)),
+                        (Some(t), Some(Value::Int(k)))
+                            if index.get(&(t, minted_key(*k))).is_some_and(|j| behind.contains(j))
+                    )
+                });
+                if names_one {
+                    behind.insert(i);
+                    cx.waits_behind(&c.name, &item.key);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// The first change of `item`'s pending write, in the registry's field order, too large to
+    /// send, read from the row and its image as stored, before references are read as gids.
+    fn too_large(&self, item: &Item, max: Option<u64>) -> Option<TooLarge> {
+        max?;
+        let row = item.row.as_ref()?;
+        let c = self.collection(item.idx);
+        let image = match &item.mapped {
+            Some(m) if item.recorded.is_none() && item.new.is_none() && !item.removed => {
+                Some(&m.image)
+            }
+            _ => None,
+        };
+        let found = plan::edits(&self.schema, &c.name, image, Some(row));
+        self.too_large_of(&c.name, &item.key, &found, max)
+    }
+
+    /// The first of `found` that seals, alone, to an envelope longer than `max`.
+    fn too_large_of(
+        &self,
+        collection: &str,
+        key: &str,
+        found: &[FieldEdit],
+        max: Option<u64>,
+    ) -> Option<TooLarge> {
+        let max = max?;
+        found.iter().find_map(|edit| {
+            let FieldEdit::Set(field, value) = edit else {
+                return None;
+            };
+            let long = match value {
+                Value::Text(t) => t.len(),
+                Value::Blob(b) => b.len(),
+                _ => return None,
+            };
+            // Header, signature, tag, clock, gid and lengths take less than 300 bytes.
+            if (long + collection.len() + field.len() + 300) as u64 <= max {
+                return None;
+            }
+            let change = Change {
+                collection: collection.into(),
+                gid: Gid([0; 16]),
+                field: field.clone(),
+                value: value.clone(),
+                clock: Hlc::zero(Gid([0; 16])),
+            };
+            let bytes = fongo_sync_protocol::sealed_len(
+                fongo_sync_protocol::encode_batch(std::slice::from_ref(&change)).len(),
+            );
+            (bytes as u64 > max).then(|| TooLarge {
+                collection: collection.into(),
+                key: key.into(),
+                field: field.clone(),
+                bytes,
+                max,
+            })
+        })
     }
 
     fn item(

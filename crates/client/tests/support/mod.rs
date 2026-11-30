@@ -1512,11 +1512,26 @@ impl Peer {
     }
 
     async fn create(options: SqliteConnectOptions, credentials: Credentials) -> Peer {
+        Peer::installing_over(options, credentials, &[], Replica::new(registry())).await
+    }
+
+    /// A new database in memory holding the rows `rows` writes before `replica` first installs
+    /// over them.
+    pub async fn new_over(credentials: Credentials, rows: &[&str], replica: Replica) -> Peer {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:").unwrap();
+        Peer::installing_over(options, credentials, rows, replica).await
+    }
+
+    async fn installing_over(
+        options: SqliteConnectOptions,
+        credentials: Credentials,
+        rows: &[&str],
+        replica: Replica,
+    ) -> Peer {
         let mut conn = options.foreign_keys(true).connect().await.unwrap();
-        for sql in SCHEMA {
+        for sql in SCHEMA.iter().chain(rows) {
             sqlx::query(sql).execute(&mut conn).await.unwrap();
         }
-        let replica = Replica::new(registry());
         replica.install(&mut conn).await.unwrap();
         Peer {
             conn,
