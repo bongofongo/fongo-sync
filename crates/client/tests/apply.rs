@@ -291,7 +291,21 @@ async fn the_default_apply_does_exactly_what_sync_does() {
     // Two runs through `sync` agree, so a difference below is the entry point's.
     assert_eq!(runs[1], runs[0]);
     assert_eq!(&runs[2].0, results);
-    assert_eq!(&runs[2].1, tables);
+    // `sync` keeps each apply's conflicts until it returns them, which numbers them; `sync_with`
+    // leaves them to the application.
+    let unnumbered = |tables: &[String]| -> Vec<String> {
+        tables
+            .iter()
+            .map(|t| match t.split_once("'fongo_client_conflicts',") {
+                Some((before, after)) => {
+                    let rest = after.split_once(" | ").map_or("", |(_, r)| r);
+                    format!("{before}{rest}")
+                }
+                None => t.clone(),
+            })
+            .collect()
+    };
+    assert_eq!(unnumbered(&runs[2].1), unnumbered(tables));
     let _ = std::fs::remove_dir_all(dir);
 }
 

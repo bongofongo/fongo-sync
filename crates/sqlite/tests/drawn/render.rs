@@ -172,6 +172,7 @@ pub fn collections(spec: &Spec) -> Vec<Collection> {
                             },
                             strategy,
                             reports_conflicts,
+                            fetch: Default::default(),
                         });
                         out
                     }

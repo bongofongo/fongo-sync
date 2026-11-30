@@ -2,6 +2,7 @@ use fongo_sync_protocol::RecoveryError;
 use fongo_sync_protocol::api::ErrorCode;
 use thiserror::Error;
 
+use crate::store::StoreError;
 use crate::transport::TransportError;
 
 /// Why a call failed. None of them leaves the database or the server's log inconsistent: the
@@ -112,6 +113,10 @@ pub enum Error {
          the close, and open a fresh one (from a pool, detach and close it rather than return it)"
     )]
     ConnectionUnsound { source: Option<Box<Error>> },
+    /// The application's [`crate::FileStore`] failed. [`crate::upload`] does not return it: it
+    /// sets the file the store failed on aside and goes on with the next.
+    #[error("the file store failed: {0}")]
+    Store(#[source] StoreError),
 }
 
 impl From<sqlx::Error> for Error {

@@ -29,33 +29,38 @@ use fongo_sync_client::protocol::{
     WrapSecret, open,
 };
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
-use fongo_sync_client::sqlite::{Collection, Registry, Replica};
+use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, Method, Request, Response, SyncReport, Transport, TransportError,
-    add_device, create_library_with, join_library_with, note_files, sync,
+    add_device, create_library_with, join_library_with, note_files, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
 use support::Server;
 use support::blobs::DAY;
+use support::store::MemStore;
 
 const SCHEMA: &str =
     "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB, back BLOB)";
 
-/// The first version declares `cover` as naming files; the second adds `back`, naming files from
-/// the first version that declares it.
+/// The first version declares `cover` as naming files, fetched automatically; the second adds
+/// `back`, naming files fetched on demand from the first version that declares it.
 fn registry(version: u8) -> Registry {
     let mut books = Collection::minted("books", "books", "id")
         .field("title")
         .file("cover");
     if version >= 2 {
-        books = books.file("back");
+        books = books.file_fetched("back", Fetch::OnDemand);
     }
     Registry::new(vec![books]).unwrap()
 }
 
+fn content_bytes(k: u64) -> Vec<u8> {
+    format!("content {k}").into_bytes()
+}
+
 fn content(k: u64) -> FileRef {
-    FileRef::of(format!("content {k}").as_bytes())
+    FileRef::of(&content_bytes(k))
 }
 
 fn env(name: &str, default: u64) -> u64 {
@@ -179,6 +184,9 @@ struct Device {
     settled: u64,
     /// Where the server's record of retirements stood when this device skipped an envelope.
     skipped_from: Option<usize>,
+    store: MemStore,
+    /// Contents written into rows before their bytes reached the store.
+    late: Vec<u64>,
 }
 
 impl Device {
@@ -217,6 +225,8 @@ impl Device {
             since_report: BTreeSet::new(),
             settled: 0,
             skipped_from: None,
+            store: MemStore::new(),
+            late: Vec::new(),
         }
     }
 
@@ -382,6 +392,9 @@ struct Tally {
     claims_refused: usize,
     /// Deletions before the schedule went quiet.
     early: usize,
+    transfers: usize,
+    /// Files uploaded, or found done.
+    done: usize,
 }
 
 struct World {
@@ -444,56 +457,50 @@ impl World {
         }
     }
 
-    /// Completes `id` as an upload would. An uploader that no longer refers to the file keeps it
-    /// as a candidate to retire, as a file it sent and then replaced before any operation saw it
-    /// referred to was never reported dropped.
-    async fn upload(&mut self, id: BlobId) {
-        self.server.complete_directly(self.keys.id, id);
-        let hash = self.names[&id];
-        let now = self.server.time();
-        for device in &mut self.devices {
-            if !device
-                .replica
-                .refers(&mut device.conn, &[hash])
-                .await
-                .unwrap()[0]
-            {
-                let mut dropped = fongo_sync_client::sqlite::FileChanges::default();
-                dropped.dropped.push(hash);
-                let library = device.library();
-                note_files(&mut device.conn, library, &dropped, now)
-                    .await
-                    .unwrap();
+    /// Runs an upload on device `d`, with a fault at a random request or none, after putting
+    /// into its store, sometimes, the bytes it wrote references to too early.
+    async fn transfer(&mut self, rng: &mut Rng, d: usize, faults: bool) {
+        let server = self.server.clone();
+        let device = &mut self.devices[d];
+        if !faults || rng.one_in(2) {
+            for k in std::mem::take(&mut device.late) {
+                device.store.put(&content_bytes(k));
             }
         }
-    }
-
-    /// The files the log's changes set references to, which the devices that sent them upload,
-    /// but for one deleted that no device names: a device uploads a file again only for a
-    /// reference it holds.
-    async fn sent(&mut self) -> Vec<BlobId> {
-        let key = self.keys.file_name_key();
-        let deleted: BTreeSet<BlobId> = self
-            .server
-            .files(self.keys.id)
-            .deleted
-            .iter()
-            .map(|d| d.id)
-            .collect();
-        let mut named = BTreeSet::new();
-        for device in &mut self.devices {
-            let files = [device.shown().await, device.unsent().await].concat();
-            named.extend(files.iter().map(|f| key.blob_id(&f.hash)));
+        let fault = if faults { rng.below(6) } else { 5 };
+        let at = 1 + rng.below(8) as usize;
+        match fault {
+            0 => server.fail_at(at),
+            1 => server.lose_at(at),
+            2 => server.hang_at(at, rng.one_in(2)),
+            _ => {}
         }
-        envelopes(&self.server, &self.keys)
-            .iter()
-            .flatten()
-            .filter_map(|c| reference(&c.value))
-            .map(|f| key.blob_id(&f.hash))
-            .filter(|id| !deleted.contains(id) || named.contains(id))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        let clock = || server.time();
+        let result = until_hung(
+            &server,
+            upload(
+                &mut device.conn,
+                &device.replica,
+                &device.wire,
+                &device.credentials,
+                &device.store,
+                clock,
+                1 + rng.below(4) as usize,
+            ),
+        )
+        .await;
+        server.behave();
+        self.tally.transfers += 1;
+        match result {
+            Some(Ok(report)) => {
+                self.tally.done += report.done;
+            }
+            Some(Err(Error::Transport(_))) | None => assert!(fault < 3, "a clean transfer failed"),
+            Some(Err(error)) => panic!("a transfer failed: {error}"),
+        }
+        fongo_sync_client::check_connection(&mut device.conn)
+            .await
+            .unwrap();
     }
 
     async fn write(&mut self, rng: &mut Rng, d: usize) {
@@ -506,6 +513,11 @@ impl World {
         let value: Option<Vec<u8>> = match rng.below(10) {
             0..4 => {
                 let k = rng.below(8);
+                if rng.one_in(6) {
+                    self.devices[d].late.push(k);
+                } else {
+                    self.devices[d].store.put(&content_bytes(k));
+                }
                 self.devices[d].since_report.insert(content(k).hash);
                 Some(content(k).encode())
             }
@@ -719,13 +731,7 @@ impl World {
                     }
                 }
             }
-            70..76 => {
-                let sent = self.sent().await;
-                if !sent.is_empty() {
-                    let id = sent[rng.below(sent.len() as u64) as usize];
-                    self.upload(id).await;
-                }
-            }
+            70..76 => self.transfer(rng, d, faults).await,
             76..87 => {
                 self.server.advance(DAY / 2 + rng.below(DAY));
                 self.sweep().await;
@@ -795,6 +801,48 @@ impl World {
         }
     }
 
+    /// Once quiet, and once uploads have run, no upload row is left for a file its device holds
+    /// and the server holds complete.
+    async fn available(&mut self) {
+        for _ in 0..3 {
+            for d in 0..self.devices.len() {
+                let server = self.server.clone();
+                let device = &mut self.devices[d];
+                let clock = || server.time();
+                upload(
+                    &mut device.conn,
+                    &device.replica,
+                    &device.wire,
+                    &device.credentials,
+                    &device.store,
+                    clock,
+                    100,
+                )
+                .await
+                .unwrap();
+            }
+            self.server.advance(DAY);
+        }
+        let files = self.server.files(self.keys.id);
+        let key = self.keys.file_name_key();
+        for (d, device) in self.devices.iter_mut().enumerate() {
+            for k in 0..8 {
+                let file = content(k);
+                let complete = files.is_complete(&key.blob_id(&file.hash));
+                if device.store.holds(&file) && complete {
+                    let rows: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM fongo_client_uploads WHERE hash = ?",
+                    )
+                    .bind(&file.hash.0[..])
+                    .fetch_one(&mut device.conn)
+                    .await
+                    .unwrap();
+                    assert_eq!(rows, 0, "device {d} still queues content {k} to upload");
+                }
+            }
+        }
+    }
+
     /// No faults from here on: every file the log names is complete, every device writes once more so that the
     /// log grows past any floor, and every device syncs every day until well past the wait. Then
     /// every complete file that no device that never skipped refers to, and no device claims, is
@@ -809,8 +857,13 @@ impl World {
             device.wire.full_once.store(false, Ordering::SeqCst);
             device.wire.meddle.lock().await.take();
         }
-        for id in self.sent().await {
-            self.upload(id).await;
+        // Every held file goes up now, waiting out any backoff, so that what completes later
+        // cannot be a file nothing names left undeleted at the end.
+        for _ in 0..3 {
+            for d in 0..self.devices.len() {
+                self.transfer(rng, d, false).await;
+            }
+            self.server.advance(DAY);
         }
         for d in 0..self.devices.len() {
             sqlx::query("INSERT INTO books (title) VALUES ('Persuasion')")
@@ -854,6 +907,7 @@ impl World {
         // Only the devices whose state a content passed through record it as a candidate: where
         // all of them skipped an envelope, nothing retires it.
         if self.devices.iter().any(|d| d.skipped_from.is_some()) {
+            self.available().await;
             return;
         }
         let complete: Vec<BlobId> = self
@@ -934,6 +988,7 @@ impl World {
                 why.join("\n")
             );
         }
+        self.available().await;
     }
 }
 
@@ -974,6 +1029,8 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         total.claims_refused += tally.claims_refused;
         total.retired += world.server.files(world.keys.id).retired.len();
         total.early += tally.early;
+        total.transfers += tally.transfers;
+        total.done += tally.done;
     }
     println!("all: {total:?}");
     assert!(total.deleted > 0, "the schedules deleted nothing");

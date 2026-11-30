@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 
 use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Strategy, Value};
 use fongo_sync_sqlite::{
-    Collection, ContentHash, Error, Field, FileChanges, FileRef, FilesFrom, Kind, Registry, Replica,
+    Collection, ContentHash, Error, Fetch, Field, FileChanges, FileRef, FilesFrom, Kind, Registry,
+    Replica,
 };
 use sqlx::SqliteConnection;
 use support::world::World;
@@ -177,6 +178,7 @@ fn a_file_field_is_a_plain_field_merged_by_clock_outside_keys_and_sets() {
             kind: Kind::File,
             strategy,
             reports_conflicts: reports,
+            fetch: Default::default(),
         });
         assert!(Registry::new(vec![c]).is_err(), "{strategy:?} {reports}");
     }
@@ -2323,4 +2325,276 @@ async fn a_declaration_reports_what_its_collect_does_to_the_files() {
     let mut got = declared.files;
     got.dropped.sort();
     assert_eq!(got, want);
+}
+
+/// Books with a cover fetched as `cover` says and a text fetched on demand; notes with a scan
+/// fetched automatically.
+fn modes(cover: Fetch) -> Replica {
+    let books = Collection::minted("books", "books", "id")
+        .field("title")
+        .field("slot")
+        .file_fetched("cover", cover)
+        .file_fetched("text", Fetch::OnDemand);
+    let notes = Collection::minted("notes", "notes", "id")
+        .owner("book_id", "books")
+        .field("body")
+        .file("scan");
+    Replica::new(Registry::new(vec![books, notes]).unwrap())
+}
+
+async fn moded(world: &World, n: u64, replica: &Replica) -> SqliteConnection {
+    let mut conn = world.connect(n).await;
+    for sql in [
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, slot INTEGER UNIQUE,
+            cover BLOB, text BLOB)",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY,
+            book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, body TEXT, scan BLOB)",
+    ] {
+        run(&mut conn, sql).await;
+    }
+    replica.install(&mut conn).await.unwrap();
+    conn
+}
+
+/// `fetch_of` answers `None` exactly where `refers` answers false; a content some automatic
+/// field names is automatic, even where an on-demand field names it too; one only on-demand
+/// fields or undeclared data name is on demand.
+#[tokio::test]
+async fn fetch_of_answers_each_contents_mode_from_the_fields_naming_it() {
+    let world = World::new(40);
+    let replica = modes(Fetch::Automatic);
+    let mut a = moded(&world, 0, &replica).await;
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    with_file(&mut a, "UPDATE books SET text = ?1", file(2)).await;
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, text) VALUES ('Romola', ?1)",
+        file(3),
+    )
+    .await;
+    with_file(
+        &mut a,
+        "INSERT INTO notes (book_id, body, scan) VALUES (2, 'both', ?1)",
+        file(3),
+    )
+    .await;
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, text) VALUES ('Felix Holt', ?1)",
+        file(4),
+    )
+    .await;
+    replica.collect(&mut a).await.unwrap();
+    let all: Vec<ContentHash> = (1..=5).map(hash).collect();
+    assert_eq!(
+        replica.fetch_of(&mut a, &all).await.unwrap(),
+        [
+            Some(Fetch::Automatic),
+            Some(Fetch::OnDemand),
+            Some(Fetch::Automatic),
+            Some(Fetch::OnDemand),
+            None
+        ]
+    );
+    let refers = replica.refers(&mut a, &all).await.unwrap();
+    let fetch = replica.fetch_of(&mut a, &all).await.unwrap();
+    assert_eq!(
+        refers,
+        fetch.iter().map(Option::is_some).collect::<Vec<_>>()
+    );
+
+    // A registry that does not declare `text` still counts what it holds: on demand.
+    let sent = sent(&replica, &mut a).await;
+    let older = Replica::new(
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("slot")
+                .file("cover"),
+        ])
+        .unwrap(),
+    );
+    let mut b = world.connect(1).await;
+    run(
+        &mut b,
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, slot INTEGER UNIQUE, cover BLOB)",
+    )
+    .await;
+    older.install(&mut b).await.unwrap();
+    older.apply(&mut b, &sent).await.unwrap();
+    assert_eq!(
+        older.fetch_of(&mut b, &all).await.unwrap(),
+        [
+            Some(Fetch::Automatic),
+            Some(Fetch::OnDemand),
+            Some(Fetch::OnDemand),
+            Some(Fetch::OnDemand),
+            None
+        ]
+    );
+}
+
+/// A row held back shows its file in the mode of the field it is in.
+#[tokio::test]
+async fn a_row_held_back_names_its_file_in_its_fields_mode() {
+    let world = World::new(41);
+    let replica = modes(Fetch::Automatic);
+    let mut a = moded(&world, 0, &replica).await;
+    let mut b = moded(&world, 1, &replica).await;
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, slot, cover) VALUES ('Middlemarch', 1, ?1)",
+        file(1),
+    )
+    .await;
+    with_file(&mut a, "UPDATE books SET text = ?1", file(2)).await;
+    run(
+        &mut a,
+        "INSERT INTO books (title, slot) VALUES ('Romola', 2)",
+    )
+    .await;
+    replica.collect(&mut a).await.unwrap();
+    replica
+        .apply(&mut b, &sent(&replica, &mut a).await)
+        .await
+        .unwrap();
+    // Elsewhere the first book moves, with new files, to a slot this replica gives its second.
+    with_file(
+        &mut a,
+        "UPDATE books SET slot = 3, cover = ?1 WHERE id = 1",
+        file(5),
+    )
+    .await;
+    with_file(&mut a, "UPDATE books SET text = ?1 WHERE id = 1", file(6)).await;
+    replica.collect(&mut a).await.unwrap();
+    run(&mut b, "UPDATE books SET slot = 3 WHERE title = 'Romola'").await;
+    replica.collect(&mut b).await.unwrap();
+    sent(&replica, &mut b).await;
+    let applied = replica
+        .apply(&mut b, &sent(&replica, &mut a).await)
+        .await
+        .unwrap();
+    assert_eq!(applied.held.len(), 1, "{applied:?}");
+    // Only the row held back shows the first files; the merged entries name the new ones.
+    assert_eq!(
+        replica
+            .fetch_of(&mut b, &[hash(1), hash(2), hash(5), hash(6)])
+            .await
+            .unwrap(),
+        [
+            Some(Fetch::Automatic),
+            Some(Fetch::OnDemand),
+            Some(Fetch::Automatic),
+            Some(Fetch::OnDemand)
+        ]
+    );
+}
+
+/// The mode is not recorded with the fields that name files: a registry that changes only a
+/// field's mode installs, and its answers follow it; one that unmarks the field is refused.
+#[tokio::test]
+async fn a_registry_may_change_a_fields_mode_but_not_unmark_it() {
+    let world = World::new(42);
+    let automatic = modes(Fetch::Automatic);
+    let mut a = moded(&world, 0, &automatic).await;
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    automatic.collect(&mut a).await.unwrap();
+    let on_demand = modes(Fetch::OnDemand);
+    on_demand.install(&mut a).await.unwrap();
+    assert_eq!(
+        on_demand.fetch_of(&mut a, &[hash(1)]).await.unwrap(),
+        [Some(Fetch::OnDemand)]
+    );
+    automatic.install(&mut a).await.unwrap();
+    assert_eq!(
+        automatic.fetch_of(&mut a, &[hash(1)]).await.unwrap(),
+        [Some(Fetch::Automatic)]
+    );
+    assert_ne!(
+        automatic.registry().fetch_modes(),
+        on_demand.registry().fetch_modes()
+    );
+    let unmarked = Replica::new(
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("slot")
+                .field("cover")
+                .file_fetched("text", Fetch::OnDemand),
+            Collection::minted("notes", "notes", "id")
+                .owner("book_id", "books")
+                .field("body")
+                .file("scan"),
+        ])
+        .unwrap(),
+    );
+    refused(unmarked.install(&mut a).await, false);
+}
+
+/// A registry that retires a field naming files and changes another's mode installs: the retired
+/// field's files are still referred to, on demand, and the other follows its new mode. Leaving
+/// the field out instead is refused as an older registry.
+#[tokio::test]
+async fn a_registry_may_retire_a_file_field_and_change_another_fields_mode() {
+    let world = World::new(43);
+    let automatic = modes(Fetch::Automatic);
+    let mut a = moded(&world, 0, &automatic).await;
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    with_file(&mut a, "UPDATE books SET text = ?1", file(2)).await;
+    automatic.collect(&mut a).await.unwrap();
+    let books = || {
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field("slot")
+            .file_fetched("cover", Fetch::OnDemand)
+    };
+    let notes = || {
+        Collection::minted("notes", "notes", "id")
+            .owner("book_id", "books")
+            .field("body")
+            .file("scan")
+    };
+    let lacking = Replica::new(Registry::new(vec![books(), notes()]).unwrap());
+    match lacking.install(&mut a).await {
+        Err(Error::NewerRegistry { collection, field }) => {
+            assert_eq!((collection.as_str(), field.as_str()), ("books", "text"));
+        }
+        other => panic!("{other:?}"),
+    }
+    let retiring = Replica::new(
+        Registry::new(vec![books(), notes()])
+            .unwrap()
+            .retire("books", "text")
+            .unwrap(),
+    );
+    retiring.install(&mut a).await.unwrap();
+    assert_eq!(
+        retiring.registry().fetch_modes(),
+        [
+            ("books", "cover", Fetch::OnDemand),
+            ("notes", "scan", Fetch::Automatic)
+        ]
+    );
+    assert_eq!(
+        retiring
+            .fetch_of(&mut a, &[hash(1), hash(2), hash(3)])
+            .await
+            .unwrap(),
+        [Some(Fetch::OnDemand), Some(Fetch::OnDemand), None]
+    );
 }

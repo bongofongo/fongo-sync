@@ -41,6 +41,7 @@ use sqlx::{Connection, Row, SqliteConnection};
 
 use crate::credentials::Credentials;
 use crate::error::Error;
+use crate::queue;
 use crate::rpc::{Body, Rpc, json};
 use crate::state::{self, as_i64, seq_of};
 use crate::sync::{Apply, Steps, abandon};
@@ -510,7 +511,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
         retire(rpc, conn, steps, credentials, max, &snap, now, report).await?;
     }
     if claimed && quiet && !snap.unclaimed && snap.cursor > snap.settled_sent {
-        settle(rpc, conn, steps, credentials, max, &snap, report).await?;
+        settle(rpc, conn, steps, credentials, max, &snap, now, report).await?;
     }
     Ok(())
 }
@@ -615,8 +616,9 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     }
 }
 
-/// Claims what rows held back and values kept as the device's own name, and then reports the
-/// snapshot's cursor as settled.
+/// Claims what rows held back and values kept as the device's own name, queueing for upload those
+/// the server answers missing, and then reports the snapshot's cursor as settled.
+#[allow(clippy::too_many_arguments)]
 async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     rpc: &Rpc<'_, T, N>,
     conn: &mut SqliteConnection,
@@ -624,6 +626,7 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     credentials: &Credentials,
     max: usize,
     snap: &Snapshot,
+    now: u64,
     report: &mut FilesReport,
 ) -> Result<(), Error> {
     let library = credentials.library_id();
@@ -639,8 +642,23 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         let Some(body) = refused(claimed, report)? else {
             return Ok(());
         };
-        let _: MissingBlobs = json(&body, "a claim's answer is not the documented JSON")?;
+        let answer: MissingBlobs = json(&body, "a claim's answer is not the documented JSON")?;
         report.claimed += list.len();
+        // A file the server lacks is uploaded if this device holds it.
+        let missing: HashSet<BlobId> = answer.missing.into_iter().collect();
+        let key = credentials.library().file_name_key();
+        let upload: Vec<FileRef> = snap
+            .claim
+            .iter()
+            .filter(|f| missing.contains(&key.blob_id(&f.hash)))
+            .copied()
+            .collect();
+        if !upload.is_empty() {
+            write(conn, steps, async |tx: &mut SqliteConnection| {
+                queue::add(tx, library, &upload, now).await
+            })
+            .await?;
+        }
     }
     // The report asserts that nothing is unsent now: a write, apply or fault on another
     // connection since the snapshot leaves it to the next sync.

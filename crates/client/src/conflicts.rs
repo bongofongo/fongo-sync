@@ -1,0 +1,205 @@
+//! Conflicts a [`crate::sync`] found that no sync has returned yet. Each apply's conflicts are
+//! written in the transaction of that apply, so a sync that fails after its pull, as when its send
+//! fails, keeps them for the next sync that returns `Ok`, which reports them before its own and
+//! then forgets them.
+
+use fongo_sync_protocol::LibraryId;
+use fongo_sync_sqlite::Conflict;
+use fongo_sync_sqlite::core::{Gid, Value};
+use sqlx::{Row, SqliteConnection};
+
+use crate::error::Error;
+use crate::state::corrupt;
+
+/// A value as one tag byte and its bytes: integers and reals as eight big-endian bytes, text as
+/// UTF-8, a reference as its 16-byte id.
+fn encode(value: &Value) -> Vec<u8> {
+    let (tag, bytes): (u8, Vec<u8>) = match value {
+        Value::Null => (0, Vec::new()),
+        Value::Int(n) => (1, n.to_be_bytes().to_vec()),
+        Value::Real(r) => (2, r.to_bits().to_be_bytes().to_vec()),
+        Value::Text(t) => (3, t.as_bytes().to_vec()),
+        Value::Blob(b) => (4, b.clone()),
+        Value::Ref(gid) => (5, gid.0.to_vec()),
+    };
+    let mut out = Vec::with_capacity(1 + bytes.len());
+    out.push(tag);
+    out.extend(bytes);
+    out
+}
+
+fn decode(bytes: &[u8]) -> Result<Value, Error> {
+    let bad = || corrupt("a kept conflict's value does not decode");
+    let (&tag, rest) = bytes.split_first().ok_or_else(bad)?;
+    let eight = || <[u8; 8]>::try_from(rest).map_err(|_| bad());
+    Ok(match tag {
+        0 if rest.is_empty() => Value::Null,
+        1 => Value::Int(i64::from_be_bytes(eight()?)),
+        2 => Value::Real(f64::from_bits(u64::from_be_bytes(eight()?))),
+        3 => Value::Text(String::from_utf8(rest.to_vec()).map_err(|_| bad())?),
+        4 => Value::Blob(rest.to_vec()),
+        5 => Value::Ref(Gid(<[u8; 16]>::try_from(rest).map_err(|_| bad())?)),
+        _ => return Err(bad()),
+    })
+}
+
+/// Keeps what one apply found, after every conflict kept before, in the caller's transaction.
+pub(crate) async fn keep(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    conflicts: &[Conflict],
+) -> Result<(), Error> {
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    let mut batch: Option<i64> = None;
+    for c in conflicts {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO fongo_client_conflicts
+                (library, batch, collection, gid, key, field, base, local, remote, remote_won)
+             VALUES (?1, coalesce(?2, (SELECT coalesce(max(seq), 0) + 1 FROM sqlite_sequence
+                                        WHERE name = 'fongo_client_conflicts'), 1),
+                     ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             RETURNING id",
+        )
+        .bind(&library.0[..])
+        .bind(batch)
+        .bind(&c.collection)
+        .bind(&c.gid.0[..])
+        .bind(c.key.as_deref())
+        .bind(&c.field)
+        .bind(c.base.as_ref().map(encode))
+        .bind(encode(&c.local))
+        .bind(encode(&c.remote))
+        .bind(c.remote_won)
+        .fetch_one(&mut *conn)
+        .await?;
+        batch.get_or_insert(id);
+    }
+    Ok(())
+}
+
+/// Every conflict kept, by the apply that found it, in order, and the last id read.
+pub(crate) async fn pending(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<(Vec<Vec<Conflict>>, Option<i64>), Error> {
+    let rows = sqlx::query(
+        "SELECT batch, collection, gid, key, field, base, local, remote, remote_won, id
+           FROM fongo_client_conflicts WHERE library = ? ORDER BY id",
+    )
+    .bind(&library.0[..])
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out: Vec<Vec<Conflict>> = Vec::new();
+    let mut last = None;
+    let mut through = None;
+    for r in rows {
+        through = Some(r.try_get::<i64, _>(9)?);
+        let batch: i64 = r.try_get(0)?;
+        let gid: Vec<u8> = r.try_get(2)?;
+        let base: Option<Vec<u8>> = r.try_get(5)?;
+        let conflict = Conflict {
+            collection: r.try_get(1)?,
+            gid: Gid(<[u8; 16]>::try_from(gid.as_slice())
+                .map_err(|_| corrupt("a kept conflict's gid is not 16 bytes"))?),
+            key: r.try_get(3)?,
+            field: r.try_get(4)?,
+            base: base.as_deref().map(decode).transpose()?,
+            local: decode(&r.try_get::<Vec<u8>, _>(6)?)?,
+            remote: decode(&r.try_get::<Vec<u8>, _>(7)?)?,
+            remote_won: r.try_get(8)?,
+        };
+        if last != Some(batch) {
+            out.push(Vec::new());
+            last = Some(batch);
+        }
+        if let Some(apply) = out.last_mut() {
+            apply.push(conflict);
+        }
+    }
+    Ok((out, through))
+}
+
+/// Forgets the conflicts kept through the one with id `through`, which a sync has returned; those
+/// kept since have greater ids and stay.
+pub(crate) async fn forget(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    through: i64,
+) -> Result<(), Error> {
+    sqlx::query("DELETE FROM fongo_client_conflicts WHERE library = ? AND id <= ?")
+        .bind(&library.0[..])
+        .bind(through)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_value_comes_back_as_it_was_kept() {
+        for value in [
+            Value::Null,
+            Value::Int(-7),
+            Value::Real(-0.5),
+            Value::Real(f64::INFINITY),
+            Value::Text("Middlemarch".into()),
+            Value::Text(String::new()),
+            Value::Blob(vec![0, 1, 2]),
+            Value::Ref(Gid([9; 16])),
+        ] {
+            assert_eq!(decode(&encode(&value)).unwrap(), value);
+        }
+        for bad in [&[][..], &[0, 1], &[1, 0], &[3, 0xff], &[5, 1], &[6]] {
+            assert!(decode(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_conflict_kept_after_a_forget_outlives_a_stale_forget() {
+        use sqlx::Connection;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut conn = SqliteConnection::connect(":memory:").await.unwrap();
+            sqlx::query(crate::state::CONFLICTS)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let lib = LibraryId([1; 16]);
+            let c = |f: &str| Conflict {
+                collection: "books".into(),
+                gid: Gid([2; 16]),
+                key: None,
+                field: f.into(),
+                base: None,
+                local: Value::Int(1),
+                remote: Value::Int(2),
+                remote_won: true,
+            };
+            keep(&mut conn, lib, &[c("a"), c("b")]).await.unwrap();
+            keep(&mut conn, lib, &[c("c")]).await.unwrap();
+            // Two syncs on this database read the same kept conflicts.
+            let (_, through_x) = pending(&mut conn, lib).await.unwrap();
+            let (_, through_y) = pending(&mut conn, lib).await.unwrap();
+            // X forgets them.
+            forget(&mut conn, lib, through_x.unwrap()).await.unwrap();
+            // A later sync's apply keeps a new conflict.
+            keep(&mut conn, lib, &[c("new")]).await.unwrap();
+            // Y, stalled until now, forgets through what it read.
+            forget(&mut conn, lib, through_y.unwrap()).await.unwrap();
+            let (left, _) = pending(&mut conn, lib).await.unwrap();
+            assert_eq!(
+                left.len(),
+                1,
+                "the conflict kept after X's forget was never reported"
+            );
+        });
+    }
+}

@@ -242,8 +242,8 @@ which a server deletes a file only once no change in the library can refer to it
 documentation states the conditions and limits of that guarantee. It also defines removing a
 device: the server then refuses that device and stops waiting for it, which does not exclude
 anyone who holds the library secret. The storage adapter answers what a device needs of its own
-state to follow these rules (see [Files](#files)); no client or server in this repository
-transfers files yet.
+state to follow these rules (see [Files](#files)); the client uploads files, and does not
+download them yet.
 
 `fongo-sync-client` drives a `Replica` against such a server: `sync` reads what devices appended
 after its cursor, refuses envelopes it cannot trust, waits at one from a signer the device list
@@ -354,6 +354,14 @@ any value held names it, at any size.
   pages can keep it from naming a file referred to throughout, so it serves to show files and
   find candidates, never to decide that one may be retired; that is `refers`, asked while
   nothing is pending.
+- Each file field is fetched either automatically, as soon as a reference to a file arrives
+  (`Collection::file`), or only when the application asks (`Collection::file_fetched` with
+  `Fetch::OnDemand`). `Replica::fetch_of` answers, for each content, `None` where `refers` says
+  nothing refers to it, automatic where some automatic field, or a row held back in one, names
+  it, and on demand otherwise, including data the registry cannot interpret. The mode is this
+  device's behaviour, not merging: it is not recorded with the fields that name files, a later
+  registry may change it, and it changes nothing that is claimed, referred to or retired.
+  `Registry::fetch_modes` lists the modes, so a device can tell that they changed.
 - `Replica::files_to_claim` names the files rows held back and fields kept as this replica's
   own show, which a device claims before it reports that it has settled; `Replica::settling`
   reads them with whether anything is pending from one state, and nothing that writes may run
@@ -378,6 +386,25 @@ any value held names it, at any size.
 
 Values that may be file references are indexed in the kernel's tables, so each of these is a
 few indexed lookups per file and a read of the rows held back, never a scan of the library.
+
+The client uploads files' bytes from a durable queue, filled by the envelopes it seals and by the
+files a claim finds missing. An application using it implements `FileStore` over its own storage
+and:
+
+1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
+   written first waits as not held, and only delays the upload);
+2. calls `upload` after each sync, or on a timer, on a connection of its own.
+
+`file_status` says whether a file waits to upload, with the last refusal: not offered, not
+entitled, over the allowance, library full, too large, or not held. An upload completes only
+once every byte read matches the reference. The server sees a file's keyed name, stored size and
+chunk count, and who sends it when; never its content, true size, content hash or the row that
+names it.
+
+Download is not built yet: the client never fetches a file and never advises that a local copy
+may go. An application must not delete its local copy of a file on the kernel's advice, since no
+such advice exists yet; while this device may be the only holder of a file, deleting its copy
+can lose the file for every device.
 
 ## Structure
 
