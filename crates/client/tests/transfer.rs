@@ -1648,3 +1648,146 @@ async fn may_drop_keeps_a_file_while_ids_wait_to_be_claimed() {
     a.upload(&server).await.unwrap();
     assert_eq!(a.may_drop(&server, &[text]).await, [true]);
 }
+
+/// The download queue as layout 5 made it, before downloads named their partial files.
+const DOWNLOADS_OF_LAYOUT_FIVE: [&str; 2] = [
+    "CREATE TABLE IF NOT EXISTS fongo_client_downloads (
+    library BLOB NOT NULL,
+    hash BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    queued_at INTEGER NOT NULL,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    tries INTEGER NOT NULL DEFAULT 0,
+    refusal INTEGER,
+    added INTEGER NOT NULL DEFAULT 0,
+    chunks_done INTEGER NOT NULL DEFAULT 0,
+    requested INTEGER NOT NULL DEFAULT 0,
+    lease_owner BLOB,
+    lease_until INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (library, hash, size)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS fongo_client_downloads_due
+    ON fongo_client_downloads (library, retry_at, size)",
+];
+
+async fn columns_of_downloads(dev: &mut Dev) -> Vec<String> {
+    sqlx::query_scalar("SELECT name FROM pragma_table_info('fongo_client_downloads') ORDER BY cid")
+        .fetch_all(&mut dev.conn)
+        .await
+        .unwrap()
+}
+
+async fn layout_of(dev: &mut Dev) -> i64 {
+    sqlx::query_scalar("SELECT layout FROM fongo_client_meta")
+        .fetch_one(&mut dev.conn)
+        .await
+        .unwrap()
+}
+
+/// Every row of `table`, as text, in order.
+async fn rows_of(dev: &mut Dev, table: &str) -> Vec<String> {
+    let columns: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+    ))
+    .fetch_all(&mut dev.conn)
+    .await
+    .unwrap();
+    let row = columns
+        .iter()
+        .map(|c| format!("coalesce(quote({c}), 'NULL')"))
+        .collect::<Vec<_>>()
+        .join(" || ',' || ");
+    sqlx::query_scalar(&format!("SELECT {row} FROM {table} ORDER BY 1"))
+        .fetch_all(&mut dev.conn)
+        .await
+        .unwrap()
+}
+
+/// Tables a build of layout 5 wrote, which queued no downloads and kept no partial file's token,
+/// with rows in every table: a failure part-way through the upgrade leaves them as they were, and
+/// then the first download upgrades them in place, keeping every row, walks the state's
+/// references into the queues and downloads what an automatic field names.
+#[tokio::test]
+async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let cover = a.write("Middlemarch", "cover", &bytes(60, 700)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    let own = b.write("Romola", "cover", &bytes(61, 500)).await;
+    b.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let library = b.credentials.library_id();
+    for sql in [
+        "INSERT INTO fongo_client_conflicts
+           (library, batch, collection, gid, key, field, base, local, remote, remote_won)
+         VALUES (?1, 1, 'books', x'01', NULL, 'title', NULL, x'02', x'03', 1)",
+        "INSERT INTO fongo_client_unclaimed (library, id) VALUES (?1, zeroblob(32))",
+        "INSERT INTO fongo_client_appended (library, seq, through, digest)
+         VALUES (?1, 1000, 1000, zeroblob(32))",
+        "INSERT INTO fongo_client_retiring (library, hash, since) VALUES (?1, zeroblob(32), 1)",
+    ] {
+        sqlx::query(sql)
+            .bind(&library.0[..])
+            .execute(&mut b.conn)
+            .await
+            .unwrap();
+    }
+    for sql in [
+        "DROP TABLE fongo_client_downloads",
+        DOWNLOADS_OF_LAYOUT_FIVE[0],
+        DOWNLOADS_OF_LAYOUT_FIVE[1],
+        "UPDATE fongo_client_state SET rescan = 0, fetch_digest = NULL",
+        "UPDATE fongo_client_meta SET layout = 5",
+    ] {
+        sqlx::query(sql).execute(&mut b.conn).await.unwrap();
+    }
+    let kept = [
+        "fongo_client_appended",
+        "fongo_client_passed",
+        "fongo_client_unclaimed",
+        "fongo_client_retiring",
+        "fongo_client_uploads",
+        "fongo_client_conflicts",
+    ];
+    let mut before = Vec::new();
+    for table in kept {
+        let rows = rows_of(&mut b, table).await;
+        assert!(!rows.is_empty(), "{table} has rows");
+        before.push(rows);
+    }
+    let downloads = columns_of_downloads(&mut b).await;
+
+    // A failure part-way through the upgrade leaves layout 5 as it was.
+    sqlx::query(
+        "CREATE TEMP TRIGGER crash BEFORE UPDATE ON fongo_client_state
+         BEGIN SELECT RAISE(ABORT, 'crash'); END",
+    )
+    .execute(&mut b.conn)
+    .await
+    .unwrap();
+    assert!(matches!(b.download(&server).await, Err(Error::Database(_))));
+    sqlx::query("DROP TRIGGER temp.crash")
+        .execute(&mut b.conn)
+        .await
+        .unwrap();
+    assert_eq!(layout_of(&mut b).await, 5);
+    assert_eq!(columns_of_downloads(&mut b).await, downloads);
+    for (table, rows) in kept.iter().zip(&before) {
+        assert_eq!(&rows_of(&mut b, table).await, rows, "{table}");
+    }
+
+    let report = b.download(&server).await.unwrap();
+    assert_eq!(layout_of(&mut b).await, 6);
+    assert_eq!(report.done, 1, "{report:?}");
+    assert_eq!(b.store.get(&cover), Some(bytes(60, 700)));
+    for (table, rows) in kept.iter().zip(&before) {
+        if *table != "fongo_client_uploads" {
+            assert_eq!(&rows_of(&mut b, table).await, rows, "{table}");
+        }
+    }
+    assert_eq!(
+        b.status(&[own]).await,
+        [FileStatus::ToUpload { refused: None }]
+    );
+    assert_eq!(b.upload(&server).await.unwrap().done, 1);
+    assert!(complete(&server, &b, &own));
+}
