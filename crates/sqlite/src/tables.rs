@@ -25,6 +25,11 @@ const QUIET: &str = "WHEN COALESCE((SELECT value FROM fongo_meta WHERE key = 'ap
 const COUNT_WRITE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 1)
      ON CONFLICT (key) DO UPDATE SET value = value + 1";
 
+/// Counts one update as two writes, the first leaving the row's key and the second arriving at
+/// it, which is the same key unless the row moved.
+const COUNT_UPDATE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 2)
+     ON CONFLICT (key) DO UPDATE SET value = value + 2";
+
 /// The number of the write last counted.
 const THIS_WRITE: &str = "(SELECT value FROM fongo_meta WHERE key = 'written')";
 
@@ -179,8 +184,8 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
     }
     let watched: Vec<String> = watched.iter().map(|w| quoted(w)).collect();
     // Each write is counted, and the row it marks takes its number. A row moved to another key
-    // leaves the old key before it arrives at the new one: the old key takes the write's number,
-    // and the new key the next.
+    // leaves the old key before it arrives at the new one: the old key takes the number before
+    // the new key's.
     let touch = format!(
         "INSERT INTO fongo_dirty (collection, key, at, seq) VALUES ('{name}', {new}, {NOW}, {THIS_WRITE})
          ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq;"
@@ -194,13 +199,11 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
                 gone = CASE WHEN gone > 0 THEN 2 ELSE 0 END; END"
         ),
         format!(
-            "CREATE TRIGGER fongo_{name}_au AFTER UPDATE OF {} ON {table} {QUIET} BEGIN {COUNT_WRITE};
+            "CREATE TRIGGER fongo_{name}_au AFTER UPDATE OF {} ON {table} {QUIET} BEGIN {COUNT_UPDATE};
              INSERT INTO fongo_dirty (collection, key, at, gone, seq)
-             SELECT '{name}', {old}, {NOW}, 1, {THIS_WRITE} WHERE {old} <> {new}
+             SELECT '{name}', {old}, {NOW}, 1, {THIS_WRITE} - 1 WHERE {old} <> {new}
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
                 gone = max(gone, 1);
-             INSERT INTO fongo_meta (key, value) SELECT 'written', 1 WHERE {old} <> {new}
-             ON CONFLICT (key) DO UPDATE SET value = value + 1;
              {touch} END",
             watched.join(", ")
         ),

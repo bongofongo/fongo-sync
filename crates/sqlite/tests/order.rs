@@ -383,9 +383,10 @@ async fn an_upgrade_from_layout_five_stopped_anywhere_changes_nothing() {
         let written = "SELECT value FROM fongo_meta WHERE key = 'written'";
         let numbered = peer.int(written).await;
         assert!(numbered >= 1, "{numbered}");
-        peer.run("UPDATE t SET v = 'b' WHERE id = 1").await;
+        peer.run("INSERT INTO t (id, k, v) VALUES (3, 2, 'e')")
+            .await;
         assert_eq!(
-            peer.int("SELECT seq FROM fongo_dirty WHERE key = '[1]'")
+            peer.int("SELECT seq FROM fongo_dirty WHERE key = '[3]'")
                 .await,
             numbered + 1
         );

@@ -58,6 +58,10 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
             old = format!("{}{}", &old[..count], &old[end..]);
         }
         let old = old
+            .replace(
+                ", (SELECT value FROM fongo_meta WHERE key = 'written') - 1",
+                "",
+            )
             .replace(", (SELECT value FROM fongo_meta WHERE key = 'written')", "")
             .replace(", seq = excluded.seq", "")
             .replace(", seq)", ")");

@@ -201,8 +201,8 @@ pub(crate) const LAYOUT: i64 = 6;
 pub(crate) const UPGRADES: &[i64] = &[3, 4, 5];
 
 /// The `fongo_meta` key that counts the writes the capture triggers mark: each one adds one and
-/// stamps the row it marks with the count, in the transaction of the write; one that moves a row
-/// to another key marks the key it left, then adds one again for the key it moved to. Nothing lowers it,
+/// stamps the row it marks with the count, in the transaction of the write; an update adds two,
+/// and where it moves a row to another key, marks the key it left with the first. Nothing lowers it,
 /// so of two marks the later write's has the greater number, whatever the wall clock read.
 pub(crate) const WRITTEN: &str = "written";
 
