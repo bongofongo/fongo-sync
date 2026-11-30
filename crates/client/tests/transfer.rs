@@ -8,16 +8,18 @@ use fongo_sync_client::protocol::api::{
     BlobDigest, BlobInfo, BlobState, CompleteBlob, ErrorBody, ErrorCode, HaveChunk,
 };
 use fongo_sync_client::protocol::{
-    FILE_CHUNK_LEN, FileRef, SEALED_CHUNK_LEN, random_request_nonce, sign_request,
+    BlobId, FILE_CHUNK_LEN, FileRef, SEALED_CHUNK_LEN, random_request_nonce, sign_request,
 };
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
-    Credentials, Error, FileRefusal, FileStatus, Method, Request, SyncReport, Transport,
-    create_library, file_status, join_library, sync,
+    Credentials, Error, FileRefusal, FileStatus, FileStore, Method, Request, StoreError,
+    SyncReport, TransferReport, Transport, create_library, file_status, join_library, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
+use std::sync::{Arc, Mutex as StdMutex};
 use support::blobs::DAY;
+use support::store::MemStore;
 use support::{Server, now, sealed};
 
 const SCHEMA: &str =
@@ -38,12 +40,18 @@ struct Dev {
     conn: SqliteConnection,
     replica: Replica,
     credentials: Credentials,
+    store: MemStore,
 }
 
 impl Dev {
     async fn new(credentials: Credentials) -> Dev {
+        Dev::at(":memory:", credentials).await
+    }
+
+    async fn at(path: &str, credentials: Credentials) -> Dev {
         let mut conn = SqliteConnectOptions::new()
-            .filename(":memory:")
+            .filename(path)
+            .create_if_missing(true)
             .foreign_keys(true)
             .connect()
             .await
@@ -55,6 +63,7 @@ impl Dev {
             conn,
             replica,
             credentials,
+            store: MemStore::new(),
         }
     }
 
@@ -64,7 +73,7 @@ impl Dev {
             &self.replica,
             server,
             &self.credentials,
-            now,
+            || server.time(),
         )
         .await
     }
@@ -77,6 +86,26 @@ impl Dev {
             .execute(&mut self.conn)
             .await
             .unwrap();
+    }
+
+    async fn upload(&mut self, server: &Server) -> Result<TransferReport, Error> {
+        upload(
+            &mut self.conn,
+            &self.replica,
+            server,
+            &self.credentials,
+            &self.store,
+            || server.time(),
+            100,
+        )
+        .await
+    }
+
+    /// Puts `bytes` in the store and writes a book naming them in `field`.
+    async fn write(&mut self, title: &str, field: &str, bytes: &[u8]) -> FileRef {
+        let file = self.store.put(bytes);
+        self.book(title, field, file).await;
+        file
     }
 
     async fn status(&mut self, files: &[FileRef]) -> Vec<FileStatus> {
@@ -348,4 +377,653 @@ async fn the_servers_blob_routes_answer_at_their_edges_as_the_protocol_says() {
     )
     .await;
     assert_eq!(got, Err(ErrorCode::BlobNotFound));
+}
+
+fn id_of(dev: &Dev, file: &FileRef) -> BlobId {
+    dev.credentials
+        .library()
+        .file_name_key()
+        .blob_id(&file.hash)
+}
+
+/// The blob `file` is stored as when sealed honestly.
+fn honest(dev: &Dev, bytes: &[u8]) -> support::blobs::Blob {
+    sealed(dev.credentials.library(), FileRef::of(bytes), bytes, 0).1
+}
+
+fn complete(server: &Server, dev: &Dev, file: &FileRef) -> bool {
+    server
+        .files(dev.credentials.library_id())
+        .is_complete(&id_of(dev, file))
+}
+
+fn uploaded(report: &TransferReport) -> (usize, usize, Option<FileRefusal>) {
+    (report.done, report.parked, report.stopped)
+}
+
+async fn blob_server() -> (Server, [Dev; 2]) {
+    let server = Server::new();
+    server.set_blobs(true);
+    let devs = pair(&server).await;
+    (server, devs)
+}
+
+/// A file of one chunk goes up in one request; one of three, chunk by chunk; each ends complete,
+/// stored exactly as an honest sealing gives it, and leaves the queue.
+#[tokio::test]
+async fn files_of_one_and_of_three_chunks_are_uploaded_and_leave_the_queue() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let small = bytes(1, 1000);
+    let large = bytes(2, 2 * FILE_CHUNK_LEN + 10);
+    let (s, l) = (
+        a.write("Middlemarch", "cover", &small).await,
+        a.write("Romola", "text", &large).await,
+    );
+    a.sync(&server).await.unwrap();
+    let before = server.with(|s| s.requests.len());
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (2, 0, None), "{report:?}");
+    assert_eq!(report.waiting, 0);
+    let requests = server.with(|s| s.requests[before..].to_vec());
+    let posts = |suffix: &str| {
+        requests
+            .iter()
+            .filter(|(m, t)| *m == Method::Post && t.ends_with(suffix))
+            .count()
+    };
+    assert_eq!((posts("/whole"), posts("/complete")), (1, 1));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(m, t)| *m == Method::Post && t.contains("/chunks/"))
+            .count(),
+        3
+    );
+    let library = a.credentials.library_id();
+    for (file, bytes) in [(s, &small), (l, &large)] {
+        assert!(complete(&server, &a, &file));
+        let stored = server.blob(library, id_of(&a, &file)).unwrap();
+        assert_eq!(stored.chunks, honest(&a, bytes).chunks);
+    }
+    assert_eq!(a.status(&[s, l]).await, [FileStatus::Idle; 2]);
+    // Nothing is due, so a second run sends nothing.
+    let before = server.with(|s| s.requests.len());
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (0, 0, None));
+    assert_eq!(
+        server.with(|s| s.requests.len()) - before,
+        1,
+        "capabilities only"
+    );
+}
+
+/// A file the server already holds complete is done after one query, without a begin.
+#[tokio::test]
+async fn a_file_the_server_holds_is_done_without_sending_it() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let small = bytes(3, 500);
+    let file = a.write("Middlemarch", "cover", &small).await;
+    server.complete_with(a.credentials.library_id(), a.credentials.library(), &small);
+    a.sync(&server).await.unwrap();
+    let before = server.with(|s| s.requests.len());
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
+    let sent: Vec<String> =
+        server.with(|s| s.requests[before..].iter().map(|r| r.1.clone()).collect());
+    assert!(
+        sent.iter().all(|t| !t.contains(&id_of(&a, &file).to_hex())),
+        "{sent:?}"
+    );
+}
+
+/// A reference written before its bytes are in the store parks as not held; once the bytes
+/// arrive, a later run uploads it. One this device sent and no longer names still waits, since
+/// another device may name it.
+#[tokio::test]
+async fn a_file_not_yet_in_the_store_waits_even_once_nothing_here_names_it() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let late = bytes(4, 300);
+    let file = FileRef::of(&late);
+    a.book("Middlemarch", "cover", file).await;
+    a.sync(&server).await.unwrap();
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (0, 1, None));
+    assert_eq!(
+        a.status(&[file]).await,
+        [FileStatus::ToUpload {
+            refused: Some(FileRefusal::NotHeld)
+        }]
+    );
+    a.store.put(&late);
+    assert_eq!(
+        uploaded(&a.upload(&server).await.unwrap()),
+        (0, 0, None),
+        "not due yet"
+    );
+    server.advance(3_600);
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
+    assert!(complete(&server, &a, &file));
+
+    let gone = FileRef::of(&bytes(5, 300));
+    a.book("Romola", "cover", gone).await;
+    a.sync(&server).await.unwrap();
+    sqlx::query("UPDATE books SET cover = NULL WHERE title = 'Romola'")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (0, 1, None));
+    assert_eq!(
+        a.status(&[gone]).await,
+        [FileStatus::ToUpload {
+            refused: Some(FileRefusal::NotHeld)
+        }]
+    );
+    assert!(!complete(&server, &a, &gone));
+}
+
+/// Bytes in the store that are not what the reference names are never completed, whether of one
+/// chunk or of several, and the file waits as not held; the device holding the right bytes
+/// completes it.
+#[tokio::test]
+async fn bytes_that_are_not_the_referenced_file_are_never_completed() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    for len in [700, FILE_CHUNK_LEN + 700] {
+        let right = bytes(6, len);
+        let file = FileRef::of(&right);
+        let mut wrong = right.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        a.store.with(|s| s.held.insert(file, wrong));
+        a.book("Middlemarch", "cover", file).await;
+        a.sync(&server).await.unwrap();
+        let report = a.upload(&server).await.unwrap();
+        assert_eq!(uploaded(&report), (0, 1, None), "{len}");
+        assert!(!complete(&server, &a, &file));
+        let posted = server.count(
+            Method::Post,
+            &format!(
+                "/v1/libraries/{}/blobs/{}/complete",
+                a.credentials.library_id().to_hex(),
+                id_of(&a, &file).to_hex()
+            ),
+        );
+        assert_eq!(posted, 0);
+        // The other device holds the file and completes it.
+        b.store.put(&right);
+        b.sync(&server).await.unwrap();
+        let library = b.credentials.library_id();
+        sqlx::query(
+            "INSERT INTO fongo_client_uploads (library, hash, size, queued_at) VALUES (?, ?, ?, 0)",
+        )
+        .bind(&library.0[..])
+        .bind(&file.hash.0[..])
+        .bind(file.size as i64)
+        .execute(&mut b.conn)
+        .await
+        .unwrap();
+        b.upload(&server).await.unwrap();
+        assert!(complete(&server, &a, &file), "{len}");
+        assert_eq!(
+            server
+                .blob(a.credentials.library_id(), id_of(&a, &file))
+                .unwrap()
+                .chunks,
+            honest(&a, &right).chunks
+        );
+    }
+}
+
+/// A server whose `have` names chunks it does not hold gets one mismatch at `complete`; the
+/// uploader begins again sending every chunk, and completes. One that keeps lying is set aside,
+/// and every digest sent is the honest one.
+#[tokio::test]
+async fn a_server_lying_about_what_it_holds_gets_every_chunk_and_the_honest_digest() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let large = bytes(7, FILE_CHUNK_LEN + 99);
+    let honest_chunks = honest(&a, &large).chunks;
+    let claim = HaveChunk::of(0, &honest_chunks[&0]);
+    server.lie_have(move |_, state| {
+        if state.have.is_empty() {
+            state.have.push(claim);
+        }
+    });
+    let file = a.write("Middlemarch", "text", &large).await;
+    a.sync(&server).await.unwrap();
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (1, 0, None), "{report:?}");
+    let stored = server
+        .blob(a.credentials.library_id(), id_of(&a, &file))
+        .unwrap();
+    assert_eq!(stored.chunks, honest_chunks);
+
+    // Always lying, about a chunk it holds wrongly: set aside after two attempts.
+    let other = bytes(8, FILE_CHUNK_LEN + 99);
+    let other_chunks = honest(&a, &other).chunks;
+    let claim = HaveChunk::of(0, &other_chunks[&0]);
+    server.store_wrong(|_, n, bytes| {
+        if n == 0 {
+            bytes[0] ^= 1;
+        }
+    });
+    server.lie_have(move |_, state| {
+        state.have.retain(|h| h.n != 0);
+        state.have.push(claim);
+    });
+    let file = a.write("Romola", "text", &other).await;
+    a.sync(&server).await.unwrap();
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (0, 1, None), "{report:?}");
+    assert!(!complete(&server, &a, &file));
+    assert_eq!(
+        a.status(&[file]).await,
+        [FileStatus::ToUpload { refused: None }]
+    );
+}
+
+/// Refusals for the whole library stop the run with the refusal noted, and rows still sync; a
+/// file too large for the server waits a day.
+#[tokio::test]
+async fn refusals_for_the_library_stop_uploads_and_rows_still_sync() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let file = a.write("Middlemarch", "cover", &bytes(9, 100)).await;
+    a.sync(&server).await.unwrap();
+    for (set, refusal) in [
+        (0, FileRefusal::NotEntitled),
+        (1, FileRefusal::OverAllowance),
+        (2, FileRefusal::LibraryFull),
+    ] {
+        server.with(|s| match set {
+            0 => s.entitled = false,
+            1 => s.allowance = Some(0),
+            _ => {
+                s.max_records = Some(0);
+                for library in s.libraries.values_mut() {
+                    library.files.claims.clear();
+                }
+            }
+        });
+        let report = a.upload(&server).await.unwrap();
+        assert_eq!(report.stopped, Some(refusal));
+        assert_eq!(
+            a.status(&[file]).await,
+            [FileStatus::ToUpload {
+                refused: Some(refusal)
+            }]
+        );
+        server.with(|s| {
+            s.entitled = true;
+            s.allowance = None;
+            s.max_records = None;
+        });
+    }
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.status(&[file]).await, [FileStatus::Idle]);
+    server.with(|s| s.caps.max_blob_bytes = Some(10));
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (0, 1, None));
+    assert_eq!(
+        a.status(&[file]).await,
+        [FileStatus::ToUpload {
+            refused: Some(FileRefusal::TooLarge)
+        }]
+    );
+    server.with(|s| s.caps.max_blob_bytes = None);
+    server.advance(86_400);
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
+}
+
+/// A file uploaded that nothing refers to becomes a candidate to retire, so it is retired.
+#[tokio::test]
+async fn an_upload_nothing_refers_to_becomes_a_candidate_to_retire() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let file = a.write("Middlemarch", "cover", &bytes(10, 100)).await;
+    a.sync(&server).await.unwrap();
+    sqlx::query("UPDATE books SET cover = NULL")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    sqlx::query("DELETE FROM fongo_client_retiring")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
+    let kept: Vec<Vec<u8>> = sqlx::query_scalar("SELECT hash FROM fongo_client_retiring")
+        .fetch_all(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(kept, [file.hash.0.to_vec()]);
+}
+
+/// An upload left part-way, with one chunk stored rightly and one wrongly, is resumed: the chunk
+/// whose stored hash is that of the chunk sealed here is skipped, the other sent again, and one
+/// `complete` finishes it.
+#[tokio::test]
+async fn a_resumed_upload_skips_exactly_the_chunks_the_server_holds_byte_for_byte() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let large = bytes(11, FILE_CHUNK_LEN + 300);
+    let blob = honest(&a, &large);
+    let file = FileRef::of(&large);
+    let id = id_of(&a, &file).to_hex();
+    let post = |rest: String, body: Vec<u8>| raw(&server, &a, Method::Post, rest, body);
+    post(format!("blobs/{id}"), info(blob.info)).await.unwrap();
+    let mut wrong = blob.chunks[&0].clone();
+    wrong[9] ^= 1;
+    post(format!("blobs/{id}/chunks/0"), wrong).await.unwrap();
+    post(format!("blobs/{id}/chunks/1"), blob.chunks[&1].clone())
+        .await
+        .unwrap();
+    a.write("Middlemarch", "text", &large).await;
+    a.sync(&server).await.unwrap();
+    let before = server.with(|s| s.requests.len());
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (1, 0, None));
+    let sent: Vec<String> = server.with(|s| {
+        s.requests[before..]
+            .iter()
+            .filter(|(m, _)| *m == Method::Post)
+            .map(|(_, t)| t.rsplit(&id).next().unwrap().to_string())
+            .filter(|t| !t.contains("/query"))
+            .collect()
+    });
+    assert_eq!(sent, ["", "/chunks/0", "/complete"]);
+    assert_eq!(report.bytes, blob.chunks[&0].len() as u64);
+    let library = a.credentials.library_id();
+    assert_eq!(
+        server.blob(library, id_of(&a, &file)).unwrap().chunks,
+        blob.chunks
+    );
+}
+
+/// How a cut lands.
+#[derive(Debug, Clone, Copy)]
+enum Cut {
+    /// The request never reaches the server.
+    Fail,
+    /// The server handles it and the answer is lost.
+    Lose,
+    /// It never gets an answer, handled or not, and the run is dropped.
+    Hang(bool),
+    /// The store's n-th operation fails.
+    Store,
+}
+
+const CUTS: [Cut; 5] = [
+    Cut::Fail,
+    Cut::Lose,
+    Cut::Hang(false),
+    Cut::Hang(true),
+    Cut::Store,
+];
+
+/// Runs `op` with `cut` at its `n`-th request or store operation; whether the cut was reached.
+async fn cut_at<F: std::future::Future>(
+    server: &Server,
+    store: &MemStore,
+    cut: Cut,
+    n: usize,
+    op: F,
+) -> bool {
+    match cut {
+        Cut::Fail => server.fail_at(n),
+        Cut::Lose => server.lose_at(n),
+        Cut::Hang(handled) => server.hang_at(n, handled),
+        Cut::Store => store.fail_at(Some(n)),
+    }
+    let reached = tokio::select! {
+        _ = op => match cut {
+            Cut::Store => store.with(|s| s.ops >= s.fail_at.unwrap_or(0)),
+            _ => server.with(|s| s.counted >= n),
+        },
+        () = server.hung() => true,
+    };
+    server.behave();
+    store.fail_at(None);
+    reached
+}
+
+/// Chunks of `file` posted, by index.
+fn chunk_posts(
+    server: &Server,
+    dev: &Dev,
+    file: &FileRef,
+) -> std::collections::BTreeMap<String, usize> {
+    let id = id_of(dev, file).to_hex();
+    let mut out = std::collections::BTreeMap::new();
+    server.with(|s| {
+        for (m, t) in &s.requests {
+            if *m == Method::Post && t.contains(&id) && t.contains("/chunks/") {
+                *out.entry(t.rsplit('/').next().unwrap().to_string())
+                    .or_default() += 1;
+            }
+        }
+    });
+    out
+}
+
+/// An upload cut at every request and every store operation, by a failure, a lost answer or a
+/// dropped run, finishes on the next runs with the honest blob, sending no chunk more than
+/// twice.
+#[tokio::test]
+async fn an_upload_cut_anywhere_finishes_with_the_honest_blob() {
+    for len in [700, 2 * FILE_CHUNK_LEN + 3] {
+        for cut in CUTS {
+            for n in 1.. {
+                let (server, [mut a, _b]) = blob_server().await;
+                let data = bytes(50, len);
+                let file = a.write("Middlemarch", "text", &data).await;
+                a.sync(&server).await.unwrap();
+                let store = a.store.clone();
+                if !cut_at(&server, &store, cut, n, a.upload(&server)).await {
+                    break;
+                }
+                for _ in 0..4 {
+                    server.advance(86_400);
+                    a.upload(&server).await.unwrap();
+                }
+                assert!(complete(&server, &a, &file), "{len} {cut:?} {n}");
+                let library = a.credentials.library_id();
+                let stored = server.blob(library, id_of(&a, &file)).unwrap();
+                assert_eq!(stored.chunks, honest(&a, &data).chunks, "{cut:?} {n}");
+                let posts = chunk_posts(&server, &a, &file);
+                assert!(posts.values().all(|&p| p <= 2), "{cut:?} {n} {posts:?}");
+                assert!(!matches!(
+                    a.status(&[file]).await[0],
+                    FileStatus::ToUpload { .. }
+                ));
+            }
+        }
+    }
+}
+
+/// A reference written before its bytes reach the store, sent, then replaced on the writer before
+/// the bytes arrive, while another device keeps it: the bytes are still uploaded once they arrive.
+#[tokio::test]
+async fn bytes_that_arrive_after_their_reference_was_replaced_are_still_uploaded() {
+    let (server, [mut a, mut b]) = {
+        let server = Server::new();
+        server.set_blobs(true);
+        let devs = pair(&server).await;
+        (server, devs)
+    };
+    let body = bytes(91, 700);
+    let cover = FileRef::of(&body);
+    a.book("Middlemarch", "cover", cover).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    sqlx::query("UPDATE books SET cover = NULL WHERE title = 'Middlemarch'")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    // b keeps the reference in a row of its own.
+    b.book("Romola", "cover", cover).await;
+    b.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    a.store.put(&body);
+    a.upload(&server).await.unwrap();
+    for _ in 0..3 {
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        server.advance(2 * DAY);
+    }
+    let on_server = complete(&server, &a, &cover);
+    let refers = b.replica.refers(&mut b.conn, &[cover.hash]).await.unwrap();
+    assert_eq!(refers, [true], "b still names the file");
+    assert!(
+        on_server,
+        "a holds the bytes b's state names, and never uploads them"
+    );
+}
+
+/// A file another run holds is left alone, neither sent nor set aside, until that run's hold
+/// runs out; then it is uploaded.
+#[tokio::test]
+async fn a_file_another_run_holds_is_left_to_it_until_its_hold_runs_out() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let file = a.write("Middlemarch", "cover", &bytes(12, 400)).await;
+    a.sync(&server).await.unwrap();
+    sqlx::query("UPDATE fongo_client_uploads SET lease_owner = ?, lease_until = ?")
+        .bind(&[9u8; 16][..])
+        .bind((server.time() + 600) as i64)
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (0, 0, None), "{report:?}");
+    assert!(!complete(&server, &a, &file));
+    assert_eq!(
+        a.status(&[file]).await,
+        [FileStatus::ToUpload { refused: None }]
+    );
+    server.advance(600);
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
+    assert!(complete(&server, &a, &file));
+}
+
+/// A store failure on one file sets that file aside and the run goes on with the next.
+#[tokio::test]
+async fn a_store_failure_on_one_file_parks_it_and_the_run_goes_on() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let first = a.write("Middlemarch", "cover", &bytes(13, 400)).await;
+    let second = a.write("Romola", "cover", &bytes(14, 400)).await;
+    a.sync(&server).await.unwrap();
+    a.store.fail_at(Some(1));
+    let report = a.upload(&server).await.unwrap();
+    a.store.fail_at(None);
+    assert_eq!(uploaded(&report), (1, 1, None), "{report:?}");
+    let done = [first, second].map(|f| complete(&server, &a, &f));
+    assert_eq!(done.iter().filter(|d| **d).count(), 1, "{done:?}");
+    server.advance(3_600);
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
+    assert!(complete(&server, &a, &first) && complete(&server, &a, &second));
+}
+
+struct FlakyReader {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl fongo_sync_client::FileReader for FlakyReader {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, StoreError> {
+        let n = buf.len().min(self.bytes.len() - self.at);
+        buf[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// A store whose every open gives one of several versions of the file.
+#[derive(Clone)]
+struct Flaky {
+    versions: Arc<Vec<Vec<u8>>>,
+    pick: Arc<StdMutex<u64>>,
+}
+
+impl FileStore for Flaky {
+    type Reader = FlakyReader;
+    async fn open(&self, file: &FileRef) -> Result<Option<FlakyReader>, StoreError> {
+        let mut p = self.pick.lock().unwrap();
+        *p ^= *p << 13;
+        *p ^= *p >> 7;
+        *p ^= *p << 17;
+        let v = &self.versions[(*p % self.versions.len() as u64) as usize];
+        let _ = file;
+        Ok(Some(FlakyReader {
+            bytes: v.clone(),
+            at: 0,
+        }))
+    }
+}
+
+/// Uploads from a store that gives other bytes on some opens (a chunk changed, the tail
+/// changed, cut short, extended), with lost answers and a lying `have`: a blob is completed only
+/// with the honest chunks.
+#[tokio::test]
+async fn an_upload_from_a_changing_store_completes_only_the_honest_blob() {
+    let (server, [mut a, _b]) = {
+        let server = Server::new();
+        server.set_blobs(true);
+        let devs = pair(&server).await;
+        (server, devs)
+    };
+    let good = bytes(81, 2 * FILE_CHUNK_LEN + 900);
+    let cover = a.write("Middlemarch", "cover", &good).await;
+    let honest_chunks = sealed(a.credentials.library(), cover, &good, 0).1.chunks;
+    let mut v1 = good.clone();
+    v1[5] ^= 1;
+    let mut v2 = good.clone();
+    v2[FILE_CHUNK_LEN + 5] ^= 1;
+    let mut v3 = good.clone();
+    let last = v3.len() - 1;
+    v3[last] ^= 1;
+    let v4 = good[..good.len() - 1].to_vec();
+    let mut v5 = good.clone();
+    v5.push(7);
+    a.sync(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    let id = id_of(&a, &cover);
+    for round in 0..30u64 {
+        let store = Flaky {
+            versions: Arc::new(vec![
+                good.clone(),
+                v1.clone(),
+                v2.clone(),
+                v3.clone(),
+                v4.clone(),
+                v5.clone(),
+            ]),
+            pick: Arc::new(StdMutex::new(round * 7919 + 1)),
+        };
+        if round % 3 == 0 {
+            server.lose_at(2 + (round % 5) as usize);
+        }
+        if round % 4 == 1 {
+            server.lie_have(|_, state| {
+                for h in state.have.iter_mut() {
+                    h.n = (h.n + 1) % 3;
+                }
+            });
+        }
+        let r = upload(
+            &mut a.conn,
+            &a.replica,
+            &server,
+            &a.credentials,
+            &store,
+            || server.time(),
+            10,
+        )
+        .await;
+        server.behave();
+        if complete(&server, &a, &cover) {
+            let stored = server.blob(library, id).unwrap().chunks;
+            assert_eq!(
+                stored, honest_chunks,
+                "round {round}: completed with other chunks ({r:?})"
+            );
+            return;
+        }
+        server.advance(2 * DAY);
+    }
+    panic!("never completed");
 }

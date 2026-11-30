@@ -64,7 +64,7 @@ pub struct State {
     lose_if: Option<Lose>,
     /// Fails each request it returns true for before it reaches the server.
     fail_if: Option<Lose>,
-    counted: usize,
+    pub counted: usize,
     /// The n-th request from when it was set never reaches the server.
     fail_at: Option<usize>,
     /// The n-th request from when it was set is handled, but its response is lost.

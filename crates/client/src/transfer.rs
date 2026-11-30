@@ -1,0 +1,576 @@
+//! Moving files' bytes: uploads of what this device holds and the server lacks, from their durable
+//! queue.
+//!
+//! No transaction spans a request: every row is read, and every change to the queue is made, in a
+//! short transaction of its own on the caller's connection. A crash, a lost answer or a dropped
+//! future at any point leaves the row queued, and a later run takes it up again once the dropped
+//! run's hold on it has run out. Uploads never write the replica, and never change what is
+//! claimed, settled or skipped; the one record of theirs that bears on deleting a file is a
+//! candidate to retire, which the settle phase judges again from one read of the state.
+
+use std::collections::{BTreeMap, HashSet};
+
+use fongo_sync_protocol::api::{
+    BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities, CompleteBlob, CompleteBlobs, ErrorCode,
+    HaveChunk, Route,
+};
+use fongo_sync_protocol::{BlobId, FileRef, FileSealer, LibraryId, random_request_nonce};
+use fongo_sync_sqlite::Replica;
+use sqlx::{Connection, SqliteConnection};
+
+use crate::credentials::Credentials;
+use crate::error::Error;
+use crate::files::{self, id_limit};
+use crate::queue::{self, FileRefusal, Queued};
+use crate::rpc::{Body, Rpc, json};
+use crate::state;
+use crate::store::{FileReader, FileStore};
+use crate::transport::{Method, Transport};
+
+/// Seconds in a day: the longest wait of a parked upload, and the wait of one too large.
+const DAY: u64 = 86_400;
+/// Bytes read from the store at a time.
+const READ_LEN: usize = 1 << 16;
+
+/// What one [`upload`] run did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TransferReport {
+    /// The server offered files ([`Capabilities::blobs`]); when it did not, nothing was sent and
+    /// the queues are as they were.
+    pub offered: bool,
+    /// Files uploaded or found complete on the server.
+    pub done: usize,
+    /// Stored bytes sent, chunks' nonces and tags included.
+    pub bytes: u64,
+    /// Files set aside with a refusal of their own, to try again later.
+    pub parked: usize,
+    /// A refusal for the whole library that ended the run: [`FileRefusal::NotEntitled`],
+    /// [`FileRefusal::OverAllowance`] or [`FileRefusal::LibraryFull`].
+    pub stopped: Option<FileRefusal>,
+    /// Rows due at the end of the run.
+    pub waiting: usize,
+}
+
+/// What became of one file.
+enum Outcome {
+    Done,
+    /// Set aside until the given time, with the refusal to show, if any.
+    Park(Option<FileRefusal>, u64),
+    /// A refusal for the whole library.
+    Stop(FileRefusal),
+    /// Another run holds the file now: left to it, nothing written.
+    Elsewhere,
+}
+
+/// Whether a failure is the file's own, to set it aside and go on with the next: the store
+/// failed on it, or the server answered it in a way this build does not expect. A transport
+/// failure, a clock too far off, a removed device or a database failure ends the run.
+fn file_failure(error: &Error) -> bool {
+    match error {
+        Error::Store(_) | Error::MalformedResponse(_) => true,
+        Error::Server { code, .. } => *code != ErrorCode::DeviceRemoved,
+        _ => false,
+    }
+}
+
+/// A request's answer: its body, or the code the server refused it with. Any other failure is
+/// the run's.
+type Answer = Result<Vec<u8>, ErrorCode>;
+
+fn answer(result: Result<Vec<u8>, Error>) -> Result<Answer, Error> {
+    match result {
+        Ok(body) => Ok(Ok(body)),
+        Err(Error::Server { code, .. }) if code != ErrorCode::DeviceRemoved => Ok(Err(code)),
+        Err(error) => Err(error),
+    }
+}
+
+/// The refusal for the whole library that `code` is, if it is one.
+fn library_refusal(code: ErrorCode) -> Option<FileRefusal> {
+    match code {
+        ErrorCode::NotEntitled => Some(FileRefusal::NotEntitled),
+        ErrorCode::QuotaExceeded => Some(FileRefusal::OverAllowance),
+        ErrorCode::LibraryFull => Some(FileRefusal::LibraryFull),
+        _ => None,
+    }
+}
+
+fn refused(code: ErrorCode) -> Error {
+    Error::Server {
+        status: code.status(),
+        code,
+    }
+}
+
+pub(crate) fn store_error(error: crate::store::StoreError) -> Error {
+    Error::Store(error)
+}
+
+/// Runs `f` in a transaction of its own.
+pub(crate) async fn write<F, R>(conn: &mut SqliteConnection, f: F) -> Result<R, Error>
+where
+    F: AsyncFnOnce(&mut SqliteConnection) -> Result<R, Error>,
+{
+    let mut tx = conn.begin().await?;
+    let out = f(&mut tx).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// What a run needs of its caller.
+pub(crate) struct Run<'a, T, N> {
+    pub(crate) rpc: Rpc<'a, T, N>,
+    pub(crate) replica: &'a Replica,
+    pub(crate) credentials: &'a Credentials,
+    pub(crate) library: LibraryId,
+    pub(crate) caps: Capabilities,
+    /// This run's mark on the rows it works on.
+    pub(crate) token: [u8; 16],
+}
+
+impl<T: Transport, N: Fn() -> u64 + Sync> Run<'_, T, N> {
+    pub(crate) fn now(&self) -> u64 {
+        (self.rpc.now)()
+    }
+
+    async fn post(&self, route: Route, body: Body) -> Result<Answer, Error> {
+        answer(
+            self.rpc
+                .call(
+                    Method::Post,
+                    route.path(),
+                    body,
+                    Some(self.credentials.device()),
+                )
+                .await,
+        )
+    }
+
+    fn id(&self, file: &FileRef) -> BlobId {
+        self.credentials
+            .library()
+            .file_name_key()
+            .blob_id(&file.hash)
+    }
+
+    /// The ids of `ids` the server holds complete, asked in lists it takes.
+    pub(crate) async fn complete(&self, ids: &[BlobId]) -> Result<HashSet<BlobId>, Error> {
+        let mut out = HashSet::new();
+        for list in ids.chunks(id_limit(&self.caps)) {
+            let body = serde_json::to_vec(&BlobIds { ids: list.to_vec() })
+                .map_err(|_| Error::MalformedResponse("unserialisable"))?;
+            let body = match self
+                .post(Route::BlobsQuery(self.library), Body::Json(body))
+                .await?
+            {
+                Ok(body) => body,
+                Err(code) => return Err(refused(code)),
+            };
+            let complete: CompleteBlobs =
+                json(&body, "a query's answer is not the documented JSON")?;
+            out.extend(complete.complete);
+        }
+        Ok(out)
+    }
+
+    /// When a file parked with `tries` tries before this one may be tried again, waiting at most
+    /// `cap` seconds.
+    pub(crate) fn backoff(&self, tries: i64, cap: u64) -> u64 {
+        self.now() + queue::backoff(tries + 1, cap)
+    }
+
+    /// How long a blob begun with another shape may keep its record.
+    fn incomplete_wait(&self) -> u64 {
+        self.caps
+            .blob_incomplete_days
+            .map_or(DAY, |d| u64::from(d) * DAY)
+    }
+}
+
+/// Reads the capabilities, prepares the client's tables and says whether files are offered.
+pub(crate) async fn begin<'a, T: Transport, N: Fn() -> u64 + Sync>(
+    conn: &mut SqliteConnection,
+    replica: &'a Replica,
+    transport: &'a T,
+    credentials: &'a Credentials,
+    now: &'a N,
+) -> Result<Run<'a, T, N>, Error> {
+    let library = credentials.library_id();
+    write(conn, async |tx: &mut SqliteConnection| {
+        state::ensure(tx, library).await
+    })
+    .await?;
+    let rpc = Rpc { transport, now };
+    let caps = rpc.capabilities().await?;
+    let token = random_request_nonce().map_err(|_| Error::Randomness)?;
+    Ok(Run {
+        rpc,
+        replica,
+        credentials,
+        library,
+        caps,
+        token,
+    })
+}
+
+/// Uploads, from `store`, up to `max_files` of the files due in the upload queue, oldest first:
+/// each in one request when it is one chunk, else by beginning an upload, sending each chunk the
+/// server does not already hold as this device seals it, and completing it. A file the server
+/// already holds complete is done without sending it; one this device's store does not hold, or
+/// whose bytes are not what its reference names, is set aside as [`FileRefusal::NotHeld`] and
+/// tried again, after a backoff that grows to a day, until the server holds it complete, whatever
+/// this device's state names now, since a reference it sent may be named elsewhere and the bytes
+/// may still arrive. A reference copied from elsewhere that this device never holds therefore
+/// stays queued, at the cost of one store lookup a day. An upload is completed only once every
+/// byte read has been checked against the reference.
+///
+/// A completed file that nothing refers to is kept as a candidate to retire, so that a file that
+/// never entered any state is deleted too.
+///
+/// One run at a time works on a file, across connections and processes: a run that finds another
+/// holding it leaves it alone. A store failure, or an answer this build does not expect, about
+/// one file sets that file aside with the same backoff, and the run goes on with the next. It
+/// stops at a refusal for the whole library ([`TransferReport::stopped`]), and fails, leaving the
+/// queue as it was, on a transport error, [`Error::ClockSkew`], a removed device or a database
+/// error. `now` gives the current unix time in seconds.
+///
+/// Run it on a connection of its own, beside [`crate::sync`]; a run dropped at any point is
+/// taken up again by a later one, once its hold on the file it was sending has run out.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload<T: Transport, S: FileStore>(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    transport: &T,
+    credentials: &Credentials,
+    store: &S,
+    now: impl Fn() -> u64 + Sync,
+    max_files: usize,
+) -> Result<TransferReport, Error> {
+    let run = begin(conn, replica, transport, credentials, &now).await?;
+    let mut report = TransferReport {
+        offered: run.caps.blobs,
+        ..TransferReport::default()
+    };
+    if !run.caps.blobs {
+        return Ok(report);
+    }
+    let library = run.library;
+    let rows = queue::due(conn, library, run.now(), max_files).await?;
+    let ids: Vec<BlobId> = rows.iter().map(|r| run.id(&r.file)).collect();
+    let complete = run.complete(&ids).await?;
+    let token = &run.token;
+    for (row, id) in rows.iter().zip(&ids) {
+        if !queue::lease(conn, library, &row.file, token, run.now()).await? {
+            continue;
+        }
+        let outcome = if complete.contains(id) {
+            Outcome::Done
+        } else {
+            match upload_one(&run, conn, store, row, &mut report).await {
+                Ok(outcome) => outcome,
+                Err(error) if file_failure(&error) => {
+                    Outcome::Park(None, run.backoff(row.tries, DAY))
+                }
+                Err(error) => {
+                    // A run that ends lets the file go at once; one dropped holds it until its
+                    // lease runs out.
+                    let _ = queue::release(conn, library, &row.file, token).await;
+                    return Err(error);
+                }
+            }
+        };
+        match outcome {
+            Outcome::Elsewhere => {}
+            Outcome::Done => {
+                report.done += 1;
+                uploaded(&run, conn, row).await?;
+            }
+            Outcome::Park(refusal, until) => {
+                report.parked += 1;
+                write(conn, async |tx: &mut SqliteConnection| {
+                    queue::park(tx, library, row, refusal, until, token).await
+                })
+                .await?;
+            }
+            Outcome::Stop(refusal) => {
+                report.stopped = Some(refusal);
+                write(conn, async |tx: &mut SqliteConnection| {
+                    queue::note(tx, library, row, refusal, token).await
+                })
+                .await?;
+                break;
+            }
+        }
+    }
+    report.waiting = queue::count_due(conn, library, run.now()).await?;
+    Ok(report)
+}
+
+/// Forgets an upload that is done, and keeps its content as a candidate to retire if nothing
+/// refers to it.
+async fn uploaded<T: Transport, N: Fn() -> u64 + Sync>(
+    run: &Run<'_, T, N>,
+    conn: &mut SqliteConnection,
+    row: &Queued,
+) -> Result<(), Error> {
+    let (library, replica, now, token) = (run.library, run.replica, run.now(), &run.token);
+    write(conn, async |tx: &mut SqliteConnection| {
+        queue::done(tx, library, row, token).await?;
+        if replica.refers(tx, &[row.file.hash]).await? == [false] {
+            files::add_candidates(tx, library, &[row.file.hash], now).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The outcome of a refusal of a begin or `whole`.
+fn refusal_of_begin<T: Transport, N: Fn() -> u64 + Sync>(
+    run: &Run<'_, T, N>,
+    code: ErrorCode,
+) -> Result<Outcome, Error> {
+    if let Some(refusal) = library_refusal(code) {
+        return Ok(Outcome::Stop(refusal));
+    }
+    match code {
+        ErrorCode::BlobTooLarge => Ok(Outcome::Park(Some(FileRefusal::TooLarge), run.now() + DAY)),
+        // Another shape was begun, by a device holding other bytes under this reference: its
+        // record is dropped once idle.
+        ErrorCode::BlobMismatch => Ok(Outcome::Park(None, run.now() + run.incomplete_wait())),
+        code => Err(refused(code)),
+    }
+}
+
+/// Reads the next piece of the file into the sealer, taking every chunk it gives out. Returns
+/// false once the reader is at its end.
+async fn feed<R: FileReader>(
+    reader: &mut R,
+    sealer: &mut FileSealer,
+    buf: &mut [u8],
+    pending: &mut Vec<u8>,
+) -> Result<bool, Error> {
+    if pending.is_empty() {
+        let n = reader.read(buf).await.map_err(store_error)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        pending.extend_from_slice(&buf[..n]);
+    }
+    if let Ok(took) = sealer.feed(pending) {
+        pending.drain(..took);
+    } else {
+        pending.clear();
+    }
+    Ok(true)
+}
+
+async fn upload_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+    run: &Run<'_, T, N>,
+    conn: &mut SqliteConnection,
+    store: &S,
+    row: &Queued,
+    report: &mut TransferReport,
+) -> Result<Outcome, Error> {
+    let file = row.file;
+    let not_held = Outcome::Park(Some(FileRefusal::NotHeld), run.backoff(row.tries, DAY));
+    // Kept while the store lacks the bytes, whatever this device's state names now: a reference
+    // it sent may be named elsewhere, and the bytes may still arrive.
+    if store.open(&file).await.map_err(store_error)?.is_none() {
+        return Ok(not_held);
+    }
+    let too_large = Outcome::Park(Some(FileRefusal::TooLarge), run.now() + DAY);
+    let Ok(layout) = file.layout() else {
+        return Ok(too_large);
+    };
+    let info = BlobInfo::from(layout);
+    if run.caps.max_blob_bytes.is_some_and(|max| info.size > max) {
+        return Ok(too_large);
+    }
+    if info.chunks == 1 {
+        return upload_whole(run, store, row, info, report).await;
+    }
+    // A begin that finds no upload, or a `complete` short of chunks, begins again once; a
+    // `complete` that finds other chunks than this device sealed begins again once, sending every
+    // chunk.
+    let (mut restarts, mut trust) = (0, true);
+    loop {
+        match upload_chunks(run, conn, store, row, info, trust, report).await? {
+            Chunked::Outcome(outcome) => return Ok(outcome),
+            Chunked::Again if restarts < 1 => restarts += 1,
+            Chunked::Distrust if trust => trust = false,
+            Chunked::Again | Chunked::Distrust => {
+                return Ok(Outcome::Park(None, run.backoff(row.tries, DAY)));
+            }
+        }
+    }
+}
+
+/// Uploads a one-chunk file in one request.
+async fn upload_whole<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+    run: &Run<'_, T, N>,
+    store: &S,
+    row: &Queued,
+    info: BlobInfo,
+    report: &mut TransferReport,
+) -> Result<Outcome, Error> {
+    let file = row.file;
+    let not_held = Outcome::Park(Some(FileRefusal::NotHeld), run.backoff(row.tries, DAY));
+    let Some(mut reader) = store.open(&file).await.map_err(store_error)? else {
+        return Ok(not_held);
+    };
+    let mut sealer = FileSealer::new(run.credentials.library(), file)
+        .map_err(|_| refused(ErrorCode::Internal))?;
+    let (mut buf, mut pending) = (vec![0; READ_LEN], Vec::new());
+    let mut chunk = None;
+    loop {
+        match sealer.next_chunk() {
+            Ok(Some(c)) => chunk = Some(c),
+            Ok(None) => {}
+            Err(_) => return Ok(not_held),
+        }
+        if !feed(&mut reader, &mut sealer, &mut buf, &mut pending).await? {
+            break;
+        }
+    }
+    match sealer.next_chunk() {
+        Ok(Some(c)) => chunk = Some(c),
+        Ok(None) => {}
+        Err(_) => return Ok(not_held),
+    }
+    // The sealer gives out the last chunk only once the bytes match the reference.
+    let (Some(chunk), Ok(())) = (chunk, sealer.finish()) else {
+        return Ok(not_held);
+    };
+    let sent = chunk.bytes.len() as u64;
+    let id = run.id(&file);
+    let body = match run
+        .post(Route::BlobWhole(run.library, id), Body::Binary(chunk.bytes))
+        .await?
+    {
+        Ok(body) => body,
+        Err(code) => return refusal_of_begin(run, code),
+    };
+    report.bytes += sent;
+    let answered: BlobInfo = json(&body, "a blob's answer is not the documented JSON")?;
+    if answered != info {
+        return Err(Error::MalformedResponse(
+            "the server answered an upload with another shape",
+        ));
+    }
+    Ok(Outcome::Done)
+}
+
+/// What one attempt at a chunked upload came to.
+enum Chunked {
+    Outcome(Outcome),
+    /// Begin again: the upload was dropped, or is short of chunks.
+    Again,
+    /// Begin again sending every chunk: the server holds other chunks than this device sealed.
+    Distrust,
+}
+
+/// One attempt at a chunked upload: begin, send each chunk the server lacks, complete.
+#[allow(clippy::too_many_arguments)]
+async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+    run: &Run<'_, T, N>,
+    conn: &mut SqliteConnection,
+    store: &S,
+    row: &Queued,
+    info: BlobInfo,
+    trust: bool,
+    report: &mut TransferReport,
+) -> Result<Chunked, Error> {
+    let file = row.file;
+    let id = run.id(&file);
+    let not_held = Chunked::Outcome(Outcome::Park(
+        Some(FileRefusal::NotHeld),
+        run.backoff(row.tries, DAY),
+    ));
+    let body = serde_json::to_vec(&info).map_err(|_| Error::MalformedResponse("unserialisable"))?;
+    let state = match run
+        .post(Route::Blob(run.library, id), Body::Json(body))
+        .await?
+    {
+        Ok(body) => json::<BlobState>(&body, "a begin's answer is not the documented JSON")?,
+        Err(code) => return refusal_of_begin(run, code).map(Chunked::Outcome),
+    };
+    if state.complete {
+        return Ok(Chunked::Outcome(Outcome::Done));
+    }
+    let have: BTreeMap<u64, HaveChunk> = if trust {
+        state.have.into_iter().map(|h| (h.n, h)).collect()
+    } else {
+        BTreeMap::new()
+    };
+    let Some(mut reader) = store.open(&file).await.map_err(store_error)? else {
+        return Ok(not_held);
+    };
+    let mut sealer = FileSealer::new(run.credentials.library(), file)
+        .map_err(|_| refused(ErrorCode::Internal))?;
+    let mut digest = BlobDigest::new(info.chunks);
+    let (mut buf, mut pending) = (vec![0; READ_LEN], Vec::new());
+    let mut more = true;
+    loop {
+        let chunk = match sealer.next_chunk() {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) if more => {
+                more = feed(&mut reader, &mut sealer, &mut buf, &mut pending).await?;
+                continue;
+            }
+            Ok(None) => break,
+            // The file is not what its reference names: never complete it.
+            Err(_) => return Ok(not_held),
+        };
+        digest
+            .add_chunk(&chunk)
+            .map_err(|_| Error::MalformedResponse("a chunk is out of range"))?;
+        if have.get(&chunk.index).is_some_and(|h| h.holds(&chunk)) {
+            continue;
+        }
+        let sent = chunk.bytes.len() as u64;
+        let route = Route::BlobChunk(run.library, id, chunk.index);
+        match run.post(route, Body::Binary(chunk.bytes)).await? {
+            Ok(_) => {
+                report.bytes += sent;
+                let (library, now) = (run.library, run.now());
+                if !queue::lease(conn, library, &file, &run.token, now).await? {
+                    return Ok(Chunked::Outcome(Outcome::Elsewhere));
+                }
+            }
+            Err(ErrorCode::BlobNotFound) => return Ok(Chunked::Again),
+            // Completed meanwhile, by another device; the begin says so.
+            Err(ErrorCode::BlobMismatch) => return Ok(Chunked::Again),
+            Err(code) => match library_refusal(code) {
+                Some(refusal) => return Ok(Chunked::Outcome(Outcome::Stop(refusal))),
+                None => return Err(refused(code)),
+            },
+        }
+    }
+    if sealer.finish().is_err() {
+        return Ok(not_held);
+    }
+    let digest = digest
+        .finish()
+        .map_err(|_| Error::MalformedResponse("a chunk is missing from the digest"))?;
+    let body = serde_json::to_vec(&CompleteBlob { digest })
+        .map_err(|_| Error::MalformedResponse("unserialisable"))?;
+    let answered = match run
+        .post(Route::BlobComplete(run.library, id), Body::Json(body))
+        .await?
+    {
+        Ok(body) => json::<BlobInfo>(&body, "a completion's answer is not the documented JSON")?,
+        Err(ErrorCode::BlobMismatch) => return Ok(Chunked::Distrust),
+        Err(ErrorCode::BlobIncomplete | ErrorCode::BlobNotFound) => return Ok(Chunked::Again),
+        Err(code) => match library_refusal(code) {
+            Some(refusal) => return Ok(Chunked::Outcome(Outcome::Stop(refusal))),
+            None => return Err(refused(code)),
+        },
+    };
+    if answered != info {
+        return Err(Error::MalformedResponse(
+            "the server answered a completion with another shape",
+        ));
+    }
+    Ok(Chunked::Outcome(Outcome::Done))
+}
