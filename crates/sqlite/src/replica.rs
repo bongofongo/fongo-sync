@@ -339,10 +339,10 @@ fn now_ms(db: &Db) -> Result<u64> {
 }
 
 /// Drops the marks of `collection` that a trigger left, which may stand for writes to another
-/// table; those of found rows waiting to be adopted, at time 0, are the kernel's own and stay.
+/// table; those of found rows waiting to be adopted, numbered 0, are the kernel's own and stay.
 fn set_aside(db: &Db, collection: &str) -> Result<()> {
     db.exec(
-        "DELETE FROM fongo_dirty WHERE collection = ?1 AND at <> 0",
+        "DELETE FROM fongo_dirty WHERE collection = ?1 AND seq <> 0",
         &[Value::Text(collection.into())],
     )?;
     Ok(())

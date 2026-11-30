@@ -2,7 +2,8 @@
 //! wall clock read for each write: in one millisecond, across a step back of the clock, or
 //! moving on. So when rows written before one collect turn out to be one record, the later write
 //! wins. Each case here writes on a clock that moves on between the writes, one that stands
-//! still, and one set back before each write, and collects them whole, in steps of one row, by
+//! still, one set back before each write, and one that reads exactly the epoch for every write
+//! but the first, and collects them whole, in steps of one row, by
 //! an install that adopts another collection's found rows (whole or in steps), or after a
 //! suspend and a resume: every way shows the same rows as the clock that moves on, collected
 //! whole.
@@ -44,6 +45,8 @@ enum Clock {
     Frozen,
     /// Set back a second before every write but the first.
     Back,
+    /// Reads exactly 0 ms, the epoch, for every write but the first.
+    Epoch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,7 +62,30 @@ enum Through {
     Resume,
 }
 
-const CLOCKS: [Clock; 3] = [Clock::Forward, Clock::Frozen, Clock::Back];
+const CLOCKS: [Clock; 4] = [Clock::Forward, Clock::Frozen, Clock::Back, Clock::Epoch];
+
+/// Moves `world`'s clock before a write but the first, as `clock` does.
+async fn before_write(clock: Clock, world: &World, peer: &mut Peer) {
+    match clock {
+        Clock::Forward => world.later(5),
+        Clock::Frozen => {}
+        Clock::Back => world.earlier(1_000),
+        Clock::Epoch => {
+            let now = "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+            world.hold(true);
+            world.earlier(u64::try_from(peer.int(now).await).unwrap());
+            assert_eq!(peer.int(now).await, 0);
+        }
+    }
+}
+
+/// Puts `world`'s clock back where it was before `clock` wrote, and lets it move.
+fn after_writes(clock: Clock, world: &World) {
+    if clock == Clock::Epoch {
+        world.later(1_700_000_010_000);
+    }
+    world.hold(false);
+}
 const THROUGH: [Through; 5] = [
     Through::Collect,
     Through::Steps,
@@ -89,15 +115,11 @@ async fn shown(writes: &[&str], clock: Clock, through: Through) -> Vec<String> {
     world.hold(clock == Clock::Frozen);
     for (i, sql) in writes.iter().enumerate() {
         if i > 0 {
-            match clock {
-                Clock::Forward => world.later(5),
-                Clock::Frozen => {}
-                Clock::Back => world.earlier(1_000),
-            }
+            before_write(clock, &world, &mut peers[0]).await;
         }
         peers[0].run(sql).await;
     }
-    world.hold(false);
+    after_writes(clock, &world);
     let p = &mut peers[0];
     match through {
         Through::Collect => {}
@@ -394,32 +416,39 @@ async fn an_upgrade_from_layout_five_stopped_anywhere_changes_nothing() {
     }
 }
 
-/// A row moved to another id leaves its old id before it arrives at the new one, though the new
-/// id sorts first: its old entity's deletion is dated before its new entity is made.
+/// Every write is dated after the one before it: an edit of one row, then another row moved to
+/// an id that sorts before the first's, leaving an id that sorts before it too. The moved row
+/// leaves its old id before it arrives at the new one, so its old entity's deletion is dated
+/// before its new entity is made, and both after the edit.
 #[tokio::test]
 async fn a_row_moved_to_another_id_leaves_it_before_it_arrives() {
     for clock in CLOCKS {
         let world = World::new(11);
         let mut peer = Peer::in_world(&world, 0, SCHEMA, registry(false)).await;
-        peer.run("INSERT INTO t (id, k, v) VALUES (4, 0, 'a')")
+        peer.run("INSERT INTO t (id, k, v) VALUES (4, 0, 'a'), (5, 1, 'c')")
             .await;
         let mut hub = Vec::new();
         peer.push(&mut hub).await;
-        let old = peer.gid("t", 4).await;
+        let (old, edited) = (peer.gid("t", 4).await, peer.gid("t", 5).await);
+        world.later(1_000);
         world.hold(clock == Clock::Frozen);
-        if clock == Clock::Back {
-            world.earlier(1_000);
-        }
+        peer.run("UPDATE t SET v = 'edited' WHERE id = 5").await;
+        before_write(clock, &world, &mut peer).await;
         peer.run("UPDATE t SET id = 12 WHERE id = 4").await;
-        world.hold(false);
+        after_writes(clock, &world);
         let sent = peer.push(&mut hub).await;
         let new = peer.gid("t", 12).await;
-        let at = |gid, value| {
+        let at = |gid, field: &str, value: Value| {
             sent.iter()
-                .find(|c| c.gid == gid && c.field == DELETED && c.value == Value::Int(value))
+                .find(|c| c.gid == gid && c.field == field && c.value == value)
                 .unwrap_or_else(|| panic!("{clock:?}: {sent:?}"))
                 .clock
         };
-        assert!(at(old, 1) < at(new, 0), "{clock:?}: {sent:?}");
+        let edit = at(edited, "v", Value::Text("edited".into()));
+        let (left, arrived) = (
+            at(old, DELETED, Value::Int(1)),
+            at(new, DELETED, Value::Int(0)),
+        );
+        assert!(edit < left && left < arrived, "{clock:?}: {sent:?}");
     }
 }

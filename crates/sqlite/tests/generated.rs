@@ -1352,11 +1352,10 @@ async fn a_row_moving_aside_under_a_unique_greatest_value_column_stays_aside() {
 }
 
 /// A replica whose wall clock reads the epoch edits a row. The capture triggers mark the edit at
-/// time 0, which marks a row found at an install, so the edit is taken for a found row and dated
-/// by an adoption clock, older than the other replica's write it follows (`clock::BEFORE_EPOCH`,
-/// which keeps clocks at or before the epoch out of the drawn cases).
+/// time 0, but with the number of a write, which no found row has, so it is dated as an edit,
+/// after the other replica's write it follows (clocks at or before the epoch are still kept out
+/// of the drawn cases, `clock::BEFORE_EPOCH`).
 #[tokio::test]
-#[ignore = "known fault: a write marked at the epoch is taken for a found row and loses to an older write"]
 async fn a_write_on_a_clock_at_the_epoch_wins_over_an_older_one() {
     let setups = [Setup {
         behaviour: Behaviour::Steady { every: 1 },

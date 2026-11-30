@@ -519,7 +519,7 @@ impl Replica {
                         counter: seq,
                         node: cx.node,
                     }
-                } else if item.at == 0 {
+                } else if item.seq == 0 {
                     cx.adoption_clock()?
                 } else {
                     cx.clock.tick(u64::try_from(item.at).unwrap_or(0))
