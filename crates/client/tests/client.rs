@@ -2086,3 +2086,41 @@ async fn a_first_install_given_the_limit_holds_a_long_row_back_through_a_reopen(
     b.sync(&server).await.unwrap();
     assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
 }
+
+/// The application's next version declares `notes.body`, whose column already holds a value too
+/// long to send, after a sync recorded the server's limit: the note is held back, and the device
+/// goes on syncing.
+#[tokio::test]
+async fn an_upgrade_declaring_a_field_over_a_long_value_holds_the_row_back() {
+    use fongo_sync_client::sqlite::{Collection, Registry};
+    let without_body = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field("year"),
+        Collection::minted("notes", "notes", "id").owner("book_id", "books"),
+        Collection::natural("settings", "settings", &["key"])
+            .field("key")
+            .field("value"),
+    ])
+    .unwrap();
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Peer::new_over(made, &[], Replica::new(without_body)).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.run(&format!(
+        "INSERT INTO notes (book_id, body) VALUES (1, '{}')",
+        "x".repeat(500)
+    ))
+    .await;
+    a.sync(&server).await.unwrap();
+    a.replica = Replica::new(registry());
+    let installed = a.replica.install_reported(&mut a.conn).await.unwrap();
+    assert_eq!(installed.too_large.len(), 1);
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.applied.too_large.len(), 1, "{report:#?}");
+    a.run("UPDATE notes SET body = 'short'").await;
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.applied.too_large.is_empty(), "{report:#?}");
+}

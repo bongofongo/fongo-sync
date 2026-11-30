@@ -864,7 +864,7 @@ impl Replica {
     }
 
     /// The first of `found` that seals, alone, to an envelope longer than `max`.
-    fn too_large_of(
+    pub(crate) fn too_large_of(
         &self,
         collection: &str,
         key: &str,

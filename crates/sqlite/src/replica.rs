@@ -1766,6 +1766,7 @@ impl Replica {
         let facts = Facts { db };
         let mut changes = Vec::new();
         let mut set = BTreeSet::new();
+        let max = self.envelope_limit(db)?;
         let mapped = db.query(
             "SELECT key, gid FROM fongo_ids WHERE collection = ?1",
             &[Value::Text(c.name.clone())],
@@ -1777,6 +1778,15 @@ impl Replica {
             else {
                 continue;
             };
+            // A value too large to send is left to the collect, as a write found at adoption,
+            // which holds the row back until it fits: its image does not take the new fields.
+            if self.adopts_too_large(db, c, &key, &row, added, max)? {
+                db.exec(
+                    "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, 0, 0)",
+                    &[Value::Text(c.name.clone()), Value::Text(key.clone())],
+                )?;
+                continue;
+            }
             let mut found = Vec::new();
             let mut grouped = false;
             for f in added {
@@ -1825,6 +1835,32 @@ impl Replica {
         Ok((changes, set))
     }
 
+    /// Whether a value `row` holds for one of the fields just `added` is too large to send.
+    fn adopts_too_large(
+        &self,
+        db: &Db,
+        c: &Collection,
+        key: &str,
+        row: &Row,
+        added: &[String],
+        max: Option<u64>,
+    ) -> Result<bool> {
+        if max.is_none() {
+            return Ok(false);
+        }
+        for f in added {
+            let value = row.get(f).cloned().unwrap_or(Value::Null);
+            if value == Value::Null {
+                continue;
+            }
+            let edit = FieldEdit::Set(f.clone(), self.shared(db, c, f, &value)?);
+            if self.too_large_of(&c.name, key, &[edit], max).is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// After the sets `drawn` of fields that change together are drawn anew, writes made before
     /// hold only some fields of such a set, so it would not show whole. Each group whose set is
     /// not whole records it again with what its registers hold, and for a field the registry has
@@ -1847,6 +1883,7 @@ impl Replica {
         let mut changes = Vec::new();
         let mut set = BTreeSet::new();
         let mut done = BTreeSet::new();
+        let max = self.envelope_limit(db)?;
         let mapped = db.query(
             "SELECT key, gid FROM fongo_ids WHERE collection = ?1 ORDER BY key",
             &[Value::Text(c.name.clone())],
@@ -1857,6 +1894,10 @@ impl Replica {
             let Some(row) = read_row(db, c, &key)? else {
                 continue;
             };
+            // Left to the collect by `adopt_fields`, with every field just added.
+            if self.adopts_too_large(db, c, &key, &row, added, max)? {
+                continue;
+            }
             let Ok(target) = ev.target(&facts, &c.name, gid) else {
                 continue;
             };
