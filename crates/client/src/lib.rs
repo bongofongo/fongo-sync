@@ -140,6 +140,7 @@
 mod conflicts;
 mod credentials;
 mod devices;
+mod download;
 mod error;
 mod fault;
 mod files;
@@ -159,6 +160,7 @@ pub use credentials::{
     CREDENTIALS_FORMAT, CREDENTIALS_FORMAT_WITHOUT_WRAP, Credentials, CredentialsError,
 };
 pub use devices::{DeviceInfo, DeviceList, Removal, list_devices, remove_device};
+pub use download::{download, fetch};
 pub use error::Error;
 pub use fault::{Fingerprint, LogFault, fingerprint, log_fault, resend_all};
 pub use files::{FilesReport, note_files};

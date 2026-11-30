@@ -1,5 +1,5 @@
-//! Moving files' bytes: the upload queue a sync fills, uploads with their resumption, and what
-//! the queue says of a file, against the in-memory server.
+//! Moving files' bytes: the queues a sync fills, uploads and downloads with their resumption,
+//! fetching on demand, and what the queues say of a file, against the in-memory server.
 
 #[allow(dead_code)]
 mod support;
@@ -13,8 +13,8 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
-    StoreError, SyncReport, TransferReport, Transport, create_library, file_status, join_library,
-    note_files, sync, upload,
+    StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
+    file_status, join_library, note_files, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -107,6 +107,42 @@ impl Dev {
         let file = self.store.put(bytes);
         self.book(title, field, file).await;
         file
+    }
+
+    async fn download(&mut self, server: &Server) -> Result<TransferReport, Error> {
+        download(
+            &mut self.conn,
+            &self.replica,
+            server,
+            &self.credentials,
+            &self.store,
+            || server.time(),
+            100,
+        )
+        .await
+    }
+
+    async fn fetch(&mut self, server: &Server, file: FileRef) -> Result<FileStatus, Error> {
+        fetch(
+            &mut self.conn,
+            &self.replica,
+            server,
+            &self.credentials,
+            &self.store,
+            || server.time(),
+            file,
+        )
+        .await
+    }
+
+    /// Every file the store accepted, with whether its bytes are what it names.
+    fn accepted(&self) -> Vec<(FileRef, bool)> {
+        self.store.with(|s| {
+            s.accepted
+                .iter()
+                .map(|(f, b)| (*f, FileRef::of(b) == *f))
+                .collect()
+        })
     }
 
     async fn status(&mut self, files: &[FileRef]) -> Vec<FileStatus> {
@@ -771,6 +807,278 @@ async fn a_resumed_upload_skips_exactly_the_chunks_the_server_holds_byte_for_byt
     );
 }
 
+/// The device that lacks a file downloads the automatic one as it appears, and the on-demand one
+/// only when asked; each is accepted with exactly the bytes it names.
+#[tokio::test]
+async fn automatic_files_download_as_they_appear_and_on_demand_ones_when_asked() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let (small, large) = (bytes(20, 2000), bytes(21, FILE_CHUNK_LEN + 5));
+    let cover = a.write("Middlemarch", "cover", &small).await;
+    let text = a.write("Middlemarch", "text", &large).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let report = b.download(&server).await.unwrap();
+    assert_eq!((report.done, report.parked, report.waiting), (1, 0, 0));
+    assert_eq!(b.store.get(&cover), Some(small));
+    assert!(!b.store.holds(&text));
+    assert_eq!(b.status(&[cover, text]).await, [FileStatus::Idle; 2]);
+    assert_eq!(b.fetch(&server, text).await.unwrap(), FileStatus::Idle);
+    assert_eq!(b.store.get(&text), Some(large));
+    assert_eq!(b.accepted(), [(cover, true), (text, true)]);
+    // A file nothing refers to is not fetched, and nothing is recorded.
+    let other = FileRef::of(&bytes(22, 10));
+    assert_eq!(b.fetch(&server, other).await.unwrap(), FileStatus::Idle);
+    assert_eq!(b.status(&[other]).await, [FileStatus::Idle]);
+    // The writer's own row is dropped once a run finds the file held.
+    assert_eq!(a.download(&server).await.unwrap().done, 1);
+    assert_eq!(a.status(&[cover]).await, [FileStatus::Idle]);
+}
+
+/// A file asked for before it is on the server waits as not on the server, with the request
+/// kept; once uploaded, a later download run fetches it, whatever its mode.
+#[tokio::test]
+async fn a_request_for_a_file_not_on_the_server_is_finished_by_a_later_run() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let large = bytes(23, 900);
+    let text = a.write("Middlemarch", "text", &large).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(
+        b.fetch(&server, text).await.unwrap(),
+        FileStatus::ToDownload {
+            chunks_done: 0,
+            chunks: 1,
+            requested: true,
+            refused: Some(FileRefusal::NotOnServer)
+        }
+    );
+    a.upload(&server).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 0, "backing off");
+    server.advance(3_600);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(b.store.get(&text), Some(large));
+}
+
+/// A download that stops after a chunk resumes after the last chunk made durable; one whose
+/// unsynced writes a crash lost, or turned to zeros, is still never accepted wrongly.
+#[tokio::test]
+async fn a_download_resumes_after_the_last_durable_chunk() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let large = bytes(24, 2 * FILE_CHUNK_LEN + 77);
+    let cover = a.write("Middlemarch", "cover", &large).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    server.fail_if(|r| r.method == Method::Get && r.target.ends_with("/chunks/2"));
+    assert!(matches!(
+        b.download(&server).await,
+        Err(Error::Transport(_))
+    ));
+    server.behave();
+    assert_eq!(
+        b.status(&[cover]).await,
+        [FileStatus::ToDownload {
+            chunks_done: 2,
+            chunks: 3,
+            requested: false,
+            refused: None
+        }]
+    );
+    let before = server.with(|s| s.requests.len());
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    let chunks = server.with(|s| {
+        s.requests[before..]
+            .iter()
+            .filter(|(_, t)| t.contains("/chunks/"))
+            .count()
+    });
+    assert_eq!(chunks, 1);
+    assert_eq!(b.store.get(&cover), Some(large.clone()));
+
+    // A crash that turns unsynced writes into zeros behind a recorded progress: the final check
+    // finds it, and a later run fetches the file again.
+    let other = bytes(25, 2 * FILE_CHUNK_LEN + 9);
+    let second = a.write("Romola", "cover", &other).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    server.fail_if(|r| r.method == Method::Get && r.target.ends_with("/chunks/2"));
+    assert!(b.download(&server).await.is_err());
+    server.behave();
+    b.store.with(|s| {
+        let (_, (durable, _)) = s.partials.iter_mut().find(|(k, _)| k.0 == second).unwrap();
+        durable[5] ^= 1;
+    });
+    b.store.crash(false);
+    let report = b.download(&server).await.unwrap();
+    assert_eq!((report.done, report.parked), (0, 1));
+    assert!(!b.store.holds(&second));
+    server.advance(3_600);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(b.store.get(&second), Some(other));
+    assert!(b.accepted().iter().all(|(_, right)| *right));
+}
+
+/// Chunks served damaged in any way are never accepted: the file waits as damaged, its row kept,
+/// a download run waits out the backoff, and a fetch tries at once.
+#[tokio::test]
+async fn damaged_chunks_are_never_accepted_and_the_row_stays() {
+    for mode in 0..5u8 {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let cover = a.write("Middlemarch", "cover", &bytes(26, 5000)).await;
+        let other = a.write("Romola", "text", &bytes(27, 4000)).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        let library = a.credentials.library_id();
+        let other_chunk = server.blob(library, id_of(&a, &other)).unwrap().chunks[&0].clone();
+        server.tamper_chunk(move |_, _, mut c| match mode {
+            0 => {
+                c[50] ^= 1;
+                c
+            }
+            1 => c[..c.len() - 1].to_vec(),
+            2 => other_chunk.clone(),
+            3 => Vec::new(),
+            _ => {
+                c.push(0);
+                c
+            }
+        });
+        b.sync(&server).await.unwrap();
+        let report = b.download(&server).await.unwrap();
+        assert_eq!((report.done, report.parked), (0, 1), "{mode}");
+        let damaged = [to_download(false, Some(FileRefusal::Damaged))];
+        assert_eq!(b.status(&[cover]).await, damaged);
+        assert!(b.accepted().is_empty());
+        server.advance(3_600);
+        assert_eq!(b.download(&server).await.unwrap().parked, 1);
+        assert_eq!(b.download(&server).await.unwrap().parked, 0, "backing off");
+        server.behave();
+        assert_eq!(b.download(&server).await.unwrap().done, 0, "backing off");
+        assert_eq!(b.fetch(&server, cover).await.unwrap(), FileStatus::Idle);
+        assert_eq!(b.accepted(), [(cover, true)]);
+    }
+}
+
+/// A store that writes other bytes than it is given is caught by the final check of the stored
+/// partial file; a wrong shape from the server is damage too.
+#[tokio::test]
+async fn bytes_stored_wrongly_or_a_wrong_shape_are_damage() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let cover = a.write("Middlemarch", "cover", &bytes(28, 3000)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.store.with(|s| s.write_wrong = true);
+    assert_eq!(b.download(&server).await.unwrap().parked, 1);
+    assert!(b.accepted().is_empty());
+    assert_eq!(b.store.partials_of(&cover), [], "discarded");
+    b.store.with(|s| s.write_wrong = false);
+    server.lie_info(|_| {
+        Some(BlobInfo {
+            size: 40,
+            chunks: 1,
+        })
+    });
+    assert!(matches!(
+        b.fetch(&server, cover).await.unwrap(),
+        FileStatus::ToDownload {
+            refused: Some(FileRefusal::Damaged),
+            ..
+        }
+    ));
+    server.behave();
+    assert_eq!(b.fetch(&server, cover).await.unwrap(), FileStatus::Idle);
+    assert_eq!(b.accepted(), [(cover, true)]);
+}
+
+/// A file nothing wants any more is never accepted: dropped before its download, or turned on
+/// demand by a later registry and never asked for.
+#[tokio::test]
+async fn a_file_no_longer_wanted_is_never_accepted() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let cover = a.write("Middlemarch", "cover", &bytes(29, 3000)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    sqlx::query("UPDATE books SET cover = NULL")
+        .execute(&mut b.conn)
+        .await
+        .unwrap();
+    b.replica.collect(&mut b.conn).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(b.accepted().is_empty());
+    assert_eq!(b.status(&[cover]).await, [FileStatus::Idle]);
+
+    let second = a.write("Romola", "cover", &bytes(30, 3000)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.status(&[second]).await, [to_download(false, None)]);
+    b.replica = Replica::new(registry(Fetch::OnDemand));
+    b.replica.install(&mut b.conn).await.unwrap();
+    let before = server.with(|s| s.requests.len());
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(
+        server.with(|s| s.requests.len()) - before,
+        1,
+        "capabilities only"
+    );
+    assert!(b.accepted().is_empty());
+    assert_eq!(b.status(&[second]).await, [FileStatus::Idle]);
+}
+
+/// A library that is not entitled stops uploads but still downloads.
+#[tokio::test]
+async fn a_library_not_entitled_still_downloads() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let cover = a.write("Middlemarch", "cover", &bytes(34, 100)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    server.with(|s| s.entitled = false);
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(b.store.holds(&cover));
+}
+
+/// A file dropped while its download is in flight is never accepted: the state is asked again
+/// just before the store would take it.
+#[tokio::test]
+async fn a_download_that_finishes_after_its_file_was_dropped_is_not_accepted() {
+    let (server, [mut a, joined]) = blob_server().await;
+    let credentials = joined.credentials;
+    let path = support::scratch("dropped-in-flight").join("b.db");
+    let path = path.to_str().unwrap().to_string();
+    let mut b = Dev::at(&path, credentials).await;
+    let mut other = SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    let cover = a.write("Middlemarch", "cover", &bytes(35, 3000)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let hold = server.hold_if(
+        |r| r.method == Method::Get && r.target.ends_with("/chunks/0"),
+        true,
+    );
+    let replica = Replica::new(registry(Fetch::Automatic));
+    let (report, ()) = tokio::join!(b.download(&server), async {
+        hold.reached().await;
+        sqlx::query("UPDATE books SET cover = NULL")
+            .execute(&mut other)
+            .await
+            .unwrap();
+        replica.collect(&mut other).await.unwrap();
+        hold.release();
+    });
+    assert_eq!(report.unwrap().done, 1);
+    assert!(b.accepted().is_empty());
+    assert_eq!(b.store.partials_of(&cover), []);
+}
+
 /// How a cut lands.
 #[derive(Debug, Clone, Copy)]
 enum Cut {
@@ -956,6 +1264,31 @@ async fn a_store_failure_on_one_file_parks_it_and_the_run_goes_on() {
     assert!(complete(&server, &a, &first) && complete(&server, &a, &second));
 }
 
+/// A store failure on one download sets that file aside, keeping its partial file, and the run
+/// goes on with the next; a later run finishes it.
+#[tokio::test]
+async fn a_store_failure_on_one_download_parks_it_and_the_run_goes_on() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let first = a.write("Middlemarch", "cover", &bytes(15, 400)).await;
+    let second = a.write("Romola", "cover", &bytes(16, 500)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    // The first store operation is the open of the smaller file.
+    b.store.fail_at(Some(1));
+    let report = b.download(&server).await.unwrap();
+    b.store.fail_at(None);
+    assert_eq!((report.done, report.parked), (1, 1), "{report:?}");
+    assert_eq!(
+        (b.store.holds(&first), b.store.holds(&second)),
+        (false, true)
+    );
+    server.advance(3_600);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(b.store.holds(&first));
+    assert!(b.accepted().iter().all(|(_, right)| *right));
+}
+
 struct FlakyReader {
     bytes: Vec<u8>,
     at: usize,
@@ -1082,4 +1415,44 @@ async fn an_upload_from_a_changing_store_completes_only_the_honest_blob() {
         server.advance(2 * DAY);
     }
     panic!("never completed");
+}
+
+/// A download cut at every request and every store operation, then a crash of the store that
+/// loses what was not synced, finishes on the next runs with exactly the file's bytes, and never
+/// accepts anything else. A `fetch` so cut leaves its request for a later `download` run.
+#[tokio::test]
+async fn a_download_or_fetch_cut_anywhere_finishes_with_the_files_bytes() {
+    for (field, len) in [
+        ("cover", 700),
+        ("cover", 2 * FILE_CHUNK_LEN + 3),
+        ("text", 900),
+    ] {
+        for cut in CUTS {
+            for n in 1.. {
+                let (server, [mut a, mut b]) = blob_server().await;
+                let data = bytes(51, len);
+                let file = a.write("Middlemarch", field, &data).await;
+                a.sync(&server).await.unwrap();
+                a.upload(&server).await.unwrap();
+                b.sync(&server).await.unwrap();
+                let store = b.store.clone();
+                let reached = if field == "text" {
+                    cut_at(&server, &store, cut, n, b.fetch(&server, file)).await
+                } else {
+                    cut_at(&server, &store, cut, n, b.download(&server)).await
+                };
+                if !reached {
+                    break;
+                }
+                store.crash(n % 2 == 0);
+                for _ in 0..4 {
+                    server.advance(86_400);
+                    b.download(&server).await.unwrap();
+                }
+                assert_eq!(b.store.get(&file), Some(data), "{field} {len} {cut:?} {n}");
+                assert!(b.accepted().iter().all(|(_, right)| *right));
+                assert_eq!(b.status(&[file]).await, [FileStatus::Idle]);
+            }
+        }
+    }
 }

@@ -1,5 +1,5 @@
 //! Moving files' bytes: uploads of what this device holds and the server lacks, from their durable
-//! queue.
+//! queue, and what [`crate::download`] shares with them.
 //!
 //! No transaction spans a request: every row is read, and every change to the queue is made, in a
 //! short transaction of its own on the caller's connection. A crash, a lost answer or a dropped
@@ -28,20 +28,21 @@ use crate::store::{FileReader, FileStore};
 use crate::transport::{Method, Transport};
 
 /// Seconds in a day: the longest wait of a parked upload, and the wait of one too large.
-const DAY: u64 = 86_400;
+pub(crate) const DAY: u64 = 86_400;
 /// Bytes read from the store at a time.
-const READ_LEN: usize = 1 << 16;
+pub(crate) const READ_LEN: usize = 1 << 16;
 
-/// What one [`upload`] run did.
+/// What one [`upload`] or [`crate::download`] run did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TransferReport {
     /// The server offered files ([`Capabilities::blobs`]); when it did not, nothing was sent and
     /// the queues are as they were.
     pub offered: bool,
-    /// Files uploaded or found complete on the server.
+    /// Files uploaded or found complete on the server (upload), or accepted, found held or
+    /// forgotten as no longer wanted (download).
     pub done: usize,
-    /// Stored bytes sent, chunks' nonces and tags included.
+    /// Stored bytes sent or received, chunks' nonces and tags included.
     pub bytes: u64,
     /// Files set aside with a refusal of their own, to try again later.
     pub parked: usize,
@@ -53,7 +54,7 @@ pub struct TransferReport {
 }
 
 /// What became of one file.
-enum Outcome {
+pub(crate) enum Outcome {
     Done,
     /// Set aside until the given time, with the refusal to show, if any.
     Park(Option<FileRefusal>, u64),
@@ -66,7 +67,7 @@ enum Outcome {
 /// Whether a failure is the file's own, to set it aside and go on with the next: the store
 /// failed on it, or the server answered it in a way this build does not expect. A transport
 /// failure, a clock too far off, a removed device or a database failure ends the run.
-fn file_failure(error: &Error) -> bool {
+pub(crate) fn file_failure(error: &Error) -> bool {
     match error {
         Error::Store(_) | Error::MalformedResponse(_) => true,
         Error::Server { code, .. } => *code != ErrorCode::DeviceRemoved,
@@ -76,7 +77,7 @@ fn file_failure(error: &Error) -> bool {
 
 /// A request's answer: its body, or the code the server refused it with. Any other failure is
 /// the run's.
-type Answer = Result<Vec<u8>, ErrorCode>;
+pub(crate) type Answer = Result<Vec<u8>, ErrorCode>;
 
 fn answer(result: Result<Vec<u8>, Error>) -> Result<Answer, Error> {
     match result {
@@ -96,7 +97,7 @@ fn library_refusal(code: ErrorCode) -> Option<FileRefusal> {
     }
 }
 
-fn refused(code: ErrorCode) -> Error {
+pub(crate) fn refused(code: ErrorCode) -> Error {
     Error::Server {
         status: code.status(),
         code,
@@ -147,7 +148,20 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Run<'_, T, N> {
         )
     }
 
-    fn id(&self, file: &FileRef) -> BlobId {
+    pub(crate) async fn get(&self, route: Route) -> Result<Answer, Error> {
+        answer(
+            self.rpc
+                .call(
+                    Method::Get,
+                    route.path(),
+                    Body::Empty,
+                    Some(self.credentials.device()),
+                )
+                .await,
+        )
+    }
+
+    pub(crate) fn id(&self, file: &FileRef) -> BlobId {
         self.credentials
             .library()
             .file_name_key()
