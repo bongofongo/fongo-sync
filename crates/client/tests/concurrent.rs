@@ -799,7 +799,8 @@ async fn a_conflict_kept_by_one_sync_with_is_reported_by_another_running_at_once
         .await;
     a.sync(&server).await.unwrap();
     z.sync(&server).await.unwrap();
-    z.run("UPDATE notes SET body = 'theirs' WHERE id = 1").await;
+    z.run("UPDATE notes SET body = 'theirs' WHERE body = 'first'")
+        .await;
     z.sync(&server).await.unwrap();
     std::thread::sleep(Duration::from_millis(5));
     a.run("UPDATE notes SET body = 'ours'").await;
@@ -818,7 +819,7 @@ async fn a_conflict_kept_by_one_sync_with_is_reported_by_another_running_at_once
         _ = &mut waiting => panic!("the sync never parked"),
         _ = parked => {}
     }
-    z.run("UPDATE notes SET body = 'theirs too' WHERE id = 2")
+    z.run("UPDATE notes SET body = 'theirs too' WHERE body = 'second'")
         .await;
     z.sync(&server).await.unwrap();
     server.fail_if(is_append);

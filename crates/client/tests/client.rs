@@ -1185,6 +1185,111 @@ async fn a_conflict_found_by_a_sync_with_whose_send_fails_is_reported_when_it_ke
     assert!(report.applied.conflicts.is_empty(), "{report:#?}");
 }
 
+/// Keeps its conflicts, and reports one of its own once caught up.
+struct CaughtUpWithAConflict;
+
+impl Apply for CaughtUpWithAConflict {
+    async fn caught_up(
+        &mut self,
+        _: &mut SqliteConnection,
+        _: &Replica,
+    ) -> Result<Option<Applied>, Error> {
+        let mut applied = Applied::default();
+        applied.conflicts.push(Conflict {
+            collection: "books".into(),
+            gid: Gid([7; 16]),
+            key: None,
+            field: "title".into(),
+            base: None,
+            local: Value::Text("Middlemarch".into()),
+            remote: Value::Text("Persuasion".into()),
+            remote_won: true,
+        });
+        Ok(Some(applied))
+    }
+
+    fn keeps_conflicts(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_conflict_caught_up_reports_is_kept_when_the_send_fails() {
+    let server = Server::new();
+    let [_, mut b] = conflicting(&server).await;
+    server.fail_if(is_append);
+    let synced = sync_with(
+        &mut b.conn,
+        &b.replica,
+        &server,
+        &b.credentials,
+        now,
+        &mut CaughtUpWithAConflict,
+    )
+    .await;
+    assert!(matches!(synced, Err(Error::Transport(_))), "{synced:?}");
+    server.behave();
+    let report = sync_keeping(&mut b, &server).await.unwrap();
+    let fields: Vec<_> = report
+        .applied
+        .conflicts
+        .iter()
+        .map(|c| c.field.as_str())
+        .collect();
+    assert_eq!(fields, ["body", "title"], "{report:#?}");
+    let report = sync_keeping(&mut b, &server).await.unwrap();
+    assert!(report.applied.conflicts.is_empty(), "{report:#?}");
+}
+
+/// A conflict kept by a failed `sync_with` is reported once by whichever sync next returns `Ok`.
+#[tokio::test]
+async fn a_conflict_a_failed_sync_with_kept_is_reported_once_by_any_sync() {
+    for reporter in ["sync", "sync_with", "sync_with keeping"] {
+        let server = Server::new();
+        let [_, mut b] = conflicting(&server).await;
+        server.fail_if(is_append);
+        assert!(sync_keeping(&mut b, &server).await.is_err(), "{reporter}");
+        server.behave();
+        let report = match reporter {
+            "sync" => b.sync(&server).await,
+            "sync_with" => {
+                sync_with(
+                    &mut b.conn,
+                    &b.replica,
+                    &server,
+                    &b.credentials,
+                    now,
+                    &mut (),
+                )
+                .await
+            }
+            _ => sync_keeping(&mut b, &server).await,
+        }
+        .unwrap();
+        assert_eq!(report.applied.conflicts.len(), 1, "{reporter}: {report:#?}");
+        let later = [
+            b.sync(&server).await.unwrap(),
+            sync_with(
+                &mut b.conn,
+                &b.replica,
+                &server,
+                &b.credentials,
+                now,
+                &mut (),
+            )
+            .await
+            .unwrap(),
+            sync_keeping(&mut b, &server).await.unwrap(),
+        ];
+        for report in later {
+            assert!(
+                report.applied.conflicts.is_empty(),
+                "{reporter}: {report:#?}"
+            );
+        }
+    }
+}
+
 /// Runs a sync until it ends or a request hangs, then drops it. Whether it ended.
 async fn sync_or_drop(peer: &mut Peer, server: &Server) -> bool {
     tokio::select! {

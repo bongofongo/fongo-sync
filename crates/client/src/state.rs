@@ -8,8 +8,8 @@
 //! whether the device ever skipped an envelope, the last position it reported settled at, whether
 //! the server last offered files, the contents it may retire, the files it is to upload and to
 //! download, whether the state's references are to be walked into those queues and the fetch
-//! modes they were last walked under. And the conflicts applies found that no sync has returned
-//! yet. No secret is stored here.
+//! modes they were last walked under. And the conflicts applies, and [`crate::Apply::caught_up`]
+//! where a sync keeps them, found that no sync has returned yet. No secret is stored here.
 //!
 //! The tables are of layout 6, recorded in `fongo_client_meta`. Layouts 1 to 5 are upgraded in
 //! place, in one transaction. A device whose tables are upgraded from before layout 4 counts as
@@ -154,8 +154,9 @@ const UPLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS fongo_client_uploads_due
 const DOWNLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS fongo_client_downloads_due
     ON fongo_client_downloads (library, retry_at, size)";
 
-/// Conflicts applies found that no sync has returned yet, in order; `batch` is the `id` of the
-/// first conflict its apply found. Ids are never used twice, so a sync forgets only what it read.
+/// Conflicts applies, and [`crate::Apply::caught_up`] where a sync keeps them, found that no sync
+/// has returned yet, in order; `batch` is the `id` of the first conflict of the apply, or the
+/// `caught_up`, that found it. Ids are never used twice, so a sync forgets only what it read.
 /// Values are encoded as [`crate::conflicts`] encodes them; `base` is NULL where the field had none.
 pub(crate) const CONFLICTS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_conflicts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
