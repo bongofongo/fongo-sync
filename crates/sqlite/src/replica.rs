@@ -678,6 +678,8 @@ pub(crate) struct Ctx<'d> {
     pub files: Option<FileWatch>,
     /// Rows collecting held back whole for a change too large to send.
     pub too_large: Vec<TooLarge>,
+    /// Rows collecting left waiting behind one of `too_large`, by collection and key.
+    pub behind: Vec<(String, String)>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -698,6 +700,7 @@ struct Saved {
     touched: BTreeMap<(usize, String, Gid), (usize, bool)>,
     bases: usize,
     too_large: usize,
+    behind: usize,
 }
 
 pub(crate) struct Base {
@@ -734,6 +737,7 @@ impl<'d> Ctx<'d> {
             keep: None,
             files: None,
             too_large: Vec::new(),
+            behind: Vec::new(),
         })
     }
 
@@ -759,6 +763,18 @@ impl<'d> Ctx<'d> {
             .any(|t| t.collection == collection && t.key == key)
     }
 
+    /// Notes that collecting left the row at `key` waiting behind a row held back for its size.
+    pub(crate) fn waits_behind(&mut self, collection: &str, key: &str) {
+        self.behind.push((collection.to_string(), key.to_string()));
+    }
+
+    /// Whether the row at `key` holds a write back that an apply must keep: held back for its
+    /// size, or waiting behind such a row.
+    pub(crate) fn keeps_write(&self, collection: &str, key: &str) -> bool {
+        self.held_for_size(collection, key)
+            || self.behind.iter().any(|(c, k)| c == collection && k == key)
+    }
+
     fn save(&self) -> Saved {
         Saved {
             clock: self.clock.clone(),
@@ -768,6 +784,7 @@ impl<'d> Ctx<'d> {
             touched: self.touched.clone(),
             bases: self.bases.len(),
             too_large: self.too_large.len(),
+            behind: self.behind.len(),
         }
     }
 
@@ -779,6 +796,7 @@ impl<'d> Ctx<'d> {
         self.touched = saved.touched;
         self.bases.truncate(saved.bases);
         self.too_large.truncate(saved.too_large);
+        self.behind.truncate(saved.behind);
         self.watch = None;
     }
 

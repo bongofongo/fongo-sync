@@ -585,6 +585,7 @@ impl Replica {
         }
         db.check()?;
         drop(session);
+        self.wait_behind(cx, &items, &index);
 
         for i in done {
             let item = &items[i];
@@ -804,6 +805,46 @@ impl Replica {
             }
         }
         Ok(())
+    }
+
+    /// Notes in `cx` each row left waiting because it names, itself or through other waiting
+    /// rows, a row held back for its size, so that an apply keeps its write as it keeps the held
+    /// row's.
+    fn wait_behind(&self, cx: &mut Ctx, items: &[Item], index: &BTreeMap<(usize, String), usize>) {
+        let mut behind: BTreeSet<usize> = (0..items.len())
+            .filter(|&i| {
+                items[i].waits
+                    && cx.held_for_size(&self.collection(items[i].idx).name, &items[i].key)
+            })
+            .collect();
+        if behind.is_empty() {
+            return;
+        }
+        loop {
+            let mut changed = false;
+            for (i, item) in items.iter().enumerate() {
+                if !item.waits || behind.contains(&i) {
+                    continue;
+                }
+                let Some(row) = &item.row else { continue };
+                let c = self.collection(item.idx);
+                let names_one = c.fields.iter().any(|f| {
+                    matches!(
+                        (self.target_of(c, &f.name), row.get(&f.name)),
+                        (Some(t), Some(Value::Int(k)))
+                            if index.get(&(t, minted_key(*k))).is_some_and(|j| behind.contains(j))
+                    )
+                });
+                if names_one {
+                    behind.insert(i);
+                    cx.waits_behind(&c.name, &item.key);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// The first change of `item`'s pending write, in the registry's field order, too large to
