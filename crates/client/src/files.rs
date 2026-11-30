@@ -250,6 +250,14 @@ pub(crate) fn merge_files(into: &mut FileChanges, from: FileChanges) {
     let added: HashSet<ContentHash> = from.added.iter().map(|f| f.hash).collect();
     let before: HashSet<ContentHash> = into.dropped.iter().copied().collect();
     into.added.retain(|f| !dropped.contains(&f.hash));
+    into.automatic.retain(|f| !dropped.contains(&f.hash));
+    let mut fetched: BTreeSet<Vec<u8>> = into.automatic.iter().map(FileRef::encode).collect();
+    for file in from.automatic {
+        if fetched.insert(file.encode()) {
+            into.automatic.push(file);
+        }
+    }
+    into.automatic.sort_by_key(FileRef::encode);
     into.dropped.retain(|h| !added.contains(h));
     let mut known: BTreeSet<Vec<u8>> = into.added.iter().map(FileRef::encode).collect();
     for file in from.added {
