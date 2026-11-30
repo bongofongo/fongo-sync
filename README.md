@@ -44,7 +44,9 @@ devices are ordered by their clocks, as every change is. Rows found in a table w
 collection is first installed are adopted as the oldest writes there are, in no order of
 writing. Writes made while capture is suspended are dated after every write captured before
 the suspend, in no known order among themselves; a row captured before the suspend keeps its
-place, even if it was written again while suspended.
+place, even if it was written again while suspended. A row that cannot be collected yet, such as
+one naming a row that has no entity yet, waits, and is dated when it is collected at last, so it
+can come after rows written later.
 
 A registry only grows: a field is never left out of one. A field the application no longer uses,
 whose column it drops or renames, is retired with `Registry::retire`: neither captured nor shown,

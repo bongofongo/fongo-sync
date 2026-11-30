@@ -12,9 +12,10 @@
 //!
 //! Marked rows are collected in the order the application last wrote them, by the number the
 //! capture triggers gave that write, then by collection and key (rows the kernel marks together
-//! share a number), and dated in that order, whatever the wall clock read for each. A bounded step takes a prefix of that order, and only one whose collecting
-//! reads no marked row past it: a row it names that collecting could give another entity, or one
-//! naming a row it gives a new entity, is collected with it, or the prefix grows to reach it.
+//! share a number), and dated in that order, whatever the wall clock read for each. A bounded
+//! step takes a prefix of that order, and only one whose collecting reads no marked row past it:
+//! a row it names that collecting could give another entity, or one naming a row it gives a new
+//! entity, is collected with it, or the prefix grows to reach it.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -2113,7 +2113,9 @@ impl Replica {
     /// installed, which are adopted as the oldest writes there are, nor writes made while capture
     /// is suspended, which [`Replica::resume`] dates after every write captured before the
     /// suspend, in no known order among themselves; a row captured before the suspend keeps its
-    /// place, even if it was written again while suspended.
+    /// place, even if it was written again while suspended. A row that cannot be collected yet,
+    /// such as one naming a row that has no entity, stays marked and is dated when it is
+    /// collected at last, so it can come after rows written later.
     ///
     /// It drops what it did to the files referred to; [`Replica::collect_reported`] reports it.
     pub async fn collect(&self, conn: &mut SqliteConnection) -> Result<usize> {
@@ -2153,8 +2155,9 @@ impl Replica {
     /// first, and date them as it would: of two rows that turn out to be one record, the later
     /// written wins, whichever step takes either. A step ends only between two writes. Rows that
     /// share a write's number are taken together: the rows a resume finds written while capture
-    /// was suspended, and the rows found at a first install. Rows one statement writes are
-    /// numbered one by one, so they may be taken by several steps.
+    /// was suspended, the rows found at a first install, and rows an upgrade from an older layout
+    /// found marked in one millisecond. Rows one statement writes are numbered one by one, so they
+    /// may be taken by several steps.
     ///
     /// What the steps send, hold and show is what some placing of ordinary collects among the
     /// same writes gives: a step leaves the rows past it, and all that collecting them reads, as
