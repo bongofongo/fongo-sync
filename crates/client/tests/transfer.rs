@@ -14,7 +14,7 @@ use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
     StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
-    file_status, join_library, note_files, sync, upload,
+    file_status, join_library, may_drop, note_files, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -133,6 +133,20 @@ impl Dev {
             file,
         )
         .await
+    }
+
+    async fn may_drop(&mut self, server: &Server, files: &[FileRef]) -> Vec<bool> {
+        let hashes: Vec<_> = files.iter().map(|f| f.hash).collect();
+        may_drop(
+            &mut self.conn,
+            &self.replica,
+            server,
+            &self.credentials,
+            || server.time(),
+            &hashes,
+        )
+        .await
+        .unwrap()
     }
 
     /// Every file the store accepted, with whether its bytes are what it names.
@@ -1206,6 +1220,7 @@ async fn bytes_that_arrive_after_their_reference_was_replaced_are_still_uploaded
     a.upload(&server).await.unwrap();
     a.store.put(&body);
     a.upload(&server).await.unwrap();
+    let advice = a.may_drop(&server, &[cover]).await;
     for _ in 0..3 {
         a.sync(&server).await.unwrap();
         b.sync(&server).await.unwrap();
@@ -1219,6 +1234,7 @@ async fn bytes_that_arrive_after_their_reference_was_replaced_are_still_uploaded
         on_server,
         "a holds the bytes b's state names, and never uploads them"
     );
+    assert_eq!(advice, [false], "may_drop advised dropping the only copy");
 }
 
 /// A file another run holds is left alone, neither sent nor set aside, until that run's hold
@@ -1455,4 +1471,122 @@ async fn a_download_or_fetch_cut_anywhere_finishes_with_the_files_bytes() {
             }
         }
     }
+}
+
+/// `may_drop`: never while an upload is queued or for an automatic content named; otherwise only
+/// once the server holds the content complete.
+#[tokio::test]
+async fn may_drop_lets_a_copy_go_only_where_it_can_be_had_again() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let cover = a.write("Middlemarch", "cover", &bytes(31, 100)).await;
+    let text = a.write("Middlemarch", "text", &bytes(32, 100)).await;
+    let loose = FileRef::of(&bytes(33, 100));
+    a.sync(&server).await.unwrap();
+    // Not even a content nothing names here, while the server lacks it: a reference this device
+    // sent may be named elsewhere.
+    assert_eq!(
+        a.may_drop(&server, &[cover, text, loose]).await,
+        [false, false, false]
+    );
+    // The upload of the on-demand file is lost on the server's side: still not droppable.
+    a.upload(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    let id = id_of(&a, &text);
+    server.with(|s| {
+        let files = &mut s.libraries.get_mut(&library).unwrap().files;
+        files.complete.remove(&id);
+        files.uploads.remove(&id);
+    });
+    assert_eq!(a.may_drop(&server, &[cover, text]).await, [false, false]);
+    server.complete_with(library, a.credentials.library(), &bytes(32, 100));
+    assert_eq!(a.may_drop(&server, &[cover, text]).await, [false, true]);
+    // Evicted, it is idle and fetched again on request.
+    b.sync(&server).await.unwrap();
+    b.fetch(&server, text).await.unwrap();
+    assert!(b.store.holds(&text));
+    assert_eq!(b.may_drop(&server, &[text]).await, [true]);
+    b.store.evict(&text);
+    assert_eq!(b.status(&[text]).await, [FileStatus::Idle]);
+    b.fetch(&server, text).await.unwrap();
+    assert!(b.store.holds(&text));
+}
+/// A device writes a new on-demand reference to a file it holds, which another device retired
+/// earlier and the server still holds; `may_drop` lets it delete its copy before its claim
+/// reaches the server, the retirement would take effect, and the file would be gone for every
+/// device. It must not.
+#[tokio::test]
+async fn may_drop_keeps_a_file_an_unsent_change_names() {
+    let server = Server::new();
+    server.set_blobs(true);
+    server.with(|s| s.caps.blob_wait_days = Some(1));
+    let [mut a, mut b] = pair(&server).await;
+    let library = a.credentials.library_id();
+    let body = bytes(51, 500);
+    let text = b.write("Middlemarch", "text", &body).await;
+    b.sync(&server).await.unwrap();
+    b.upload(&server).await.unwrap();
+    assert!(complete(&server, &b, &text));
+    a.sync(&server).await.unwrap();
+    sqlx::query("UPDATE books SET text = NULL")
+        .execute(&mut b.conn)
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        b.sync(&server).await.unwrap();
+        a.sync(&server).await.unwrap();
+    }
+    let id = id_of(&a, &text);
+    // Nothing on b names it any more: b's own advice lets it go.
+    assert_eq!(b.may_drop(&server, &[text]).await, [true]);
+    b.store.evict(&text);
+    let retired = server.files(library).retirements.contains_key(&id);
+    assert!(retired, "setup: b retired the file");
+    // A has settled past the retirement; it now writes a new reference to the file, held here.
+    a.store.put(&body);
+    a.book("Romola", "text", text).await;
+    let advice = a.may_drop(&server, &[text]).await;
+    if advice == [true] {
+        a.store.evict(&text);
+    }
+    server.advance(2 * DAY);
+    b.sync(&server).await.unwrap();
+    server.sweep(library);
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    let refers = a.replica.refers(&mut a.conn, &[text.hash]).await.unwrap();
+    let available = complete(&server, &a, &text) || a.store.holds(&text) || b.store.holds(&text);
+    assert!(
+        !refers[0] || available,
+        "a's state names the file, nobody holds it, after may_drop said {advice:?}"
+    );
+}
+
+/// An envelope appended without its claims because the library was full leaves its ids to
+/// claim: until they are claimed, no copy may go, though the server holds the file complete.
+#[tokio::test]
+async fn may_drop_keeps_a_file_while_ids_wait_to_be_claimed() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let text = a.write("Middlemarch", "text", &bytes(52, 400)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    assert!(complete(&server, &a, &text));
+    assert_eq!(a.may_drop(&server, &[text]).await, [true]);
+    a.store.put(&bytes(53, 400));
+    sqlx::query("INSERT INTO books (title, text, cover) VALUES ('Romola', ?, ?)")
+        .bind(text.encode())
+        .bind(FileRef::of(&bytes(53, 400)).encode())
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    server.with(|s| s.max_records = Some(0));
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.claims_refused, Some(ErrorCode::LibraryFull));
+    // The upload sealing queued finds the file complete; only the ids to claim are left.
+    a.upload(&server).await.unwrap();
+    assert_eq!(a.status(&[text]).await, [FileStatus::Idle]);
+    assert_eq!(a.may_drop(&server, &[text]).await, [false]);
+    server.with(|s| s.max_records = None);
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    assert_eq!(a.may_drop(&server, &[text]).await, [true]);
 }

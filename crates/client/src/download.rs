@@ -1,5 +1,5 @@
-//! Downloads of what the state names and the store lacks, from their durable queue, and fetching
-//! a file on request.
+//! Downloads of what the state names and the store lacks, from their durable queue, fetching a
+//! file on request, and whether a local copy may go.
 //!
 //! Each download is assembled in a partial file of its own, named by the content and a random
 //! [`PartialToken`]. The queue row records the token, how many chunks of that partial file are
@@ -34,9 +34,12 @@
 //! Two runs that both accept one marked token hand the store the same verified file twice, which
 //! it takes once. The lease only spares duplicate work; nothing above depends on it.
 
+use std::collections::HashSet;
+
 use fongo_sync_protocol::api::{BlobInfo, ErrorCode, Route};
 use fongo_sync_protocol::{
-    FILE_CHUNK_LEN, FileHasher, FileOpener, FileRef, LibraryId, random_request_nonce,
+    BlobId, ContentHash, FILE_CHUNK_LEN, FileHasher, FileOpener, FileRef, LibraryId,
+    random_request_nonce,
 };
 use fongo_sync_sqlite::{Fetch, Replica};
 use sqlx::{Row, SqliteConnection};
@@ -648,4 +651,82 @@ async fn verified<P: PartialFile>(partial: &mut P, file: &FileRef) -> Result<boo
         at += n as u64;
     }
     Ok(hasher.verify(file).is_ok())
+}
+
+/// For each of `hashes`, whether the application may delete its local copy of that content now.
+///
+/// Never while this device owes an upload of it (a row in its upload queue), and never while a
+/// field fetched automatically names it, since it would only be fetched again. Otherwise only
+/// when the server answers that it holds the blob complete, so that the file can be had again,
+/// and only while nothing of this device's own is unsent: no write waits to be collected, the
+/// outbox is empty, no envelope is being sent, every id appended without its claim has been
+/// claimed, and no row held back or field kept as this device's own shows the content. A
+/// content no state of this device names is held to the same rule: a reference this device sent
+/// may still be named elsewhere. So a local file that nothing refers to and that was never
+/// uploaded is not droppable: the server does not hold it.
+///
+/// Why that is enough: every change of this device's own that names the content has then been
+/// appended with its claim, or claimed since, at a position past any retirement made by a device
+/// whose state did not yet hold that change, and a retirement through a position at or below a
+/// claim is void. What remains is the protocol's first limit: a change written after this answer
+/// and before its claim reaches the server names a file the server may delete meanwhile. The
+/// server is asked, in one query per list it takes, only where it offers files.
+///
+/// This is the one rule an application must keep to: a copy deleted otherwise, while this device
+/// is the only holder, is lost for every device.
+pub async fn may_drop<T: Transport>(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    transport: &T,
+    credentials: &Credentials,
+    now: impl Fn() -> u64 + Sync,
+    hashes: &[ContentHash],
+) -> Result<Vec<bool>, Error> {
+    let library = credentials.library_id();
+    let (queued, modes, quiet, shown) = write(conn, async |tx: &mut SqliteConnection| {
+        state::ensure(tx, library).await?;
+        let mut queued = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let found: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM fongo_client_uploads WHERE library = ? AND hash = ? LIMIT 1",
+            )
+            .bind(&library.0[..])
+            .bind(&hash.0[..])
+            .fetch_optional(&mut *tx)
+            .await?;
+            queued.push(found.is_some());
+        }
+        let sending: bool = sqlx::query_scalar(
+            "SELECT sending_envelope IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM fongo_client_unclaimed u WHERE u.library = s.library)
+               FROM fongo_client_state s WHERE s.library = ?",
+        )
+        .bind(&library.0[..])
+        .fetch_one(&mut *tx)
+        .await?;
+        let settling = replica.settling(tx).await?;
+        let shown: HashSet<ContentHash> = settling.claim.iter().map(|f| f.hash).collect();
+        let modes = replica.fetch_of(tx, hashes).await?;
+        Ok((queued, modes, !sending && !settling.pending, shown))
+    })
+    .await?;
+    let may = |i: usize| {
+        quiet && !queued[i] && !shown.contains(&hashes[i]) && modes[i] != Some(Fetch::Automatic)
+    };
+    let ask: Vec<ContentHash> = (0..hashes.len())
+        .filter(|&i| may(i))
+        .map(|i| hashes[i])
+        .collect();
+    let mut complete = HashSet::new();
+    let key = credentials.library().file_name_key();
+    if !ask.is_empty() {
+        let run = begin(conn, replica, transport, credentials, &now).await?;
+        if run.caps.blobs {
+            let ids: Vec<BlobId> = ask.iter().map(|h| key.blob_id(h)).collect();
+            complete = run.complete(&ids).await?;
+        }
+    }
+    Ok((0..hashes.len())
+        .map(|i| may(i) && complete.contains(&key.blob_id(&hashes[i])))
+        .collect())
 }
