@@ -2151,10 +2151,9 @@ impl Replica {
     /// Steps take the rows in the order [`Replica::collect`] dates them, the earliest written
     /// first, and date them as it would: of two rows that turn out to be one record, the later
     /// written wins, whichever step takes either. A step ends only between two writes. Rows that
-    /// share a write's number are taken together: both keys of a row moved to another key, the
-    /// rows a resume finds written while capture was suspended, and the rows found at a first
-    /// install. Rows one statement writes are numbered one by one, so they may be taken by
-    /// several steps.
+    /// share a write's number are taken together: the rows a resume finds written while capture
+    /// was suspended, and the rows found at a first install. Rows one statement writes are
+    /// numbered one by one, so they may be taken by several steps.
     ///
     /// What the steps send, hold and show is what some placing of ordinary collects among the
     /// same writes gives: a step leaves the rows past it, and all that collecting them reads, as

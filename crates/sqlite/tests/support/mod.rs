@@ -52,11 +52,12 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
         let (Value::Text(name), Value::Text(sql)) = (&t[0], &t[1]) else {
             panic!("a trigger without a name or text");
         };
-        let count = sql
-            .find("INSERT INTO fongo_meta")
-            .expect("a trigger that counts no write");
-        let end = count + sql[count..].find(';').unwrap() + 1;
-        let old = format!("{}{}", &sql[..count], &sql[end..])
+        let mut old = sql.clone();
+        while let Some(count) = old.find("INSERT INTO fongo_meta") {
+            let end = count + old[count..].find(';').unwrap() + 1;
+            old = format!("{}{}", &old[..count], &old[end..]);
+        }
+        let old = old
             .replace(", (SELECT value FROM fongo_meta WHERE key = 'written')", "")
             .replace(", seq = excluded.seq", "")
             .replace(", seq)", ")");

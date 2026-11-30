@@ -9,6 +9,7 @@
 
 mod support;
 
+use fongo_sync_sqlite::core::{DELETED, Value};
 use fongo_sync_sqlite::{Collection, Registry, Resume};
 use sqlx::SqliteConnection;
 use support::peer::{Peer, same_everywhere, settle};
@@ -389,5 +390,35 @@ async fn an_upgrade_from_layout_five_stopped_anywhere_changes_nothing() {
             numbered + 1
         );
         break;
+    }
+}
+
+/// A row moved to another id leaves its old id before it arrives at the new one, though the new
+/// id sorts first: its old entity's deletion is dated before its new entity is made.
+#[tokio::test]
+async fn a_row_moved_to_another_id_leaves_it_before_it_arrives() {
+    for clock in CLOCKS {
+        let world = World::new(11);
+        let mut peer = Peer::in_world(&world, 0, SCHEMA, registry(false)).await;
+        peer.run("INSERT INTO t (id, k, v) VALUES (4, 0, 'a')")
+            .await;
+        let mut hub = Vec::new();
+        peer.push(&mut hub).await;
+        let old = peer.gid("t", 4).await;
+        world.hold(clock == Clock::Frozen);
+        if clock == Clock::Back {
+            world.earlier(1_000);
+        }
+        peer.run("UPDATE t SET id = 12 WHERE id = 4").await;
+        world.hold(false);
+        let sent = peer.push(&mut hub).await;
+        let new = peer.gid("t", 12).await;
+        let at = |gid, value| {
+            sent.iter()
+                .find(|c| c.gid == gid && c.field == DELETED && c.value == Value::Int(value))
+                .unwrap_or_else(|| panic!("{clock:?}: {sent:?}"))
+                .clock
+        };
+        assert!(at(old, 1) < at(new, 0), "{clock:?}: {sent:?}");
     }
 }
