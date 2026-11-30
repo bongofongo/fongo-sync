@@ -676,3 +676,90 @@ async fn hostile_two_chunk_downloads_never_expose_bad_bytes() {
     assert_eq!(wrong, 0);
     assert_eq!(store.with(|s| s.shared_writes), 0);
 }
+
+/// Transfers beside a sync on a second connection to one database, as an application runs them:
+/// neither ever fails because the other holds the database. A download beside a sync that
+/// applies and collects, and an upload beside a sync that sends what the device wrote.
+#[tokio::test]
+async fn transfers_beside_a_sync_never_find_the_database_locked() {
+    let server = Server::new();
+    server.set_blobs(true);
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let dir = support::scratch("beside-a-sync");
+    let mut a = Dev::at(dir.join("a.db").to_str().unwrap(), made).await;
+    let mut b = Dev::at(dir.join("b.db").to_str().unwrap(), joined).await;
+    let replica = Replica::new(registry());
+    let mut errors = Vec::new();
+    for i in 0..30u32 {
+        for j in 0..20u32 {
+            let data = bytes((i * 20 + j) as u8, 300 + (i * 20 + j) as usize);
+            let file = a.store.put(&data);
+            sqlx::query("INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)")
+                .bind(file.encode())
+                .execute(&mut a.conn)
+                .await
+                .unwrap();
+        }
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        for j in 0..5 {
+            sqlx::query("INSERT INTO books (title) VALUES (?)")
+                .bind(format!("Romola {i} {j}"))
+                .execute(&mut b.other)
+                .await
+                .unwrap();
+        }
+        let ran = download(
+            &mut b.conn,
+            &b.replica,
+            &server,
+            &b.credentials,
+            &b.store,
+            || server.time(),
+            100,
+        );
+        let synced = sync(&mut b.other, &replica, &server, &b.credentials, || {
+            server.time()
+        });
+        let (ran, synced) = tokio::join!(ran, synced);
+        if let Err(error) = ran {
+            errors.push(format!("download {i}: {error:?}"));
+        }
+        if let Err(error) = synced {
+            errors.push(format!("sync beside a download {i}: {error:?}"));
+        }
+        for j in 0..5u32 {
+            let file = a
+                .store
+                .put(&bytes(j as u8 ^ 0x55, 900 + (i * 5 + j) as usize));
+            sqlx::query("INSERT INTO books (title, cover) VALUES ('Emma', ?)")
+                .bind(file.encode())
+                .execute(&mut a.other)
+                .await
+                .unwrap();
+        }
+        let ran = upload(
+            &mut a.conn,
+            &a.replica,
+            &server,
+            &a.credentials,
+            &a.store,
+            || server.time(),
+            100,
+        );
+        let synced = sync(&mut a.other, &replica, &server, &a.credentials, || {
+            server.time()
+        });
+        let (ran, synced) = tokio::join!(ran, synced);
+        if let Err(error) = ran {
+            errors.push(format!("upload {i}: {error:?}"));
+        }
+        if let Err(error) = synced {
+            errors.push(format!("sync beside an upload {i}: {error:?}"));
+        }
+    }
+    assert!(errors.is_empty(), "{} failures: {errors:#?}", errors.len());
+}

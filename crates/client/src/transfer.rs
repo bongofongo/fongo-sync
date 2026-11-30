@@ -111,12 +111,14 @@ pub(crate) fn store_error(error: crate::store::StoreError) -> Error {
     Error::Store(error)
 }
 
-/// Runs `f` in a transaction of its own.
+/// Runs `f` in a transaction of its own, which takes the write lock as it begins.
 pub(crate) async fn write<F, R>(conn: &mut SqliteConnection, f: F) -> Result<R, Error>
 where
     F: AsyncFnOnce(&mut SqliteConnection) -> Result<R, Error>,
 {
-    let mut tx = conn.begin().await?;
+    // A transaction that reads and then writes fails at once where another connection wrote
+    // since its read began; one that takes the lock first waits for it in the busy handler.
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     let out = f(&mut tx).await?;
     tx.commit().await?;
     Ok(out)
