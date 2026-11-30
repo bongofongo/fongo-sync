@@ -84,6 +84,7 @@ codes! {
     EnvelopeWrongDevice = "envelope_wrong_device", 422,
         "the envelope was not written by the requesting device";
     EnvelopeBadSignature = "envelope_bad_signature", 422, "the envelope signature does not verify";
+    RateLimited = "rate_limited", 429, "too many requests; try again later";
     Internal = "internal", 500, "internal server error";
     LibraryFull = "library_full", 507, "the library has reached its storage limit";
     QuotaExceeded = "quota_exceeded", 507, "the library has exceeded its quota";
@@ -155,7 +156,7 @@ mod tests {
 
     #[test]
     fn every_code_round_trips_through_its_string() {
-        assert_eq!(ErrorCode::ALL.len(), 27);
+        assert_eq!(ErrorCode::ALL.len(), 28);
         for &code in ErrorCode::ALL {
             assert_eq!(ErrorCode::parse(code.as_str()), code);
             assert!((400..600).contains(&code.status()));
@@ -183,5 +184,15 @@ mod tests {
         );
         assert_eq!(ErrorCode::LibraryFull.status(), 507);
         assert_eq!(ErrorCode::MethodNotAllowed.status(), 405);
+        assert_eq!(ErrorCode::RateLimited.status(), 429);
+        assert_eq!(ErrorCode::parse("rate_limited"), ErrorCode::RateLimited);
+        assert_eq!(
+            serde_json::from_value::<ErrorBody>(
+                json!({"code": "rate_limited", "message": "slow down"})
+            )
+            .unwrap()
+            .code,
+            ErrorCode::RateLimited
+        );
     }
 }

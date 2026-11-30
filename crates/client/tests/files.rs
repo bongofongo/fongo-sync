@@ -2094,3 +2094,48 @@ async fn resolving_a_fault_by_resending_everything_counts_as_having_skipped() {
     let report = a.sync(&server).await.unwrap();
     assert!(report.files.skipped, "{report:?}");
 }
+
+/// A temporary limit met partway through retiring keeps the retirements the server accepted
+/// before it: the next sync sends only the rest.
+#[tokio::test]
+async fn retirements_accepted_before_a_rate_limit_are_kept() {
+    let mut w = library(None, 1015).await;
+    let server = w.server.clone();
+    let key = w.keys.file_name_key();
+    let a = &mut w.devices[0];
+    for (title, k) in [("Middlemarch", 1), ("Persuasion", 2)] {
+        a.run(
+            &format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)"),
+            Some(content(k)),
+        )
+        .await;
+    }
+    a.sync(&server).await.unwrap();
+    for k in [1, 2] {
+        server.complete_directly(w.keys.id, key.blob_id(&content(k).hash));
+    }
+    a.run("UPDATE books SET cover = NULL", None).await;
+    server.with(|s| s.caps.max_query_ids = Some(1));
+    let is_retire = |target: &str| target.ends_with("/blobs/retire");
+    let mut retires = 0;
+    server.rate_limit_if(move |r| {
+        retires += usize::from(is_retire(&r.target));
+        is_retire(&r.target) && retires == 2
+    });
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.files.failed.is_some(), "{report:?}");
+    assert_eq!(report.files.refused, None, "{report:?}");
+    server.behave();
+    assert_eq!(server.files(w.keys.id).retired.len(), 1);
+    let before = server.with(|s| s.requests.len());
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.retired, 1, "{report:?}");
+    let sent = server.with(|s| {
+        s.requests[before..]
+            .iter()
+            .filter(|(_, t)| is_retire(t))
+            .count()
+    });
+    assert_eq!(sent, 1);
+    assert_eq!(server.files(w.keys.id).retired.len(), 2);
+}

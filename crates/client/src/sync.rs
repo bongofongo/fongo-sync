@@ -471,6 +471,14 @@ pub struct SyncReport {
 ///   [`sync_with`] whose [`Apply`] keeps none: they then count as reported, and the application
 ///   reads them as they are applied, in [`Apply::apply`].
 ///
+/// A server over one of its temporary limits refuses with
+/// [`ErrorCode::RateLimited`](fongo_sync_protocol::api::ErrorCode::RateLimited), at whichever
+/// request it reaches the limit, which is no standing: the sync fails with an error whose
+/// [`Error::is_temporary`] is true, keeps what it applied and sent, and a later sync goes on from
+/// there. Met while claiming, settling or retiring files, after the rows went through, it is
+/// noted in [`FilesReport::failed`](crate::FilesReport::failed) as a lost answer is, and the sync
+/// succeeds.
+///
 /// # What the server is relied on for
 ///
 /// - Numbering each library's envelopes 1, 2, 3 and so on without gaps, as the protocol states. A

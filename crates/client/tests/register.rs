@@ -86,6 +86,23 @@ async fn a_create_whose_response_was_lost_is_repeated_with_the_same_result() {
     assert_eq!(assert_converged(&mut peers).await.len(), 1);
 }
 
+/// A repeated create whose check of the library it may have made is over a temporary limit fails
+/// as temporary, never as the library existing, and the next repeat succeeds.
+#[tokio::test]
+async fn a_repeated_create_whose_check_is_rate_limited_fails_as_temporary() {
+    let server = Server::new();
+    let made = Credentials::for_new_library().unwrap();
+    lose_first(&server, is_create);
+    assert_lost(create_library_with(&server, &made, now).await);
+    server.behave();
+    server.rate_limit_if(|r| r.method == Method::Get && r.target.ends_with("/devices"));
+    let error = create_library_with(&server, &made, now).await.unwrap_err();
+    assert!(error.is_temporary(), "{error:?}");
+    server.behave();
+    create_library_with(&server, &made, now).await.unwrap();
+    assert_eq!(server.with(|s| s.libraries.len()), 1);
+}
+
 #[tokio::test]
 async fn a_create_of_a_library_another_key_made_is_refused() {
     let server = Server::new();

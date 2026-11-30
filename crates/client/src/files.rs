@@ -459,11 +459,12 @@ where
     Ok(())
 }
 
-/// Turns a server's refusal into `Ok(None)`, noting it in the report.
+/// Turns a server's refusal into `Ok(None)`, noting it in the report; a temporary limit ends the
+/// phase, as a lost answer does.
 fn refused<V>(result: Result<V, Error>, report: &mut FilesReport) -> Result<Option<V>, Error> {
     match result {
         Ok(v) => Ok(Some(v)),
-        Err(Error::Server { code, .. }) => {
+        Err(Error::Server { code, .. }) if code != ErrorCode::RateLimited => {
             report.refused = Some(code);
             Ok(None)
         }
@@ -718,6 +719,8 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     let mut retired = Vec::new();
     let mut checked = Vec::new();
     let mut gone = Vec::new();
+    // A failure partway is returned once what was done before it is recorded.
+    let mut stopped = None;
     for list in rest.chunks(max) {
         let ids: Vec<BlobId> = list.iter().map(|d| key.blob_id(&d.hash)).collect();
         let asked = post(
@@ -727,8 +730,13 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             &BlobIds { ids: ids.clone() },
         )
         .await;
-        let Some(body) = refused(asked, report)? else {
-            break;
+        let body = match refused(asked, report) {
+            Ok(Some(body)) => body,
+            Ok(None) => break,
+            Err(error) => {
+                stopped = Some(error);
+                break;
+            }
         };
         let complete: CompleteBlobs = json(&body, "a query's answer is not the documented JSON")?;
         let complete: HashSet<BlobId> = complete.complete.into_iter().collect();
@@ -753,8 +761,13 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             ids: to_retire.iter().map(|(_, id)| *id).collect(),
         };
         let sent = post(rpc, credentials, Route::BlobsRetire(library), &retire).await;
-        if refused(sent, report)?.is_none() {
-            break;
+        match refused(sent, report) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(error) => {
+                stopped = Some(error);
+                break;
+            }
         }
         report.retired += to_retire.len();
         retired.extend(to_retire.into_iter().map(|(d, _)| d));
@@ -792,5 +805,6 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         }
         Ok(())
     })
-    .await
+    .await?;
+    stopped.map_or(Ok(()), Err)
 }

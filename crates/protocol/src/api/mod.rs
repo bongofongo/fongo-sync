@@ -63,6 +63,16 @@
 //! from settling can hold back for good; see the limits under [Deleting
 //! files](self#deleting-files). This version has no capability that states the bound.
 //!
+//! # Temporary limits
+//!
+//! A server may bound how often it serves a request: how many requests a device or a library
+//! makes in a span of time, how often libraries are created at [`LIBRARIES_PATH`], or how many
+//! connections to [`NOTIFICATIONS_PATH`] are open at once. A request over such a limit is refused
+//! with [`ErrorCode::RateLimited`] (429), on any route, and nothing of it takes effect. The server
+//! may send a `retry-after` header with it, in seconds; a client need not read it, and sends the
+//! request again later as it was. [`ErrorCode::RateLimited`] says nothing about the library or
+//! the device, and a server never answers such a limit with [`ErrorCode::QuotaExceeded`].
+//!
 //! # Entitlement and allowance
 //!
 //! A library that is not entitled to the service is refused [`ErrorCode::NotEntitled`] when
@@ -70,7 +80,8 @@
 //! a blob query, adding a device, [`STATUS_PATH`], [`ENTITLEMENT_PATH`], [`SETTLED_PATH`] and
 //! [`REMOVE_DEVICE_PATH`] still work. A library over its allowance is refused
 //! [`ErrorCode::QuotaExceeded`] when beginning a blob or uploading a chunk or `whole`, and
-//! everything else works, `complete` included. At the edges:
+//! everything else works, `complete` included; that code is sent for the allowance alone, never
+//! for a [temporary limit](self#temporary-limits). At the edges:
 //!
 //! | request | not entitled | over its allowance |
 //! |---|---|---|
