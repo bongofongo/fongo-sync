@@ -88,6 +88,7 @@ mod fault;
 mod files;
 mod library;
 mod notify;
+mod queue;
 mod rpc;
 mod state;
 mod sync;
@@ -106,6 +107,7 @@ pub use library::{
     join_library, join_library_with,
 };
 pub use notify::{message_worth_syncing, worth_syncing};
+pub use queue::{FileRefusal, FileStatus, file_status};
 pub use state::{cursor, step_past};
 pub use sync::{
     Apply, Blocked, Newer, Pace, Refusal, Refused, SyncReport, Unknown, check_connection,

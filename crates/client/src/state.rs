@@ -346,6 +346,11 @@ async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
     }
 }
 
+/// Whether the client's tables are of this build's layout, refusing a later one, reading only.
+pub(crate) async fn current(conn: &mut SqliteConnection) -> Result<bool, Error> {
+    Ok(matches!(layout(conn).await?, Layout::Current))
+}
+
 /// Refuses client tables of a later layout, reading only.
 pub(crate) async fn check(conn: &mut SqliteConnection) -> Result<(), Error> {
     layout(conn).await.map(|_| ())

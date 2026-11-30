@@ -20,6 +20,7 @@ use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::fault::LogFault;
 use crate::files::{self, FilesReport};
+use crate::queue;
 use crate::rpc::{Body, Rpc, json};
 use crate::state::{self, Digest32, Sending};
 use crate::transport::{Method, Transport};
@@ -964,6 +965,7 @@ async fn run<T: Transport, A: Apply>(
         max,
         seal_at_most,
         blobs: caps.blobs,
+        now: started,
         max_ids: caps
             .max_query_ids
             .filter(|_| caps.blobs)
@@ -1111,6 +1113,8 @@ struct Sealing<'a> {
     seal_at_most: u32,
     /// The server offers files: an envelope is to be appended with its claims.
     blobs: bool,
+    /// The unix time in seconds when the sync began.
+    now: u64,
     /// Most ids one claiming append may name.
     max_ids: Option<usize>,
 }
@@ -1183,6 +1187,8 @@ impl Sealing<'_> {
             claims: Some(claims),
         };
         state::record_sending(conn, self.library, &sending).await?;
+        // Every file the envelope may name, held here or not: the upload sorts them out.
+        queue::add(conn, self.library, &outbox.files, self.now).await?;
         Ok(Claim::Sealed(sending, outbox.changes.len()))
     }
 }
