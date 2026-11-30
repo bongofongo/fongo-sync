@@ -47,7 +47,7 @@ const BOOKS: &str = "SELECT title || ' ' || COALESCE(status, '-') || ' ' || COAL
     FROM books ORDER BY 1";
 
 #[tokio::test]
-#[ignore = "a registry upgrade declaring a field over a value too long to send stops the device's sync until the value is shortened"]
+#[ignore = "a registry upgrade declaring a field over a value too long to send stops the device's sync; only uninstalling clears it"]
 async fn an_upgrade_declaring_a_field_over_a_long_value_holds_the_row_back() {
     for together in [false, true] {
         let mut peers = vec![
