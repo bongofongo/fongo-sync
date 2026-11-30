@@ -136,7 +136,7 @@ pub use fongo_sync_protocol as protocol;
 pub use fongo_sync_sqlite as sqlite;
 pub use library::{
     DeviceOffer, Registered, WrapListing, add_device, create_library, create_library_with,
-    join_library, join_library_with,
+    create_library_with_entitlement, join_library, join_library_with,
 };
 pub use notify::{message_worth_syncing, worth_syncing};
 pub use queue::{FileRefusal, FileStatus, file_status};

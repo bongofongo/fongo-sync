@@ -50,6 +50,19 @@ pub struct Library {
     pub devices: Vec<DeviceRecord>,
     pub log: Vec<Vec<u8>>,
     pub files: blobs::Files,
+    /// What the newest token taken for it gave, as `(paid_until, iat)`.
+    pub entitlement: Option<(u64, u64)>,
+}
+
+/// A token the server's entitlement policy reads, registered by a test with [`Server::issue`]:
+/// it names one library, gives that library the service until `paid_until`, was issued at `iat`
+/// and verifies until `exp`.
+#[derive(Debug, Clone, Copy)]
+pub struct Token {
+    pub library: LibraryId,
+    pub paid_until: u64,
+    pub iat: u64,
+    pub exp: u64,
 }
 
 pub struct State {
@@ -112,6 +125,14 @@ pub struct State {
     /// Most device records, removed ones included and the recovery key not, a library may have;
     /// a new key past it is refused `device_limit`, while restoring a removed key adds none.
     pub max_device_records: Option<usize>,
+    /// Creating a library needs a valid token, and the library is entitled while the server's
+    /// clock is at or before what the newest token it took gave.
+    pub requires_entitlement: bool,
+    /// The tokens the policy can verify.
+    pub tokens: HashMap<String, Token>,
+    /// A create's token is checked before whether the library exists, the other order the
+    /// protocol allows.
+    pub policy_first: bool,
 }
 
 /// A request held in the transport: [`Hold::reached`] returns once it is, and [`Hold::release`]
@@ -215,6 +236,9 @@ impl Server {
                 lie_info: None,
                 store_wrong: None,
                 max_device_records: None,
+                requires_entitlement: false,
+                tokens: HashMap::new(),
+                policy_first: false,
             }),
         }
     }
@@ -521,6 +545,21 @@ impl Server {
     /// A library's files as the server holds them.
     pub fn files(&self, library: LibraryId) -> blobs::Files {
         self.with(|s| s.libraries[&library].files.clone())
+    }
+
+    /// Registers a token the policy verifies, and returns it.
+    pub fn issue(&self, library: LibraryId, paid_until: u64, iat: u64, exp: u64) -> String {
+        self.with(|s| {
+            let token = format!("token-{}", s.tokens.len());
+            let issued = Token {
+                library,
+                paid_until,
+                iat,
+                exp,
+            };
+            s.tokens.insert(token.clone(), issued);
+            token
+        })
     }
 
     pub fn count(&self, method: Method, path: &str) -> usize {
@@ -984,6 +1023,20 @@ impl State {
         Ok((seq, new))
     }
 
+    /// What `token` gives `library`, as `(paid_until, iat)`: refused `not_entitled` unless the
+    /// policy verifies it, for that library, before it expires.
+    fn verify_token(
+        &self,
+        token: Option<&str>,
+        library: LibraryId,
+    ) -> Result<(u64, u64), ErrorCode> {
+        token
+            .and_then(|t| self.tokens.get(t))
+            .filter(|t| t.library == library && self.now < t.exp)
+            .map(|t| (t.paid_until, t.iat))
+            .ok_or(ErrorCode::NotEntitled)
+    }
+
     fn hang(&mut self) {
         self.hung = true;
         if let Some(waker) = self.hung_waker.take() {
@@ -1055,8 +1108,16 @@ impl State {
                 if !create.verify() || (create.wrap.is_some() && !create.verify_wrap()) {
                     return Err(ErrorCode::InvalidProof);
                 }
+                let token = create.entitlement.as_deref();
+                let mut entitlement = None;
+                if self.requires_entitlement && self.policy_first {
+                    entitlement = Some(self.verify_token(token, create.library)?);
+                }
                 if self.libraries.contains_key(&create.library) {
                     return Err(ErrorCode::LibraryExists);
+                }
+                if self.requires_entitlement && entitlement.is_none() {
+                    entitlement = Some(self.verify_token(token, create.library)?);
                 }
                 let devices = vec![
                     DeviceRecord {
@@ -1084,6 +1145,7 @@ impl State {
                         devices: devices.clone(),
                         log: Vec::new(),
                         files: blobs::Files::default(),
+                        entitlement,
                     },
                 );
                 Ok(json(201, &Devices { devices }))
