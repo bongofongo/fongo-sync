@@ -116,6 +116,7 @@ mod tests {
             (ErrorCode::QuotaExceeded, Standing::OverAllowance),
             (ErrorCode::DeviceLimit, Standing::DeviceLimit),
         ];
+        assert!(!refused(ErrorCode::QuotaExceeded).is_temporary());
         for (code, standing) in cases {
             assert_eq!(refused(code).standing(), Some(standing), "{code:?}");
         }
@@ -125,9 +126,11 @@ mod tests {
             ErrorCode::LibraryExists,
             ErrorCode::Unknown,
             ErrorCode::Unauthenticated,
+            ErrorCode::RateLimited,
         ] {
             assert_eq!(refused(code).standing(), None, "{code:?}");
         }
+        assert!(refused(ErrorCode::RateLimited).is_temporary());
         assert_eq!(Error::ClockSkew.standing(), None);
         assert_eq!(Error::MalformedResponse("x").standing(), None);
     }

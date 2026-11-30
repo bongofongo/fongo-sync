@@ -758,6 +758,113 @@ async fn refusals_for_the_library_stop_uploads_and_rows_still_sync() {
     assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
 }
 
+fn rate_limited(error: &Error) -> bool {
+    error.is_temporary()
+        && error.standing().is_none()
+        && matches!(
+            error,
+            Error::Server {
+                code: ErrorCode::RateLimited,
+                ..
+            }
+        )
+}
+
+/// A server over a temporary limit mid-run stops the run as temporary: no file is parked or
+/// marked, nothing reads as over the allowance, and the next run finishes every file at once.
+#[tokio::test]
+async fn a_rate_limited_upload_stops_and_the_next_run_finishes() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let files = [
+        a.write("Middlemarch", "cover", &bytes(31, 300)).await,
+        a.write("Romola", "cover", &bytes(32, 400)).await,
+        a.write("Felix Holt", "text", &bytes(33, 2 * FILE_CHUNK_LEN + 5))
+            .await,
+    ];
+    a.sync(&server).await.unwrap();
+    // The first run's walk of the state's references opens each file: walk it first.
+    a.download(&server).await.unwrap();
+    // Once one file is complete, every later write of a blob is over the limit.
+    let mut finished = false;
+    server.rate_limit_if(move |r| {
+        let write = r.method == Method::Post
+            && r.target.contains("/blobs/")
+            && !r.target.ends_with("/query");
+        let limited = write && finished;
+        finished |= r.target.ends_with("/whole") || r.target.ends_with("/complete");
+        limited
+    });
+    let error = a.upload(&server).await.unwrap_err();
+    assert!(rate_limited(&error), "{error:?}");
+    server.behave();
+    let held = files.map(|f| complete(&server, &a, &f));
+    assert_eq!(held.iter().filter(|h| **h).count(), 1, "{held:?}");
+    for (file, held) in files.iter().zip(held) {
+        if !held {
+            assert_eq!(
+                a.status(&[*file]).await,
+                [FileStatus::ToUpload { refused: None }]
+            );
+        }
+    }
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (2, 0, None), "{report:?}");
+    assert!(files.iter().all(|f| complete(&server, &a, f)));
+}
+
+/// A download run stopped by a temporary limit parks nothing, and the next one finishes.
+#[tokio::test]
+async fn a_rate_limited_download_stops_and_the_next_run_finishes() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let small = bytes(34, 300);
+    let large = bytes(35, 2 * FILE_CHUNK_LEN + 9);
+    let files = [
+        a.write("Middlemarch", "cover", &small).await,
+        a.write("Romola", "cover", &large).await,
+    ];
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    server.rate_limit_if(|r| r.method == Method::Get && r.target.ends_with("/chunks/1"));
+    let error = b.download(&server).await.unwrap_err();
+    assert!(rate_limited(&error), "{error:?}");
+    server.behave();
+    for status in b.status(&files).await {
+        assert!(
+            matches!(
+                status,
+                FileStatus::ToDownload { refused: None, .. } | FileStatus::Idle
+            ),
+            "{status:?}"
+        );
+    }
+    assert!(!b.store.holds(&files[1]));
+    let report = b.download(&server).await.unwrap();
+    assert_eq!(report.parked, 0, "{report:?}");
+    assert_eq!(b.store.get(&files[0]), Some(small));
+    assert_eq!(b.store.get(&files[1]), Some(large));
+}
+
+/// A temporary limit met while settling, after the rows went through, is noted as a failure that
+/// the next sync tries again, never as a refusal of the library, and the next sync settles.
+#[tokio::test]
+async fn a_rate_limited_settle_waits_for_the_next_sync() {
+    let (server, [mut a, _b]) = blob_server().await;
+    a.write("Middlemarch", "cover", &bytes(36, 300)).await;
+    server.rate_limit_if(|r| r.target.ends_with("/settled"));
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(
+        (report.files.refused, report.files.settled),
+        (None, None),
+        "{report:?}"
+    );
+    assert!(report.files.failed.is_some(), "{report:?}");
+    server.behave();
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.refused, None, "{report:?}");
+    assert!(report.files.settled.is_some(), "{report:?}");
+}
+
 /// A file uploaded that nothing refers to becomes a candidate to retire, so it is retired.
 #[tokio::test]
 async fn an_upload_nothing_refers_to_becomes_a_candidate_to_retire() {

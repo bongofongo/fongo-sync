@@ -80,6 +80,9 @@ pub struct State {
     lose_if: Option<Lose>,
     /// Fails each request it returns true for before it reaches the server.
     fail_if: Option<Lose>,
+    /// Refuses each request it returns true for with `rate_limited` and a `retry-after`, as a
+    /// server over one of its temporary limits does, handling nothing.
+    rate_limit_if: Option<Lose>,
     pub counted: usize,
     /// The n-th request from when it was set never reaches the server.
     fail_at: Option<usize>,
@@ -219,6 +222,7 @@ impl Server {
                 store_again: false,
                 lose_if: None,
                 fail_if: None,
+                rate_limit_if: None,
                 counted: 0,
                 fail_at: None,
                 lose_at: None,
@@ -327,6 +331,10 @@ impl Server {
         hold
     }
 
+    pub fn rate_limit_if(&self, f: impl FnMut(&Request) -> bool + Send + 'static) {
+        self.with(|s| s.rate_limit_if = Some(Box::new(f)));
+    }
+
     pub fn respond(&self, f: impl FnMut(&Request) -> Option<Response> + Send + 'static) {
         self.with(|s| s.respond = Some(Box::new(f)));
     }
@@ -341,6 +349,7 @@ impl Server {
             s.respond = None;
             s.lose_if = None;
             s.fail_if = None;
+            s.rate_limit_if = None;
             s.store_again = false;
             s.stale_devices = false;
             s.hidden.clear();
@@ -628,8 +637,14 @@ impl Server {
         state
             .requests
             .push((request.method, request.target.clone()));
+        let limited = state.rate_limit_if.as_mut().is_some_and(|f| f(&request));
         let response = match state.respond.as_mut().and_then(|f| f(&request)) {
             Some(response) => response,
+            None if limited => {
+                let mut response = error(ErrorCode::RateLimited);
+                response.headers.push(("retry-after".into(), "30".into()));
+                response
+            }
             None => state.handle(&request).unwrap_or_else(error),
         };
         state.answered.push(response.body.len());

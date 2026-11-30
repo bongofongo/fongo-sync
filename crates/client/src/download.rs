@@ -361,7 +361,8 @@ async fn accepted<T: Transport, N: Fn() -> u64 + Sync>(
 /// ten minutes, after which the next run starts that file afresh.
 ///
 /// It fails, leaving the row as it was, on a transport error, [`Error::ClockSkew`], a removed
-/// device or a database error. Run it on a connection of its own, beside [`crate::sync`].
+/// device, a server over a temporary limit ([`Error::is_temporary`]) or a database error. Run it
+/// on a connection of its own, beside [`crate::sync`].
 #[allow(clippy::too_many_arguments)]
 pub async fn download<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,

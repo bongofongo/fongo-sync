@@ -750,6 +750,38 @@ async fn garbage_and_refusals_from_the_server_are_typed_errors() {
     settle(&mut [a, b], &server).await;
 }
 
+/// A server over a temporary limit fails the sync as temporary, never as a standing; the outbox
+/// stays, and the next sync sends it.
+#[tokio::test]
+async fn a_rate_limited_sync_fails_as_temporary_and_the_next_sends_everything() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    for limited in [is_append as fn(&Request) -> bool, |r| {
+        r.method == Method::Get
+    }] {
+        server.rate_limit_if(limited);
+        let error = a.sync(&server).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Server {
+                    status: 429,
+                    code: ErrorCode::RateLimited
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.is_temporary());
+        assert_eq!(error.standing(), None);
+        server.behave();
+    }
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.settings().await, ["font=serif"]);
+    settle(&mut [a, b], &server).await;
+}
+
 #[tokio::test]
 async fn a_server_speaking_a_newer_protocol_or_a_wrong_clock_is_named() {
     let server = Server::new();

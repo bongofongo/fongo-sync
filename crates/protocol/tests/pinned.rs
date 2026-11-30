@@ -309,6 +309,7 @@ fn error_codes_and_headers_do_not_drift() {
         ("envelope_wrong_library", 422),
         ("envelope_wrong_device", 422),
         ("envelope_bad_signature", 422),
+        ("rate_limited", 429),
         ("internal", 500),
         ("library_full", 507),
         ("quota_exceeded", 507),

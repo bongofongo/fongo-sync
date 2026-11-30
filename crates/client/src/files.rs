@@ -459,11 +459,12 @@ where
     Ok(())
 }
 
-/// Turns a server's refusal into `Ok(None)`, noting it in the report.
+/// Turns a server's refusal into `Ok(None)`, noting it in the report; a temporary limit ends the
+/// phase, as a lost answer does.
 fn refused<V>(result: Result<V, Error>, report: &mut FilesReport) -> Result<Option<V>, Error> {
     match result {
         Ok(v) => Ok(Some(v)),
-        Err(Error::Server { code, .. }) => {
+        Err(Error::Server { code, .. }) if code != ErrorCode::RateLimited => {
             report.refused = Some(code);
             Ok(None)
         }

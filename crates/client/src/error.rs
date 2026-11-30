@@ -123,6 +123,25 @@ pub enum Error {
     NotOffered(crate::Feature),
 }
 
+impl Error {
+    /// Whether trying the same call again later can succeed with nothing changed in between: the
+    /// transport had no response ([`Error::Transport`]), or the server is over one of its
+    /// temporary limits ([`ErrorCode::RateLimited`]), which says nothing about the library or this
+    /// device and is never a [`crate::Standing`]. Nothing is lost; back off and call again. The
+    /// server may have sent a `retry-after` header, which an application whose transport keeps
+    /// it may honour; the client does not read it.
+    pub fn is_temporary(&self) -> bool {
+        matches!(
+            self,
+            Error::Transport(_)
+                | Error::Server {
+                    code: ErrorCode::RateLimited,
+                    ..
+                }
+        )
+    }
+}
+
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Error {
         Error::Database(error.into())

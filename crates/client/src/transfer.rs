@@ -69,13 +69,19 @@ pub(crate) enum Outcome {
 
 /// Whether a failure is the file's own, to set it aside and go on with the next: the store
 /// failed on it, or the server answered it in a way this build does not expect. A transport
-/// failure, a clock too far off, a removed device or a database failure ends the run.
+/// failure, a clock too far off, a removed device, a server over a temporary limit or a database
+/// failure ends the run.
 pub(crate) fn file_failure(error: &Error) -> bool {
     match error {
         Error::Store(_) | Error::MalformedResponse(_) => true,
-        Error::Server { code, .. } => *code != ErrorCode::DeviceRemoved,
+        Error::Server { code, .. } => !ends_the_run(*code),
         _ => false,
     }
+}
+
+/// Whether a refusal is the run's rather than one request's.
+fn ends_the_run(code: ErrorCode) -> bool {
+    matches!(code, ErrorCode::DeviceRemoved | ErrorCode::RateLimited)
 }
 
 /// A request's answer: its body, or the code the server refused it with. Any other failure is
@@ -85,7 +91,7 @@ pub(crate) type Answer = Result<Vec<u8>, ErrorCode>;
 fn answer(result: Result<Vec<u8>, Error>) -> Result<Answer, Error> {
     match result {
         Ok(body) => Ok(Ok(body)),
-        Err(Error::Server { code, .. }) if code != ErrorCode::DeviceRemoved => Ok(Err(code)),
+        Err(Error::Server { code, .. }) if !ends_the_run(code) => Ok(Err(code)),
         Err(error) => Err(error),
     }
 }
@@ -342,8 +348,9 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// holding it leaves it alone. A store failure, or an answer this build does not expect, about
 /// one file sets that file aside with the same backoff, and the run goes on with the next. It
 /// stops at a refusal for the whole library ([`TransferReport::stopped`]), and fails, leaving the
-/// queue as it was, on a transport error, [`Error::ClockSkew`], a removed device or a database
-/// error. `now` gives the current unix time in seconds.
+/// queue as it was, on a transport error, [`Error::ClockSkew`], a removed device, a server over a
+/// temporary limit ([`Error::is_temporary`]) or a database error. `now` gives the current unix
+/// time in seconds.
 ///
 /// Run it on a connection of its own, beside [`crate::sync`]; a run dropped at any point is
 /// taken up again by a later one, once its hold on the file it was sending has run out.
