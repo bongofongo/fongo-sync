@@ -452,3 +452,49 @@ async fn a_row_moved_to_another_id_leaves_it_before_it_arrives() {
         assert!(edit < left && left < arrived, "{clock:?}: {sent:?}");
     }
 }
+
+/// A row captured before a suspend, and another written while suspended that joins its record:
+/// the write made while suspended is the later, and wins, whichever row it is and wherever the
+/// clock stood.
+#[tokio::test]
+async fn a_write_made_while_suspended_wins_over_one_captured_before() {
+    let mut failures = Vec::new();
+    for (captured, suspended) in [(1, 2), (2, 1)] {
+        for clock in CLOCKS {
+            let world = World::new(5);
+            let mut peers = vec![
+                Peer::in_world(&world, 0, SCHEMA, registry(false)).await,
+                Peer::in_world(&world, 1, SCHEMA, registry(false)).await,
+            ];
+            peers[0]
+                .run("INSERT INTO t (id, k, v) VALUES (1, 1, 'a'), (2, 2, 'c'), (3, 3, 'e')")
+                .await;
+            let mut hub = Vec::new();
+            settle(&mut peers, &mut hub).await;
+            world.later(1_000);
+            world.hold(clock == Clock::Frozen);
+            peers[0]
+                .run(&format!(
+                    "UPDATE t SET k = 0, v = 'captured' WHERE id = {captured}"
+                ))
+                .await;
+            peers[0].suspend().await;
+            before_write(clock, &world, &mut peers[0]).await;
+            peers[0]
+                .run(&format!(
+                    "UPDATE t SET k = 0, v = 'suspended' WHERE id = {suspended}"
+                ))
+                .await;
+            peers[0].resume(Resume::Send).await;
+            after_writes(clock, &world);
+            settle(&mut peers, &mut hub).await;
+            let shown = same_everywhere(&mut peers, "SELECT k || v FROM t ORDER BY k, v").await;
+            if shown != ["0suspended", "3e"] {
+                failures.push(format!(
+                    "captured {captured}, suspended {suspended}, {clock:?}: {shown:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
