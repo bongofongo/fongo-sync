@@ -117,6 +117,10 @@ pub enum Error {
     /// sets the file the store failed on aside and goes on with the next.
     #[error("the file store failed: {0}")]
     Store(#[source] StoreError),
+    /// The server's capabilities say it does not offer what the call needs. Nothing was sent but
+    /// the request for them.
+    #[error("the server does not offer {0:?}")]
+    NotOffered(crate::Feature),
 }
 
 impl From<sqlx::Error> for Error {

@@ -1,6 +1,9 @@
 //! An in-memory sync server that follows the protocol closely enough to drive the client, and can
 //! be told to misbehave; replicas over in-memory SQLite to sync through it; and a writer of
 //! envelopes in formats this build does not read.
+//!
+//! Where it differs from a server that follows the protocol: restoring a removed key replaces
+//! its whole record with the one the request makes.
 
 pub mod blobs;
 pub mod store;
@@ -11,9 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use fongo_sync_client::protocol::api::{
     AddDevice, Appended, BatchPage, BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities,
-    ClaimingAppend, CompleteBlob, CompleteBlobs, CreateLibrary, DeviceRecord, Devices, ErrorBody,
-    ErrorCode, HaveChunk, MissingBlobs, ReadBatches, RetireBlobs, Route, Settled, SignedWrapKey,
-    StoredBatch,
+    ClaimingAppend, CompleteBlob, CompleteBlobs, CreateLibrary, DeviceRecord, Devices, Entitlement,
+    ErrorBody, ErrorCode, HaveChunk, LibraryStatus, MissingBlobs, ReadBatches, RemoveDevice,
+    RetireBlobs, Route, Settled, SignedWrapKey, StoredBatch,
 };
 use fongo_sync_client::protocol::{
     BATCH_FORMAT, BlobId, DeviceId, Envelope, FileRef, FileSealer, HEADER_DEVICE, HEADER_NONCE,
@@ -47,6 +50,19 @@ pub struct Library {
     pub devices: Vec<DeviceRecord>,
     pub log: Vec<Vec<u8>>,
     pub files: blobs::Files,
+    /// What the newest token taken for it gave, as `(paid_until, iat)`.
+    pub entitlement: Option<(u64, u64)>,
+}
+
+/// A token the server's entitlement policy reads, registered by a test with [`Server::issue`]:
+/// it names one library, gives that library the service until `paid_until`, was issued at `iat`
+/// and verifies until `exp`.
+#[derive(Debug, Clone, Copy)]
+pub struct Token {
+    pub library: LibraryId,
+    pub paid_until: u64,
+    pub iat: u64,
+    pub exp: u64,
 }
 
 pub struct State {
@@ -93,7 +109,8 @@ pub struct State {
     hold: Option<(Lose, bool, Arc<Hold>)>,
     /// Most blob records a library may have; `library_full` past it.
     pub max_records: Option<usize>,
-    /// Whether libraries are entitled to store files; when not, writes of blobs are refused.
+    /// Whether libraries may be entitled at all: false makes every library lapsed, whatever
+    /// [`State::requires_entitlement`] and its tokens say. See [`State::is_entitled`].
     pub entitled: bool,
     /// Most stored blob bytes per library; past it, writes that store bytes are refused.
     pub allowance: Option<u64>,
@@ -106,6 +123,20 @@ pub struct State {
     /// Rewrites each chunk before it is stored, as a server that keeps other bytes than it was
     /// sent would; its `have` then reports what it stored.
     store_wrong: Option<StoreWrong>,
+    /// Most device records, removed ones included and the recovery key not, a library may have;
+    /// a new key past it is refused `device_limit`, while restoring a removed key adds none.
+    pub max_device_records: Option<usize>,
+    /// Creating a library needs a valid token, and the library is entitled while the server's
+    /// clock is at or before what the newest token it took gave.
+    pub requires_entitlement: bool,
+    /// The tokens the policy can verify.
+    pub tokens: HashMap<String, Token>,
+    /// A create's token is checked before whether the library exists, the other order the
+    /// protocol allows.
+    pub policy_first: bool,
+    /// Each device a removal took out, with its library: the server closes its notification
+    /// channels then.
+    pub closed: Vec<(LibraryId, DeviceId)>,
 }
 
 /// A request held in the transport: [`Hold::reached`] returns once it is, and [`Hold::release`]
@@ -208,6 +239,11 @@ impl Server {
                 lie_have: None,
                 lie_info: None,
                 store_wrong: None,
+                max_device_records: None,
+                requires_entitlement: false,
+                tokens: HashMap::new(),
+                policy_first: false,
+                closed: Vec::new(),
             }),
         }
     }
@@ -516,6 +552,21 @@ impl Server {
         self.with(|s| s.libraries[&library].files.clone())
     }
 
+    /// Registers a token the policy verifies, and returns it.
+    pub fn issue(&self, library: LibraryId, paid_until: u64, iat: u64, exp: u64) -> String {
+        self.with(|s| {
+            let token = format!("token-{}", s.tokens.len());
+            let issued = Token {
+                library,
+                paid_until,
+                iat,
+                exp,
+            };
+            s.tokens.insert(token.clone(), issued);
+            token
+        })
+    }
+
     pub fn count(&self, method: Method, path: &str) -> usize {
         self.with(|s| {
             s.requests
@@ -655,9 +706,6 @@ impl State {
         if record.recovery {
             return Err(ErrorCode::Forbidden);
         }
-        if record.removed {
-            return Err(ErrorCode::DeviceRemoved);
-        }
         Ok(record)
     }
 
@@ -673,7 +721,7 @@ impl State {
     /// Refuses a write of a blob that stores bytes while the library is not entitled or over its
     /// allowance.
     fn may_store(&self, id: LibraryId, adding: u64) -> Result<(), ErrorCode> {
-        if !self.entitled {
+        if !self.is_entitled(id) {
             return Err(ErrorCode::NotEntitled);
         }
         let used = self.libraries[&id].files.used();
@@ -717,7 +765,7 @@ impl State {
             _ => {}
         }
         if !complete {
-            if !self.entitled {
+            if !self.is_entitled(id) {
                 return Err(ErrorCode::NotEntitled);
             }
             if !files.uploads.contains_key(&blob) {
@@ -770,7 +818,7 @@ impl State {
             let adding = body.len() as u64;
             let replaced = b.chunks.get(&n).map_or(0, |c| c.len() as u64);
             self.may_store(id, adding.saturating_sub(replaced))?;
-        } else if !self.entitled {
+        } else if !self.is_entitled(id) {
             return Err(ErrorCode::NotEntitled);
         }
         if let Some(f) = self.store_wrong.as_mut() {
@@ -815,7 +863,7 @@ impl State {
             if held != asked.digest {
                 return Err(ErrorCode::BlobMismatch);
             }
-            if !self.entitled {
+            if !self.is_entitled(id) {
                 return Err(ErrorCode::NotEntitled);
             }
             self.libraries
@@ -961,10 +1009,15 @@ impl State {
             .caps
             .max_library_bytes
             .is_some_and(|max| (held + envelope.len()) as u64 > max);
-        if full && (stored.is_none() || self.store_again) {
+        let new = stored.is_none() || self.store_again;
+        if full && new {
             return Err(ErrorCode::LibraryFull);
         }
         self.room(id, ids)?;
+        // An envelope the log holds is recognised before the policy, as the protocol allows.
+        if new {
+            self.writable(id)?;
+        }
         let now = self.now;
         let store_again = self.store_again;
         let library = self.libraries.get_mut(&id).unwrap();
@@ -978,6 +1031,49 @@ impl State {
         let at = if new { seq } else { library.log.len() as u64 };
         library.files.claim(ids, at, now);
         Ok((seq, new))
+    }
+
+    /// What `token` gives `library`, as `(paid_until, iat)`: refused `not_entitled` unless the
+    /// policy verifies it, for that library, before it expires.
+    fn verify_token(
+        &self,
+        token: Option<&str>,
+        library: LibraryId,
+    ) -> Result<(u64, u64), ErrorCode> {
+        token
+            .and_then(|t| self.tokens.get(t))
+            .filter(|t| t.library == library && self.now < t.exp)
+            .map(|t| (t.paid_until, t.iat))
+            .ok_or(ErrorCode::NotEntitled)
+    }
+
+    /// Whether the library is entitled now: unless `entitled` is false, always where the policy
+    /// requires no entitlement, and otherwise while the newest token taken covers the clock. Every
+    /// write the protocol refuses `not_entitled`, envelopes and blobs alike, asks this.
+    fn is_entitled(&self, id: LibraryId) -> bool {
+        self.entitled
+            && (!self.requires_entitlement
+                || self.libraries[&id]
+                    .entitlement
+                    .is_some_and(|(paid_until, _)| self.now <= paid_until))
+    }
+
+    /// Refuses a write to a library that is not entitled.
+    fn writable(&self, id: LibraryId) -> Result<(), ErrorCode> {
+        if self.is_entitled(id) {
+            Ok(())
+        } else {
+            Err(ErrorCode::NotEntitled)
+        }
+    }
+
+    /// The library's status: the stored blob bytes and the allowance they count against.
+    fn status(&self, id: LibraryId) -> LibraryStatus {
+        LibraryStatus {
+            entitled: self.is_entitled(id),
+            used_bytes: self.libraries[&id].files.used(),
+            allowance_bytes: self.allowance,
+        }
     }
 
     fn hang(&mut self) {
@@ -1009,19 +1105,35 @@ impl State {
         Ok(())
     }
 
-    /// The record of the library's key that signed the request.
+    /// The record of the library's key that signed the request, checked in the server's order:
+    /// the library, the key, the signature, the nonce, and only then whether the key was removed.
+    /// Every request that is served moves the key's `last_seen` to the start of the hour; one
+    /// refused as removed does not, which the protocol allows.
     fn member(&mut self, request: &Request, id: LibraryId) -> Result<DeviceRecord, ErrorCode> {
         let device = DeviceId::from_hex(header(request, HEADER_DEVICE)?)
             .ok_or(ErrorCode::Unauthenticated)?;
         let library = self.libraries.get(&id).ok_or(ErrorCode::LibraryNotFound)?;
-        let record = library
+        let key = library
             .devices
             .iter()
             .find(|d| DeviceId::of(&d.public_key) == device)
-            .cloned()
+            .map(|d| d.public_key)
             .ok_or(ErrorCode::UnknownDevice)?;
-        self.authenticate(request, &record.public_key)?;
-        Ok(record)
+        self.authenticate(request, &key)?;
+        let hour = self.now - self.now % 3600;
+        let record = self
+            .libraries
+            .get_mut(&id)
+            .unwrap()
+            .devices
+            .iter_mut()
+            .find(|d| d.public_key == key)
+            .unwrap();
+        if record.removed {
+            return Err(ErrorCode::DeviceRemoved);
+        }
+        record.last_seen = Some(hour);
+        Ok(record.clone())
     }
 
     fn handle(&mut self, request: &Request) -> Result<Response, ErrorCode> {
@@ -1035,8 +1147,16 @@ impl State {
                 if !create.verify() || (create.wrap.is_some() && !create.verify_wrap()) {
                     return Err(ErrorCode::InvalidProof);
                 }
+                let token = create.entitlement.as_deref();
+                let mut entitlement = None;
+                if self.requires_entitlement && self.policy_first {
+                    entitlement = Some(self.verify_token(token, create.library)?);
+                }
                 if self.libraries.contains_key(&create.library) {
                     return Err(ErrorCode::LibraryExists);
+                }
+                if self.requires_entitlement && entitlement.is_none() {
+                    entitlement = Some(self.verify_token(token, create.library)?);
                 }
                 let devices = vec![
                     DeviceRecord {
@@ -1047,7 +1167,7 @@ impl State {
                             .stored_proof
                             .unwrap_or(create.member_proof.map(Into::into)),
                         removed: false,
-                        last_seen: None,
+                        last_seen: Some(self.now - self.now % 3600),
                     },
                     DeviceRecord {
                         public_key: create.recovery_key,
@@ -1064,6 +1184,7 @@ impl State {
                         devices: devices.clone(),
                         log: Vec::new(),
                         files: blobs::Files::default(),
+                        entitlement,
                     },
                 );
                 Ok(json(201, &Devices { devices }))
@@ -1085,6 +1206,7 @@ impl State {
                     return Err(ErrorCode::InvalidProof);
                 }
                 let max = self.caps.max_devices;
+                let max_records = self.max_device_records;
                 let library = self.libraries.get_mut(&id).unwrap();
                 let record = DeviceRecord {
                     public_key: add.device_key,
@@ -1102,6 +1224,8 @@ impl State {
                     .filter(|d| !d.recovery && !d.removed)
                     .count();
                 let full = max.is_some_and(|max| live >= max as usize);
+                let records = library.devices.iter().filter(|d| !d.recovery).count();
+                let no_record = max_records.is_some_and(|max| records >= max);
                 let status = match library
                     .devices
                     .iter_mut()
@@ -1113,10 +1237,10 @@ impl State {
                         *listed = record;
                         201
                     }
-                    None if full => return Err(ErrorCode::DeviceLimit),
+                    None if full || no_record => return Err(ErrorCode::DeviceLimit),
                     None => {
                         library.devices.push(record);
-                        200
+                        201
                     }
                 };
                 Ok(json(
@@ -1175,6 +1299,7 @@ impl State {
                     .map_err(|_| ErrorCode::MalformedRequest)?;
                 self.id_list(&asked.ids)?;
                 self.room(id, &asked.ids)?;
+                self.writable(id)?;
                 let now = self.now;
                 let library = self.libraries.get_mut(&id).unwrap();
                 let head = library.log.len() as u64;
@@ -1210,6 +1335,7 @@ impl State {
                 let retire: RetireBlobs = serde_json::from_slice(&request.body)
                     .map_err(|_| ErrorCode::MalformedRequest)?;
                 self.id_list(&retire.ids)?;
+                self.writable(id)?;
                 let now = self.now;
                 let library = self.libraries.get_mut(&id).unwrap();
                 if retire.through > library.log.len() as u64 {
@@ -1248,6 +1374,42 @@ impl State {
                     headers: Vec::new(),
                     body: Vec::new(),
                 })
+            }
+            (Route::RemoveDevice(_), _) if !self.caps.device_removal => Err(ErrorCode::NotFound),
+            (Route::RemoveDevice(id), Method::Post) => {
+                self.device(request, id)?;
+                let remove: RemoveDevice = serde_json::from_slice(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                let library = self.libraries.get_mut(&id).unwrap();
+                let mut devices = Devices {
+                    devices: library.devices.clone(),
+                };
+                let live = devices
+                    .settling()
+                    .any(|d| DeviceId::of(&d.public_key) == remove.device);
+                devices.remove(remove.device)?;
+                library.devices = devices.devices.clone();
+                if live {
+                    self.closed.push((id, remove.device));
+                }
+                Ok(json(200, &devices))
+            }
+            (Route::Status(id), Method::Get) => {
+                self.device(request, id)?;
+                Ok(json(200, &self.status(id)))
+            }
+            (Route::Entitlement(id), Method::Post) => {
+                self.device(request, id)?;
+                let presented: Entitlement = serde_json::from_slice(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                if self.requires_entitlement {
+                    let (paid_until, iat) = self.verify_token(Some(&presented.entitlement), id)?;
+                    let library = self.libraries.get_mut(&id).unwrap();
+                    if library.entitlement.is_none_or(|(_, held)| iat > held) {
+                        library.entitlement = Some((paid_until, iat));
+                    }
+                }
+                Ok(json(200, &self.status(id)))
             }
             (Route::Batches(id), Method::Get) => {
                 if self.member(request, id)?.recovery {

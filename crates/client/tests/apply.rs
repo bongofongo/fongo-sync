@@ -130,6 +130,7 @@ fn copy_of(server: &Server) -> Server {
                     devices: library.devices.clone(),
                     log: library.log.clone(),
                     files: library.files.clone(),
+                    entitlement: library.entitlement,
                 };
                 (*id, copied)
             })

@@ -46,6 +46,15 @@ fn record(server: &Server, credentials: &Credentials) -> DeviceRecord {
         .expect("the device is listed")
 }
 
+/// The device's record as registered: without `last_seen`, which every request the key signs
+/// moves.
+fn registered(server: &Server, credentials: &Credentials) -> DeviceRecord {
+    DeviceRecord {
+        last_seen: None,
+        ..record(server, credentials)
+    }
+}
+
 fn assert_lost(result: Result<Registered, Error>) {
     match result {
         Err(Error::Transport(_)) => {}
@@ -299,12 +308,12 @@ async fn a_key_registered_with_another_wrap_key_is_reported_and_left_as_it_was()
 
     let recreated = Credentials::new(made.library().clone(), made.device().clone(), 0)
         .with_wrap_secret(WrapSecret::from_bytes(&[0x43; 32]));
-    let first = record(&server, &made);
+    let first = registered(&server, &made);
     assert!(matches!(
         create_library_with(&server, &recreated, now).await,
         Err(Error::RegisteredOtherwise { .. })
     ));
-    assert_eq!(record(&server, &made), first);
+    assert_eq!(registered(&server, &made), first);
     join_library_with(&server, &joined, now).await.unwrap();
     create_library_with(&server, &made, now).await.unwrap();
 }

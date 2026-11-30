@@ -24,10 +24,65 @@ use crate::transport::{Method, Transport};
 /// key, or with a membership proof other than the one these credentials make; a listing without
 /// either is a success, reported in [`Registered`].
 ///
+/// A server that requires an entitlement refuses this call with
+/// [`ErrorCode::NotEntitled`]; use [`create_library_with_entitlement`] there.
+///
 /// `now` gives the current unix time in seconds, for request timestamps.
 pub async fn create_library_with<T: Transport>(
     transport: &T,
     credentials: &Credentials,
+    now: impl Fn() -> u64 + Sync,
+) -> Result<Registered, Error> {
+    create(transport, credentials, None, now).await
+}
+
+/// [`create_library_with`] on a server that requires an entitlement to create a library:
+/// `entitlement` is the token the server's operator issued for [`Credentials::library_id`], sent
+/// with the request. A server that requires none ignores it.
+///
+/// The token names the library, so the order is: make the credentials with
+/// [`Credentials::for_new_library`], store them with a flag of the application's own saying that
+/// the creation is pending, obtain a token for their library id, then call. Clear the flag once
+/// the call succeeds, and never call this or [`create_library_with`] with stored credentials
+/// whose creation is not pending: were the library deleted from the server, the call would
+/// quietly create it again, empty, and every other device would be refused as
+/// [`ErrorCode::UnknownDevice`].
+///
+/// A create whose response was lost is repeated with the same credentials, and any token, an
+/// expired one included: whatever order the server checks the token and the library's existence
+/// in, a library these credentials created counts as created, so one set of credentials makes at
+/// most one library.
+///
+/// The token is a bearer secret: whoever holds it may present it. This crate sends it only in
+/// this request and never puts it in an [`Error`]; the application must not log it either.
+///
+/// Errors to handle, besides those of [`create_library_with`]:
+/// - [`ErrorCode::NotEntitled`]: the token is missing, expired, for another library or not one
+///   the server can verify, and the server lists no library created with these credentials:
+///   either none exists, or one does and lists this key removed, as when another device removed
+///   this one after the create. Obtain a fresh token for the same library id and call again with
+///   the same credentials; if a fresh token is refused too, tell the user that their subscription
+///   could not be confirmed for this library. Where the key is listed removed, a fresh token
+///   gets [`ErrorCode::LibraryExists`] instead, as below.
+/// - [`ErrorCode::LibraryExists`]: other keys hold this library id, or, on a server that checks
+///   existence first, the library these credentials created lists this key removed, which
+///   [`join_library_with`] restores. Otherwise make new credentials and get a token for them;
+///   with random ids this practically never happens.
+/// - [`Error::Transport`]: whether the create took effect is unknown. Call again with the same
+///   credentials.
+pub async fn create_library_with_entitlement<T: Transport>(
+    transport: &T,
+    credentials: &Credentials,
+    entitlement: &str,
+    now: impl Fn() -> u64 + Sync,
+) -> Result<Registered, Error> {
+    create(transport, credentials, Some(entitlement), now).await
+}
+
+async fn create<T: Transport>(
+    transport: &T,
+    credentials: &Credentials,
+    entitlement: Option<&str>,
     now: impl Fn() -> u64 + Sync,
 ) -> Result<Registered, Error> {
     let rpc = Rpc {
@@ -38,12 +93,13 @@ pub async fn create_library_with<T: Transport>(
     let library = credentials.library();
     let device = credentials.device();
     let recovery = library.recovery_signing_key().verifying_key();
-    let request = match credentials.wrap_key() {
+    let mut request = match credentials.wrap_key() {
         Some(wrap) => CreateLibrary::with_wrap_key(library.id, device, recovery, wrap),
         None => CreateLibrary::new(library.id, device, recovery),
     }
     .with_member_proof(library)
     .expect("the request is made for these keys' library");
+    request.entitlement = entitlement.map(str::to_owned);
     let body = serde_json::to_vec(&request).expect("protocol messages serialise");
     let devices = match rpc
         .call(
@@ -55,14 +111,16 @@ pub async fn create_library_with<T: Transport>(
         .await
     {
         Ok(response) => json(&response, "the device list is not the documented JSON")?,
+        // A server may check the entitlement before the library's existence, so a repeat of a
+        // create that took effect can be refused either way.
         Err(
-            exists @ Error::Server {
-                code: ErrorCode::LibraryExists,
+            refused @ Error::Server {
+                code: ErrorCode::LibraryExists | ErrorCode::NotEntitled,
                 ..
             },
         ) => match created_before(&rpc, library, device, &recovery).await {
             Ok(Some(devices)) => devices,
-            Ok(None) | Err(Error::Server { .. }) => return Err(exists),
+            Ok(None) | Err(Error::Server { .. }) => return Err(refused),
             Err(error) => return Err(error),
         },
         Err(error) => return Err(error),
@@ -130,6 +188,13 @@ pub async fn create_library<T: Transport>(
 /// removed is restored. Because of that, an application told that this device was removed
 /// ([`ErrorCode::DeviceRemoved`]) must not repeat this call in a loop: on a server that follows
 /// the protocol, the repeat brings the device back.
+///
+/// That is also how a removed device rejoins, keeping its key: the server restores its record,
+/// which needs a free slot ([`crate::Standing::DeviceLimit`] otherwise) and keeps the record
+/// count where it was, and the next sync sends what the device had not sent before it was
+/// removed. Offer it only behind the recovery code or the operating system's own lock, never as
+/// a single tap: removal protects a lost device's library only from someone who cannot use the
+/// application on it.
 ///
 /// Fails with [`Error::RegisteredOtherwise`] when the key is already listed with another wrap key
 /// or a membership proof other than the one these credentials make; the listing is then left as
