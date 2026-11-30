@@ -33,7 +33,8 @@ pub enum Error {
     /// ([`Replica::record_max_envelope`](fongo_sync_sqlite::Replica::record_max_envelope)), so
     /// this comes only from a change put in the outbox without regard to the server's limit:
     /// collected before the first sync recorded it, as by a first install over rows already in
-    /// the tables made without the limit [`max_envelope`](crate::max_envelope) reads; collected
+    /// the tables made without the limit [`max_envelope`](crate::max_envelope) reads; adopted by
+    /// a registry upgrade from a column it newly declares, which holds no row back; collected
     /// before the server lowered it; or put there again by [`crate::resend_all`] after the
     /// server lowered it, which resends every value the device holds, those it received
     /// included, as they were sent while the limit was higher. Such a

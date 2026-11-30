@@ -2088,25 +2088,32 @@ async fn a_first_install_given_the_limit_holds_a_long_row_back_through_a_reopen(
 }
 
 /// The application's next version declares `notes.body`, whose column already holds a value too
-/// long to send, after a sync recorded the server's limit: the note is held back, and the device
-/// goes on syncing.
+/// long to send: the upgrade adopts the value found, as the oldest write, without regard to the
+/// limit, so every sync then stops with `ChangeTooLarge` naming the note, shortened or not, and
+/// loses nothing: this device keeps its rows and goes on applying, and the other goes on syncing.
 #[tokio::test]
-async fn an_upgrade_declaring_a_field_over_a_long_value_holds_the_row_back() {
+async fn an_upgrade_declaring_a_field_over_a_long_value_stops_the_sync_and_loses_nothing() {
     use fongo_sync_client::sqlite::{Collection, Registry};
-    let without_body = Registry::new(vec![
-        Collection::minted("books", "books", "id")
-            .field("title")
-            .field("year"),
-        Collection::minted("notes", "notes", "id").owner("book_id", "books"),
-        Collection::natural("settings", "settings", &["key"])
-            .field("key")
-            .field("value"),
-    ])
-    .unwrap();
+    let without_body = || {
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("year"),
+            Collection::minted("notes", "notes", "id").owner("book_id", "books"),
+            Collection::natural("settings", "settings", &["key"])
+                .field("key")
+                .field("value"),
+        ])
+        .unwrap()
+    };
     let server = Server::new();
     server.with(|s| s.caps.max_batch_bytes = Some(400));
     let made = create_library(&server, now).await.unwrap();
-    let mut a = Peer::new_over(made, &[], Replica::new(without_body)).await;
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut a = Peer::new_over(made, &[], Replica::new(without_body())).await;
+    let mut b = Peer::new_over(joined, &[], Replica::new(registry())).await;
     a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
         .await;
     a.run(&format!(
@@ -2115,12 +2122,42 @@ async fn an_upgrade_declaring_a_field_over_a_long_value_holds_the_row_back() {
     ))
     .await;
     a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
     a.replica = Replica::new(registry());
     let installed = a.replica.install_reported(&mut a.conn).await.unwrap();
-    assert_eq!(installed.too_large.len(), 1);
-    let report = a.sync(&server).await.unwrap();
-    assert_eq!(report.applied.too_large.len(), 1, "{report:#?}");
+    assert!(installed.too_large.is_empty());
+    for _ in 0..2 {
+        match a.sync(&server).await {
+            Err(Error::ChangeTooLarge {
+                collection, key, ..
+            }) => assert_eq!(
+                (collection.as_str(), key.as_deref()),
+                ("notes", Some("[1]"))
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    b.run("UPDATE books SET year = 1871").await;
+    b.sync(&server).await.unwrap();
+    assert!(a.sync(&server).await.is_err());
+    assert_eq!(
+        a.lines("SELECT title || ' ' || year || ' ' || length(n.body) FROM books JOIN notes n")
+            .await,
+        ["Middlemarch 1871 500"]
+    );
+    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+
+    // The change is already in the outbox: shortening the value does not clear it.
     a.run("UPDATE notes SET body = 'short'").await;
-    let report = a.sync(&server).await.unwrap();
-    assert!(report.applied.too_large.is_empty(), "{report:#?}");
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::ChangeTooLarge { .. })
+    ));
+    assert_eq!(a.lines("SELECT body FROM notes").await, ["short"]);
+    assert_eq!(a.settings().await, ["theme=dark"]);
+    assert_eq!(
+        b.lines("SELECT COALESCE(body, '-') FROM notes").await,
+        ["-"]
+    );
 }

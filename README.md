@@ -303,8 +303,9 @@ and the row keeps the application's write. Declaring such a row the same as anot
 would give the row up waits, reported in `Applied::held`, until it is. A delete of the row's
 record from elsewhere waits too, reported in `Applied::held`, with the row and the write it holds
 back left as they are; once the value is shortened, the delete removes the row. A registry that
-declares a field over a column already holding such a value holds that row back the same way,
-and takes the value as found once it fits. A row of a natural collection moved to another key is
+declares a field over a column already holding such a value does not hold that row back: the
+upgrade adopts the value found, as the oldest write, into the outbox, and the device's sync stops
+with `ChangeTooLarge` as described below. A row of a natural collection moved to another key is
 two rows to the kernel: the removal at the old key is sent, and only the row at the new key is
 held. While any row is held the device has a write it has not sent, so it never settles: no file
 retired anywhere in the library is deleted, and `may_drop` answers no on that device, until the
@@ -312,8 +313,8 @@ value is shortened.
 
 Before any sync has recorded a limit, a collect knows only the replica's own, none by default:
 a first install over rows already in the tables, or any collect made before the first sync,
-collects a long value into the outbox. Such a change, one collected before the server lowered
-its limit, and one put in the outbox again by `resend_all` after the server lowered it (a value
+collects a long value into the outbox. Such a change, one a registry upgrade adopted from a column
+it newly declares, one collected before the server lowered its limit, and one put in the outbox again by `resend_all` after the server lowered it (a value
 of this device's or one it received, sent while the limit was higher), stops the device from
 sending: every sync fails with `ChangeTooLarge`, naming the
 collection, field, entity and local row, and goes on applying what it receives. It cannot be

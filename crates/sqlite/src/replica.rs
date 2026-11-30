@@ -93,8 +93,9 @@ pub struct Collected {
 /// collected as usual. A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
 /// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
 /// reported in [`Applied::held`], until the write fits; a delete then removes the row. A field a
-/// registry declares over a column already holding such a value holds the row back the same
-/// way. A natural row moved to another key is two rows here: the removal at the old key is
+/// registry upgrade declares over a column already holding such a value does not hold the row
+/// back: the upgrade adopts the value into the outbox, where it stops the device's sync (see
+/// `fongo-sync-client`'s `ChangeTooLarge`). A natural row moved to another key is two rows here: the removal at the old key is
 /// collected, and only the row at the new key is held.
 ///
 /// While a row is held the database has a write not yet sent, so the device never settles: no
@@ -912,7 +913,8 @@ impl Replica {
 
     /// This replica, with every collect it makes holding back whole each row whose pending
     /// write includes a change that seals, alone, to an envelope longer than `max` bytes, as
-    /// [`fongo_sync_protocol::sealed_len`] counts it. Every collect, by any replica, also holds
+    /// [`fongo_sync_protocol::sealed_len`] counts it, though not a value a registry upgrade
+    /// adopts from a column it newly declares. Every collect, by any replica, also holds
     /// rows back by the limit recorded in the database ([`Replica::record_max_envelope`]), and
     /// takes the smaller of the two. With `None`, the default, this replica sets no limit of its
     /// own. An application that knows its server's limit before it first syncs, as at a first
@@ -937,7 +939,8 @@ impl Replica {
     /// already in the tables, a resume, a suspend, a collect or a step of one, an apply, a
     /// declaration), holds back whole each row whose pending write includes a change that seals,
     /// alone, to a longer envelope ([`TooLarge`]), taking the smaller of this and the replica's
-    /// own [`Replica::with_max_envelope`]. Kept in the kernel's tables, it lasts across opens
+    /// own [`Replica::with_max_envelope`]. A registry upgrade declaring a field over a column
+    /// already holding such a value holds no row back: it adopts the value into the outbox. Kept in the kernel's tables, it lasts across opens
     /// until recorded again; uninstalling forgets it. `fongo-sync-client`'s sync records the
     /// server's limit as it begins, before it collects anything. Returns whether the record
     /// changed; a record already right is only read, taking no write lock. Refused, changing
@@ -1775,7 +1778,6 @@ impl Replica {
         let facts = Facts { db };
         let mut changes = Vec::new();
         let mut set = BTreeSet::new();
-        let max = self.envelope_limit(db)?;
         let mapped = db.query(
             "SELECT key, gid FROM fongo_ids WHERE collection = ?1",
             &[Value::Text(c.name.clone())],
@@ -1787,15 +1789,6 @@ impl Replica {
             else {
                 continue;
             };
-            // A value too large to send is left to the collect, as a write found at adoption,
-            // which holds the row back until it fits: its image does not take the new fields.
-            if self.adopts_too_large(db, c, &key, &row, added, max)? {
-                db.exec(
-                    "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, 0, 0)",
-                    &[Value::Text(c.name.clone()), Value::Text(key.clone())],
-                )?;
-                continue;
-            }
             let mut found = Vec::new();
             let mut grouped = false;
             for f in added {
@@ -1844,32 +1837,6 @@ impl Replica {
         Ok((changes, set))
     }
 
-    /// Whether a value `row` holds for one of the fields just `added` is too large to send.
-    fn adopts_too_large(
-        &self,
-        db: &Db,
-        c: &Collection,
-        key: &str,
-        row: &Row,
-        added: &[String],
-        max: Option<u64>,
-    ) -> Result<bool> {
-        if max.is_none() {
-            return Ok(false);
-        }
-        for f in added {
-            let value = row.get(f).cloned().unwrap_or(Value::Null);
-            if value == Value::Null {
-                continue;
-            }
-            let edit = FieldEdit::Set(f.clone(), self.shared(db, c, f, &value)?);
-            if self.too_large_of(&c.name, key, &[edit], max).is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// After the sets `drawn` of fields that change together are drawn anew, writes made before
     /// hold only some fields of such a set, so it would not show whole. Each group whose set is
     /// not whole records it again with what its registers hold, and for a field the registry has
@@ -1892,7 +1859,6 @@ impl Replica {
         let mut changes = Vec::new();
         let mut set = BTreeSet::new();
         let mut done = BTreeSet::new();
-        let max = self.envelope_limit(db)?;
         let mapped = db.query(
             "SELECT key, gid FROM fongo_ids WHERE collection = ?1 ORDER BY key",
             &[Value::Text(c.name.clone())],
@@ -1903,10 +1869,6 @@ impl Replica {
             let Some(row) = read_row(db, c, &key)? else {
                 continue;
             };
-            // Left to the collect by `adopt_fields`, with every field just added.
-            if self.adopts_too_large(db, c, &key, &row, added, max)? {
-                continue;
-            }
             let Ok(target) = ev.target(&facts, &c.name, gid) else {
                 continue;
             };
