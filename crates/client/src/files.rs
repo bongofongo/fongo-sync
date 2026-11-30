@@ -41,7 +41,7 @@ use sqlx::{Connection, Row, SqliteConnection};
 
 use crate::credentials::Credentials;
 use crate::error::Error;
-use crate::queue;
+use crate::queue::{self, Queue};
 use crate::rpc::{Body, Rpc, json};
 use crate::state::{self, as_i64, seq_of};
 use crate::sync::{Apply, Steps, abandon};
@@ -220,9 +220,11 @@ pub(crate) async fn add_unclaimed(
 
 /// Takes from what an operation the application ran itself reports, such as
 /// [`Replica::collect_reported`], [`Replica::purge_step`] or [`Replica::declare_same`], the
-/// contents the state stopped referring to, as candidates to retire. A sync takes them from its
-/// own operations. A content left out is never retired by this device, which is never unsafe:
-/// the file stays on the server.
+/// contents the state stopped referring to, as candidates to retire, and the files it made a
+/// field fetched automatically name ([`FileChanges::automatic`]), to download. A sync takes them
+/// from its own operations. A content left out of `dropped` is never retired by this device,
+/// which is never unsafe: the file stays on the server. One left out of `automatic` is downloaded
+/// only once another operation reports it, or on [`crate::fetch`].
 ///
 /// It may run inside the caller's transaction, ideally the one of the operation it reports on.
 /// `now` is the current unix time in seconds.
@@ -232,12 +234,14 @@ pub async fn note_files(
     changes: &FileChanges,
     now: u64,
 ) -> Result<(), Error> {
-    if changes.dropped.is_empty() {
+    if changes.dropped.is_empty() && changes.automatic.is_empty() {
         return Ok(());
     }
     let mut tx = conn.begin().await?;
     state::ensure(&mut tx, library).await?;
     add_candidates(&mut tx, library, &changes.dropped, now).await?;
+    let automatic = &changes.automatic;
+    queue::add(&mut tx, Queue::Downloads, library, automatic, now, false).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -663,7 +667,7 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             .collect();
         if !upload.is_empty() {
             write(conn, steps, async |tx: &mut SqliteConnection| {
-                queue::add(tx, library, &upload, now).await
+                queue::add(tx, Queue::Uploads, library, &upload, now, false).await
             })
             .await?;
         }

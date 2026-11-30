@@ -1195,7 +1195,8 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
          retry_at INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, refusal INTEGER, \
          added INTEGER NOT NULL DEFAULT 0, chunks_done INTEGER NOT NULL DEFAULT 0, \
          requested INTEGER NOT NULL DEFAULT 0, lease_owner BLOB, \
-         lease_until INTEGER NOT NULL DEFAULT 0",
+         lease_until INTEGER NOT NULL DEFAULT 0, partial BLOB, \
+         accepting INTEGER NOT NULL DEFAULT 0",
         "conflicts: id INTEGER PK1, library BLOB NOT NULL, batch INTEGER NOT NULL, \
          collection TEXT NOT NULL, gid BLOB NOT NULL, key TEXT, field TEXT NOT NULL, base BLOB, \
          local BLOB NOT NULL, remote BLOB NOT NULL, remote_won INTEGER NOT NULL",

@@ -12,8 +12,9 @@ use fongo_sync_client::protocol::{
 };
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
-    Credentials, Error, FileRefusal, FileStatus, FileStore, Method, Request, StoreError,
-    SyncReport, TransferReport, Transport, create_library, file_status, join_library, sync, upload,
+    Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
+    StoreError, SyncReport, TransferReport, Transport, create_library, file_status, join_library,
+    note_files, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -126,10 +127,19 @@ fn bytes(n: u8, len: usize) -> Vec<u8> {
     (0..len).map(|i| (i as u8).wrapping_mul(31) ^ n).collect()
 }
 
-/// Sealing an envelope queues every file it names for upload, whatever its fetch mode; a device
-/// that only receives the references queues nothing.
+fn to_download(requested: bool, refused: Option<FileRefusal>) -> FileStatus {
+    FileStatus::ToDownload {
+        chunks_done: 0,
+        chunks: 1,
+        requested,
+        refused,
+    }
+}
+
+/// Sealing an envelope queues every file it names for upload; a device that receives the
+/// references queues the automatic one for download and leaves the on-demand one alone.
 #[tokio::test]
-async fn a_sync_queues_what_it_seals_for_upload() {
+async fn a_sync_queues_what_it_seals_for_upload_and_what_arrives_automatic_for_download() {
     let server = Server::new();
     server.set_blobs(true);
     let [mut a, mut b] = pair(&server).await;
@@ -142,16 +152,39 @@ async fn a_sync_queues_what_it_seals_for_upload() {
     assert_eq!(a.status(&[cover, text]).await, [to_upload; 2]);
     let report = b.sync(&server).await.unwrap();
     assert_eq!(report.applied.files.added.len(), 2, "{report:?}");
-    assert_eq!(b.status(&[cover, text]).await, [FileStatus::Idle; 2]);
+    assert_eq!(
+        b.status(&[cover, text]).await,
+        [to_download(false, None), FileStatus::Idle]
+    );
 
     // While the server does not offer files, every queued file says so.
     server.set_blobs(false);
-    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
     assert_eq!(
-        a.status(&[cover]).await,
-        [FileStatus::ToUpload {
-            refused: Some(FileRefusal::NotOffered)
-        }]
+        b.status(&[cover]).await,
+        [to_download(false, Some(FileRefusal::NotOffered))]
+    );
+}
+
+/// An operation the application runs itself queues its automatic files through `note_files`.
+#[tokio::test]
+async fn note_files_queues_what_an_operation_added_that_is_fetched_automatically() {
+    let server = Server::new();
+    server.set_blobs(true);
+    let [mut a, _b] = pair(&server).await;
+    a.sync(&server).await.unwrap();
+    let (cover, text) = (FileRef::of(&bytes(3, 10)), FileRef::of(&bytes(4, 10)));
+    a.book("Middlemarch", "cover", cover).await;
+    a.book("Romola", "text", text).await;
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    assert_eq!(collected.files.added.len(), 2);
+    let library = a.credentials.library_id();
+    note_files(&mut a.conn, library, &collected.files, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        a.status(&[cover, text]).await,
+        [to_download(false, None), FileStatus::Idle]
     );
 }
 
@@ -445,7 +478,12 @@ async fn files_of_one_and_of_three_chunks_are_uploaded_and_leave_the_queue() {
         let stored = server.blob(library, id_of(&a, &file)).unwrap();
         assert_eq!(stored.chunks, honest(&a, bytes).chunks);
     }
-    assert_eq!(a.status(&[s, l]).await, [FileStatus::Idle; 2]);
+    // The writer's own collect reported the files added, so the automatic one waits in the
+    // download queue until a download run finds it held.
+    assert_eq!(
+        a.status(&[s, l]).await,
+        [to_download(false, None), FileStatus::Idle]
+    );
     // Nothing is due, so a second run sends nothing.
     let before = server.with(|s| s.requests.len());
     assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (0, 0, None));
@@ -655,7 +693,7 @@ async fn refusals_for_the_library_stop_uploads_and_rows_still_sync() {
         });
     }
     b.sync(&server).await.unwrap();
-    assert_eq!(b.status(&[file]).await, [FileStatus::Idle]);
+    assert_eq!(b.status(&[file]).await, [to_download(false, None)]);
     server.with(|s| s.caps.max_blob_bytes = Some(10));
     let report = a.upload(&server).await.unwrap();
     assert_eq!(uploaded(&report), (0, 1, None));
@@ -941,6 +979,24 @@ struct Flaky {
 
 impl FileStore for Flaky {
     type Reader = FlakyReader;
+    type Partial = <MemStore as FileStore>::Partial;
+
+    async fn partial(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> Result<Self::Partial, StoreError> {
+        MemStore::new().partial(file, token).await
+    }
+
+    async fn accept(&self, _: &FileRef, _: &PartialToken) -> Result<(), StoreError> {
+        Err(StoreError::new("this store only uploads"))
+    }
+
+    async fn discard(&self, _: &FileRef, _: &PartialToken) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     async fn open(&self, file: &FileRef) -> Result<Option<FlakyReader>, StoreError> {
         let mut p = self.pick.lock().unwrap();
         *p ^= *p << 13;

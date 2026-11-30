@@ -1,9 +1,11 @@
-//! The durable queue of files to upload, and what it says of a file.
+//! The durable queues of files to upload and to download, and what they say of a file.
 //!
 //! A row is keyed by content and size. Queueing a file again makes its row due at once, counts the
 //! queueing in `added` and keeps `tries`; a run that acts on a row it read deletes it only while
-//! `added` is what it read, so a file queued again meanwhile stays.
+//! `added` is what it read, so a file queued again meanwhile stays. A download row exists only for
+//! a content fetched automatically or one the application asked for with [`crate::fetch`].
 
+use fongo_sync_protocol::api::BlobInfo;
 use fongo_sync_protocol::{ContentHash, FileRef, LibraryId};
 use sqlx::{Connection, Row, SqliteConnection};
 
@@ -16,7 +18,7 @@ use crate::state::{self, corrupt};
 pub enum FileRefusal {
     /// The server did not offer files when this device last asked.
     NotOffered,
-    /// The library is not entitled to store files.
+    /// The library is not entitled to store files: uploads stop, downloads go on.
     NotEntitled,
     /// The library is over its allowance of stored bytes.
     OverAllowance,
@@ -24,6 +26,13 @@ pub enum FileRefusal {
     LibraryFull,
     /// The file is larger than the server or the stream format allows.
     TooLarge,
+    /// The server holds no complete blob of the file: not uploaded yet, or rightly deleted.
+    NotOnServer,
+    /// What the server served for the file failed verification. It is never shown, and is tried
+    /// again after a backoff of up to a week, or at once by [`crate::fetch`]. A blob completed
+    /// with other content under the file's reference stays so: this version of the protocol has
+    /// no way to replace a complete blob.
+    Damaged,
     /// The application's store does not hold the bytes the reference names.
     NotHeld,
 }
@@ -36,6 +45,8 @@ impl FileRefusal {
             FileRefusal::OverAllowance => 2,
             FileRefusal::LibraryFull => 3,
             FileRefusal::TooLarge => 4,
+            FileRefusal::NotOnServer => 5,
+            FileRefusal::Damaged => 6,
             FileRefusal::NotHeld => 7,
         })
     }
@@ -47,48 +58,91 @@ impl FileRefusal {
             Some(2) => FileRefusal::OverAllowance,
             Some(3) => FileRefusal::LibraryFull,
             Some(4) => FileRefusal::TooLarge,
+            Some(5) => FileRefusal::NotOnServer,
+            Some(6) => FileRefusal::Damaged,
             Some(7) => FileRefusal::NotHeld,
             Some(_) => return Err(corrupt("a queued file's refusal is of no known kind")),
         }))
     }
 }
 
-/// What the client's queue says of a file, as [`file_status`] reads it.
+/// What the client's queues say of a file, as [`file_status`] reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FileStatus {
-    /// Not waiting to be uploaded: done, or never queued on this device.
+    /// In no queue: held (the store says), not wanted, or fetched on demand and not asked for.
     Idle,
     /// Waiting to be uploaded, with the last refusal, if any.
     ToUpload { refused: Option<FileRefusal> },
+    /// Waiting to be downloaded: `chunks_done` of `chunks` are written and durable, whether
+    /// [`crate::fetch`] asked for it, and the last refusal, if any.
+    ToDownload {
+        chunks_done: u64,
+        chunks: u64,
+        requested: bool,
+        refused: Option<FileRefusal>,
+    },
+    /// Another run is downloading the file now, `chunks_done` of `chunks` so far: only
+    /// [`crate::fetch`] says this, of a file it left to that run.
+    Downloading { chunks_done: u64, chunks: u64 },
 }
 
-fn size_of(file: &FileRef) -> Result<i64, Error> {
+/// The queues' two tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Queue {
+    Uploads,
+    Downloads,
+}
+
+impl Queue {
+    pub(crate) fn table(self) -> &'static str {
+        match self {
+            Queue::Uploads => "fongo_client_uploads",
+            Queue::Downloads => "fongo_client_downloads",
+        }
+    }
+}
+
+pub(crate) fn size_of(file: &FileRef) -> Result<i64, Error> {
     i64::try_from(file.size).map_err(|_| corrupt("a file's size exceeds i64"))
 }
 
-fn at(now: u64) -> i64 {
+pub(crate) fn at(now: u64) -> i64 {
     i64::try_from(now).unwrap_or(i64::MAX)
 }
 
-/// Queues `files` for upload, in the caller's transaction.
+/// Queues `files` in `queue`, in the caller's transaction; `requested` marks a download asked for,
+/// and never unmarks one.
 pub(crate) async fn add(
     conn: &mut SqliteConnection,
+    queue: Queue,
     library: LibraryId,
     files: &[FileRef],
     now: u64,
+    requested: bool,
 ) -> Result<(), Error> {
-    for file in files {
-        sqlx::query(
+    let sql = match queue {
+        Queue::Uploads => {
             "INSERT INTO fongo_client_uploads (library, hash, size, queued_at) VALUES (?, ?, ?, ?)
-             ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0",
-        )
-        .bind(&library.0[..])
-        .bind(&file.hash.0[..])
-        .bind(size_of(file)?)
-        .bind(at(now))
-        .execute(&mut *conn)
-        .await?;
+             ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0"
+        }
+        Queue::Downloads => {
+            "INSERT INTO fongo_client_downloads (library, hash, size, queued_at, requested)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0,
+                requested = max(requested, excluded.requested)"
+        }
+    };
+    for file in files {
+        let mut q = sqlx::query(sql)
+            .bind(&library.0[..])
+            .bind(&file.hash.0[..])
+            .bind(size_of(file)?)
+            .bind(at(now));
+        if queue == Queue::Downloads {
+            q = q.bind(requested);
+        }
+        q.execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -99,9 +153,12 @@ pub(crate) struct Queued {
     pub(crate) file: FileRef,
     pub(crate) tries: i64,
     pub(crate) added: i64,
+    pub(crate) refusal: Option<FileRefusal>,
+    pub(crate) chunks_done: u64,
+    pub(crate) requested: bool,
 }
 
-fn file_of(hash: Vec<u8>, size: i64) -> Result<FileRef, Error> {
+pub(crate) fn file_of(hash: Vec<u8>, size: i64) -> Result<FileRef, Error> {
     Ok(FileRef {
         hash: ContentHash(
             <[u8; 32]>::try_from(hash.as_slice())
@@ -111,44 +168,70 @@ fn file_of(hash: Vec<u8>, size: i64) -> Result<FileRef, Error> {
     })
 }
 
-fn row_of(r: &sqlx::sqlite::SqliteRow) -> Result<Queued, Error> {
+pub(crate) fn count_of(n: i64) -> Result<u64, Error> {
+    u64::try_from(n).map_err(|_| corrupt("a download's progress is negative"))
+}
+
+fn row_of(queue: Queue, r: &sqlx::sqlite::SqliteRow) -> Result<Queued, Error> {
+    let downloads = queue == Queue::Downloads;
     Ok(Queued {
         file: file_of(r.try_get(0)?, r.try_get(1)?)?,
         tries: r.try_get(2)?,
         added: r.try_get(3)?,
+        refusal: FileRefusal::of_code(r.try_get(4)?)?,
+        chunks_done: if downloads {
+            count_of(r.try_get(5)?)?
+        } else {
+            0
+        },
+        requested: downloads && r.try_get::<bool, _>(6)?,
     })
 }
 
-const COLUMNS: &str = "hash, size, tries, added";
+fn columns(queue: Queue) -> &'static str {
+    match queue {
+        Queue::Uploads => "hash, size, tries, added, refusal",
+        Queue::Downloads => "hash, size, tries, added, refusal, chunks_done, requested",
+    }
+}
 
-/// Up to `max` rows due at `now`, oldest first.
+/// Up to `max` rows due at `now`: uploads oldest first; downloads asked for first, then smallest,
+/// then oldest.
 pub(crate) async fn due(
     conn: &mut SqliteConnection,
+    queue: Queue,
     library: LibraryId,
     now: u64,
     max: usize,
 ) -> Result<Vec<Queued>, Error> {
+    let order = match queue {
+        Queue::Uploads => "queued_at, hash, size",
+        Queue::Downloads => "requested DESC, size, queued_at, hash",
+    };
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM fongo_client_uploads WHERE library = ? AND retry_at <= ?
-          ORDER BY queued_at, hash, size LIMIT ?"
+        "SELECT {} FROM {} WHERE library = ? AND retry_at <= ? ORDER BY {order} LIMIT ?",
+        columns(queue),
+        queue.table()
     ))
     .bind(&library.0[..])
     .bind(at(now))
     .bind(i64::try_from(max).unwrap_or(i64::MAX))
     .fetch_all(&mut *conn)
     .await?;
-    rows.iter().map(row_of).collect()
+    rows.iter().map(|r| row_of(queue, r)).collect()
 }
 
-/// Rows due at `now` left in the queue.
+/// Rows due at `now` left in `queue`.
 pub(crate) async fn count_due(
     conn: &mut SqliteConnection,
+    queue: Queue,
     library: LibraryId,
     now: u64,
 ) -> Result<usize, Error> {
-    let n: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM fongo_client_uploads WHERE library = ? AND retry_at <= ?",
-    )
+    let n: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM {} WHERE library = ? AND retry_at <= ?",
+        queue.table()
+    ))
     .bind(&library.0[..])
     .bind(at(now))
     .fetch_one(&mut *conn)
@@ -156,7 +239,27 @@ pub(crate) async fn count_due(
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
-/// Deletes the row of `row.file` while it was queued no more times than when it was read, and
+/// The row of `file` in `queue`, if any.
+pub(crate) async fn row(
+    conn: &mut SqliteConnection,
+    queue: Queue,
+    library: LibraryId,
+    file: &FileRef,
+) -> Result<Option<Queued>, Error> {
+    let found = sqlx::query(&format!(
+        "SELECT {} FROM {} WHERE library = ? AND hash = ? AND size = ?",
+        columns(queue),
+        queue.table()
+    ))
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .fetch_optional(&mut *conn)
+    .await?;
+    found.as_ref().map(|r| row_of(queue, r)).transpose()
+}
+
+/// Deletes the upload of `row.file` while it was queued no more times than when it was read, and
 /// otherwise lets go of `token`'s hold on it.
 pub(crate) async fn done(
     conn: &mut SqliteConnection,
@@ -185,8 +288,8 @@ pub(crate) async fn done(
 /// Seconds a run's hold on a file lasts unless renewed; a run that crashed holds it no longer.
 pub(crate) const LEASE_SECS: u64 = 600;
 
-/// Takes or renews `token`'s hold on `file`'s row until `now` plus [`LEASE_SECS`], unless another
-/// run holds it; whether this run holds it now. Nothing happens to a row that is gone.
+/// Takes or renews `token`'s hold on `file`'s upload until `now` plus [`LEASE_SECS`], unless
+/// another run holds it; whether this run holds it now. Nothing happens to a row that is gone.
 pub(crate) async fn lease(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -211,17 +314,19 @@ pub(crate) async fn lease(
     Ok(taken == 1)
 }
 
-/// Lets go of `token`'s hold on `file`'s row, if it has one.
+/// Lets go of `token`'s hold on `file`'s row in `queue`, if it has one.
 pub(crate) async fn release(
     conn: &mut SqliteConnection,
+    queue: Queue,
     library: LibraryId,
     file: &FileRef,
     token: &[u8; 16],
 ) -> Result<(), Error> {
-    sqlx::query(
-        "UPDATE fongo_client_uploads SET lease_owner = NULL
+    sqlx::query(&format!(
+        "UPDATE {} SET lease_owner = NULL
           WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
-    )
+        queue.table()
+    ))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -238,21 +343,25 @@ pub(crate) fn backoff(tries: i64, cap: u64) -> u64 {
     3_600u64.saturating_mul(1 << doublings).min(cap)
 }
 
-/// Sets `row.file` aside with `refusal` until `retry_at`, counting a try, and lets go of
-/// `token`'s hold on it. A row queued again since it was read stays due.
+/// Sets `row.file` aside in `queue` with `refusal` until `retry_at`, counting a try, and lets go
+/// of `token`'s hold on it. A row queued again since it was read stays due; a row another run
+/// holds is left alone.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn park(
     conn: &mut SqliteConnection,
+    queue: Queue,
     library: LibraryId,
     row: &Queued,
     refusal: Option<FileRefusal>,
     retry_at: u64,
     token: &[u8; 16],
 ) -> Result<(), Error> {
-    sqlx::query(
-        "UPDATE fongo_client_uploads SET refusal = ?, tries = tries + 1,
+    sqlx::query(&format!(
+        "UPDATE {} SET refusal = ?, tries = tries + 1,
             retry_at = CASE WHEN added = ? THEN ? ELSE retry_at END, lease_owner = NULL
          WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
-    )
+        queue.table()
+    ))
     .bind(refusal.and_then(FileRefusal::code))
     .bind(row.added)
     .bind(at(retry_at))
@@ -265,8 +374,8 @@ pub(crate) async fn park(
     Ok(())
 }
 
-/// Notes `refusal` on `row.file` without setting it aside, and lets go of `token`'s hold on it:
-/// the refusal is the library's, and the run stops.
+/// Notes `refusal` on the upload of `row.file` without setting it aside, and lets go of `token`'s
+/// hold on it: the refusal is the library's, and the run stops.
 pub(crate) async fn note(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -288,7 +397,13 @@ pub(crate) async fn note(
     Ok(())
 }
 
-/// What the client's queue says of each of `files`, in their order. A read in one transaction; it
+/// The number of chunks `file` is stored in, or 0 where it is too large to store.
+pub(crate) fn chunks_of(file: &FileRef) -> u64 {
+    file.layout()
+        .map_or(0, |layout| BlobInfo::from(layout).chunks)
+}
+
+/// What the client's queues say of each of `files`, in their order. A read in one transaction; it
 /// sends nothing, and answers [`FileStatus::Idle`] for every file where the client's tables do not
 /// exist yet. A refusal of [`FileRefusal::NotOffered`] is given while the server did not offer
 /// files when last asked, whatever the row says.
@@ -310,24 +425,27 @@ pub async fn file_status(
         let not_offered = seen.flatten() == Some(0);
         let mut out = Vec::with_capacity(files.len());
         for file in files {
-            let found: Option<Option<i64>> = sqlx::query_scalar(
-                "SELECT refusal FROM fongo_client_uploads WHERE library = ? AND hash = ? AND size = ?",
-            )
-            .bind(&library.0[..])
-            .bind(&file.hash.0[..])
-            .bind(size_of(file)?)
-            .fetch_optional(&mut *tx)
-            .await?;
-            out.push(match found {
-                Some(code) => FileStatus::ToUpload {
-                    refused: if not_offered {
-                        Some(FileRefusal::NotOffered)
-                    } else {
-                        FileRefusal::of_code(code)?
-                    },
-                },
-                None => FileStatus::Idle,
-            });
+            let refused = |r: Option<FileRefusal>| {
+                if not_offered {
+                    Some(FileRefusal::NotOffered)
+                } else {
+                    r
+                }
+            };
+            if let Some(r) = row(&mut tx, Queue::Uploads, library, file).await? {
+                out.push(FileStatus::ToUpload {
+                    refused: refused(r.refusal),
+                });
+            } else if let Some(r) = row(&mut tx, Queue::Downloads, library, file).await? {
+                out.push(FileStatus::ToDownload {
+                    chunks_done: r.chunks_done,
+                    chunks: chunks_of(file),
+                    requested: r.requested,
+                    refused: refused(r.refusal),
+                });
+            } else {
+                out.push(FileStatus::Idle);
+            }
         }
         Ok::<_, Error>(out)
     }

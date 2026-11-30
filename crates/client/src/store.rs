@@ -1,4 +1,5 @@
-//! Where the application keeps files' bytes: the store [`crate::upload`] reads from.
+//! Where the application keeps files' bytes: the store [`crate::upload`] reads from and
+//! [`crate::download`] writes to.
 
 use std::fmt;
 use std::future::Future;
@@ -9,17 +10,64 @@ use fongo_sync_protocol::FileRef;
 ///
 /// The client keeps no record of which files are held: every run asks [`FileStore::open`]. It
 /// checks every byte it reads against the reference before sending anything that completes an
-/// upload, so a store's answers about content are never trusted.
+/// upload, and every byte of a download against the reference before [`FileStore::accept`], so a
+/// store's answers about content are never trusted.
+///
+/// A download is assembled in a partial file named by the content and a [`PartialToken`] the
+/// client makes. No two runs of the client ever write through one token, whatever the timing of
+/// their connections or processes: a run that takes up a download another run may still be
+/// working on starts a partial file of its own under a new token. What the store must guarantee:
+///
+/// - A partial file is written only through the handles [`FileStore::partial`] gave for its
+///   token, and two tokens name two files. A write is complete when its call returns, and durable
+///   once [`PartialFile::sync`] returns.
+/// - [`FileStore::accept`] takes exactly the partial file its token names, as it was last
+///   written, and nothing else; a partial file is never shown as the file.
+///
+/// What it need not do: keep anything of a partial file that was not synced, refuse writes
+/// through two handles at once, or know anything of the client's runs, leases or queues. The
+/// client re-reads and checks the whole partial file before it is accepted, and calls `accept`
+/// for a token only once its queue row says that token's file was checked whole and nothing will
+/// write it again.
 ///
 /// Implement it with `async fn`; the futures must be `Send`.
 pub trait FileStore: Send + Sync {
     type Reader: FileReader + Send;
+    type Partial: PartialFile + Send;
 
     /// The bytes of `file`, if this device holds them.
     fn open(
         &self,
         file: &FileRef,
     ) -> impl Future<Output = Result<Option<Self::Reader>, StoreError>> + Send;
+
+    /// The partial file `token` names for `file`: created empty, or the one written through this
+    /// token before, reopened. It must survive restarts at a place derived from `file` and
+    /// `token`, and must never be shown as the file.
+    fn partial(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> impl Future<Output = Result<Self::Partial, StoreError>> + Send;
+
+    /// Makes the partial file `token` names the stored `file`. Atomic and durable on return, such
+    /// as a rename after a sync: afterwards [`FileStore::open`] gives these bytes. The client
+    /// holds no handle to the partial file when it calls this.
+    ///
+    /// Called again for a token whose file was already taken, also at the same time, it succeeds
+    /// while `file` is held; where the partial file is gone and `file` is not held, it fails.
+    fn accept(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Drops the partial file `token` names for `file`, if any. It never touches a stored file.
+    fn discard(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
 /// A file's bytes, read in order.
@@ -27,6 +75,52 @@ pub trait FileReader {
     /// Reads into `buf` from where the last read stopped, returning how many bytes it read; 0 at
     /// the end.
     fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = Result<usize, StoreError>> + Send;
+}
+
+/// A download being assembled.
+pub trait PartialFile {
+    /// How many bytes the partial file holds.
+    fn length(&mut self) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Reads into `buf` from `at`, returning how many bytes it read; 0 at the end.
+    fn read_at(
+        &mut self,
+        at: u64,
+        buf: &mut [u8],
+    ) -> impl Future<Output = Result<usize, StoreError>> + Send;
+
+    fn write_at(
+        &mut self,
+        at: u64,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn truncate(&mut self, len: u64) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Makes what was written durable before it returns. The client records progress only after
+    /// it.
+    fn sync(&mut self) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+/// The name of one partial file of a content, random, made by the client. Its hex form suits a
+/// file name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PartialToken(pub(crate) [u8; 16]);
+
+impl PartialToken {
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub fn to_hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl fmt::Debug for PartialToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PartialToken({})", self.to_hex())
+    }
 }
 
 /// A failure of the application's store, carried as [`crate::Error::Store`].

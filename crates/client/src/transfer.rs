@@ -21,7 +21,7 @@ use sqlx::{Connection, SqliteConnection};
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::files::{self, id_limit};
-use crate::queue::{self, FileRefusal, Queued};
+use crate::queue::{self, FileRefusal, Queue, Queued};
 use crate::rpc::{Body, Rpc, json};
 use crate::state;
 use crate::store::{FileReader, FileStore};
@@ -256,7 +256,7 @@ pub async fn upload<T: Transport, S: FileStore>(
         return Ok(report);
     }
     let library = run.library;
-    let rows = queue::due(conn, library, run.now(), max_files).await?;
+    let rows = queue::due(conn, Queue::Uploads, library, run.now(), max_files).await?;
     let ids: Vec<BlobId> = rows.iter().map(|r| run.id(&r.file)).collect();
     let complete = run.complete(&ids).await?;
     let token = &run.token;
@@ -275,7 +275,7 @@ pub async fn upload<T: Transport, S: FileStore>(
                 Err(error) => {
                     // A run that ends lets the file go at once; one dropped holds it until its
                     // lease runs out.
-                    let _ = queue::release(conn, library, &row.file, token).await;
+                    let _ = queue::release(conn, Queue::Uploads, library, &row.file, token).await;
                     return Err(error);
                 }
             }
@@ -289,7 +289,7 @@ pub async fn upload<T: Transport, S: FileStore>(
             Outcome::Park(refusal, until) => {
                 report.parked += 1;
                 write(conn, async |tx: &mut SqliteConnection| {
-                    queue::park(tx, library, row, refusal, until, token).await
+                    queue::park(tx, Queue::Uploads, library, row, refusal, until, token).await
                 })
                 .await?;
             }
@@ -303,7 +303,7 @@ pub async fn upload<T: Transport, S: FileStore>(
             }
         }
     }
-    report.waiting = queue::count_due(conn, library, run.now()).await?;
+    report.waiting = queue::count_due(conn, Queue::Uploads, library, run.now()).await?;
     Ok(report)
 }
 

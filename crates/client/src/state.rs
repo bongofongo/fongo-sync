@@ -128,8 +128,9 @@ const UPLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_uploads (
     lease_until INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (library, hash, size)) WITHOUT ROWID";
 
-/// Files to download, as uploads, with how many chunks are written to the partial file and made
-/// durable, and whether the application asked for the file.
+/// Files to download, as uploads, with whether the application asked for the file, the token of
+/// the partial file the download is assembled in, how many chunks of it are written and made
+/// durable, and whether it was checked whole and is being accepted.
 const DOWNLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_downloads (
     library BLOB NOT NULL,
     hash BLOB NOT NULL,
@@ -143,6 +144,8 @@ const DOWNLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_downloads (
     requested INTEGER NOT NULL DEFAULT 0,
     lease_owner BLOB,
     lease_until INTEGER NOT NULL DEFAULT 0,
+    partial BLOB,
+    accepting INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (library, hash, size)) WITHOUT ROWID";
 
 const UPLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS fongo_client_uploads_due

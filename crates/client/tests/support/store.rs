@@ -1,20 +1,71 @@
-//! A file store in memory. It can be told to fail its n-th operation.
+//! A file store in memory: files held, and partial files by content and token whose writes are
+//! durable only once synced, so that a crash can drop what was not. It can be told to fail its
+//! n-th operation, to write other bytes than it is given, and to wait at a named step until a
+//! test lets it go on.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use fongo_sync_client::protocol::FileRef;
-use fongo_sync_client::{FileReader, FileStore, StoreError};
+use fongo_sync_client::{FileReader, FileStore, PartialFile, PartialToken, StoreError};
+use tokio::sync::Notify;
+
+/// A step a store operation stops at until released.
+#[derive(Default)]
+pub struct Gate {
+    reached: Notify,
+    release: Notify,
+}
+
+impl Gate {
+    /// Waits until an operation stopped here.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the stopped operation go on.
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+/// Where a store operation can be made to wait, once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Step {
+    /// Before `accept` takes the partial file.
+    Accept,
+    /// After `accept` took it.
+    Accepted,
+    /// Before `discard` drops a partial file.
+    Discard,
+    /// After a read of a partial file that reached its end: the whole file was read.
+    ReadToEnd,
+    /// Before a write to a partial file.
+    Write,
+}
 
 #[derive(Default)]
 pub struct Inner {
     pub held: HashMap<FileRef, Vec<u8>>,
+    /// Each partial file, by content and token: what a sync made durable, and what is written now.
+    pub partials: HashMap<(FileRef, PartialToken), (Vec<u8>, Vec<u8>)>,
+    /// Every partial file taken by `accept`, with its bytes, in order.
+    pub accepted: Vec<(FileRef, Vec<u8>)>,
+    /// Every call of `accept`, with its token, in order.
+    pub accept_calls: Vec<(FileRef, PartialToken)>,
+    /// Handles open on each partial file now.
+    pub open: HashMap<(FileRef, PartialToken), usize>,
+    /// Times a partial file was written while another handle was open on it.
+    pub shared_writes: usize,
     /// Store operations so far.
     pub ops: usize,
     /// The operation with this number fails.
     pub fail_at: Option<usize>,
+    /// Flips the first byte of every write.
+    pub write_wrong: bool,
     /// Bytes read through readers, for counting.
     pub read: u64,
+    gates: HashMap<Step, Arc<Gate>>,
 }
 
 #[derive(Clone, Default)]
@@ -47,10 +98,65 @@ impl MemStore {
         self.with(|s| s.held.get(file).cloned())
     }
 
+    pub fn evict(&self, file: &FileRef) {
+        self.with(|s| s.held.remove(file));
+    }
+
+    /// Drops every write to a partial file that was not synced; with `zeros`, leaves zeros in its
+    /// place, as a file system that extended the file but lost the data would.
+    pub fn crash(&self, zeros: bool) {
+        self.with(|s| {
+            for (durable, live) in s.partials.values_mut() {
+                if zeros && live.len() > durable.len() {
+                    let len = live.len();
+                    *live = durable.clone();
+                    live.resize(len, 0);
+                    *durable = live.clone();
+                } else {
+                    *live = durable.clone();
+                }
+            }
+        });
+    }
+
     pub fn fail_at(&self, n: Option<usize>) {
         self.with(|s| {
             s.fail_at = n.map(|n| s.ops + n);
         });
+    }
+
+    /// The partial files of `file` there are, by token, with their lengths.
+    pub fn partials_of(&self, file: &FileRef) -> Vec<(PartialToken, usize)> {
+        self.with(|s| {
+            let mut out: Vec<_> = s
+                .partials
+                .iter()
+                .filter(|((f, _), _)| f == file)
+                .map(|((_, t), (_, live))| (*t, live.len()))
+                .collect();
+            out.sort();
+            out
+        })
+    }
+
+    /// Makes the next operation at `step` wait until the gate is released.
+    pub fn gate(&self, step: Step) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        self.with(|s| s.gates.insert(step, gate.clone()));
+        gate
+    }
+
+    /// Takes back a gate no operation reached.
+    pub fn ungate(&self, step: Step) {
+        self.with(|s| s.gates.remove(&step));
+    }
+
+    async fn stop_at(&self, step: Step) {
+        let gate = self.with(|s| s.gates.remove(&step));
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
     }
 
     /// Counts an operation, failing it if it is the one told to.
@@ -82,8 +188,99 @@ impl FileReader for Reader {
     }
 }
 
+pub struct Partial {
+    store: MemStore,
+    key: (FileRef, PartialToken),
+}
+
+impl Partial {
+    fn live<R>(&self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        self.store.with(|s| {
+            let (_, live) = s.partials.entry(self.key).or_default();
+            f(live)
+        })
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        self.store.with(|s| {
+            if let Some(n) = s.open.get_mut(&self.key) {
+                *n -= 1;
+                if *n == 0 {
+                    s.open.remove(&self.key);
+                }
+            }
+        });
+    }
+}
+
+impl PartialFile for Partial {
+    async fn length(&mut self) -> Result<u64, StoreError> {
+        self.store.op()?;
+        Ok(self.live(|l| l.len() as u64))
+    }
+
+    async fn read_at(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
+        self.store.op()?;
+        let (n, end) = self.live(|l| {
+            let at = (at as usize).min(l.len());
+            let n = buf.len().min(l.len() - at);
+            buf[..n].copy_from_slice(&l[at..at + n]);
+            (n, n > 0 && at + n == l.len())
+        });
+        if end {
+            self.store.stop_at(Step::ReadToEnd).await;
+        }
+        Ok(n)
+    }
+
+    async fn write_at(&mut self, at: u64, bytes: &[u8]) -> Result<(), StoreError> {
+        self.store.stop_at(Step::Write).await;
+        self.store.op()?;
+        let wrong = self.store.with(|s| {
+            if s.open.get(&self.key).copied().unwrap_or(0) > 1 {
+                s.shared_writes += 1;
+            }
+            s.write_wrong
+        });
+        self.live(|l| {
+            let at = at as usize;
+            if l.len() < at + bytes.len() {
+                l.resize(at + bytes.len(), 0);
+            }
+            l[at..at + bytes.len()].copy_from_slice(bytes);
+            if wrong && !bytes.is_empty() {
+                l[at] ^= 1;
+            }
+        });
+        Ok(())
+    }
+
+    async fn truncate(&mut self, len: u64) -> Result<(), StoreError> {
+        self.store.op()?;
+        self.store.with(|s| {
+            if s.open.get(&self.key).copied().unwrap_or(0) > 1 {
+                s.shared_writes += 1;
+            }
+        });
+        self.live(|l| l.truncate(len as usize));
+        Ok(())
+    }
+
+    async fn sync(&mut self) -> Result<(), StoreError> {
+        self.store.op()?;
+        self.store.with(|s| {
+            let (durable, live) = s.partials.entry(self.key).or_default();
+            *durable = live.clone();
+        });
+        Ok(())
+    }
+}
+
 impl FileStore for MemStore {
     type Reader = Reader;
+    type Partial = Partial;
 
     async fn open(&self, file: &FileRef) -> Result<Option<Reader>, StoreError> {
         self.op()?;
@@ -92,5 +289,44 @@ impl FileStore for MemStore {
             bytes,
             at: 0,
         }))
+    }
+
+    async fn partial(&self, file: &FileRef, token: &PartialToken) -> Result<Partial, StoreError> {
+        self.op()?;
+        let key = (*file, *token);
+        self.with(|s| {
+            s.partials.entry(key).or_default();
+            *s.open.entry(key).or_default() += 1;
+        });
+        Ok(Partial {
+            store: self.clone(),
+            key,
+        })
+    }
+
+    async fn accept(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
+        self.stop_at(Step::Accept).await;
+        self.op()?;
+        self.with(|s| {
+            s.accept_calls.push((*file, *token));
+            match s.partials.remove(&(*file, *token)) {
+                Some((_, live)) => {
+                    s.accepted.push((*file, live.clone()));
+                    s.held.insert(*file, live);
+                    Ok(())
+                }
+                None if s.held.contains_key(file) => Ok(()),
+                None => Err(StoreError::new("no such partial file")),
+            }
+        })?;
+        self.stop_at(Step::Accepted).await;
+        Ok(())
+    }
+
+    async fn discard(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
+        self.stop_at(Step::Discard).await;
+        self.op()?;
+        self.with(|s| s.partials.remove(&(*file, *token)));
+        Ok(())
     }
 }

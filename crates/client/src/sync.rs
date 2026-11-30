@@ -20,7 +20,7 @@ use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::fault::LogFault;
 use crate::files::{self, FilesReport};
-use crate::queue;
+use crate::queue::{self, Queue};
 use crate::rpc::{Body, Rpc, json};
 use crate::state::{self, Digest32, Sending};
 use crate::transport::{Method, Transport};
@@ -899,6 +899,16 @@ async fn run<T: Transport, A: Apply>(
             end_watch(&mut tx).await?;
             if let Some(settled) = &settled {
                 files::add_candidates(&mut tx, library, &settled.files.dropped, started).await?;
+                let automatic = &settled.files.automatic;
+                queue::add(
+                    &mut tx,
+                    Queue::Downloads,
+                    library,
+                    automatic,
+                    started,
+                    false,
+                )
+                .await?;
                 if steps.keeps_conflicts {
                     conflicts::keep(&mut tx, library, &settled.conflicts).await?;
                 }
@@ -1207,7 +1217,15 @@ impl Sealing<'_> {
         };
         state::record_sending(conn, self.library, &sending).await?;
         // Every file the envelope may name, held here or not: the upload sorts them out.
-        queue::add(conn, self.library, &outbox.files, self.now).await?;
+        queue::add(
+            conn,
+            Queue::Uploads,
+            self.library,
+            &outbox.files,
+            self.now,
+            false,
+        )
+        .await?;
         Ok(Claim::Sealed(sending, outbox.changes.len()))
     }
 }
@@ -1305,6 +1323,9 @@ impl<A: Apply> Steps<'_, A> {
                 end_watch(&mut tx).await?;
                 let dropped = &collected.files.dropped;
                 files::add_candidates(&mut tx, self.library, dropped, self.now).await?;
+                let automatic = &collected.files.automatic;
+                let (library, now) = (self.library, self.now);
+                queue::add(&mut tx, Queue::Downloads, library, automatic, now, false).await?;
                 Ok(collected)
             }
             .await;
@@ -1489,6 +1510,16 @@ impl Pull {
             if let Some(applied) = &applied {
                 let dropped = &applied.files.dropped;
                 files::add_candidates(&mut tx, library, dropped, steps.now).await?;
+                let automatic = &applied.files.automatic;
+                queue::add(
+                    &mut tx,
+                    Queue::Downloads,
+                    library,
+                    automatic,
+                    steps.now,
+                    false,
+                )
+                .await?;
                 if steps.keeps_conflicts {
                     conflicts::keep(&mut tx, library, &applied.conflicts).await?;
                 }
