@@ -14,8 +14,11 @@ use fongo_sync_protocol::api::{
     BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities, CompleteBlob, CompleteBlobs, ErrorCode,
     HaveChunk, Route,
 };
-use fongo_sync_protocol::{BlobId, FileRef, FileSealer, LibraryId, random_request_nonce};
-use fongo_sync_sqlite::Replica;
+use fongo_sync_protocol::{
+    BlobId, ContentHash, FileRef, FileSealer, LibraryId, random_request_nonce,
+};
+use fongo_sync_sqlite::{Fetch, Replica};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
 
 use crate::credentials::Credentials;
@@ -228,6 +231,87 @@ pub(crate) async fn begin<'a, T: Transport, N: Fn() -> u64 + Sync>(
     })
 }
 
+/// A digest of the registry's fetch modes: SHA-256 of each file field's collection, field and
+/// mode, one line each.
+fn fetch_digest(replica: &Replica) -> Vec<u8> {
+    let mut hash = Sha256::new();
+    for (collection, field, mode) in replica.registry().fetch_modes() {
+        let mode = if mode == Fetch::Automatic { "A" } else { "D" };
+        hash.update(format!("{collection}\t{field}\t{mode}\n").as_bytes());
+    }
+    hash.finalize().to_vec()
+}
+
+/// Walks the state's references into the queues while the tables say to: after an upgrade from
+/// a layout that kept no queues, and whenever the registry's fetch modes differ from those of the
+/// last walk. A file the store holds is queued for upload; one it lacks, for download where it
+/// is fetched automatically. A walk cut short begins again. The listing is not a snapshot, so a
+/// file referred to throughout can be missed in a narrow race; it is then moved only once an
+/// operation reports it or a claim finds it missing.
+pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+    run: &Run<'_, T, N>,
+    conn: &mut SqliteConnection,
+    store: &S,
+) -> Result<(), Error> {
+    let (library, digest) = (run.library, fetch_digest(run.replica));
+    let walk = write(conn, async |tx: &mut SqliteConnection| {
+        sqlx::query(
+            "UPDATE fongo_client_state SET rescan = 1, fetch_digest = ?1
+              WHERE library = ?2 AND fetch_digest IS NOT ?1",
+        )
+        .bind(&digest[..])
+        .bind(&library.0[..])
+        .execute(&mut *tx)
+        .await?;
+        let rescan: bool =
+            sqlx::query_scalar("SELECT rescan FROM fongo_client_state WHERE library = ?")
+                .bind(&library.0[..])
+                .fetch_one(&mut *tx)
+                .await?;
+        Ok(rescan)
+    })
+    .await?;
+    if !walk {
+        return Ok(());
+    }
+    let mut from = None;
+    loop {
+        let page = run
+            .replica
+            .files(conn, from.as_ref(), id_limit(&run.caps))
+            .await?;
+        let files: Vec<FileRef> = page.files.iter().map(|r| r.file).collect();
+        let hashes: Vec<ContentHash> = files.iter().map(|f| f.hash).collect();
+        let modes = run.replica.fetch_of(conn, &hashes).await?;
+        let (mut up, mut down) = (Vec::new(), Vec::new());
+        for (file, mode) in files.iter().zip(modes) {
+            if store.open(file).await.map_err(store_error)?.is_some() {
+                up.push(*file);
+            } else if mode == Some(Fetch::Automatic) {
+                down.push(*file);
+            }
+        }
+        let now = run.now();
+        write(conn, async |tx: &mut SqliteConnection| {
+            queue::add(tx, Queue::Uploads, library, &up, now, false).await?;
+            queue::add(tx, Queue::Downloads, library, &down, now, false).await
+        })
+        .await?;
+        match page.next {
+            Some(next) => from = Some(next),
+            None => break,
+        }
+    }
+    write(conn, async |tx: &mut SqliteConnection| {
+        sqlx::query("UPDATE fongo_client_state SET rescan = 0 WHERE library = ?")
+            .bind(&library.0[..])
+            .execute(&mut *tx)
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
 /// Uploads, from `store`, up to `max_files` of the files due in the upload queue, oldest first:
 /// each in one request when it is one chunk, else by beginning an upload, sending each chunk the
 /// server does not already hold as this device seals it, and completing it. A file the server
@@ -269,6 +353,7 @@ pub async fn upload<T: Transport, S: FileStore>(
     if !run.caps.blobs {
         return Ok(report);
     }
+    rescan(&run, conn, store).await?;
     let library = run.library;
     let rows = queue::due(conn, Queue::Uploads, library, run.now(), max_files).await?;
     let ids: Vec<BlobId> = rows.iter().map(|r| run.id(&r.file)).collect();

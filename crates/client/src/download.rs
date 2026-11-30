@@ -50,7 +50,8 @@ use crate::queue::{self, FileRefusal, FileStatus, LEASE_SECS, Queue, Queued, at,
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
-    DAY, Outcome, READ_LEN, Run, TransferReport, begin, file_failure, refused, store_error, write,
+    DAY, Outcome, READ_LEN, Run, TransferReport, begin, file_failure, refused, rescan, store_error,
+    write,
 };
 use crate::transport::Transport;
 
@@ -379,6 +380,7 @@ pub async fn download<T: Transport, S: FileStore>(
     if !run.caps.blobs {
         return Ok(report);
     }
+    rescan(&run, conn, store).await?;
     let rows = queue::due(conn, Queue::Downloads, run.library, run.now(), max_files).await?;
     for row in &rows {
         download_row(&run, conn, store, row, &mut report).await?;

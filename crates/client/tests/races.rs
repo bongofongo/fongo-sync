@@ -183,7 +183,7 @@ fn bytes(n: u8, len: usize) -> Vec<u8> {
 }
 
 /// A device that wrote an automatic file of `len` bytes and uploaded it, and a device on a
-/// database file that has synced its reference and has not downloaded it.
+/// database file that has synced its reference, walked its references and not downloaded it.
 async fn scene(name: &str, len: usize) -> (Server, Dev, FileRef, Vec<u8>) {
     let server = Server::new();
     server.set_blobs(true);
@@ -204,6 +204,9 @@ async fn scene(name: &str, len: usize) -> (Server, Dev, FileRef, Vec<u8>) {
     a.sync(&server).await.unwrap();
     a.upload(&server).await.unwrap();
     b.sync(&server).await.unwrap();
+    // The first transfer walks the state's references into the queues: done here, so that the
+    // runs below queue nothing again.
+    b.upload(&server).await.unwrap();
     (server, b, file, data)
 }
 

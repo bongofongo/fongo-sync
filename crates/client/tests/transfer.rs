@@ -1093,6 +1093,60 @@ async fn a_download_that_finishes_after_its_file_was_dropped_is_not_accepted() {
     assert_eq!(b.store.partials_of(&cover), []);
 }
 
+/// Tables upgraded from a layout that kept no queues walk the state's references into them: a
+/// held file is uploaded and an automatic one lacked is downloaded.
+#[tokio::test]
+async fn the_walk_after_an_upgrade_fills_both_queues() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let cover = a.write("Middlemarch", "cover", &bytes(40, 3000)).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    for dev in [&mut a, &mut b] {
+        for sql in [
+            "DELETE FROM fongo_client_uploads",
+            "DELETE FROM fongo_client_downloads",
+            "UPDATE fongo_client_state SET rescan = 1",
+        ] {
+            sqlx::query(sql).execute(&mut dev.conn).await.unwrap();
+        }
+        assert_eq!(dev.status(&[cover]).await, [FileStatus::Idle]);
+    }
+    assert_eq!(a.upload(&server).await.unwrap().done, 1);
+    assert!(complete(&server, &a, &cover));
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(b.store.holds(&cover));
+    let rescan: Vec<i64> = sqlx::query_scalar("SELECT rescan FROM fongo_client_state")
+        .fetch_all(&mut b.conn)
+        .await
+        .unwrap();
+    assert_eq!(rescan, [0]);
+}
+
+/// A field turned from on demand to automatic by a later registry has the files it names queued
+/// by the walk the changed modes call for.
+#[tokio::test]
+async fn a_field_turned_automatic_has_its_files_downloaded() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let text = a.write("Middlemarch", "text", &bytes(41, 3000)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 0);
+    assert!(!b.store.holds(&text));
+    b.replica = Replica::new(
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .file("cover")
+                .file("text"),
+        ])
+        .unwrap(),
+    );
+    b.replica.install(&mut b.conn).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(b.store.holds(&text));
+}
+
 /// How a cut lands.
 #[derive(Debug, Clone, Copy)]
 enum Cut {
@@ -1269,6 +1323,8 @@ async fn a_store_failure_on_one_file_parks_it_and_the_run_goes_on() {
     let first = a.write("Middlemarch", "cover", &bytes(13, 400)).await;
     let second = a.write("Romola", "cover", &bytes(14, 400)).await;
     a.sync(&server).await.unwrap();
+    // The first run's walk of the state's references opens each file: walk it first.
+    a.download(&server).await.unwrap();
     a.store.fail_at(Some(1));
     let report = a.upload(&server).await.unwrap();
     a.store.fail_at(None);
@@ -1290,7 +1346,9 @@ async fn a_store_failure_on_one_download_parks_it_and_the_run_goes_on() {
     a.sync(&server).await.unwrap();
     a.upload(&server).await.unwrap();
     b.sync(&server).await.unwrap();
-    // The first store operation is the open of the smaller file.
+    // The first run's walk of the state's references opens each file: walk it first. The first
+    // store operation is then the open of the smaller file.
+    b.upload(&server).await.unwrap();
     b.store.fail_at(Some(1));
     let report = b.download(&server).await.unwrap();
     b.store.fail_at(None);
