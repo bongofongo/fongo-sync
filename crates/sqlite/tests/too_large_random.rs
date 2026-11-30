@@ -104,14 +104,15 @@ async fn push(p: &mut Peer, me: usize, hub: &mut Vec<Change>, log: &mut Log) {
         .collect();
     let sent = p.push(hub).await;
     log.0.push(format!("r{me} sent {}", sent.len()));
+    let mine = format!("r{me}:");
     for ch in &sent {
         assert!(!is_long(&ch.value), "long value sent: {}", ch.field);
-        // Every value written to `a`, `b` and `c` is unique, so one a held row showed that the
-        // log lacks is that row's own write; one the log holds, the row received, as a row of
-        // the same identity received it too and may send it again with its own set.
+        // Every value written to `a`, `b` and `c` is unique and names its writer, so a value
+        // another peer wrote that the log holds was received, and a row of the same identity may
+        // send it again with its own set; any other value a held row showed is its own write.
         if let Value::Text(t) = &ch.value
             && ch.field != "n"
-            && !logged.contains(t)
+            && !(logged.contains(t) && !t.starts_with(&mine))
         {
             assert!(
                 !held.contains(&t.as_str()),
