@@ -1,6 +1,9 @@
 //! An in-memory sync server that follows the protocol closely enough to drive the client, and can
 //! be told to misbehave; replicas over in-memory SQLite to sync through it; and a writer of
 //! envelopes in formats this build does not read.
+//!
+//! Where it differs from a server that follows the protocol: restoring a removed key replaces
+//! its whole record with the one the request makes.
 
 pub mod blobs;
 pub mod store;
@@ -106,6 +109,9 @@ pub struct State {
     /// Rewrites each chunk before it is stored, as a server that keeps other bytes than it was
     /// sent would; its `have` then reports what it stored.
     store_wrong: Option<StoreWrong>,
+    /// Most device records, removed ones included and the recovery key not, a library may have;
+    /// a new key past it is refused `device_limit`, while restoring a removed key adds none.
+    pub max_device_records: Option<usize>,
 }
 
 /// A request held in the transport: [`Hold::reached`] returns once it is, and [`Hold::release`]
@@ -208,6 +214,7 @@ impl Server {
                 lie_have: None,
                 lie_info: None,
                 store_wrong: None,
+                max_device_records: None,
             }),
         }
     }
@@ -655,9 +662,6 @@ impl State {
         if record.recovery {
             return Err(ErrorCode::Forbidden);
         }
-        if record.removed {
-            return Err(ErrorCode::DeviceRemoved);
-        }
         Ok(record)
     }
 
@@ -1009,19 +1013,35 @@ impl State {
         Ok(())
     }
 
-    /// The record of the library's key that signed the request.
+    /// The record of the library's key that signed the request, checked in the server's order:
+    /// the library, the key, the signature, the nonce, and only then whether the key was removed.
+    /// Every request that is served moves the key's `last_seen` to the start of the hour; one
+    /// refused as removed does not, which the protocol allows.
     fn member(&mut self, request: &Request, id: LibraryId) -> Result<DeviceRecord, ErrorCode> {
         let device = DeviceId::from_hex(header(request, HEADER_DEVICE)?)
             .ok_or(ErrorCode::Unauthenticated)?;
         let library = self.libraries.get(&id).ok_or(ErrorCode::LibraryNotFound)?;
-        let record = library
+        let key = library
             .devices
             .iter()
             .find(|d| DeviceId::of(&d.public_key) == device)
-            .cloned()
+            .map(|d| d.public_key)
             .ok_or(ErrorCode::UnknownDevice)?;
-        self.authenticate(request, &record.public_key)?;
-        Ok(record)
+        self.authenticate(request, &key)?;
+        let hour = self.now - self.now % 3600;
+        let record = self
+            .libraries
+            .get_mut(&id)
+            .unwrap()
+            .devices
+            .iter_mut()
+            .find(|d| d.public_key == key)
+            .unwrap();
+        if record.removed {
+            return Err(ErrorCode::DeviceRemoved);
+        }
+        record.last_seen = Some(hour);
+        Ok(record.clone())
     }
 
     fn handle(&mut self, request: &Request) -> Result<Response, ErrorCode> {
@@ -1047,7 +1067,7 @@ impl State {
                             .stored_proof
                             .unwrap_or(create.member_proof.map(Into::into)),
                         removed: false,
-                        last_seen: None,
+                        last_seen: Some(self.now - self.now % 3600),
                     },
                     DeviceRecord {
                         public_key: create.recovery_key,
@@ -1085,6 +1105,7 @@ impl State {
                     return Err(ErrorCode::InvalidProof);
                 }
                 let max = self.caps.max_devices;
+                let max_records = self.max_device_records;
                 let library = self.libraries.get_mut(&id).unwrap();
                 let record = DeviceRecord {
                     public_key: add.device_key,
@@ -1102,6 +1123,8 @@ impl State {
                     .filter(|d| !d.recovery && !d.removed)
                     .count();
                 let full = max.is_some_and(|max| live >= max as usize);
+                let records = library.devices.iter().filter(|d| !d.recovery).count();
+                let no_record = max_records.is_some_and(|max| records >= max);
                 let status = match library
                     .devices
                     .iter_mut()
@@ -1113,10 +1136,10 @@ impl State {
                         *listed = record;
                         201
                     }
-                    None if full => return Err(ErrorCode::DeviceLimit),
+                    None if full || no_record => return Err(ErrorCode::DeviceLimit),
                     None => {
                         library.devices.push(record);
-                        200
+                        201
                     }
                 };
                 Ok(json(
