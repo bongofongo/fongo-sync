@@ -31,26 +31,33 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
-    Credentials, Error, Method, Request, Response, SyncReport, Transport, TransportError,
-    add_device, create_library_with, join_library_with, note_files, sync, upload,
+    Credentials, Error, FileStatus, Method, Request, Response, SyncReport, Transport,
+    TransportError, add_device, create_library_with, download, fetch, join_library_with, may_drop,
+    note_files, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
 use support::Server;
 use support::blobs::DAY;
-use support::store::MemStore;
+use support::store::{MemStore, Step};
 
 const SCHEMA: &str =
     "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB, back BLOB)";
 
 /// The first version declares `cover` as naming files, fetched automatically; the second adds
-/// `back`, naming files fetched on demand from the first version that declares it.
+/// `back`, naming files fetched on demand from the first version that declares it; the third
+/// fetches `back` automatically.
 fn registry(version: u8) -> Registry {
     let mut books = Collection::minted("books", "books", "id")
         .field("title")
         .file("cover");
     if version >= 2 {
-        books = books.file_fetched("back", Fetch::OnDemand);
+        let mode = if version >= 3 {
+            Fetch::Automatic
+        } else {
+            Fetch::OnDemand
+        };
+        books = books.file_fetched("back", mode);
     }
     Registry::new(vec![books]).unwrap()
 }
@@ -187,6 +194,10 @@ struct Device {
     store: MemStore,
     /// Contents written into rows before their bytes reached the store.
     late: Vec<u64>,
+    /// Contents this device asked for with `fetch`.
+    asked: BTreeSet<ContentHash>,
+    /// Files the store took that were checked.
+    checked: usize,
 }
 
 impl Device {
@@ -227,6 +238,8 @@ impl Device {
             skipped_from: None,
             store: MemStore::new(),
             late: Vec::new(),
+            asked: BTreeSet::new(),
+            checked: 0,
         }
     }
 
@@ -393,8 +406,12 @@ struct Tally {
     /// Deletions before the schedule went quiet.
     early: usize,
     transfers: usize,
-    /// Files uploaded, or found done.
+    /// Files uploaded or downloaded, or found done.
     done: usize,
+    fetched: usize,
+    evicted: usize,
+    /// Download runs stalled past their lease while another took over.
+    stalled: usize,
 }
 
 struct World {
@@ -405,6 +422,15 @@ struct World {
     names: HashMap<BlobId, ContentHash>,
     /// Devices may be served a damaged envelope.
     skips: bool,
+    /// Contents deleted within a limit of the protocol, which a device may name and nobody hold.
+    lost: BTreeSet<ContentHash>,
+    /// Contents some device put into its store; others were only ever named.
+    held_once: BTreeSet<ContentHash>,
+    /// Contents a device let go of on `may_drop`'s advice.
+    evicted: BTreeSet<ContentHash>,
+    /// Contents a device wrote a reference to, without their bytes, after some device let go of
+    /// them: the rule that bytes come before the reference was broken, so nobody may hold them.
+    bare_after_eviction: BTreeSet<ContentHash>,
     tally: Tally,
 }
 
@@ -453,18 +479,23 @@ impl World {
             devices,
             names,
             skips: false,
+            lost: BTreeSet::new(),
+            held_once: BTreeSet::new(),
+            evicted: BTreeSet::new(),
+            bare_after_eviction: BTreeSet::new(),
             tally: Tally::default(),
         }
     }
 
-    /// Runs an upload on device `d`, with a fault at a random request or none, after putting
-    /// into its store, sometimes, the bytes it wrote references to too early.
-    async fn transfer(&mut self, rng: &mut Rng, d: usize, faults: bool) {
+    /// Runs an upload or a download on device `d`, with a fault at a random request or none,
+    /// after putting into its store, sometimes, the bytes it wrote references to too early.
+    async fn transfer(&mut self, rng: &mut Rng, d: usize, faults: bool, up: bool) {
         let server = self.server.clone();
         let device = &mut self.devices[d];
         if !faults || rng.one_in(2) {
             for k in std::mem::take(&mut device.late) {
                 device.store.put(&content_bytes(k));
+                self.held_once.insert(content(k).hash);
             }
         }
         let fault = if faults { rng.below(6) } else { 5 };
@@ -476,19 +507,36 @@ impl World {
             _ => {}
         }
         let clock = || server.time();
-        let result = until_hung(
-            &server,
-            upload(
-                &mut device.conn,
-                &device.replica,
-                &device.wire,
-                &device.credentials,
-                &device.store,
-                clock,
-                1 + rng.below(4) as usize,
-            ),
-        )
-        .await;
+        let max = 1 + rng.below(4) as usize;
+        let result = if up {
+            until_hung(
+                &server,
+                upload(
+                    &mut device.conn,
+                    &device.replica,
+                    &device.wire,
+                    &device.credentials,
+                    &device.store,
+                    clock,
+                    max,
+                ),
+            )
+            .await
+        } else {
+            until_hung(
+                &server,
+                download(
+                    &mut device.conn,
+                    &device.replica,
+                    &device.wire,
+                    &device.credentials,
+                    &device.store,
+                    clock,
+                    max,
+                ),
+            )
+            .await
+        };
         server.behave();
         self.tally.transfers += 1;
         match result {
@@ -501,6 +549,174 @@ impl World {
         fongo_sync_client::check_connection(&mut device.conn)
             .await
             .unwrap();
+        device.check_accepts(d).await;
+    }
+
+    /// Asks device `d` for content `k` with `fetch`, with a fault at a random request or none.
+    async fn fetch(&mut self, rng: &mut Rng, d: usize, k: u64, faults: bool) {
+        let server = self.server.clone();
+        let fault = if faults { rng.below(6) } else { 5 };
+        match fault {
+            0 => server.fail_at(1 + rng.below(6) as usize),
+            1 => server.lose_at(1 + rng.below(6) as usize),
+            2 => server.hang_at(1 + rng.below(6) as usize, rng.one_in(2)),
+            _ => {}
+        }
+        let device = &mut self.devices[d];
+        device.asked.insert(content(k).hash);
+        let result = until_hung(
+            &server,
+            fetch(
+                &mut device.conn,
+                &device.replica,
+                &device.wire,
+                &device.credentials,
+                &device.store,
+                || server.time(),
+                content(k),
+            ),
+        )
+        .await;
+        server.behave();
+        self.tally.fetched += 1;
+        match result {
+            Some(Ok(_)) => {}
+            Some(Err(Error::Transport(_))) | None => assert!(fault < 3, "a clean fetch failed"),
+            Some(Err(error)) => panic!("a fetch failed: {error}"),
+        }
+        fongo_sync_client::check_connection(&mut device.conn)
+            .await
+            .unwrap();
+        device.check_accepts(d).await;
+    }
+
+    /// Deletes device `d`'s copy of one of the contents it holds where `may_drop` says it may,
+    /// after a sync with no fault, so that sometimes nothing of its own is unsent.
+    async fn evict(&mut self, rng: &mut Rng, d: usize) {
+        let held: Vec<u64> = (0..8)
+            .filter(|&k| self.devices[d].store.holds(&content(k)))
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        let k = held[rng.below(held.len() as u64) as usize];
+        self.sync(rng, d, false).await;
+        self.transfer(rng, d, false, true).await;
+        let server = self.server.clone();
+        let device = &mut self.devices[d];
+        let file = content(k);
+        let may = may_drop(
+            &mut device.conn,
+            &device.replica,
+            &device.wire,
+            &device.credentials,
+            || server.time(),
+            &[file.hash],
+        )
+        .await
+        .unwrap();
+        if may == [true] {
+            let complete = server
+                .files(self.keys.id)
+                .is_complete(&self.keys.file_name_key().blob_id(&file.hash));
+            assert!(complete, "may_drop let a copy go that the server lacks");
+            device.store.evict(&file);
+            self.evicted.insert(file.hash);
+            self.tally.evicted += 1;
+        }
+    }
+
+    /// A download run on device `d`, or a fetch of a file it names and lacks where there is one,
+    /// that stalls past its lease after reading a partial file through, while a download run on
+    /// a second connection takes the device's files over; then the stalled run goes on. A
+    /// stalled run whose row another took over accepts nothing.
+    async fn stall(&mut self, d: usize) {
+        let server = self.server.clone();
+        let complete = server.files(self.keys.id);
+        let key = self.keys.file_name_key();
+        let device = &mut self.devices[d];
+        let mut lacking = None;
+        for k in 0..8 {
+            let file = content(k);
+            let named = device
+                .replica
+                .fetch_of(&mut device.conn, &[file.hash])
+                .await
+                .unwrap()[0]
+                .is_some();
+            if named && !device.store.holds(&file) && complete.is_complete(&key.blob_id(&file.hash))
+            {
+                lacking = Some(file);
+            }
+        }
+        if let Some(file) = lacking {
+            device.asked.insert(file.hash);
+        }
+        let mut other = SqliteConnectOptions::new()
+            .filename(&device.path)
+            .foreign_keys(true)
+            .connect()
+            .await
+            .unwrap();
+        {
+            let (conn, replica, wire, credentials, store) = (
+                &mut device.conn,
+                &device.replica,
+                &device.wire,
+                &device.credentials,
+                &device.store,
+            );
+            let clock = || server.time();
+            let checked = store.gate(Step::ReadToEnd);
+            let stalled = async {
+                match lacking {
+                    Some(file) => fetch(conn, replica, wire, credentials, store, clock, file)
+                        .await
+                        .map(|_| ()),
+                    None => download(conn, replica, wire, credentials, store, clock, 100)
+                        .await
+                        .map(|_| ()),
+                }
+            };
+            let mut stalled = pin!(stalled);
+            let reached = tokio::select! {
+                ran = &mut stalled => {
+                    ran.unwrap();
+                    false
+                }
+                () = checked.reached() => true,
+            };
+            if !reached {
+                store.ungate(Step::ReadToEnd);
+            } else {
+                self.tally.stalled += 1;
+                let rows: Vec<(Option<Vec<u8>>, bool)> = sqlx::query_as(
+                    "SELECT partial, accepting FROM fongo_client_downloads
+                  WHERE lease_owner IS NOT NULL",
+                )
+                .fetch_all(&mut other)
+                .await
+                .unwrap();
+                server.advance(11 * 60);
+                download(&mut other, replica, wire, credentials, store, clock, 100)
+                    .await
+                    .unwrap();
+                checked.release();
+                stalled.await.unwrap();
+                // The stalled run's token, of the row it held, unless that row was marked: a marked
+                // row is finished by whichever run comes first.
+                let calls = store.with(|s| s.accept_calls.clone());
+                for (token, accepting) in rows {
+                    if let (Some(token), false) = (token, accepting) {
+                        assert!(
+                            !calls.iter().any(|(_, t)| t.as_bytes()[..] == token[..]),
+                            "a run stalled past its lease asked the store to accept its file"
+                        );
+                    }
+                }
+            }
+        }
+        device.check_accepts(d).await;
     }
 
     async fn write(&mut self, rng: &mut Rng, d: usize) {
@@ -517,6 +733,7 @@ impl World {
                     self.devices[d].late.push(k);
                 } else {
                     self.devices[d].store.put(&content_bytes(k));
+                    self.held_once.insert(content(k).hash);
                 }
                 self.devices[d].since_report.insert(content(k).hash);
                 Some(content(k).encode())
@@ -643,6 +860,7 @@ impl World {
                  {through} refer to"
             );
             if excused.contains(&hash) {
+                self.lost.insert(hash);
                 continue;
             }
             for (at, set) in referred
@@ -675,7 +893,7 @@ impl World {
     async fn step(&mut self, rng: &mut Rng, faults: bool) {
         self.tally.steps += 1;
         let d = rng.below(self.devices.len() as u64) as usize;
-        match rng.below(100) {
+        match rng.below(112) {
             0..25 => self.write(rng, d).await,
             25..55 => {
                 self.sync(rng, d, faults).await;
@@ -731,7 +949,10 @@ impl World {
                     }
                 }
             }
-            70..76 => self.transfer(rng, d, faults).await,
+            70..76 => {
+                let up = rng.one_in(2);
+                self.transfer(rng, d, faults, up).await;
+            }
             76..87 => {
                 self.server.advance(DAY / 2 + rng.below(DAY));
                 self.sweep().await;
@@ -754,6 +975,9 @@ impl World {
                 // A new reference whose claiming append is refused for want of room leaves an
                 // id to claim, so the meddling comes before the sync reads its state.
                 let k = rng.below(8);
+                if self.evicted.contains(&content(k).hash) {
+                    self.bare_after_eviction.insert(content(k).hash);
+                }
                 let device = &mut self.devices[d];
                 device.since_report.insert(content(k).hash);
                 device
@@ -777,11 +1001,17 @@ impl World {
                     now: self.server.time(),
                 });
             }
-            93..96 if self.devices[d].version == 1 => {
+            100..104 => {
+                let k = rng.below(8);
+                self.fetch(rng, d, k, faults).await;
+            }
+            104..107 => self.evict(rng, d).await,
+            107..110 => self.stall(d).await,
+            93..96 | 110..112 if self.devices[d].version < 3 => {
                 let device = &mut self.devices[d];
                 device.wire.meddle.lock().await.take();
-                device.version = 2;
-                device.replica = Replica::new(registry(2));
+                device.version += 1;
+                device.replica = Replica::new(registry(device.version));
                 let collected = device
                     .replica
                     .install_reported(&mut device.conn)
@@ -801,8 +1031,14 @@ impl World {
         }
     }
 
-    /// Once quiet, and once uploads have run, no upload row is left for a file its device holds
-    /// and the server holds complete.
+    /// Once quiet, and once uploads and downloads have run: every content a device's state names
+    /// in an automatic field and the server holds complete is held by that device; no on-demand
+    /// content is queued unasked; every content a device asked for, names and the server holds
+    /// complete is held once asked again; no upload row is left for a file its device holds and
+    /// the server holds complete; and every content a device names that some device once held is
+    /// held by some device or complete on the server, unless it was deleted within a limit of the
+    /// protocol or a device wrote a reference to it without its bytes after some device let go of
+    /// it.
     async fn available(&mut self) {
         for _ in 0..3 {
             for d in 0..self.devices.len() {
@@ -820,15 +1056,53 @@ impl World {
                 )
                 .await
                 .unwrap();
+                download(
+                    &mut device.conn,
+                    &device.replica,
+                    &device.wire,
+                    &device.credentials,
+                    &device.store,
+                    clock,
+                    100,
+                )
+                .await
+                .unwrap();
+                device.check_accepts(d).await;
             }
             self.server.advance(DAY);
         }
         let files = self.server.files(self.keys.id);
         let key = self.keys.file_name_key();
+        let mut named = BTreeSet::new();
         for (d, device) in self.devices.iter_mut().enumerate() {
             for k in 0..8 {
                 let file = content(k);
+                let mode = device
+                    .replica
+                    .fetch_of(&mut device.conn, &[file.hash])
+                    .await
+                    .unwrap()[0];
+                if mode.is_some() {
+                    named.insert(k);
+                }
                 let complete = files.is_complete(&key.blob_id(&file.hash));
+                if mode == Some(Fetch::Automatic) && complete {
+                    assert!(
+                        device.store.holds(&file),
+                        "device {d} lacks automatic content {k}"
+                    );
+                }
+                if mode == Some(Fetch::OnDemand) && !device.store.holds(&file) {
+                    let rows: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM fongo_client_downloads
+                          WHERE hash = ? AND requested = 0",
+                    )
+                    .bind(&file.hash.0[..])
+                    .fetch_one(&mut device.conn)
+                    .await
+                    .unwrap();
+                    assert_eq!(rows, 0, "device {d} queued on-demand content {k} unasked");
+                }
                 if device.store.holds(&file) && complete {
                     let rows: i64 = sqlx::query_scalar(
                         "SELECT count(*) FROM fongo_client_uploads WHERE hash = ?",
@@ -838,6 +1112,48 @@ impl World {
                     .await
                     .unwrap();
                     assert_eq!(rows, 0, "device {d} still queues content {k} to upload");
+                }
+            }
+        }
+        for k in named {
+            let file = content(k);
+            let complete = files.is_complete(&key.blob_id(&file.hash));
+            let held = self.devices.iter().any(|d| d.store.holds(&file));
+            assert!(
+                complete
+                    || held
+                    || self.lost.contains(&file.hash)
+                    || !self.held_once.contains(&file.hash)
+                    || self.bare_after_eviction.contains(&file.hash),
+                "content {k} is named and held nowhere"
+            );
+        }
+        for d in 0..self.devices.len() {
+            for k in 0..8 {
+                let file = content(k);
+                let device = &mut self.devices[d];
+                let mode = device
+                    .replica
+                    .fetch_of(&mut device.conn, &[file.hash])
+                    .await
+                    .unwrap()[0];
+                let complete = files.is_complete(&key.blob_id(&file.hash));
+                if device.asked.contains(&file.hash) && mode.is_some() && complete {
+                    let server = self.server.clone();
+                    let status = fetch(
+                        &mut device.conn,
+                        &device.replica,
+                        &device.wire,
+                        &device.credentials,
+                        &device.store,
+                        || server.time(),
+                        file,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(status, FileStatus::Idle, "device {d} content {k}");
+                    assert!(device.store.holds(&file), "device {d} asked for {k}");
+                    device.check_accepts(d).await;
                 }
             }
         }
@@ -861,7 +1177,7 @@ impl World {
         // cannot be a file nothing names left undeleted at the end.
         for _ in 0..3 {
             for d in 0..self.devices.len() {
-                self.transfer(rng, d, false).await;
+                self.transfer(rng, d, false, true).await;
             }
             self.server.advance(DAY);
         }
@@ -900,6 +1216,9 @@ impl World {
                 for d in 0..self.devices.len() {
                     assert!(self.sync(rng, d, false).await, "a quiet sync failed");
                 }
+            }
+            for d in 0..self.devices.len() {
+                self.transfer(rng, d, false, false).await;
             }
             self.server.advance(DAY);
             self.sweep().await;
@@ -1031,12 +1350,40 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         total.early += tally.early;
         total.transfers += tally.transfers;
         total.done += tally.done;
+        total.fetched += tally.fetched;
+        total.evicted += tally.evicted;
+        total.stalled += tally.stalled;
     }
     println!("all: {total:?}");
     assert!(total.deleted > 0, "the schedules deleted nothing");
 }
 
 impl Device {
+    /// Checks every file the store took since the last check: its bytes are what its reference
+    /// names, and this device fetches the content automatically or asked for it.
+    async fn check_accepts(&mut self, d: usize) {
+        let taken: Vec<(FileRef, Vec<u8>)> =
+            self.store.with(|s| s.accepted[self.checked..].to_vec());
+        self.checked += taken.len();
+        for (file, bytes) in taken {
+            assert_eq!(
+                FileRef::of(&bytes),
+                file,
+                "device {d} accepted bytes it did not verify"
+            );
+            let mode = self
+                .replica
+                .fetch_of(&mut self.conn, &[file.hash])
+                .await
+                .unwrap()[0];
+            assert!(
+                mode == Some(Fetch::Automatic) || self.asked.contains(&file.hash),
+                "device {d} accepted an on-demand file it did not ask for"
+            );
+        }
+        assert_eq!(self.store.with(|s| s.shared_writes), 0);
+    }
+
     async fn run(&mut self, sql: &str, value: Option<FileRef>) {
         sqlx::query(sql)
             .bind(value.map(|f| f.encode()))

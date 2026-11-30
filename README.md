@@ -392,8 +392,9 @@ any value held names it, at any size.
   between that read and the report.
 - `Applied::files`, and `Collected::files` of a step or of `collect_reported`,
   `install_reported` and `resume_reported`, say which files the operation made the state refer
-  to (to fetch) and which contents nothing refers to any more: candidates to retire, under the
-  rule below, never a decision. Each also lists the values it collected into a file field that
+  to, which of the files an automatic field names it made one name that none did before (to
+  fetch: `automatic`), and which contents nothing refers to any more: candidates to retire,
+  under the rule below, never a decision. Each also lists the values it collected into a file field that
   are not references.
 - `Replica::nothing_pending` says whether the state is exactly what the replica has merged, with
   nothing of its own pending. A device retires only while it holds, and only with a `through`
@@ -411,24 +412,55 @@ any value held names it, at any size.
 Values that may be file references are indexed in the kernel's tables, so each of these is a
 few indexed lookups per file and a read of the rows held back, never a scan of the library.
 
-The client uploads files' bytes from a durable queue, filled by the envelopes it seals and by the
-files a claim finds missing. An application using it implements `FileStore` over its own storage
-and:
+The client moves files' bytes through two durable queues, filled by the envelopes it seals, by
+the files each operation makes an automatic field name (`FileChanges::automatic`), by the files
+a claim finds missing, by `fetch`, and by a walk of the state's references after an upgrade or a
+change of fetch modes. An application using it implements `FileStore` over its own storage and:
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);
-2. calls `upload` after each sync, or on a timer, on a connection of its own.
+2. calls `upload` after each sync, or on a timer, on a connection of its own;
+3. calls `download` on a timer and after a sync that reports automatic files, and `fetch` when
+   the reader wants a file fetched on demand, or an automatic one before its turn;
+4. deletes a local copy only where `may_drop` says it may, which is the one way it can lose a
+   file for every device; to make room it may let go of on-demand files the state still names
+   where `may_drop` says so, and `fetch` them again later. One race remains: a change naming the
+   file, written after `may_drop` answers and before its claim reaches the server, names a file
+   the server may delete meanwhile;
+5. keeps the store's promises for partial files, below, and may delete partial files that no
+   queue row names, which a crash can leave, while no transfer runs;
+6. calls `note_files` for operations it runs itself.
 
-`file_status` says whether a file waits to upload, with the last refusal: not offered, not
-entitled, over the allowance, library full, too large, or not held. An upload completes only
-once every byte read matches the reference. The server sees a file's keyed name, stored size and
-chunk count, and who sends it when; never its content, true size, content hash or the row that
-names it.
+`may_drop` says yes only when no upload of the content is queued, no automatic field names it,
+nothing of the device's own that could name it is unsent, being sent or appended without its
+claim, and the server answers that it holds the file complete. A local file that nothing refers
+to and that was never uploaded is therefore not droppable. "Complete" is the server's word: a
+member of the library holding its key could complete a blob under a reference with other
+content, and a device that let go of its copy then cannot get the file back (it shows as
+damaged), a limit of this version of the protocol.
 
-Download is not built yet: the client never fetches a file and never advises that a local copy
-may go. An application must not delete its local copy of a file on the kernel's advice, since no
-such advice exists yet; while this device may be the only holder of a file, deleting its copy
-can lose the file for every device.
+A download is assembled in a partial file named by the content and a random token the client
+makes, and recorded on the file's queue row. The store must write a partial file only through
+the handles it gave for that token, keep each token's file apart, finish each write before its
+call returns (an async file handle that buffers must flush), and have `accept` take exactly that
+token's file, atomically and durably (a rename after a sync), never showing a partial file as
+the file. It need not keep unsynced writes, guard against two writers, or know about runs. A
+run reads its partial file back whole and checks it against the reference, then, in one
+transaction, finds the row still naming its token and the file still wanted and marks the row,
+and only then asks the store to accept that token. A run that takes up a file another run may
+still be working on, because its lease ran out, starts a fresh token; the slow run, when it comes
+back, finds its token gone, discards its partial file and accepts nothing. A marked row left by a
+crash is finished by the next run, which reads the marked file through again first. So the store
+only ever accepts bytes that were checked whole, whatever the timing of runs on other
+connections or processes; the lease on a row only spares duplicate work.
+
+A file's state is idle (held, not wanted, or on demand and not asked for), waiting to upload,
+waiting to download with its progress, or being downloaded by another run (said by `fetch`),
+each with the last refusal: not offered, not entitled, over the allowance, library full, too
+large, not on the server, damaged, or not held. A damaged file is never accepted; it is tried
+again after a backoff of up to a week, or at once by `fetch`. The server sees a file's keyed
+name, stored size and chunk count, and who sends or fetches it when; never its content, true
+size, content hash or the row that names it.
 
 ## Structure
 

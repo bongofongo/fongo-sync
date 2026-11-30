@@ -30,6 +30,13 @@ pub struct FileChanges {
     /// encoded bytes, so one content met at two sizes is listed twice. A content a field kept as
     /// this replica's own on resuming showed already may be among them.
     pub added: Vec<FileRef>,
+    /// References to contents that a field fetched automatically ([`Fetch::Automatic`]), among
+    /// the changes held or in a row held back, names after the operation and none did before it:
+    /// files a device fetches as they appear. Listed as `added` lists them; a content an
+    /// on-demand field named before and an automatic one names now is here and not in `added`.
+    /// A content an operation met that it cannot tell was named so before may be listed though it
+    /// was.
+    pub automatic: Vec<FileRef>,
     /// Contents that the state referred to before the operation, at any size, and does not after
     /// it: files to consider retiring. Every such content that a field declared as naming files
     /// or a row held back named before the operation is reported; one that only data this
@@ -122,6 +129,8 @@ pub struct Purged {
 #[derive(Debug, Clone)]
 struct Seen {
     declared: bool,
+    /// A field fetched automatically, or a row held back in one, referred to it.
+    automatic: bool,
     any: bool,
     met: BTreeSet<Vec<u8>>,
 }
@@ -382,6 +391,21 @@ impl Replica {
         Ok(())
     }
 
+    /// The contents rows held back show in fields fetched automatically.
+    fn held_automatic(&self, db: &Db) -> Result<BTreeSet<ContentHash>> {
+        let mut out = BTreeSet::new();
+        self.held_back_in(
+            db,
+            |c, f| self.registry.is_automatic(c, f),
+            |b| {
+                if let Ok(f) = FileRef::decode(&b) {
+                    out.insert(f.hash);
+                }
+            },
+        )?;
+        Ok(out)
+    }
+
     fn held_hashes(&self, db: &Db) -> Result<BTreeSet<ContentHash>> {
         let mut out = BTreeSet::new();
         self.held_back(db, |b| {
@@ -400,12 +424,14 @@ impl Replica {
         if fields.is_empty() {
             return Ok(());
         }
+        let automatic = self.held_automatic(cx.db)?;
         let seen = self
             .held_hashes(cx.db)?
             .into_iter()
             .map(|hash| {
                 let seen = Seen {
                     declared: true,
+                    automatic: automatic.contains(&hash),
                     any: true,
                     met: BTreeSet::new(),
                 };
@@ -453,11 +479,15 @@ impl Replica {
         if !watch.seen.contains_key(&file.hash) {
             let fields = watch.fields.iter().map(|(c, f)| (c.as_str(), f.as_str()));
             let declared = declared_holds(cx.db, fields, &file.hash)?;
+            let automatic = declared
+                && (declared_holds(cx.db, self.registry.automatic_fields(), &file.hash)?
+                    || self.pinned_automatic(cx.db, &file.hash)?);
             let any = declared
                 || held_anywhere(cx.db, &file.hash)?
                 || self.pinned_holds(cx.db, &file.hash)?;
             let seen = Seen {
                 declared,
+                automatic,
                 any,
                 met: BTreeSet::new(),
             };
@@ -476,8 +506,12 @@ impl Replica {
         if let (Some(watch), Some(hash)) = (&mut cx.files, hash_of(replaced))
             && watch.names_files(change)
         {
+            let automatic = self
+                .registry
+                .is_automatic(&change.collection, &change.field);
             watch.seen.entry(hash).or_insert(Seen {
                 declared: true,
+                automatic,
                 any: true,
                 met: BTreeSet::new(),
             });
@@ -491,10 +525,23 @@ impl Replica {
         };
         let db = cx.db;
         let held = self.held_hashes(db)?;
+        let held_automatic = self.held_automatic(db)?;
         let fields: Vec<(&str, &str)> = self.registry.file_fields();
+        let automatic_fields = self.registry.automatic_fields();
         let mut out = FileChanges::default();
         for (hash, before) in watch.seen {
             let declared = held.contains(&hash) || declared_holds(db, fields.clone(), &hash)?;
+            let automatic = declared
+                && (held_automatic.contains(&hash)
+                    || declared_holds(db, automatic_fields.iter().copied(), &hash)?
+                    || self.pinned_automatic(db, &hash)?);
+            if automatic && !before.automatic {
+                for b in &before.met {
+                    if let Ok(file) = FileRef::decode(b) {
+                        out.automatic.push(file);
+                    }
+                }
+            }
             let any = declared || held_anywhere(db, &hash)? || self.pinned_holds(db, &hash)?;
             if declared && !before.declared {
                 for b in &before.met {
@@ -508,6 +555,7 @@ impl Replica {
             }
         }
         out.added.sort_by_key(FileRef::encode);
+        out.automatic.sort_by_key(FileRef::encode);
         out.not_references = watch.not_references.into_iter().collect();
         Ok(out)
     }

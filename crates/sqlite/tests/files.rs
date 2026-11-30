@@ -118,9 +118,12 @@ async fn every_file(
     }
 }
 
+/// `added` and `dropped`, where every field naming files is fetched automatically.
 fn changes(added: &[FileRef], dropped: &[FileRef]) -> FileChanges {
     let mut files = FileChanges::default();
     files.added = added.to_vec();
+    files.automatic = added.to_vec();
+    files.automatic.sort_by_key(|f| f.encode());
     files.dropped = dropped.iter().map(|f| f.hash).collect();
     files.added.sort_by_key(|f| f.encode());
     files.dropped.sort();
@@ -2597,4 +2600,29 @@ async fn a_registry_may_retire_a_file_field_and_change_another_fields_mode() {
             .unwrap(),
         [Some(Fetch::OnDemand), Some(Fetch::OnDemand), None]
     );
+}
+
+/// A content an on-demand field named that an automatic field comes to name is reported in
+/// `automatic`, not in `added`; one only on-demand fields name is reported only in `added`.
+#[tokio::test]
+async fn a_content_an_automatic_field_comes_to_name_is_reported_to_fetch() {
+    let world = World::new(43);
+    let replica = modes(Fetch::Automatic);
+    let mut a = moded(&world, 0, &replica).await;
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, text) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    let first = replica.collect_reported(&mut a).await.unwrap().files;
+    assert_eq!((first.added, first.automatic), (vec![file(1)], vec![]));
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, cover) VALUES ('Romola', ?1)",
+        file(1),
+    )
+    .await;
+    let second = replica.collect_reported(&mut a).await.unwrap().files;
+    assert_eq!((second.added, second.automatic), (vec![], vec![file(1)]));
 }

@@ -1,5 +1,5 @@
 //! Moving files' bytes: uploads of what this device holds and the server lacks, from their durable
-//! queue.
+//! queue, and what [`crate::download`] shares with them.
 //!
 //! No transaction spans a request: every row is read, and every change to the queue is made, in a
 //! short transaction of its own on the caller's connection. A crash, a lost answer or a dropped
@@ -14,34 +14,38 @@ use fongo_sync_protocol::api::{
     BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities, CompleteBlob, CompleteBlobs, ErrorCode,
     HaveChunk, Route,
 };
-use fongo_sync_protocol::{BlobId, FileRef, FileSealer, LibraryId, random_request_nonce};
-use fongo_sync_sqlite::Replica;
+use fongo_sync_protocol::{
+    BlobId, ContentHash, FileRef, FileSealer, LibraryId, random_request_nonce,
+};
+use fongo_sync_sqlite::{Fetch, Replica};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
 
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::files::{self, id_limit};
-use crate::queue::{self, FileRefusal, Queued};
+use crate::queue::{self, FileRefusal, Queue, Queued};
 use crate::rpc::{Body, Rpc, json};
 use crate::state;
 use crate::store::{FileReader, FileStore};
 use crate::transport::{Method, Transport};
 
 /// Seconds in a day: the longest wait of a parked upload, and the wait of one too large.
-const DAY: u64 = 86_400;
+pub(crate) const DAY: u64 = 86_400;
 /// Bytes read from the store at a time.
-const READ_LEN: usize = 1 << 16;
+pub(crate) const READ_LEN: usize = 1 << 16;
 
-/// What one [`upload`] run did.
+/// What one [`upload`] or [`crate::download`] run did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TransferReport {
     /// The server offered files ([`Capabilities::blobs`]); when it did not, nothing was sent and
     /// the queues are as they were.
     pub offered: bool,
-    /// Files uploaded or found complete on the server.
+    /// Files uploaded or found complete on the server (upload), or accepted, found held or
+    /// forgotten as no longer wanted (download).
     pub done: usize,
-    /// Stored bytes sent, chunks' nonces and tags included.
+    /// Stored bytes sent or received, chunks' nonces and tags included.
     pub bytes: u64,
     /// Files set aside with a refusal of their own, to try again later.
     pub parked: usize,
@@ -53,7 +57,7 @@ pub struct TransferReport {
 }
 
 /// What became of one file.
-enum Outcome {
+pub(crate) enum Outcome {
     Done,
     /// Set aside until the given time, with the refusal to show, if any.
     Park(Option<FileRefusal>, u64),
@@ -66,7 +70,7 @@ enum Outcome {
 /// Whether a failure is the file's own, to set it aside and go on with the next: the store
 /// failed on it, or the server answered it in a way this build does not expect. A transport
 /// failure, a clock too far off, a removed device or a database failure ends the run.
-fn file_failure(error: &Error) -> bool {
+pub(crate) fn file_failure(error: &Error) -> bool {
     match error {
         Error::Store(_) | Error::MalformedResponse(_) => true,
         Error::Server { code, .. } => *code != ErrorCode::DeviceRemoved,
@@ -76,7 +80,7 @@ fn file_failure(error: &Error) -> bool {
 
 /// A request's answer: its body, or the code the server refused it with. Any other failure is
 /// the run's.
-type Answer = Result<Vec<u8>, ErrorCode>;
+pub(crate) type Answer = Result<Vec<u8>, ErrorCode>;
 
 fn answer(result: Result<Vec<u8>, Error>) -> Result<Answer, Error> {
     match result {
@@ -96,7 +100,7 @@ fn library_refusal(code: ErrorCode) -> Option<FileRefusal> {
     }
 }
 
-fn refused(code: ErrorCode) -> Error {
+pub(crate) fn refused(code: ErrorCode) -> Error {
     Error::Server {
         status: code.status(),
         code,
@@ -107,12 +111,14 @@ pub(crate) fn store_error(error: crate::store::StoreError) -> Error {
     Error::Store(error)
 }
 
-/// Runs `f` in a transaction of its own.
+/// Runs `f` in a transaction of its own, which takes the write lock as it begins.
 pub(crate) async fn write<F, R>(conn: &mut SqliteConnection, f: F) -> Result<R, Error>
 where
     F: AsyncFnOnce(&mut SqliteConnection) -> Result<R, Error>,
 {
-    let mut tx = conn.begin().await?;
+    // A transaction that reads and then writes fails at once where another connection wrote
+    // since its read began; one that takes the lock first waits for it in the busy handler.
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     let out = f(&mut tx).await?;
     tx.commit().await?;
     Ok(out)
@@ -147,7 +153,20 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Run<'_, T, N> {
         )
     }
 
-    fn id(&self, file: &FileRef) -> BlobId {
+    pub(crate) async fn get(&self, route: Route) -> Result<Answer, Error> {
+        answer(
+            self.rpc
+                .call(
+                    Method::Get,
+                    route.path(),
+                    Body::Empty,
+                    Some(self.credentials.device()),
+                )
+                .await,
+        )
+    }
+
+    pub(crate) fn id(&self, file: &FileRef) -> BlobId {
         self.credentials
             .library()
             .file_name_key()
@@ -214,6 +233,97 @@ pub(crate) async fn begin<'a, T: Transport, N: Fn() -> u64 + Sync>(
     })
 }
 
+/// A digest of the registry's fetch modes: SHA-256 of each file field's collection, field and
+/// mode, one line each.
+fn fetch_digest(replica: &Replica) -> Vec<u8> {
+    let mut hash = Sha256::new();
+    for (collection, field, mode) in replica.registry().fetch_modes() {
+        let mode = if mode == Fetch::Automatic { "A" } else { "D" };
+        hash.update(format!("{collection}\t{field}\t{mode}\n").as_bytes());
+    }
+    hash.finalize().to_vec()
+}
+
+/// Walks the state's references into the queues while the tables say to: after an upgrade from
+/// a layout that kept no queues, and whenever the registry's fetch modes differ from those of the
+/// last walk. A file the store holds is queued for upload; one it lacks, for download where it
+/// is fetched automatically; one the store fails on, to both where it is fetched automatically,
+/// and to upload otherwise, so that the walk goes on. A walk cut short begins again. The listing is not a snapshot, so a
+/// file referred to throughout can be missed in a narrow race; it is then moved only once an
+/// operation reports it or a claim finds it missing.
+pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+    run: &Run<'_, T, N>,
+    conn: &mut SqliteConnection,
+    store: &S,
+) -> Result<(), Error> {
+    let (library, digest) = (run.library, fetch_digest(run.replica));
+    let walk = write(conn, async |tx: &mut SqliteConnection| {
+        sqlx::query(
+            "UPDATE fongo_client_state SET rescan = 1, fetch_digest = ?1
+              WHERE library = ?2 AND fetch_digest IS NOT ?1",
+        )
+        .bind(&digest[..])
+        .bind(&library.0[..])
+        .execute(&mut *tx)
+        .await?;
+        let rescan: bool =
+            sqlx::query_scalar("SELECT rescan FROM fongo_client_state WHERE library = ?")
+                .bind(&library.0[..])
+                .fetch_one(&mut *tx)
+                .await?;
+        Ok(rescan)
+    })
+    .await?;
+    if !walk {
+        return Ok(());
+    }
+    let mut from = None;
+    loop {
+        let page = run
+            .replica
+            .files(conn, from.as_ref(), id_limit(&run.caps))
+            .await?;
+        let files: Vec<FileRef> = page.files.iter().map(|r| r.file).collect();
+        let hashes: Vec<ContentHash> = files.iter().map(|f| f.hash).collect();
+        let modes = run.replica.fetch_of(conn, &hashes).await?;
+        let (mut up, mut down) = (Vec::new(), Vec::new());
+        for (file, mode) in files.iter().zip(modes) {
+            let automatic = mode == Some(Fetch::Automatic);
+            match store.open(file).await {
+                Ok(Some(_)) => up.push(*file),
+                Ok(None) if automatic => down.push(*file),
+                Ok(None) => {}
+                // Whether it is held is not known: each queue's run asks again, and sets the file
+                // aside while the store fails on it.
+                Err(_) => {
+                    up.push(*file);
+                    if automatic {
+                        down.push(*file);
+                    }
+                }
+            }
+        }
+        let now = run.now();
+        write(conn, async |tx: &mut SqliteConnection| {
+            queue::add(tx, Queue::Uploads, library, &up, now, false).await?;
+            queue::add(tx, Queue::Downloads, library, &down, now, false).await
+        })
+        .await?;
+        match page.next {
+            Some(next) => from = Some(next),
+            None => break,
+        }
+    }
+    write(conn, async |tx: &mut SqliteConnection| {
+        sqlx::query("UPDATE fongo_client_state SET rescan = 0 WHERE library = ?")
+            .bind(&library.0[..])
+            .execute(&mut *tx)
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
 /// Uploads, from `store`, up to `max_files` of the files due in the upload queue, oldest first:
 /// each in one request when it is one chunk, else by beginning an upload, sending each chunk the
 /// server does not already hold as this device seals it, and completing it. A file the server
@@ -255,8 +365,9 @@ pub async fn upload<T: Transport, S: FileStore>(
     if !run.caps.blobs {
         return Ok(report);
     }
+    rescan(&run, conn, store).await?;
     let library = run.library;
-    let rows = queue::due(conn, library, run.now(), max_files).await?;
+    let rows = queue::due(conn, Queue::Uploads, library, run.now(), max_files).await?;
     let ids: Vec<BlobId> = rows.iter().map(|r| run.id(&r.file)).collect();
     let complete = run.complete(&ids).await?;
     let token = &run.token;
@@ -275,7 +386,7 @@ pub async fn upload<T: Transport, S: FileStore>(
                 Err(error) => {
                     // A run that ends lets the file go at once; one dropped holds it until its
                     // lease runs out.
-                    let _ = queue::release(conn, library, &row.file, token).await;
+                    let _ = queue::release(conn, Queue::Uploads, library, &row.file, token).await;
                     return Err(error);
                 }
             }
@@ -289,7 +400,7 @@ pub async fn upload<T: Transport, S: FileStore>(
             Outcome::Park(refusal, until) => {
                 report.parked += 1;
                 write(conn, async |tx: &mut SqliteConnection| {
-                    queue::park(tx, library, row, refusal, until, token).await
+                    queue::park(tx, Queue::Uploads, library, row, refusal, until, token).await
                 })
                 .await?;
             }
@@ -303,7 +414,7 @@ pub async fn upload<T: Transport, S: FileStore>(
             }
         }
     }
-    report.waiting = queue::count_due(conn, library, run.now()).await?;
+    report.waiting = queue::count_due(conn, Queue::Uploads, library, run.now()).await?;
     Ok(report)
 }
 
