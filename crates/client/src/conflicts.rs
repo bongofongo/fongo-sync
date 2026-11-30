@@ -1,7 +1,8 @@
-//! Conflicts a [`crate::sync`] found that no sync has returned yet. Each apply's conflicts are
-//! written in the transaction of that apply, so a sync that fails after its pull, as when its send
-//! fails, keeps them for the next sync that returns `Ok`, which reports them before its own and
-//! then forgets them.
+//! Conflicts a sync that keeps them found and no sync has returned yet: every [`crate::sync`],
+//! and a [`crate::sync_with`] whose [`crate::Apply::keeps_conflicts`] says so. Each apply's
+//! conflicts are written in the transaction of that apply, so a sync that fails after its pull, as
+//! when its send fails, keeps them for the next sync that returns `Ok`, which reports them before
+//! its own and then forgets them.
 
 use fongo_sync_protocol::LibraryId;
 use fongo_sync_sqlite::Conflict;

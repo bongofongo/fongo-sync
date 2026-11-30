@@ -755,3 +755,110 @@ async fn a_sync_that_leaves_its_changes_to_another_says_so() {
     assert!(!again.sending_elsewhere);
     assert_no_change_sent_twice(&server, b.credentials.library());
 }
+
+/// [`Park`], keeping its conflicts as `sync` does.
+struct ParkKeeping(Park);
+
+impl Apply for ParkKeeping {
+    async fn caught_up(
+        &mut self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+    ) -> Result<Option<Applied>, Error> {
+        self.0.caught_up(conn, replica).await
+    }
+
+    async fn between(&mut self, conn: &mut SqliteConnection) -> Result<(), Error> {
+        self.0.between(conn).await
+    }
+
+    fn keeps_conflicts(&self) -> bool {
+        true
+    }
+}
+
+/// Applies as `sync` does, and keeps its conflicts as `sync` does.
+struct KeepsConflicts;
+
+impl Apply for KeepsConflicts {
+    fn keeps_conflicts(&self) -> bool {
+        true
+    }
+}
+
+/// One sync finds a conflict and waits before sending; meanwhile another on the same database
+/// finds a second and fails to send. The first reports both, and no later sync reports either.
+#[tokio::test]
+async fn a_conflict_kept_by_one_sync_with_is_reported_by_another_running_at_once() {
+    let dir = scratch("kept-conflicts-at-once");
+    let server = Server::new();
+    let (mut a, mut b, mut z) = devices(&dir, &server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'first'), (1, 'second')")
+        .await;
+    a.sync(&server).await.unwrap();
+    z.sync(&server).await.unwrap();
+    z.run("UPDATE notes SET body = 'theirs' WHERE id = 1").await;
+    z.sync(&server).await.unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    a.run("UPDATE notes SET body = 'ours'").await;
+
+    let (park, parked, go) = Park::new();
+    let mut park = ParkKeeping(park);
+    let mut waiting = Box::pin(sync_with(
+        &mut a.conn,
+        &a.replica,
+        &server,
+        &a.credentials,
+        now,
+        &mut park,
+    ));
+    tokio::select! {
+        _ = &mut waiting => panic!("the sync never parked"),
+        _ = parked => {}
+    }
+    z.run("UPDATE notes SET body = 'theirs too' WHERE id = 2")
+        .await;
+    z.sync(&server).await.unwrap();
+    server.fail_if(is_append);
+    let failed = sync_with(
+        &mut b.conn,
+        &b.replica,
+        &server,
+        &b.credentials,
+        now,
+        &mut KeepsConflicts,
+    )
+    .await;
+    assert!(matches!(failed, Err(Error::Transport(_))), "{failed:?}");
+    server.behave();
+    go.send(()).unwrap();
+    let report = waiting.await.unwrap();
+    let mut found: Vec<_> = report
+        .applied
+        .conflicts
+        .iter()
+        .map(|c| (c.key.clone(), c.local.clone(), c.remote.clone()))
+        .collect();
+    found.sort_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(
+        found,
+        [
+            (
+                Some("[1]".into()),
+                Value::Text("ours".into()),
+                Value::Text("theirs".into())
+            ),
+            (
+                Some("[2]".into()),
+                Value::Text("ours".into()),
+                Value::Text("theirs too".into())
+            ),
+        ],
+        "{report:#?}"
+    );
+    let report = b.sync(&server).await.unwrap();
+    assert!(report.applied.conflicts.is_empty(), "{report:#?}");
+    assert_no_change_sent_twice(&server, a.credentials.library());
+}

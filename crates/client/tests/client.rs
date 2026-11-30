@@ -14,8 +14,9 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Conflict, Held, Replica};
 use fongo_sync_client::{
-    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, Transport,
-    TransportError, add_device, create_library, join_library, sync, sync_with, worth_syncing,
+    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, SyncReport,
+    Transport, TransportError, add_device, create_library, join_library, sync, sync_with,
+    worth_syncing,
 };
 use sqlx::SqliteConnection;
 use support::{
@@ -1131,6 +1132,56 @@ async fn a_conflict_an_apply_reports_is_kept_by_the_application_when_the_send_fa
     server.behave();
     let report = b.sync(&server).await.unwrap();
     assert_eq!(report.sent, 1);
+    assert!(report.applied.conflicts.is_empty(), "{report:#?}");
+}
+
+/// Applies as `sync` does, and keeps its conflicts as `sync` does.
+struct KeepsConflicts;
+
+impl Apply for KeepsConflicts {
+    fn keeps_conflicts(&self) -> bool {
+        true
+    }
+}
+
+async fn sync_keeping(peer: &mut Peer, server: &Server) -> Result<SyncReport, Error> {
+    sync_with(
+        &mut peer.conn,
+        &peer.replica,
+        server,
+        &peer.credentials,
+        now,
+        &mut KeepsConflicts,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_conflict_found_by_a_sync_with_whose_send_fails_is_reported_when_it_keeps_them() {
+    let server = Server::new();
+    let [_, mut b] = conflicting(&server).await;
+    server.fail_if(is_append);
+    let synced = sync_keeping(&mut b, &server).await;
+    assert!(matches!(synced, Err(Error::Transport(_))), "{synced:?}");
+    assert!(matches!(
+        sync_keeping(&mut b, &server).await,
+        Err(Error::Transport(_))
+    ));
+    server.behave();
+    let report = sync_keeping(&mut b, &server).await.unwrap();
+    assert_eq!(report.sent, 1);
+    assert_eq!(report.applied.conflicts.len(), 1, "{report:#?}");
+    let c = &report.applied.conflicts[0];
+    assert_eq!(
+        (c.local.clone(), c.remote.clone(), c.key.as_deref()),
+        (
+            Value::Text("two".into()),
+            Value::Text("one".into()),
+            Some("[1]")
+        )
+    );
+    // Returned once, it is forgotten.
+    let report = sync_keeping(&mut b, &server).await.unwrap();
     assert!(report.applied.conflicts.is_empty(), "{report:#?}");
 }
 

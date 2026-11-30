@@ -334,6 +334,10 @@ device names; an application keeps them in its own synced data.
 `sync_with` takes an `Apply` that applies each batch in the client's transaction, so what an
 application derives from the rows an apply touched is committed with them and the cursor, and that
 is called once a pull has read the whole log, before the outbox is sent.
+`sync` keeps the conflicts each apply finds, in that apply's transaction, until a sync returns
+`Ok` and reports them, so a sync whose send fails loses none; `sync_with` keeps them so only when
+`Apply::keeps_conflicts` says to, and otherwise leaves them to the application, which has each
+apply's in `Apply::apply`.
 A sync shares the database with other writers: local writes are collected in bounded steps
 before each apply, each apply takes a bounded number of changes in whole envelopes, each envelope
 sent holds a bounded number, and once a sync has held SQLite's write lock for a while it leaves it
