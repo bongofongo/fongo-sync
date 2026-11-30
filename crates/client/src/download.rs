@@ -464,7 +464,11 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     };
     match outcome {
         Outcome::Elsewhere => {}
-        Outcome::Done => report.done += 1,
+        Outcome::Done => {
+            report.done += 1;
+            // A row kept because the file was queued again meanwhile is due at once.
+            queue::release(conn, Queue::Downloads, library, &row.file, owner).await?;
+        }
         Outcome::Park(refusal, until) => {
             report.parked += 1;
             let row = Queued {

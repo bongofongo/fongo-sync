@@ -11,7 +11,7 @@ use fongo_sync_client::protocol::{BlobId, FILE_CHUNK_LEN, FileRef};
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileStatus, Method, PartialToken, SyncReport, TransferReport,
-    create_library, download, fetch, file_status, join_library, sync, upload,
+    create_library, download, fetch, file_status, join_library, note_files, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -49,6 +49,7 @@ async fn connect(path: &str) -> SqliteConnection {
 
 /// One device: two connections to one database, sharing one store.
 struct Dev {
+    path: String,
     conn: SqliteConnection,
     other: SqliteConnection,
     replica: Replica,
@@ -63,6 +64,7 @@ impl Dev {
         let replica = Replica::new(registry());
         replica.install(&mut conn).await.unwrap();
         Dev {
+            path: path.to_string(),
             conn,
             other: connect(path).await,
             replica,
@@ -762,4 +764,192 @@ async fn transfers_beside_a_sync_never_find_the_database_locked() {
         }
     }
     assert!(errors.is_empty(), "{} failures: {errors:#?}", errors.len());
+}
+
+/// A three-chunk run that stalls past its lease after its first chunk while another run takes the
+/// file over, and comes back while that run is still downloading: its progress is not recorded,
+/// since the row names another partial file, so it takes no lease, and lets go of none when it
+/// ends; a third
+/// run then finds the file held by the run that took it over, and never writes that run's
+/// partial file beside it.
+#[tokio::test]
+async fn a_run_that_comes_back_records_no_progress_on_a_row_taken_over() {
+    let (server, mut b, file, data) = scene("no-progress", 2 * FILE_CHUNK_LEN + 500).await;
+    let mut third = connect(&b.path).await;
+    let first = server.hold_if(
+        |r| r.method == Method::Get && r.target.ends_with("/chunks/1"),
+        true,
+    );
+    let replica = Replica::new(registry());
+    let stalled = download(
+        &mut b.conn,
+        &replica,
+        &server,
+        &b.credentials,
+        &b.store,
+        || server.time(),
+        10,
+    );
+    let (store, credentials) = (b.store.clone(), b.credentials.clone());
+    let other = &mut b.other;
+    let (taking_waits, stalled_done, third_done) = (Notify::new(), Notify::new(), Notify::new());
+    let stalled = async {
+        let ran = stalled.await;
+        stalled_done.notify_one();
+        ran
+    };
+    let taking = async {
+        first.reached().await;
+        server.advance(STALL);
+        let second = server.hold_if(
+            |r| r.method == Method::Get && r.target.ends_with("/chunks/2"),
+            true,
+        );
+        let asked = fetch_other(other, &store, &credentials, &server, file);
+        let (asked, ()) = tokio::join!(asked, async {
+            second.reached().await;
+            taking_waits.notify_one();
+            third_done.notified().await;
+            second.release();
+        });
+        asked
+    };
+    let later = async {
+        taking_waits.notified().await;
+        // Were the stalled run to go on, its next chunk fails and it ends, letting go of what it
+        // holds.
+        let mut once = true;
+        server.fail_if(move |r| {
+            r.method == Method::Get && r.target.ends_with("/chunks/2") && std::mem::take(&mut once)
+        });
+        first.release();
+        stalled_done.notified().await;
+        let ran = download(
+            &mut third,
+            &replica,
+            &server,
+            &credentials,
+            &store,
+            || server.time(),
+            10,
+        )
+        .await;
+        third_done.notify_one();
+        ran
+    };
+    let (stalled, asked, later) = tokio::join!(stalled, taking, later);
+    server.behave();
+    assert_eq!(
+        b.store.with(|s| s.shared_writes),
+        0,
+        "two runs wrote one partial file"
+    );
+    assert_eq!(stalled.unwrap().done, 0);
+    assert_eq!(later.unwrap().done, 0, "the file is the taking run's");
+    assert_eq!(asked.unwrap(), FileStatus::Idle);
+    b.holds_only_verified(&file, &data);
+}
+
+/// A run that takes a file over from a run whose lease ran out discards the old partial file
+/// only once the row names its own: while the old one is discarded, the row no longer names it.
+#[tokio::test]
+async fn a_takeover_discards_the_old_partial_file_only_after_the_switch() {
+    let (server, mut b, file, data) = scene("switch-first", TWO_CHUNKS).await;
+    let hold = server.hold_if(
+        |r| r.method == Method::Get && r.target.ends_with("/chunks/1"),
+        false,
+    );
+    tokio::select! {
+        _ = run_download(&mut b, &server) => panic!("the run was not stopped"),
+        () = hold.reached() => {}
+    }
+    server.behave();
+    let old = b.token(&file).await.unwrap();
+    server.advance(STALL);
+    let discarding = b.store.gate(Step::Discard);
+    let replica = Replica::new(registry());
+    let ran = download(
+        &mut b.conn,
+        &replica,
+        &server,
+        &b.credentials,
+        &b.store,
+        || server.time(),
+        10,
+    );
+    let other = &mut b.other;
+    let ended = Notify::new();
+    let ran = async {
+        let ran = ran.await;
+        ended.notify_one();
+        ran
+    };
+    let meanwhile = async {
+        tokio::select! {
+            () = discarding.reached() => {}
+            // A run that discards nothing.
+            () = ended.notified() => return None,
+        }
+        let named: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT partial FROM fongo_client_downloads")
+                .fetch_one(&mut *other)
+                .await
+                .unwrap();
+        discarding.release();
+        Some(named)
+    };
+    let (ran, named) = tokio::join!(ran, meanwhile);
+    assert_eq!(ran.unwrap().done, 1);
+    let named = named.expect("the old partial file was discarded");
+    assert!(
+        named.is_some_and(|t| t != old),
+        "the row named the discarded file"
+    );
+    b.holds_only_verified(&file, &data);
+}
+
+/// A file found unwanted at the last step of its download while it was queued again keeps its
+/// row, and the run lets go of it: the next run takes it up at once and forgets it.
+#[tokio::test]
+async fn a_row_kept_for_a_file_queued_again_is_let_go() {
+    let (server, mut b, file, _) = scene("let-go", ONE_CHUNK).await;
+    let hold = server.hold_if(
+        |r| r.method == Method::Get && r.target.ends_with("/chunks/0"),
+        false,
+    );
+    let replica = Replica::new(registry());
+    let library = b.credentials.library_id();
+    let ran = download(
+        &mut b.conn,
+        &replica,
+        &server,
+        &b.credentials,
+        &b.store,
+        || server.time(),
+        10,
+    );
+    let other = &mut b.other;
+    let meanwhile = async {
+        hold.reached().await;
+        sqlx::query("UPDATE books SET cover = NULL")
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        replica.collect(&mut *other).await.unwrap();
+        let mut again = fongo_sync_client::sqlite::FileChanges::default();
+        again.automatic.push(file);
+        note_files(&mut *other, library, &again, now())
+            .await
+            .unwrap();
+        hold.release();
+    };
+    let (ran, ()) = tokio::join!(ran, meanwhile);
+    assert_eq!(ran.unwrap().done, 1);
+    assert!(!b.store.holds(&file));
+    assert!(matches!(
+        b.status(&file).await,
+        FileStatus::ToDownload { .. }
+    ));
+    assert_eq!(run_download(&mut b, &server).await.unwrap().done, 1);
+    assert_eq!(b.status(&file).await, FileStatus::Idle);
 }
