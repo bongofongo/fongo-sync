@@ -189,6 +189,13 @@ pub async fn create_library<T: Transport>(
 /// ([`ErrorCode::DeviceRemoved`]) must not repeat this call in a loop: on a server that follows
 /// the protocol, the repeat brings the device back.
 ///
+/// That is also how a removed device rejoins, keeping its key: the server restores its record,
+/// which needs a free slot ([`crate::Standing::DeviceLimit`] otherwise) and keeps the record
+/// count where it was, and the next sync sends what the device had not sent before it was
+/// removed. Offer it only behind the recovery code or the operating system's own lock, never as
+/// a single tap: removal protects a lost device's library only from someone who cannot use the
+/// application on it.
+///
 /// Fails with [`Error::RegisteredOtherwise`] when the key is already listed with another wrap key
 /// or a membership proof other than the one these credentials make; the listing is then left as
 /// it was. A listing without a wrap key or proof is a success, reported in [`Registered`].

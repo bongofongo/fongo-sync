@@ -120,6 +120,7 @@ mod library;
 mod notify;
 mod queue;
 mod rpc;
+mod standing;
 mod state;
 mod store;
 mod sync;
@@ -140,6 +141,7 @@ pub use library::{
 };
 pub use notify::{message_worth_syncing, worth_syncing};
 pub use queue::{FileRefusal, FileStatus, file_status};
+pub use standing::Standing;
 pub use state::{cursor, step_past};
 pub use store::{FileReader, FileStore, StoreError};
 pub use sync::{

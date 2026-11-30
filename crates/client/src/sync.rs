@@ -450,6 +450,25 @@ pub struct SyncReport {
 /// A sync that panicked or was dropped can leave the connection unsound too, and returns nothing to
 /// say so; the next sync reports it, before reading or writing anything.
 ///
+/// # Refusals of this device's standing
+///
+/// A refusal that says something about this device's place in the library has an
+/// [`Error::standing`], and [`crate::Standing`] says what to tell the user and do:
+/// - [`Standing::DeviceRemoved`](crate::Standing::DeviceRemoved),
+///   [`Standing::NotAMember`](crate::Standing::NotAMember) and
+///   [`Standing::NoSuchLibrary`](crate::Standing::NoSuchLibrary) refuse the first signed request,
+///   the read at the cursor, so the sync applies, seals and sends nothing. The outbox and an
+///   envelope recorded as being sent stay as they were, and every later sync fails the same way
+///   until the standing changes.
+/// - [`Standing::NotEntitled`](crate::Standing::NotEntitled) leaves reading to work, so the sync
+///   applies what the others sent, and is refused at its append. The envelope stays recorded, and
+///   the first sync after the library is entitled again sends it; until then this device neither
+///   settles nor retires files. [`Standing::LibraryFull`](crate::Standing::LibraryFull) on an
+///   append is the same.
+/// - The sync's [`SyncReport`] is lost with the error, though what it applied is kept and the
+///   conflicts it found count as reported. An application that shows conflicts reads them as they
+///   are applied, in [`Apply::apply`] through [`sync_with`].
+///
 /// # What the server is relied on for
 ///
 /// - Numbering each library's envelopes 1, 2, 3 and so on without gaps, as the protocol states. A
