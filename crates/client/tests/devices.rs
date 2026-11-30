@@ -4,11 +4,13 @@
 #[allow(dead_code)]
 mod support;
 
-use fongo_sync_client::protocol::api::{DeviceRecord, ErrorBody, ErrorCode, devices_path};
-use fongo_sync_client::protocol::{MemberCheck, SigningKey, sign_request};
+use fongo_sync_client::protocol::api::{
+    CAPABILITIES_PATH, DeviceRecord, Devices, ErrorBody, ErrorCode, devices_path,
+};
+use fongo_sync_client::protocol::{DeviceId, MemberCheck, SigningKey, sign_request};
 use fongo_sync_client::{
-    Credentials, Error, Method, Request, Transport, create_library_with, join_library_with,
-    list_devices,
+    Credentials, DeviceList, Error, Feature, Method, Removal, Request, Response, Standing,
+    Transport, create_library_with, join_library_with, list_devices, remove_device,
 };
 use support::{NOW, Peer, Server, now};
 
@@ -212,4 +214,320 @@ async fn a_list_without_this_device_or_the_recovery_key_is_malformed() {
             Err(Error::MalformedResponse(_))
         ));
     }
+}
+
+/// A server that offers removal.
+fn removing() -> Server {
+    let server = Server::new();
+    server.with(|s| s.caps.device_removal = true);
+    server
+}
+
+fn removed(result: Result<Removal, Error>) -> DeviceList {
+    match result {
+        Ok(Removal::Removed(list)) => list,
+        other => panic!("expected another device removed, got {other:?}"),
+    }
+}
+
+fn holds(peer_dump: &[String], title: &str) -> bool {
+    peer_dump.iter().any(|line| line.contains(title))
+}
+
+/// A removed device can neither read nor send, keeps what it had not sent, and sends it once it
+/// rejoins with its stored credentials; a device that joins while it is removed still applies
+/// the envelopes it appended before.
+#[tokio::test]
+async fn a_removed_device_can_do_nothing_and_loses_nothing() {
+    let server = removing();
+    let (made, joined) = two_devices(&server).await;
+    let third = Credentials::for_recovery_code(&made.recovery_code()).unwrap();
+    join_library_with(&server, &third, now).await.unwrap();
+    let id = made.library_id();
+    let mut a = Peer::new(made.clone()).await;
+    let mut b = Peer::new(joined.clone()).await;
+    let mut c = Peer::new(third).await;
+    b.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    for peer in [&mut a, &mut b, &mut c] {
+        peer.sync(&server).await.unwrap();
+    }
+    b.run("INSERT INTO books (title) VALUES ('Persuasion')")
+        .await;
+
+    let list = removed(remove_device(&server, &made, joined.device_id(), now).await);
+    let b_listed = list.devices.iter().find(|d| d.id == joined.device_id());
+    assert!(b_listed.unwrap().removed);
+    assert_eq!(
+        server.with(|s| s.closed.clone()),
+        [(id, joined.device_id())]
+    );
+    c.run("INSERT INTO books (title) VALUES ('Emma')").await;
+    c.sync(&server).await.unwrap();
+
+    let log = server.log(id);
+    let error = b.sync(&server).await.unwrap_err();
+    assert_eq!(error.standing(), Some(Standing::DeviceRemoved));
+    assert_eq!(server.log(id), log);
+    assert!(!b.replica.nothing_pending(&mut b.conn).await.unwrap());
+    let dump = b.dump().await;
+    assert!(holds(&dump, "Persuasion") && !holds(&dump, "Emma"));
+
+    let late = Credentials::for_recovery_code(&made.recovery_code()).unwrap();
+    join_library_with(&server, &late, now).await.unwrap();
+    let mut d = Peer::new(late).await;
+    d.sync(&server).await.unwrap();
+    let dump = d.dump().await;
+    assert!(holds(&dump, "Middlemarch") && holds(&dump, "Emma"));
+
+    join_library_with(&server, &joined, now).await.unwrap();
+    let report = b.sync(&server).await.unwrap();
+    assert!(report.sent > 0);
+    let mut peers = [a, b, c, d];
+    support::settle(&mut peers, &server).await;
+    let rows = support::assert_converged(&mut peers).await;
+    assert_eq!(rows.len(), 3);
+}
+
+/// A removal whose response was lost is repeated with the same answer; an id the library never
+/// listed changes nothing; the recovery key cannot be removed; an answer that still lists the
+/// device is refused.
+#[tokio::test]
+async fn removing_another_device_is_idempotent_and_checked() {
+    let server = removing();
+    let (made, joined) = two_devices(&server).await;
+    let third = Credentials::for_recovery_code(&made.recovery_code()).unwrap();
+    join_library_with(&server, &third, now).await.unwrap();
+
+    server.lose_at(2);
+    assert!(matches!(
+        remove_device(&server, &made, joined.device_id(), now).await,
+        Err(Error::Transport(_))
+    ));
+    server.behave();
+    let first = removed(remove_device(&server, &made, joined.device_id(), now).await);
+    let again = removed(remove_device(&server, &made, joined.device_id(), now).await);
+    assert_eq!(first, again);
+    assert_eq!(first.live().count(), 2);
+
+    let unknown = DeviceId::of(&SigningKey::from_bytes(&[9; 32]).verifying_key());
+    match remove_device(&server, &made, unknown, now).await {
+        Ok(Removal::NotListed(list)) => assert_eq!(list, first),
+        other => panic!("expected the id to be reported as not listed, got {other:?}"),
+    }
+
+    let recovery = DeviceId::of(&made.library().recovery_signing_key().verifying_key());
+    assert_standing(
+        remove_device(&server, &made, recovery, now).await,
+        ErrorCode::Forbidden,
+    );
+
+    answer_removal_with(&server, devices_of(&server, &made), |_| {});
+    assert!(matches!(
+        remove_device(&server, &made, third.device_id(), now).await,
+        Err(Error::MalformedResponse(_))
+    ));
+}
+
+fn devices_of(server: &Server, credentials: &Credentials) -> Devices {
+    server.with(|s| Devices {
+        devices: s.libraries[&credentials.library_id()].devices.clone(),
+    })
+}
+
+/// Answers every removal with `devices`, changed by `change`, in place of the server.
+fn answer_removal_with(server: &Server, mut devices: Devices, change: impl FnOnce(&mut Devices)) {
+    change(&mut devices);
+    server.respond(move |request| {
+        request
+            .target
+            .ends_with("/devices/remove")
+            .then(|| Response {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&devices).unwrap(),
+            })
+    });
+}
+
+fn mark(devices: &mut Devices, id: DeviceId) {
+    for d in &mut devices.devices {
+        if DeviceId::of(&d.public_key) == id {
+            d.removed = true;
+        }
+    }
+}
+
+/// An answer that leaves out a device the library listed reports it not listed, never removed:
+/// a server keeps removed records, so the device was not removed.
+#[tokio::test]
+async fn an_answer_that_leaves_out_the_device_does_not_report_it_removed() {
+    let server = removing();
+    let (made, joined) = two_devices(&server).await;
+    answer_removal_with(&server, devices_of(&server, &made), |list| {
+        list.devices
+            .retain(|d| DeviceId::of(&d.public_key) != joined.device_id())
+    });
+    match remove_device(&server, &made, joined.device_id(), now).await {
+        Ok(Removal::NotListed(list)) => assert!(list.devices.iter().all(|d| !d.removed)),
+        other => panic!("expected the device reported not listed, got {other:?}"),
+    }
+}
+
+/// Removing this device, an answer is refused unless it lists this device removed and the
+/// library's recovery key.
+#[tokio::test]
+async fn an_answer_to_removing_this_device_is_checked() {
+    let server = removing();
+    let (made, joined) = two_devices(&server).await;
+    let me = joined.device_id();
+    let answers: [fn(&mut Devices, DeviceId); 3] = [
+        |_, _| {},
+        |list, me| list.devices.retain(|d| DeviceId::of(&d.public_key) != me),
+        |list, me| {
+            list.devices.retain(|d| !d.recovery);
+            mark(list, me);
+        },
+    ];
+    for change in answers {
+        answer_removal_with(&server, devices_of(&server, &made), |list| change(list, me));
+        let got = remove_device(&server, &joined, me, now).await;
+        assert!(matches!(got, Err(Error::MalformedResponse(_))), "{got:?}");
+    }
+    assert!(!record(&server, &joined).removed);
+}
+
+/// Removing another device, an answer that lists this device removed, or a refusal saying so,
+/// is not a removal.
+#[tokio::test]
+async fn removing_another_device_fails_when_the_answer_says_this_one_is_removed() {
+    let server = removing();
+    let (made, joined) = two_devices(&server).await;
+    answer_removal_with(&server, devices_of(&server, &made), |list| {
+        mark(list, made.device_id());
+        mark(list, joined.device_id());
+    });
+    assert!(matches!(
+        remove_device(&server, &made, joined.device_id(), now).await,
+        Err(Error::MalformedResponse(_))
+    ));
+    server.respond(|request| {
+        request
+            .target
+            .ends_with("/devices/remove")
+            .then(|| Response {
+                status: 401,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&ErrorBody::new(ErrorCode::DeviceRemoved)).unwrap(),
+            })
+    });
+    let error = remove_device(&server, &made, joined.device_id(), now)
+        .await
+        .unwrap_err();
+    assert_eq!(error.standing(), Some(Standing::DeviceRemoved));
+}
+
+/// A device may remove itself, and a repeat after a lost response says the same; a device that
+/// another removed is refused when it tries to remove a third.
+#[tokio::test]
+async fn removing_this_device_counts_as_done_once_the_server_refuses_it() {
+    let server = removing();
+    let (made, joined) = two_devices(&server).await;
+    let third = Credentials::for_recovery_code(&made.recovery_code()).unwrap();
+    join_library_with(&server, &third, now).await.unwrap();
+
+    server.lose_at(2);
+    assert!(matches!(
+        remove_device(&server, &third, third.device_id(), now).await,
+        Err(Error::Transport(_))
+    ));
+    server.behave();
+    assert_eq!(
+        remove_device(&server, &third, third.device_id(), now)
+            .await
+            .unwrap(),
+        Removal::ThisDevice
+    );
+    assert!(record(&server, &third).removed);
+
+    removed(remove_device(&server, &joined, made.device_id(), now).await);
+    assert_standing(
+        remove_device(&server, &made, joined.device_id(), now).await,
+        ErrorCode::DeviceRemoved,
+    );
+    assert!(!record(&server, &joined).removed);
+
+    assert_eq!(
+        remove_device(&server, &joined, joined.device_id(), now)
+            .await
+            .unwrap(),
+        Removal::ThisDevice
+    );
+    assert_eq!(
+        server.with(|s| s.closed.len()),
+        3,
+        "each removal closes the removed device's channel once"
+    );
+}
+
+/// A removed device is restored only into a free slot, and keeps its record: a bound on records
+/// refuses a new key while the restore succeeds.
+#[tokio::test]
+async fn rejoining_needs_a_free_slot_and_no_new_record() {
+    let server = removing();
+    server.with(|s| s.caps.max_devices = Some(2));
+    let (made, joined) = two_devices(&server).await;
+    removed(remove_device(&server, &made, joined.device_id(), now).await);
+    let third = Credentials::for_recovery_code(&made.recovery_code()).unwrap();
+    join_library_with(&server, &third, now).await.unwrap();
+    let error = join_library_with(&server, &joined, now).await.unwrap_err();
+    assert_eq!(error.standing(), Some(Standing::DeviceLimit));
+    assert!(record(&server, &joined).removed);
+
+    let server = removing();
+    server.with(|s| s.max_device_records = Some(2));
+    let (made, joined) = two_devices(&server).await;
+    removed(remove_device(&server, &made, joined.device_id(), now).await);
+    let third = Credentials::for_recovery_code(&made.recovery_code()).unwrap();
+    let error = join_library_with(&server, &third, now).await.unwrap_err();
+    assert_eq!(error.standing(), Some(Standing::DeviceLimit));
+    join_library_with(&server, &joined, now).await.unwrap();
+    assert!(!record(&server, &joined).removed);
+}
+
+#[tokio::test]
+async fn removal_is_not_asked_of_a_server_that_does_not_offer_it() {
+    let server = Server::new();
+    let (made, joined) = two_devices(&server).await;
+    let before = server.with(|s| s.requests.len());
+    assert!(matches!(
+        remove_device(&server, &made, joined.device_id(), now).await,
+        Err(Error::NotOffered(Feature::DeviceRemoval))
+    ));
+    let sent = server.with(|s| s.requests[before..].to_vec());
+    assert_eq!(sent, [(Method::Get, CAPABILITIES_PATH.to_owned())]);
+    assert!(!record(&server, &joined).removed);
+}
+
+/// Two databases on one set of credentials, as a phone restored from a backup of another, are
+/// one device to the server: removing it stops both, and rejoining from either restores both.
+#[tokio::test]
+async fn a_backup_twin_is_removed_and_restored_with_its_original() {
+    let server = removing();
+    let (made, joined) = two_devices(&server).await;
+    let mut original = Peer::new(joined.clone()).await;
+    let mut twin = Peer::new(joined.clone()).await;
+    original.sync(&server).await.unwrap();
+    twin.sync(&server).await.unwrap();
+
+    removed(remove_device(&server, &made, joined.device_id(), now).await);
+    for peer in [&mut original, &mut twin] {
+        let error = peer.sync(&server).await.unwrap_err();
+        assert_eq!(error.standing(), Some(Standing::DeviceRemoved));
+    }
+    join_library_with(&server, &twin.credentials, now)
+        .await
+        .unwrap();
+    original.sync(&server).await.unwrap();
+    twin.sync(&server).await.unwrap();
 }

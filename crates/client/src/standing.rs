@@ -66,6 +66,8 @@ pub enum Standing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Feature {
+    /// Removing a device: [`crate::remove_device`].
+    DeviceRemoval,
     /// The library's status and presenting an entitlement: [`crate::library_status`] and
     /// [`crate::present_entitlement`]. A server offers them together with files.
     LibraryStatus,

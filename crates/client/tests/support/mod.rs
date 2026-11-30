@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use fongo_sync_client::protocol::api::{
     AddDevice, Appended, BatchPage, BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities,
     ClaimingAppend, CompleteBlob, CompleteBlobs, CreateLibrary, DeviceRecord, Devices, Entitlement,
-    ErrorBody, ErrorCode, HaveChunk, LibraryStatus, MissingBlobs, ReadBatches, RetireBlobs, Route,
-    Settled, SignedWrapKey, StoredBatch,
+    ErrorBody, ErrorCode, HaveChunk, LibraryStatus, MissingBlobs, ReadBatches, RemoveDevice,
+    RetireBlobs, Route, Settled, SignedWrapKey, StoredBatch,
 };
 use fongo_sync_client::protocol::{
     BATCH_FORMAT, BlobId, DeviceId, Envelope, FileRef, FileSealer, HEADER_DEVICE, HEADER_NONCE,
@@ -134,6 +134,9 @@ pub struct State {
     /// A create's token is checked before whether the library exists, the other order the
     /// protocol allows.
     pub policy_first: bool,
+    /// Each device a removal took out, with its library: the server closes its notification
+    /// channels then.
+    pub closed: Vec<(LibraryId, DeviceId)>,
 }
 
 /// A request held in the transport: [`Hold::reached`] returns once it is, and [`Hold::release`]
@@ -240,6 +243,7 @@ impl Server {
                 requires_entitlement: false,
                 tokens: HashMap::new(),
                 policy_first: false,
+                closed: Vec::new(),
             }),
         }
     }
@@ -1370,6 +1374,25 @@ impl State {
                     headers: Vec::new(),
                     body: Vec::new(),
                 })
+            }
+            (Route::RemoveDevice(_), _) if !self.caps.device_removal => Err(ErrorCode::NotFound),
+            (Route::RemoveDevice(id), Method::Post) => {
+                self.device(request, id)?;
+                let remove: RemoveDevice = serde_json::from_slice(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                let library = self.libraries.get_mut(&id).unwrap();
+                let mut devices = Devices {
+                    devices: library.devices.clone(),
+                };
+                let live = devices
+                    .settling()
+                    .any(|d| DeviceId::of(&d.public_key) == remove.device);
+                devices.remove(remove.device)?;
+                library.devices = devices.devices.clone();
+                if live {
+                    self.closed.push((id, remove.device));
+                }
+                Ok(json(200, &devices))
             }
             (Route::Status(id), Method::Get) => {
                 self.device(request, id)?;
