@@ -245,7 +245,8 @@ fn fetch_digest(replica: &Replica) -> Vec<u8> {
 /// Walks the state's references into the queues while the tables say to: after an upgrade from
 /// a layout that kept no queues, and whenever the registry's fetch modes differ from those of the
 /// last walk. A file the store holds is queued for upload; one it lacks, for download where it
-/// is fetched automatically. A walk cut short begins again. The listing is not a snapshot, so a
+/// is fetched automatically; one the store fails on, to both where it is fetched automatically,
+/// and to upload otherwise, so that the walk goes on. A walk cut short begins again. The listing is not a snapshot, so a
 /// file referred to throughout can be missed in a narrow race; it is then moved only once an
 /// operation reports it or a claim finds it missing.
 pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
@@ -285,10 +286,19 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         let modes = run.replica.fetch_of(conn, &hashes).await?;
         let (mut up, mut down) = (Vec::new(), Vec::new());
         for (file, mode) in files.iter().zip(modes) {
-            if store.open(file).await.map_err(store_error)?.is_some() {
-                up.push(*file);
-            } else if mode == Some(Fetch::Automatic) {
-                down.push(*file);
+            let automatic = mode == Some(Fetch::Automatic);
+            match store.open(file).await {
+                Ok(Some(_)) => up.push(*file),
+                Ok(None) if automatic => down.push(*file),
+                Ok(None) => {}
+                // Whether it is held is not known: each queue's run asks again, and sets the file
+                // aside while the store fails on it.
+                Err(_) => {
+                    up.push(*file);
+                    if automatic {
+                        down.push(*file);
+                    }
+                }
             }
         }
         let now = run.now();

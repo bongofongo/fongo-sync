@@ -1147,6 +1147,36 @@ async fn a_field_turned_automatic_has_its_files_downloaded() {
     assert!(b.store.holds(&text));
 }
 
+/// A store that cannot open one file: the walk of the state's references after the tables were
+/// made sets that file aside and goes on, and every other file is uploaded or downloaded.
+#[tokio::test]
+async fn one_unreadable_file_during_the_walk_holds_up_no_other() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let unreadable = a.write("Middlemarch", "cover", &bytes(63, 1000)).await;
+    let other = a.write("Romola", "cover", &bytes(64, 2000)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let mine = b.write("Felix Holt", "text", &bytes(65, 300)).await;
+    b.sync(&server).await.unwrap();
+    b.store.with(|s| s.fail_open = Some(unreadable));
+    for _ in 0..2 {
+        b.download(&server).await.unwrap();
+        b.upload(&server).await.unwrap();
+        server.advance(2 * DAY);
+    }
+    assert!(b.store.holds(&other));
+    assert!(complete(&server, &b, &mine));
+    let rescan: Vec<i64> = sqlx::query_scalar("SELECT rescan FROM fongo_client_state")
+        .fetch_all(&mut b.conn)
+        .await
+        .unwrap();
+    assert_eq!(rescan, [0], "the walk finished");
+    b.store.with(|s| s.fail_open = None);
+    b.download(&server).await.unwrap();
+    assert!(b.store.holds(&unreadable));
+}
+
 /// How a cut lands.
 #[derive(Debug, Clone, Copy)]
 enum Cut {
@@ -1525,6 +1555,9 @@ async fn a_download_or_fetch_cut_anywhere_finishes_with_the_files_bytes() {
                 }
                 assert_eq!(b.store.get(&file), Some(data), "{field} {len} {cut:?} {n}");
                 assert!(b.accepted().iter().all(|(_, right)| *right));
+                // A walk the cut met at the store queued the file to upload as well, since it
+                // could not tell whether the file was held; an upload finds it complete.
+                b.upload(&server).await.unwrap();
                 assert_eq!(b.status(&[file]).await, [FileStatus::Idle]);
             }
         }

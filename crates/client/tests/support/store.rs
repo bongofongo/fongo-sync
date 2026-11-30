@@ -61,6 +61,8 @@ pub struct Inner {
     pub ops: usize,
     /// The operation with this number fails.
     pub fail_at: Option<usize>,
+    /// Opening this file fails.
+    pub fail_open: Option<FileRef>,
     /// Flips the first byte of every write.
     pub write_wrong: bool,
     /// Bytes read through readers, for counting.
@@ -284,6 +286,9 @@ impl FileStore for MemStore {
 
     async fn open(&self, file: &FileRef) -> Result<Option<Reader>, StoreError> {
         self.op()?;
+        if self.with(|s| s.fail_open == Some(*file)) {
+            return Err(failed());
+        }
         Ok(self.get(file).map(|bytes| Reader {
             store: self.clone(),
             bytes,
