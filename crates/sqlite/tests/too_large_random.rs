@@ -83,7 +83,7 @@ fn text(rng: &mut Rng, me: usize, seq: &mut u64, long: u64) -> String {
 }
 
 /// Collects and sends what `p` has; no long value leaves, nor any value a row holding a long one
-/// showed before the collect.
+/// showed before the collect that the log does not hold already.
 async fn push(p: &mut Peer, me: usize, hub: &mut Vec<Change>, log: &mut Log) {
     let held = p
         .lines(
@@ -95,14 +95,23 @@ async fn push(p: &mut Peer, me: usize, hub: &mut Vec<Change>, log: &mut Log) {
         .await
         .join("\t");
     let held: Vec<&str> = held.split('\t').filter(|v| !v.is_empty()).collect();
+    let logged: std::collections::BTreeSet<String> = hub
+        .iter()
+        .filter_map(|ch| match &ch.value {
+            Value::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
     let sent = p.push(hub).await;
     log.0.push(format!("r{me} sent {}", sent.len()));
     for ch in &sent {
         assert!(!is_long(&ch.value), "long value sent: {}", ch.field);
-        // Every value written to `a`, `b` and `c` is unique, so one a held row showed is that
-        // row's own.
+        // Every value written to `a`, `b` and `c` is unique, so one a held row showed that the
+        // log lacks is that row's own write; one the log holds, the row received, as a row of
+        // the same identity received it too and may send it again with its own set.
         if let Value::Text(t) = &ch.value
             && ch.field != "n"
+            && !logged.contains(t)
         {
             assert!(
                 !held.contains(&t.as_str()),
