@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use fongo_sync_client::protocol::api::{
     AddDevice, Appended, BatchPage, BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities,
-    ClaimingAppend, CompleteBlob, CompleteBlobs, CreateLibrary, DeviceRecord, Devices, ErrorBody,
-    ErrorCode, HaveChunk, MissingBlobs, ReadBatches, RetireBlobs, Route, Settled, SignedWrapKey,
-    StoredBatch,
+    ClaimingAppend, CompleteBlob, CompleteBlobs, CreateLibrary, DeviceRecord, Devices, Entitlement,
+    ErrorBody, ErrorCode, HaveChunk, LibraryStatus, MissingBlobs, ReadBatches, RetireBlobs, Route,
+    Settled, SignedWrapKey, StoredBatch,
 };
 use fongo_sync_client::protocol::{
     BATCH_FORMAT, BlobId, DeviceId, Envelope, FileRef, FileSealer, HEADER_DEVICE, HEADER_NONCE,
@@ -109,7 +109,8 @@ pub struct State {
     hold: Option<(Lose, bool, Arc<Hold>)>,
     /// Most blob records a library may have; `library_full` past it.
     pub max_records: Option<usize>,
-    /// Whether libraries are entitled to store files; when not, writes of blobs are refused.
+    /// Whether libraries may be entitled at all: false makes every library lapsed, whatever
+    /// [`State::requires_entitlement`] and its tokens say. See [`State::is_entitled`].
     pub entitled: bool,
     /// Most stored blob bytes per library; past it, writes that store bytes are refused.
     pub allowance: Option<u64>,
@@ -716,7 +717,7 @@ impl State {
     /// Refuses a write of a blob that stores bytes while the library is not entitled or over its
     /// allowance.
     fn may_store(&self, id: LibraryId, adding: u64) -> Result<(), ErrorCode> {
-        if !self.entitled {
+        if !self.is_entitled(id) {
             return Err(ErrorCode::NotEntitled);
         }
         let used = self.libraries[&id].files.used();
@@ -760,7 +761,7 @@ impl State {
             _ => {}
         }
         if !complete {
-            if !self.entitled {
+            if !self.is_entitled(id) {
                 return Err(ErrorCode::NotEntitled);
             }
             if !files.uploads.contains_key(&blob) {
@@ -813,7 +814,7 @@ impl State {
             let adding = body.len() as u64;
             let replaced = b.chunks.get(&n).map_or(0, |c| c.len() as u64);
             self.may_store(id, adding.saturating_sub(replaced))?;
-        } else if !self.entitled {
+        } else if !self.is_entitled(id) {
             return Err(ErrorCode::NotEntitled);
         }
         if let Some(f) = self.store_wrong.as_mut() {
@@ -858,7 +859,7 @@ impl State {
             if held != asked.digest {
                 return Err(ErrorCode::BlobMismatch);
             }
-            if !self.entitled {
+            if !self.is_entitled(id) {
                 return Err(ErrorCode::NotEntitled);
             }
             self.libraries
@@ -1004,10 +1005,15 @@ impl State {
             .caps
             .max_library_bytes
             .is_some_and(|max| (held + envelope.len()) as u64 > max);
-        if full && (stored.is_none() || self.store_again) {
+        let new = stored.is_none() || self.store_again;
+        if full && new {
             return Err(ErrorCode::LibraryFull);
         }
         self.room(id, ids)?;
+        // An envelope the log holds is recognised before the policy, as the protocol allows.
+        if new {
+            self.writable(id)?;
+        }
         let now = self.now;
         let store_again = self.store_again;
         let library = self.libraries.get_mut(&id).unwrap();
@@ -1035,6 +1041,35 @@ impl State {
             .filter(|t| t.library == library && self.now < t.exp)
             .map(|t| (t.paid_until, t.iat))
             .ok_or(ErrorCode::NotEntitled)
+    }
+
+    /// Whether the library is entitled now: unless `entitled` is false, always where the policy
+    /// requires no entitlement, and otherwise while the newest token taken covers the clock. Every
+    /// write the protocol refuses `not_entitled`, envelopes and blobs alike, asks this.
+    fn is_entitled(&self, id: LibraryId) -> bool {
+        self.entitled
+            && (!self.requires_entitlement
+                || self.libraries[&id]
+                    .entitlement
+                    .is_some_and(|(paid_until, _)| self.now <= paid_until))
+    }
+
+    /// Refuses a write to a library that is not entitled.
+    fn writable(&self, id: LibraryId) -> Result<(), ErrorCode> {
+        if self.is_entitled(id) {
+            Ok(())
+        } else {
+            Err(ErrorCode::NotEntitled)
+        }
+    }
+
+    /// The library's status: the stored blob bytes and the allowance they count against.
+    fn status(&self, id: LibraryId) -> LibraryStatus {
+        LibraryStatus {
+            entitled: self.is_entitled(id),
+            used_bytes: self.libraries[&id].files.used(),
+            allowance_bytes: self.allowance,
+        }
     }
 
     fn hang(&mut self) {
@@ -1260,6 +1295,7 @@ impl State {
                     .map_err(|_| ErrorCode::MalformedRequest)?;
                 self.id_list(&asked.ids)?;
                 self.room(id, &asked.ids)?;
+                self.writable(id)?;
                 let now = self.now;
                 let library = self.libraries.get_mut(&id).unwrap();
                 let head = library.log.len() as u64;
@@ -1295,6 +1331,7 @@ impl State {
                 let retire: RetireBlobs = serde_json::from_slice(&request.body)
                     .map_err(|_| ErrorCode::MalformedRequest)?;
                 self.id_list(&retire.ids)?;
+                self.writable(id)?;
                 let now = self.now;
                 let library = self.libraries.get_mut(&id).unwrap();
                 if retire.through > library.log.len() as u64 {
@@ -1333,6 +1370,23 @@ impl State {
                     headers: Vec::new(),
                     body: Vec::new(),
                 })
+            }
+            (Route::Status(id), Method::Get) => {
+                self.device(request, id)?;
+                Ok(json(200, &self.status(id)))
+            }
+            (Route::Entitlement(id), Method::Post) => {
+                self.device(request, id)?;
+                let presented: Entitlement = serde_json::from_slice(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                if self.requires_entitlement {
+                    let (paid_until, iat) = self.verify_token(Some(&presented.entitlement), id)?;
+                    let library = self.libraries.get_mut(&id).unwrap();
+                    if library.entitlement.is_none_or(|(_, held)| iat > held) {
+                        library.entitlement = Some((paid_until, iat));
+                    }
+                }
+                Ok(json(200, &self.status(id)))
             }
             (Route::Batches(id), Method::Get) => {
                 if self.member(request, id)?.recovery {

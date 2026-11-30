@@ -122,6 +122,7 @@ mod queue;
 mod rpc;
 mod standing;
 mod state;
+mod status;
 mod store;
 mod sync;
 mod transfer;
@@ -141,8 +142,9 @@ pub use library::{
 };
 pub use notify::{message_worth_syncing, worth_syncing};
 pub use queue::{FileRefusal, FileStatus, file_status};
-pub use standing::Standing;
+pub use standing::{Feature, Standing};
 pub use state::{cursor, step_past};
+pub use status::{library_status, present_entitlement};
 pub use store::{FileReader, FileStore, StoreError};
 pub use sync::{
     Apply, Blocked, Newer, Pace, Refusal, Refused, SyncReport, Unknown, check_connection,

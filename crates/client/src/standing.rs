@@ -61,6 +61,16 @@ pub enum Standing {
     DeviceLimit,
 }
 
+/// A server feature a call needs and the server's capabilities say it does not offer, carried by
+/// [`Error::NotOffered`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Feature {
+    /// The library's status and presenting an entitlement: [`crate::library_status`] and
+    /// [`crate::present_entitlement`]. A server offers them together with files.
+    LibraryStatus,
+}
+
 impl Error {
     /// What this error says about the device's place in the library, when the server refused a
     /// request for one of the reasons [`Standing`] lists; `None` for every other error. The error

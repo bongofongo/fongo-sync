@@ -292,6 +292,17 @@ A device makes its credentials and stores them before creating or joining a libr
 create or join whose response is lost can be repeated with the same result; each registers the
 device's wrap key and a membership proof, which shows the library's other devices that whoever
 registered it held the library secret.
+A server may require an entitlement to create a library: the application makes and stores the
+credentials with a flag of its own saying the creation is pending, obtains a token for their
+library id, and passes it to `create_library_with_entitlement`, which never stores or reports it;
+a repeat after a lost response succeeds whatever the token, and the flag is cleared once it does,
+as a create made with stored credentials outside a pending creation could quietly make a deleted
+library again. `Error::standing` says what a refusal means for the device: removed, not a member,
+no such library, not entitled, full, over its file allowance or at the device limit, each with
+what to tell the user and do. A library that is not entitled is read-only: its syncs still
+receive, and the device's own edits wait in its outbox until a renewed entitlement lets the next
+sync send them. Where the server offers files, `library_status` reads whether the library is
+entitled and `present_entitlement` hands the server a renewed token.
 `sync_with` takes an `Apply` that applies each batch in the client's transaction, so what an
 application derives from the rows an apply touched is committed with them and the cursor, and that
 is called once a pull has read the whole log, before the outbox is sent.
