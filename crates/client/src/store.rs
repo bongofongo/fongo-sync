@@ -19,13 +19,16 @@ use fongo_sync_protocol::FileRef;
 /// working on starts a partial file of its own under a new token. What the store must guarantee:
 ///
 /// - A partial file is written only through the handles [`FileStore::partial`] gave for its
-///   token, and two tokens name two files. A write is complete when its call returns, and durable
-///   once [`PartialFile::sync`] returns.
+///   token, and two tokens name two files. A write is complete when its call returns, so that a
+///   read through another handle sees it, and durable once [`PartialFile::sync`] returns. An
+///   async file handle that buffers writes does not give this by default: flush before returning.
 /// - [`FileStore::accept`] takes exactly the partial file its token names, as it was last
 ///   written, and nothing else; a partial file is never shown as the file.
 ///
 /// What it need not do: keep anything of a partial file that was not synced, refuse writes
-/// through two handles at once, or know anything of the client's runs, leases or queues. The
+/// through two handles at once, or know anything of the client's runs, leases or queues. A crash
+/// can leave a partial file that no queue row names; the application may delete partial files
+/// while no transfer runs. The
 /// client re-reads and checks the whole partial file before it is accepted, and calls `accept`
 /// for a token only once its queue row says that token's file was checked whole and nothing will
 /// write it again.
@@ -51,8 +54,9 @@ pub trait FileStore: Send + Sync {
     ) -> impl Future<Output = Result<Self::Partial, StoreError>> + Send;
 
     /// Makes the partial file `token` names the stored `file`. Atomic and durable on return, such
-    /// as a rename after a sync: afterwards [`FileStore::open`] gives these bytes. The client
-    /// holds no handle to the partial file when it calls this.
+    /// as a rename after a sync: afterwards [`FileStore::open`] gives these bytes. The run that
+    /// calls this holds no handle to the partial file, and nothing writes it any more; another
+    /// run may still hold one open to read it through.
     ///
     /// Called again for a token whose file was already taken, also at the same time, it succeeds
     /// while `file` is held; where the partial file is gone and `file` is not held, it fails.

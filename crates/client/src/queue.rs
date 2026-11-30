@@ -31,7 +31,9 @@ pub enum FileRefusal {
     /// What the server served for the file failed verification. It is never shown, and is tried
     /// again after a backoff of up to a week, or at once by [`crate::fetch`]. A blob completed
     /// with other content under the file's reference stays so: this version of the protocol has
-    /// no way to replace a complete blob.
+    /// no way to replace a complete blob. A member of the library holding its key can complete a
+    /// blob so; then a device that let go of its copy because the server said it held the file
+    /// complete cannot get the file back.
     Damaged,
     /// The application's store does not hold the bytes the reference names.
     NotHeld,

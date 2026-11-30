@@ -678,6 +678,11 @@ async fn verified<P: PartialFile>(partial: &mut P, file: &FileRef) -> Result<boo
 /// and before its claim reaches the server names a file the server may delete meanwhile. The
 /// server is asked, in one query per list it takes, only where it offers files.
 ///
+/// "Complete on the server" is the server's word, and what a blob holds is checked only on
+/// download: a member of the library holding its key could complete a blob under a reference
+/// with other content, and a device that let go of its copy then cannot get the file back
+/// ([`FileRefusal::Damaged`]), a limit of this version of the protocol.
+///
 /// This is the one rule an application must keep to: a copy deleted otherwise, while this device
 /// is the only holder, is lost for every device.
 pub async fn may_drop<T: Transport>(

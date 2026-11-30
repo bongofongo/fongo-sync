@@ -424,20 +424,27 @@ change of fetch modes. An application using it implements `FileStore` over its o
    the reader wants a file fetched on demand, or an automatic one before its turn;
 4. deletes a local copy only where `may_drop` says it may, which is the one way it can lose a
    file for every device; to make room it may let go of on-demand files the state still names
-   where `may_drop` says so, and `fetch` them again later;
-5. keeps the store's promises for partial files, below;
+   where `may_drop` says so, and `fetch` them again later. One race remains: a change naming the
+   file, written after `may_drop` answers and before its claim reaches the server, names a file
+   the server may delete meanwhile;
+5. keeps the store's promises for partial files, below, and may delete partial files that no
+   queue row names, which a crash can leave, while no transfer runs;
 6. calls `note_files` for operations it runs itself.
 
 `may_drop` says yes only when no upload of the content is queued, no automatic field names it,
 nothing of the device's own that could name it is unsent, being sent or appended without its
 claim, and the server answers that it holds the file complete. A local file that nothing refers
-to and that was never uploaded is therefore not droppable.
+to and that was never uploaded is therefore not droppable. "Complete" is the server's word: a
+member of the library holding its key could complete a blob under a reference with other
+content, and a device that let go of its copy then cannot get the file back (it shows as
+damaged), a limit of this version of the protocol.
 
 A download is assembled in a partial file named by the content and a random token the client
 makes, and recorded on the file's queue row. The store must write a partial file only through
-the handles it gave for that token, keep each token's file apart, and have `accept` take exactly
-that token's file, atomically and durably (a rename after a sync), never showing a partial file
-as the file. It need not keep unsynced writes, guard against two writers, or know about runs. A
+the handles it gave for that token, keep each token's file apart, finish each write before its
+call returns (an async file handle that buffers must flush), and have `accept` take exactly that
+token's file, atomically and durably (a rename after a sync), never showing a partial file as
+the file. It need not keep unsynced writes, guard against two writers, or know about runs. A
 run reads its partial file back whole and checks it against the reference, then, in one
 transaction, finds the row still naming its token and the file still wanted and marks the row,
 and only then asks the store to accept that token. A run that takes up a file another run may

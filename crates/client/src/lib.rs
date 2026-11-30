@@ -39,11 +39,17 @@
 //! 4. deletes a local copy only where [`may_drop`] says it may: a copy deleted otherwise, while
 //!    this device is its only holder, is lost for every device. To make room it may also let go
 //!    of files fetched on demand that the state still names, where `may_drop` says so; a later
-//!    `fetch` brings one back;
+//!    `fetch` brings one back. One race remains: a change naming the file, written after
+//!    `may_drop` answers and before its claim reaches the server, names a file the server may
+//!    delete meanwhile. And "complete on the server" is the server's word: a member of the
+//!    library holding its key could complete a blob under a reference with other content, and a
+//!    device that let go of its copy then cannot get the file back;
 //! 5. keeps the promises [`FileStore`] states for partial files: one partial file per content and
-//!    [`PartialToken`], written only through the handles given for that token, and
+//!    [`PartialToken`], written only through the handles given for that token, each write
+//!    complete when its call returns (a buffering async file handle must flush), and
 //!    [`FileStore::accept`] taking exactly that token's file, atomically and durably, such as by
-//!    a rename;
+//!    a rename. Partial files that no queue row names, which a crash can leave, may be deleted
+//!    while no transfer runs;
 //! 6. calls [`note_files`] for the operations it runs itself.
 //!
 //! Whether a file is fetched as it appears or only on request is a property of its field in the
@@ -68,8 +74,7 @@
 //! Transfers run on a connection of their own beside [`sync`]; dropping the future cancels one
 //! safely at any point, at the cost of the chunk in flight. A run that ends with an error lets
 //! go of its file and the next run resumes it; a dropped or crashed run holds it for ten minutes,
-//! after which the next run takes it up, a download afresh. A crash can leave a partial file no
-//! queue row names; the application may delete partial files while no transfer runs.
+//! after which the next run takes it up, a download afresh.
 //!
 //! # A log that is not the one read before
 //!
