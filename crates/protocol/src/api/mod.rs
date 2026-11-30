@@ -77,8 +77,17 @@
 //! | begin with the shape of a blob that is complete | success | success |
 //! | a chunk upload or `whole` with the bytes a complete blob holds there | success | success |
 //! | `complete` of a complete blob, with the matching digest | success | success |
-//! | `complete` of a blob not yet complete | [`ErrorCode::NotEntitled`] | success |
+//! | `complete` of a blob not yet complete, whose stored chunks match the digest | [`ErrorCode::NotEntitled`] | success |
 //! | a [`ClaimingAppend`] of an envelope the server already holds, where it recognises it | success, and the claims are recorded | success, and the claims are recorded |
+//!
+//! A request that a state error and a refusal of the library both apply to is answered with the
+//! state error: a malformed request first, as under [Blob routes at their
+//! edges](self#blob-routes-at-their-edges), then [`ErrorCode::BlobTooLarge`],
+//! [`ErrorCode::BlobNotFound`], [`ErrorCode::BlobMismatch`] or [`ErrorCode::BlobIncomplete`] as
+//! that table gives them, and only then [`ErrorCode::LibraryFull`], [`ErrorCode::NotEntitled`] or
+//! [`ErrorCode::QuotaExceeded`], in an order this version does not fix. So `complete` of a blob
+//! with a chunk missing answers [`ErrorCode::BlobIncomplete`], and one whose stored chunks do not
+//! match the digest [`ErrorCode::BlobMismatch`], whether or not the library is entitled.
 //!
 //! # Appending an envelope twice
 //!
@@ -94,7 +103,8 @@
 //! # Blob routes at their edges
 //!
 //! Where two rows apply, a malformed request ([`ErrorCode::MalformedRequest`]) is answered before
-//! a state error ([`ErrorCode::BlobMismatch`], [`ErrorCode::BlobIncomplete`]): a chunk index past
+//! a state error ([`ErrorCode::BlobNotFound`], [`ErrorCode::BlobMismatch`],
+//! [`ErrorCode::BlobIncomplete`]): a chunk index past
 //! the last of a blob not yet complete is malformed, not incomplete. A blob that was deleted, or
 //! an incomplete upload that was dropped, counts as never begun.
 //!
@@ -266,12 +276,19 @@
 //! - records a claim, in a claiming append or at [`BLOBS_CLAIM_PATH`], for every id it names,
 //!   whether it holds that blob complete, incomplete or not at all. A claim dropped because an
 //!   upload was still incomplete would let an older retirement delete the blob once it completes.
-//! - counts an id as claimed at the library's head whenever it may have missed or forgotten its
-//!   claims: when it begins to offer [`Capabilities::blobs`], for the first time or again, since
-//!   appends made meanwhile carried no claims, and when it drops the record of an id it holds no
-//!   complete blob for, with that record's claims. It does so with a claim floor per library,
-//!   raised at such a moment to a head at or above the one then, before it deletes anything: every
-//!   id counts as claimed at the floor as well as wherever its own claims were recorded.
+//! - counts an id as claimed at the library's head whenever it may have missed claims: when it
+//!   begins to offer [`Capabilities::blobs`], for the first time or again, since appends made
+//!   meanwhile carried no claims. It does so with a resume floor per library, raised at such a
+//!   moment to a head at or above the one then, before it deletes anything: every id counts as
+//!   claimed at the resume floor as well as wherever its own claims were recorded.
+//! - when it drops the record of an id it holds no complete blob for, with that record's claims,
+//!   keeps what those claims void: before it deletes anything, it raises a forgotten-claims floor
+//!   per library to at or above the highest position that record held a claim at, and an id that
+//!   has no record counts as claimed at that floor from the moment it gets one, as well as wherever
+//!   its own later claims are recorded. A claim-only record holds no retirements, since a
+//!   retirement of an id not held complete is ignored, and an id is held complete only with a
+//!   record, so every retirement the dropped claims voided stays void. A server may instead raise
+//!   the resume floor to its head, which voids more.
 //! - treats a retirement `(through, id)` as void once the id has a claim recorded, or counts as
 //!   claimed, at a sequence number at or above `through`, whether the claim arrived before or after
 //!   the retirement.
@@ -300,18 +317,20 @@
 //! was appended with its claim, the claim is at its envelope's sequence number, above t, which
 //! voids the retirement; a claim recorded for a recognised copy of the envelope is at or above the
 //! envelope's number, and so above t too. If it was appended without its claim while the server was
-//! not offering blobs, the floor raised when it began again is at or above that append's number, so
-//! above t, and voids the retirement in the same way. If it was appended without its claim and
-//! claimed since at [`BLOBS_CLAIM_PATH`], that claim is at a head at or above the append's number,
-//! so above t. Otherwise it was appended without its claim and not claimed since, or is not yet
-//! appended, and its device has not settled since making it: a device claims what it appended
-//! without claims before it next settles, and a device holding unsent changes does not settle. That
-//! device (the recovery key signs no envelope), unless it was removed, has settled at or above t,
-//! so it made the change after settling, which is the first limit. A removed device need not have
-//! settled at all, and a change it appended without its claim and had not claimed is the limit on
-//! removing a device. A device that never skipped an envelope is in a state of the changes through
-//! its cursor and its own changes, so the same holds of every state it is in once its cursor is at
-//! or past t.
+//! not offering blobs, the resume floor raised when it began again is at or above that append's
+//! number, so above t, and voids the retirement in the same way. If the server has since dropped
+//! the record that held such a claim, the id counts as claimed at the forgotten-claims floor, at or
+//! above it, once it has a record again, and only then can a retirement of it be kept. If it was
+//! appended without its claim and claimed since at [`BLOBS_CLAIM_PATH`], that claim is at a head at
+//! or above the append's number, so above t. Otherwise it was appended without its claim and not
+//! claimed since, or is not yet appended, and its device has not settled since making it: a device
+//! claims what it appended without claims before it next settles, and a device holding unsent
+//! changes does not settle. That device (the recovery key signs no envelope), unless it was
+//! removed, has settled at or above t, so it made the change after settling, which is the first
+//! limit. A removed device need not have settled at all, and a change it appended without its claim
+//! and had not claimed is the limit on removing a device. A device that never skipped an envelope
+//! is in a state of the changes through its cursor and its own changes, so the same holds of every
+//! state it is in once its cursor is at or past t.
 //!
 //! Rows held back. Take a device that counts, and its first report at or above t. A file named by a
 //! row it held back when it claimed before that report was claimed then, at a head at or past the
@@ -352,9 +371,10 @@
 //!   names a missing file, as in the first limit.
 //! - a retirement of an id that is not complete is ignored, so a blob completed later that the log
 //!   does not refer to stays.
-//! - after a server begins to offer blobs again, or forgets an id's claims, every retirement
-//!   through its floor is void, so deletion resumes only once the log has grown past the floor and
-//!   a device retires the file again.
+//! - after a server begins to offer blobs again, every retirement through its resume floor is
+//!   void; after it forgets an id's claims, every retirement through its forgotten-claims floor of
+//!   an id that gets a record anew is void. Deletion of such a file resumes only once the log has
+//!   grown past the floor and a device retires the file again.
 //! - a device that never reports [`Settled`] holds back every deletion until it is removed. A
 //!   device running a version of the application from before files existed never reports, so it
 //!   does the same until it is upgraded or removed.

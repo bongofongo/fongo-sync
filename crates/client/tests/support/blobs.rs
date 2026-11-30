@@ -6,7 +6,10 @@
 //! only while files are offered, under a retirement that is not void, once every device that
 //! counts has settled at or past its `through` and the wait has passed. Uploads keep their chunks
 //! until the blob is deleted, or, while incomplete, until they lie idle past
-//! `blob_incomplete_days`; a test may also complete a blob directly, without bytes.
+//! `blob_incomplete_days`; a test may also complete a blob directly, without bytes. On dropping
+//! idle claim-only records it raises the one floor, over every id, to the head, as it does when
+//! files are offered again: stricter than the protocol's forgotten-claims floor, which a server
+//! may raise instead to the highest claim a dropped record held, for ids that get a record anew.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

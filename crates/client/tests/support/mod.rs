@@ -808,14 +808,15 @@ impl State {
         }
         let info = b.info;
         if !files.is_complete(&blob) {
-            if !self.entitled {
-                return Err(ErrorCode::NotEntitled);
-            }
+            // The file's state is answered before the library's entitlement.
             let Ok(held) = digest.finish() else {
                 return Err(ErrorCode::BlobIncomplete);
             };
             if held != asked.digest {
                 return Err(ErrorCode::BlobMismatch);
+            }
+            if !self.entitled {
+                return Err(ErrorCode::NotEntitled);
             }
             self.libraries
                 .get_mut(&id)
