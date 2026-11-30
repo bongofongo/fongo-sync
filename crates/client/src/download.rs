@@ -358,7 +358,7 @@ async fn accepted<T: Transport, N: Fn() -> u64 + Sync>(
 ///
 /// A file another run is downloading is left to it. A run that ends, with an error or a file set
 /// aside, lets go of its file, and the next run resumes it; one dropped or crashed holds it for
-/// [`LEASE_SECS`] seconds, after which the next run starts that file afresh.
+/// ten minutes, after which the next run starts that file afresh.
 ///
 /// It fails, leaving the row as it was, on a transport error, [`Error::ClockSkew`], a removed
 /// device or a database error. Run it on a connection of its own, beside [`crate::sync`].

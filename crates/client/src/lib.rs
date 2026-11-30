@@ -19,29 +19,45 @@
 //! [`Fingerprint`], an envelope waiting to be sent, which is already encrypted, where the
 //! envelopes it appended landed in the log and digests of them, where its pull stopped at an
 //! envelope it cannot read, a [`LogFault`] found in the log, the conflicts no sync has returned
-//! yet, what it must claim and may retire of files, its queue of files to upload, and the layout
-//! of those tables. A build refuses tables of a later layout with [`Error::NewerClientTables`].
+//! yet, what it must claim and may retire of files, its queues of files to upload and download,
+//! and the layout of those tables. A build refuses tables of a later layout with [`Error::NewerClientTables`].
 //!
 //! # Files
 //!
 //! Files live beside the rows, encrypted on the server under a name derived from their content.
-//! A sync claims, settles and retires them ([`FilesReport`]); uploading their bytes is separate, so
-//! a refusal about files never stops rows. The application implements [`FileStore`] over its own
+//! A sync claims, settles and retires them ([`FilesReport`]); moving their bytes is separate, so a
+//! refusal about files never stops rows. The application implements [`FileStore`] over its own
 //! storage and:
 //!
 //! 1. puts a file's bytes into the store, so that [`FileStore::open`] gives them, before it writes
 //!    a reference to it into a row; one written earlier waits as [`FileRefusal::NotHeld`] until
 //!    the bytes arrive;
 //! 2. calls [`upload`] after each sync, or on a timer;
-//! 3. calls [`note_files`] for the operations it runs itself.
+//! 3. calls [`download`] on a timer and after a sync whose `applied.files.automatic` is not empty,
+//!    and [`fetch`] when the reader wants a file fetched on demand, or an automatic one before its
+//!    turn;
+//! 4. deletes a local copy only where [`may_drop`] says it may: a copy deleted otherwise, while
+//!    this device is its only holder, is lost for every device. To make room it may also let go
+//!    of files fetched on demand that the state still names, where `may_drop` says so; a later
+//!    `fetch` brings one back;
+//! 5. keeps the promises [`FileStore`] states for partial files: one partial file per content and
+//!    [`PartialToken`], written only through the handles given for that token, and
+//!    [`FileStore::accept`] taking exactly that token's file, atomically and durably, such as by
+//!    a rename;
+//! 6. calls [`note_files`] for the operations it runs itself.
 //!
-//! [`file_status`] says what the upload queue says of a file, without asking the server. Every
-//! byte uploaded is checked against the reference before an upload completes.
-//!
-//! Download is not built yet: this crate never fetches a file, and never says that a local copy
-//! may go. An application must not delete a local copy of a file on this crate's advice, as no
-//! such advice exists yet; while this device may be a file's only holder, deleting its copy can
-//! lose the file for every device.
+//! Whether a file is fetched as it appears or only on request is a property of its field in the
+//! registry ([`fongo_sync_sqlite::Fetch`]). A file fetched on demand and never asked for has no
+//! queue row and nothing in the store, but is uploaded, claimed and counted as referred to like
+//! any other. [`file_status`] says what the queues say of a file, without asking the server.
+//! Every byte uploaded is checked against the reference before an upload completes, and every
+//! partial file is read back whole and checked against the reference just before the store
+//! accepts it. A run that takes up a download another run may still be working on starts a
+//! partial file of its own, and a run that finds its download taken over accepts nothing; the
+//! lease a run holds on a file only spares duplicate work. A blob a device completed with other
+//! content under a reference stays [`FileRefusal::Damaged`] for as long as anything refers to
+//! it: this version of the protocol has no way to replace a complete blob. A local file that
+//! nothing refers to and that was never uploaded is never droppable.
 //!
 //! The server sees a file's name, its stored size and chunk count, which device sends it and
 //! when, and the claims tying envelopes to names; never its content, its true size, its content
@@ -49,8 +65,11 @@
 //! too slow to carry a 4 MiB chunk within the server's allowed clock skew fails every chunk with
 //! [`Error::ClockSkew`].
 //!
-//! Uploads run on a connection of their own beside [`sync`]; dropping the future cancels one
-//! safely at any point, at the cost of the chunk in flight, and a later run takes it up again.
+//! Transfers run on a connection of their own beside [`sync`]; dropping the future cancels one
+//! safely at any point, at the cost of the chunk in flight. A run that ends with an error lets
+//! go of its file and the next run resumes it; a dropped or crashed run holds it for ten minutes,
+//! after which the next run takes it up, a download afresh. A crash can leave a partial file no
+//! queue row names; the application may delete partial files while no transfer runs.
 //!
 //! # A log that is not the one read before
 //!
