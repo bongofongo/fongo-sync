@@ -25,13 +25,6 @@ use crate::support;
 /// The last millisecond a clock's text form holds.
 const WALL_MAX: u64 = 0xFFFF_FFFF_FFFF;
 
-/// The kernel knows the order of writing only by the millisecond its capture triggers read the
-/// clock at: of two writes in one millisecond, or across a step back of the clock, that meet in
-/// one entity, the earlier write can win. Until it can tell them apart, the order of writes the
-/// ledger's own readings of the clock do not show apart is left unchecked; that of the others
-/// is checked.
-pub const ORDER_THE_CLOCK_DOES_NOT_SHOW: bool = false;
-
 /// An act sent in a step, as the order of writing judges it.
 struct Written {
     kind: &'static str,
@@ -50,8 +43,6 @@ struct Written {
     /// The fields the act writes; `None` for a deletion, which every act of its group meets.
     fields: Option<BTreeSet<String>>,
     row: BTreeMap<String, Cell>,
-    /// Whether the replica had installed when the application wrote the row.
-    installed: bool,
 }
 
 /// Rows by collection and key, as the table holds them: references as local ids.
@@ -1005,7 +996,6 @@ impl Book {
                         group: merge.entities.get(&gid).map_or(gid, |e| e.canonical),
                         fields,
                         row: row.clone(),
-                        installed: p.floor.is_some(),
                     });
                 }
                 self.entries.push(Entry {
@@ -1033,23 +1023,11 @@ impl Book {
                     }
                     _ => true,
                 };
-                // Whether the ledger's own readings show the capture triggers read the clock
-                // later for the second write than for the first: each capture reading lies within
-                // `jitter` of its write's readings, unless a reading stepped back further, which
-                // shows as a write read later than after it.
-                let shown = match (a.mark, b.mark) {
-                    (Some((la, ha)), Some((lb, hb))) => {
-                        la <= ha && lb <= hb && ha + 2 * self.jitter < lb
-                    }
-                    _ => false,
-                } && a.installed
-                    && b.installed;
                 let judged = a.collection == b.collection
                     && a.group == b.group
                     && a.key != b.key
                     && meet
-                    && matches!((a.order, b.order), (Some(oa), Some(ob)) if oa < ob)
-                    && shown;
+                    && matches!((a.order, b.order), (Some(oa), Some(ob)) if oa < ob);
                 if judged {
                     self.reached.insert(match (a.kind, b.kind) {
                         ("made", "made") => "two rows made met in one group in a step",
@@ -1068,23 +1046,6 @@ impl Book {
                     && oa < ob
                     && a.clocks.0 > b.clocks.1
                 {
-                    if !ORDER_THE_CLOCK_DOES_NOT_SHOW && !shown {
-                        let why = match (a.mark, b.mark) {
-                            _ if !a.installed || !b.installed => {
-                                "a write made before the replica installed met another out of order"
-                            }
-                            (Some((la, ha)), Some((lb, hb))) if la > ha || lb > hb || ha > lb => {
-                                "two writes across a step back of the clock met out of order"
-                            }
-                            (Some((_, ha)), Some((lb, _))) if ha < lb => {
-                                "two writes closer than a clock can hide a step back met out of order"
-                            }
-                            (Some(_), Some(_)) => "two writes in one millisecond met out of order",
-                            _ => "a write the ledger did not see met another out of order",
-                        };
-                        bump(&mut self.counts, why);
-                        continue;
-                    }
                     if std::env::var("GEN_LEDGER_DUMP").is_ok() {
                         eprintln!("sent: {sent:#?}");
                         eprintln!(

@@ -29,9 +29,6 @@
 //!   uninstall and reinstall, database copies, backups and restores, databases sharing a node,
 //!   WAL journals, more than two replicas, and a replica writing after taking in what a replica
 //!   wrote in the last millisecond a clock holds;
-//! - the order of two writes that meet in one entity when the ledger's own readings of the clock
-//!   put them in one millisecond or across a step back of the clock
-//!   (`ledger::ORDER_THE_CLOCK_DOES_NOT_SHOW`);
 //! - the order of an act the ledger carries over to a later step, because its row waited, against
 //!   the acts of that step: the row is dated when it is collected, and judging it needs the
 //!   kernel to say which rows a step left waiting and for what;
