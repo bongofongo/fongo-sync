@@ -14,13 +14,43 @@
 //!
 //! Secrets live in [`Credentials`], which the application keeps wherever it keeps secrets and
 //! passes in on each call. This crate never writes them to disk or to the database, and never
-//! logs them. What it does keep in the database, in its own `fongo_client_state`,
-//! `fongo_client_appended`, `fongo_client_passed` and `fongo_client_meta` tables, is the position
-//! in the server's log with the digest of the envelope there and the log's [`Fingerprint`], an
-//! envelope waiting to be sent, which is already encrypted, where the envelopes it appended landed
-//! in the log and digests of them, where its pull stopped at an envelope it cannot read, a
-//! [`LogFault`] found in the log, and the layout of those tables. A build refuses tables of a later
-//! layout with [`Error::NewerClientTables`].
+//! logs them. What it does keep in the database, in its own tables, all named `fongo_client_...`,
+//! is the position in the server's log with the digest of the envelope there and the log's
+//! [`Fingerprint`], an envelope waiting to be sent, which is already encrypted, where the
+//! envelopes it appended landed in the log and digests of them, where its pull stopped at an
+//! envelope it cannot read, a [`LogFault`] found in the log, the conflicts no sync has returned
+//! yet, what it must claim and may retire of files, its queue of files to upload, and the layout
+//! of those tables. A build refuses tables of a later layout with [`Error::NewerClientTables`].
+//!
+//! # Files
+//!
+//! Files live beside the rows, encrypted on the server under a name derived from their content.
+//! A sync claims, settles and retires them ([`FilesReport`]); uploading their bytes is separate, so
+//! a refusal about files never stops rows. The application implements [`FileStore`] over its own
+//! storage and:
+//!
+//! 1. puts a file's bytes into the store, so that [`FileStore::open`] gives them, before it writes
+//!    a reference to it into a row; one written earlier waits as [`FileRefusal::NotHeld`] until
+//!    the bytes arrive;
+//! 2. calls [`upload`] after each sync, or on a timer;
+//! 3. calls [`note_files`] for the operations it runs itself.
+//!
+//! [`file_status`] says what the upload queue says of a file, without asking the server. Every
+//! byte uploaded is checked against the reference before an upload completes.
+//!
+//! Download is not built yet: this crate never fetches a file, and never says that a local copy
+//! may go. An application must not delete a local copy of a file on this crate's advice, as no
+//! such advice exists yet; while this device may be a file's only holder, deleting its copy can
+//! lose the file for every device.
+//!
+//! The server sees a file's name, its stored size and chunk count, which device sends it and
+//! when, and the claims tying envelopes to names; never its content, its true size, its content
+//! hash, a key, or which row names it. Each chunk request is signed with a timestamp, so a link
+//! too slow to carry a 4 MiB chunk within the server's allowed clock skew fails every chunk with
+//! [`Error::ClockSkew`].
+//!
+//! Uploads run on a connection of their own beside [`sync`]; dropping the future cancels one
+//! safely at any point, at the cost of the chunk in flight, and a later run takes it up again.
 //!
 //! # A log that is not the one read before
 //!
