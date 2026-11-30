@@ -82,8 +82,8 @@ impl Replica {
                     let c = self.collection(idx);
                     db.exec(
                         &format!(
-                            "INSERT OR IGNORE INTO fongo_dirty (collection, key, at)
-                             SELECT ?1, {}, 0 FROM {}",
+                            "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
+                             SELECT ?1, {}, 0, 0 FROM {}",
                             crate::tables::key_json(c, ""),
                             crate::db::quoted(&c.table)
                         ),

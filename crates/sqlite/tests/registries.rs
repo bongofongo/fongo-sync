@@ -308,6 +308,7 @@ async fn a_database_of_an_older_layout_opens_with_its_own_registry() {
                 "DROP INDEX fongo_dirty_order".to_string(),
             ]);
         }
+        support::unnumbered_marks(&mut a.conn).await;
         for sql in &downgrade {
             a.run(sql).await;
         }

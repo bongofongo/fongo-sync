@@ -739,6 +739,76 @@ async fn idle_calls_in_a_large_schema() {
     }
 }
 
+/// What capturing writes and collecting them cost, by how many rows are marked: statements
+/// started and SQLite's work (units of 64 instructions) for one statement editing every book,
+/// whose capture triggers each mark one row, for one collect of those rows, for collecting them
+/// in steps of [`COLLECT_ROWS`], and for a suspend that finds them marked, on this layout or on
+/// layout 5, which it upgrades first. `make bench` prints it.
+#[tokio::test]
+#[ignore = "a benchmark: make bench"]
+async fn capture_and_collect_by_rows_marked() {
+    println!(
+        "\n{:<44} {:>12} {:>12} {:>12}",
+        "rows marked", "statements", "work", "work per row"
+    );
+    for n in [10_000i64, 100_000] {
+        for how in ["whole", "steps", "suspend", "upgrade"] {
+            let replica = Replica::new(registry());
+            let mut a = database().await;
+            run(
+                &mut a,
+                &format!(
+                    "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {n})
+                     INSERT INTO books (title, isbn, year, pages) SELECT 'title ' || x, 'isbn ' || x, x, x FROM n"
+                ),
+            )
+            .await;
+            replica.install(&mut a).await.unwrap();
+            drain(&replica, &mut a).await;
+            let statements = Statements::watch(&mut a).await;
+            let work = count_work(&mut a).await;
+            let report = |what: &str| {
+                let done = work.swap(0, Ordering::Relaxed);
+                println!(
+                    "{:<44} {:>12} {done:>12} {:>12.2}",
+                    format!("{n}, {what}"),
+                    statements.count(),
+                    done as f64 / n as f64
+                );
+                statements.reset();
+            };
+            report("setup");
+            run(&mut a, "UPDATE books SET year = year + 1").await;
+            report(&format!("capture ({how})"));
+            match how {
+                "whole" => {
+                    replica.collect(&mut a).await.unwrap();
+                    report("collect");
+                }
+                "steps" => {
+                    while replica
+                        .collect_step(&mut a, COLLECT_ROWS)
+                        .await
+                        .unwrap()
+                        .more
+                    {}
+                    report("collect in steps of 1,000");
+                }
+                "suspend" => {
+                    replica.suspend(&mut a).await.unwrap();
+                    report("suspend");
+                }
+                _ => {
+                    support::unnumbered_marks(&mut a).await;
+                    report("lay layout 5 down again");
+                    replica.suspend(&mut a).await.unwrap();
+                    report("suspend, upgrading layout 5");
+                }
+            }
+        }
+    }
+}
+
 /// What the questions about files cost while 10,000 rows are held back, each showing a cover
 /// the merge has replaced: every one of them reads every row held back. `make bench` prints it.
 #[tokio::test]

@@ -16,22 +16,37 @@ its database, `Replica::collect` to turn local writes into changes, and `Replica
 changes from elsewhere. Its schema is left as it is; the kernel keeps its state in tables prefixed
 `fongo_`. `Replica::collect_step` collects in steps, each a transaction of its own that says
 whether more is left, so that many local writes are collected without holding SQLite's write lock
-for long; `Replica::install_step` installs and takes the first step. A step ends only where the
-next row is marked with a later time, and the steps end as some placing of ordinary collects
-among the same writes would; in every case the tests try, also as one collect of everything,
-but where an alias is stamped or a reference names another member of the group it joins. A
-step takes about the rows asked for, more where rows depend on later ones: a new row written
-again after the rows naming it is collected with all of them, and rows written in one
-millisecond are collected together. The rows found in a collection's tables when it is first
-installed in steps are recorded by that install and adopted by the steps after it, in batches,
-as a whole install at that moment would adopt them; what the application writes meanwhile is
-collected after them as its edits. The kernel's tables are of layout 5: a build that knows only
-layout 3 or 4 refuses to install over them, and this one upgrades layouts 3 and 4 in place at its
-next install or suspend. Every call reads the layout first: this build refuses tables of a later
-layout in every call, and layouts 3 and 4 in every call but `install`, `install_step`, `resume`,
-`suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that needs them fails with
-`Error::NotInstalled`, and with some of them missing every call but `uninstall` fails with
-`Error::Corrupt`.
+for long; `Replica::install_step` installs and takes the first step. The steps end as some
+placing of ordinary collects among the same writes would; in every case the tests try, also as
+one collect of everything, but where an alias is stamped or a reference names another member of
+the group it joins. A step takes about the rows asked for, more where rows depend on later ones:
+a new row written again after the rows naming it is collected with all of them. The rows found
+in a collection's tables when it is first installed in steps are recorded by that install and
+adopted by the steps after it, in batches, as a whole install at that moment would adopt them;
+what the application writes meanwhile is collected after them as its edits. The kernel's tables
+are of layout 6: a build of layout 3 or 4 refuses to install over them and one of layout 5
+refuses every call on them, and this one upgrades layouts 3, 4 and 5 in place at its next
+install or suspend. Every call reads the layout first: this build refuses tables of a later
+layout in every call, and layouts 3, 4 and 5 in every call but `install`, `install_step`,
+`resume`, `suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that
+needs them fails with `Error::NotInstalled`, and with some of them missing every call but
+`uninstall` fails with `Error::Corrupt`.
+
+Within one collect, rows are dated in the order the application wrote them. The capture
+triggers number every write to a synced row, in the write's own transaction, and a collect,
+whole or in steps, dates the rows it takes in the order of their last writes, whatever the wall
+clock read: two writes in one millisecond, or on either side of the clock being set back, keep
+their order. So when rows written on one device before one collect turn out to be one record,
+because an identity or a natural key makes them one, the later write wins where they disagree.
+A row is dated by its last write, with every value it holds: a row written, then another, then
+the first again, comes after the other. The promise does not reach further. Writes on different
+devices are ordered by their clocks, as every change is. Rows found in a table when its
+collection is first installed are adopted as the oldest writes there are, in no order of
+writing. Writes made while capture is suspended are dated after every write captured before
+the suspend, in no known order among themselves; a row captured before the suspend keeps its
+place, even if it was written again while suspended. A row that cannot be collected yet, such as
+one naming a row that has no entity yet, waits, and is dated when it is collected at last, so it
+can come after rows written later.
 
 A registry only grows: a field is never left out of one. A field the application no longer uses,
 whose column it drops or renames, is retired with `Registry::retire`: neither captured nor shown,

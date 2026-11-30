@@ -27,7 +27,7 @@
 //!
 //! - Tables of a later layout than this build's are refused by every call
 //!   ([`Error::NewerLayout`]).
-//! - Tables of layouts 3 and 4 are upgraded by `install`, `install_step`, `resume` and
+//! - Tables of layouts 3, 4 and 5 are upgraded by `install`, `install_step`, `resume` and
 //!   `suspend`, removed by `uninstall`, and read by `suspended`; every other call refuses them
 //!   ([`Error::OlderLayout`]).
 //! - Tables of any other layout, or that record none, are removed by `uninstall` and refused by

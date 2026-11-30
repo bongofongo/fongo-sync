@@ -29,9 +29,6 @@
 //!   uninstall and reinstall, database copies, backups and restores, databases sharing a node,
 //!   WAL journals, more than two replicas, and a replica writing after taking in what a replica
 //!   wrote in the last millisecond a clock holds;
-//! - the order of two writes that meet in one entity when the ledger's own readings of the clock
-//!   put them in one millisecond or across a step back of the clock
-//!   (`ledger::ORDER_THE_CLOCK_DOES_NOT_SHOW`);
 //! - the order of an act the ledger carries over to a later step, because its row waited, against
 //!   the acts of that step: the row is dated when it is collected, and judging it needs the
 //!   kernel to say which rows a step left waiting and for what;
@@ -1355,11 +1352,10 @@ async fn a_row_moving_aside_under_a_unique_greatest_value_column_stays_aside() {
 }
 
 /// A replica whose wall clock reads the epoch edits a row. The capture triggers mark the edit at
-/// time 0, which marks a row found at an install, so the edit is taken for a found row and dated
-/// by an adoption clock, older than the other replica's write it follows (`clock::BEFORE_EPOCH`,
-/// which keeps clocks at or before the epoch out of the drawn cases).
+/// time 0, but with the number of a write, which no found row has, so it is dated as an edit,
+/// after the other replica's write it follows (clocks at or before the epoch are still kept out
+/// of the drawn cases, `clock::BEFORE_EPOCH`).
 #[tokio::test]
-#[ignore = "known fault: a write marked at the epoch is taken for a found row and loses to an older write"]
 async fn a_write_on_a_clock_at_the_epoch_wins_over_an_older_one() {
     let setups = [Setup {
         behaviour: Behaviour::Steady { every: 1 },
@@ -1459,12 +1455,9 @@ async fn an_edit_after_a_row_made_into_its_entity_wins() {
     assert_eq!(rows, ["0second"]);
 }
 
-/// The two writes of the test above in one millisecond. The capture triggers stamp a row with
-/// the millisecond it was written in and nothing finer, so a collect orders rows written in one
-/// millisecond by collection and key, and of two that turn out to be one entity the earlier
-/// write can win. Telling them apart needs a sequence per write in the capture triggers.
+/// The two writes of the test above in one millisecond: the capture triggers number each write,
+/// so a collect dates them in the order written, not by collection and key.
 #[tokio::test]
-#[ignore = "known fault: of two rows written in one millisecond that turn out to be one entity, the earlier write can win"]
 async fn the_later_of_two_writes_in_one_millisecond_wins_when_their_rows_merge() {
     let setups = [Setup {
         behaviour: Behaviour::Frozen { runs: 1_000_000 },
@@ -1489,11 +1482,9 @@ async fn the_later_of_two_writes_in_one_millisecond_wins_when_their_rows_merge()
 }
 
 /// The two writes of `the_later_of_two_writes_in_one_collect_wins_when_their_rows_merge` with the
-/// clock set back between them. The capture triggers stamp the later write with the earlier
-/// time, so a collect takes it first, and of two rows that turn out to be one entity the earlier
-/// write wins. Telling them apart needs a sequence per write in the capture triggers.
+/// clock set back between them: the later write is stamped with the earlier time, but numbered
+/// after the other, so a collect dates it after.
 #[tokio::test]
-#[ignore = "known fault: of two writes across a step back of the clock whose rows turn out to be one entity, the earlier write can win"]
 async fn the_later_of_two_writes_across_a_step_back_wins_when_their_rows_merge() {
     let setups = [Setup {
         behaviour: Behaviour::Steady { every: 1 },

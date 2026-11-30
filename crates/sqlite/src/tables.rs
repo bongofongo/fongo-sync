@@ -21,6 +21,27 @@ pub(crate) const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
 const QUIET: &str = "WHEN COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
 
+/// Counts one write in [`crate::store::WRITTEN`], the first making the count.
+const COUNT_WRITE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 1)
+     ON CONFLICT (key) DO UPDATE SET value = value + 1";
+
+/// Counts one update as two writes, the first leaving the row's key and the second arriving at
+/// it, which is the same key unless the row moved.
+const COUNT_UPDATE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 2)
+     ON CONFLICT (key) DO UPDATE SET value = value + 2";
+
+/// The number of the write last counted.
+const THIS_WRITE: &str = "(SELECT value FROM fongo_meta WHERE key = 'written')";
+
+/// Counts one write and answers its number, for marks the kernel makes itself.
+pub(crate) fn next_write(db: &Db) -> Result<i64> {
+    let rows = db.query(&format!("{COUNT_WRITE} RETURNING value"), &[])?;
+    match rows.first() {
+        Some(r) => as_int(&r[0]),
+        None => Err(Error::Corrupt("counting a write returned nothing".into())),
+    }
+}
+
 /// A row's key as the triggers write it: the JSON array of its key columns.
 pub(crate) fn key_json(c: &Collection, row: &str) -> String {
     let parts: Vec<String> = c
@@ -162,29 +183,36 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
         }
     }
     let watched: Vec<String> = watched.iter().map(|w| quoted(w)).collect();
+    // Each write is counted, and the row it marks takes its number. A row moved to another key
+    // leaves the old key before it arrives at the new one: the old key takes the number before
+    // the new key's.
     let touch = format!(
-        "INSERT INTO fongo_dirty (collection, key, at) VALUES ('{name}', {new}, {NOW})
-         ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at;"
+        "INSERT INTO fongo_dirty (collection, key, at, seq) VALUES ('{name}', {new}, {NOW}, {THIS_WRITE})
+         ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq;"
     );
     vec![
         // A row inserted at a key another row left is a new row there.
         format!(
-            "CREATE TRIGGER fongo_{name}_ai AFTER INSERT ON {table} {QUIET} BEGIN
-             INSERT INTO fongo_dirty (collection, key, at) VALUES ('{name}', {new}, {NOW})
-             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at,
+            "CREATE TRIGGER fongo_{name}_ai AFTER INSERT ON {table} {QUIET} BEGIN {COUNT_WRITE};
+             INSERT INTO fongo_dirty (collection, key, at, seq) VALUES ('{name}', {new}, {NOW}, {THIS_WRITE})
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
                 gone = CASE WHEN gone > 0 THEN 2 ELSE 0 END; END"
         ),
         format!(
-            "CREATE TRIGGER fongo_{name}_au AFTER UPDATE OF {} ON {table} {QUIET} BEGIN {touch}
-             INSERT INTO fongo_dirty (collection, key, at, gone)
-             SELECT '{name}', {old}, {NOW}, 1 WHERE {old} <> {new}
-             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, gone = max(gone, 1); END",
+            "CREATE TRIGGER fongo_{name}_au AFTER UPDATE OF {} ON {table} {QUIET} BEGIN {COUNT_UPDATE};
+             INSERT INTO fongo_dirty (collection, key, at, gone, seq)
+             SELECT '{name}', {old}, {NOW}, 1, {THIS_WRITE} - 1 WHERE {old} <> {new}
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                gone = max(gone, 1);
+             {touch} END",
             watched.join(", ")
         ),
         format!(
-            "CREATE TRIGGER fongo_{name}_ad AFTER DELETE ON {table} {QUIET} BEGIN
-             INSERT INTO fongo_dirty (collection, key, at, gone) VALUES ('{name}', {old}, {NOW}, 2)
-             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, gone = 2; END"
+            "CREATE TRIGGER fongo_{name}_ad AFTER DELETE ON {table} {QUIET} BEGIN {COUNT_WRITE};
+             INSERT INTO fongo_dirty (collection, key, at, gone, seq)
+             VALUES ('{name}', {old}, {NOW}, 2, {THIS_WRITE})
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                gone = 2; END"
         ),
     ]
 }

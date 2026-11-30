@@ -849,7 +849,9 @@ async fn a_panic_inside_an_apply_leaves_capture_working_inside_the_applications_
 
 // A wall clock at or before 1970.
 
-async fn writes_before_the_epoch(start: i64, maker: Made) {
+/// Writes on a wall clock reading `start` are sent in the order written and win as the latest;
+/// with `maker`, the making of the row reads as that.
+async fn writes_before_the_epoch(start: i64, maker: Option<Made>) {
     let wall = Arc::new(AtomicI64::new(start));
     let mut conn = SqliteConnectOptions::from_str("sqlite::memory:")
         .unwrap()
@@ -911,19 +913,26 @@ async fn writes_before_the_epoch(start: i64, maker: Made) {
         ["book E on S - -", "shelf S"],
         "wall {start}"
     );
-    assert_eq!(made, Some(maker), "wall {start}");
+    if let Some(maker) = maker {
+        assert_eq!(made, Some(maker), "wall {start}");
+    }
 }
 
 #[tokio::test]
-#[ignore = "known fault: a trigger reading of exactly 0 ms is taken for a found row, so the write is sent at an adoption clock and loses to every honest write"]
-async fn writes_made_at_the_epoch_are_made_here_and_ordered() {
-    writes_before_the_epoch(0, Made::Here).await;
+async fn writes_made_at_the_epoch_are_ordered() {
+    writes_before_the_epoch(0, None).await;
+}
+
+#[tokio::test]
+#[ignore = "known fault: a making stamped at exactly 0 ms reads as adopted, as adoption clocks are at wall 0"]
+async fn a_making_at_the_epoch_reads_as_made_here() {
+    writes_before_the_epoch(0, Some(Made::Here)).await;
 }
 
 /// As `Made::Adopted` documents, a making stamped before the epoch reads as adopted.
 #[tokio::test]
 async fn writes_made_before_the_epoch_are_ordered_and_their_making_reads_as_adopted() {
-    writes_before_the_epoch(-5000, Made::Adopted).await;
+    writes_before_the_epoch(-5000, Some(Made::Adopted)).await;
 }
 
 // Further configurations: what install does not check of the tables against the registry.

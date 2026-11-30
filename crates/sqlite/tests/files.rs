@@ -803,12 +803,13 @@ async fn an_upgrade_indexes_the_files_already_held() {
         if layout == 3 {
             downgrade.push("DROP TABLE fongo_found");
         }
+        support::unnumbered_marks(&mut b).await;
         for sql in downgrade {
             run(&mut b, sql).await;
         }
         let refused = one.refers(&mut b, &[hash(1)]).await;
         assert!(
-            matches!(refused, Err(Error::OlderLayout { found, known: 5 }) if found == layout),
+            matches!(refused, Err(Error::OlderLayout { found, known: 6 }) if found == layout),
             "{refused:?}"
         );
         one.install(&mut b).await.unwrap();
@@ -1749,6 +1750,7 @@ async fn a_field_never_becomes_or_stops_being_one_that_names_files() {
     for (n, older) in [(5, &plain), (6, &none)] {
         let mut c = fresh(n).await;
         older.install(&mut c).await.unwrap();
+        support::unnumbered_marks(&mut c).await;
         for sql in [
             "DROP INDEX fongo_shadow_files",
             "DROP INDEX fongo_foreign_files",
@@ -1798,6 +1800,7 @@ async fn at_older_layout(world: &World, layout: i64) -> SqliteConnection {
     if layout == 3 {
         downgrade.push("DROP TABLE fongo_found");
     }
+    support::unnumbered_marks(&mut c).await;
     for sql in downgrade {
         run(&mut c, sql).await;
     }
@@ -1839,7 +1842,7 @@ async fn an_upgrade_records_which_fields_name_files_with_it() {
                 records,
                 [
                     ("files:books".into(), String::new()),
-                    ("layout".into(), "5".into()),
+                    ("layout".into(), "6".into()),
                     ("plain:books".into(), "cover,title".into()),
                 ]
             );
