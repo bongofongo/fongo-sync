@@ -27,6 +27,11 @@ use crate::transport::{Method, Transport};
 /// A server that requires an entitlement refuses this call with
 /// [`ErrorCode::NotEntitled`]; use [`create_library_with_entitlement`] there.
 ///
+/// A server over a temporary limit, such as one on how often libraries are created, refuses with
+/// [`ErrorCode::RateLimited`], also when the call checks whether a lost create took effect
+/// ([`Error::is_temporary`]): whether the create took effect is then unknown. Call again later
+/// with the same credentials.
+///
 /// `now` gives the current unix time in seconds, for request timestamps.
 pub async fn create_library_with<T: Transport>(
     transport: &T,
@@ -120,6 +125,7 @@ async fn create<T: Transport>(
             },
         ) => match created_before(&rpc, library, device, &recovery).await {
             Ok(Some(devices)) => devices,
+            Err(error) if error.is_temporary() => return Err(error),
             Ok(None) | Err(Error::Server { .. }) => return Err(refused),
             Err(error) => return Err(error),
         },

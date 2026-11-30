@@ -750,8 +750,9 @@ async fn garbage_and_refusals_from_the_server_are_typed_errors() {
     settle(&mut [a, b], &server).await;
 }
 
-/// A server over a temporary limit fails the sync as temporary, never as a standing; the outbox
-/// stays, and the next sync sends it.
+/// A server over a temporary limit fails the sync with an error that reads as temporary and as no
+/// standing; nothing is lost, as the outbox stays and the next sync sends it. Any refusal of a read
+/// or an append already failed the sync; this pins how the error reads.
 #[tokio::test]
 async fn a_rate_limited_sync_fails_as_temporary_and_the_next_sends_everything() {
     let server = Server::new();
