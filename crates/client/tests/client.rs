@@ -15,12 +15,13 @@ use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Conflict, Held, Replica};
 use fongo_sync_client::{
     Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, SyncReport,
-    Transport, TransportError, add_device, create_library, join_library, sync, sync_with,
-    worth_syncing,
+    Transport, TransportError, add_device, create_library, join_library, max_envelope, sync,
+    sync_with, worth_syncing,
 };
 use sqlx::SqliteConnection;
 use support::{
-    Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, scratch, settle,
+    Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, registry, scratch,
+    settle,
 };
 
 /// A library made on one device and joined from its recovery code on another.
@@ -1981,4 +1982,74 @@ async fn a_row_held_for_its_size_then_deleted_leaves_nothing() {
     assert!(b.lines("SELECT title FROM books").await.is_empty());
     assert!(b.settings().await.is_empty());
     assert_converged(&mut [a, b]).await;
+}
+
+/// A first install over rows already in the tables, before any sync has recorded the server's
+/// limit. Given the limit the server states, the long row is held back there and everything else
+/// is sent; once shortened it is sent too. Without it the long value is collected into the
+/// outbox, and every sync fails.
+#[tokio::test]
+async fn a_first_install_given_the_limit_the_server_states_holds_a_long_row_back() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let long = format!("INSERT INTO books (title) VALUES ('{}')", "x".repeat(500));
+    let rows = [
+        long.as_str(),
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+        "INSERT INTO settings VALUES ('theme', 'dark')",
+    ];
+
+    let made = create_library(&server, now).await.unwrap();
+    let mut bare = Peer::new_over(made, &rows, Replica::new(registry())).await;
+    for _ in 0..2 {
+        assert!(matches!(
+            bare.sync(&server).await,
+            Err(Error::ChangeTooLarge { .. })
+        ));
+    }
+
+    let limit = max_envelope(&server).await.unwrap();
+    assert_eq!(limit, Some(400));
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut a = Peer::new_over(
+        made,
+        &rows,
+        Replica::new(registry()).with_max_envelope(limit),
+    )
+    .await;
+    let mut b = Peer::new(joined).await;
+    let report = a.sync(&server).await.unwrap();
+    let held: Vec<_> = report
+        .applied
+        .too_large
+        .iter()
+        .map(|t| (t.collection.as_str(), t.field.as_str()))
+        .collect();
+    assert_eq!(held, [("books", "title")], "{report:#?}");
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+    assert_eq!(b.settings().await, ["theme=dark"]);
+
+    a.run("UPDATE books SET title = 'Romola' WHERE length(title) > 400")
+        .await;
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.applied.too_large.is_empty(), "{report:#?}");
+    b.sync(&server).await.unwrap();
+    assert_converged(&mut [a, b]).await;
+}
+
+#[tokio::test]
+async fn the_limit_the_server_states_is_read_before_any_sync() {
+    let server = Server::new();
+    assert_eq!(max_envelope(&server).await.unwrap(), Some(1 << 20));
+    server.with(|s| s.caps.max_batch_bytes = None);
+    assert_eq!(max_envelope(&server).await.unwrap(), None);
+    server.with(|s| s.caps.max_batch_bytes = Some(10));
+    assert!(matches!(
+        max_envelope(&server).await,
+        Err(Error::MaxBatchTooSmall { max: 10 })
+    ));
 }

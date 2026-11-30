@@ -32,12 +32,14 @@ pub enum Error {
     /// every collect on the database
     /// ([`Replica::record_max_envelope`](fongo_sync_sqlite::Replica::record_max_envelope)), so
     /// this comes only from a change collected before the first sync recorded the limit, as by a
-    /// first install over rows already in the tables, or before the server lowered it. Such a
+    /// first install over rows already in the tables made without the limit
+    /// [`max_envelope`](crate::max_envelope) reads, or before the server lowered it. Such a
     /// change is already this replica's own, merged and shown, and other rows may have been
-    /// collected naming its entity, so it is not taken back out of the outbox. The changes before it in the outbox were sent, those
-    /// after it never are: every later sync fails so, while it still applies what it receives. Writing the field again does not help,
-    /// as the change stays at the front of the outbox; only uninstalling clears it. `gid` is the
-    /// entity the change writes, and `key` the key of the local row holding it, as
+    /// collected naming its entity, so it is not taken back out of the outbox. The changes before
+    /// it in the outbox were sent, those after it never are: every later sync fails so, while it
+    /// still applies what it receives. Writing the field again does not help, as the change stays
+    /// at the front of the outbox; only uninstalling clears it. `gid` is the entity the change
+    /// writes, and `key` the key of the local row holding it, as
     /// [`Replica::key_for_gid`](fongo_sync_sqlite::Replica::key_for_gid) gives it, `None` if no
     /// row does. Being `#[non_exhaustive]`, it is matched with `..` and built only by this crate.
     #[error(

@@ -530,6 +530,28 @@ pub async fn sync<T: Transport>(
     finish(conn, result).await
 }
 
+/// The longest envelope the server accepts, as it states it to anyone before any sign-in, or
+/// `None` where it states no limit: the limit a sync records in the database as it begins
+/// ([`Replica::record_max_envelope`]). Before the first sync has recorded it, give it to the
+/// replica that first installs over rows already in the tables
+/// ([`Replica::with_max_envelope`]), so that a row too long to send is held back there rather
+/// than collected into the outbox, where it would stop every later sync with
+/// [`Error::ChangeTooLarge`]. Sends one unsigned request and changes nothing.
+///
+/// Fails with [`Error::MaxBatchTooSmall`] where the limit is below any envelope, as a sync does.
+pub async fn max_envelope<T: Transport>(transport: &T) -> Result<Option<u64>, Error> {
+    let rpc = Rpc {
+        transport,
+        now: &|| 0,
+    };
+    match rpc.capabilities().await?.max_batch_bytes {
+        Some(max) if max < envelope_len(SMALLEST_BATCH) as u64 => {
+            Err(Error::MaxBatchTooSmall { max })
+        }
+        max => Ok(max),
+    }
+}
+
 /// How [`sync_with`] applies what it receives, what it does once a pull has read the whole log,
 /// what it does between transactions, and how it paces them. [`sync`] uses `()`, which keeps every
 /// default.

@@ -202,7 +202,7 @@ pub use status::{library_status, present_entitlement};
 pub use store::{FileReader, FileStore, PartialFile, PartialToken, StoreError};
 pub use sync::{
     Apply, Blocked, Newer, Pace, Refusal, Refused, SyncReport, Unknown, check_connection,
-    merge_applied, sync, sync_with,
+    max_envelope, merge_applied, sync, sync_with,
 };
 pub use transfer::{TransferReport, upload};
 pub use transport::{Method, Request, Response, Transport, TransportError};

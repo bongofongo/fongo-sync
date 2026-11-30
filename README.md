@@ -311,8 +311,10 @@ collection, field, entity and local row, and goes on applying what it receives. 
 taken back to wait in its row, because collecting made it this replica's own: merged into what
 the replica holds and shows, and named by rows collected after it, so the replica would hold a
 change nobody else is sent, which a resend would send again. Only uninstalling the kernel from the
-database and installing again, which takes the rows as found rather than as edits, clears it. An
-application that knows its server's limit gives it to the replica it first installs with.
+database and installing again, which takes the rows as found rather than as edits, clears it. To
+avoid it, an application reads the limit the server states before it first installs
+(`fongo_sync_client::max_envelope`, which needs no sign-in) and gives it to the replica it first
+installs with (`Replica::with_max_envelope`).
 The client also keeps a fingerprint of the log it has read, a hash
 chained over every envelope in order, which two devices can compare at one position to find a
 server showing them different logs; nothing in this stage compares them by itself or acts on a
