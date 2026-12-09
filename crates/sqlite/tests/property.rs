@@ -3752,3 +3752,128 @@ fn series_resent_are_shown_alike_by_a_replica_holding_what_was_taken() {
     ];
     run_resending(4916653822197892091, 0, 0, &script).unwrap();
 }
+
+/// Found by a long run (seed 8301947). A replica holds a book from elsewhere with no
+/// row, of which only the ISBN has arrived; the application makes a book with that ISBN and, a
+/// millisecond later, a tag on it. One collect derives the tag's key from the new book's own
+/// entity, steps from the entity of the group the first step joined it to: one tag, which the
+/// test compares by the key it derives with the book read as its group.
+#[tokio::test]
+#[ignore = "the test compares a natural entity in steps by its gid as sent"]
+async fn a_tag_on_a_book_found_to_be_one_is_one_tag_in_steps() {
+    let world = World::new(3);
+    world.hold(true);
+    let replica = Replica::new(registry(false));
+    let mut a = world.connect(0).await;
+    let mut b = world.connect(1).await;
+    for conn in [&mut a, &mut b] {
+        for sql in SCHEMA {
+            sqlx::query(sql).execute(&mut *conn).await.unwrap();
+        }
+        replica.install(&mut *conn).await.unwrap();
+    }
+    for sql in [
+        "INSERT INTO shelves (name) VALUES ('shelf1')",
+        "INSERT INTO books (shelf_id, title, isbn, seen) VALUES (1, 'title1', 'i0', 0)",
+    ] {
+        sqlx::query(sql).execute(&mut b).await.unwrap();
+    }
+    replica.collect(&mut b).await.unwrap();
+    let isbn: Vec<Change> = replica
+        .outbox(&mut b, u32::MAX)
+        .await
+        .unwrap()
+        .changes
+        .into_iter()
+        .filter(|c| c.collection == "books" && c.field == "isbn")
+        .collect();
+    world.later(1);
+    replica.apply(&mut a, &isbn).await.unwrap();
+    world.later(1);
+    for sql in [
+        "INSERT INTO shelves (name) VALUES ('shelf0')",
+        "INSERT INTO books (shelf_id, title, isbn, seen) VALUES (1, 'title0', 'i0', 0)",
+    ] {
+        sqlx::query(sql).execute(&mut a).await.unwrap();
+    }
+    world.later(1);
+    sqlx::query("INSERT INTO tags (book_id, tag) VALUES (1, 'tag0')")
+        .execute(&mut a)
+        .await
+        .unwrap();
+    world.later(1);
+    let start = replica
+        .outbox(&mut a, u32::MAX)
+        .await
+        .unwrap()
+        .changes
+        .len();
+    let (_, mut copy) = world.twin(0, &mut a).await;
+    replica.collect(&mut copy).await.unwrap();
+    let whole = collected_whole(&mut copy, &replica).await;
+    while replica.collect_step(&mut a, 1).await.unwrap().more {}
+    let stepped = collected_whole(&mut a, &replica).await;
+    let tags = |left: &Left| -> BTreeSet<_> {
+        left.outbox[start..]
+            .iter()
+            .filter(|c| c.collection == "tags")
+            .map(|c| c.gid)
+            .collect()
+    };
+    assert_ne!(
+        tags(&whole),
+        tags(&stepped),
+        "one collect and the steps derive the tag from one member of the book's group"
+    );
+    same_as_whole(start, &whole, &stepped).unwrap();
+}
+
+/// Found by a long run (seed 20261127). The application removes a series and makes another at
+/// its id, which a resume collects, finds to be one with an older series and removes; a delivered
+/// series then takes the id. What the application wrote is carried by the entity the resume
+/// minted for the removed row, which the test never saw, and not by the entities rows at that
+/// id stood for before or after it.
+#[test]
+#[ignore = "the test looks for a write only under the entities rows at its id held"]
+fn a_series_made_at_an_id_merged_away_at_a_resume_and_taken_by_a_delivery_is_sent() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let world = World::new(0);
+            let mut hub = Vec::new();
+            let mut peers = Vec::new();
+            for n in 0..2 {
+                peers.push(Peer::new(&world, n, SCHEMA, &[], 0, Some(None)).await);
+            }
+            let [a, b] = &mut peers[..] else {
+                unreachable!()
+            };
+            a.run("INSERT INTO series (code, name) VALUES ('c1', 'name0')")
+                .await;
+            a.run("INSERT INTO series (code, name) VALUES ('c0', 'name0')")
+                .await;
+            a.push(&mut hub).await?;
+            a.run("DELETE FROM series WHERE id = 2").await;
+            a.run("INSERT INTO series (code, name) VALUES ('c1', 'name1')")
+                .await;
+            perform(a, Op::Suspended(0, 0), &mut hub).await?;
+            assert_eq!(
+                a.one("SELECT count(*) FROM series WHERE id = 2").await,
+                Some(0)
+            );
+            b.run("INSERT INTO series (code, name) VALUES (NULL, 'name2')")
+                .await;
+            b.push(&mut hub).await?;
+            a.deliver(&hub, |_| true, false, false).await?;
+            assert_eq!(
+                a.one("SELECT count(*) FROM series WHERE id = 2 AND name = 'name2'")
+                    .await,
+                Some(1)
+            );
+            finish(&mut peers, &mut hub).await?;
+            check(&mut peers, false).await
+        })
+        .unwrap();
+}
