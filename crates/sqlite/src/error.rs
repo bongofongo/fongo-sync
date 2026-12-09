@@ -6,6 +6,9 @@ pub enum Error {
     /// SQLite refused a statement; `code` is its extended result code.
     #[error("sqlite: {message} (code {code})")]
     Sqlite { code: i32, message: String },
+    /// The registry cannot be used: it does not hold together, the tables cannot carry it, or it
+    /// gives a collection another key, or a field another kind, than a registry this database
+    /// was installed under. The operation refused before changing anything.
     #[error("registry: {0}")]
     Registry(String),
     /// A trigger of the application's has the name of a capture trigger the kernel makes for a

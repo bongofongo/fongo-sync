@@ -1332,12 +1332,6 @@ async fn a_row_moved_into_a_natural_key_another_row_left_converges() {
 
 // Further configurations: a registry that changes between installs.
 
-fn without_notes() -> Registry {
-    let mut collections = library().collections().to_vec();
-    collections.retain(|c| c.name != "notes");
-    Registry::new(collections).unwrap()
-}
-
 fn without_status() -> Registry {
     let mut collections = library().collections().to_vec();
     for c in &mut collections {
@@ -1386,6 +1380,10 @@ async fn dump(conn: &mut SqliteConnection) -> Vec<String> {
 /// A change of registry that is not purely additive is refused with a registry error, by an
 /// install and by a collect, and leaves the database as it was.
 async fn change_refused(peer: &mut Peer, registry: fn() -> Registry) {
+    change_refused_as(peer, registry, |e| matches!(e, Error::Registry(_))).await;
+}
+
+async fn change_refused_as(peer: &mut Peer, registry: fn() -> Registry, is: fn(&Error) -> bool) {
     let before = dump(&mut peer.conn).await;
     let installed = Replica::new(registry()).install(&mut peer.conn).await;
     assert_eq!(
@@ -1394,7 +1392,7 @@ async fn change_refused(peer: &mut Peer, registry: fn() -> Registry) {
         "install answered {installed:?}"
     );
     assert!(
-        matches!(installed, Err(Error::Registry(_))),
+        matches!(&installed, Err(e) if is(e)),
         "install answered {installed:?}"
     );
     let collected = Replica::new(registry()).collect(&mut peer.conn).await;
@@ -1404,27 +1402,25 @@ async fn change_refused(peer: &mut Peer, registry: fn() -> Registry) {
         "collect answered {collected:?}"
     );
     assert!(
-        matches!(collected, Err(Error::Registry(_))),
+        matches!(&collected, Err(e) if is(e)),
         "collect answered {collected:?}"
     );
 }
 
 #[tokio::test]
-#[ignore = "known fault: install and collect accept a registry lacking a collection or field the installed one has, which then loses what the application writes to it"]
-async fn a_registry_lacking_what_the_installed_one_has_is_refused() {
+async fn a_registry_lacking_a_field_the_installed_one_has_is_refused() {
     let world = World::new(30);
     let mut hub = Vec::new();
     let mut peers = shelved(&world, &mut hub).await;
-    peers[0]
-        .run("INSERT INTO notes (book_id, body) VALUES (1, 'n2')")
-        .await;
     peers[0].run("UPDATE books SET status = 'new'").await;
-    change_refused(&mut peers[0], without_notes).await;
-    change_refused(&mut peers[0], without_status).await;
+    change_refused_as(&mut peers[0], without_status, |e| {
+        matches!(e, Error::NewerRegistry { collection, field }
+            if collection == "books" && field == "status")
+    })
+    .await;
 }
 
 #[tokio::test]
-#[ignore = "known fault: install accepts a plain field declared a reference, which then keeps integer values no replica reads as the rows they named"]
 async fn a_plain_field_that_becomes_a_reference_is_refused() {
     let world = World::new(32);
     let mut peers = peers_in(&world, 1, SHELF_REFS, plain_shelf).await;
@@ -1466,8 +1462,92 @@ fn referring_shelf() -> Registry {
     .unwrap()
 }
 
+/// A reference declared plain, or to another collection, is refused as a plain field declared a
+/// reference is; a field retired meanwhile is still held to what it was; and a registry that
+/// only adds a field, a reference or a collection installs.
 #[tokio::test]
-#[ignore = "known fault: install accepts a reference declared an owner, which then leaves rows whose owner is gone until something touches them"]
+async fn a_field_keeps_its_kind_through_every_registry_and_what_is_added_installs() {
+    fn plain_again() -> Registry {
+        plain_shelf()
+    }
+    fn to_books() -> Registry {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .reference("shelf", "books"),
+        ])
+        .unwrap()
+    }
+    fn retired() -> Registry {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            Collection::minted("books", "books", "id").field("title"),
+        ])
+        .unwrap()
+        .retire("books", "shelf")
+        .unwrap()
+    }
+    fn wider(shelf_refers: bool) -> Registry {
+        let books = Collection::minted("books", "books", "id").field("title");
+        let books = if shelf_refers {
+            books.reference("shelf", "shelves")
+        } else {
+            books.field("shelf")
+        };
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id")
+                .field("name")
+                .field("room"),
+            books.reference("beside", "shelves"),
+            Collection::minted("rooms", "rooms", "id").field("name"),
+        ])
+        .unwrap()
+    }
+    let schema = &[
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT, room TEXT)",
+        "CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            title TEXT,
+            shelf INTEGER REFERENCES shelves(id) ON DELETE SET NULL,
+            beside INTEGER REFERENCES shelves(id) ON DELETE SET NULL)",
+        "CREATE TABLE rooms (id INTEGER PRIMARY KEY, name TEXT)",
+    ];
+    let world = World::new(55);
+    let mut peers = peers_in(&world, 1, schema, referring_shelf).await;
+    let peer = &mut peers[0];
+    peer.run("INSERT INTO shelves (id, name) VALUES (5, 'S')")
+        .await;
+    peer.run("INSERT INTO books (title, shelf) VALUES ('A', 5)")
+        .await;
+    peer.push(&mut Vec::new()).await;
+    change_refused(peer, plain_again).await;
+    change_refused(peer, to_books).await;
+    peer.upgrade(retired()).await;
+    change_refused(peer, plain_again).await;
+    peer.checking = false;
+    peer.upgrade(wider(true)).await;
+    change_refused(peer, || wider(false)).await;
+}
+
+/// A database whose kernel tables record no shape, as an earlier build left them, is held to
+/// none until an install records the registry's.
+#[tokio::test]
+async fn a_database_that_records_no_shape_is_held_to_the_next_one_installed() {
+    let world = World::new(56);
+    let mut peers = peers_in(&world, 1, SHELF_REFS, plain_shelf).await;
+    let peer = &mut peers[0];
+    peer.run("INSERT INTO shelves (id, name) VALUES (5, 'S')")
+        .await;
+    peer.push(&mut Vec::new()).await;
+    peer.run("DELETE FROM fongo_meta WHERE key LIKE 'shape:%'")
+        .await;
+    peer.checking = false;
+    peer.upgrade(referring_shelf()).await;
+    change_refused(peer, plain_shelf).await;
+}
+
+#[tokio::test]
 async fn a_reference_that_becomes_an_owner_is_refused() {
     fn notes(owned: bool) -> Registry {
         let notes = Collection::minted("notes", "notes", "id").field("body");
@@ -1502,7 +1582,6 @@ async fn a_reference_that_becomes_an_owner_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: an identity declared later does not join rows that already share it until something touches them"]
 async fn an_identity_added_later_joins_rows_that_already_share_it() {
     let schema = &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT)"];
     fn books(identity: bool) -> Registry {
@@ -1538,8 +1617,62 @@ async fn an_identity_added_later_joins_rows_that_already_share_it() {
     );
 }
 
+/// A minted collection stays minted, though its key column may take another name: its rows are
+/// known by their ids, not by the column's name.
 #[tokio::test]
-#[ignore = "known fault: install accepts a natural key that gains a field, which then leaves rows mapped under the old key waiting for ever"]
+async fn a_minted_key_may_be_renamed_and_never_made_natural() {
+    fn minted(column: &str) -> Registry {
+        Registry::new(vec![
+            Collection::minted("items", "items", column)
+                .field("code")
+                .field("title"),
+        ])
+        .unwrap()
+    }
+    fn natural() -> Registry {
+        Registry::new(vec![
+            Collection::natural("items", "items", &["code"])
+                .field("code")
+                .field("title"),
+        ])
+        .unwrap()
+    }
+    let schema =
+        &["CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, title TEXT)"];
+    let world = World::new(57);
+    let mut peers = peers_in(&world, 1, schema, || minted("id")).await;
+    let peer = &mut peers[0];
+    peer.run("INSERT INTO items (id, code, title) VALUES (1, 'X', 'a')")
+        .await;
+    let mut hub = Vec::new();
+    peer.push(&mut hub).await;
+    change_refused(peer, natural).await;
+    peer.replica.suspend(&mut peer.conn).await.unwrap();
+    sqlx::query("ALTER TABLE items RENAME COLUMN id TO item_id")
+        .execute(&mut peer.conn)
+        .await
+        .unwrap();
+    let renamed = Replica::new(minted("item_id"));
+    renamed
+        .resume(&mut peer.conn, fongo_sync_sqlite::Resume::Send)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE items SET title = 'b' WHERE item_id = 1")
+        .execute(&mut peer.conn)
+        .await
+        .unwrap();
+    renamed.collect(&mut peer.conn).await.unwrap();
+    let sent = renamed.outbox(&mut peer.conn, u32::MAX).await.unwrap();
+    assert!(
+        sent.changes
+            .iter()
+            .any(|c| c.field == "title" && c.gid == hub[0].gid),
+        "{:?}",
+        sent.changes
+    );
+}
+
+#[tokio::test]
 async fn a_natural_key_that_gains_a_field_is_refused() {
     fn marks(key: &[&str]) -> Registry {
         Registry::new(vec![

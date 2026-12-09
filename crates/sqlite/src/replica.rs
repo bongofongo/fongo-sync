@@ -467,6 +467,92 @@ fn declared_before(db: &Db, collection: &str) -> Result<(BTreeSet<String>, BTree
     Ok((files, other))
 }
 
+/// What a registry this database was installed under declared of a collection beyond the names
+/// of its fields, as `fongo_meta` keeps it under `shape:<collection>`: its key, the kind of each
+/// field, and its identities. Nothing is kept of a collection last installed by a build that
+/// recorded none.
+#[derive(Default, PartialEq)]
+struct Shape {
+    key: String,
+    kinds: BTreeMap<String, String>,
+    identities: BTreeSet<String>,
+}
+
+impl Shape {
+    fn of(c: &Collection) -> Shape {
+        let key = match &c.key {
+            // A minted key's column may be renamed: its rows are known by their ids.
+            Key::Minted { .. } => "M".to_string(),
+            Key::Natural { fields } => format!("N\t{}", fields.join(",")),
+        };
+        let kinds = c
+            .fields
+            .iter()
+            .map(|f| {
+                let kind = match &f.kind {
+                    Kind::Plain => "P".to_string(),
+                    Kind::File => "B".to_string(),
+                    Kind::Ref { collection, owned } => {
+                        format!("R\t{collection}\t{}", u8::from(*owned))
+                    }
+                };
+                (f.name.clone(), kind)
+            })
+            .collect();
+        let identities = c.identity.iter().map(|set| set.join(",")).collect();
+        Shape {
+            key,
+            kinds,
+            identities,
+        }
+    }
+
+    fn recorded(db: &Db, collection: &str) -> Result<Option<Shape>> {
+        let Some(Value::Text(text)) = meta_get(db, &format!("shape:{collection}"))? else {
+            return Ok(None);
+        };
+        let bad = || {
+            Error::Corrupt(format!(
+                "the recorded shape of `{collection}` does not parse"
+            ))
+        };
+        let mut lines = text.lines();
+        let mut shape = Shape {
+            key: lines.next().ok_or_else(bad)?.to_string(),
+            ..Shape::default()
+        };
+        for line in lines {
+            match line.split_once('\t') {
+                Some(("I", set)) => shape.identities.insert(set.to_string()),
+                Some(("F", rest)) => {
+                    let (name, kind) = rest.split_once('\t').ok_or_else(bad)?;
+                    shape
+                        .kinds
+                        .insert(name.to_string(), kind.to_string())
+                        .is_some()
+                }
+                _ => return Err(bad()),
+            };
+        }
+        Ok(Some(shape))
+    }
+
+    fn record(&self, db: &Db, collection: &str) -> Result<()> {
+        let mut lines = vec![self.key.clone()];
+        lines.extend(
+            self.kinds
+                .iter()
+                .map(|(name, kind)| format!("F\t{name}\t{kind}")),
+        );
+        lines.extend(self.identities.iter().map(|set| format!("I\t{set}")));
+        meta_set(
+            db,
+            &format!("shape:{collection}"),
+            Value::Text(lines.join("\n")),
+        )
+    }
+}
+
 /// Every field, as (collection, field), that a registry this database was installed under
 /// declared as naming files.
 pub(crate) fn files_ever_declared(db: &Db) -> Result<BTreeSet<(String, String)>> {
@@ -1533,6 +1619,19 @@ impl Replica {
             let was_together = meta_get(db, &sets)?;
             meta_set(db, &known, fields)?;
             meta_set(db, &sets, together.clone())?;
+            let was_shape = Shape::recorded(db, &c.name)?;
+            let mut shape = Shape::of(c);
+            if let Some(was) = &was_shape {
+                for (name, kind) in &was.kinds {
+                    shape
+                        .kinds
+                        .entry(name.clone())
+                        .or_insert_with(|| kind.clone());
+                }
+            }
+            if was_shape.as_ref() != Some(&shape) {
+                shape.record(db, &c.name)?;
+            }
             if meta_get(db, &adoption)?.is_none() {
                 fresh.insert(idx);
             }
@@ -1606,7 +1705,12 @@ impl Replica {
             let parted = old
                 .as_ref()
                 .is_some_and(|old| old.iter().any(|o| !c.together.iter().any(|s| within(o, s))));
-            if parted {
+            // Rows that already share an identity declared since the last install are one
+            // entity only once something reconciles them.
+            let joined = was_shape
+                .as_ref()
+                .is_some_and(|was| !shape.identities.is_subset(&was.identities));
+            if parted || joined {
                 for r in db.query(
                     "SELECT gid FROM fongo_ids WHERE collection = ?1",
                     &[Value::Text(c.name.clone())],
@@ -1705,6 +1809,26 @@ impl Replica {
                         names_files,
                     });
                 }
+            }
+            let Some(was) = Shape::recorded(db, &c.name)? else {
+                continue;
+            };
+            let now = Shape::of(c);
+            if was.key != now.key {
+                return Err(Error::Registry(format!(
+                    "the key of `{}` is not the one a registry this database was installed under declared; the rows it holds are known by that key, so a collection's key never changes",
+                    c.name
+                )));
+            }
+            if let Some((field, _)) = now
+                .kinds
+                .iter()
+                .find(|(name, kind)| was.kinds.get(*name).is_some_and(|w| w != *kind))
+            {
+                return Err(Error::Registry(format!(
+                    "`{}.{field}` was declared otherwise by a registry this database was installed under; a field never becomes or stops being a reference, changes the collection it refers to, or starts or stops owning its row, so use a new field",
+                    c.name
+                )));
             }
         }
         Ok(())

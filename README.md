@@ -68,6 +68,19 @@ of such a registry finds the collection's capture lost, refuses with `Error::Sus
 layout laid recorded only the fields of the registry it was last installed under, and is held
 to those.
 
+The database also records, from the first install by a build that does, whether each
+collection's key is minted or natural and of which fields, whether each field is plain or a
+reference, to which collection, and whether it owns its row, and the collection's identities.
+The same operations refuse, with `Error::Registry` and before changing anything, a registry
+whose collection is keyed otherwise (a minted key's column may be renamed), or whose field of
+a recorded name is of another kind: the rows the database holds are known by the old key, and
+values already sent were read as what the field then was, so such a change takes a new field
+or a new collection. An install under a registry that declares an identity the last one did not
+reconciles every row of that collection in its one transaction, so rows that already share the
+identity become one. Changing how a field merges, by clock or by greatest value, is not
+refused and is not supported: a replica that already dropped the losing value differs from one
+that replays the changes.
+
 Each collection in the registry is a table with a key: minted (a local integer id the kernel maps
 to a global one) or natural (key fields every replica derives the same id from). Its fields are
 plain values or references to minted collections, merged by clock or by greatest value; a
