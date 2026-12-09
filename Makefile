@@ -47,6 +47,8 @@ deep:
 		cargo test --release --locked -p fongo-sync-sqlite --test property || status=1; \
 	PROPTEST_RNG_SEED=$(SEED) PROPTEST_CASES=1000 \
 		cargo test --release --locked -p fongo-sync-sqlite --test identity_upgrade || status=1; \
+	MOVED_KEYS_SEED=$(SEED) MOVED_KEYS_CASES=3000 \
+		cargo test --release --locked -p fongo-sync-sqlite --test moved_keys || status=1; \
 	EXHAUSTIVE_STEPS=4 EXHAUSTIVE_COPIED_EVERY=1 \
 		cargo test --release --locked -p fongo-sync-sqlite --test exhaustive -- --nocapture || status=1; \
 	EXHAUSTIVE_REPLICAS=3 EXHAUSTIVE_STEPS=3 EXHAUSTIVE_SEEDS=2 EXHAUSTIVE_COPIED_EVERY=1 \

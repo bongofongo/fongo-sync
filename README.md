@@ -106,7 +106,14 @@ collected at by the next collect, by whatever way and edited or not, is the reco
 only its edits are sent. One that reaches a key another row was collected at is sent as a new
 record there, as a row inserted there is, so it outlasts a removal of that key made elsewhere
 meanwhile; so is a row that comes back to its own key after resting at a key another row was
-collected at. A collection can also declare:
+collected at. What tells a row that came back from another row is a number the row's mark
+carries from the key it left, kept as a negative `gone` in `fongo_dirty`; the layout is still 6.
+A build from before reads such a mark as it reads one that carries nothing, and the triggers
+its install lays carry nothing, so under it a row moved into a key another row left is sent as
+edits of the record at that key, as that build always sent it, and nothing else differs. A
+resume forgets what the marks carry, since rows may have moved unseen while capture was off:
+a row that comes back to its key after one is sent as a new record. A collection can also
+declare:
 
 - identities, such as an ISBN column. When two replicas create the same thing independently,
   the two entities become one on every replica: the kernel records that their ids are aliases,
@@ -639,6 +646,8 @@ One chain, each link checked against the one above it:
    registry the model cannot answer for is refused. Random scripts run in `tests/property.rs`,
    and in `tests/identity_upgrade.rs` for replicas that upgrade, each at its own time, to a
    registry declaring an identity over rows that already share it,
+   and `tests/moved_keys.rs` moves natural rows among each other's keys against removals made
+   elsewhere,
    every script up to a small length in `tests/exhaustive.rs`, both repeatable from a seed;
    `make deep` runs them longer; both, and `tests/differential.rs`, also collect in bounded
    steps of sizes each case picks, checking the model after every step, some on a clock that moves

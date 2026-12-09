@@ -2317,6 +2317,12 @@ impl Replica {
             if untrusted.contains(&idx) {
                 set_aside(db, &c.name)?;
             }
+            // A mark that says which key its row left (`tables::triggers`) says so of the row
+            // that was there when capture stopped; another may be there now.
+            db.exec(
+                "UPDATE fongo_dirty SET gone = 0 WHERE collection = ?1 AND gone < 0",
+                &[Value::Text(c.name.clone())],
+            )?;
             let rows: BTreeMap<String, Row> = every_row(db, c)?.into_iter().collect();
             let mapped = db.query(
                 "SELECT key, gid, image, doomed FROM fongo_ids WHERE collection = ?1",

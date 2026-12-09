@@ -577,13 +577,20 @@ impl Replica {
         if given == Some(i64::MAX) {
             return Ok(None);
         }
+        // Down from the top, one id at a time, to the first that is free: the ids in use up
+        // there are the few given this way, so this reads those and not the table.
         let free = db.query(
             &format!(
-                "WITH used (id) AS (
-                    SELECT {col} FROM {table}
-                    UNION SELECT local FROM fongo_ids WHERE collection = ?1 AND local IS NOT NULL)
-                 SELECT max(id - 1) FROM used
-                  WHERE id > 1 AND id - 1 NOT IN (SELECT id FROM used)"
+                "WITH RECURSIVE down (id, used) AS (
+                    SELECT {top}, 1
+                    UNION ALL
+                    SELECT id - 1,
+                           EXISTS (SELECT 1 FROM {table} WHERE {col} = down.id - 1)
+                           OR EXISTS (SELECT 1 FROM fongo_ids
+                                       WHERE collection = ?1 AND local = down.id - 1)
+                      FROM down WHERE used AND id > 1)
+                 SELECT id FROM down WHERE NOT used",
+                top = i64::MAX
             ),
             &name,
         )?;

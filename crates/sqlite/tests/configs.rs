@@ -1540,9 +1540,72 @@ async fn a_natural_row_moved_away_and_back_sends_only_what_was_edited() {
     }
 }
 
+/// Marks that carry the key their row left are read by a build from before they did, whose
+/// install lays triggers that carry nothing: under it, and under this build after it, what the
+/// application wrote reaches every replica.
+#[tokio::test]
+async fn marks_that_carry_a_key_are_read_by_an_earlier_build() {
+    let read = "SELECT tag || ' ' || n FROM tags ORDER BY 1";
+    for writes_under_it in [false, true] {
+        let world = World::new(64);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, NOTED, noted).await;
+        peers[0]
+            .run("INSERT INTO tags (tag, n) VALUES ('a', 1), ('c', 3), ('e', 5), ('g', 7)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        // The write check counts a row that reaches a key as written there whole.
+        peers[0].checking = false;
+        for sql in [
+            "UPDATE tags SET tag = 'x' WHERE tag = 'a'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+            "UPDATE tags SET tag = 'y' WHERE tag = 'e'",
+            "UPDATE tags SET tag = 'z', n = 8 WHERE tag = 'g'",
+        ] {
+            peers[0].run(sql).await;
+        }
+        let carried = peers[0]
+            .int("SELECT count(*) FROM fongo_dirty WHERE gone < 0")
+            .await;
+        assert_eq!(carried, 3);
+        support::earlier_triggers(&mut peers[0].conn).await;
+        if writes_under_it {
+            for sql in [
+                "UPDATE tags SET tag = 'e' WHERE tag = 'y'",
+                "UPDATE tags SET tag = 'w' WHERE tag = 'x'",
+                "UPDATE tags SET n = 9 WHERE tag = 'z'",
+                "UPDATE tags SET tag = 'g' WHERE tag = 'z'",
+                "INSERT INTO tags (tag, n) VALUES ('x', 4)",
+            ] {
+                peers[0].run(sql).await;
+            }
+        }
+        let written = peers[0].lines(read).await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, read).await, written);
+        // This build again, over whatever marks the earlier one left.
+        world.later(5);
+        peers[0]
+            .run("UPDATE tags SET tag = 'q' WHERE tag = 'a'")
+            .await;
+        peers[0].install().await;
+        for sql in [
+            "UPDATE tags SET tag = 'a' WHERE tag = 'q'",
+            "UPDATE tags SET tag = 'c' WHERE tag = 'x'",
+        ] {
+            peers[0].run(sql).await;
+        }
+        let written = peers[0].lines(read).await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, read).await, written);
+    }
+}
+
 /// Rows that pass through each other's keys end where the application put them on every
 /// replica, whichever of them a key's mark last saw, and against a removal made elsewhere of
-/// any key they passed through.
+/// any key they passed through: each ends at a key it was not collected at, or came back to
+/// its own after resting at a key another row was collected at, and so is a new record.
 #[tokio::test]
 async fn natural_rows_moved_through_each_others_keys_converge() {
     let ways: [&[&str]; 4] = [
@@ -1588,18 +1651,11 @@ async fn natural_rows_moved_through_each_others_keys_converge() {
             }
             let read = "SELECT tag || ' ' || n FROM tags ORDER BY 1";
             let written = peers[0].lines(read).await;
+            assert!(!written.is_empty());
             peers[0].checking = false;
             settle(&mut peers, &mut hub).await;
             let shown = same_everywhere(&mut peers, read).await;
-            // A row the application left untouched at its key goes with the removal; every
-            // row it moved into a key, or back into one another row passed through, stays.
-            let touched: Vec<String> = written
-                .iter()
-                .filter(|line| shown.contains(line))
-                .cloned()
-                .collect();
-            assert_eq!(shown, touched, "{way:?}, {removed} removed elsewhere");
-            assert!(!shown.is_empty(), "{way:?}, {removed} removed elsewhere");
+            assert_eq!(shown, written, "{way:?}, {removed} removed elsewhere");
         }
     }
 }

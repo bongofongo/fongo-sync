@@ -57,15 +57,7 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
             let end = count + old[count..].find(';').unwrap() + 1;
             old = format!("{}{}", &old[..count], &old[end..]);
         }
-        // Layout 5 knew no row by what it carried: a natural row's update stamped the key it
-        // reached, as a minted row's still does.
-        let carries = old.find("gone < 0");
-        if let Some(carried) = carries {
-            let start = old[..carried].rfind("INSERT INTO fongo_dirty").unwrap();
-            let end = carried + old[carried..].find(';').unwrap() + 1;
-            old = format!("{}{}", &old[..start], &old[end..]);
-        }
-        let mut old = old
+        let old = uncarried(&old)
             .replace(
                 ", (SELECT value FROM fongo_meta WHERE key = 'written') - 1",
                 "",
@@ -73,12 +65,6 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
             .replace(", (SELECT value FROM fongo_meta WHERE key = 'written')", "")
             .replace(", seq = excluded.seq", "")
             .replace(", seq)", ")");
-        if carries.is_some() {
-            let stamp = old.rfind("INSERT INTO fongo_dirty").unwrap();
-            let from = stamp + old[stamp..].find(" WHERE ").unwrap();
-            let to = from + old[from..].find("ON CONFLICT").unwrap();
-            old = format!("{} WHERE true {}", &old[..from], &old[to..]);
-        }
         assert!(!old.contains("seq") && !old.contains("written"), "{old}");
         for sql in [format!("DROP TRIGGER \"{name}\""), old] {
             sqlx::query(&sql).execute(&mut *conn).await.unwrap();
@@ -92,6 +78,53 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
         "UPDATE fongo_meta SET value = 5 WHERE key = 'layout'",
     ] {
         sqlx::query(sql).execute(&mut *conn).await.unwrap();
+    }
+}
+
+/// The text of a capture trigger as builds laid it before a natural row's mark carried the key
+/// the row left: an update stamps the key reached and nothing more.
+fn uncarried(sql: &str) -> String {
+    let Some(carried) = sql.find("gone < 0") else {
+        return sql.to_string();
+    };
+    let start = sql[..carried].rfind("INSERT INTO fongo_dirty").unwrap();
+    let end = carried + sql[carried..].find(';').unwrap() + 1;
+    let reach = &sql[start..end];
+    let value = reach[..reach.find("CASE WHEN").unwrap()]
+        .rfind(',')
+        .unwrap();
+    let conflict = reach.find("ON CONFLICT").unwrap();
+    let set = reach[..reach.find("gone = CASE").unwrap()]
+        .rfind(',')
+        .unwrap();
+    format!(
+        "{}{}) {};{}",
+        &sql[..start],
+        reach[..value].replace(", seq, gone)", ", seq)"),
+        &reach[conflict..set],
+        &sql[end..]
+    )
+}
+
+/// Lays the capture triggers as the build before a mark carried anything laid them, which is
+/// what that build's install over this database does. Everything else it does with marks this
+/// build does alike.
+pub async fn earlier_triggers(conn: &mut SqliteConnection) {
+    let triggers = rows(
+        conn,
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%INTO fongo_dirty%'",
+        &[],
+    )
+    .await;
+    for t in triggers {
+        let (Value::Text(name), Value::Text(sql)) = (&t[0], &t[1]) else {
+            panic!("a trigger without a name or text");
+        };
+        let old = uncarried(sql);
+        assert!(!old.contains("gone <"), "{old}");
+        for sql in [format!("DROP TRIGGER \"{name}\""), old] {
+            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+        }
     }
 }
 

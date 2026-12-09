@@ -11,13 +11,13 @@ use crate::db::{Db, as_int, as_text, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::registry::{Collection, Key, LocalDefault, Registry};
 
-/// The wall clock in milliseconds, as the triggers stamp writes.
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
 /// removed or another row arrived at; a removal outranks a move. A negative value is not one of
 /// these: it is what a row that moved here carries (see [`triggers`]), and reads as none.
 pub(crate) const MOVED: i64 = 1;
 pub(crate) const REMOVED: i64 = 2;
 
+/// The wall clock in milliseconds, as the triggers stamp writes.
 pub(crate) const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
 const QUIET: &str = "WHEN COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
@@ -211,33 +211,25 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
     // home where the mark it reaches holds that number and says only that a row moved from
     // there. At any other key a row has left, it is a new row if the kernel holds an entity for
     // that key; if it holds none the row is new there whatever the mark says, so the mark
-    // keeps what the row carries. This runs before the key left is marked, which overwrites
-    // what its mark carried.
-    let arrive = match &c.key {
-        Key::Minted { .. } => String::new(),
+    // keeps what the row carries. A row whose key stays gives 0, which leaves the mark's `gone`
+    // as it is. This runs before the key left is marked, which overwrites what its mark
+    // carried, and is one statement so that an update off the key pays for one.
+    let reach = match &c.key {
+        Key::Minted { .. } => stamp,
         Key::Natural { .. } => format!(
-            "INSERT INTO fongo_dirty (collection, key, at, gone, seq)
-             SELECT '{name}', {new}, {NOW},
-                    COALESCE((SELECT gone FROM fongo_dirty
-                               WHERE collection = '{name}' AND key = {old} AND gone < 0),
-                             1 - {THIS_WRITE}),
-                    {THIS_WRITE}
-              WHERE {old} <> {new}
-             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at,
-                gone = CASE WHEN gone <= 0 THEN excluded.gone
+            "INSERT INTO fongo_dirty (collection, key, at, seq, gone)
+             VALUES ('{name}', {new}, {NOW}, {THIS_WRITE},
+                     CASE WHEN {old} = {new} THEN 0
+                          ELSE COALESCE((SELECT gone FROM fongo_dirty
+                                          WHERE collection = '{name}' AND key = {old} AND gone < 0),
+                                        1 - {THIS_WRITE}) END)
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                gone = CASE WHEN excluded.gone = 0 THEN gone
+                            WHEN gone <= 0 THEN excluded.gone
                             WHEN gone = 1 AND excluded.gone = -seq THEN 1
                             WHEN EXISTS (SELECT 1 FROM fongo_ids
                                           WHERE collection = '{name}' AND key = {new}) THEN 2
-                            ELSE excluded.gone END,
-                seq = excluded.seq;"
-        ),
-    };
-    let touch = match &c.key {
-        Key::Minted { .. } => stamp,
-        Key::Natural { .. } => format!(
-            "INSERT INTO fongo_dirty (collection, key, at, seq)
-             SELECT '{name}', {new}, {NOW}, {THIS_WRITE} WHERE {old} = {new}
-             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq;"
+                            ELSE excluded.gone END;"
         ),
     };
     vec![
@@ -250,12 +242,11 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
         ),
         format!(
             "CREATE TRIGGER fongo_{name}_au AFTER UPDATE OF {} ON {table} {QUIET} BEGIN {COUNT_UPDATE};
-             {arrive}
+             {reach}
              INSERT INTO fongo_dirty (collection, key, at, gone, seq)
              SELECT '{name}', {old}, {NOW}, 1, {THIS_WRITE} - 1 WHERE {old} <> {new}
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
-                gone = max(gone, 1);
-             {touch} END",
+                gone = max(gone, 1); END",
             watched.join(", ")
         ),
         format!(
@@ -269,12 +260,12 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
 }
 
 /// Refuses a registry the tables cannot carry, before anything is laid down. Every table is one
-/// of the main database that no temporary table hides, and no two collections share one. A minted key is the table's
-/// `INTEGER PRIMARY KEY`. A natural key is held unique by the rowid, which is then one of its
-/// columns, or by a unique index over some of them, and none of its columns is declared `BLOB`,
-/// which the recorded key does not carry. Key and identity columns compare as `BINARY`, as the
-/// model compares them. A local dependent names a column that exists, and a local default given
-/// as SQL prepares.
+/// of the main database that no temporary table hides, and no two collections share one. A
+/// minted key is the table's `INTEGER PRIMARY KEY`. A natural key is held unique by the rowid,
+/// which is then one of its columns, or by a unique index over some of them, and none of its
+/// columns is declared `BLOB`, which the recorded key does not carry. Key and identity columns
+/// compare as `BINARY`, as the model compares them. A local dependent names a column that
+/// exists, and a local default given as SQL prepares.
 pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
     let bad = |message: String| Err(Error::Registry(message));
     let mut tables = BTreeSet::new();
