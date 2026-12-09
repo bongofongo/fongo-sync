@@ -785,9 +785,14 @@ struct Left {
     outbox: Vec<Change>,
     rows: Vec<String>,
     values: Vec<String>,
+    /// Each natural entity's gid as its key derives it read in group terms: see `same_as_whole`.
+    natural: std::collections::BTreeMap<fongo_sync_sqlite::core::Gid, fongo_sync_sqlite::core::Gid>,
 }
 
 async fn collected_whole(conn: &mut SqliteConnection, replica: &Replica) -> Left {
+    use fongo_sync_sqlite::Key;
+    use fongo_sync_sqlite::core::{Gid, Value};
+    use std::collections::BTreeMap;
     let mut rows = Vec::new();
     for table in [
         "shelves",
@@ -809,11 +814,39 @@ async fn collected_whole(conn: &mut SqliteConnection, replica: &Replica) -> Left
     }
     let inspection = replica.inspect(conn).await.unwrap();
     // A reference is held as the group it names: see `same_as_whole`.
-    let canonical: std::collections::BTreeMap<fongo_sync_sqlite::core::Gid, _> = inspection
+    let canonical: BTreeMap<Gid, _> = inspection
         .aliases
         .iter()
         .map(|(_, g, k)| (*g, *k))
         .collect();
+    let in_group = |v: &Value| match v {
+        Value::Ref(r) => Value::Ref(*canonical.get(r).unwrap_or(r)),
+        v => v.clone(),
+    };
+    // Only a gid its key derives is read in group terms, so one it does not derive still shows.
+    let mut natural = BTreeMap::new();
+    for c in replica.registry().collections() {
+        let Key::Natural { fields } = &c.key else {
+            continue;
+        };
+        let mut held: BTreeMap<Gid, BTreeMap<&str, &Value>> = BTreeMap::new();
+        for (_, g, f, v, _) in inspection.registers.iter().filter(|r| r.0 == c.name) {
+            held.entry(*g).or_default().insert(f.as_str(), v);
+        }
+        for (g, held) in held {
+            let Some(values) = fields
+                .iter()
+                .map(|f| held.get(f.as_str()).map(|v| (*v).clone()))
+                .collect::<Option<Vec<Value>>>()
+            else {
+                continue;
+            };
+            if Gid::derive(&c.name, &values) == g {
+                let read: Vec<Value> = values.iter().map(in_group).collect();
+                natural.insert(g, Gid::derive(&c.name, &read));
+            }
+        }
+    }
     Left {
         outbox: replica.outbox(conn, 1_000_000).await.unwrap().changes,
         rows,
@@ -821,16 +854,12 @@ async fn collected_whole(conn: &mut SqliteConnection, replica: &Replica) -> Left
             .registers
             .iter()
             .map(|(c, g, f, v, _)| {
-                let v = match v {
-                    fongo_sync_sqlite::core::Value::Ref(r) => {
-                        fongo_sync_sqlite::core::Value::Ref(*canonical.get(r).unwrap_or(r))
-                    }
-                    v => v.clone(),
-                };
-                format!("{c} {g:?} {f} {v:?}")
+                let g = natural.get(g).unwrap_or(g);
+                format!("{c} {g:?} {f} {:?}", in_group(v))
             })
             .chain(inspection.aliases.iter().map(|a| format!("{a:?}")))
             .collect(),
+        natural,
     }
 }
 
@@ -840,7 +869,7 @@ fn same_as_whole(start: usize, whole: &Left, stepped: &Left) -> Result<(), Strin
     use fongo_sync_sqlite::core::{ALIAS, Gid, Value};
     // A reference may name another member of a group the steps join, as it may across two
     // collects: references are compared by the group they name, each side's groups joined by
-    // the aliases it sent.
+    // the aliases it sent, and a natural entity by the key it derives so read.
     let groups = |left: &Left| {
         let mut parent: std::collections::BTreeMap<Gid, Gid> = std::collections::BTreeMap::new();
         fn root(parent: &std::collections::BTreeMap<Gid, Gid>, mut g: Gid) -> Gid {
@@ -876,7 +905,8 @@ fn same_as_whole(start: usize, whole: &Left, stepped: &Left) -> Result<(), Strin
                     Value::Ref(g) => Value::Ref(group(*g)),
                     v => v.clone(),
                 };
-                format!("{} {:?} {} {:?}", c.collection, c.gid, c.field, value)
+                let gid = left.natural.get(&c.gid).unwrap_or(&c.gid);
+                format!("{} {gid:?} {} {value:?}", c.collection, c.field)
             })
             .collect::<Vec<_>>()
     };
@@ -3759,7 +3789,6 @@ fn series_resent_are_shown_alike_by_a_replica_holding_what_was_taken() {
 /// entity, steps from the entity of the group the first step joined it to: one tag, which the
 /// test compares by the key it derives with the book read as its group.
 #[tokio::test]
-#[ignore = "the test compares a natural entity in steps by its gid as sent"]
 async fn a_tag_on_a_book_found_to_be_one_is_one_tag_in_steps() {
     let world = World::new(3);
     world.hold(true);
