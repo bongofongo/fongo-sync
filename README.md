@@ -84,10 +84,13 @@ identity become one; an install in steps does so within its steps. A database th
 shape does not say which identities it knew, so the install that first records one reconciles
 every collection that declares any, once. The reads `outbox`, `gid_of`, `inspect` and
 `suspended` check neither the fields nor the shape recorded: they answer under any registry.
-The database also records which fields merge by greatest value, from the first install by a
-build that does, and the same operations refuse, with `Error::Registry`, a registry under which
-a field declared before merges the other way: a replica that already dropped the value that
-lost differs from one that replays the changes, so such a change takes a new field.
+The database also records how each field merges, by clock or by greatest value, at each install
+by a build that does, and the same operations refuse, with `Error::Registry`, a registry under
+which a field so recorded merges the other way: a replica that already dropped the value that
+lost differs from one that replays the changes, so such a change takes a new field. A field an
+earlier build's install declared first has nothing recorded until this build installs it, and is
+taken as it is declared then. `acknowledge` and `release_bases` change nothing a strategy
+decides and are not refused.
 
 Each collection in the registry is a table with a key: minted (a local integer id the kernel maps
 to a global one) or natural (key fields every replica derives the same id from). Its fields are
@@ -100,7 +103,9 @@ minted key that is not the table's `INTEGER PRIMARY KEY`; a natural key that nei
 nor a unique index over some of its columns holds unique (a partial index does not count), or
 that has a column declared `BLOB`; a key or identity column whose collation is not `BINARY`; an
 identity column declared with no type, as a blob, or as `ANY` in a `STRICT` table, which keeps
-`1` and `1.0` as two values where a unique index holds them one; a local dependent naming a
+`1` and `1.0` as two values where a unique index holds them one (an `INTEGER` or `NUMERIC`
+column keeps one such pair, -9223372036854775808 and the real of that value, so of two rows
+that hold them on two replicas each waits on the other); a local dependent naming a
 table or column that does not exist; and a local default whose SQL does not prepare. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs

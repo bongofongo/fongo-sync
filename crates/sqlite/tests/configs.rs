@@ -1069,7 +1069,6 @@ async fn a_field_that_comes_to_merge_otherwise_is_refused() {
 /// A build that records no strategies installs a registry with a field this build has not seen;
 /// the field is then one whose strategy nothing recorded, and this build installs it either way.
 #[tokio::test]
-#[ignore = "known fault: a field first declared by a build that records no merge strategies is taken for one that merged by clock, and refused"]
 async fn a_field_an_earlier_build_declared_first_is_not_taken_for_one_that_changed() {
     fn paged(seen: Option<Strategy>) -> Registry {
         let mut books = Collection::minted("books", "books", "id")
