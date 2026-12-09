@@ -50,9 +50,10 @@ pub struct Writes {
     written: BTreeSet<(String, String, String)>,
     /// Rows the application made since the last send, at a new key or one a removed row held.
     made: BTreeSet<(String, String)>,
-    /// Collections in which, since the last send, a row the application made was gone again
-    /// before a kernel step left it in place. Its key may since have gone to another row.
-    vanished: BTreeSet<String>,
+    /// By collection, how many rows the application made since the last send were gone again
+    /// before a kernel step left them in place. Their keys may since have gone to other rows,
+    /// so each answers for one deletion sent that no row here accounts for.
+    vanished: BTreeMap<String, usize>,
     /// Rows the application deleted since the last send, by collection and key, with the
     /// members of the entity's group marked live when it did.
     removed: BTreeMap<(String, String), BTreeSet<Gid>>,
@@ -185,7 +186,7 @@ impl Writes {
         let current = now(conn, replica).await;
         for at in self.found.keys() {
             if self.made.contains(at) && !self.after.contains_key(at) && !current.contains_key(at) {
-                self.vanished.insert(at.0.clone());
+                *self.vanished.entry(at.0.clone()).or_default() += 1;
             }
         }
         self.found = current.clone();
@@ -862,9 +863,7 @@ impl Writes {
                 });
             // A row found at an install in steps and deleted before a step collected it is sent
             // adopted and then deleted, though no step left it for this to see.
-            let vanished = change.field == DELETED && self.vanished.contains(&change.collection);
-            let wrote = unnamed
-                || vanished
+            let mut wrote = unnamed
                 || keys.iter().any(|k| {
                     self.written.contains(&(
                         change.collection.clone(),
@@ -872,6 +871,14 @@ impl Writes {
                         change.field.clone(),
                     ))
                 });
+            if !wrote
+                && change.field == DELETED
+                && let Some(left) = self.vanished.get_mut(&change.collection)
+                && *left > 0
+            {
+                *left -= 1;
+                wrote = true;
+            }
             if !wrote {
                 wrong.push(format!(
                     "sent a write the application did not make, to rows {keys:?}: {change:?}"
