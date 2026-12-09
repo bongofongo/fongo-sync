@@ -39,6 +39,16 @@ pub fn reference_affinity_allowed(a: Affinity, strict: bool) -> bool {
     }
 }
 
+/// An identity column keeps numbers as its declared type stores them: one of no affinity is
+/// refused at install.
+pub fn identity_affinity_allowed(a: Affinity, strict: bool) -> bool {
+    match a {
+        Affinity::Untyped | Affinity::Blob => strict,
+        Affinity::Any => !strict,
+        _ => true,
+    }
+}
+
 /// A limit of the harness, not of the kernel: `support::bookkeeping` takes an identity value
 /// sent below zero for a kernel stand-in, so identity fields are drawn only zero or above, and
 /// negative identity values go untested.
@@ -67,8 +77,8 @@ pub const UNINDEXED_IDENTITY_ON_REFERENCED: bool = false;
 
 /// SQLite compares an integer and a real as numbers, the model by `Value::total_cmp`: `0` and
 /// `-0.0` under one unique index clash in the table and are two entities in the model, and the
-/// second waits for ever (`identity_values_equal_as_numbers_arrive_on_another_replica`). A column
-/// under a unique index never draws both an integer and a real equal to it.
+/// second waits for ever. Install refuses an identity over a column that can hold both; a
+/// column under any other unique index never draws both an integer and a real equal to it.
 pub const NUMERICALLY_EQUAL_UNIQUE_VALUES: bool = false;
 
 /// Unique constraints outside an identity and partial unique indexes clash across replicas, and
@@ -691,8 +701,23 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
             c.without_rowid = false;
         }
         let key = c.key_fields();
+        let identifying: BTreeSet<usize> = c
+            .identities
+            .iter()
+            .flat_map(|id| id.fields.iter().map(|x| x % len))
+            .collect();
         for (j, f) in c.fields.iter_mut().enumerate() {
             f.affinity = f.affinity.fit(c.strict);
+            if identifying.contains(&j) {
+                f.max = false;
+                if !identity_affinity_allowed(f.affinity, c.strict) {
+                    f.affinity = if f.reference.is_some() {
+                        Affinity::Integer
+                    } else {
+                        Affinity::Text
+                    };
+                }
+            }
             let in_key = key.contains(&j);
             // An owning edge points to an earlier collection, so ownership never goes round.
             if let Some((t, owned)) = f.reference {
@@ -1476,6 +1501,9 @@ pub fn refusal(spec: &Spec) -> Option<Refusal> {
             if id.fields.iter().any(|&j| j >= c.fields.len()) {
                 return registry(format!("an identity of {} names nothing", c.name));
             }
+            if id.fields.iter().any(|&j| c.fields[j].max) {
+                return registry(format!("an identity of {} merges by greatest", c.name));
+            }
         }
     }
     let target = |t: usize| cs.get(t);
@@ -1528,6 +1556,14 @@ pub fn refusal(spec: &Spec) -> Option<Refusal> {
         }
         if c.fields.iter().any(|f| !f.in_table) {
             return install(format!("a column of {} is missing", c.table));
+        }
+        if let Some(f) = c
+            .identities
+            .iter()
+            .flat_map(|id| id.fields.iter().map(|&j| &c.fields[j]))
+            .find(|f| !identity_affinity_allowed(f.affinity, c.strict))
+        {
+            return install(format!("identity {}.{} has no affinity", c.table, f.name));
         }
         if let KeySpec::Natural(key) = &c.key {
             let rowid = key.len() == 1

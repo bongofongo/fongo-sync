@@ -14,7 +14,7 @@ use fongo_sync_core::eval::{Evaluator, Origin};
 use fongo_sync_core::model::{Row, Schema};
 use fongo_sync_core::plan::{self, FieldEdit};
 use fongo_sync_core::source::{admit, well_formed};
-use fongo_sync_core::{ALIAS, Change, Clock, Gid, Hlc, Value, wins};
+use fongo_sync_core::{ALIAS, Change, Clock, Gid, Hlc, Strategy, Value, wins};
 use sqlx::{Connection, SqliteConnection};
 
 use crate::adopt;
@@ -465,6 +465,47 @@ fn declared_before(db: &Db, collection: &str) -> Result<(BTreeSet<String>, BTree
             .filter(|f| !files.contains(f)),
     );
     Ok((files, other))
+}
+
+/// Where `fongo_meta` keeps how each field of `collection` merged under the registries this
+/// build installed, apart from its shape: a build that knows the shape and not this reads the
+/// shape as it was, and leaves this as it found it.
+fn strategies_key(collection: &str) -> String {
+    format!("greatest:{collection}")
+}
+
+/// The fields of `collection` recorded as merging by greatest value, and those recorded as
+/// merging by clock. A field in neither was first declared by a build that records none.
+fn strategies(db: &Db, collection: &str) -> Result<[BTreeSet<String>; 2]> {
+    let mut out = [BTreeSet::new(), BTreeSet::new()];
+    if let Some(Value::Text(lines)) = meta_get(db, &strategies_key(collection))? {
+        for (names, into) in lines.split('\n').zip(&mut out) {
+            into.extend(
+                names
+                    .split(',')
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Records how each field of `c` merges, keeping what is recorded of fields it lacks.
+fn record_strategies(db: &Db, c: &Collection) -> Result<()> {
+    let [mut greatest, mut by_clock] = strategies(db, &c.name)?;
+    for f in &c.fields {
+        match f.strategy {
+            Strategy::Max => greatest.insert(f.name.clone()),
+            _ => by_clock.insert(f.name.clone()),
+        };
+    }
+    let list = |names: BTreeSet<String>| names.into_iter().collect::<Vec<_>>().join(",");
+    meta_set(
+        db,
+        &strategies_key(&c.name),
+        Value::Text(format!("{}\n{}", list(greatest), list(by_clock))),
+    )
 }
 
 /// What a registry this database was installed under declared of a collection beyond the names
@@ -1632,6 +1673,7 @@ impl Replica {
             if was_shape.as_ref() != Some(&shape) {
                 shape.record(db, &c.name)?;
             }
+            record_strategies(db, c)?;
             if meta_get(db, &adoption)?.is_none() {
                 fresh.insert(idx);
             }
@@ -1811,6 +1853,16 @@ impl Replica {
                         names_files,
                     });
                 }
+            }
+            let [greatest, by_clock] = strategies(db, &c.name)?;
+            if let Some(f) = c.fields.iter().find(|f| match f.strategy {
+                Strategy::Max => by_clock.contains(&f.name),
+                _ => greatest.contains(&f.name),
+            }) {
+                return Err(Error::Registry(format!(
+                    "`{}.{}` merged otherwise, by clock or by greatest value, under a registry this database was installed under; a replica that dropped the value that lost cannot give it back, so use a new field",
+                    c.name, f.name
+                )));
             }
             let Some(was) = Shape::recorded(db, &c.name)? else {
                 continue;
