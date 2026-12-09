@@ -1066,6 +1066,106 @@ async fn a_field_that_comes_to_merge_otherwise_is_refused() {
     }
 }
 
+/// A build that records no strategies installs a registry with a field this build has not seen;
+/// the field is then one whose strategy nothing recorded, and this build installs it either way.
+#[tokio::test]
+#[ignore = "known fault: a field first declared by a build that records no merge strategies is taken for one that merged by clock, and refused"]
+async fn a_field_an_earlier_build_declared_first_is_not_taken_for_one_that_changed() {
+    fn paged(seen: Option<Strategy>) -> Registry {
+        let mut books = Collection::minted("books", "books", "id")
+            .field("title")
+            .field_with("pages", Strategy::Max);
+        if let Some(seen) = seen {
+            books = books.field_with("seen", seen);
+        }
+        Registry::new(vec![books]).unwrap()
+    }
+    const SCHEMA: &[&str] =
+        &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER, seen INTEGER)"];
+    for seen in [Strategy::Max, Strategy::Lww] {
+        let world = World::new(62);
+        let mut peer = peers_in(&world, 1, SCHEMA, || paged(None)).await.remove(0);
+        peer.run("INSERT INTO books (title, pages) VALUES ('A', 3)")
+            .await;
+        peer.push(&mut Vec::new()).await;
+        let recorded = peer
+            .lines("SELECT value FROM fongo_meta WHERE key = 'greatest:books'")
+            .await;
+        Replica::new(paged(Some(seen)))
+            .install(&mut peer.conn)
+            .await
+            .unwrap();
+        // The earlier build's install records the field and leaves the strategies as they were.
+        sqlx::query("UPDATE fongo_meta SET value = ?1 WHERE key = 'greatest:books'")
+            .bind(&recorded[0])
+            .execute(&mut peer.conn)
+            .await
+            .unwrap();
+        Replica::new(paged(Some(seen)))
+            .install(&mut peer.conn)
+            .await
+            .unwrap();
+        // Once this build has installed it, its strategy is recorded.
+        let other = match seen {
+            Strategy::Max => Strategy::Lww,
+            _ => Strategy::Max,
+        };
+        let changed = Replica::new(paged(Some(other)))
+            .install(&mut peer.conn)
+            .await;
+        assert!(matches!(changed, Err(Error::Registry(_))), "{changed:?}");
+    }
+}
+
+/// The one number an `INTEGER` or `NUMERIC` column keeps both as an integer and as a real: a
+/// unique index holds the two equal and the kernel tells them apart, so each replica's row waits
+/// on the other's.
+#[tokio::test]
+async fn the_least_integer_and_its_real_in_an_identity_column_hold_each_other() {
+    for kind in ["INTEGER", "NUMERIC"] {
+        let schema = format!("CREATE TABLE t (id INTEGER PRIMARY KEY, k {kind} UNIQUE, v TEXT)");
+        fn keyed() -> Registry {
+            Registry::new(vec![
+                Collection::minted("t", "t", "id")
+                    .field("k")
+                    .field("v")
+                    .identity(&["k"]),
+            ])
+            .unwrap()
+        }
+        let world = World::new(63);
+        let replica = Replica::new(keyed());
+        let mut conns = Vec::new();
+        for (i, k) in ["-9223372036854775808", "-9223372036854775808.0"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut conn = world.connect(i as u64).await;
+            sqlx::query(&schema).execute(&mut conn).await.unwrap();
+            replica.install(&mut conn).await.unwrap();
+            sqlx::query(&format!("INSERT INTO t (k, v) VALUES ({k}, 'p{i}')"))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            conns.push(conn);
+        }
+        let mut sent = Vec::new();
+        for conn in &mut conns {
+            replica.collect(conn).await.unwrap();
+            sent.push(replica.outbox(conn, u32::MAX).await.unwrap().changes);
+        }
+        for (conn, from) in conns.iter_mut().zip([1, 0]) {
+            let applied = replica.apply(conn, &sent[from]).await.unwrap();
+            assert_eq!(applied.held.len(), 1, "{kind}: {applied:?}");
+            let rows: Vec<String> = sqlx::query_scalar("SELECT typeof(k) || ' ' || v FROM t")
+                .fetch_all(conn)
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{kind}: {rows:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_minted_key_column_that_is_not_an_integer_primary_key_is_refused_at_install() {
     refused(
