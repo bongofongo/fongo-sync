@@ -6,13 +6,14 @@
 mod support;
 
 use fongo_sync_sqlite::core::{Change, Value};
-use fongo_sync_sqlite::{Collection, Registry, Replica, Resume};
+use fongo_sync_sqlite::{Collected, Collection, Error, Refusal, Registry, Replica, Resume, Unsent};
 use sqlx::SqliteConnection;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
     "CREATE TABLE tags (tag NOT NULL PRIMARY KEY, n, note TEXT)",
+    "CREATE TABLE pins (id INTEGER PRIMARY KEY, note_id INTEGER REFERENCES notes(id), label TEXT)",
 ];
 
 const NOTES: &str = "SELECT body FROM notes ORDER BY 1";
@@ -26,6 +27,9 @@ fn registry() -> Registry {
             .field("tag")
             .field("n")
             .field("note"),
+        Collection::minted("pins", "pins", "id")
+            .reference("note_id", "notes")
+            .field("label"),
     ])
     .unwrap()
 }
@@ -166,7 +170,6 @@ impl Devices {
 }
 
 #[tokio::test]
-#[ignore = "known fault: text that is not UTF-8 is read lossily and sent altered"]
 async fn text_that_is_not_utf8_holds_its_row_and_no_other() {
     for how in HOWS {
         let case = format!("{how:?}");
@@ -193,7 +196,6 @@ async fn text_that_is_not_utf8_holds_its_row_and_no_other() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: a key of text that is not UTF-8 is read lossily, so its row is sent altered or lost"]
 async fn a_key_that_is_not_utf8_holds_its_row_and_no_other() {
     let cases: [(&str, &str, &[&str]); 3] = [
         (
@@ -242,7 +244,6 @@ async fn a_key_that_is_not_utf8_holds_its_row_and_no_other() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: a row whose key holds a real of more than 15 digits is never sent, and its mark is cleared"]
 async fn a_key_the_key_recorded_does_not_find_holds_its_row_however_it_came() {
     let third = "real 0.333333333333333";
     let cases: [(&str, &[&str], Vec<String>); 5] = [
@@ -316,7 +317,6 @@ const MEND: &str = "UPDATE notes SET body = 'one' WHERE id = 1;
 const MENDED: &[&str] = &["text a 1 x", "text b 2 y", "text m 3 z"];
 
 #[tokio::test]
-#[ignore = "known fault: an install sends rows it finds holding text that is not UTF-8 altered, and never sends one whose key holds a real of more than 15 digits"]
 async fn rows_an_install_finds_that_cannot_be_sent_are_held() {
     for steps in [false, true] {
         for how in HOWS {
@@ -334,7 +334,6 @@ async fn rows_an_install_finds_that_cannot_be_sent_are_held() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: a resume sends rows written meanwhile that hold text that is not UTF-8 altered"]
 async fn rows_a_resume_finds_that_cannot_be_sent_are_held() {
     for send in [Resume::Send, Resume::Baseline] {
         let case = format!("{send:?}");
@@ -373,4 +372,155 @@ async fn rows_a_resume_finds_that_cannot_be_sent_are_held() {
         assert_eq!(d.lines(1, TAGS).await, tags, "{case}");
         assert_eq!(d.marks(0).await, 0, "{case}");
     }
+}
+
+/// What a report lists as held, by collection, key and reason.
+fn listed(rows: &[fongo_sync_sqlite::Unsendable]) -> Vec<(&str, &str, Unsent)> {
+    rows.iter()
+        .map(|u| (u.collection.as_str(), u.key.as_str(), u.why))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_collect_reports_the_rows_it_holds() {
+    let held = [
+        ("notes", "[1]", Unsent::NotUtf8),
+        ("tags", "[\"\u{fffd}A\"]", Unsent::KeyNotUtf8),
+        ("tags", "[0.333333333333333]", Unsent::InexactKey),
+    ];
+    for steps in [false, true] {
+        let mut d = Devices::new(86, How::Collect, FOUND, steps).await;
+        let (replica, conn) = (d.replica.clone(), &mut d.conns[0]);
+        for _ in 0..2 {
+            let collected: Collected = replica.collect_reported(conn).await.unwrap();
+            assert_eq!(listed(&collected.unsendable), held);
+            let stepped = replica.collect_step(conn, 1).await.unwrap();
+            assert_eq!(listed(&stepped.unsendable), held);
+            assert!(!stepped.more);
+            let applied = replica.apply(conn, &[]).await.unwrap();
+            assert_eq!(listed(&applied.unsendable), held);
+            let installed = replica.install_reported(conn).await.unwrap();
+            assert_eq!(listed(&installed.unsendable), held);
+        }
+        sqlx::query("INSERT INTO notes (id, body) VALUES (5, 'five')")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let declared = replica.declare_same(conn, "notes", "[5]", "[1]").await;
+        assert!(
+            matches!(&declared, Err(Error::Refused(Refusal::Unsendable { key })) if key == "[1]"),
+            "{declared:?}"
+        );
+        d.run(0, MEND).await;
+        let collected = d.replica.collect_reported(&mut d.conns[0]).await.unwrap();
+        assert!(collected.unsendable.is_empty(), "{collected:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_row_naming_a_new_row_that_is_held_waits_with_it() {
+    for how in HOWS {
+        let case = format!("{how:?}");
+        let mut d = Devices::new(87, how, &[], false).await;
+        d.run(
+            0,
+            "INSERT INTO notes (id, body) VALUES (1, CAST(x'ff41' AS TEXT)), (2, 'two');
+             INSERT INTO pins (note_id, label) VALUES (1, 'held'), (2, 'sent')",
+        )
+        .await;
+        assert_eq!(d.send(0).await, ["sent", "two"], "{case}");
+        d.receive(1).await;
+        let pins =
+            "SELECT p.label || ' ' || n.body FROM pins AS p JOIN notes AS n ON n.id = p.note_id
+                    ORDER BY 1";
+        assert_eq!(d.lines(1, pins).await, ["sent two"], "{case}");
+        d.run(0, "UPDATE notes SET body = 'one' WHERE id = 1").await;
+        d.ends(pins, &["held one", "sent two"], &case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_change_from_elsewhere_to_a_held_row_is_applied_around_the_write_held() {
+    let cases: [(&str, &[&str]); 2] = [
+        ("UPDATE notes SET body = 'theirs'", &["mine"]),
+        ("DELETE FROM notes", &[]),
+    ];
+    for how in HOWS {
+        for (theirs, end) in cases {
+            let case = format!("{how:?}: {theirs}");
+            let mut d = Devices::new(88, how, &[], false).await;
+            d.run(0, "INSERT INTO notes (id, body) VALUES (1, 'one')")
+                .await;
+            d.send(0).await;
+            d.receive(1).await;
+            d.run(0, "UPDATE notes SET body = CAST(x'ff41' AS TEXT)")
+                .await;
+            d.send(0).await;
+            d.run(1, theirs).await;
+            d.send(1).await;
+            for _ in 0..2 {
+                d.receive(0).await;
+                let hex = "SELECT hex(body) FROM notes";
+                assert_eq!(d.lines(0, hex).await, ["FF41"], "{case}");
+            }
+            d.run(0, "UPDATE notes SET body = 'mine'").await;
+            d.settle().await;
+            let shown = d.lines(0, NOTES).await;
+            assert_eq!(d.lines(1, NOTES).await, shown, "{case}");
+            assert_eq!(d.marks(0).await, 0, "{case}");
+            if !end.is_empty() {
+                assert_eq!(shown, end, "{case}");
+            }
+        }
+    }
+}
+
+/// A registry that declares a field over a column already holding text that is not UTF-8 holds
+/// the row, and sends what the column holds once it is rewritten.
+#[tokio::test]
+async fn a_field_declared_over_text_that_is_not_utf8_holds_its_row() {
+    fn narrow() -> Registry {
+        Registry::new(vec![
+            Collection::natural("tags", "tags", &["tag"])
+                .field("tag")
+                .field("n"),
+        ])
+        .unwrap()
+    }
+    let world = World::new(89);
+    let mut conns = Vec::new();
+    for i in 0..2 {
+        let mut conn = world.connect(i).await;
+        for sql in SCHEMA {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        Replica::new(narrow()).install(&mut conn).await.unwrap();
+        conns.push(conn);
+    }
+    let mut d = Devices {
+        replica: Replica::new(narrow()),
+        conns,
+        hub: Vec::new(),
+        cursors: vec![0, 0],
+        how: How::Collect,
+    };
+    d.run(
+        0,
+        "INSERT INTO tags VALUES ('a', 1, CAST(x'ff41' AS TEXT)), ('b', 2, 'y')",
+    )
+    .await;
+    d.send(0).await;
+    d.receive(1).await;
+    d.replica = Replica::new(registry());
+    for conn in &mut d.conns {
+        d.replica.install(conn).await.unwrap();
+    }
+    let collected = d.replica.collect_reported(&mut d.conns[0]).await.unwrap();
+    assert_eq!(
+        listed(&collected.unsendable),
+        [("tags", "[\"a\"]", Unsent::NotUtf8)]
+    );
+    assert_eq!(d.send(0).await, ["y"]);
+    d.run(0, "UPDATE tags SET note = 'x' WHERE tag = 'a'").await;
+    d.ends(TAGS, &["text a 1 x", "text b 2 y"], "upgrade").await;
 }

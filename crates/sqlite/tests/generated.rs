@@ -871,10 +871,10 @@ async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
 
 /// Reals as natural keys: each row is found by its own key, and another replica shows the same
 /// rows. A trigger records a natural key as SQLite's JSON text of it, which keeps 15 significant
-/// digits, so `0.1 + 0.2` and `1.0 / 3` are recorded as keys that name no row, and nothing of
-/// those rows is ever sent.
+/// digits, so `0.1 + 0.2` and `1.0 / 3` are recorded as keys that name no row, and those rows
+/// are held back and reported until they are rewritten.
 #[tokio::test]
-#[ignore = "known fault: a real natural key that 15 significant digits do not hold is never collected"]
+#[ignore = "open decision: a real natural key that 15 significant digits do not hold is held and reported, not sent; recording every digit would change the keys recorded"]
 async fn real_natural_keys_read_back_as_themselves() {
     let schema = ["CREATE TABLE t (k REAL NOT NULL PRIMARY KEY, v TEXT)"];
     let registry = || {

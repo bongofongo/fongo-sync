@@ -3,7 +3,8 @@
 //! inside the operation's transaction. Prepared statements are kept for the length of one
 //! operation.
 
-use std::cell::RefCell;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::ptr::{self, NonNull};
@@ -19,6 +20,8 @@ pub(crate) struct Db {
     /// The first failure of a read made where no error can be returned (an answer to the
     /// evaluator); every later step of the operation fails with it.
     failed: RefCell<Option<Error>>,
+    /// How many texts read so far were not UTF-8, and so were read altered.
+    altered: Cell<u64>,
 }
 
 impl Db {
@@ -29,6 +32,7 @@ impl Db {
             raw,
             statements: RefCell::new(HashMap::new()),
             failed: RefCell::new(None),
+            altered: Cell::new(0),
         }
     }
 
@@ -114,7 +118,7 @@ impl Db {
         Ok(())
     }
 
-    fn column(stmt: *mut ffi::sqlite3_stmt, i: c_int) -> Value {
+    fn column(&self, stmt: *mut ffi::sqlite3_stmt, i: c_int) -> Value {
         // SAFETY: `stmt` has a row, and `i` is one of its columns; text and blob pointers are
         // read before the statement moves on.
         unsafe {
@@ -128,7 +132,11 @@ impl Db {
                         Value::Text(String::new())
                     } else {
                         let bytes = std::slice::from_raw_parts(text, len);
-                        Value::Text(String::from_utf8_lossy(bytes).into_owned())
+                        let text = String::from_utf8_lossy(bytes);
+                        if matches!(text, Cow::Owned(_)) {
+                            self.altered.set(self.altered.get() + 1);
+                        }
+                        Value::Text(text.into_owned())
                     }
                 }
                 ffi::SQLITE_BLOB => {
@@ -159,7 +167,7 @@ impl Db {
                 match unsafe { ffi::sqlite3_step(s) } {
                     ffi::SQLITE_ROW => {
                         values.clear();
-                        values.extend((0..width).map(|i| Db::column(s, i)));
+                        values.extend((0..width).map(|i| self.column(s, i)));
                         row(&values);
                     }
                     ffi::SQLITE_DONE => return Ok(()),
@@ -180,6 +188,27 @@ impl Db {
         let mut out = Vec::new();
         self.run(sql, params, |row| out.push(row.to_vec()))?;
         Ok(out)
+    }
+
+    /// The rows `sql` returns, each with whether a text of it was read altered, not being UTF-8.
+    pub(crate) fn query_noting(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Vec<(Vec<Value>, bool)>> {
+        let mut out = Vec::new();
+        let mut before = self.altered.get();
+        self.run(sql, params, |row| {
+            let now = self.altered.get();
+            out.push((row.to_vec(), now != before));
+            before = now;
+        })?;
+        Ok(out)
+    }
+
+    /// How many texts read so far were not UTF-8: a read between two equal counts altered none.
+    pub(crate) fn altered(&self) -> u64 {
+        self.altered.get()
     }
 
     /// How many rows `sql` changed.
@@ -368,6 +397,13 @@ pub(crate) fn loaded(value: &Value, kind: &Value) -> Result<Value> {
             .map(|b| Value::Real(f64::from_bits(u64::from_be_bytes(b))))
             .map_err(|_| Error::Corrupt("a real is not 8 bytes".into())),
         _ => Err(Error::Corrupt(format!("a stored value of kind {kind:?}"))),
+    }
+}
+
+pub(crate) fn as_blob(value: &Value) -> Result<&[u8]> {
+    match value {
+        Value::Blob(bytes) => Ok(bytes),
+        _ => Err(Error::Corrupt("expected a blob".into())),
     }
 }
 

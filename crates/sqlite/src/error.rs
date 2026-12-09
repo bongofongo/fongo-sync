@@ -102,6 +102,11 @@ pub enum Refusal {
     /// leave that write with nowhere to go. The application shortens the value first.
     #[error("the row {key} has a write too large to send")]
     TooLarge { key: String },
+    /// The row is held back because it cannot be sent as it is written ([`crate::Unsendable`]):
+    /// declaring it would leave that write with nowhere to go. The application rewrites the
+    /// value first.
+    #[error("the row {key} cannot be sent as it is written")]
+    Unsendable { key: String },
     /// The row stands for nothing shown: it could not be collected, or its entity is not live.
     #[error("the row {key} stands for no record shown")]
     NotShown { key: String },

@@ -114,8 +114,20 @@ application that uses `REPLACE`, or an insert or update `OR REPLACE`, on a synce
 unique index must write with `PRAGMA recursive_triggers` on: with it off SQLite runs no trigger
 for a row such a statement removes because another row takes its value, so the removal is never
 collected and the row stays on the other devices. With it on the removal is sent as a delete. A natural
-key holds integers and text: a real is recorded to 15 significant digits,
-so a row whose key needs more is not sent. A row of a natural collection whose key changes is
+key holds integers and text: a real is recorded to 15 significant digits, and a blob written to
+a natural key column fails the statement that writes it, with SQLite's `JSON cannot hold BLOB
+values`, as the key the capture triggers record is JSON. A change carries text as UTF-8. A row
+that holds text that is not UTF-8, in a field or in its natural key, or whose natural key holds
+a real that needs more than the 15 digits, cannot be sent as written and is not sent altered:
+every collect holds it back whole and reports it (`Collected::unsendable`,
+`Applied::unsendable`, and `SyncReport::applied.unsendable` from the client), as it holds a row
+too large to send, and sends and receives everything else. The row stays marked and is sent by
+the first collect after the application has rewritten the value; one the application removes
+is forgotten. Rows an install or a resume finds, and rows over which a registry newly declares a
+field, are held the same way. A row whose key moved to one that cannot be sent is removed at the old key, as any
+row whose key changes is, and held at the new one. A database an earlier build collected may
+already have sent such text altered; this build sends the row again only when it is next
+written. A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last
 collected at by the next collect, by whatever way and edited or not, is the record it was, and
 only its edits are sent. One that reaches a key another row was collected at is sent as a new

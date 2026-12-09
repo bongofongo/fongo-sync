@@ -97,7 +97,20 @@ impl Replica {
         order.sort_by(|a, b| self.collection(*a).name.cmp(&self.collection(*b).name));
         let mut found: Vec<(usize, String, fongo_sync_core::model::Row)> = Vec::new();
         for idx in order {
-            let mut rows = every_row(db, self.collection(idx))?;
+            let scanned = every_row(db, self.collection(idx))?;
+            // A row that cannot be sent as written is left marked, as a whole install leaves
+            // every row, for a collect to hold.
+            for raw in scanned.unsendable {
+                db.exec(
+                    "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
+                     VALUES (?1, CAST(?2 AS TEXT), 0, 0)",
+                    &[
+                        Value::Text(self.collection(idx).name.clone()),
+                        Value::Blob(raw),
+                    ],
+                )?;
+            }
+            let mut rows = scanned.rows;
             rows.sort_by(|a, b| a.0.cmp(&b.0));
             found.extend(rows.into_iter().map(|(key, row)| (idx, key, row)));
         }

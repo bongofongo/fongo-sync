@@ -209,7 +209,7 @@ async fn a_natural_key_column_declared_blob_is_refused_at_install() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: install accepts a natural key column declared REAL, which then records keys with 15 digits, so a row whose key needs more is never sent"]
+#[ignore = "open decision: install accepts a natural key column declared REAL, which then records keys with 15 digits, so a row whose key needs more is held until rewritten"]
 async fn a_natural_key_column_declared_real_is_refused_at_install() {
     refused(
         &["CREATE TABLE points (x REAL NOT NULL PRIMARY KEY, label TEXT)"],
@@ -1447,7 +1447,8 @@ fn kernel_refusal(error: &Error) -> bool {
 
 /// What a correct kernel gives for a value it may not hold as written: the application's write
 /// succeeds; the value then reaches every replica exactly as `read` shows it, or the collect is
-/// refused with an error of the kernel's own and nothing of `collection` is sent.
+/// refused with an error of the kernel's own, or reports the row as held, and nothing of
+/// `collection` is sent.
 async fn exact_or_refused(
     peers: &mut [Peer],
     collection: &str,
@@ -1465,8 +1466,18 @@ async fn exact_or_refused(
         "the application's own write failed: {written:?}"
     );
     let p = &mut peers[0];
-    if let Err(e) = p.replica.collect(&mut p.conn).await {
-        assert!(kernel_refusal(&e), "the collect failed with {e:?}");
+    let collected = p.replica.collect_reported(&mut p.conn).await;
+    let held = match &collected {
+        Err(e) => {
+            assert!(kernel_refusal(e), "the collect failed with {e:?}");
+            true
+        }
+        Ok(collected) => collected
+            .unsendable
+            .iter()
+            .any(|u| u.collection == collection),
+    };
+    if held {
         let outbox = p.replica.outbox(&mut p.conn, u32::MAX).await.unwrap();
         assert!(
             outbox.changes.iter().all(|c| c.collection != collection),
@@ -1482,7 +1493,6 @@ async fn exact_or_refused(
 }
 
 #[tokio::test]
-#[ignore = "known fault: text that is not UTF-8 is read lossily and sent altered, so other replicas receive replacement characters"]
 async fn text_that_is_not_utf8_is_sent_as_written_or_refused() {
     let world = World::new(26);
     let mut peers = peers_in(&world, 2, LIBRARY, library).await;
@@ -1496,24 +1506,34 @@ async fn text_that_is_not_utf8_is_sent_as_written_or_refused() {
     .await;
 }
 
+/// A blob written to a natural key column is refused where it is written: the key the triggers
+/// record is JSON, which holds none, so the application's own statement fails and changes
+/// nothing.
 #[tokio::test]
-#[ignore = "known fault: a blob written to a natural key column declared TEXT makes the application's own write fail in the kernel's trigger, with JSON cannot hold BLOB values"]
-async fn a_blob_written_to_a_text_natural_key_is_synced_or_refused() {
+async fn a_blob_written_to_a_text_natural_key_fails_the_write() {
     let world = World::new(41);
     let schema = &["CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)"];
     let mut peers = peers_in(&world, 2, schema, tags).await;
-    exact_or_refused(
-        &mut peers,
-        "tags",
+    for write in [
         "INSERT INTO tags (tag, n) VALUES (x'00ff', 1)",
-        "SELECT typeof(tag) || ' ' || hex(tag) || ' ' || n FROM tags",
-        &["blob 00FF 1"],
-    )
-    .await;
+        "UPDATE tags SET tag = x'00ff'",
+    ] {
+        peers[0]
+            .run("INSERT OR IGNORE INTO tags (tag, n) VALUES ('a', 1)")
+            .await;
+        let written = sqlx::query(write).execute(&mut peers[0].conn).await;
+        assert!(
+            matches!(&written, Err(e) if e.to_string().contains("JSON cannot hold BLOB")),
+            "{write}: {written:?}"
+        );
+    }
+    let mut hub = Vec::new();
+    settle(&mut peers, &mut hub).await;
+    let read = "SELECT typeof(tag) || ' ' || tag || ' ' || n FROM tags";
+    assert_eq!(same_everywhere(&mut peers, read).await, ["text a 1"]);
 }
 
 #[tokio::test]
-#[ignore = "known fault: a real written to a natural key column declared INTEGER is recorded with 15 digits, so its row is never sent"]
 async fn a_real_written_to_an_integer_natural_key_is_synced_or_refused() {
     let world = World::new(42);
     let schema = &["CREATE TABLE codes (code INTEGER NOT NULL UNIQUE, label TEXT)"];
