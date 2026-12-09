@@ -1,6 +1,7 @@
-//! An apply, a collect, a suspend or a resume ended at any statement leaves the database as it
-//! was, and doing it again gives what it would have given had it never been interrupted. Each run is made from one seed,
-//! so the run interrupted at the `n`th statement starts from the same state as every other.
+//! An apply, a collect, an install, a suspend or a resume ended at any statement leaves the
+//! database as it was, and doing it again gives what it would have given had it never been
+//! interrupted. Each run is made from one seed, so the run interrupted at the `n`th statement
+//! starts from the same state as every other.
 
 mod support;
 
@@ -38,6 +39,14 @@ fn registry() -> Registry {
     .unwrap()
 }
 
+/// [`registry`] and, for columns and a table added since, a field and a collection.
+fn upgraded() -> Registry {
+    let mut collections = registry().collections().to_vec();
+    collections[0] = collections[0].clone().field("pages");
+    collections.push(Collection::minted("shelves", "shelves", "id").field("name"));
+    Registry::new(collections).unwrap()
+}
+
 async fn run(conn: &mut SqliteConnection, sql: &str) {
     sqlx::query(sql).execute(conn).await.unwrap();
 }
@@ -67,7 +76,13 @@ async fn dump(conn: &mut SqliteConnection) -> Vec<String> {
 /// The application's rows.
 async fn shown(conn: &mut SqliteConnection) -> Vec<String> {
     let mut out = Vec::new();
-    for t in ["books", "notes", "tags"] {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('books', 'notes', 'tags', 'shelves')",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    for t in tables {
         for row in support::rows(conn, &format!("SELECT * FROM {t}"), &[]).await {
             out.push(format!("{t} {row:?}"));
         }
@@ -249,6 +264,11 @@ enum Steps {
     First,
     /// A resume, which collects whole.
     Resume,
+    /// A resume that takes what changed while capture was off as this replica's baseline.
+    ResumeBaseline,
+    /// An install over [`setting`] of a registry that declares a field and a collection the
+    /// tables gained since, which collects whole.
+    Upgrade,
     /// A suspend while a first install in steps has records waiting, which it adopts first.
     Suspend,
     /// A suspend after a table was renamed away and written, whose marks it sets aside.
@@ -266,7 +286,19 @@ async fn begin(op: Steps) -> (SqliteConnection, Replica) {
             (conn, replica)
         }
         Steps::First => found(&world, false).await,
-        Steps::Resume => found(&world, true).await,
+        Steps::Resume | Steps::ResumeBaseline => found(&world, true).await,
+        Steps::Upgrade => {
+            let (mut conn, _, _) = setting(&world).await;
+            for sql in [
+                "ALTER TABLE books ADD COLUMN pages INTEGER",
+                "UPDATE books SET pages = 800 WHERE title = 'Middlemarch'",
+                "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+                "INSERT INTO shelves (name) VALUES ('novels'), ('essays')",
+            ] {
+                run(&mut conn, sql).await;
+            }
+            (conn, Replica::new(upgraded()))
+        }
         Steps::Suspend => {
             let (mut conn, replica) = found(&world, false).await;
             assert!(replica.install_step(&mut conn, 1).await.unwrap().more);
@@ -303,7 +335,14 @@ async fn away(world: &World) -> (SqliteConnection, Replica) {
 /// The `i`th call of `op`, and whether more follow it.
 async fn call(op: Steps, i: usize, replica: &Replica, conn: &mut SqliteConnection) -> Option<bool> {
     let done = match (op, i) {
-        (Steps::Install | Steps::First, 0) => replica.install_step(conn, 1).await,
+        (Steps::Install | Steps::First | Steps::Upgrade, 0) => replica.install_step(conn, 1).await,
+        (Steps::ResumeBaseline, _) => {
+            return replica
+                .resume(conn, fongo_sync_sqlite::Resume::Baseline)
+                .await
+                .ok()
+                .map(|()| false);
+        }
         (Steps::Resume, _) => {
             return replica
                 .resume(conn, fongo_sync_sqlite::Resume::Send)
@@ -447,6 +486,8 @@ async fn every_statement_of_every_step(op: Steps) -> u64 {
             || matches!(
                 op,
                 Steps::Resume
+                    | Steps::ResumeBaseline
+                    | Steps::Upgrade
                     | Steps::First
                     | Steps::Suspend
                     | Steps::SuspendAway
@@ -471,6 +512,16 @@ async fn a_step_of_installing_stopped_at_any_statement_changes_nothing_and_the_s
 #[tokio::test]
 async fn a_resume_stopped_at_any_statement_changes_nothing_and_completes_when_run_again() {
     every_statement_of_every_step(Steps::Resume).await;
+}
+
+#[tokio::test]
+async fn a_resume_taking_a_baseline_stopped_at_any_statement_changes_nothing_and_completes() {
+    every_statement_of_every_step(Steps::ResumeBaseline).await;
+}
+
+#[tokio::test]
+async fn a_step_of_installing_a_changed_registry_stopped_at_any_statement_changes_nothing() {
+    every_statement_of_every_step(Steps::Upgrade).await;
 }
 
 #[tokio::test]
