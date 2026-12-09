@@ -14,7 +14,7 @@ use fongo_sync_core::eval::{Evaluator, Origin};
 use fongo_sync_core::model::{Row, Schema};
 use fongo_sync_core::plan::{self, FieldEdit};
 use fongo_sync_core::source::{admit, well_formed};
-use fongo_sync_core::{ALIAS, Change, Clock, Gid, Hlc, Value, wins};
+use fongo_sync_core::{ALIAS, Change, Clock, Gid, Hlc, Strategy, Value, wins};
 use sqlx::{Connection, SqliteConnection};
 
 use crate::adopt;
@@ -465,6 +465,23 @@ fn declared_before(db: &Db, collection: &str) -> Result<(BTreeSet<String>, BTree
             .filter(|f| !files.contains(f)),
     );
     Ok((files, other))
+}
+
+/// Where `fongo_meta` keeps the names of the fields of `collection` that merged by greatest
+/// value under the registry last installed, apart from its shape: a build that knows the shape
+/// and not this reads the shape as it was.
+fn greatest_key(collection: &str) -> String {
+    format!("greatest:{collection}")
+}
+
+fn greatest(c: &Collection) -> String {
+    let names: Vec<&str> = c
+        .fields
+        .iter()
+        .filter(|f| f.strategy == Strategy::Max)
+        .map(|f| f.name.as_str())
+        .collect();
+    names.join(",")
 }
 
 /// What a registry this database was installed under declared of a collection beyond the names
@@ -1632,6 +1649,7 @@ impl Replica {
             if was_shape.as_ref() != Some(&shape) {
                 shape.record(db, &c.name)?;
             }
+            meta_set(db, &greatest_key(&c.name), Value::Text(greatest(c)))?;
             if meta_get(db, &adoption)?.is_none() {
                 fresh.insert(idx);
             }
@@ -1810,6 +1828,18 @@ impl Replica {
                         field: f.name.clone(),
                         names_files,
                     });
+                }
+            }
+            if let Some(Value::Text(was)) = meta_get(db, &greatest_key(&c.name))? {
+                let was: BTreeSet<&str> = was.split(',').collect();
+                if let Some(f) = c.fields.iter().find(|f| {
+                    (files.contains(&f.name) || other.contains(&f.name))
+                        && was.contains(f.name.as_str()) != (f.strategy == Strategy::Max)
+                }) {
+                    return Err(Error::Registry(format!(
+                        "`{}.{}` merged otherwise, by clock or by greatest value, under a registry this database was installed under; a replica that dropped the value that lost cannot give it back, so use a new field",
+                        c.name, f.name
+                    )));
                 }
             }
             let Some(was) = Shape::recorded(db, &c.name)? else {

@@ -42,8 +42,11 @@ A row is dated by its last write, with every value it holds: a row written, then
 the first again, comes after the other. The promise does not reach further. Writes on different
 devices are ordered by their clocks, as every change is. Rows found in a table when its
 collection is first installed are adopted as the oldest writes there are, in no order of
-writing. Writes made while capture is suspended are dated after every write captured before
-the suspend, in no known order among themselves; a row captured before the suspend keeps its
+writing. Clocks are meant to read between 1 millisecond after the epoch and one short of the
+last of the 2^48 a clock holds: a making dated at exactly 0 reads as such an adopted row
+(`Made::Adopted`), and a write dated in the last millisecond cannot be followed, so a deletion
+made after it elsewhere loses to it. Writes made while capture is suspended are dated after
+every write captured before the suspend, in no known order among themselves; a row captured before the suspend keeps its
 place, even if it was written again while suspended. A row that cannot be collected yet, such as
 one naming a row that has no entity yet, waits, and is dated when it is collected at last, so it
 can come after rows written later.
@@ -81,9 +84,10 @@ identity become one; an install in steps does so within its steps. A database th
 shape does not say which identities it knew, so the install that first records one reconciles
 every collection that declares any, once. The reads `outbox`, `gid_of`, `inspect` and
 `suspended` check neither the fields nor the shape recorded: they answer under any registry.
-Changing how a field merges, by clock or by greatest value, is not
-refused and is not supported: a replica that already dropped the losing value differs from one
-that replays the changes.
+The database also records which fields merge by greatest value, from the first install by a
+build that does, and the same operations refuse, with `Error::Registry`, a registry under which
+a field declared before merges the other way: a replica that already dropped the value that
+lost differs from one that replays the changes, so such a change takes a new field.
 
 Each collection in the registry is a table with a key: minted (a local integer id the kernel maps
 to a global one) or natural (key fields every replica derives the same id from). Its fields are
@@ -94,9 +98,11 @@ cannot carry: a table that is not one of the main database, that a temporary tab
 the same name hides, or that two collections name; a
 minted key that is not the table's `INTEGER PRIMARY KEY`; a natural key that neither the rowid
 nor a unique index over some of its columns holds unique (a partial index does not count), or
-that has a column declared `BLOB`; a key or identity column whose collation is not `BINARY`; a
-local dependent naming a table or column that does not exist; and a local default whose SQL does
-not prepare. The triggers an install lays capture a key changed through any name of the rowid
+that has a column declared `BLOB`; a key or identity column whose collation is not `BINARY`; an
+identity column declared with no type, as a blob, or as `ANY` in a `STRICT` table, which keeps
+`1` and `1.0` as two values where a unique index holds them one; a local dependent naming a
+table or column that does not exist; and a local default whose SQL does not prepare. The
+triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again. A natural
 key holds integers and text: a real is recorded to 15 significant digits,
@@ -118,6 +124,9 @@ declare:
 - identities, such as an ISBN column. When two replicas create the same thing independently,
   the two entities become one on every replica: the kernel records that their ids are aliases,
   keeps one row, points every reference at it, and merges the live members' fields by clock.
+  An identity's own fields merge by clock: a registry with one that merges by greatest value is
+  refused when it is made, since a value a row gave up would come back as its record's greatest
+  and join the row to whichever row took the value next.
 - fields that change together, which merge as one write.
 - fields that report conflicts, so an application can combine concurrent edits to text. Through
   `fongo-sync-client`, of two concurrent edits only the device whose envelope lands later in the
@@ -196,7 +205,9 @@ the delete. What it promises:
 - Each field shows the latest write to it on either record: the greater of two values for a field
   merged by greatest value, and the latest write to a set of fields that change together, whole.
   To show what its user chose, the application writes those values afterwards, as edits. A field
-  merged by greatest value cannot be lowered so.
+  merged by greatest value cannot be lowered so, which makes it unfit for a column under a
+  unique constraint: a row that moves aside for another by writing a lesser value gets its
+  greatest back, and waits.
 - Two children that the application's own unique index allows once per parent, one under each
   record, cannot both follow the row kept. The one under the row a replica removes waits there,
   with that row, reported in `held` on every replica, until the application settles it as it

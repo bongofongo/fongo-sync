@@ -333,6 +333,30 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
                 }
             }
         }
+        // A column of no affinity keeps 1 and 1.0 as they were written, which the model tells
+        // apart and a unique index does not: the second of two such rows could never be written.
+        let strict = !c.identity.is_empty()
+            && !db
+                .query(
+                    "SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND name = ?1 AND strict",
+                    &[Value::Text(table.clone())],
+                )?
+                .is_empty();
+        for column in c.identity.iter().flatten() {
+            let kind = declared(column).map(|i| i.declared.to_uppercase());
+            let kind = kind.as_deref().unwrap_or_default();
+            let typed = ["INT", "CHAR", "CLOB", "TEXT"];
+            let bare = if strict {
+                kind == "ANY"
+            } else {
+                kind.is_empty() || kind.contains("BLOB")
+            };
+            if bare && !typed.iter().any(|t| kind.contains(t)) {
+                return bad(format!(
+                    "identity column `{table}.{column}` is declared with no type, as a blob or as ANY in a STRICT table; it holds numbers equal in value as different values, which an identity cannot tell from one"
+                ));
+            }
+        }
         let identities = c.identity.iter().flatten().map(String::as_str);
         let compared: BTreeSet<&str> = match &c.key {
             Key::Minted { .. } => identities.collect(),

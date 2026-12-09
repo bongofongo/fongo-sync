@@ -423,29 +423,6 @@ async fn rows_found_at_install_are_adopted_without_a_report_whole_or_in_steps() 
     }
 }
 
-#[tokio::test]
-async fn a_field_whose_strategy_changed_reports_nothing_when_its_own_writes_arrive_again() {
-    let world = World::new(43);
-    let mut hub = Vec::new();
-    let mut peers = two(&world, &mut hub).await;
-    // `pages` merges by clock here, so the later, smaller value wins.
-    for peer in peers.iter_mut() {
-        peer.upgrade(registry_with(Strategy::Lww)).await;
-    }
-    peers[0].run("UPDATE books SET pages = 50").await;
-    peers[0].push(&mut hub).await;
-    world.later(10);
-    peers[0].run("UPDATE books SET pages = 5").await;
-    peers[0].push(&mut hub).await;
-    // Under the greatest value the earlier write would win: applied again, it changes what is
-    // kept, though this database made it.
-    peers[0].checking = false;
-    peers[0].upgrade(registry()).await;
-    let applied = peers[0].apply(&hub).await;
-    assert_eq!(reported(&applied), []);
-    peers[0].checking = true;
-}
-
 fn settings_only() -> Registry {
     Registry::new(vec![
         Collection::natural("settings", "settings", &["key"])

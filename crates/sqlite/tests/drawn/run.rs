@@ -43,24 +43,6 @@ pub struct Node {
 /// a replica whose registry holds one collects and installs whole.
 pub const GREATEST_VALUE_REFERENCES_IN_STEPS: bool = false;
 
-/// A row that takes a greatest-value identity another row gave up joins that row's entity, whose
-/// greatest value outlasts the NULL written over it, even where an index enforces the identity.
-/// The old write check misjudges what that merge sends: a reference to the row written in the
-/// same step, sent to the entity the kernel keeps
-/// (`a_row_taking_a_greatest_value_identity_another_gave_up_joins_its_entity`), and the NULL
-/// member of a set written together, itself an identity, that a merge sends whole
-/// (`GEN_SEED=987654321`, one replica: the replica, the model and the ledger agree on it). So it
-/// is off where a collection has such an identity, and the ledger alone judges those writes.
-pub const GREATEST_VALUE_IDENTITIES: bool = false;
-
-fn greatest_identity(spec: &Spec) -> bool {
-    spec.collections.iter().any(|c| {
-        c.identities
-            .iter()
-            .any(|id| id.fields.iter().any(|&j| c.fields[j].max))
-    })
-}
-
 fn kernel<T>(what: &str, result: fongo_sync_sqlite::Result<T>) -> Result<T, String> {
     result.map_err(|e| format!("{what}: {e}"))
 }
@@ -78,7 +60,7 @@ impl Node {
             cursor: 0,
             left: ops::Left::new(),
             book: Book::new(0),
-            writes_check: !spec.focused && !(!GREATEST_VALUE_IDENTITIES && greatest_identity(spec)),
+            writes_check: !spec.focused,
             later: None,
             whole_only: !GREATEST_VALUE_REFERENCES_IN_STEPS
                 && spec

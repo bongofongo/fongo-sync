@@ -828,34 +828,6 @@ async fn a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_re
     support::peer::same_everywhere(&mut peers, "SELECT count(*) FROM t").await;
 }
 
-/// Found by `two_replicas_on_clocks_of_their_own_match_the_model` at `GEN_SEED=880055`,
-/// `GEN_CASES=2000`: an identity on a column without a declared type, enforced by a unique index.
-/// The model tells identities apart by `Value::total_cmp`, so `0` and `-0.0` (or `1` and `1.0`)
-/// are two entities; SQLite's index compares them as numbers and holds them equal, so the
-/// replica that takes the second can never write its row, and holds it back for good.
-#[tokio::test]
-#[ignore = "known fault: identity values a unique index holds equal but the model tells apart are held back for ever"]
-async fn identity_values_equal_as_numbers_arrive_on_another_replica() {
-    let schema = [
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, k)",
-        "CREATE UNIQUE INDEX tk ON t (k)",
-    ];
-    let registry = || {
-        fongo_sync_sqlite::Registry::new(vec![
-            fongo_sync_sqlite::Collection::minted("t", "t", "id")
-                .field("k")
-                .identity(&["k"]),
-        ])
-        .unwrap()
-    };
-    let mut peers = steady(2, &schema, registry).await;
-    peers[0].run("INSERT INTO t (k) VALUES (0)").await;
-    peers[1].run("INSERT INTO t (k) VALUES (-0.0)").await;
-    let mut hub = Vec::new();
-    support::peer::settle(&mut peers, &mut hub).await;
-    support::peer::same_everywhere(&mut peers, "SELECT count(*) FROM t").await;
-}
-
 /// Found by the intent ledger. A greatest-value reference
 /// names a row that is then deleted, which sets the reference to NULL, and made again at the
 /// same id. Collected in steps, the first step writes the old target's local id back into the
@@ -1126,47 +1098,6 @@ async fn a_merge_beside_a_unique_index_over_several_fields_waits() {
     assert_eq!(rows, ["0p2xs", "2asides"]);
 }
 
-/// One replica: an identity on a greatest-value field that a unique index enforces. A row gives
-/// its identity value up by writing NULL, which its entity's greatest value outlasts, and a row
-/// made again takes that value and joins the entity; a reference to it written in the same step
-/// follows the row the kernel keeps.
-#[tokio::test]
-async fn a_row_taking_a_greatest_value_identity_another_gave_up_joins_its_entity() {
-    let schema = [
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER UNIQUE)",
-        "CREATE TABLE r (id INTEGER PRIMARY KEY, t INTEGER REFERENCES t(id) ON DELETE SET NULL)",
-    ];
-    let registry = || {
-        fongo_sync_sqlite::Registry::new(vec![
-            fongo_sync_sqlite::Collection::minted("t", "t", "id")
-                .field_with("k", fongo_sync_sqlite::core::Strategy::Max)
-                .identity(&["k"]),
-            fongo_sync_sqlite::Collection::minted("r", "r", "id").reference("t", "t"),
-        ])
-        .unwrap()
-    };
-    let mut peers = steady(2, &schema, registry).await;
-    // The write check takes the reference to the row given up for one nothing sent.
-    peers[0].checking = false;
-    let mut hub = Vec::new();
-    peers[0].run("INSERT INTO t VALUES (2, 9), (3, NULL)").await;
-    peers[0].run("UPDATE t SET k = 1 WHERE id = 3").await;
-    peers[0].push(&mut hub).await;
-    peers[0].run("DELETE FROM t WHERE id = 2").await;
-    peers[0].run("INSERT INTO t VALUES (2, NULL)").await;
-    peers[0]
-        .run("UPDATE t SET k = NULL WHERE id = 3; UPDATE t SET k = 1 WHERE id = 2")
-        .await;
-    peers[0].run("INSERT INTO r VALUES (1, 2)").await;
-    support::peer::settle(&mut peers, &mut hub).await;
-    let rows = support::peer::same_everywhere(
-        &mut peers,
-        "SELECT 'k' || ifnull(t.k, 'null') FROM r JOIN t ON t.id = r.t",
-    )
-    .await;
-    assert_eq!(rows, ["k1"]);
-}
-
 fn plain_field(name: &str, reference: Option<(usize, bool)>) -> spec::FieldSpec {
     spec::FieldSpec {
         name: name.into(),
@@ -1378,44 +1309,6 @@ async fn a_write_on_a_clock_at_the_epoch_wins_over_an_older_one() {
     support::peer::settle(&mut peers, &mut hub).await;
     let rows = support::peer::same_everywhere(&mut peers, "SELECT v FROM t").await;
     assert_eq!(rows, ["b"]);
-}
-
-/// An identity on a greatest-value field that an index enforces, beside a set written together
-/// that holds another identity. A row gives the value up by writing NULL, which its entity's
-/// greatest value outlasts, and another row takes it and joins the entity: the group shows the
-/// joining row's set whole, NULL member included, on every replica.
-#[tokio::test]
-async fn a_row_joining_by_a_greatest_value_identity_sends_its_set_whole() {
-    let schema =
-        ["CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT UNIQUE, a INTEGER UNIQUE, b TEXT)"];
-    let registry = || {
-        fongo_sync_sqlite::Registry::new(vec![
-            fongo_sync_sqlite::Collection::minted("t", "t", "id")
-                .field_with("k", fongo_sync_sqlite::core::Strategy::Max)
-                .field("a")
-                .field("b")
-                .identity(&["k"])
-                .identity(&["a"])
-                .together(&["a", "b"]),
-        ])
-        .unwrap()
-    };
-    let mut peers = steady(2, &schema, registry).await;
-    let mut hub = Vec::new();
-    peers[0]
-        .run("INSERT INTO t VALUES (1, 'x', 1, 'p'), (2, NULL, NULL, 'q')")
-        .await;
-    peers[0].push(&mut hub).await;
-    peers[0]
-        .run("UPDATE t SET k = NULL WHERE id = 1; UPDATE t SET k = 'x' WHERE id = 2")
-        .await;
-    support::peer::settle(&mut peers, &mut hub).await;
-    let rows = support::peer::same_everywhere(
-        &mut peers,
-        "SELECT ifnull(k, 'null') || ':' || ifnull(a, 'null') || ':' || b FROM t",
-    )
-    .await;
-    assert_eq!(rows, ["x:null:q"]);
 }
 
 /// Two rows made one after the other that their identity makes one entity: the later-made row's

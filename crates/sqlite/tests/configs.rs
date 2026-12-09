@@ -978,15 +978,10 @@ async fn writes_before_the_epoch(start: i64, maker: Option<Made>) {
     }
 }
 
+/// As `Made::Adopted` documents, a making stamped at exactly 0 reads as adopted.
 #[tokio::test]
-async fn writes_made_at_the_epoch_are_ordered() {
-    writes_before_the_epoch(0, None).await;
-}
-
-#[tokio::test]
-#[ignore = "known fault: a making stamped at exactly 0 ms reads as adopted, as adoption clocks are at wall 0"]
-async fn a_making_at_the_epoch_reads_as_made_here() {
-    writes_before_the_epoch(0, Some(Made::Here)).await;
+async fn writes_made_at_the_epoch_are_ordered_and_their_making_reads_as_adopted() {
+    writes_before_the_epoch(0, Some(Made::Adopted)).await;
 }
 
 /// As `Made::Adopted` documents, a making stamped before the epoch reads as adopted.
@@ -996,6 +991,80 @@ async fn writes_made_before_the_epoch_are_ordered_and_their_making_reads_as_adop
 }
 
 // Further configurations: what install does not check of the tables against the registry.
+
+#[test]
+fn an_identity_over_a_field_merged_by_greatest_value_is_refused() {
+    let made = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field_with("isbn", Strategy::Max)
+            .identity(&["title", "isbn"]),
+    ]);
+    assert!(matches!(made, Err(Error::Registry(_))), "{made:?}");
+}
+
+#[tokio::test]
+async fn an_identity_column_of_no_type_or_a_blob_is_refused_at_install() {
+    for kind in ["", "BLOB", "ANY) STRICT --", "NUMERIC", "ANY"] {
+        let table = format!("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn {kind})");
+        let registry = Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("isbn")
+                .identity(&["title", "isbn"]),
+        ])
+        .unwrap();
+        if matches!(kind, "NUMERIC" | "ANY") {
+            let mut conn = World::new(50).connect(0).await;
+            sqlx::query(&table).execute(&mut conn).await.unwrap();
+            Replica::new(registry).install(&mut conn).await.unwrap();
+        } else {
+            refused(&[&table], registry).await;
+        }
+    }
+}
+
+/// A field that merged by clock may not come to merge by greatest value, nor the reverse, once a
+/// registry declaring it was installed; a field declared for the first time merges either way.
+#[tokio::test]
+async fn a_field_that_comes_to_merge_otherwise_is_refused() {
+    fn paged(pages: Strategy, seen: Option<Strategy>) -> Registry {
+        let mut books = Collection::minted("books", "books", "id")
+            .field("title")
+            .field_with("pages", pages);
+        if let Some(seen) = seen {
+            books = books.field_with("seen", seen);
+        }
+        Registry::new(vec![books]).unwrap()
+    }
+    fn by_clock() -> Registry {
+        paged(Strategy::Lww, None)
+    }
+    fn by_greatest() -> Registry {
+        paged(Strategy::Max, None)
+    }
+    fn by_clock_and_more() -> Registry {
+        paged(Strategy::Lww, Some(Strategy::Max))
+    }
+    fn by_greatest_and_more() -> Registry {
+        paged(Strategy::Max, Some(Strategy::Lww))
+    }
+    const SCHEMA: &[&str] =
+        &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER, seen INTEGER)"];
+    let ways: [[fn() -> Registry; 3]; 2] = [
+        [by_clock, by_greatest, by_clock_and_more],
+        [by_greatest, by_clock, by_greatest_and_more],
+    ];
+    for [was, changed, more] in ways {
+        let world = World::new(61);
+        let mut peer = peers_in(&world, 1, SCHEMA, was).await.remove(0);
+        peer.run("INSERT INTO books (title, pages) VALUES ('A', 3)")
+            .await;
+        peer.push(&mut Vec::new()).await;
+        change_refused(&mut peer, changed).await;
+        Replica::new(more()).install(&mut peer.conn).await.unwrap();
+    }
+}
 
 #[tokio::test]
 async fn a_minted_key_column_that_is_not_an_integer_primary_key_is_refused_at_install() {

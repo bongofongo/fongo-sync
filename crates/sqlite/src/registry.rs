@@ -443,6 +443,18 @@ impl Registry {
                         c.name
                     ));
                 }
+                // A value a row gave up comes back as its entity's greatest, and joins the row to
+                // whichever row holds that value next.
+                if let Some(greatest) = c
+                    .fields
+                    .iter()
+                    .find(|f| f.strategy == Strategy::Max && identity.contains(&f.name))
+                {
+                    return bad(format!(
+                        "identity field `{}.{}` merges by greatest value; an identity field merges by clock",
+                        c.name, greatest.name
+                    ));
+                }
             }
         }
         for c in &collections {
