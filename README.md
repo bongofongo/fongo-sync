@@ -71,7 +71,15 @@ to those.
 Each collection in the registry is a table with a key: minted (a local integer id the kernel maps
 to a global one) or natural (key fields every replica derives the same id from). Its fields are
 plain values or references to minted collections, merged by clock or by greatest value; a
-reference may own its row, which then goes with its target. A collection can also declare:
+reference may own its row, which then goes with its target. An install or resume checks the
+tables against the registry and refuses, with `Error::Registry` and changing nothing, what they
+cannot carry: a table that is not one of the main database, or that two collections name; a
+minted key that is not the table's `INTEGER PRIMARY KEY`; a natural key that neither the rowid
+nor a unique index over some of its columns holds unique (a partial index does not count), or
+that has a column declared `BLOB`; a key or identity column whose collation is not `BINARY`; a
+local dependent naming a table or column that does not exist; and a local default whose SQL does
+not prepare. A natural key holds integers and text: a real is recorded to 15 significant digits,
+so a row whose key needs more is not sent. A collection can also declare:
 
 - identities, such as an ISBN column. When two replicas create the same thing independently,
   the two entities become one on every replica: the kernel records that their ids are aliases,

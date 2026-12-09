@@ -195,7 +195,6 @@ async fn with_recursive_triggers_a_replace_that_removes_a_row_at_another_key_sen
 // Natural keys holding a blob or a real.
 
 #[tokio::test]
-#[ignore = "known fault: install accepts a natural key column declared BLOB, which then makes the application's own writes fail in the kernel's trigger"]
 async fn a_natural_key_column_declared_blob_is_refused_at_install() {
     refused(
         &["CREATE TABLE devices (uuid BLOB NOT NULL PRIMARY KEY, name TEXT)"],
@@ -399,7 +398,6 @@ fn tags() -> Registry {
 }
 
 #[tokio::test]
-#[ignore = "known fault: install accepts a key or identity column whose collation is not binary, which then finds rows by a key that differs from the one it holds and loses or holds them"]
 async fn a_key_or_identity_column_whose_collation_is_not_binary_is_refused_at_install() {
     refused(NOCASE, tags()).await;
     refused(
@@ -540,7 +538,6 @@ async fn what_an_application_trigger_writes_during_a_local_write_is_sent() {
 // A synced table in an attached database.
 
 #[tokio::test]
-#[ignore = "known fault: install refuses a table in an attached database only with an untyped SQLite error from creating its triggers"]
 async fn a_table_in_an_attached_database_is_refused_at_install() {
     let mut conn = World::new(15).connect(0).await;
     for sql in [
@@ -938,7 +935,6 @@ async fn writes_made_before_the_epoch_are_ordered_and_their_making_reads_as_adop
 // Further configurations: what install does not check of the tables against the registry.
 
 #[tokio::test]
-#[ignore = "known fault: install accepts a minted key column that is not an integer primary key, which then makes every collect fail as corrupt"]
 async fn a_minted_key_column_that_is_not_an_integer_primary_key_is_refused_at_install() {
     refused(
         &["CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT)"],
@@ -951,7 +947,6 @@ async fn a_minted_key_column_that_is_not_an_integer_primary_key_is_refused_at_in
 }
 
 #[tokio::test]
-#[ignore = "known fault: install accepts a natural key no unique index enforces, which then makes two rows one entity whose second value is never sent"]
 async fn a_natural_key_no_unique_index_enforces_is_refused_at_install() {
     refused(
         &["CREATE TABLE prefs (key TEXT NOT NULL, value TEXT)"],
@@ -966,7 +961,6 @@ async fn a_natural_key_no_unique_index_enforces_is_refused_at_install() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: install accepts two collections over one table, which then make a row of each entity of both on every other replica"]
 async fn two_collections_over_one_table_are_refused_at_install() {
     refused(
         &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)"],
@@ -980,7 +974,6 @@ async fn two_collections_over_one_table_are_refused_at_install() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: install accepts a local dependent whose table does not exist, which then never moves anything when rows merge"]
 async fn a_local_dependent_naming_no_table_is_refused_at_install() {
     refused(
         &["CREATE TABLE books (id INTEGER PRIMARY KEY, isbn TEXT UNIQUE)"],
@@ -996,7 +989,6 @@ async fn a_local_dependent_naming_no_table_is_refused_at_install() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: install accepts a local default that does not prepare, which then holds every row from elsewhere for ever"]
 async fn a_local_default_that_does_not_prepare_is_refused_at_install() {
     refused(
         &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, seen INTEGER NOT NULL)"],
@@ -1008,6 +1000,121 @@ async fn a_local_default_that_does_not_prepare_is_refused_at_install() {
         .unwrap(),
     )
     .await;
+}
+
+fn prefs() -> Registry {
+    Registry::new(vec![
+        Collection::natural("prefs", "prefs", &["scope", "key"])
+            .field("scope")
+            .field("key")
+            .field("value"),
+    ])
+    .unwrap()
+}
+
+/// What holds a natural key unique: the primary key, or a unique index over some of the key's
+/// columns; not an index that is partial, over an expression, or over a column outside the key.
+#[tokio::test]
+async fn a_natural_key_is_held_unique_by_an_index_within_it() {
+    let table = "CREATE TABLE prefs (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT";
+    for held in [
+        format!("{table}, PRIMARY KEY (key, scope))"),
+        format!("{table}, UNIQUE (scope, key))"),
+        format!("{table}, PRIMARY KEY (scope, key)) WITHOUT ROWID"),
+        format!("{table}); CREATE UNIQUE INDEX one ON prefs (key)"),
+    ] {
+        let mut conn = World::new(51).connect(0).await;
+        sqlx::raw_sql(&held).execute(&mut conn).await.unwrap();
+        let installed = Replica::new(prefs()).install(&mut conn).await;
+        assert!(installed.is_ok(), "{held}: {installed:?}");
+    }
+    for open in [
+        format!("{table}); CREATE INDEX many ON prefs (scope, key)"),
+        format!("{table}); CREATE UNIQUE INDEX some ON prefs (scope, key) WHERE value IS NOT NULL"),
+        format!("{table}); CREATE UNIQUE INDEX wide ON prefs (scope, key, value)"),
+        format!("{table}); CREATE UNIQUE INDEX folded ON prefs (scope, lower(key))"),
+    ] {
+        let mut conn = World::new(51).connect(0).await;
+        sqlx::raw_sql(&open).execute(&mut conn).await.unwrap();
+        refused_on(&mut conn, prefs()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_table_that_is_only_temporary_or_a_view_is_refused_at_install() {
+    for schema in [
+        "CREATE TEMP TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT)",
+        "CREATE TABLE stock (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT);
+         CREATE VIEW items AS SELECT id, code, title FROM stock",
+    ] {
+        let mut conn = World::new(52).connect(0).await;
+        sqlx::raw_sql(schema).execute(&mut conn).await.unwrap();
+        let result = Replica::new(items()).install(&mut conn).await;
+        assert!(
+            matches!(result, Err(Error::Registry(_))),
+            "{schema}: {result:?}"
+        );
+        let left: Vec<String> = kernel_objects(&mut conn).await;
+        assert_eq!(left, Vec::<String>::new(), "{schema}");
+    }
+}
+
+#[tokio::test]
+async fn a_minted_key_that_is_not_the_rowid_is_refused_at_install() {
+    for table in [
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT, title TEXT) WITHOUT ROWID",
+        "CREATE TABLE items (id INT PRIMARY KEY, code TEXT, title TEXT)",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY DESC, code TEXT, title TEXT)",
+        "CREATE TABLE items (id INTEGER NOT NULL UNIQUE, code TEXT, title TEXT)",
+        "CREATE TABLE items (id INTEGER, code TEXT, title TEXT, PRIMARY KEY (id, code))",
+    ] {
+        refused(&[table], items()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_local_dependent_naming_no_column_is_refused_at_install() {
+    refused(
+        &[
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, isbn TEXT UNIQUE)",
+            "CREATE TABLE readings (id INTEGER PRIMARY KEY, book INTEGER)",
+        ],
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("isbn")
+                .identity(&["isbn"])
+                .local_dependent("readings", "book_id"),
+        ])
+        .unwrap(),
+    )
+    .await;
+}
+
+/// A resume checks as an install does, and a database installed before the checks were made is
+/// refused as it stands, with its kernel tables untouched.
+#[tokio::test]
+async fn a_resume_refuses_what_an_install_refuses() {
+    let mut conn = World::new(53).connect(0).await;
+    sqlx::raw_sql("CREATE TABLE prefs (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT, UNIQUE (scope, key))")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let replica = Replica::new(prefs());
+    replica.install(&mut conn).await.unwrap();
+    replica.suspend(&mut conn).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE moved (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT);
+         INSERT INTO moved SELECT * FROM prefs; DROP TABLE prefs; ALTER TABLE moved RENAME TO prefs",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let before = kernel_objects(&mut conn).await;
+    let resumed = replica
+        .resume(&mut conn, fongo_sync_sqlite::Resume::Send)
+        .await;
+    assert!(matches!(resumed, Err(Error::Registry(_))), "{resumed:?}");
+    assert_eq!(kernel_objects(&mut conn).await, before);
 }
 
 #[tokio::test]

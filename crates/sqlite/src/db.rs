@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::{CStr, CString, c_char, c_int};
 use std::ptr::{self, NonNull};
 
 use fongo_sync_core::{Gid, Value};
@@ -210,6 +210,60 @@ impl Db {
         match self.failed.borrow().as_ref() {
             Some(e) => Err(Error::Corrupt(format!("a read failed: {e}"))),
             None => Ok(()),
+        }
+    }
+
+    /// Whether `sql` prepares; the statement is not run.
+    pub(crate) fn prepares(&self, sql: &str) -> Result<()> {
+        let mut stmt = ptr::null_mut();
+        let len =
+            c_int::try_from(sql.len()).map_err(|_| Error::Corrupt("statement too long".into()))?;
+        // SAFETY: `sql` outlives the call, and the statement it makes is finalized here.
+        let status = unsafe {
+            let status = ffi::sqlite3_prepare_v2(
+                self.raw.as_ptr(),
+                sql.as_ptr().cast::<c_char>(),
+                len,
+                &mut stmt,
+                ptr::null_mut(),
+            );
+            ffi::sqlite3_finalize(stmt);
+            status
+        };
+        if status != ffi::SQLITE_OK {
+            return Err(self.failure());
+        }
+        Ok(())
+    }
+
+    /// The collating sequence of a column of a table of the main database, or `None` where the
+    /// table has no such column.
+    pub(crate) fn collation(&self, table: &str, column: &str) -> Result<Option<String>> {
+        let name = |text: &str| {
+            CString::new(text).map_err(|_| Error::Registry(format!("`{text}` holds a NUL")))
+        };
+        let (table, column) = (name(table)?, name(column)?);
+        let mut collation: *const c_char = ptr::null();
+        // SAFETY: the names are NUL-terminated and outlive the call; the name it answers with
+        // is copied before anything else runs on the handle.
+        unsafe {
+            let status = ffi::sqlite3_table_column_metadata(
+                self.raw.as_ptr(),
+                c"main".as_ptr(),
+                table.as_ptr(),
+                column.as_ptr(),
+                ptr::null_mut(),
+                &mut collation,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            if status != ffi::SQLITE_OK || collation.is_null() {
+                return Ok(None);
+            }
+            Ok(Some(
+                CStr::from_ptr(collation).to_string_lossy().into_owned(),
+            ))
         }
     }
 

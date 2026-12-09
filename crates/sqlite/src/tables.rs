@@ -9,7 +9,7 @@ use fongo_sync_core::plan::Columns;
 
 use crate::db::{Db, as_int, as_text, quoted};
 use crate::error::{Error, Result};
-use crate::registry::{Collection, Key, Registry};
+use crate::registry::{Collection, Key, LocalDefault, Registry};
 
 /// The wall clock in milliseconds, as the triggers stamp writes.
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
@@ -215,6 +215,164 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
                 gone = 2; END"
         ),
     ]
+}
+
+/// Refuses a registry the tables cannot carry, before anything is laid down: each of these was
+/// once accepted and then lost or held rows. Every table is one of the main database, and no two
+/// collections share one. A minted key is the table's `INTEGER PRIMARY KEY`. A natural key is
+/// held unique by the rowid or by a unique index over some of its columns, and none of its
+/// columns is declared `BLOB`, which the recorded key does not carry. Key and
+/// identity columns compare as `BINARY`, as the model compares them. A local dependent names a
+/// column that exists, and a local default given as SQL prepares.
+pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
+    let bad = |message: String| Err(Error::Registry(message));
+    let mut tables = BTreeSet::new();
+    for c in registry.collections() {
+        let table = &c.table;
+        if !in_main(db, table)? {
+            return bad(format!(
+                "table `{table}` does not exist in the main database"
+            ));
+        }
+        if !tables.insert(table.to_lowercase()) {
+            return bad(format!(
+                "table `{table}` is named by more than one collection"
+            ));
+        }
+        let info = table_info(db, table)?;
+        let declared = |column: &str| info.iter().find(|i| i.name == column);
+        let primary: Vec<&ColumnInfo> = info.iter().filter(|i| i.primary).collect();
+        let indexed = db.query(
+            "SELECT 1 FROM pragma_index_list(?1, 'main') WHERE origin = 'pk'",
+            &[Value::Text(table.clone())],
+        )?;
+        let rowid = match primary[..] {
+            [only] if only.declared.eq_ignore_ascii_case("INTEGER") && indexed.is_empty() => {
+                Some(only.name.as_str())
+            }
+            _ => None,
+        };
+        for column in c.key_columns() {
+            if declared(column).is_none() {
+                return bad(format!("`{table}` has no column `{column}`"));
+            }
+        }
+        match &c.key {
+            Key::Minted { column } => {
+                if rowid != Some(column.as_str()) {
+                    return bad(format!(
+                        "key column `{table}.{column}` of a minted collection must be the table's INTEGER PRIMARY KEY"
+                    ));
+                }
+            }
+            Key::Natural { fields } => {
+                for f in fields {
+                    let kind = declared(f).map(|i| i.declared.to_uppercase());
+                    let kind = kind.as_deref().unwrap_or_default();
+                    let other = ["INT", "CHAR", "CLOB", "TEXT"];
+                    if kind.contains("BLOB") && !other.iter().any(|t| kind.contains(t)) {
+                        return bad(format!(
+                            "key column `{table}.{f}` of a natural collection is declared `{kind}`; the key the kernel records holds no blob"
+                        ));
+                    }
+                }
+                let by_rowid = matches!((rowid, fields.as_slice()), (Some(r), [only]) if r == only);
+                if !by_rowid && !held_unique(db, table, fields)? {
+                    return bad(format!(
+                        "key `{table}.{}` of a natural collection must be held unique by the table's primary key or a unique index that is not partial",
+                        fields.join(", ")
+                    ));
+                }
+            }
+        }
+        let identities = c.identity.iter().flatten().map(String::as_str);
+        let compared: BTreeSet<&str> = match &c.key {
+            Key::Minted { .. } => identities.collect(),
+            Key::Natural { fields } => identities
+                .chain(fields.iter().map(String::as_str))
+                .collect(),
+        };
+        for column in compared {
+            if let Some(collation) = db.collation(table, column)?
+                && !collation.eq_ignore_ascii_case("BINARY")
+            {
+                return bad(format!(
+                    "key or identity column `{table}.{column}` has the collation `{collation}`; it must compare as BINARY"
+                ));
+            }
+        }
+        for (dependent, column) in &c.local_dependents {
+            if !in_main(db, dependent)? {
+                return bad(format!(
+                    "table `{dependent}`, a local dependent of `{}`, does not exist in the main database",
+                    c.name
+                ));
+            }
+            if !table_info(db, dependent)?.iter().any(|i| &i.name == column) {
+                return bad(format!("`{dependent}` has no column `{column}`"));
+            }
+        }
+        for (column, default) in &c.local_defaults {
+            if let LocalDefault::Sql(sql) = default
+                && let Err(e) = db.prepares(&format!("SELECT ({sql})"))
+            {
+                return bad(format!(
+                    "the local default of `{table}.{column}` does not prepare: {e}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ColumnInfo {
+    name: String,
+    declared: String,
+    primary: bool,
+}
+
+fn in_main(db: &Db, table: &str) -> Result<bool> {
+    let found = db.query(
+        "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+        &[Value::Text(table.into())],
+    )?;
+    Ok(!found.is_empty())
+}
+
+fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
+    db.query(
+        "SELECT name, type, pk FROM pragma_table_info(?1, 'main')",
+        &[Value::Text(table.into())],
+    )?
+    .iter()
+    .map(|row| {
+        Ok(ColumnInfo {
+            name: as_text(&row[0])?.to_string(),
+            declared: as_text(&row[1])?.to_string(),
+            primary: as_int(&row[2])? > 0,
+        })
+    })
+    .collect()
+}
+
+/// Whether a unique index of the table that is not partial covers only columns among `fields`,
+/// so that no two rows hold the same values in all of them.
+fn held_unique(db: &Db, table: &str, fields: &[String]) -> Result<bool> {
+    let indexes = db.query(
+        "SELECT name FROM pragma_index_list(?1, 'main') WHERE \"unique\" = 1 AND partial = 0",
+        &[Value::Text(table.into())],
+    )?;
+    for index in indexes {
+        let columns = db.query(
+            "SELECT name FROM pragma_index_info(?1, 'main')",
+            &[index[0].clone()],
+        )?;
+        let within = |row: &Vec<Value>| matches!(&row[0], Value::Text(n) if fields.contains(n));
+        if !columns.is_empty() && columns.iter().all(within) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Which synced columns never hold NULL, read from the tables' definitions: those declared

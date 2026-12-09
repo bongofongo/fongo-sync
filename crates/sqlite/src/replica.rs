@@ -1470,6 +1470,7 @@ impl Replica {
             }
         };
         capture_names_free(db, &self.registry)?;
+        tables::check(db, &self.registry)?;
         if kernel.state != State::Absent {
             self.kinds_kept(db)?;
         }
