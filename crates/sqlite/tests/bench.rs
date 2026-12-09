@@ -601,12 +601,12 @@ async fn pair_edit_cost(n: u32, collection: &str, common: &str, deleted: bool) -
     run(&mut conn, "CREATE TABLE others (id INTEGER PRIMARY KEY, a)").await;
     run(
         &mut conn,
-        "CREATE TABLE pairs (id INTEGER PRIMARY KEY, a, b, note)",
+        "CREATE TABLE pairs (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, note)",
     )
     .await;
     run(
         &mut conn,
-        "CREATE TABLE singles (id INTEGER PRIMARY KEY, a, b, note)",
+        "CREATE TABLE singles (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, note)",
     )
     .await;
     replica.install(&mut conn).await.unwrap();
