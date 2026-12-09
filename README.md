@@ -99,7 +99,13 @@ not prepare. The triggers an install lays capture a key changed through any name
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again. A natural
 key holds integers and text: a real is recorded to 15 significant digits,
-so a row whose key needs more is not sent. A collection can also declare:
+so a row whose key needs more is not sent. A row of a natural collection whose key changes is
+removed at the old key and made at the new one. One that is back at the key it was last
+collected at by the next collect, by whatever way and edited or not, is the record it was, and
+only its edits are sent. One that reaches a key another row was collected at is sent as a new
+record there, as a row inserted there is, so it outlasts a removal of that key made elsewhere
+meanwhile; so is a row that comes back to its own key after resting at a key another row was
+collected at. A collection can also declare:
 
 - identities, such as an ISBN column. When two replicas create the same thing independently,
   the two entities become one on every replica: the kernel records that their ids are aliases,

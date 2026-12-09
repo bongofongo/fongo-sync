@@ -1365,7 +1365,6 @@ async fn a_row_from_elsewhere_finds_an_id_when_the_largest_is_taken() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: a row moved into a natural key another row left is sent as edits of the old entity, so a concurrent delete of that key removes it"]
 async fn a_row_moved_into_a_natural_key_another_row_left_converges() {
     let schema = &["CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)"];
     let world = World::new(29);
@@ -1387,6 +1386,165 @@ async fn a_row_moved_into_a_natural_key_another_row_left_converges() {
         .await;
     settle(&mut peers, &mut hub).await;
     same_everywhere(&mut peers, "SELECT tag || ' ' || n FROM tags ORDER BY 1").await;
+}
+
+const NOTED: &[&str] = &["CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER, note TEXT)"];
+
+fn noted() -> Registry {
+    Registry::new(vec![
+        Collection::natural("tags", "tags", &["tag"])
+            .field("tag")
+            .field("n")
+            .field("note"),
+    ])
+    .unwrap()
+}
+
+/// A row that leaves its key and comes back to it before a collect, by whatever way and edited
+/// or not on the way, is the entity it was: only what was edited is sent, so a note another
+/// replica wrote meanwhile stays.
+#[tokio::test]
+async fn a_natural_row_moved_away_and_back_sends_only_what_was_edited() {
+    let ways: [(&[&str], Option<i64>); 5] = [
+        (
+            &[
+                "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+                "UPDATE tags SET tag = 'a' WHERE tag = 'b'",
+            ],
+            None,
+        ),
+        (
+            &[
+                "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+                "UPDATE tags SET tag = 'c' WHERE tag = 'b'",
+                "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+            ],
+            None,
+        ),
+        (
+            &[
+                "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+                "UPDATE tags SET n = 2 WHERE tag = 'b'",
+                "UPDATE tags SET tag = 'a' WHERE tag = 'b'",
+            ],
+            Some(2),
+        ),
+        (
+            &[
+                "UPDATE tags SET tag = 'b', n = 2 WHERE tag = 'a'",
+                "UPDATE tags SET tag = 'c' WHERE tag = 'b'",
+                "UPDATE tags SET n = 3 WHERE tag = 'c'",
+                "UPDATE tags SET tag = 'a', n = 4 WHERE tag = 'c'",
+            ],
+            Some(4),
+        ),
+        (
+            &[
+                "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+                "UPDATE tags SET tag = 'a' WHERE tag = 'b'",
+                "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+                "UPDATE tags SET tag = 'a' WHERE tag = 'b'",
+                "UPDATE tags SET n = 5 WHERE tag = 'a'",
+            ],
+            Some(5),
+        ),
+    ];
+    for (way, edited) in ways {
+        let world = World::new(58);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, NOTED, noted).await;
+        peers[0]
+            .run("INSERT INTO tags (tag, n) VALUES ('a', 1)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[1].run("UPDATE tags SET note = 'kept'").await;
+        peers[1].push(&mut hub).await;
+        world.later(5);
+        // The write check counts a row that reaches a key as written there whole.
+        peers[0].checking = false;
+        for sql in way {
+            peers[0].run(sql).await;
+        }
+        let sent = peers[0].push(&mut hub).await;
+        let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
+        let expected: &[&str] = if edited.is_some() { &["n"] } else { &[] };
+        assert_eq!(fields, expected, "{way:?} sent {sent:?}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(
+                &mut peers,
+                "SELECT tag || ' ' || n || ' ' || note FROM tags"
+            )
+            .await,
+            [format!("a {} kept", edited.unwrap_or(1))],
+            "{way:?}"
+        );
+    }
+}
+
+/// Rows that pass through each other's keys end where the application put them on every
+/// replica, whichever of them a key's mark last saw, and against a removal made elsewhere of
+/// any key they passed through.
+#[tokio::test]
+async fn natural_rows_moved_through_each_others_keys_converge() {
+    let ways: [&[&str]; 4] = [
+        &[
+            "UPDATE tags SET tag = 'x' WHERE tag = 'a'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+            "UPDATE tags SET tag = 'c' WHERE tag = 'a'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'x'",
+        ],
+        &[
+            "UPDATE tags SET tag = 'x' WHERE tag = 'a'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+            "UPDATE tags SET tag = 'c' WHERE tag = 'x'",
+        ],
+        &[
+            "UPDATE tags SET tag = 'x' WHERE tag = 'a'",
+            "UPDATE tags SET n = 9 WHERE tag = 'c'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+        ],
+        &[
+            "DELETE FROM tags WHERE tag = 'a'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+            "UPDATE tags SET tag = 'c' WHERE tag = 'a'",
+        ],
+    ];
+    for way in ways {
+        for removed in ["a", "c"] {
+            let world = World::new(59);
+            let mut hub = Vec::new();
+            let mut peers = peers_in(&world, 2, NOTED, noted).await;
+            peers[0]
+                .run("INSERT INTO tags (tag, n) VALUES ('a', 1), ('c', 3)")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            world.later(5);
+            peers[1]
+                .run(&format!("DELETE FROM tags WHERE tag = '{removed}'"))
+                .await;
+            peers[1].push(&mut hub).await;
+            world.later(5);
+            for sql in way {
+                peers[0].run(sql).await;
+            }
+            let read = "SELECT tag || ' ' || n FROM tags ORDER BY 1";
+            let written = peers[0].lines(read).await;
+            peers[0].checking = false;
+            settle(&mut peers, &mut hub).await;
+            let shown = same_everywhere(&mut peers, read).await;
+            // A row the application left untouched at its key goes with the removal; every
+            // row it moved into a key, or back into one another row passed through, stays.
+            let touched: Vec<String> = written
+                .iter()
+                .filter(|line| shown.contains(line))
+                .cloned()
+                .collect();
+            assert_eq!(shown, touched, "{way:?}, {removed} removed elsewhere");
+            assert!(!shown.is_empty(), "{way:?}, {removed} removed elsewhere");
+        }
+    }
 }
 
 // Further configurations: a registry that changes between installs.

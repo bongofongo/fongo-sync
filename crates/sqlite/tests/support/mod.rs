@@ -57,7 +57,15 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
             let end = count + old[count..].find(';').unwrap() + 1;
             old = format!("{}{}", &old[..count], &old[end..]);
         }
-        let old = old
+        // Layout 5 knew no row by what it carried: a natural row's update stamped the key it
+        // reached, as a minted row's still does.
+        let carries = old.find("gone < 0");
+        if let Some(carried) = carries {
+            let start = old[..carried].rfind("INSERT INTO fongo_dirty").unwrap();
+            let end = carried + old[carried..].find(';').unwrap() + 1;
+            old = format!("{}{}", &old[..start], &old[end..]);
+        }
+        let mut old = old
             .replace(
                 ", (SELECT value FROM fongo_meta WHERE key = 'written') - 1",
                 "",
@@ -65,6 +73,12 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
             .replace(", (SELECT value FROM fongo_meta WHERE key = 'written')", "")
             .replace(", seq = excluded.seq", "")
             .replace(", seq)", ")");
+        if carries.is_some() {
+            let stamp = old.rfind("INSERT INTO fongo_dirty").unwrap();
+            let from = stamp + old[stamp..].find(" WHERE ").unwrap();
+            let to = from + old[from..].find("ON CONFLICT").unwrap();
+            old = format!("{} WHERE true {}", &old[..from], &old[to..]);
+        }
         assert!(!old.contains("seq") && !old.contains("written"), "{old}");
         for sql in [format!("DROP TRIGGER \"{name}\""), old] {
             sqlx::query(&sql).execute(&mut *conn).await.unwrap();
