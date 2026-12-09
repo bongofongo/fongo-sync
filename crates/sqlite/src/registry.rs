@@ -325,7 +325,7 @@ fn is_identifier(text: &str) -> bool {
 impl Registry {
     pub fn new(collections: Vec<Collection>) -> Result<Registry> {
         let bad = |message: String| Err(Error::Registry(message));
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut minted: BTreeSet<&str> = BTreeSet::new();
         for c in &collections {
             let mut names = vec![c.name.as_str(), c.table.as_str()];
@@ -353,8 +353,12 @@ impl Registry {
                     c.name
                 ));
             }
-            if !seen.insert(&c.name) {
-                return bad(format!("collection `{}` is declared twice", c.name));
+            // Capture triggers carry the collection's name, and SQLite compares names without case.
+            if !seen.insert(c.name.to_ascii_lowercase()) {
+                return bad(format!(
+                    "collection `{}` is declared twice, letter case aside",
+                    c.name
+                ));
             }
             let mut fields: BTreeSet<&str> = BTreeSet::new();
             for f in &c.fields {
@@ -797,7 +801,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "two collection names equal but for letter case are accepted"]
     fn two_collections_named_alike_but_for_letter_case_are_refused() {
         let items = Collection::minted("items", "items", "id").field("title");
         let others = Collection::minted("Items", "others", "id").field("title");

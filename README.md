@@ -291,8 +291,10 @@ again, and `Replica::suspended` says whether it must. When capture is intact, `r
 `install`. `uninstall` removes everything the kernel added, and the client's tables with it.
 Names beginning `fongo_` are reserved to the kernel and its client, for tables, indexes and
 triggers; only the kernel's own objects are ever dropped (see the crate documentation of
-`fongo-sync-sqlite`), and a registry naming a table so is refused, as is an install or resume
-where a trigger of the application's has the name of a capture trigger it would make.
+`fongo-sync-sqlite`), and a registry naming a table so is refused, as is one naming two
+collections alike but for letter case, since SQLite compares trigger names without it, and an
+install or resume where a trigger of the application's has the name of a capture trigger it would
+make.
 
 The application's own triggers on synced tables run for the kernel's writes as for its own. What
 one writes to a synced table as part of the application's write is captured and sent with that
