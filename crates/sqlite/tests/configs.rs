@@ -226,7 +226,6 @@ async fn a_natural_key_column_declared_real_is_refused_at_install() {
 // The rowid changed through its own name.
 
 #[tokio::test]
-#[ignore = "known fault: UPDATE ... SET rowid does not name the key column, so the UPDATE OF trigger does not fire and the move is never sent"]
 async fn a_key_changed_through_the_rowid_is_sent() {
     for name in ["rowid", "oid", "_rowid_"] {
         let world = World::new(4);
@@ -251,6 +250,36 @@ async fn a_key_changed_through_the_rowid_is_sent() {
             ["10"]
         );
     }
+}
+
+/// A natural key that is the rowid's alias moves with the rowid too, and a column of the
+/// application's named as the rowid can be changed like any other.
+#[tokio::test]
+async fn a_natural_key_changed_through_the_rowid_is_sent() {
+    let schema = &["CREATE TABLE counts (n INTEGER PRIMARY KEY, oid TEXT)"];
+    fn counts() -> Registry {
+        Registry::new(vec![
+            Collection::natural("counts", "counts", &["n"])
+                .field("n")
+                .field("oid"),
+        ])
+        .unwrap()
+    }
+    let world = World::new(54);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, counts).await;
+    peers[0]
+        .run("INSERT INTO counts (n, oid) VALUES (1, 'a')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    peers[0].run("UPDATE counts SET rowid = 7").await;
+    peers[0].run("UPDATE counts SET oid = 'b'").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT n || ' ' || oid FROM counts").await,
+        ["7 b"]
+    );
 }
 
 // What the application's triggers write while the kernel writes.

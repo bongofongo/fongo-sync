@@ -182,6 +182,13 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
             watched.push(f.name.clone());
         }
     }
+    // An update that sets the rowid by one of its own names moves a row whose key is its alias
+    // without naming the key column, and fires only a trigger that lists the name it used.
+    for alias in ["rowid", "oid", "_rowid_"] {
+        if !watched.iter().any(|w| w.eq_ignore_ascii_case(alias)) {
+            watched.push(alias.into());
+        }
+    }
     let watched: Vec<String> = watched.iter().map(|w| quoted(w)).collect();
     // Each write is counted, and the row it marks takes its number. A row moved to another key
     // leaves the old key before it arrives at the new one: the old key takes the number before
