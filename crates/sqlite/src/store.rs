@@ -10,6 +10,7 @@ use fongo_sync_core::{Gid, Hlc, Value};
 
 use crate::db::{Db, as_gid, as_text, loaded, stored};
 use crate::error::{Error, Result};
+use crate::tables::LEAVES;
 
 /// The kernel's own tables. Layout 6: facts as `source::admit` keeps them, a row image and the
 /// entity each local row stands for, the rows written since the last collect with the number of
@@ -277,6 +278,9 @@ const ADDED: &str = "fongo_found";
 /// `fongo_<collection>_<suffix>`.
 const CAPTURE: [&str; 3] = ["ai", "au", "ad"];
 
+/// The suffix of the trigger that captures a row whose key an update changed.
+const MOVED: &str = "$moved_au";
+
 /// What [`read`] finds of the kernel in the database.
 pub(crate) struct Kernel {
     pub state: State,
@@ -286,14 +290,25 @@ pub(crate) struct Kernel {
     adopted: BTreeSet<String>,
     /// The kernel's triggers, by name, with the table each is on.
     triggers: BTreeMap<String, String>,
+    /// The update triggers that leave a row whose key changed to a trigger of its own.
+    leaving: BTreeSet<String>,
 }
 
 impl Kernel {
-    /// Whether `collection` was adopted and lacks any of its capture triggers on `table`: a
+    /// Whether `collection` was adopted and lacks any of its capture triggers on `table`, the
+    /// trigger for rows whose key changed among them where its update trigger leaves those: a
     /// suspend dropped them, or a build that recorded none, or the application rebuilt the
     /// table, or renamed it away and took them along.
     pub(crate) fn lost(&self, collection: &str, table: &str) -> bool {
-        self.adopted.contains(collection) && self.on(collection, table, false).len() < CAPTURE.len()
+        // A build from before a moved row had its own trigger lays one for every update, which
+        // leaves nothing to another: after its install none is missing.
+        let moved = self.leaving.contains(&format!("fongo_{collection}_au"))
+            && !self
+                .triggers
+                .get(&format!("fongo_{collection}{MOVED}"))
+                .is_some_and(|on| on.eq_ignore_ascii_case(table));
+        self.adopted.contains(collection)
+            && (moved || self.on(collection, table, false).len() < CAPTURE.len())
     }
 
     /// Whether the marks `collection`'s triggers left can be told from writes to another table:
@@ -323,12 +338,17 @@ impl Kernel {
 /// schema for the kernel's tables and triggers.
 pub(crate) fn read(db: &Db) -> Result<Kernel> {
     let rows = match db.query(
-        "SELECT 'meta', key, value FROM fongo_meta WHERE key IN ('layout', 'suspended')
-         UNION ALL
-         SELECT 'meta', key, value FROM fongo_meta WHERE key > 'adopted:' AND key < 'adopted;'
-         UNION ALL
-         SELECT type, name, tbl_name FROM sqlite_master
-          WHERE type IN ('table', 'trigger') AND name LIKE 'fongo!_%' ESCAPE '!'",
+        &format!(
+            "SELECT 'meta', key, value, 0 FROM fongo_meta WHERE key IN ('layout', 'suspended')
+             UNION ALL
+             SELECT 'meta', key, value, 0 FROM fongo_meta
+              WHERE key > 'adopted:' AND key < 'adopted;'
+             UNION ALL
+             SELECT type, name, tbl_name,
+                    type = 'trigger' AND name LIKE '%!_au' ESCAPE '!' AND instr(sql, '{LEAVES}') > 0
+               FROM sqlite_master
+              WHERE type IN ('table', 'trigger') AND name LIKE 'fongo!_%' ESCAPE '!'"
+        ),
         &[],
     ) {
         Ok(rows) => rows,
@@ -354,6 +374,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
                 flagged: false,
                 adopted: BTreeSet::new(),
                 triggers: BTreeMap::new(),
+                leaving: BTreeSet::new(),
             });
         }
     };
@@ -361,6 +382,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
     let mut adopted = BTreeSet::new();
     let mut tables = BTreeSet::new();
     let mut triggers = BTreeMap::new();
+    let mut leaving = BTreeSet::new();
     for r in rows {
         let name = as_text(&r[1])?;
         match as_text(&r[0])? {
@@ -376,6 +398,9 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
             }
             _ => {
                 triggers.insert(name.to_string(), as_text(&r[2])?.to_string());
+                if r[3] == Value::Int(1) {
+                    leaving.insert(name.to_string());
+                }
             }
         }
     }
@@ -401,6 +426,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
         flagged,
         adopted,
         triggers,
+        leaving,
     })
 }
 
