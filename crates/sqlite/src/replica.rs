@@ -1706,10 +1706,12 @@ impl Replica {
                 .as_ref()
                 .is_some_and(|old| old.iter().any(|o| !c.together.iter().any(|s| within(o, s))));
             // Rows that already share an identity declared since the last install are one
-            // entity only once something reconciles them.
-            let joined = was_shape
-                .as_ref()
-                .is_some_and(|was| !shape.identities.is_subset(&was.identities));
+            // entity only once something reconciles them. A database that recorded no shape
+            // does not say which identities it knew, so all count as declared since.
+            let joined = match &was_shape {
+                Some(was) => !shape.identities.is_subset(&was.identities),
+                None => !shape.identities.is_empty(),
+            };
             if parted || joined {
                 for r in db.query(
                     "SELECT gid FROM fongo_ids WHERE collection = ?1",

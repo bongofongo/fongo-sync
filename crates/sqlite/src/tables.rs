@@ -224,13 +224,13 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
     ]
 }
 
-/// Refuses a registry the tables cannot carry, before anything is laid down: each of these was
-/// once accepted and then lost or held rows. Every table is one of the main database, and no two
-/// collections share one. A minted key is the table's `INTEGER PRIMARY KEY`. A natural key is
-/// held unique by the rowid or by a unique index over some of its columns, and none of its
-/// columns is declared `BLOB`, which the recorded key does not carry. Key and
-/// identity columns compare as `BINARY`, as the model compares them. A local dependent names a
-/// column that exists, and a local default given as SQL prepares.
+/// Refuses a registry the tables cannot carry, before anything is laid down. Every table is one
+/// of the main database, and no two collections share one. A minted key is the table's
+/// `INTEGER PRIMARY KEY`. A natural key is held unique by the rowid, which is then one of its
+/// columns, or by a unique index over some of them, and none of its columns is declared `BLOB`,
+/// which the recorded key does not carry. Key and identity columns compare as `BINARY`, as the
+/// model compares them. A local dependent names a column that exists, and a local default given
+/// as SQL prepares.
 pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
     let bad = |message: String| Err(Error::Registry(message));
     let mut tables = BTreeSet::new();
@@ -283,7 +283,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
                         ));
                     }
                 }
-                let by_rowid = matches!((rowid, fields.as_slice()), (Some(r), [only]) if r == only);
+                let by_rowid = rowid.is_some_and(|r| fields.iter().any(|f| f == r));
                 if !by_rowid && !held_unique(db, table, fields)? {
                     return bad(format!(
                         "key `{table}.{}` of a natural collection must be held unique by the table's primary key or a unique index that is not partial",

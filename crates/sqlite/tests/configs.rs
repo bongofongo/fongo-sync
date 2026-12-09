@@ -1069,6 +1069,36 @@ async fn a_natural_key_is_held_unique_by_an_index_within_it() {
     }
 }
 
+/// The rowid holds unique any key it is one column of.
+#[tokio::test]
+async fn a_natural_key_that_includes_the_rowid_installs_and_syncs() {
+    let schema = &["CREATE TABLE t (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, v TEXT)"];
+    fn kinds() -> Registry {
+        Registry::new(vec![
+            Collection::natural("t", "t", &["id", "kind"])
+                .field("id")
+                .field("kind")
+                .field("v"),
+        ])
+        .unwrap()
+    }
+    let world = World::new(61);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, kinds).await;
+    peers[0]
+        .run("INSERT INTO t (id, kind, v) VALUES (1, 'a', 'x'), (2, 'b', 'y')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    peers[1].run("UPDATE t SET v = 'z' WHERE id = 1").await;
+    peers[1].run("UPDATE t SET kind = 'c' WHERE id = 2").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT id || kind || v FROM t ORDER BY id").await,
+        ["1az", "2cy"]
+    );
+}
+
 #[tokio::test]
 async fn a_table_that_is_only_temporary_or_a_view_is_refused_at_install() {
     for schema in [
@@ -1644,6 +1674,49 @@ async fn an_identity_added_later_joins_rows_that_already_share_it() {
         same_everywhere(&mut peers, "SELECT title FROM books").await,
         ["C1"]
     );
+}
+
+/// A database that records no shape does not say which identities it knew: the install that
+/// first records one joins the rows that share any the registry declares.
+#[tokio::test]
+async fn an_identity_added_over_a_database_that_records_no_shape_joins_rows() {
+    let schema = &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT)"];
+    fn books(identity: bool) -> Registry {
+        let books = Collection::minted("books", "books", "id")
+            .field("title")
+            .field("isbn");
+        let books = if identity {
+            books.identity(&["isbn"])
+        } else {
+            books
+        };
+        Registry::new(vec![books]).unwrap()
+    }
+    let world = World::new(62);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, || books(false)).await;
+    peers[0]
+        .run("INSERT INTO books (title, isbn) VALUES ('C0', '9')")
+        .await;
+    world.later(5);
+    peers[1]
+        .run("INSERT INTO books (title, isbn) VALUES ('C1', '9')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    for peer in &mut peers {
+        peer.run("DELETE FROM fongo_meta WHERE key LIKE 'shape:%'")
+            .await;
+        peer.upgrade(books(true)).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title FROM books").await,
+        ["C1"]
+    );
+    for peer in &mut peers {
+        peer.upgrade(books(true)).await;
+        assert!(peer.push(&mut Vec::new()).await.is_empty());
+    }
 }
 
 /// A minted collection stays minted, though its key column may take another name: its rows are
