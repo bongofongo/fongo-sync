@@ -175,9 +175,12 @@ fn gid_of(value: &Value) -> Gid {
     }
 }
 
+/// A text; one that is not UTF-8, which is read as a blob, with a replacement character for
+/// each byte that is not.
 pub(crate) fn text(value: &Value) -> String {
     match value {
         Value::Text(t) => t.clone(),
+        Value::Blob(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         other => panic!("not text: {other:?}"),
     }
 }

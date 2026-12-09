@@ -1818,6 +1818,35 @@ async fn a_row_with_a_change_too_large_to_send_is_not_shown_in_part() {
     );
 }
 
+/// A row that cannot be sent as written is named in the report of every sync until the
+/// application rewrites it, and everything else is sent meanwhile.
+#[tokio::test]
+async fn a_row_that_cannot_be_sent_as_written_is_reported_by_every_sync() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (title) VALUES (CAST(x'ff41' AS TEXT)), ('Middlemarch')")
+        .await;
+    for _ in 0..2 {
+        let report = a.sync(&server).await.unwrap();
+        let held: Vec<(&str, &[u8])> = report
+            .applied
+            .unsendable
+            .iter()
+            .map(|u| (u.collection.as_str(), u.key_bytes.as_slice()))
+            .collect();
+        assert_eq!(held, [("books", b"[1]".as_slice())], "{report:#?}");
+    }
+    b.sync(&server).await.unwrap();
+    let titles = "SELECT title FROM books ORDER BY 1";
+    assert_eq!(b.lines(titles).await, ["Middlemarch"]);
+    a.run("UPDATE books SET title = 'Felix Holt' WHERE id = 1")
+        .await;
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.applied.unsendable.is_empty(), "{report:#?}");
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines(titles).await, ["Felix Holt", "Middlemarch"]);
+}
+
 #[tokio::test]
 async fn a_row_with_a_change_too_large_to_send_is_not_held_elsewhere() {
     let server = Server::new();
