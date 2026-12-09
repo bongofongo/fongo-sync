@@ -3685,3 +3685,12 @@ fn an_older_replica_upgraded_after_a_resend_shows_the_senders_set() {
     ];
     run_resending(5656282482561251473, 0, 0, &script).unwrap();
 }
+
+/// Found by `make deep SEED=1796793600`.
+#[test]
+#[ignore = "known fault: a found book deleted between two steps of an install, its id then taken by a new book, has its deletion reported as a write nobody made"]
+fn a_found_book_deleted_between_install_steps_whose_id_is_taken_again_is_sent_deleted() {
+    use Op::*;
+    let script = vec![(0, AddBook(0, 0, 0)), (0, MoveBookDeleteShelf(0, 0))];
+    run_found(15912218996237473562, &script).unwrap();
+}
