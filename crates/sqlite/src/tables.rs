@@ -189,6 +189,27 @@ fn inexact_sql(c: &Collection) -> String {
     format!("COALESCE({}, 0)", unfound(c, &key_json(c, "")))
 }
 
+/// Whether `key` reads as a real that is not finite and finds a row whose key is written
+/// otherwise: 15 digits of a real near the largest, which read as infinity, written for that real
+/// and not for the row at infinity they find.
+pub(crate) fn overread(db: &Db, c: &Collection, key: &str) -> Result<bool> {
+    if !matches!(c.key, Key::Natural { .. }) || !holds_real(key) {
+        return Ok(false);
+    }
+    let found = db.query(
+        &format!(
+            "SELECT 1 FROM {} WHERE {} AND {} <> ?1
+               AND EXISTS (SELECT 1 FROM json_each(?1)
+                            WHERE type = 'real' AND atom IN (9e999, -9e999))",
+            main_table(&c.table),
+            where_key(c),
+            key_json(c, "")
+        ),
+        &[key_param(c, key)?],
+    )?;
+    Ok(!found.is_empty())
+}
+
 /// Whether the table holds a row that `key` is recorded for and that cannot be sent for its
 /// key.
 pub(crate) fn inexact(db: &Db, c: &Collection, key: &str) -> Result<bool> {

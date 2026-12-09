@@ -412,7 +412,6 @@ async fn a_real_in_a_key_is_sent_as_written_or_its_row_is_held() {
 /// A key that reads as infinity, as SQLite that writes 15 digits records the largest real, finds
 /// a row at infinity too. A row moved from the one to the other is held once, at its new key.
 #[tokio::test]
-#[ignore = "known fault: a row moved from the largest real to infinity is sent at infinity from its old key, where SQLite writes 15 digits"]
 async fn a_row_moved_to_the_real_its_old_key_reads_as_is_held_once() {
     for how in HOWS {
         let case = format!("{how:?}");

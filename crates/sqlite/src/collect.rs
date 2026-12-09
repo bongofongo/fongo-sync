@@ -954,7 +954,10 @@ impl Replica {
     ) -> Result<Item> {
         let c = self.collection(idx);
         let altered = db.altered();
-        let row = read_row(db, c, &key)?;
+        let mut row = read_row(db, c, &key)?;
+        if row.is_some() && tables::overread(db, c, &key)? {
+            row = None;
+        }
         let unsendable = if db.altered() != altered {
             Some(Unsent::NotUtf8)
         } else if tables::inexact(db, c, &key)? {
