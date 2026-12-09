@@ -155,6 +155,16 @@ impl Devices {
             .unwrap()
     }
 
+    /// Whether a row whose key is `real` can be sent as written: the key the linked SQLite
+    /// records for it finds the row, and reads as the same real anywhere. Otherwise it is held.
+    async fn carried(&mut self, real: &str) -> bool {
+        let sql = format!(
+            "SELECT COALESCE(json_extract(json_array({real}), '$[0]') = {real}, 0)
+                AND abs({real}) < 9e999"
+        );
+        self.int(0, &sql).await == 1
+    }
+
     async fn marks(&mut self, i: usize) -> i64 {
         self.int(i, "SELECT count(*) FROM fongo_dirty").await
     }
@@ -303,6 +313,99 @@ async fn a_key_the_key_recorded_does_not_find_holds_its_row_however_it_came() {
             d.ends(TAGS, &end, &case).await;
         }
     }
+}
+
+/// Reals written to a key. The key the linked SQLite records finds some of them wherever it is
+/// linked, some only where its JSON keeps every digit of a real, and some nowhere.
+const REALS: &[&str] = &[
+    "0.5",
+    "-2.0",
+    "1e15",
+    "1.0 / 3",
+    "0.1 + 0.2",
+    "1733750000.123456",
+    "4.9e-324",
+    "1.7976931348623157e308",
+    "-1.7976931348623157e308",
+    "9e999",
+    "-9e999",
+];
+
+#[tokio::test]
+#[ignore = "known fault: a real at the end of the range in a key is dropped unsent and its old key deleted elsewhere, and one that is not finite is sent and never shown"]
+async fn a_real_in_a_key_is_sent_as_written_or_its_row_is_held() {
+    for how in HOWS {
+        for real in REALS {
+            for moved in [false, true] {
+                let case = format!("{how:?}: {real}, moved: {moved}");
+                let mut d = Devices::new(90, how, &[], false).await;
+                let carried = d.carried(real).await;
+                d.run(0, "INSERT INTO tags VALUES ('a', 1, 'x'), ('b', 2, 'y')")
+                    .await;
+                d.send(0).await;
+                d.receive(1).await;
+                let write = if moved {
+                    format!("UPDATE tags SET tag = {real} WHERE tag = 'a'")
+                } else {
+                    format!("INSERT INTO tags VALUES ({real}, 3, 'z')")
+                };
+                d.run(0, &write).await;
+                let shown = format!(
+                    "SELECT count(*) FROM tags WHERE typeof(tag) = 'real' AND tag = {real}"
+                );
+                for _ in 0..2 {
+                    d.send(0).await;
+                    let held = d.replica.collect_reported(&mut d.conns[0]).await.unwrap();
+                    let why: Vec<Unsent> = held.unsendable.iter().map(|u| u.why).collect();
+                    let expected: &[Unsent] = if carried { &[] } else { &[Unsent::InexactKey] };
+                    assert_eq!(why, expected, "{case}");
+                    d.receive(1).await;
+                    assert_eq!(d.int(0, &shown).await, 1, "{case}");
+                    assert_eq!(d.int(1, &shown).await, i64::from(carried), "{case}");
+                    let old = "SELECT count(*) FROM tags WHERE tag = 'a'";
+                    assert_eq!(d.int(1, old).await, i64::from(!moved), "{case}");
+                }
+                d.run(0, "UPDATE tags SET tag = 'm' WHERE typeof(tag) = 'real'")
+                    .await;
+                let read = "SELECT tag || ' ' || n || ' ' || note FROM tags ORDER BY 1";
+                let end: &[&str] = if moved {
+                    &["b 2 y", "m 1 x"]
+                } else {
+                    &["a 1 x", "b 2 y", "m 3 z"]
+                };
+                d.ends(read, end, &case).await;
+            }
+        }
+    }
+}
+
+/// Two keys that are not UTF-8 and read alike with a replacement character for each such byte
+/// are two rows held, and a row whose key is that reading itself is held by neither.
+#[tokio::test]
+#[ignore = "known fault: rows held for keys that are not UTF-8 are told apart by a reading that replaces those bytes, so two are reported as one and a row whose key is that reading is taken for a held one"]
+async fn a_key_that_reads_as_a_held_key_reads_is_not_taken_for_it() {
+    let mut d = Devices::new(91, How::Collect, &[], false).await;
+    d.run(
+        0,
+        "INSERT INTO tags VALUES (CAST(x'ff41' AS TEXT), 1, 'x'), (CAST(x'fe41' AS TEXT), 2, 'y'),
+                                 (char(65533) || 'A', 3, 'z'), ('q', 4, 'w')",
+    )
+    .await;
+    let collected = d.replica.collect_reported(&mut d.conns[0]).await.unwrap();
+    assert_eq!(collected.unsendable.len(), 2, "{:?}", collected.unsendable);
+    let reading = "[\"\u{fffd}A\"]";
+    let declared = d
+        .replica
+        .declare_same(&mut d.conns[0], "tags", reading, "[\"q\"]")
+        .await;
+    assert!(
+        !matches!(declared, Err(Error::Refused(Refusal::Unsendable { .. }))),
+        "{declared:?}"
+    );
+    d.send(0).await;
+    d.receive(1).await;
+    let sent = "SELECT count(*) FROM tags WHERE tag = char(65533) || 'A' AND n = 3";
+    assert_eq!(d.int(1, sent).await, 1);
 }
 
 const FOUND: &[&str] = &[
