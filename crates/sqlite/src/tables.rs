@@ -155,13 +155,14 @@ pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Rows> {
     Ok(out)
 }
 
-/// An expression over a row of `c`'s table: 1 where the key recorded for the row does not find
-/// it, because a real of the key has more digits than the key recorded holds.
-fn inexact_sql(c: &Collection) -> String {
+/// A condition over a row of `c`'s table, for `key` an expression that is a key recorded for
+/// it: the key holds a real and does not find the row, the real having more digits than the
+/// key holds, or could not be made again where the row is received, the real not being finite.
+/// Such a row cannot be sent as written.
+fn unfound(c: &Collection, key: &str) -> String {
     let Key::Natural { fields } = &c.key else {
         return "0".into();
     };
-    let key = key_json(c, "");
     let real: Vec<String> = fields
         .iter()
         .map(|f| format!("typeof({}) = 'real'", quoted(f)))
@@ -171,15 +172,25 @@ fn inexact_sql(c: &Collection) -> String {
         .enumerate()
         .map(|(i, f)| format!("{} = json_extract({key}, '$[{i}]')", quoted(f)))
         .collect();
+    let endless: Vec<String> = fields
+        .iter()
+        .map(|f| format!("{} IN (9e999, -9e999)", quoted(f)))
+        .collect();
     format!(
-        "CASE WHEN {} THEN NOT ({}) ELSE 0 END",
+        "(({}) AND (NOT ({}) OR {}))",
         real.join(" OR "),
-        found.join(" AND ")
+        found.join(" AND "),
+        endless.join(" OR ")
     )
 }
 
-/// Whether the table holds a row that `key` is recorded for and does not find: one whose key
-/// holds a real of more digits than the key recorded does.
+/// An expression over a row of `c`'s table: 1 where the row cannot be sent for its key.
+fn inexact_sql(c: &Collection) -> String {
+    format!("COALESCE({}, 0)", unfound(c, &key_json(c, "")))
+}
+
+/// Whether the table holds a row that `key` is recorded for and that cannot be sent for its
+/// key.
 pub(crate) fn inexact(db: &Db, c: &Collection, key: &str) -> Result<bool> {
     let Key::Natural { fields } = &c.key else {
         return Ok(false);
@@ -188,39 +199,48 @@ pub(crate) fn inexact(db: &Db, c: &Collection, key: &str) -> Result<bool> {
         return Ok(false);
     }
     let text = Value::Text(key.into());
-    let kinds = db.query(
-        "SELECT type = 'real' FROM json_each(?1) ORDER BY key",
+    let parts = db.query(
+        "SELECT type = 'real', atom FROM json_each(?1) ORDER BY key",
         std::slice::from_ref(&text),
     )?;
-    if kinds.len() != fields.len() || !kinds.iter().any(|k| k[0] == Value::Int(1)) {
+    let real = |part: &Vec<Value>| part[0] == Value::Int(1);
+    if parts.len() != fields.len() || !parts.iter().any(real) {
         return Ok(false);
     }
-    // The row is looked for through the key's index, within what the digits dropped could be.
-    let near: Vec<String> = fields
-        .iter()
-        .zip(&kinds)
-        .enumerate()
-        .map(|(i, (f, kind))| {
-            let v = format!("json_extract(?1, '$[{i}]')");
-            if kind[0] == Value::Int(1) {
-                format!(
-                    "{f} BETWEEN {v} - abs({v}) * 1e-14 AND {v} + abs({v}) * 1e-14",
-                    f = quoted(f)
-                )
-            } else {
-                format!("{} = {v}", quoted(f))
-            }
-        })
-        .collect();
+    // The row is looked for through the key's index: each real of it lies within far more
+    // than the digits a recorded key drops of what the key reads as, and one the key reads as
+    // endless is past every real of 15 digits. Which of those rows it is, the condition says.
+    let mut params = vec![text];
+    let mut near = Vec::new();
+    for (i, (f, part)) in fields.iter().zip(&parts).enumerate() {
+        let (Value::Int(1), Value::Real(v)) = (&part[0], &part[1]) else {
+            near.push(format!("{} = json_extract(?1, '$[{i}]')", quoted(f)));
+            continue;
+        };
+        let (low, high) = if v.is_infinite() {
+            let edge = 1e308_f64.copysign(*v);
+            (edge.min(*v), edge.max(*v))
+        } else {
+            let span = (v.abs() * 1e-9).max(1e-300);
+            (v - span, v + span)
+        };
+        params.extend([Value::Real(low), Value::Real(high)]);
+        near.push(format!(
+            "{} BETWEEN ?{} AND ?{}",
+            quoted(f),
+            params.len() - 1,
+            params.len()
+        ));
+    }
     let held = db.query(
         &format!(
-            "SELECT 1 FROM {} WHERE {} AND {} = ?1 AND NOT ({}) LIMIT 1",
+            "SELECT 1 FROM {} WHERE {} AND {} = ?1 AND {} LIMIT 1",
             main_table(&c.table),
             near.join(" AND "),
             key_json(c, ""),
-            where_key(c)
+            unfound(c, "?1")
         ),
-        &[text],
+        &params,
     )?;
     Ok(!held.is_empty())
 }

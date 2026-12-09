@@ -132,6 +132,9 @@ pub struct Unsendable {
     /// not UTF-8 this shows a replacement character for each byte that is not, and where it is
     /// [`Unsent::InexactKey`] it is not the key the row holds.
     pub key: String,
+    /// The bytes of the key recorded: those of `key`, unless the key is not UTF-8. Two rows
+    /// held are two rows where these differ, though `key` reads the same.
+    pub key_bytes: Vec<u8>,
     pub why: Unsent,
 }
 
@@ -143,8 +146,10 @@ pub enum Unsent {
     NotUtf8,
     /// The row is of a collection keyed by its fields, and its key holds text that is not UTF-8.
     KeyNotUtf8,
-    /// The row is of a collection keyed by its fields, and its key holds a real of more digits
-    /// than the 15 the key recorded holds, so the key recorded does not find the row.
+    /// The row is of a collection keyed by its fields, and its key holds a real that the key
+    /// recorded for the row does not carry: one of more digits than the key recorded holds, so
+    /// that the key does not find the row, or one that is not finite, which no device that
+    /// received it could record.
     InexactKey,
 }
 
@@ -933,18 +938,20 @@ impl<'d> Ctx<'d> {
     }
 
     /// The rows held back because they cannot be sent as written, once each, by collection and
-    /// key.
+    /// the bytes of the key.
     pub(crate) fn unsendable(&self) -> Vec<Unsendable> {
         let mut out: Vec<Unsendable> = Vec::new();
         for u in &self.unsendable {
             if !out
                 .iter()
-                .any(|o| o.collection == u.collection && o.key == u.key)
+                .any(|o| o.collection == u.collection && o.key_bytes == u.key_bytes)
             {
                 out.push(u.clone());
             }
         }
-        out.sort_by(|a, b| (&a.collection, &a.key).cmp(&(&b.collection, &b.key)));
+        out.sort_by(|a, b| {
+            (&a.collection, &a.key, &a.key_bytes).cmp(&(&b.collection, &b.key, &b.key_bytes))
+        });
         out
     }
 
@@ -961,7 +968,7 @@ impl<'d> Ctx<'d> {
             || self
                 .unsendable
                 .iter()
-                .any(|u| u.collection == collection && u.key == key)
+                .any(|u| u.collection == collection && u.key_bytes == key.as_bytes())
     }
 
     /// Notes that collecting left the row at `key` waiting behind a row it held back whole.

@@ -1440,7 +1440,7 @@ impl<A: Apply> Steps<'_, A> {
                     if !applied
                         .unsendable
                         .iter()
-                        .any(|u| u.collection == row.collection && u.key == row.key)
+                        .any(|u| u.collection == row.collection && u.key_bytes == row.key_bytes)
                     {
                         applied.unsendable.push(row);
                     }

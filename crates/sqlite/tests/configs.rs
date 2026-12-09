@@ -1542,8 +1542,8 @@ async fn a_real_written_to_an_integer_natural_key_is_synced_or_refused() {
         &mut peers,
         "codes",
         "INSERT INTO codes (code, label) VALUES (1.0 / 3, 'a')",
-        "SELECT typeof(code) || ' ' || printf('%!.17g', code) || ' ' || label FROM codes",
-        &["real 0.33333333333333331 a"],
+        "SELECT typeof(code) || ' ' || (code = 1.0 / 3) || ' ' || label FROM codes",
+        &["real 1 a"],
     )
     .await;
 }

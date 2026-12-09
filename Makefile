@@ -1,4 +1,4 @@
-.PHONY: check deep bench fmt-check lint deny advisories test wasm lean lean-diff
+.PHONY: check deep bench fmt-check lint deny advisories test test-sqlite wasm lean lean-diff
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
@@ -30,6 +30,27 @@ test:
 		|| { echo 'make test needs cargo-nextest: cargo install cargo-nextest --locked' >&2; exit 1; }
 	cargo nextest run --workspace --all-features --locked
 	cargo test --doc --workspace --all-features --locked
+
+# The adapter's and the client's tests against another SQLite than the one the build bundles:
+# `make test-sqlite SQLITE_SRC=dir`, for a directory holding that release's amalgamation
+# (sqlite3.c and sqlite3.h). An application may link a newer SQLite than this workspace does,
+# and what the kernel records for a row is text SQLite writes.
+SQLITE_OUT := $(CURDIR)/target/sqlite
+SQLITE_FLAGS := -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_API_ARMOR \
+	-DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_FTS3 \
+	-DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 \
+	-DSQLITE_ENABLE_LOAD_EXTENSION=1 -DSQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_ENABLE_RTREE \
+	-DSQLITE_ENABLE_STAT4 -DSQLITE_ENABLE_UNLOCK_NOTIFY -DSQLITE_SOUNDEX -DSQLITE_THREADSAFE=1 \
+	-DSQLITE_USE_URI -DHAVE_USLEEP=1 -DHAVE_ISNAN
+test-sqlite:
+	@test -f "$(SQLITE_SRC)/sqlite3.c" \
+		|| { echo 'make test-sqlite SQLITE_SRC=<directory holding sqlite3.c and sqlite3.h>' >&2; exit 1; }
+	mkdir -p $(SQLITE_OUT)/lib
+	$(CC) -O2 -w $(SQLITE_FLAGS) -c "$(SQLITE_SRC)/sqlite3.c" -o $(SQLITE_OUT)/lib/sqlite3.o
+	$(AR) rcs $(SQLITE_OUT)/lib/libsqlite3.a $(SQLITE_OUT)/lib/sqlite3.o
+	LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_STATIC=1 SQLITE3_LIB_DIR=$(SQLITE_OUT)/lib \
+		SQLITE3_INCLUDE_DIR="$(SQLITE_SRC)" CARGO_TARGET_DIR=$(SQLITE_OUT) \
+		cargo nextest run -p fongo-sync-sqlite -p fongo-sync-client --all-features --locked
 
 wasm:
 	cargo build -p fongo-sync-protocol --target wasm32-unknown-unknown --locked

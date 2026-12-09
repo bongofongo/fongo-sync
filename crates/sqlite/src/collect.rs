@@ -276,6 +276,7 @@ impl Replica {
                     cx.unsendable.push(Unsendable {
                         collection: name.to_string(),
                         key: String::from_utf8_lossy(raw).into_owned(),
+                        key_bytes: raw.to_vec(),
                         why: Unsent::KeyNotUtf8,
                     });
                 } else {
@@ -365,6 +366,7 @@ impl Replica {
                 cx.unsendable.push(Unsendable {
                     collection: self.collection(item.idx).name.clone(),
                     key: item.key.clone(),
+                    key_bytes: item.key.clone().into_bytes(),
                     why,
                 });
                 item.waits = true;

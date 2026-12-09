@@ -20,6 +20,11 @@ const NOTES: &str = "SELECT body FROM notes ORDER BY 1";
 const TAGS: &str =
     "SELECT typeof(tag) || ' ' || tag || ' ' || n || ' ' || note FROM tags ORDER BY 1";
 
+/// A real the key recorded finds only where SQLite's JSON keeps every digit of a real, and one
+/// no key can carry to another device.
+const THIRD: &str = "1.0 / 3";
+const ENDLESS: &str = "9e999";
+
 fn registry() -> Registry {
     Registry::new(vec![
         Collection::minted("notes", "notes", "id").field("body"),
@@ -148,6 +153,13 @@ impl Devices {
             .unwrap()
     }
 
+    async fn ints(&mut self, i: usize, sql: &str) -> Vec<i64> {
+        sqlx::query_scalar(sql)
+            .fetch_all(&mut self.conns[i])
+            .await
+            .unwrap()
+    }
+
     async fn int(&mut self, i: usize, sql: &str) -> i64 {
         sqlx::query_scalar(sql)
             .fetch_one(&mut self.conns[i])
@@ -163,6 +175,12 @@ impl Devices {
                 AND abs({real}) < 9e999"
         );
         self.int(0, &sql).await == 1
+    }
+
+    /// The key the linked SQLite records for a row whose key is `real`.
+    async fn recorded(&mut self, real: &str) -> String {
+        let sql = format!("SELECT json_array({real})");
+        self.lines(0, &sql).await.remove(0)
     }
 
     async fn marks(&mut self, i: usize) -> i64 {
@@ -255,62 +273,75 @@ async fn a_key_that_is_not_utf8_holds_its_row_and_no_other() {
 
 #[tokio::test]
 async fn a_key_the_key_recorded_does_not_find_holds_its_row_however_it_came() {
-    let third = "real 0.333333333333333";
-    let cases: [(&str, &[&str], Vec<String>); 5] = [
-        (
-            "UPDATE tags SET tag = 1.0 / 3 WHERE tag = 'a'",
-            &[],
-            vec!["text m 1 x".into()],
-        ),
-        (
-            "INSERT INTO tags VALUES (1.0 / 3, 2, 'n');
-             DELETE FROM tags WHERE n = 2;
-             INSERT INTO tags VALUES (1.0 / 3, 2, 'again')",
-            &["text a 1 x"],
-            vec!["text a 1 x".into(), "text m 2 again".into()],
-        ),
-        (
-            "INSERT INTO tags VALUES ('tmp', 2, 'n');
-             UPDATE tags SET tag = 1.0 / 3 WHERE n = 2",
-            &["text a 1 x"],
-            vec!["text a 1 x".into(), "text m 2 n".into()],
-        ),
-        (
-            "INSERT INTO tags VALUES (0.333333333333333, 2, 'exact'), (1.0 / 3, 3, 'inexact')",
-            &["text a 1 x"],
-            vec![
-                format!("{third} 2 exact"),
-                "text a 1 x".into(),
-                "text m 3 inexact".into(),
-            ],
-        ),
-        (
-            "INSERT INTO tags VALUES (1.0 / 3, 2, 'n')",
-            &["text a 1 x"],
-            vec!["text a 1 x".into(), "text m 2 n".into()],
-        ),
-    ];
-    for how in HOWS {
-        for (write, held, end) in &cases {
-            let case = format!("{how:?}: {write}");
-            let mut d = Devices::new(83, how, &[], false).await;
-            d.run(0, "INSERT INTO tags VALUES ('a', 1, 'x')").await;
-            d.send(0).await;
-            d.receive(1).await;
-            d.run(0, write).await;
-            for _ in 0..2 {
+    for real in [THIRD, ENDLESS] {
+        let mut cases: Vec<(String, &[&str], Vec<String>)> = vec![
+            (
+                format!("UPDATE tags SET tag = {real} WHERE tag = 'a'"),
+                &[],
+                vec!["text m 1 x".into()],
+            ),
+            (
+                format!(
+                    "INSERT INTO tags VALUES ({real}, 2, 'n');
+                     DELETE FROM tags WHERE n = 2;
+                     INSERT INTO tags VALUES ({real}, 2, 'again')"
+                ),
+                &["text a 1 x"],
+                vec!["text a 1 x".into(), "text m 2 again".into()],
+            ),
+            (
+                format!(
+                    "INSERT INTO tags VALUES ('tmp', 2, 'n');
+                     UPDATE tags SET tag = {real} WHERE n = 2"
+                ),
+                &["text a 1 x"],
+                vec!["text a 1 x".into(), "text m 2 n".into()],
+            ),
+            (
+                format!("INSERT INTO tags VALUES ({real}, 2, 'n')"),
+                &["text a 1 x"],
+                vec!["text a 1 x".into(), "text m 2 n".into()],
+            ),
+        ];
+        if real == THIRD {
+            // Beside the row the key recorded for it does find.
+            cases.push((
+                "INSERT INTO tags VALUES (0.333333333333333, 2, 'exact'), (1.0 / 3, 3, 'inexact')"
+                    .into(),
+                &["text a 1 x"],
+                vec![
+                    "real 0.333333333333333 2 exact".into(),
+                    "text a 1 x".into(),
+                    "text m 3 inexact".into(),
+                ],
+            ));
+        }
+        for how in HOWS {
+            for (write, held, end) in &cases {
+                let case = format!("{how:?}: {write}");
+                let mut d = Devices::new(83, how, &[], false).await;
+                if d.carried(real).await {
+                    continue;
+                }
+                d.run(0, "INSERT INTO tags VALUES ('a', 1, 'x')").await;
                 d.send(0).await;
                 d.receive(1).await;
-                assert_eq!(d.lines(1, TAGS).await, *held, "{case}");
-                assert!(d.marks(0).await > 0, "{case}");
+                d.run(0, write).await;
+                for _ in 0..2 {
+                    d.send(0).await;
+                    d.receive(1).await;
+                    assert_eq!(d.lines(1, TAGS).await, *held, "{case}");
+                    assert!(d.marks(0).await > 0, "{case}");
+                }
+                d.run(
+                    0,
+                    "UPDATE tags SET tag = 'm'
+                      WHERE typeof(tag) = 'real' AND tag <> 0.333333333333333",
+                )
+                .await;
+                let end: Vec<&str> = end.iter().map(String::as_str).collect();
+                d.ends(TAGS, &end, &case).await;
             }
-            d.run(
-                0,
-                "UPDATE tags SET tag = 'm' WHERE typeof(tag) = 'real' AND tag <> 0.333333333333333",
-            )
-            .await;
-            let end: Vec<&str> = end.iter().map(String::as_str).collect();
-            d.ends(TAGS, &end, &case).await;
         }
     }
 }
@@ -332,7 +363,6 @@ const REALS: &[&str] = &[
 ];
 
 #[tokio::test]
-#[ignore = "known fault: a real at the end of the range in a key is dropped unsent and its old key deleted elsewhere, and one that is not finite is sent and never shown"]
 async fn a_real_in_a_key_is_sent_as_written_or_its_row_is_held() {
     for how in HOWS {
         for real in REALS {
@@ -382,7 +412,6 @@ async fn a_real_in_a_key_is_sent_as_written_or_its_row_is_held() {
 /// Two keys that are not UTF-8 and read alike with a replacement character for each such byte
 /// are two rows held, and a row whose key is that reading itself is held by neither.
 #[tokio::test]
-#[ignore = "known fault: rows held for keys that are not UTF-8 are told apart by a reading that replaces those bytes, so two are reported as one and a row whose key is that reading is taken for a held one"]
 async fn a_key_that_reads_as_a_held_key_reads_is_not_taken_for_it() {
     let mut d = Devices::new(91, How::Collect, &[], false).await;
     d.run(
@@ -392,7 +421,18 @@ async fn a_key_that_reads_as_a_held_key_reads_is_not_taken_for_it() {
     )
     .await;
     let collected = d.replica.collect_reported(&mut d.conns[0]).await.unwrap();
-    assert_eq!(collected.unsendable.len(), 2, "{:?}", collected.unsendable);
+    let bytes: Vec<&[u8]> = collected
+        .unsendable
+        .iter()
+        .map(|u| u.key_bytes.as_slice())
+        .collect();
+    assert_eq!(bytes, [b"[\"\xfeA\"]".as_slice(), b"[\"\xffA\"]"]);
+    assert!(
+        collected
+            .unsendable
+            .iter()
+            .all(|u| u.key == "[\"\u{fffd}A\"]")
+    );
     let reading = "[\"\u{fffd}A\"]";
     let declared = d
         .replica
@@ -402,7 +442,8 @@ async fn a_key_that_reads_as_a_held_key_reads_is_not_taken_for_it() {
         !matches!(declared, Err(Error::Refused(Refusal::Unsendable { .. }))),
         "{declared:?}"
     );
-    d.send(0).await;
+    let outbox = d.replica.outbox(&mut d.conns[0], u32::MAX).await.unwrap();
+    d.hub.extend(outbox.changes);
     d.receive(1).await;
     let sent = "SELECT count(*) FROM tags WHERE tag = char(65533) || 'A' AND n = 3";
     assert_eq!(d.int(1, sent).await, 1);
@@ -410,14 +451,16 @@ async fn a_key_that_reads_as_a_held_key_reads_is_not_taken_for_it() {
 
 const FOUND: &[&str] = &[
     "INSERT INTO notes (id, body) VALUES (1, CAST(x'ff41' AS TEXT)), (2, 'two')",
-    "INSERT INTO tags VALUES (CAST(x'ff41' AS TEXT), 1, 'x'), ('b', 2, 'y'), (1.0 / 3, 3, 'z')",
+    "INSERT INTO tags VALUES (CAST(x'ff41' AS TEXT), 1, 'x'), ('b', 2, 'y'), (1.0 / 3, 3, 'z'),
+                             (9e999, 4, 'w')",
 ];
 
 const MEND: &str = "UPDATE notes SET body = 'one' WHERE id = 1;
                     UPDATE tags SET tag = 'a' WHERE n = 1;
-                    UPDATE tags SET tag = 'm' WHERE n = 3";
+                    UPDATE tags SET tag = 'm' WHERE n = 3;
+                    UPDATE tags SET tag = 'i' WHERE n = 4";
 
-const MENDED: &[&str] = &["text a 1 x", "text b 2 y", "text m 3 z"];
+const MENDED: &[&str] = &["text a 1 x", "text b 2 y", "text i 4 w", "text m 3 z"];
 
 #[tokio::test]
 async fn rows_an_install_finds_that_cannot_be_sent_are_held() {
@@ -428,7 +471,9 @@ async fn rows_an_install_finds_that_cannot_be_sent_are_held() {
             d.send(0).await;
             d.receive(1).await;
             assert_eq!(d.lines(1, NOTES).await, ["two"], "{case}");
-            assert_eq!(d.lines(1, TAGS).await, ["text b 2 y"], "{case}");
+            let sent = "SELECT n FROM tags ORDER BY 1";
+            let third: &[i64] = if d.carried(THIRD).await { &[3] } else { &[] };
+            assert_eq!(d.ints(1, sent).await, [&[2], third].concat(), "{case}");
             d.run(0, MEND).await;
             d.ends(TAGS, MENDED, &case).await;
             assert_eq!(d.lines(1, NOTES).await, ["one", "two"], "{case}");
@@ -444,7 +489,7 @@ async fn rows_a_resume_finds_that_cannot_be_sent_are_held() {
         d.run(
             0,
             "INSERT INTO notes (id, body) VALUES (3, 'three');
-             INSERT INTO tags VALUES ('c', 4, 'w')",
+             INSERT INTO tags VALUES ('c', 5, 'w')",
         )
         .await;
         d.send(0).await;
@@ -455,7 +500,7 @@ async fn rows_a_resume_finds_that_cannot_be_sent_are_held() {
         d.run(
             0,
             "UPDATE notes SET body = CAST(x'ff' AS TEXT) WHERE id = 3;
-             UPDATE tags SET tag = 2.0 / 3 WHERE n = 4",
+             UPDATE tags SET tag = -9e999 WHERE n = 5",
         )
         .await;
         d.replica.resume(&mut d.conns[0], send).await.unwrap();
@@ -466,7 +511,7 @@ async fn rows_a_resume_finds_that_cannot_be_sent_are_held() {
         d.run(
             0,
             "UPDATE notes SET body = 'three!' WHERE id = 3;
-             UPDATE tags SET tag = 'd' WHERE n = 4",
+             UPDATE tags SET tag = 'd' WHERE n = 5",
         )
         .await;
         d.settle().await;
@@ -486,13 +531,17 @@ fn listed(rows: &[fongo_sync_sqlite::Unsendable]) -> Vec<(&str, &str, Unsent)> {
 
 #[tokio::test]
 async fn every_collect_reports_the_rows_it_holds() {
-    let held = [
-        ("notes", "[1]", Unsent::NotUtf8),
-        ("tags", "[\"\u{fffd}A\"]", Unsent::KeyNotUtf8),
-        ("tags", "[0.333333333333333]", Unsent::InexactKey),
-    ];
     for steps in [false, true] {
         let mut d = Devices::new(86, How::Collect, FOUND, steps).await;
+        let (third, endless) = (d.recorded(THIRD).await, d.recorded(ENDLESS).await);
+        let mut held = vec![
+            ("notes", "[1]", Unsent::NotUtf8),
+            ("tags", "[\"\u{fffd}A\"]", Unsent::KeyNotUtf8),
+            ("tags", endless.as_str(), Unsent::InexactKey),
+        ];
+        if !d.carried(THIRD).await {
+            held.insert(2, ("tags", third.as_str(), Unsent::InexactKey));
+        }
         let (replica, conn) = (d.replica.clone(), &mut d.conns[0]);
         for _ in 0..2 {
             let collected: Collected = replica.collect_reported(conn).await.unwrap();
@@ -571,9 +620,7 @@ async fn a_change_from_elsewhere_to_a_held_row_is_applied_around_the_write_held(
             let shown = d.lines(0, NOTES).await;
             assert_eq!(d.lines(1, NOTES).await, shown, "{case}");
             assert_eq!(d.marks(0).await, 0, "{case}");
-            if !end.is_empty() {
-                assert_eq!(shown, end, "{case}");
-            }
+            assert_eq!(shown, end, "{case}");
         }
     }
 }
