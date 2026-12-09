@@ -1326,11 +1326,12 @@ async fn a_real_written_to_an_integer_natural_key_is_synced_or_refused() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: the kernel names tables unqualified, so a temporary table of the same name takes the rows it writes"]
 async fn a_temporary_table_named_as_a_synced_one_is_not_written_in_its_place() {
     let world = World::new(27);
     let mut hub = Vec::new();
     let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    // The checks read the tables as the application names them, which finds the temporary one.
+    peers[1].checking = false;
     peers[1]
         .run("CREATE TEMP TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT)")
         .await;
@@ -1338,8 +1339,40 @@ async fn a_temporary_table_named_as_a_synced_one_is_not_written_in_its_place() {
         .run("INSERT INTO items (code, title) VALUES ('X', 'a')")
         .await;
     settle(&mut peers, &mut hub).await;
+    assert_eq!(peers[1].int("SELECT count(*) FROM temp.items").await, 0);
+    world.later(5);
+    peers[0]
+        .run("UPDATE items SET title = 'b' WHERE code = 'X'")
+        .await;
+    peers[0]
+        .run("INSERT INTO items (code, title) VALUES ('Y', 'c')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    peers[0].run("DELETE FROM items WHERE code = 'Y'").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(peers[1].int("SELECT count(*) FROM temp.items").await, 0);
     peers[1].run("DROP TABLE temp.items").await;
-    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["X a"]);
+    peers[1].checking = true;
+    peers[1].midway().await;
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["X b"]);
+}
+
+/// A capture trigger is laid on the table its name finds, so an install made while a temporary
+/// table hides a synced one is refused.
+#[tokio::test]
+async fn an_install_while_a_temporary_table_hides_a_synced_one_is_refused() {
+    for hiding in [
+        "CREATE TEMP TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT)",
+        "CREATE TEMP VIEW Items AS SELECT 1 AS id, 'x' AS code, 'y' AS title",
+    ] {
+        let mut conn = World::new(63).connect(0).await;
+        for sql in ITEMS {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        sqlx::query(hiding).execute(&mut conn).await.unwrap();
+        refused_on(&mut conn, items()).await;
+    }
 }
 
 #[tokio::test]

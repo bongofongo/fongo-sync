@@ -10,7 +10,7 @@ use fongo_sync_core::plan::{self, Planned, RowAction};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
 use crate::collect::marked_at;
-use crate::db::{Db, as_gid, as_text, loaded, quoted, refused};
+use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted, refused};
 use crate::error::Result;
 use crate::image;
 use crate::registry::{Key, LocalDefault};
@@ -540,7 +540,7 @@ impl Replica {
         c: &crate::registry::Collection,
         column: &str,
     ) -> Result<Option<i64>> {
-        let (col, table) = (quoted(column), quoted(&c.table));
+        let (col, table) = (quoted(column), main_table(&c.table));
         let name = [Value::Text(c.name.clone())];
         let given = if db
             .query(
@@ -615,7 +615,7 @@ impl Replica {
                               WHERE d.collection = ?1 AND d.gone > 0
                                 AND i.local > COALESCE((SELECT max({col}) FROM {table}), 0)",
                             col = quoted(column),
-                            table = quoted(&c.table)
+                            table = main_table(&c.table)
                         ),
                         &[Value::Text(c.name.clone())],
                     )? {
@@ -658,11 +658,11 @@ impl Replica {
             }
         }
         let sql = if names.is_empty() {
-            format!("INSERT INTO {} DEFAULT VALUES", quoted(&c.table))
+            format!("INSERT INTO {} DEFAULT VALUES", main_table(&c.table))
         } else {
             format!(
                 "INSERT INTO {} ({}) VALUES ({})",
-                quoted(&c.table),
+                main_table(&c.table),
                 names.join(", "),
                 marks.join(", ")
             )
@@ -762,7 +762,7 @@ impl Replica {
         }
         let sql = format!(
             "UPDATE {} SET {} WHERE {}",
-            quoted(&c.table),
+            main_table(&c.table),
             sets.join(", "),
             where_key(c)
         );
@@ -840,7 +840,11 @@ impl Replica {
                 }
             }
         }
-        let sql = format!("DELETE FROM {} WHERE {}", quoted(&c.table), where_key(c));
+        let sql = format!(
+            "DELETE FROM {} WHERE {}",
+            main_table(&c.table),
+            where_key(c)
+        );
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
             match db.exec(&sql, &[tables::key_param(c, &key)?]) {
@@ -880,7 +884,7 @@ impl Replica {
                 &format!(
                     "UPDATE OR IGNORE {table} SET {col} = ?1 WHERE {col} = ?2 AND NOT EXISTS (
                         SELECT 1 FROM fongo_ids WHERE collection = ?3 AND key = {key})",
-                    table = quoted(&c.table),
+                    table = main_table(&c.table),
                     col = quoted(&field),
                     key = tables::key_json(c, &format!("{}.", quoted(&c.table)))
                 ),
@@ -896,7 +900,7 @@ impl Replica {
             db.exec(
                 &format!(
                     "UPDATE OR IGNORE {} SET {col} = ?1 WHERE {col} = ?2",
-                    quoted(table),
+                    main_table(table),
                     col = quoted(column)
                 ),
                 &[Value::Int(kept), Value::Int(gone)],

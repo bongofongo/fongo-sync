@@ -90,7 +90,8 @@ to a global one) or natural (key fields every replica derives the same id from).
 plain values or references to minted collections, merged by clock or by greatest value; a
 reference may own its row, which then goes with its target. An install or resume checks the
 tables against the registry and refuses, with `Error::Registry` and changing nothing, what they
-cannot carry: a table that is not one of the main database, or that two collections name; a
+cannot carry: a table that is not one of the main database, that a temporary table or view of
+the same name hides, or that two collections name; a
 minted key that is not the table's `INTEGER PRIMARY KEY`; a natural key that neither the rowid
 nor a unique index over some of its columns holds unique (a partial index does not count), or
 that has a column declared `BLOB`; a key or identity column whose collation is not `BINARY`; a

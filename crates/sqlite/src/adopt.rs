@@ -85,7 +85,7 @@ impl Replica {
                             "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
                              SELECT ?1, {}, 0, 0 FROM {}",
                             crate::tables::key_json(c, ""),
-                            crate::db::quoted(&c.table)
+                            crate::db::main_table(&c.table)
                         ),
                         &[Value::Text(c.name.clone())],
                     )?;

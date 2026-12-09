@@ -7,7 +7,7 @@ use fongo_sync_core::Value;
 use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::Columns;
 
-use crate::db::{Db, as_int, as_text, quoted};
+use crate::db::{Db, as_int, as_text, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::registry::{Collection, Key, LocalDefault, Registry};
 
@@ -99,7 +99,7 @@ pub(crate) fn read_row(db: &Db, c: &Collection, key: &str) -> Result<Option<Row>
     };
     let sql = format!(
         "SELECT {select} FROM {} WHERE {}",
-        quoted(&c.table),
+        main_table(&c.table),
         where_key(c)
     );
     let rows = db.query(&sql, &[key_param(c, key)?])?;
@@ -116,7 +116,11 @@ pub(crate) fn read_row(db: &Db, c: &Collection, key: &str) -> Result<Option<Row>
 pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Vec<(String, Row)>> {
     let mut columns = vec![key_json(c, "")];
     columns.extend(c.fields.iter().map(|f| quoted(&f.name)));
-    let sql = format!("SELECT {} FROM {}", columns.join(", "), quoted(&c.table));
+    let sql = format!(
+        "SELECT {} FROM {}",
+        columns.join(", "),
+        main_table(&c.table)
+    );
     let mut out = Vec::new();
     for values in db.query(&sql, &[])? {
         let key = as_text(&values[0])?.to_string();
@@ -141,7 +145,7 @@ pub(crate) fn rows_naming(
     let sql = format!(
         "SELECT {} FROM {} WHERE {} = ?1",
         key_json(c, ""),
-        quoted(&c.table),
+        main_table(&c.table),
         quoted(column)
     );
     db.query(&sql, &[Value::Int(local)])?
@@ -265,7 +269,7 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
 }
 
 /// Refuses a registry the tables cannot carry, before anything is laid down. Every table is one
-/// of the main database, and no two collections share one. A minted key is the table's
+/// of the main database that no temporary table hides, and no two collections share one. A minted key is the table's
 /// `INTEGER PRIMARY KEY`. A natural key is held unique by the rowid, which is then one of its
 /// columns, or by a unique index over some of them, and none of its columns is declared `BLOB`,
 /// which the recorded key does not carry. Key and identity columns compare as `BINARY`, as the
@@ -279,6 +283,12 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         if !in_main(db, table)? {
             return bad(format!(
                 "table `{table}` does not exist in the main database"
+            ));
+        }
+        // A trigger is laid on the table its name finds, which is the temporary one.
+        if hidden(db, table)? {
+            return bad(format!(
+                "a temporary table or view named `{table}` hides the table"
             ));
         }
         if !tables.insert(table.to_lowercase()) {
@@ -386,6 +396,15 @@ fn in_main(db: &Db, table: &str) -> Result<bool> {
     Ok(!found.is_empty())
 }
 
+fn hidden(db: &Db, table: &str) -> Result<bool> {
+    let found = db.query(
+        "SELECT 1 FROM temp.sqlite_master
+          WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE",
+        &[Value::Text(table.into())],
+    )?;
+    Ok(!found.is_empty())
+}
+
 fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
     db.query(
         "SELECT name, type, pk FROM pragma_table_info(?1, 'main')",
@@ -431,7 +450,7 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     for c in registry.collections() {
         let table = sql_text(&c.table);
         let info = db.query(
-            &format!("SELECT name, \"notnull\", pk, type FROM pragma_table_info({table})"),
+            &format!("SELECT name, \"notnull\", pk, type FROM pragma_table_info({table}, 'main')"),
             &[],
         )?;
         if info.is_empty() {
@@ -490,7 +509,7 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
 /// and WITHOUT ROWID tables (always an index).
 fn has_primary_key_index(db: &Db, table: &str) -> Result<bool> {
     let rows = db.query(
-        &format!("SELECT count(*) FROM pragma_index_list({table}) WHERE origin = 'pk'"),
+        &format!("SELECT count(*) FROM pragma_index_list({table}, 'main') WHERE origin = 'pk'"),
         &[],
     )?;
     Ok(rows.first().map(|r| as_int(&r[0])).transpose()? != Some(0))
