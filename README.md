@@ -90,7 +90,8 @@ to a global one) or natural (key fields every replica derives the same id from).
 plain values or references to minted collections, merged by clock or by greatest value; a
 reference may own its row, which then goes with its target. An install or resume checks the
 tables against the registry and refuses, with `Error::Registry` and changing nothing, what they
-cannot carry: a table that is not one of the main database, or that two collections name; a
+cannot carry: a table that is not one of the main database, that a temporary table or view of
+the same name hides, or that two collections name; a
 minted key that is not the table's `INTEGER PRIMARY KEY`; a natural key that neither the rowid
 nor a unique index over some of its columns holds unique (a partial index does not count), or
 that has a column declared `BLOB`; a key or identity column whose collation is not `BINARY`; a
@@ -99,7 +100,20 @@ not prepare. The triggers an install lays capture a key changed through any name
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again. A natural
 key holds integers and text: a real is recorded to 15 significant digits,
-so a row whose key needs more is not sent. A collection can also declare:
+so a row whose key needs more is not sent. A row of a natural collection whose key changes is
+removed at the old key and made at the new one. One that is back at the key it was last
+collected at by the next collect, by whatever way and edited or not, is the record it was, and
+only its edits are sent. One that reaches a key another row was collected at is sent as a new
+record there, as a row inserted there is, so it outlasts a removal of that key made elsewhere
+meanwhile; so is a row that comes back to its own key after resting at a key another row was
+collected at. What tells a row that came back from another row is a number the row's mark
+carries from the key it left, kept as a negative `gone` in `fongo_dirty`; the layout is still 6.
+A build from before reads such a mark as it reads one that carries nothing, and the triggers
+its install lays carry nothing, so under it a row moved into a key another row left is sent as
+edits of the record at that key, as that build always sent it, and nothing else differs. A
+resume forgets what the marks carry, since rows may have moved unseen while capture was off:
+a row that comes back to its key after one is sent as a new record. A collection can also
+declare:
 
 - identities, such as an ISBN column. When two replicas create the same thing independently,
   the two entities become one on every replica: the kernel records that their ids are aliases,
@@ -418,9 +432,13 @@ Not yet here: a server, an HTTP transport, and blob transfer.
 make check
 ```
 
-`make check` formats, lints, tests, builds the protocol for wasm and checks the proofs, as CI
-does. It needs [cargo-nextest](https://nexte.st), which runs every test in a process of its own
-with all test binaries at once, and [Lean](#verification) through `elan`.
+`make check` formats, lints, checks the dependencies' licences and sources, tests, builds the
+protocol for wasm and checks the proofs, as CI does. It needs
+[cargo-nextest](https://nexte.st), which runs every test in a process of its own with all test
+binaries at once, [cargo-deny](https://embarkstudios.github.io/cargo-deny/), and
+[Lean](#verification) through `elan`. `make advisories` checks `Cargo.lock` against the
+advisory database; it is run by hand, since that database changes without this repository
+changing.
 
 ## Files
 
@@ -628,6 +646,8 @@ One chain, each link checked against the one above it:
    registry the model cannot answer for is refused. Random scripts run in `tests/property.rs`,
    and in `tests/identity_upgrade.rs` for replicas that upgrade, each at its own time, to a
    registry declaring an identity over rows that already share it,
+   and `tests/moved_keys.rs` moves natural rows among each other's keys against removals made
+   elsewhere,
    every script up to a small length in `tests/exhaustive.rs`, both repeatable from a seed;
    `make deep` runs them longer; both, and `tests/differential.rs`, also collect in bounded
    steps of sizes each case picks, checking the model after every step, some on a clock that moves

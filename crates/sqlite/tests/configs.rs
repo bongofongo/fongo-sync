@@ -377,7 +377,6 @@ async fn a_field_unknown_when_its_changes_arrived_is_merged_by_its_later_strateg
 // AUTOINCREMENT.
 
 #[tokio::test]
-#[ignore = "known fault: the kernel picks a local id from the largest in use, so it gives a row from elsewhere an id AUTOINCREMENT retired"]
 async fn an_autoincrement_id_is_not_given_again() {
     let schema = &[
         "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE, title TEXT)",
@@ -1327,11 +1326,12 @@ async fn a_real_written_to_an_integer_natural_key_is_synced_or_refused() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: the kernel names tables unqualified, so a temporary table of the same name takes the rows it writes"]
 async fn a_temporary_table_named_as_a_synced_one_is_not_written_in_its_place() {
     let world = World::new(27);
     let mut hub = Vec::new();
     let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    // The checks read the tables as the application names them, which finds the temporary one.
+    peers[1].checking = false;
     peers[1]
         .run("CREATE TEMP TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT)")
         .await;
@@ -1339,12 +1339,43 @@ async fn a_temporary_table_named_as_a_synced_one_is_not_written_in_its_place() {
         .run("INSERT INTO items (code, title) VALUES ('X', 'a')")
         .await;
     settle(&mut peers, &mut hub).await;
+    assert_eq!(peers[1].int("SELECT count(*) FROM temp.items").await, 0);
+    world.later(5);
+    peers[0]
+        .run("UPDATE items SET title = 'b' WHERE code = 'X'")
+        .await;
+    peers[0]
+        .run("INSERT INTO items (code, title) VALUES ('Y', 'c')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    peers[0].run("DELETE FROM items WHERE code = 'Y'").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(peers[1].int("SELECT count(*) FROM temp.items").await, 0);
     peers[1].run("DROP TABLE temp.items").await;
-    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["X a"]);
+    peers[1].checking = true;
+    peers[1].midway().await;
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["X b"]);
+}
+
+/// A capture trigger is laid on the table its name finds, so an install made while a temporary
+/// table hides a synced one is refused.
+#[tokio::test]
+async fn an_install_while_a_temporary_table_hides_a_synced_one_is_refused() {
+    for hiding in [
+        "CREATE TEMP TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT)",
+        "CREATE TEMP VIEW Items AS SELECT 1 AS id, 'x' AS code, 'y' AS title",
+    ] {
+        let mut conn = World::new(63).connect(0).await;
+        for sql in ITEMS {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        sqlx::query(hiding).execute(&mut conn).await.unwrap();
+        refused_on(&mut conn, items()).await;
+    }
 }
 
 #[tokio::test]
-#[ignore = "known fault: the kernel picks the largest local id plus one, which overflows past i64::MAX, so a row from elsewhere waits for ever"]
 async fn a_row_from_elsewhere_finds_an_id_when_the_largest_is_taken() {
     let world = World::new(28);
     let mut hub = Vec::new();
@@ -1364,8 +1395,33 @@ async fn a_row_from_elsewhere_finds_an_id_when_the_largest_is_taken() {
     );
 }
 
+/// An `AUTOINCREMENT` table that has given its largest id refuses the application's own inserts,
+/// and a row from elsewhere waits as they do, rather than take an id the table retired.
 #[tokio::test]
-#[ignore = "known fault: a row moved into a natural key another row left is sent as edits of the old entity, so a concurrent delete of that key removes it"]
+async fn a_row_from_elsewhere_waits_when_an_autoincrement_table_is_spent() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE, title TEXT)",
+    ];
+    let world = World::new(60);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, items).await;
+    peers[1]
+        .run("INSERT INTO items (id, title) VALUES (9223372036854775807, 'max')")
+        .await;
+    peers[1].run("DELETE FROM items").await;
+    peers[1].push(&mut hub).await;
+    peers[0].pull(&hub).await;
+    world.later(5);
+    peers[0]
+        .run("INSERT INTO items (title) VALUES ('new')")
+        .await;
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(applied.held.len(), 1, "{applied:?}");
+    assert_eq!(peers[1].lines(ITEM_ROWS).await, Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn a_row_moved_into_a_natural_key_another_row_left_converges() {
     let schema = &["CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)"];
     let world = World::new(29);
@@ -1387,6 +1443,221 @@ async fn a_row_moved_into_a_natural_key_another_row_left_converges() {
         .await;
     settle(&mut peers, &mut hub).await;
     same_everywhere(&mut peers, "SELECT tag || ' ' || n FROM tags ORDER BY 1").await;
+}
+
+const NOTED: &[&str] = &["CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER, note TEXT)"];
+
+fn noted() -> Registry {
+    Registry::new(vec![
+        Collection::natural("tags", "tags", &["tag"])
+            .field("tag")
+            .field("n")
+            .field("note"),
+    ])
+    .unwrap()
+}
+
+/// A row that leaves its key and comes back to it before a collect, by whatever way and edited
+/// or not on the way, is the entity it was: only what was edited is sent, so a note another
+/// replica wrote meanwhile stays.
+#[tokio::test]
+async fn a_natural_row_moved_away_and_back_sends_only_what_was_edited() {
+    let ways: [(&[&str], Option<i64>); 5] = [
+        (
+            &[
+                "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+                "UPDATE tags SET tag = 'a' WHERE tag = 'b'",
+            ],
+            None,
+        ),
+        (
+            &[
+                "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+                "UPDATE tags SET tag = 'c' WHERE tag = 'b'",
+                "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+            ],
+            None,
+        ),
+        (
+            &[
+                "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+                "UPDATE tags SET n = 2 WHERE tag = 'b'",
+                "UPDATE tags SET tag = 'a' WHERE tag = 'b'",
+            ],
+            Some(2),
+        ),
+        (
+            &[
+                "UPDATE tags SET tag = 'b', n = 2 WHERE tag = 'a'",
+                "UPDATE tags SET tag = 'c' WHERE tag = 'b'",
+                "UPDATE tags SET n = 3 WHERE tag = 'c'",
+                "UPDATE tags SET tag = 'a', n = 4 WHERE tag = 'c'",
+            ],
+            Some(4),
+        ),
+        (
+            &[
+                "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+                "UPDATE tags SET tag = 'a' WHERE tag = 'b'",
+                "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+                "UPDATE tags SET tag = 'a' WHERE tag = 'b'",
+                "UPDATE tags SET n = 5 WHERE tag = 'a'",
+            ],
+            Some(5),
+        ),
+    ];
+    for (way, edited) in ways {
+        let world = World::new(58);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, NOTED, noted).await;
+        peers[0]
+            .run("INSERT INTO tags (tag, n) VALUES ('a', 1)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[1].run("UPDATE tags SET note = 'kept'").await;
+        peers[1].push(&mut hub).await;
+        world.later(5);
+        // The write check counts a row that reaches a key as written there whole.
+        peers[0].checking = false;
+        for sql in way {
+            peers[0].run(sql).await;
+        }
+        let sent = peers[0].push(&mut hub).await;
+        let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
+        let expected: &[&str] = if edited.is_some() { &["n"] } else { &[] };
+        assert_eq!(fields, expected, "{way:?} sent {sent:?}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(
+                &mut peers,
+                "SELECT tag || ' ' || n || ' ' || note FROM tags"
+            )
+            .await,
+            [format!("a {} kept", edited.unwrap_or(1))],
+            "{way:?}"
+        );
+    }
+}
+
+/// Marks that carry the key their row left are read by a build from before they did, whose
+/// install lays triggers that carry nothing: under it, and under this build after it, what the
+/// application wrote reaches every replica.
+#[tokio::test]
+async fn marks_that_carry_a_key_are_read_by_an_earlier_build() {
+    let read = "SELECT tag || ' ' || n FROM tags ORDER BY 1";
+    for writes_under_it in [false, true] {
+        let world = World::new(64);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, NOTED, noted).await;
+        peers[0]
+            .run("INSERT INTO tags (tag, n) VALUES ('a', 1), ('c', 3), ('e', 5), ('g', 7)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        // The write check counts a row that reaches a key as written there whole.
+        peers[0].checking = false;
+        for sql in [
+            "UPDATE tags SET tag = 'x' WHERE tag = 'a'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+            "UPDATE tags SET tag = 'y' WHERE tag = 'e'",
+            "UPDATE tags SET tag = 'z', n = 8 WHERE tag = 'g'",
+        ] {
+            peers[0].run(sql).await;
+        }
+        let carried = peers[0]
+            .int("SELECT count(*) FROM fongo_dirty WHERE gone < 0")
+            .await;
+        assert_eq!(carried, 3);
+        support::earlier_triggers(&mut peers[0].conn).await;
+        if writes_under_it {
+            for sql in [
+                "UPDATE tags SET tag = 'e' WHERE tag = 'y'",
+                "UPDATE tags SET tag = 'w' WHERE tag = 'x'",
+                "UPDATE tags SET n = 9 WHERE tag = 'z'",
+                "UPDATE tags SET tag = 'g' WHERE tag = 'z'",
+                "INSERT INTO tags (tag, n) VALUES ('x', 4)",
+            ] {
+                peers[0].run(sql).await;
+            }
+        }
+        let written = peers[0].lines(read).await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, read).await, written);
+        // This build again, over whatever marks the earlier one left.
+        world.later(5);
+        peers[0]
+            .run("UPDATE tags SET tag = 'q' WHERE tag = 'a'")
+            .await;
+        peers[0].install().await;
+        for sql in [
+            "UPDATE tags SET tag = 'a' WHERE tag = 'q'",
+            "UPDATE tags SET tag = 'c' WHERE tag = 'x'",
+        ] {
+            peers[0].run(sql).await;
+        }
+        let written = peers[0].lines(read).await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, read).await, written);
+    }
+}
+
+/// Rows that pass through each other's keys end where the application put them on every
+/// replica, whichever of them a key's mark last saw, and against a removal made elsewhere of
+/// any key they passed through: each ends at a key it was not collected at, or came back to
+/// its own after resting at a key another row was collected at, and so is a new record.
+#[tokio::test]
+async fn natural_rows_moved_through_each_others_keys_converge() {
+    let ways: [&[&str]; 4] = [
+        &[
+            "UPDATE tags SET tag = 'x' WHERE tag = 'a'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+            "UPDATE tags SET tag = 'c' WHERE tag = 'a'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'x'",
+        ],
+        &[
+            "UPDATE tags SET tag = 'x' WHERE tag = 'a'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+            "UPDATE tags SET tag = 'c' WHERE tag = 'x'",
+        ],
+        &[
+            "UPDATE tags SET tag = 'x' WHERE tag = 'a'",
+            "UPDATE tags SET n = 9 WHERE tag = 'c'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+        ],
+        &[
+            "DELETE FROM tags WHERE tag = 'a'",
+            "UPDATE tags SET tag = 'a' WHERE tag = 'c'",
+            "UPDATE tags SET tag = 'c' WHERE tag = 'a'",
+        ],
+    ];
+    for way in ways {
+        for removed in ["a", "c"] {
+            let world = World::new(59);
+            let mut hub = Vec::new();
+            let mut peers = peers_in(&world, 2, NOTED, noted).await;
+            peers[0]
+                .run("INSERT INTO tags (tag, n) VALUES ('a', 1), ('c', 3)")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            world.later(5);
+            peers[1]
+                .run(&format!("DELETE FROM tags WHERE tag = '{removed}'"))
+                .await;
+            peers[1].push(&mut hub).await;
+            world.later(5);
+            for sql in way {
+                peers[0].run(sql).await;
+            }
+            let read = "SELECT tag || ' ' || n FROM tags ORDER BY 1";
+            let written = peers[0].lines(read).await;
+            assert!(!written.is_empty());
+            peers[0].checking = false;
+            settle(&mut peers, &mut hub).await;
+            let shown = same_everywhere(&mut peers, read).await;
+            assert_eq!(shown, written, "{way:?}, {removed} removed elsewhere");
+        }
+    }
 }
 
 // Further configurations: a registry that changes between installs.

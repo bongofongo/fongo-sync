@@ -397,3 +397,9 @@ pub(crate) fn as_int(value: &Value) -> Result<i64> {
 pub(crate) fn quoted(name: &str) -> String {
     format!("\"{name}\"")
 }
+
+/// An application table as the kernel names it in its own statements: the main database's, which
+/// a temporary table of the same name would otherwise hide.
+pub(crate) fn main_table(name: &str) -> String {
+    format!("main.\"{name}\"")
+}

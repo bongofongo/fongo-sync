@@ -7,16 +7,17 @@ use fongo_sync_core::Value;
 use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::Columns;
 
-use crate::db::{Db, as_int, as_text, quoted};
+use crate::db::{Db, as_int, as_text, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::registry::{Collection, Key, LocalDefault, Registry};
 
-/// The wall clock in milliseconds, as the triggers stamp writes.
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
-/// removed or another row was inserted at; a removal outranks a move.
+/// removed or another row arrived at; a removal outranks a move. A negative value is not one of
+/// these: it is what a row that moved here carries (see [`triggers`]), and reads as none.
 pub(crate) const MOVED: i64 = 1;
 pub(crate) const REMOVED: i64 = 2;
 
+/// The wall clock in milliseconds, as the triggers stamp writes.
 pub(crate) const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
 const QUIET: &str = "WHEN COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
@@ -98,7 +99,7 @@ pub(crate) fn read_row(db: &Db, c: &Collection, key: &str) -> Result<Option<Row>
     };
     let sql = format!(
         "SELECT {select} FROM {} WHERE {}",
-        quoted(&c.table),
+        main_table(&c.table),
         where_key(c)
     );
     let rows = db.query(&sql, &[key_param(c, key)?])?;
@@ -115,7 +116,11 @@ pub(crate) fn read_row(db: &Db, c: &Collection, key: &str) -> Result<Option<Row>
 pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Vec<(String, Row)>> {
     let mut columns = vec![key_json(c, "")];
     columns.extend(c.fields.iter().map(|f| quoted(&f.name)));
-    let sql = format!("SELECT {} FROM {}", columns.join(", "), quoted(&c.table));
+    let sql = format!(
+        "SELECT {} FROM {}",
+        columns.join(", "),
+        main_table(&c.table)
+    );
     let mut out = Vec::new();
     for values in db.query(&sql, &[])? {
         let key = as_text(&values[0])?.to_string();
@@ -140,7 +145,7 @@ pub(crate) fn rows_naming(
     let sql = format!(
         "SELECT {} FROM {} WHERE {} = ?1",
         key_json(c, ""),
-        quoted(&c.table),
+        main_table(&c.table),
         quoted(column)
     );
     db.query(&sql, &[Value::Int(local)])?
@@ -193,10 +198,40 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
     // Each write is counted, and the row it marks takes its number. A row moved to another key
     // leaves the old key before it arrives at the new one: the old key takes the number before
     // the new key's.
-    let touch = format!(
+    let stamp = format!(
         "INSERT INTO fongo_dirty (collection, key, at, seq) VALUES ('{name}', {new}, {NOW}, {THIS_WRITE})
          ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq;"
     );
+    // A minted row at another id is another entity however it came there, and the mark of the id
+    // it reaches is only stamped. A natural row that comes back to the key it was collected at
+    // is the entity it was, and one that reaches a key another row was collected at is a new
+    // row there, as if inserted. To tell them apart, a row that leaves its key carries the
+    // number that key's mark was left with, as a negative `gone` in the mark of the key it is
+    // at, which every reader takes for none. It keeps the number through further keys, and is
+    // home where the mark it reaches holds that number and says only that a row moved from
+    // there. At any other key a row has left, it is a new row if the kernel holds an entity for
+    // that key; if it holds none the row is new there whatever the mark says, so the mark
+    // keeps what the row carries. A row whose key stays gives 0, which leaves the mark's `gone`
+    // as it is. This runs before the key left is marked, which overwrites what its mark
+    // carried, and is one statement so that an update off the key pays for one.
+    let reach = match &c.key {
+        Key::Minted { .. } => stamp,
+        Key::Natural { .. } => format!(
+            "INSERT INTO fongo_dirty (collection, key, at, seq, gone)
+             VALUES ('{name}', {new}, {NOW}, {THIS_WRITE},
+                     CASE WHEN {old} = {new} THEN 0
+                          ELSE COALESCE((SELECT gone FROM fongo_dirty
+                                          WHERE collection = '{name}' AND key = {old} AND gone < 0),
+                                        1 - {THIS_WRITE}) END)
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                gone = CASE WHEN excluded.gone = 0 THEN gone
+                            WHEN gone <= 0 THEN excluded.gone
+                            WHEN gone = 1 AND excluded.gone = -seq THEN 1
+                            WHEN EXISTS (SELECT 1 FROM fongo_ids
+                                          WHERE collection = '{name}' AND key = {new}) THEN 2
+                            ELSE excluded.gone END;"
+        ),
+    };
     vec![
         // A row inserted at a key another row left is a new row there.
         format!(
@@ -207,11 +242,11 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
         ),
         format!(
             "CREATE TRIGGER fongo_{name}_au AFTER UPDATE OF {} ON {table} {QUIET} BEGIN {COUNT_UPDATE};
+             {reach}
              INSERT INTO fongo_dirty (collection, key, at, gone, seq)
              SELECT '{name}', {old}, {NOW}, 1, {THIS_WRITE} - 1 WHERE {old} <> {new}
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
-                gone = max(gone, 1);
-             {touch} END",
+                gone = max(gone, 1); END",
             watched.join(", ")
         ),
         format!(
@@ -225,12 +260,12 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
 }
 
 /// Refuses a registry the tables cannot carry, before anything is laid down. Every table is one
-/// of the main database, and no two collections share one. A minted key is the table's
-/// `INTEGER PRIMARY KEY`. A natural key is held unique by the rowid, which is then one of its
-/// columns, or by a unique index over some of them, and none of its columns is declared `BLOB`,
-/// which the recorded key does not carry. Key and identity columns compare as `BINARY`, as the
-/// model compares them. A local dependent names a column that exists, and a local default given
-/// as SQL prepares.
+/// of the main database that no temporary table hides, and no two collections share one. A
+/// minted key is the table's `INTEGER PRIMARY KEY`. A natural key is held unique by the rowid,
+/// which is then one of its columns, or by a unique index over some of them, and none of its
+/// columns is declared `BLOB`, which the recorded key does not carry. Key and identity columns
+/// compare as `BINARY`, as the model compares them. A local dependent names a column that
+/// exists, and a local default given as SQL prepares.
 pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
     let bad = |message: String| Err(Error::Registry(message));
     let mut tables = BTreeSet::new();
@@ -239,6 +274,12 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         if !in_main(db, table)? {
             return bad(format!(
                 "table `{table}` does not exist in the main database"
+            ));
+        }
+        // A trigger is laid on the table its name finds, which is the temporary one.
+        if hidden(db, table)? {
+            return bad(format!(
+                "a temporary table or view named `{table}` hides the table"
             ));
         }
         if !tables.insert(table.to_lowercase()) {
@@ -346,6 +387,15 @@ fn in_main(db: &Db, table: &str) -> Result<bool> {
     Ok(!found.is_empty())
 }
 
+fn hidden(db: &Db, table: &str) -> Result<bool> {
+    let found = db.query(
+        "SELECT 1 FROM temp.sqlite_master
+          WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE",
+        &[Value::Text(table.into())],
+    )?;
+    Ok(!found.is_empty())
+}
+
 fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
     db.query(
         "SELECT name, type, pk FROM pragma_table_info(?1, 'main')",
@@ -391,7 +441,7 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     for c in registry.collections() {
         let table = sql_text(&c.table);
         let info = db.query(
-            &format!("SELECT name, \"notnull\", pk, type FROM pragma_table_info({table})"),
+            &format!("SELECT name, \"notnull\", pk, type FROM pragma_table_info({table}, 'main')"),
             &[],
         )?;
         if info.is_empty() {
@@ -450,7 +500,7 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
 /// and WITHOUT ROWID tables (always an index).
 fn has_primary_key_index(db: &Db, table: &str) -> Result<bool> {
     let rows = db.query(
-        &format!("SELECT count(*) FROM pragma_index_list({table}) WHERE origin = 'pk'"),
+        &format!("SELECT count(*) FROM pragma_index_list({table}, 'main') WHERE origin = 'pk'"),
         &[],
     )?;
     Ok(rows.first().map(|r| as_int(&r[0])).transpose()? != Some(0))

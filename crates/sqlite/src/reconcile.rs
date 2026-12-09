@@ -10,7 +10,7 @@ use fongo_sync_core::plan::{self, Planned, RowAction};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
 use crate::collect::marked_at;
-use crate::db::{Db, as_gid, as_text, loaded, quoted, refused};
+use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted, refused};
 use crate::error::Result;
 use crate::image;
 use crate::registry::{Key, LocalDefault};
@@ -529,6 +529,77 @@ impl Replica {
         Ok(image)
     }
 
+    /// A local id for a row of minted collection `c` that no row holds and no mapping names:
+    /// one past the highest of those, and past the highest id an `AUTOINCREMENT` table has
+    /// given, which it never gives again. Where the highest is the largest integer, the
+    /// greatest id below it that is free; none where the table's own sequence is spent, as
+    /// SQLite then refuses the application's inserts too.
+    fn free_id(
+        &self,
+        db: &Db,
+        c: &crate::registry::Collection,
+        column: &str,
+    ) -> Result<Option<i64>> {
+        let (col, table) = (quoted(column), main_table(&c.table));
+        let name = [Value::Text(c.name.clone())];
+        let given = if db
+            .query(
+                "SELECT 1 FROM main.sqlite_master WHERE name = 'sqlite_sequence'",
+                &[],
+            )?
+            .is_empty()
+        {
+            None
+        } else {
+            let seq = db.query(
+                "SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE",
+                &[Value::Text(c.table.clone())],
+            )?;
+            match seq.first().map(|r| &r[0]) {
+                Some(Value::Int(n)) => Some(*n),
+                _ => None,
+            }
+        };
+        let highest = db.query(
+            &format!(
+                "SELECT max(COALESCE((SELECT max({col}) FROM {table}), 0),
+                            COALESCE((SELECT max(local) FROM fongo_ids WHERE collection = ?1), 0))"
+            ),
+            &name,
+        )?;
+        let highest = match highest.first().map(|r| &r[0]) {
+            Some(Value::Int(n)) => (*n).max(given.unwrap_or(0)),
+            _ => given.unwrap_or(0),
+        };
+        if let Some(next) = highest.checked_add(1) {
+            return Ok(Some(next));
+        }
+        if given == Some(i64::MAX) {
+            return Ok(None);
+        }
+        // Down from the top, one id at a time, to the first that is free: the ids in use up
+        // there are the few given this way, so this reads those and not the table.
+        let free = db.query(
+            &format!(
+                "WITH RECURSIVE down (id, used) AS (
+                    SELECT {top}, 1
+                    UNION ALL
+                    SELECT id - 1,
+                           EXISTS (SELECT 1 FROM {table} WHERE {col} = down.id - 1)
+                           OR EXISTS (SELECT 1 FROM fongo_ids
+                                       WHERE collection = ?1 AND local = down.id - 1)
+                      FROM down WHERE used AND id > 1)
+                 SELECT id FROM down WHERE NOT used",
+                top = i64::MAX
+            ),
+            &name,
+        )?;
+        Ok(match free.first().map(|r| &r[0]) {
+            Some(Value::Int(n)) => Some(*n),
+            _ => None,
+        })
+    }
+
     fn insert(&self, cx: &mut Ctx, rows: &mut Rows, i: usize, row: &Row) -> Result<bool> {
         let db = cx.db;
         let idx = rows.slots[i].idx;
@@ -551,25 +622,15 @@ impl Replica {
                               WHERE d.collection = ?1 AND d.gone > 0
                                 AND i.local > COALESCE((SELECT max({col}) FROM {table}), 0)",
                             col = quoted(column),
-                            table = quoted(&c.table)
+                            table = main_table(&c.table)
                         ),
                         &[Value::Text(c.name.clone())],
                     )? {
                         cx.looked_at(&c.name, as_text(&r[0])?);
                     }
                 }
-                let next = db.query(
-                    &format!(
-                        "SELECT max(COALESCE((SELECT max({col}) FROM {table}), 0),
-                                    COALESCE((SELECT max(local) FROM fongo_ids WHERE collection = ?1), 0)) + 1",
-                        col = quoted(column),
-                        table = quoted(&c.table)
-                    ),
-                    &[Value::Text(c.name.clone())],
-                )?;
-                let local = match next.first().map(|r| &r[0]) {
-                    Some(Value::Int(n)) => *n,
-                    _ => 1,
+                let Some(local) = self.free_id(db, c, column)? else {
+                    return Ok(false);
                 };
                 names.push(quoted(column));
                 marks.push(format!("?{}", params.len() + 1));
@@ -604,11 +665,11 @@ impl Replica {
             }
         }
         let sql = if names.is_empty() {
-            format!("INSERT INTO {} DEFAULT VALUES", quoted(&c.table))
+            format!("INSERT INTO {} DEFAULT VALUES", main_table(&c.table))
         } else {
             format!(
                 "INSERT INTO {} ({}) VALUES ({})",
-                quoted(&c.table),
+                main_table(&c.table),
                 names.join(", "),
                 marks.join(", ")
             )
@@ -708,7 +769,7 @@ impl Replica {
         }
         let sql = format!(
             "UPDATE {} SET {} WHERE {}",
-            quoted(&c.table),
+            main_table(&c.table),
             sets.join(", "),
             where_key(c)
         );
@@ -786,7 +847,11 @@ impl Replica {
                 }
             }
         }
-        let sql = format!("DELETE FROM {} WHERE {}", quoted(&c.table), where_key(c));
+        let sql = format!(
+            "DELETE FROM {} WHERE {}",
+            main_table(&c.table),
+            where_key(c)
+        );
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
             match db.exec(&sql, &[tables::key_param(c, &key)?]) {
@@ -826,7 +891,7 @@ impl Replica {
                 &format!(
                     "UPDATE OR IGNORE {table} SET {col} = ?1 WHERE {col} = ?2 AND NOT EXISTS (
                         SELECT 1 FROM fongo_ids WHERE collection = ?3 AND key = {key})",
-                    table = quoted(&c.table),
+                    table = main_table(&c.table),
                     col = quoted(&field),
                     key = tables::key_json(c, &format!("{}.", quoted(&c.table)))
                 ),
@@ -842,7 +907,7 @@ impl Replica {
             db.exec(
                 &format!(
                     "UPDATE OR IGNORE {} SET {col} = ?1 WHERE {col} = ?2",
-                    quoted(table),
+                    main_table(table),
                     col = quoted(column)
                 ),
                 &[Value::Int(kept), Value::Int(gone)],

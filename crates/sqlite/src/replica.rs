@@ -21,7 +21,7 @@ use crate::adopt;
 use crate::collect::{
     Edits, Minted, Place, last_adopted, marked_at, marked_past, marked_through, written_at,
 };
-use crate::db::{Db, as_gid, as_int, as_text, loaded, quoted, stored};
+use crate::db::{Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored};
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
@@ -1646,7 +1646,7 @@ impl Replica {
                         "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
                          SELECT ?1, {}, 0, 0 FROM {}",
                         tables::key_json(c, ""),
-                        quoted(&c.table)
+                        main_table(&c.table)
                     ),
                     &[Value::Text(c.name.clone())],
                 )?;
@@ -1865,7 +1865,7 @@ impl Replica {
             pinned.fields.retain(|f| f.name == field);
             let mut present = BTreeSet::new();
             for c in db.query(
-                "SELECT name FROM pragma_table_info(?1)",
+                "SELECT name FROM pragma_table_info(?1, 'main')",
                 &[Value::Text(pinned.table.clone())],
             )? {
                 present.insert(as_text(&c[0])?.to_string());
@@ -2317,6 +2317,12 @@ impl Replica {
             if untrusted.contains(&idx) {
                 set_aside(db, &c.name)?;
             }
+            // A mark that says which key its row left (`tables::triggers`) says so of the row
+            // that was there when capture stopped; another may be there now.
+            db.exec(
+                "UPDATE fongo_dirty SET gone = 0 WHERE collection = ?1 AND gone < 0",
+                &[Value::Text(c.name.clone())],
+            )?;
             let rows: BTreeMap<String, Row> = every_row(db, c)?.into_iter().collect();
             let mapped = db.query(
                 "SELECT key, gid, image, doomed FROM fongo_ids WHERE collection = ?1",
