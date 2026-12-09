@@ -1,0 +1,376 @@
+//! Rows that cannot be sent as the application wrote them: text that is not UTF-8, and a key of
+//! a collection keyed by its fields that the key recorded does not find. Each is held, alone,
+//! until the application rewrites it or removes it: nothing is sent altered, and every other
+//! row is sent and received meanwhile.
+
+mod support;
+
+use fongo_sync_sqlite::core::{Change, Value};
+use fongo_sync_sqlite::{Collection, Registry, Replica, Resume};
+use sqlx::SqliteConnection;
+use support::world::World;
+
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    "CREATE TABLE tags (tag NOT NULL PRIMARY KEY, n, note TEXT)",
+];
+
+const NOTES: &str = "SELECT body FROM notes ORDER BY 1";
+const TAGS: &str =
+    "SELECT typeof(tag) || ' ' || tag || ' ' || n || ' ' || note FROM tags ORDER BY 1";
+
+fn registry() -> Registry {
+    Registry::new(vec![
+        Collection::minted("notes", "notes", "id").field("body"),
+        Collection::natural("tags", "tags", &["tag"])
+            .field("tag")
+            .field("n")
+            .field("note"),
+    ])
+    .unwrap()
+}
+
+/// The ways a device's writes are collected.
+#[derive(Clone, Copy, Debug)]
+enum How {
+    Collect,
+    Steps,
+    Apply,
+}
+
+const HOWS: [How; 3] = [How::Collect, How::Steps, How::Apply];
+
+struct Devices {
+    replica: Replica,
+    conns: Vec<SqliteConnection>,
+    hub: Vec<Change>,
+    cursors: Vec<usize>,
+    how: How,
+}
+
+impl Devices {
+    /// Two devices; the first holds what `before` writes when it is installed, in steps or whole.
+    async fn new(seed: u64, how: How, before: &[&str], steps: bool) -> Devices {
+        let world = World::new(seed);
+        let replica = Replica::new(registry());
+        let mut conns = Vec::new();
+        for i in 0..2 {
+            let mut conn = world.connect(i).await;
+            for sql in SCHEMA.iter().chain(before.iter().filter(|_| i == 0)) {
+                sqlx::query(sql).execute(&mut conn).await.unwrap();
+            }
+            if steps {
+                while replica.install_step(&mut conn, 1).await.unwrap().more {}
+            } else {
+                replica.install(&mut conn).await.unwrap();
+            }
+            conns.push(conn);
+        }
+        Devices {
+            replica,
+            conns,
+            hub: Vec::new(),
+            cursors: vec![0, 0],
+            how,
+        }
+    }
+
+    async fn run(&mut self, i: usize, sql: &str) {
+        for statement in sql.split(';').filter(|s| !s.trim().is_empty()) {
+            sqlx::query(statement)
+                .execute(&mut self.conns[i])
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Collects what device `i` wrote and sends it; the texts sent, in order.
+    async fn send(&mut self, i: usize) -> Vec<String> {
+        let conn = &mut self.conns[i];
+        match self.how {
+            How::Collect => {
+                self.replica.collect(conn).await.unwrap();
+            }
+            How::Steps => {
+                let mut steps = 0;
+                while self.replica.collect_step(conn, 1).await.unwrap().more {
+                    steps += 1;
+                    assert!(steps < 1000, "the steps do not end");
+                }
+            }
+            How::Apply => {
+                self.replica.apply(conn, &[]).await.unwrap();
+            }
+        }
+        let outbox = self.replica.outbox(conn, u32::MAX).await.unwrap();
+        self.replica
+            .acknowledge(conn, outbox.through)
+            .await
+            .unwrap();
+        let mut texts = Vec::new();
+        for change in &outbox.changes {
+            if let Value::Text(text) = &change.value {
+                assert!(!text.contains('\u{fffd}'), "sent altered: {change:?}");
+                texts.push(text.clone());
+            }
+        }
+        texts.sort();
+        self.hub.extend(outbox.changes);
+        texts
+    }
+
+    async fn receive(&mut self, i: usize) {
+        self.replica
+            .apply(&mut self.conns[i], &self.hub[self.cursors[i]..])
+            .await
+            .unwrap();
+        self.cursors[i] = self.hub.len();
+    }
+
+    async fn settle(&mut self) {
+        for _ in 0..4 {
+            for i in 0..2 {
+                self.send(i).await;
+                self.receive(0).await;
+                self.receive(1).await;
+            }
+        }
+    }
+
+    async fn lines(&mut self, i: usize, sql: &str) -> Vec<String> {
+        sqlx::query_scalar(sql)
+            .fetch_all(&mut self.conns[i])
+            .await
+            .unwrap()
+    }
+
+    async fn int(&mut self, i: usize, sql: &str) -> i64 {
+        sqlx::query_scalar(sql)
+            .fetch_one(&mut self.conns[i])
+            .await
+            .unwrap()
+    }
+
+    async fn marks(&mut self, i: usize) -> i64 {
+        self.int(i, "SELECT count(*) FROM fongo_dirty").await
+    }
+
+    /// Both devices show `rows`, and the first holds nothing still to send.
+    async fn ends(&mut self, sql: &str, rows: &[&str], case: &str) {
+        self.settle().await;
+        for i in 0..2 {
+            assert_eq!(self.lines(i, sql).await, rows, "device {i}, {case}");
+        }
+        assert_eq!(self.marks(0).await, 0, "{case}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "known fault: text that is not UTF-8 is read lossily and sent altered"]
+async fn text_that_is_not_utf8_holds_its_row_and_no_other() {
+    for how in HOWS {
+        let case = format!("{how:?}");
+        let mut d = Devices::new(81, how, &[], false).await;
+        d.run(
+            0,
+            "INSERT INTO notes (id, body) VALUES (1, CAST(x'ff41' AS TEXT)), (2, 'two')",
+        )
+        .await;
+        assert_eq!(d.send(0).await, ["two"], "{case}");
+        assert!(d.send(0).await.is_empty(), "{case}");
+        d.run(1, "INSERT INTO notes (body) VALUES ('three')").await;
+        d.send(1).await;
+        for i in 0..2 {
+            d.receive(i).await;
+        }
+        let hex = "SELECT hex(body) FROM notes ORDER BY id";
+        assert_eq!(d.lines(0, hex).await[0], "FF41", "{case}");
+        assert_eq!(d.int(0, "SELECT count(*) FROM notes").await, 3, "{case}");
+        assert_eq!(d.lines(1, NOTES).await, ["three", "two"], "{case}");
+        d.run(0, "UPDATE notes SET body = 'one' WHERE id = 1").await;
+        d.ends(NOTES, &["one", "three", "two"], &case).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "known fault: a key of text that is not UTF-8 is read lossily, so its row is sent altered or lost"]
+async fn a_key_that_is_not_utf8_holds_its_row_and_no_other() {
+    let cases: [(&str, &str, &[&str]); 3] = [
+        (
+            "INSERT INTO tags VALUES (CAST(x'ff41' AS TEXT), 1, 'x')",
+            "DELETE FROM tags WHERE n = 1",
+            &["text b 2 y", "text c 3 z"],
+        ),
+        (
+            "INSERT INTO tags VALUES (CAST(x'ff41' AS TEXT), 1, 'x')",
+            "UPDATE tags SET tag = 'a' WHERE n = 1",
+            &["text a 1 x", "text b 2 y", "text c 3 z"],
+        ),
+        (
+            "UPDATE tags SET tag = CAST(x'ff41' AS TEXT), n = 1 WHERE tag = 'b'",
+            "UPDATE tags SET tag = 'a' WHERE n = 1",
+            &["text a 1 y", "text c 3 z"],
+        ),
+    ];
+    for how in HOWS {
+        for (write, mend, end) in cases {
+            let case = format!("{how:?}: {write}; {mend}");
+            let mut d = Devices::new(82, how, &[], false).await;
+            d.run(0, "INSERT INTO tags VALUES ('b', 2, 'y')").await;
+            assert_eq!(d.send(0).await, ["b", "y"], "{case}");
+            d.run(0, write).await;
+            for _ in 0..2 {
+                d.send(0).await;
+            }
+            d.run(1, "INSERT INTO tags VALUES ('c', 3, 'z')").await;
+            d.send(1).await;
+            for i in 0..2 {
+                d.receive(i).await;
+            }
+            let held = "SELECT count(*) FROM tags WHERE hex(tag) = 'FF41' AND n = 1";
+            assert_eq!(d.int(0, held).await, 1, "{case}");
+            let received = "SELECT count(*) FROM tags WHERE tag = 'c'";
+            assert_eq!(d.int(0, received).await, 1, "{case}");
+            assert!(
+                d.lines(1, TAGS).await.iter().all(|l| !l.contains(" 1 ")),
+                "{case}"
+            );
+            d.run(0, mend).await;
+            d.ends(TAGS, end, &case).await;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "known fault: a row whose key holds a real of more than 15 digits is never sent, and its mark is cleared"]
+async fn a_key_the_key_recorded_does_not_find_holds_its_row_however_it_came() {
+    let third = "real 0.333333333333333";
+    let cases: [(&str, &[&str], Vec<String>); 5] = [
+        (
+            "UPDATE tags SET tag = 1.0 / 3 WHERE tag = 'a'",
+            &[],
+            vec!["text m 1 x".into()],
+        ),
+        (
+            "INSERT INTO tags VALUES (1.0 / 3, 2, 'n');
+             DELETE FROM tags WHERE n = 2;
+             INSERT INTO tags VALUES (1.0 / 3, 2, 'again')",
+            &["text a 1 x"],
+            vec!["text a 1 x".into(), "text m 2 again".into()],
+        ),
+        (
+            "INSERT INTO tags VALUES ('tmp', 2, 'n');
+             UPDATE tags SET tag = 1.0 / 3 WHERE n = 2",
+            &["text a 1 x"],
+            vec!["text a 1 x".into(), "text m 2 n".into()],
+        ),
+        (
+            "INSERT INTO tags VALUES (0.333333333333333, 2, 'exact'), (1.0 / 3, 3, 'inexact')",
+            &["text a 1 x"],
+            vec![
+                format!("{third} 2 exact"),
+                "text a 1 x".into(),
+                "text m 3 inexact".into(),
+            ],
+        ),
+        (
+            "INSERT INTO tags VALUES (1.0 / 3, 2, 'n')",
+            &["text a 1 x"],
+            vec!["text a 1 x".into(), "text m 2 n".into()],
+        ),
+    ];
+    for how in HOWS {
+        for (write, held, end) in &cases {
+            let case = format!("{how:?}: {write}");
+            let mut d = Devices::new(83, how, &[], false).await;
+            d.run(0, "INSERT INTO tags VALUES ('a', 1, 'x')").await;
+            d.send(0).await;
+            d.receive(1).await;
+            d.run(0, write).await;
+            for _ in 0..2 {
+                d.send(0).await;
+                d.receive(1).await;
+                assert_eq!(d.lines(1, TAGS).await, *held, "{case}");
+                assert!(d.marks(0).await > 0, "{case}");
+            }
+            d.run(
+                0,
+                "UPDATE tags SET tag = 'm' WHERE typeof(tag) = 'real' AND tag <> 0.333333333333333",
+            )
+            .await;
+            let end: Vec<&str> = end.iter().map(String::as_str).collect();
+            d.ends(TAGS, &end, &case).await;
+        }
+    }
+}
+
+const FOUND: &[&str] = &[
+    "INSERT INTO notes (id, body) VALUES (1, CAST(x'ff41' AS TEXT)), (2, 'two')",
+    "INSERT INTO tags VALUES (CAST(x'ff41' AS TEXT), 1, 'x'), ('b', 2, 'y'), (1.0 / 3, 3, 'z')",
+];
+
+const MEND: &str = "UPDATE notes SET body = 'one' WHERE id = 1;
+                    UPDATE tags SET tag = 'a' WHERE n = 1;
+                    UPDATE tags SET tag = 'm' WHERE n = 3";
+
+const MENDED: &[&str] = &["text a 1 x", "text b 2 y", "text m 3 z"];
+
+#[tokio::test]
+#[ignore = "known fault: an install sends rows it finds holding text that is not UTF-8 altered, and never sends one whose key holds a real of more than 15 digits"]
+async fn rows_an_install_finds_that_cannot_be_sent_are_held() {
+    for steps in [false, true] {
+        for how in HOWS {
+            let case = format!("{how:?}, in steps: {steps}");
+            let mut d = Devices::new(84, how, FOUND, steps).await;
+            d.send(0).await;
+            d.receive(1).await;
+            assert_eq!(d.lines(1, NOTES).await, ["two"], "{case}");
+            assert_eq!(d.lines(1, TAGS).await, ["text b 2 y"], "{case}");
+            d.run(0, MEND).await;
+            d.ends(TAGS, MENDED, &case).await;
+            assert_eq!(d.lines(1, NOTES).await, ["one", "two"], "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "known fault: a resume sends rows written meanwhile that hold text that is not UTF-8 altered"]
+async fn rows_a_resume_finds_that_cannot_be_sent_are_held() {
+    for send in [Resume::Send, Resume::Baseline] {
+        let case = format!("{send:?}");
+        let mut d = Devices::new(85, How::Collect, &[], false).await;
+        d.run(
+            0,
+            "INSERT INTO notes (id, body) VALUES (3, 'three');
+             INSERT INTO tags VALUES ('c', 4, 'w')",
+        )
+        .await;
+        d.send(0).await;
+        d.replica.suspend(&mut d.conns[0]).await.unwrap();
+        for sql in FOUND {
+            d.run(0, sql).await;
+        }
+        d.run(
+            0,
+            "UPDATE notes SET body = CAST(x'ff' AS TEXT) WHERE id = 3;
+             UPDATE tags SET tag = 2.0 / 3 WHERE n = 4",
+        )
+        .await;
+        d.replica.resume(&mut d.conns[0], send).await.unwrap();
+        d.send(0).await;
+        d.receive(1).await;
+        assert!(d.lines(1, NOTES).await.contains(&"three".to_string()));
+        d.run(0, MEND).await;
+        d.run(
+            0,
+            "UPDATE notes SET body = 'three!' WHERE id = 3;
+             UPDATE tags SET tag = 'd' WHERE n = 4",
+        )
+        .await;
+        d.settle().await;
+        let (notes, tags) = (d.lines(0, NOTES).await, d.lines(0, TAGS).await);
+        assert_eq!(d.lines(1, NOTES).await, notes, "{case}");
+        assert_eq!(d.lines(1, TAGS).await, tags, "{case}");
+        assert_eq!(d.marks(0).await, 0, "{case}");
+    }
+}
