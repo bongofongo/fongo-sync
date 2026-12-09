@@ -529,6 +529,70 @@ impl Replica {
         Ok(image)
     }
 
+    /// A local id for a row of minted collection `c` that no row holds and no mapping names:
+    /// one past the highest of those, and past the highest id an `AUTOINCREMENT` table has
+    /// given, which it never gives again. Where the highest is the largest integer, the
+    /// greatest id below it that is free; none where the table's own sequence is spent, as
+    /// SQLite then refuses the application's inserts too.
+    fn free_id(
+        &self,
+        db: &Db,
+        c: &crate::registry::Collection,
+        column: &str,
+    ) -> Result<Option<i64>> {
+        let (col, table) = (quoted(column), quoted(&c.table));
+        let name = [Value::Text(c.name.clone())];
+        let given = if db
+            .query(
+                "SELECT 1 FROM main.sqlite_master WHERE name = 'sqlite_sequence'",
+                &[],
+            )?
+            .is_empty()
+        {
+            None
+        } else {
+            let seq = db.query(
+                "SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE",
+                &[Value::Text(c.table.clone())],
+            )?;
+            match seq.first().map(|r| &r[0]) {
+                Some(Value::Int(n)) => Some(*n),
+                _ => None,
+            }
+        };
+        let highest = db.query(
+            &format!(
+                "SELECT max(COALESCE((SELECT max({col}) FROM {table}), 0),
+                            COALESCE((SELECT max(local) FROM fongo_ids WHERE collection = ?1), 0))"
+            ),
+            &name,
+        )?;
+        let highest = match highest.first().map(|r| &r[0]) {
+            Some(Value::Int(n)) => (*n).max(given.unwrap_or(0)),
+            _ => given.unwrap_or(0),
+        };
+        if let Some(next) = highest.checked_add(1) {
+            return Ok(Some(next));
+        }
+        if given == Some(i64::MAX) {
+            return Ok(None);
+        }
+        let free = db.query(
+            &format!(
+                "WITH used (id) AS (
+                    SELECT {col} FROM {table}
+                    UNION SELECT local FROM fongo_ids WHERE collection = ?1 AND local IS NOT NULL)
+                 SELECT max(id - 1) FROM used
+                  WHERE id > 1 AND id - 1 NOT IN (SELECT id FROM used)"
+            ),
+            &name,
+        )?;
+        Ok(match free.first().map(|r| &r[0]) {
+            Some(Value::Int(n)) => Some(*n),
+            _ => None,
+        })
+    }
+
     fn insert(&self, cx: &mut Ctx, rows: &mut Rows, i: usize, row: &Row) -> Result<bool> {
         let db = cx.db;
         let idx = rows.slots[i].idx;
@@ -558,18 +622,8 @@ impl Replica {
                         cx.looked_at(&c.name, as_text(&r[0])?);
                     }
                 }
-                let next = db.query(
-                    &format!(
-                        "SELECT max(COALESCE((SELECT max({col}) FROM {table}), 0),
-                                    COALESCE((SELECT max(local) FROM fongo_ids WHERE collection = ?1), 0)) + 1",
-                        col = quoted(column),
-                        table = quoted(&c.table)
-                    ),
-                    &[Value::Text(c.name.clone())],
-                )?;
-                let local = match next.first().map(|r| &r[0]) {
-                    Some(Value::Int(n)) => *n,
-                    _ => 1,
+                let Some(local) = self.free_id(db, c, column)? else {
+                    return Ok(false);
                 };
                 names.push(quoted(column));
                 marks.push(format!("?{}", params.len() + 1));
