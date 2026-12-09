@@ -3694,3 +3694,37 @@ fn a_found_book_deleted_between_install_steps_whose_id_is_taken_again_is_sent_de
     let script = vec![(0, AddBook(0, 0, 0)), (0, MoveBookDeleteShelf(0, 0))];
     run_found(15912218996237473562, &script).unwrap();
 }
+
+/// Found by `make deep SEED=1796793600`.
+#[test]
+#[ignore = "known fault: a replica that held what the sender took shows a series the sender does not"]
+fn series_resent_are_shown_alike_by_a_replica_holding_what_was_taken() {
+    use Op::*;
+    let script = vec![
+        (0, AddSeries(0, 0)),
+        (2, Deliver(3378409631380093193, false, false)),
+        (0, SetCover(0, 0)),
+        (0, AddSeries(0, 0)),
+        (0, DeleteShelf(0)),
+        (4, RenameShelf(0, 1)),
+        (1, Sync),
+        (2, AddBook(0, 0, 1)),
+        (0, AddShelf(0)),
+        (0, AddShelf(0)),
+        (0, AddShelf(0)),
+        (0, AddShelf(0)),
+        (2, DeleteShelf(0)),
+        (0, SetTitle(0, 0)),
+        (2, AddShelf(0)),
+        (0, SetTitle(0, 0)),
+        (4, AddShelf(0)),
+        (1, SetSeriesCode(0, 0)),
+        (0, AddShelf(0)),
+        (2, AddVolume(0, 0)),
+        (2, Sync),
+        (1, SetSeriesCode(0, 1)),
+        (0, Sync),
+        (1, Deliver(11080230381020767944, false, false)),
+    ];
+    run_resending(4916653822197892091, 0, 0, &script).unwrap();
+}
