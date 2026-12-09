@@ -772,7 +772,6 @@ async fn a_row_referring_to_itself_arrives_on_another_replica() {
 /// made elsewhere meanwhile wins over it, and the row the application holds is lost everywhere.
 /// Deleting the row and inserting it again instead sends the entity made again, which wins.
 #[tokio::test]
-#[ignore = "known fault: a natural row moved into a key another row left is collected as an edit, not as the entity made again"]
 async fn a_natural_row_moved_into_a_key_another_left_is_made_again() {
     let schema = ["CREATE TABLE t (k INTEGER NOT NULL PRIMARY KEY, a TEXT)"];
     let registry = || {

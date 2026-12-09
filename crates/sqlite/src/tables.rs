@@ -13,7 +13,8 @@ use crate::registry::{Collection, Key, LocalDefault, Registry};
 
 /// The wall clock in milliseconds, as the triggers stamp writes.
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
-/// removed or another row was inserted at; a removal outranks a move.
+/// removed or another row arrived at; a removal outranks a move. A negative value is not one of
+/// these: it is what a row that moved here carries (see [`triggers`]), and reads as none.
 pub(crate) const MOVED: i64 = 1;
 pub(crate) const REMOVED: i64 = 2;
 
@@ -193,10 +194,48 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
     // Each write is counted, and the row it marks takes its number. A row moved to another key
     // leaves the old key before it arrives at the new one: the old key takes the number before
     // the new key's.
-    let touch = format!(
+    let stamp = format!(
         "INSERT INTO fongo_dirty (collection, key, at, seq) VALUES ('{name}', {new}, {NOW}, {THIS_WRITE})
          ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq;"
     );
+    // A minted row at another id is another entity however it came there, and the mark of the id
+    // it reaches is only stamped. A natural row that comes back to the key it was collected at
+    // is the entity it was, and one that reaches a key another row was collected at is a new
+    // row there, as if inserted. To tell them apart, a row that leaves its key carries the
+    // number that key's mark was left with, as a negative `gone` in the mark of the key it is
+    // at, which every reader takes for none. It keeps the number through further keys, and is
+    // home where the mark it reaches holds that number and says only that a row moved from
+    // there. At any other key a row has left, it is a new row if the kernel holds an entity for
+    // that key; if it holds none the row is new there whatever the mark says, so the mark
+    // keeps what the row carries. This runs before the key left is marked, which overwrites
+    // what its mark carried.
+    let arrive = match &c.key {
+        Key::Minted { .. } => String::new(),
+        Key::Natural { .. } => format!(
+            "INSERT INTO fongo_dirty (collection, key, at, gone, seq)
+             SELECT '{name}', {new}, {NOW},
+                    COALESCE((SELECT gone FROM fongo_dirty
+                               WHERE collection = '{name}' AND key = {old} AND gone < 0),
+                             1 - {THIS_WRITE}),
+                    {THIS_WRITE}
+              WHERE {old} <> {new}
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at,
+                gone = CASE WHEN gone <= 0 THEN excluded.gone
+                            WHEN gone = 1 AND excluded.gone = -seq THEN 1
+                            WHEN EXISTS (SELECT 1 FROM fongo_ids
+                                          WHERE collection = '{name}' AND key = {new}) THEN 2
+                            ELSE excluded.gone END,
+                seq = excluded.seq;"
+        ),
+    };
+    let touch = match &c.key {
+        Key::Minted { .. } => stamp,
+        Key::Natural { .. } => format!(
+            "INSERT INTO fongo_dirty (collection, key, at, seq)
+             SELECT '{name}', {new}, {NOW}, {THIS_WRITE} WHERE {old} = {new}
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq;"
+        ),
+    };
     vec![
         // A row inserted at a key another row left is a new row there.
         format!(
@@ -207,6 +246,7 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
         ),
         format!(
             "CREATE TRIGGER fongo_{name}_au AFTER UPDATE OF {} ON {table} {QUIET} BEGIN {COUNT_UPDATE};
+             {arrive}
              INSERT INTO fongo_dirty (collection, key, at, gone, seq)
              SELECT '{name}', {old}, {NOW}, 1, {THIS_WRITE} - 1 WHERE {old} <> {new}
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
