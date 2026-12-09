@@ -282,6 +282,61 @@ async fn a_natural_key_changed_through_the_rowid_is_sent() {
     );
 }
 
+/// An update that names the key, or the rowid, and leaves the key as it was is an edit: the row
+/// stays marked as present, and only the field it changed is sent.
+#[tokio::test]
+async fn an_update_naming_the_key_that_keeps_it_is_an_edit() {
+    let schema = &[
+        "CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)",
+    ];
+    fn both() -> Registry {
+        Registry::new(vec![
+            Collection::natural("tags", "tags", &["tag"])
+                .field("tag")
+                .field("n"),
+            Collection::minted("items", "items", "id").field("title"),
+        ])
+        .unwrap()
+    }
+    let read = "SELECT tag || ' ' || n FROM tags UNION ALL SELECT 'item ' || title FROM items
+                ORDER BY 1";
+    let writes = [
+        ("UPDATE tags SET tag = 'b', n = 4 WHERE tag = 'b'", "n"),
+        ("UPDATE tags SET tag = tag, n = 4", "n"),
+        ("UPDATE tags SET rowid = rowid, n = 4", "n"),
+        ("UPDATE items SET id = id, title = 'four'", "title"),
+        ("UPDATE items SET rowid = rowid, title = 'four'", "title"),
+        ("UPDATE items SET oid = oid, title = 'four'", "title"),
+    ];
+    for (n, (write, field)) in writes.into_iter().enumerate() {
+        let world = World::new(77 + n as u64);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, schema, both).await;
+        peers[0]
+            .run("INSERT INTO tags (tag, n) VALUES ('b', 1)")
+            .await;
+        peers[0]
+            .run("INSERT INTO items (id, title) VALUES (1, 'one')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[0].run(write).await;
+        let gone = "SELECT count(*) FROM fongo_dirty WHERE gone <> 0";
+        assert_eq!(peers[0].int(gone).await, 0, "{write}");
+        let sent = peers[0].push(&mut hub).await;
+        let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, [field], "{write}");
+        settle(&mut peers, &mut hub).await;
+        let shown: &[&str] = if field == "n" {
+            &["b 4", "item one"]
+        } else {
+            &["b 1", "item four"]
+        };
+        assert_eq!(same_everywhere(&mut peers, read).await, shown, "{write}");
+    }
+}
+
 // What the application's triggers write while the kernel writes is not captured. These two
 // state that limit: the write stays on the replica whose trigger made it and is never sent.
 

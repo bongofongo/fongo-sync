@@ -109,7 +109,14 @@ that hold them on two replicas each waits on the other); a local dependent namin
 table or column that does not exist; and a local default whose SQL does not prepare. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
-over the database a key changed that way goes unsent until this build installs again. An
+over the database a key changed that way goes unsent until this build installs again. Of a
+collection's two update triggers one runs for an update: one where the row keeps its key, which
+only stamps its mark, and one where the key changed. Measured in SQLite's instructions against
+the single update trigger of earlier builds, an update off the key costs 8 to 13% less; one that
+names key columns without changing them (`SET k = k, n = n + 1`, a write of every column,
+`SET rowid = rowid`) costs 5% more on a natural collection and 10% more on a minted one; a
+minted key moved costs 8% more; and an install costs 43% more at each open, for 40
+collections, and 28% more the first time. An
 application that uses `REPLACE`, or an insert or update `OR REPLACE`, on a synced table with a
 unique index must write with `PRAGMA recursive_triggers` on: with it off SQLite runs no trigger
 for a row such a statement removes because another row takes its value, so the removal is never

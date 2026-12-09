@@ -274,8 +274,8 @@ pub(crate) fn kernel_tables() -> impl Iterator<Item = &'static str> {
 /// layout 6 the column `seq` of `fongo_dirty`.
 const ADDED: &str = "fongo_found";
 
-/// The suffixes of the three triggers that capture a collection's writes, named
-/// `fongo_<collection>_<suffix>`.
+/// The suffixes of the capture triggers named `fongo_<collection>_<suffix>`; the fourth, for a
+/// row whose key changed, is [`MOVED`].
 const CAPTURE: [&str; 3] = ["ai", "au", "ad"];
 
 /// The suffix of the trigger that captures a row whose key an update changed.
@@ -313,8 +313,8 @@ impl Kernel {
 
     /// Whether the marks `collection`'s triggers left can be told from writes to another table:
     /// a suspend is recorded, which dropped every trigger while each was on its own table, or
-    /// one of them is still on `table` and none elsewhere. Renaming a table moves its three
-    /// triggers with it, and dropping it drops them, so with none on `table` and none recorded,
+    /// one of them is still on `table` and none elsewhere. Renaming a table moves its triggers
+    /// with it, and dropping it drops them, so with none on `table` and none recorded,
     /// they may have marked writes to a table renamed away before it went.
     pub(crate) fn marks_trusted(&self, collection: &str, table: &str) -> bool {
         self.on(collection, table, true).is_empty()
