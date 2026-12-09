@@ -3863,7 +3863,6 @@ async fn a_tag_on_a_book_found_to_be_one_is_one_tag_in_steps() {
 /// minted for the removed row, which the test never saw, and not by the entities rows at that
 /// id stood for before or after it.
 #[test]
-#[ignore = "the test looks for a write only under the entities rows at its id held"]
 fn a_series_made_at_an_id_merged_away_at_a_resume_and_taken_by_a_delivery_is_sent() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
