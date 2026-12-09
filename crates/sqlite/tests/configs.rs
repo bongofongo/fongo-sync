@@ -377,7 +377,6 @@ async fn a_field_unknown_when_its_changes_arrived_is_merged_by_its_later_strateg
 // AUTOINCREMENT.
 
 #[tokio::test]
-#[ignore = "known fault: the kernel picks a local id from the largest in use, so it gives a row from elsewhere an id AUTOINCREMENT retired"]
 async fn an_autoincrement_id_is_not_given_again() {
     let schema = &[
         "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE, title TEXT)",
@@ -1344,7 +1343,6 @@ async fn a_temporary_table_named_as_a_synced_one_is_not_written_in_its_place() {
 }
 
 #[tokio::test]
-#[ignore = "known fault: the kernel picks the largest local id plus one, which overflows past i64::MAX, so a row from elsewhere waits for ever"]
 async fn a_row_from_elsewhere_finds_an_id_when_the_largest_is_taken() {
     let world = World::new(28);
     let mut hub = Vec::new();
@@ -1362,6 +1360,32 @@ async fn a_row_from_elsewhere_finds_an_id_when_the_largest_is_taken() {
         same_everywhere(&mut peers, ITEM_ROWS).await,
         ["- max", "- new", "- one"]
     );
+}
+
+/// An `AUTOINCREMENT` table that has given its largest id refuses the application's own inserts,
+/// and a row from elsewhere waits as they do, rather than take an id the table retired.
+#[tokio::test]
+async fn a_row_from_elsewhere_waits_when_an_autoincrement_table_is_spent() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE, title TEXT)",
+    ];
+    let world = World::new(60);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, items).await;
+    peers[1]
+        .run("INSERT INTO items (id, title) VALUES (9223372036854775807, 'max')")
+        .await;
+    peers[1].run("DELETE FROM items").await;
+    peers[1].push(&mut hub).await;
+    peers[0].pull(&hub).await;
+    world.later(5);
+    peers[0]
+        .run("INSERT INTO items (title) VALUES ('new')")
+        .await;
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(applied.held.len(), 1, "{applied:?}");
+    assert_eq!(peers[1].lines(ITEM_ROWS).await, Vec::<String>::new());
 }
 
 #[tokio::test]
