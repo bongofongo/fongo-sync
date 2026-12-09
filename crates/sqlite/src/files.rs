@@ -12,7 +12,7 @@ use fongo_sync_core::{Change, DELETED, Gid, Strategy, Value, wins};
 use fongo_sync_protocol::{ContentHash, FILE_REF_FORMAT, FileRef};
 use sqlx::SqliteConnection;
 
-use crate::db::{Db, as_gid, as_text, loaded, quoted};
+use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::registry::{Collection, Fetch, Key, Kind, file_of};
 use crate::replica::{Ctx, Replica, files_ever_declared, rows_of, with_db};
@@ -270,7 +270,7 @@ fn file_columns(db: &Db, c: &Collection, ever: &BTreeSet<(String, String)>) -> R
     if !recorded.is_empty() {
         let columns: BTreeSet<String> = db
             .query(
-                "SELECT name FROM pragma_table_info(?1)",
+                "SELECT name FROM pragma_table_info(?1, 'main')",
                 &[Value::Text(c.table.clone())],
             )?
             .iter()
@@ -295,7 +295,7 @@ fn row_files(db: &Db, c: &Collection, columns: &[String], key: &str) -> Result<V
     let sql = format!(
         "SELECT {} FROM {} WHERE {}",
         select.join(", "),
-        quoted(&c.table),
+        main_table(&c.table),
         where_key(c)
     );
     Ok(db
