@@ -50,6 +50,9 @@ pub struct Writes {
     written: BTreeSet<(String, String, String)>,
     /// Rows the application made since the last send, at a new key or one a removed row held.
     made: BTreeSet<(String, String)>,
+    /// Collections in which, since the last send, a row the application made was gone again
+    /// before a kernel step left it in place. Its key may since have gone to another row.
+    vanished: BTreeSet<String>,
     /// Rows the application deleted since the last send, by collection and key, with the
     /// members of the entity's group marked live when it did.
     removed: BTreeMap<(String, String), BTreeSet<Gid>>,
@@ -180,6 +183,11 @@ impl Writes {
     ) {
         witness(conn, replica).await;
         let current = now(conn, replica).await;
+        for at in self.found.keys() {
+            if self.made.contains(at) && !self.after.contains_key(at) && !current.contains_key(at) {
+                self.vanished.insert(at.0.clone());
+            }
+        }
         self.found = current.clone();
         let registry = replica.registry();
         let remade: BTreeSet<(String, String)> =
@@ -852,7 +860,11 @@ impl Writes {
                             (None, _) => false,
                         }
                 });
+            // A row found at an install in steps and deleted before a step collected it is sent
+            // adopted and then deleted, though no step left it for this to see.
+            let vanished = change.field == DELETED && self.vanished.contains(&change.collection);
             let wrote = unnamed
+                || vanished
                 || keys.iter().any(|k| {
                     self.written.contains(&(
                         change.collection.clone(),
@@ -1001,6 +1013,7 @@ impl Writes {
             .retain(|(c, k, _)| uncollected.contains(&(c.clone(), k.clone())));
         self.removed.retain(|at, _| uncollected.contains(at));
         self.made.retain(|at| uncollected.contains(at));
+        self.vanished.clear();
         self.adopted.clear();
         wrong
     }
