@@ -409,6 +409,45 @@ async fn a_real_in_a_key_is_sent_as_written_or_its_row_is_held() {
     }
 }
 
+/// A key that reads as infinity, as SQLite that writes 15 digits records the largest real, finds
+/// a row at infinity too. A row moved from the one to the other is held once, at its new key.
+#[tokio::test]
+#[ignore = "known fault: a row moved from the largest real to infinity is sent at infinity from its old key, where SQLite writes 15 digits"]
+async fn a_row_moved_to_the_real_its_old_key_reads_as_is_held_once() {
+    for how in HOWS {
+        let case = format!("{how:?}");
+        let mut d = Devices::new(92, how, &[], false).await;
+        let endless = d.recorded(ENDLESS).await;
+        d.run(0, "INSERT INTO tags VALUES ('a', 1, 'x')").await;
+        d.send(0).await;
+        d.receive(1).await;
+        d.run(
+            0,
+            "INSERT INTO tags VALUES (1.7976931348623157e308, 2, 'z')",
+        )
+        .await;
+        d.send(0).await;
+        d.receive(1).await;
+        d.run(0, "UPDATE tags SET tag = 9e999 WHERE n = 2").await;
+        for _ in 0..2 {
+            d.send(0).await;
+            let held = d.replica.collect_reported(&mut d.conns[0]).await.unwrap();
+            let keys: Vec<&str> = held.unsendable.iter().map(|u| u.key.as_str()).collect();
+            assert_eq!(keys, [endless.as_str()], "{case}");
+            d.receive(1).await;
+            assert_eq!(d.lines(1, TAGS).await, ["text a 1 x"], "{case}");
+            let endless: Vec<&Change> = d
+                .hub
+                .iter()
+                .filter(|c| matches!(c.value, Value::Real(r) if !r.is_finite()))
+                .collect();
+            assert!(endless.is_empty(), "{case}: sent {endless:?}");
+        }
+        d.run(0, "UPDATE tags SET tag = 'm' WHERE n = 2").await;
+        d.ends(TAGS, &["text a 1 x", "text m 2 z"], &case).await;
+    }
+}
+
 /// Two keys that are not UTF-8 and read alike with a replacement character for each such byte
 /// are two rows held, and a row whose key is that reading itself is held by neither.
 #[tokio::test]
