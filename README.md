@@ -1,8 +1,11 @@
 # fongo-sync
 
 A sync kernel for local-first applications. Each device keeps its own SQLite database and exchanges
-field-level changes with the others; devices that have seen the same changes hold the same data.
-The kernel knows nothing about any particular application.
+field-level changes with the others; devices that have seen the same changes hold the same data,
+but for what this README states otherwise: rows a device holds back and reports, rows that wait
+on each other through NOT NULL columns, what an application's own trigger writes while the kernel
+applies a change, and, with foreign keys off, a reference to an id taken again. The kernel knows
+nothing about any particular application.
 
 | crate | holds |
 |---|---|
@@ -132,7 +135,8 @@ declare:
 
 - identities, such as an ISBN column. When two replicas create the same thing independently,
   the two entities become one on every replica: the kernel records that their ids are aliases,
-  keeps one row, points every reference at it, and merges the live members' fields by clock.
+  keeps one row, points every reference at it, and merges the live members' fields as each field
+  merges, by clock or by greatest value.
   An identity's own fields merge by clock: a registry with one that merges by greatest value is
   refused when it is made, since a value a row gave up would come back as its record's greatest
   and join the row to whichever row took the value next.
@@ -334,8 +338,8 @@ which a server deletes a file only once no change in the library can refer to it
 documentation states the conditions and limits of that guarantee. It also defines removing a
 device: the server then refuses that device and stops waiting for it, which does not exclude
 anyone who holds the library secret. The storage adapter answers what a device needs of its own
-state to follow these rules (see [Files](#files)); the client uploads files, and does not
-download them yet.
+state to follow these rules (see [Files](#files)); the client uploads files and downloads them,
+those of automatic fields and any the application asks for.
 
 `fongo-sync-client` drives a `Replica` against such a server: `sync` reads what devices appended
 after its cursor, refuses envelopes it cannot trust, waits at one from a signer the device list
@@ -411,7 +415,9 @@ difference, and a rollback to a point at or after everything a device read and w
 behind its cursor, or a server withholding the newest envelopes, is not detected. Credentials
 stay with the application; the client stores only its cursor, the digest of the envelope there
 and the fingerprint, the envelope it is sending, where its recent envelopes landed and where its
-pull stopped, and a fault it found, in tables of its own, which record their own layout.
+pull stopped, a fault it found, the conflicts no sync has returned yet, and, for files, what is
+to upload and download, files appended without their claims, and contents to retire, in tables
+of its own, which record their own layout.
 A device makes its credentials and stores them before creating or joining a library, so that a
 create or join whose response is lost can be repeated with the same result; each registers the
 device's wrap key and a membership proof, which shows the library's other devices that whoever
@@ -461,7 +467,7 @@ envelope is in flight sends nothing and says so in its report, and should be run
 that starts while another's envelope is in flight cannot tell it from one a crash left, and
 appends the same bytes again.
 
-Not yet here: a server, an HTTP transport, and blob transfer.
+Not yet here: a server and an HTTP transport.
 
 ```
 make check
@@ -675,9 +681,10 @@ One chain, each link checked against the one above it:
    back and kept as its own, never fewer than the definition gives under a later registry that
    marks a field it does not know, and changed by each apply, collect and purge only as that
    operation reports and only through a change that sets a reference; and no member a purge
-   cleared is live once everything is exchanged (`tests/files.rs` holds the directed cases). The tests read
-   the kernel only through `Replica::inspect` and the public lookups, so they hold any
-   implementation to the same account, and `Registry::model_schema` gives the model's schema; a
+   cleared is live once everything is exchanged (`tests/files.rs` holds the directed cases). The model check
+   reads the kernel only through `Replica::inspect` and the public lookups, so it holds any
+   implementation to the same account (some tests also read the kernel's tables, to set up or
+   observe one case), and `Registry::model_schema` gives the model's schema; a
    registry the model cannot answer for is refused. Random scripts run in `tests/property.rs`,
    and in `tests/identity_upgrade.rs` for replicas that upgrade, each at its own time, to a
    registry declaring an identity over rows that already share it,
