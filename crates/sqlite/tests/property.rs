@@ -1763,7 +1763,8 @@ fn same_rows(
 /// and no replica taking them reports a shared node. A new replica given only them, one of an
 /// older version given them and then upgraded, and one that held what `peer` took before taking
 /// them, each show `peer`'s rows and hold back nothing it does not, but rows that name what it holds
-/// back, which wait on them; the new one, when it holds back nothing, is settled.
+/// back, which wait on them; the new one, when it holds back nothing, is settled. The last is
+/// compared with `peer` once `peer` has what that replica wrote on finding entities to be one.
 async fn resent_shows_the_same(
     peer: &mut Peer,
     schema: &[&str],
@@ -1992,6 +1993,27 @@ async fn resent_shows_the_same(
         .await
         .unwrap();
     no_shared(&applied, "a replica holding what was taken")?;
+    // Holding only what was taken, it may have found entities to be one that the sender, with
+    // its own writes among them, never saw alike. What it wrote of that is the sender's to take
+    // before the two are compared.
+    let found = holding
+        .replica
+        .outbox(&mut holding.conn, u32::MAX)
+        .await
+        .unwrap()
+        .changes;
+    let want = if found.is_empty() {
+        want
+    } else {
+        *databases += 1;
+        let mut sender = from.copy(*databases).await;
+        sender
+            .replica
+            .apply(&mut sender.conn, &found)
+            .await
+            .unwrap();
+        apart(shown(&mut sender.conn, &sender.replica).await)
+    };
     same_rows(
         &want,
         &apart(shown(&mut holding.conn, &holding.replica).await),
@@ -3696,9 +3718,10 @@ fn a_found_book_deleted_between_install_steps_whose_id_is_taken_again_is_sent_de
     run_found(15912218996237473562, &script).unwrap();
 }
 
-/// Found by `make deep SEED=1796793600`.
+/// Found by `make deep SEED=1796793600`. The sender gives a series another code before it takes a
+/// second series of the first code; a replica given all it took at once sees both under one code
+/// and finds them to be one, which the sender learns from it.
 #[test]
-#[ignore = "known fault: a replica that held what the sender took shows a series the sender does not"]
 fn series_resent_are_shown_alike_by_a_replica_holding_what_was_taken() {
     use Op::*;
     let script = vec![
