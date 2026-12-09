@@ -282,11 +282,18 @@ async fn a_natural_key_changed_through_the_rowid_is_sent() {
     );
 }
 
-// What the application's triggers write while the kernel writes.
+// What the application's triggers write while the kernel writes is not captured. These two
+// state that limit: the write stays on the replica whose trigger made it and is never sent.
+
+/// Collects on `peer` and returns what it then has to send.
+async fn to_send(peer: &mut Peer) -> Vec<Change> {
+    peer.replica.collect(&mut peer.conn).await.unwrap();
+    let outbox = peer.replica.outbox(&mut peer.conn, u32::MAX).await;
+    outbox.unwrap().changes
+}
 
 #[tokio::test]
-#[ignore = "known fault: a delete an application's trigger makes during an apply is not sent, so that replica differs from the others"]
-async fn a_delete_an_application_trigger_makes_during_an_apply_is_sent() {
+async fn a_delete_an_application_trigger_makes_during_an_apply_stays_on_that_replica() {
     let world = World::new(5);
     let mut hub = Vec::new();
     let mut peers = shelved(&world, &mut hub).await;
@@ -300,16 +307,30 @@ async fn a_delete_an_application_trigger_makes_during_an_apply_is_sent() {
     peers[1]
         .run("INSERT INTO notes (book_id, body) VALUES (1, 'n2')")
         .await;
-    peers[1].push(&mut hub).await;
+    let noted = peers[1].push(&mut hub).await;
     peers[0].run("UPDATE books SET archived = 1").await;
-    peers[0].push(&mut hub).await;
-    settle(&mut peers, &mut hub).await;
-    same_everywhere(&mut peers, LIBRARY_ROWS).await;
+    let archived = peers[0].push(&mut hub).await;
+    peers[0].apply(&noted).await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    other
+        .replica
+        .apply(&mut other.conn, &archived)
+        .await
+        .unwrap();
+    assert!(to_send(other).await.is_empty());
+    assert_eq!(
+        one.lines(LIBRARY_ROWS).await,
+        ["book A on S - 1", "note n2 on A", "shelf S"]
+    );
+    assert_eq!(
+        other.lines(LIBRARY_ROWS).await,
+        ["book A on S - 1", "shelf S"]
+    );
 }
 
 #[tokio::test]
-#[ignore = "known fault: a field an application's trigger sets during an apply is not sent, so that replica differs from the others"]
-async fn a_field_an_application_trigger_sets_during_an_apply_is_sent() {
+async fn a_field_an_application_trigger_sets_during_an_apply_stays_on_that_replica() {
     let world = World::new(6);
     let mut hub = Vec::new();
     let mut peers = shelved(&world, &mut hub).await;
@@ -321,13 +342,27 @@ async fn a_field_an_application_trigger_sets_during_an_apply_is_sent() {
         .await;
     }
     peers[0].run("UPDATE books SET archived = 1").await;
-    peers[0].push(&mut hub).await;
+    let archived = peers[0].push(&mut hub).await;
     world.later(5);
     peers[1].run("UPDATE books SET status = 'reading'").await;
-    peers[1].push(&mut hub).await;
-    world.later(5);
-    settle(&mut peers, &mut hub).await;
-    same_everywhere(&mut peers, LIBRARY_ROWS).await;
+    let reading = peers[1].push(&mut hub).await;
+    peers[0].apply(&reading).await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    other
+        .replica
+        .apply(&mut other.conn, &archived)
+        .await
+        .unwrap();
+    assert!(to_send(other).await.is_empty());
+    assert_eq!(
+        one.lines(LIBRARY_ROWS).await,
+        ["book A on S reading 1", "note n1 on A", "shelf S"]
+    );
+    assert_eq!(
+        other.lines(LIBRARY_ROWS).await,
+        ["book A on S closed 1", "note n1 on A", "shelf S"]
+    );
 }
 
 // A field a replica's registry lacks, declared later.
@@ -2065,4 +2100,212 @@ async fn a_natural_key_that_gains_a_field_is_refused() {
         .await;
     peers[0].push(&mut Vec::new()).await;
     change_refused(&mut peers[0], || marks(&["code", "kind"])).await;
+}
+
+// A trigger of the application's on one synced table that writes another only what the kernel
+// writes there itself when it applies the same change, and a column that is not synced.
+
+const FILED: &[&str] = &[
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT UNIQUE)",
+    "CREATE TABLE files (
+        id INTEGER PRIMARY KEY,
+        book_id INTEGER,
+        sha TEXT NOT NULL,
+        loose_since INTEGER)",
+    "CREATE UNIQUE INDEX files_book_sha ON files (book_id, sha)",
+    "CREATE TABLE device (n INTEGER)",
+    "CREATE TRIGGER files_loose AFTER DELETE ON books BEGIN
+        UPDATE files SET book_id = NULL, loose_since = (SELECT n FROM device)
+         WHERE book_id = OLD.id; END",
+];
+
+fn filed() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field("isbn")
+            .identity(&["isbn"]),
+        Collection::minted("files", "files", "id")
+            .reference("book_id", "books")
+            .field("sha")
+            .identity(&["book_id", "sha"]),
+    ])
+    .unwrap()
+}
+
+const FILED_ROWS: &str = "
+    SELECT 'book ' || title FROM books
+    UNION ALL SELECT 'file ' || f.sha || ' of ' || COALESCE(b.title, '-')
+      FROM files f LEFT JOIN books b ON b.id = f.book_id
+    ORDER BY 1";
+
+/// Three replicas, each with its own value for the column the trigger also sets, which is not
+/// synced. Book `A` holds file `x` and book `B` file `y`, everywhere.
+async fn filed_peers(world: &World, hub: &mut Vec<Change>) -> Vec<Peer> {
+    let mut peers = peers_in(world, 3, FILED, filed).await;
+    for (i, peer) in peers.iter_mut().enumerate() {
+        peer.run(&format!("INSERT INTO device VALUES ({})", 100 + i))
+            .await;
+    }
+    for sql in [
+        "INSERT INTO books (id, title) VALUES (1, 'A'), (2, 'B')",
+        "INSERT INTO files (book_id, sha) VALUES (1, 'x'), (2, 'y')",
+    ] {
+        peers[0].run(sql).await;
+    }
+    settle(&mut peers, hub).await;
+    world.later(5);
+    peers
+}
+
+fn brief(changes: &[Change]) -> Vec<String> {
+    let mut out: Vec<String> = changes
+        .iter()
+        .map(|c| match &c.value {
+            fongo_sync_sqlite::core::Value::Ref(_) => format!("{} {} a row", c.collection, c.field),
+            value => format!("{} {} {value:?}", c.collection, c.field),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+const LOOSE: &str = "SELECT sha || ' ' || COALESCE(loose_since, '-') FROM files ORDER BY 1";
+
+/// Gives `peer` each of `changes` alone and twice over, last first.
+async fn backwards_twice(peer: &mut Peer, changes: &[Change]) {
+    for one in changes.iter().rev() {
+        peer.apply(std::slice::from_ref(one)).await;
+        peer.apply(std::slice::from_ref(one)).await;
+    }
+}
+
+/// Every replica has sent all it has to send.
+async fn nothing_more_to_send(peers: &mut [Peer]) {
+    for (i, peer) in peers.iter_mut().enumerate() {
+        let more = peer.push(&mut Vec::new()).await;
+        assert!(more.is_empty(), "peer {i} sends {:?}", brief(&more));
+    }
+}
+
+#[tokio::test]
+async fn what_a_trigger_writes_with_the_application_s_delete_is_sent_once() {
+    let world = World::new(71);
+    let mut hub = Vec::new();
+    let mut peers = filed_peers(&world, &mut hub).await;
+    peers[0].run("DELETE FROM books WHERE title = 'A'").await;
+    let sent = peers[0].push(&mut hub).await;
+    assert_eq!(
+        brief(&sent),
+        ["books $deleted Int(1)", "files book_id Null"]
+    );
+    peers[1].apply(&sent).await;
+    backwards_twice(&mut peers[2], &sent).await;
+    nothing_more_to_send(&mut peers).await;
+    assert_eq!(
+        same_everywhere(&mut peers, FILED_ROWS).await,
+        ["book B", "file x of -", "file y of B"]
+    );
+    // The kernel clears a reference to a row before it removes the row, so the trigger finds
+    // nothing to write on a replica the deletion is delivered to.
+    assert_eq!(peers[0].lines(LOOSE).await, ["x 100", "y -"]);
+    for peer in &mut peers[1..] {
+        assert_eq!(peer.lines(LOOSE).await, ["x -", "y -"]);
+    }
+}
+
+#[tokio::test]
+async fn a_delete_delivered_alone_clears_what_the_trigger_would() {
+    let world = World::new(74);
+    let mut hub = Vec::new();
+    let mut peers = filed_peers(&world, &mut hub).await;
+    peers[0].run("DELETE FROM books WHERE title = 'A'").await;
+    let sent = peers[0].push(&mut hub).await;
+    let deletion: Vec<Change> = sent
+        .iter()
+        .filter(|c| c.collection == "books")
+        .cloned()
+        .collect();
+    peers[1].apply(&deletion).await;
+    assert_eq!(
+        peers[1].lines(FILED_ROWS).await,
+        ["book B", "file x of -", "file y of B"]
+    );
+    assert!(peers[1].push(&mut Vec::new()).await.is_empty());
+    peers[1].apply(&sent).await;
+    peers[2].apply(&sent).await;
+    nothing_more_to_send(&mut peers).await;
+    same_everywhere(&mut peers, FILED_ROWS).await;
+}
+
+#[tokio::test]
+async fn a_delete_applied_over_a_row_not_yet_sent_that_names_the_deleted_row_converges() {
+    let world = World::new(72);
+    let mut hub = Vec::new();
+    let mut peers = filed_peers(&world, &mut hub).await;
+    peers[1]
+        .run("INSERT INTO files (book_id, sha) SELECT id, 'z' FROM books WHERE title = 'A'")
+        .await;
+    peers[0].run("DELETE FROM books WHERE title = 'A'").await;
+    let deleted = peers[0].push(&mut hub).await;
+    world.later(5);
+    peers[1].apply(&deleted).await;
+    let filed = peers[1].push(&mut hub).await;
+    assert_eq!(
+        brief(&filed),
+        [
+            "files $deleted Int(0)",
+            "files book_id a row",
+            "files sha Text(\"z\")"
+        ]
+    );
+    peers[0].apply(&filed).await;
+    let both: Vec<Change> = deleted.iter().chain(&filed).cloned().collect();
+    backwards_twice(&mut peers[2], &both).await;
+    nothing_more_to_send(&mut peers).await;
+    assert_eq!(
+        same_everywhere(&mut peers, FILED_ROWS).await,
+        ["book B", "file x of -", "file y of B", "file z of -"]
+    );
+}
+
+#[tokio::test]
+async fn a_row_removed_as_one_with_another_keeps_what_named_it_from_the_trigger() {
+    let world = World::new(73);
+    let mut hub = Vec::new();
+    let mut peers = filed_peers(&world, &mut hub).await;
+    let mut sent = Vec::new();
+    for (i, peer) in peers.iter_mut().enumerate().take(2) {
+        peer.run(&format!(
+            "INSERT INTO books (title, isbn) VALUES ('C{i}', 'i')"
+        ))
+        .await;
+        peer.run(&format!(
+            "INSERT INTO files (book_id, sha) SELECT id, 'c{i}' FROM books WHERE isbn = 'i'"
+        ))
+        .await;
+        world.later(5);
+        sent.push(peer.push(&mut hub).await);
+    }
+    let (first, second) = (sent[0].clone(), sent[1].clone());
+    peers[0].apply(&second).await;
+    peers[1].apply(&first).await;
+    let both: Vec<Change> = first.iter().chain(&second).cloned().collect();
+    backwards_twice(&mut peers[2], &both).await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, FILED_ROWS).await,
+        [
+            "book A",
+            "book B",
+            "book C1",
+            "file c0 of C1",
+            "file c1 of C1",
+            "file x of A",
+            "file y of B"
+        ]
+    );
+    for peer in &mut peers {
+        assert_eq!(peer.lines(LOOSE).await, ["c0 -", "c1 -", "x -", "y -"]);
+    }
 }

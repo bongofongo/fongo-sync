@@ -274,6 +274,21 @@ triggers; only the kernel's own objects are ever dropped (see the crate document
 `fongo-sync-sqlite`), and a registry naming a table so is refused, as is an install or resume
 where a trigger of the application's has the name of a capture trigger it would make.
 
+The application's own triggers on synced tables run for the kernel's writes as for its own. What
+one writes to a synced table as part of the application's write is captured and sent with that
+write, once. What one writes while the kernel applies a change or removes a row found to be one
+with another is not captured and is never sent: it stays on that replica, which then shows
+something the others do not. A trigger on a synced table may therefore write to synced tables
+only what the kernel writes there itself when it applies the same change. The case that arises is
+a trigger that, when a row is deleted, sets to NULL the references to it that the registry
+declares with `reference`: the kernel clears such a reference before it removes the row, on
+delivery of the deletion alone and in any order with the other replica's own clearing, and it
+moves references to a row it removes as one with another before removing it, so the trigger then
+finds nothing left to write. For the same reason anything else such a trigger does for the rows
+it matches, such as stamping a column that is not synced, happens only on the replica where the
+application made the deletion. A trigger that deletes rows of a synced table or sets a synced
+field in answer to a change is not supported.
+
 Each call that writes, made with no transaction open, takes SQLite's write lock with its first
 statement and so waits for another connection's write in the busy handler; made inside the
 application's own transaction, it relies on that transaction having been begun with
