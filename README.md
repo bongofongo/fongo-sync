@@ -68,10 +68,38 @@ of such a registry finds the collection's capture lost, refuses with `Error::Sus
 layout laid recorded only the fields of the registry it was last installed under, and is held
 to those.
 
+The database also records, from the first install by a build that does, whether each
+collection's key is minted or natural and of which fields, whether each field is plain or a
+reference, to which collection, and whether it owns its row, and the collection's identities.
+The same operations refuse, with `Error::Registry` and before changing anything, a registry
+whose collection is keyed otherwise (a minted key's column may be renamed), or whose field of
+a recorded name is of another kind: the rows the database holds are known by the old key, and
+values already sent were read as what the field then was, so such a change takes a new field
+or a new collection. An install under a registry that declares an identity the last one did not
+reconciles every row of that collection in its one transaction, so rows that already share the
+identity become one; an install in steps does so within its steps. A database that recorded no
+shape does not say which identities it knew, so the install that first records one reconciles
+every collection that declares any, once. The reads `outbox`, `gid_of`, `inspect` and
+`suspended` check neither the fields nor the shape recorded: they answer under any registry.
+Changing how a field merges, by clock or by greatest value, is not
+refused and is not supported: a replica that already dropped the losing value differs from one
+that replays the changes.
+
 Each collection in the registry is a table with a key: minted (a local integer id the kernel maps
 to a global one) or natural (key fields every replica derives the same id from). Its fields are
 plain values or references to minted collections, merged by clock or by greatest value; a
-reference may own its row, which then goes with its target. A collection can also declare:
+reference may own its row, which then goes with its target. An install or resume checks the
+tables against the registry and refuses, with `Error::Registry` and changing nothing, what they
+cannot carry: a table that is not one of the main database, or that two collections name; a
+minted key that is not the table's `INTEGER PRIMARY KEY`; a natural key that neither the rowid
+nor a unique index over some of its columns holds unique (a partial index does not count), or
+that has a column declared `BLOB`; a key or identity column whose collation is not `BINARY`; a
+local dependent naming a table or column that does not exist; and a local default whose SQL does
+not prepare. The triggers an install lays capture a key changed through any name of the rowid
+(`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
+over the database a key changed that way goes unsent until this build installs again. A natural
+key holds integers and text: a real is recorded to 15 significant digits,
+so a row whose key needs more is not sent. A collection can also declare:
 
 - identities, such as an ISBN column. When two replicas create the same thing independently,
   the two entities become one on every replica: the kernel records that their ids are aliases,
@@ -598,6 +626,8 @@ One chain, each link checked against the one above it:
    the kernel only through `Replica::inspect` and the public lookups, so they hold any
    implementation to the same account, and `Registry::model_schema` gives the model's schema; a
    registry the model cannot answer for is refused. Random scripts run in `tests/property.rs`,
+   and in `tests/identity_upgrade.rs` for replicas that upgrade, each at its own time, to a
+   registry declaring an identity over rows that already share it,
    every script up to a small length in `tests/exhaustive.rs`, both repeatable from a seed;
    `make deep` runs them longer; both, and `tests/differential.rs`, also collect in bounded
    steps of sizes each case picks, checking the model after every step, some on a clock that moves

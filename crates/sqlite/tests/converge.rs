@@ -1971,7 +1971,8 @@ async fn a_natural_key_may_be_the_rowid_and_nothing_else_that_takes_null() {
             "(book_id INTEGER, body TEXT, PRIMARY KEY (book_id DESC))",
             true,
         ),
-        ("(book_id INTEGER NOT NULL, body TEXT)", true),
+        ("(book_id INTEGER NOT NULL UNIQUE, body TEXT)", true),
+        ("(book_id INTEGER NOT NULL, body TEXT)", false),
         (
             "(book_id INTEGER PRIMARY KEY, body TEXT) WITHOUT ROWID",
             true,

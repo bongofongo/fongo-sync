@@ -10,11 +10,15 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone)]
 pub enum Key {
     /// The table has an `INTEGER PRIMARY KEY` column that means nothing outside this database, so
-    /// the replica mints a global id for each row.
+    /// the replica mints a global id for each row. [`crate::Replica::install`] refuses any other
+    /// column.
     Minted { column: String },
     /// These fields are the identity, so every replica derives the same global id from them. Each
     /// of their columns must be declared `NOT NULL` or be the table's `INTEGER PRIMARY KEY`, an
-    /// alias for the rowid, which never holds NULL; [`crate::Replica::install`] checks.
+    /// alias for the rowid, which never holds NULL; [`crate::Replica::install`] checks. It
+    /// checks too that the rowid or a unique index that is not partial, over some of these
+    /// columns, holds the key unique, that none is declared `BLOB`, and that each compares as
+    /// `BINARY`.
     Natural { fields: Vec<String> },
 }
 
