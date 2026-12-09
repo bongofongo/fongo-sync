@@ -418,9 +418,13 @@ Not yet here: a server, an HTTP transport, and blob transfer.
 make check
 ```
 
-`make check` formats, lints, tests, builds the protocol for wasm and checks the proofs, as CI
-does. It needs [cargo-nextest](https://nexte.st), which runs every test in a process of its own
-with all test binaries at once, and [Lean](#verification) through `elan`.
+`make check` formats, lints, checks the dependencies' licences and sources, tests, builds the
+protocol for wasm and checks the proofs, as CI does. It needs
+[cargo-nextest](https://nexte.st), which runs every test in a process of its own with all test
+binaries at once, [cargo-deny](https://embarkstudios.github.io/cargo-deny/), and
+[Lean](#verification) through `elan`. `make advisories` checks `Cargo.lock` against the
+advisory database; it is run by hand, since that database changes without this repository
+changing.
 
 ## Files
 

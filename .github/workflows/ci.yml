@@ -34,7 +34,7 @@ jobs:
 
       - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
-          tool: nextest
+          tool: nextest,cargo-deny
 
       - name: Install Lean
         env:
@@ -53,6 +53,7 @@ jobs:
 
       - run: make fmt-check
       - run: make lint
+      - run: make deny
       - run: make test
       - run: make wasm
       - run: make lean

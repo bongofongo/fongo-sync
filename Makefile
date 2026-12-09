@@ -1,14 +1,27 @@
-.PHONY: check deep bench fmt-check lint test wasm lean lean-diff
+.PHONY: check deep bench fmt-check lint deny advisories test wasm lean lean-diff
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
-check: fmt-check lint test wasm lean lean-diff
+check: fmt-check lint deny test wasm lean lean-diff
 
 fmt-check:
 	cargo fmt --all --check
 
 lint:
 	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+# Dependencies banned, licences not listed in deny.toml, and sources other than crates.io.
+deny:
+	@cargo deny --version >/dev/null 2>&1 \
+		|| { echo 'make deny needs cargo-deny: cargo install cargo-deny --locked' >&2; exit 1; }
+	cargo deny check bans licenses sources
+
+# Security advisories against Cargo.lock. Not part of `check`: the advisory database changes
+# without this repository changing.
+advisories:
+	@cargo deny --version >/dev/null 2>&1 \
+		|| { echo 'make advisories needs cargo-deny: cargo install cargo-deny --locked' >&2; exit 1; }
+	cargo deny check advisories
 
 # cargo-nextest runs each test in a process of its own, every binary at once; it runs no doc
 # tests, so `cargo test --doc` follows. Timeouts are in .config/nextest.toml.
