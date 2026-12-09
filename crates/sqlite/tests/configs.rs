@@ -178,7 +178,7 @@ const REPLACING: [&str; 3] = [
 ];
 
 #[tokio::test]
-#[ignore = "known fault: a row a REPLACE removes at another key is never marked without recursive_triggers, so its delete is never sent"]
+#[ignore = "a requirement, not met here: with recursive_triggers off, a row a REPLACE removes at another key is never marked, so its delete is never sent"]
 async fn a_replace_that_removes_a_row_at_another_key_sends_its_delete() {
     for statement in REPLACING {
         replace_at_another_key(statement, false).await;

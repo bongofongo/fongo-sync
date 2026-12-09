@@ -707,7 +707,7 @@ async fn steady_one(schema: &[&str], registry: fongo_sync_sqlite::Registry) -> s
 /// firing delete triggers, unless `recursive_triggers` is on, so the kernel never learns that the
 /// row which held `u = 'a'` is gone: the replica still maps its id, and sends nothing for it.
 #[tokio::test]
-#[ignore = "known fault: a row INSERT OR REPLACE removes for another's sake is never collected as removed"]
+#[ignore = "a requirement, not met here: with recursive_triggers off, a row INSERT OR REPLACE removes for another's sake is never collected as removed"]
 async fn a_row_insert_or_replace_removes_is_collected_as_removed() {
     let (schema, registry) = replacing();
     let mut peer = steady_one(&schema, registry).await;

@@ -104,7 +104,11 @@ identity column declared with no type, as a blob, or as `ANY` in a `STRICT` tabl
 table or column that does not exist; and a local default whose SQL does not prepare. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
-over the database a key changed that way goes unsent until this build installs again. A natural
+over the database a key changed that way goes unsent until this build installs again. An
+application that uses `REPLACE`, or an insert or update `OR REPLACE`, on a synced table with a
+unique index must write with `PRAGMA recursive_triggers` on: with it off SQLite runs no trigger
+for a row such a statement removes because another row takes its value, so the removal is never
+collected and the row stays on the other devices. With it on the removal is sent as a delete. A natural
 key holds integers and text: a real is recorded to 15 significant digits,
 so a row whose key needs more is not sent. A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last
