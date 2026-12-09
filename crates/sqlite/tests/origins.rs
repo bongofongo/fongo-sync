@@ -480,8 +480,8 @@ async fn a_field_in_a_set_was_written_by_the_sets_latest_write_even_half_deliver
         sent.into_iter().partition(|c| c.field == "status");
     assert_eq!(finished.len(), 1);
     peers[0].apply(&status).await;
-    // `merged` picks the field alone and still shows the first write; the row and the answer
-    // follow the set, whose latest write is the second replica's.
+    // `merged`, the row and the answer all follow the set, whose latest write is the second
+    // replica's.
     let merged = {
         let peer = &mut peers[0];
         peer.replica
@@ -489,7 +489,7 @@ async fn a_field_in_a_set_was_written_by_the_sets_latest_write_even_half_deliver
             .await
             .unwrap()
     };
-    assert_eq!(merged["finished"], Value::Text("monday".into()));
+    assert_eq!(merged["finished"], Value::Null);
     assert_eq!(
         peers[0]
             .lines("SELECT status || ' ' || COALESCE(finished, 'null') FROM books")

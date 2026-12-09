@@ -3253,9 +3253,10 @@ impl Replica {
     }
 
     /// An entity's merged field values, following its alias group, with `$deleted` among them.
-    /// Empty when nothing is known of it. Each field is picked on its own, so for a field in a
-    /// set that changes together whose latest write has only partly arrived, it can show a value
-    /// the row does not: the row, like [`Replica::written_here`], takes the set's latest write.
+    /// Empty when nothing is known of it. Each field is picked as the row picks it: a field in a
+    /// set that changes together from the set's latest write, as [`Replica::written_here`] reads
+    /// it, `Null` where that write's value for it has not arrived; any other field by its own
+    /// strategy.
     pub async fn merged(
         &self,
         conn: &mut SqliteConnection,
@@ -3279,13 +3280,46 @@ impl Replica {
                     target.live.clone()
                 };
                 let mut out = BTreeMap::new();
-                let mut fields: Vec<&str> = c.fields.iter().map(|f| f.name.as_str()).collect();
+                let in_set = |f: &str| c.together.iter().any(|s| s.iter().any(|n| n == f));
+                let mut fields: Vec<&str> = c
+                    .fields
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .filter(|f| !in_set(f))
+                    .collect();
                 fields.push(fongo_sync_core::DELETED);
                 for f in fields {
                     if let Some((value, _)) =
                         facts.register(&self.schema, collection, &members, f)?
                     {
                         out.insert(f.to_string(), value);
+                    }
+                }
+                for set in &c.together {
+                    let mut best: Option<(Hlc, BTreeMap<&str, (Value, Hlc)>)> = None;
+                    for &m in &members {
+                        let mut held = BTreeMap::new();
+                        for f in set {
+                            if let Some(entry) =
+                                facts.register(&self.schema, collection, &[m], f)?
+                            {
+                                held.insert(f.as_str(), entry);
+                            }
+                        }
+                        if let Some(at) = held.values().map(|(_, k)| *k).max()
+                            && best.as_ref().is_none_or(|(latest, _)| at > *latest)
+                        {
+                            best = Some((at, held));
+                        }
+                    }
+                    if let Some((at, held)) = best {
+                        for f in set {
+                            let value = match held.get(f.as_str()) {
+                                Some((v, k)) if *k == at => v.clone(),
+                                _ => Value::Null,
+                            };
+                            out.insert(f.clone(), value);
+                        }
                     }
                 }
                 db.check()?;

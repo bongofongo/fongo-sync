@@ -606,10 +606,61 @@ pub async fn midway_answering(
     ));
     let (differ, answered) = origins_differ(conn, replica, &merge, &kernel).await;
     wrong.extend(differ);
+    wrong.extend(merged_differ(conn, replica, &merge, &expected).await);
     if !wrong.is_empty() {
         wrong.push(context(&merge, &kernel));
     }
     verdict(wrong, "the replica departs from the model").map(|()| (seen, answered))
+}
+
+/// Where [`Replica::merged`] of a live group, asked by each member, differs from the model's
+/// row, which shows a reference as the canonical gid of its group and as `Null` while that
+/// group has no row. A natural key's fields are left out: the row shows the key its entity
+/// derives from, `merged` the field's latest value.
+async fn merged_differ(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    merge: &Merge,
+    expected: &View,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (gid, entity) in &merge.entities {
+        let Some(row) = expected.row(&entity.collection, entity.canonical) else {
+            continue;
+        };
+        let merged = replica
+            .merged(conn, &entity.collection, *gid)
+            .await
+            .unwrap();
+        let keyed: Vec<&String> = match replica
+            .registry()
+            .collections()
+            .iter()
+            .find(|c| c.name == entity.collection)
+            .map(|c| &c.key)
+        {
+            Some(Key::Natural { fields }) => fields.iter().collect(),
+            _ => Vec::new(),
+        };
+        for (field, value) in row.iter().filter(|(f, _)| !keyed.contains(f)) {
+            let shown = match merged.get(field).unwrap_or(&Value::Null) {
+                Value::Ref(r) => match merge.entities.get(r) {
+                    Some(e) if expected.row(&e.collection, e.canonical).is_some() => {
+                        Value::Ref(e.canonical)
+                    }
+                    _ => Value::Null,
+                },
+                v => v.clone(),
+            };
+            if shown.total_cmp(value) != std::cmp::Ordering::Equal {
+                wrong.push(format!(
+                    "{} {gid:?} (group {:?}) {field}: merged shows {shown:?}, the model's row {value:?}",
+                    entity.collection, entity.canonical
+                ));
+            }
+        }
+    }
+    wrong
 }
 
 /// `view` without the values of `fields`, by collection, canonical gid and field.

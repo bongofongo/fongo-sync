@@ -1520,7 +1520,6 @@ async fn a_column_kept_by_each_replica_is_filled_when_the_kernel_inserts() {
 }
 
 #[tokio::test]
-#[ignore = "merged picks a field of a set alone"]
 async fn merged_reads_a_set_whose_latest_write_partly_arrived_as_the_row_does() {
     let mut hub = Vec::new();
     let mut peers = [Peer::new().await, Peer::new().await];
