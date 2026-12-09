@@ -1,0 +1,35 @@
+# `cargo deny check bans licenses sources` is part of `make check`. `cargo deny check advisories`
+# is `make advisories`, run on its own: the advisory database moves without this repository
+# changing, and would fail a change for a reason its author cannot fix.
+
+[advisories]
+version = 2
+# A vulnerability is fixed by an upgrade, never listed here. An entry is for an advisory with no
+# upgrade to move to, and says why the kernel is not exposed.
+ignore = []
+
+[licenses]
+version = 2
+# Permissive licences only, each named: a copyleft or source-available licence must not arrive
+# with a routine `cargo update`.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# A dependency on another crate of this workspace by path has no version, which reads as a
+# wildcard.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
