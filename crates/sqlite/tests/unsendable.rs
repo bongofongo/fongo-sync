@@ -882,6 +882,77 @@ async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
     }
 }
 
+/// A row made while held that a collect in steps passes over, and that a row from elsewhere
+/// with the same identity then joins once it is mended, is sent as the application wrote it,
+/// whichever of the two rows the merge keeps; the trials see both.
+#[tokio::test]
+#[ignore = "a step over a held row forgets what the ledger owes of it, and the merge then sends it unowed"]
+async fn a_held_row_passed_over_in_steps_and_merged_once_mended_is_sent_as_written() {
+    let schema = ["CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, n TEXT)"];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("t", "t", "id")
+                .field("a")
+                .field("b")
+                .field("n")
+                .identity(&["n"]),
+        ])
+        .unwrap()
+    };
+    let mut kept = std::collections::BTreeSet::new();
+    for _ in 0..24 {
+        let mut peers = vec![
+            Peer::new(&schema, registry()).await,
+            Peer::new(&schema, registry()).await,
+        ];
+        let mut hub = Vec::new();
+        peers[0]
+            .run("INSERT INTO t (a, b, n) VALUES ('mine', CAST(x'ff41' AS TEXT), 'x')")
+            .await;
+        assert!(peers[0].push(&mut hub).await.is_empty());
+        peers[1]
+            .run("INSERT INTO t (a, b, n) VALUES ('theirs', 'theirs', 'x')")
+            .await;
+        peers[1].push(&mut hub).await;
+        later();
+        peers[0].pull(&hub).await;
+        for n in 0..3 {
+            peers[0]
+                .run(&format!(
+                    "INSERT INTO t (a, b, n) VALUES ('other', 'other', 'o{n}')"
+                ))
+                .await;
+        }
+        peers[0].push_in_steps(&mut hub, 1).await;
+        peers[0]
+            .run("UPDATE t SET b = 'mended' WHERE a = 'mine'")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(
+                &mut peers,
+                "SELECT a || ' ' || b || ' ' || n FROM t ORDER BY n"
+            )
+            .await,
+            [
+                "other other o0",
+                "other other o1",
+                "other other o2",
+                "mine mended x"
+            ]
+        );
+        kept.insert(
+            peers[0]
+                .lines("SELECT CAST(id AS TEXT) FROM t WHERE n = 'x'")
+                .await,
+        );
+        if kept.len() == 2 {
+            return;
+        }
+    }
+    panic!("the merge kept the same row every time: {kept:?}");
+}
+
 /// A registry that declares a field over a column already holding text that is not UTF-8 holds
 /// the row, and sends what the column holds once it is rewritten.
 #[tokio::test]
