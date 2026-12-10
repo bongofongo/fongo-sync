@@ -2703,11 +2703,12 @@ impl Replica {
     /// takes ([`Collected::abandoned`]). At worst a step takes every row. Rows found in a
     /// collection's tables when it is first installed are collected by that install.
     ///
-    /// A row that cannot be collected yet, such as one naming a row that has no entity, stays
-    /// marked, as it does after a collect, and every later step reads it again. So a step goes on
-    /// past such rows until it has collected `rows` rows and at least as many as wait ahead of
-    /// them; a step that finds only rows that wait says none are left. The rows marked are
-    /// indexed in the order they are collected, so a step reads only the rows it takes. In the
+    /// A row that cannot be collected yet, such as one naming a row that has no entity, or one
+    /// held back because it cannot be sent, also where the row its recorded key finds is sent,
+    /// stays marked, as it does after a collect, and every later step reads it again. So a step
+    /// goes on past such rows until it has collected `rows` rows and at least as many as wait
+    /// ahead of them; a step that finds only rows that wait says none are left. The rows marked
+    /// are indexed in the order they are collected, so a step reads only the rows it takes. In the
     /// supported shape (see the crate's documentation), in SQLite's work, steps of 100 or 1,000
     /// rows over 100,000 rows written one at a time cost 1.12 times one collect of them, and over
     /// 5,000 rows behind 999 that wait at most 1.7 times, and each step costs at most about twice

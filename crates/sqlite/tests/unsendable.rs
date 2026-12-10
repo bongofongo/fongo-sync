@@ -550,7 +550,6 @@ async fn a_change_from_elsewhere_to_a_row_the_key_of_a_held_row_finds_is_applied
 /// that takes such a pair takes the rows behind it too, and the steps end once only the held
 /// rows are left marked.
 #[tokio::test]
-#[ignore = "a held row's twin counts as collected, so a step stops at the pair and the next takes it again"]
 async fn steps_go_past_a_held_row_whose_key_finds_its_twin() {
     let pairs = "INSERT INTO tags VALUES (0.333333333333333, 1, 'exact');
                  INSERT INTO tags VALUES (1.0 / 3, 2, 'held');

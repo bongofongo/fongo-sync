@@ -734,9 +734,10 @@ impl Replica {
             )?;
         }
 
+        // A row held beside its twin stays marked, so it counts as waiting, as a held row does.
         let collected = items
             .iter()
-            .filter(|i| !i.waits && !i.found && i.recorded.is_none())
+            .filter(|i| !i.waits && !i.beside && !i.found && i.recorded.is_none())
             .count();
         let mut set = match self.merge_unless(cx, &changes, true, through)? {
             Ok(set) => set,
