@@ -1,9 +1,9 @@
 //! A file store in memory: files held, and partial files by content and token whose writes are
 //! durable only once synced, so that a crash can drop what was not. It can be told to fail its
-//! n-th operation, to write other bytes than it is given, and to wait at a named step until a
-//! test lets it go on.
+//! n-th operation, to answer that it cannot serve a file now, to write other bytes than it is
+//! given, and to wait at a named step until a test lets it go on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use fongo_sync_client::protocol::FileRef;
@@ -63,6 +63,10 @@ pub struct Inner {
     pub fail_at: Option<usize>,
     /// Opening this file fails.
     pub fail_open: Option<FileRef>,
+    /// Every operation on these files answers that the store cannot serve them now.
+    pub away: HashSet<FileRef>,
+    /// The operation with this number answers that the store cannot serve its file now.
+    pub away_at: Option<usize>,
     /// Flips the first byte of every write.
     pub write_wrong: bool,
     /// Bytes read through readers, for counting.
@@ -75,6 +79,10 @@ pub struct MemStore(pub Arc<Mutex<Inner>>);
 
 fn failed() -> StoreError {
     StoreError::new("the store failed")
+}
+
+fn not_now() -> StoreError {
+    StoreError::not_now("the store's folder is away")
 }
 
 impl MemStore {
@@ -127,6 +135,24 @@ impl MemStore {
         });
     }
 
+    /// Makes the `n`-th operation from now answer that the store cannot serve its file now.
+    pub fn away_at(&self, n: Option<usize>) {
+        self.with(|s| {
+            s.away_at = n.map(|n| s.ops + n);
+        });
+    }
+
+    /// Makes every operation on `file` answer that the store cannot serve it now, or no more.
+    pub fn set_away(&self, file: &FileRef, away: bool) {
+        self.with(|s| {
+            if away {
+                s.away.insert(*file);
+            } else {
+                s.away.remove(file);
+            }
+        });
+    }
+
     /// The partial files of `file` there are, by token, with their lengths.
     pub fn partials_of(&self, file: &FileRef) -> Vec<(PartialToken, usize)> {
         self.with(|s| {
@@ -161,12 +187,16 @@ impl MemStore {
         }
     }
 
-    /// Counts an operation, failing it if it is the one told to.
-    fn op(&self) -> Result<(), StoreError> {
+    /// Counts an operation on `file`, failing it, or answering that the store cannot serve the
+    /// file now, if told to.
+    fn op(&self, file: &FileRef) -> Result<(), StoreError> {
         self.with(|s| {
             s.ops += 1;
             if s.fail_at == Some(s.ops) {
                 return Err(failed());
+            }
+            if s.away_at == Some(s.ops) || s.away.contains(file) {
+                return Err(not_now());
             }
             Ok(())
         })
@@ -175,13 +205,14 @@ impl MemStore {
 
 pub struct Reader {
     store: MemStore,
+    file: FileRef,
     bytes: Vec<u8>,
     at: usize,
 }
 
 impl FileReader for Reader {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, StoreError> {
-        self.store.op()?;
+        self.store.op(&self.file)?;
         let n = buf.len().min(self.bytes.len() - self.at);
         buf[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
         self.at += n;
@@ -219,12 +250,12 @@ impl Drop for Partial {
 
 impl PartialFile for Partial {
     async fn length(&mut self) -> Result<u64, StoreError> {
-        self.store.op()?;
+        self.store.op(&self.key.0)?;
         Ok(self.live(|l| l.len() as u64))
     }
 
     async fn read_at(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
-        self.store.op()?;
+        self.store.op(&self.key.0)?;
         let (n, end) = self.live(|l| {
             let at = (at as usize).min(l.len());
             let n = buf.len().min(l.len() - at);
@@ -239,7 +270,7 @@ impl PartialFile for Partial {
 
     async fn write_at(&mut self, at: u64, bytes: &[u8]) -> Result<(), StoreError> {
         self.store.stop_at(Step::Write).await;
-        self.store.op()?;
+        self.store.op(&self.key.0)?;
         let wrong = self.store.with(|s| {
             if s.open.get(&self.key).copied().unwrap_or(0) > 1 {
                 s.shared_writes += 1;
@@ -260,7 +291,7 @@ impl PartialFile for Partial {
     }
 
     async fn truncate(&mut self, len: u64) -> Result<(), StoreError> {
-        self.store.op()?;
+        self.store.op(&self.key.0)?;
         self.store.with(|s| {
             if s.open.get(&self.key).copied().unwrap_or(0) > 1 {
                 s.shared_writes += 1;
@@ -271,7 +302,7 @@ impl PartialFile for Partial {
     }
 
     async fn sync(&mut self) -> Result<(), StoreError> {
-        self.store.op()?;
+        self.store.op(&self.key.0)?;
         self.store.with(|s| {
             let (durable, live) = s.partials.entry(self.key).or_default();
             *durable = live.clone();
@@ -285,19 +316,20 @@ impl FileStore for MemStore {
     type Partial = Partial;
 
     async fn open(&self, file: &FileRef) -> Result<Option<Reader>, StoreError> {
-        self.op()?;
+        self.op(file)?;
         if self.with(|s| s.fail_open == Some(*file)) {
             return Err(failed());
         }
         Ok(self.get(file).map(|bytes| Reader {
             store: self.clone(),
+            file: *file,
             bytes,
             at: 0,
         }))
     }
 
     async fn partial(&self, file: &FileRef, token: &PartialToken) -> Result<Partial, StoreError> {
-        self.op()?;
+        self.op(file)?;
         let key = (*file, *token);
         self.with(|s| {
             s.partials.entry(key).or_default();
@@ -311,7 +343,7 @@ impl FileStore for MemStore {
 
     async fn accept(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
         self.stop_at(Step::Accept).await;
-        self.op()?;
+        self.op(file)?;
         self.with(|s| {
             s.accept_calls.push((*file, *token));
             match s.partials.remove(&(*file, *token)) {
@@ -330,7 +362,7 @@ impl FileStore for MemStore {
 
     async fn discard(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
         self.stop_at(Step::Discard).await;
-        self.op()?;
+        self.op(file)?;
         self.with(|s| s.partials.remove(&(*file, *token)));
         Ok(())
     }

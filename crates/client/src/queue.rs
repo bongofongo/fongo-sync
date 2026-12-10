@@ -153,6 +153,7 @@ pub(crate) async fn add(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Queued {
     pub(crate) file: FileRef,
+    pub(crate) queued_at: i64,
     pub(crate) tries: i64,
     pub(crate) added: i64,
     pub(crate) refusal: Option<FileRefusal>,
@@ -178,48 +179,74 @@ fn row_of(queue: Queue, r: &sqlx::sqlite::SqliteRow) -> Result<Queued, Error> {
     let downloads = queue == Queue::Downloads;
     Ok(Queued {
         file: file_of(r.try_get(0)?, r.try_get(1)?)?,
-        tries: r.try_get(2)?,
-        added: r.try_get(3)?,
-        refusal: FileRefusal::of_code(r.try_get(4)?)?,
+        queued_at: r.try_get(2)?,
+        tries: r.try_get(3)?,
+        added: r.try_get(4)?,
+        refusal: FileRefusal::of_code(r.try_get(5)?)?,
         chunks_done: if downloads {
-            count_of(r.try_get(5)?)?
+            count_of(r.try_get(6)?)?
         } else {
             0
         },
-        requested: downloads && r.try_get::<bool, _>(6)?,
+        requested: downloads && r.try_get::<bool, _>(7)?,
     })
 }
 
 fn columns(queue: Queue) -> &'static str {
     match queue {
-        Queue::Uploads => "hash, size, tries, added, refusal",
-        Queue::Downloads => "hash, size, tries, added, refusal, chunks_done, requested",
+        Queue::Uploads => "hash, size, queued_at, tries, added, refusal",
+        Queue::Downloads => "hash, size, queued_at, tries, added, refusal, chunks_done, requested",
     }
 }
 
-/// Up to `max` rows due at `now`: uploads oldest first; downloads asked for first, then smallest,
-/// then oldest.
+/// Up to `max` rows due at `now`, after `after` in the order they are taken: uploads oldest
+/// first; downloads asked for first, then smallest, then oldest.
 pub(crate) async fn due(
     conn: &mut SqliteConnection,
     queue: Queue,
     library: LibraryId,
     now: u64,
+    after: Option<&Queued>,
     max: usize,
 ) -> Result<Vec<Queued>, Error> {
-    let order = match queue {
-        Queue::Uploads => "queued_at, hash, size",
-        Queue::Downloads => "requested DESC, size, queued_at, hash",
+    let (order, past) = match queue {
+        Queue::Uploads => (
+            "queued_at, hash, size",
+            "(queued_at, hash, size) > (?, ?, ?)",
+        ),
+        Queue::Downloads => (
+            "requested DESC, size, queued_at, hash",
+            "(-requested, size, queued_at, hash) > (?, ?, ?, ?)",
+        ),
     };
-    let rows = sqlx::query(&format!(
-        "SELECT {} FROM {} WHERE library = ? AND retry_at <= ? ORDER BY {order} LIMIT ?",
+    let after_sql = if after.is_some() {
+        format!("AND {past}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT {} FROM {} WHERE library = ? AND retry_at <= ? {after_sql} ORDER BY {order} LIMIT ?",
         columns(queue),
         queue.table()
-    ))
-    .bind(&library.0[..])
-    .bind(at(now))
-    .bind(i64::try_from(max).unwrap_or(i64::MAX))
-    .fetch_all(&mut *conn)
-    .await?;
+    );
+    let mut q = sqlx::query(&sql).bind(&library.0[..]).bind(at(now));
+    if let Some(row) = after {
+        q = match queue {
+            Queue::Uploads => q
+                .bind(row.queued_at)
+                .bind(&row.file.hash.0[..])
+                .bind(size_of(&row.file)?),
+            Queue::Downloads => q
+                .bind(-i64::from(row.requested))
+                .bind(size_of(&row.file)?)
+                .bind(row.queued_at)
+                .bind(&row.file.hash.0[..]),
+        };
+    }
+    let rows = q
+        .bind(i64::try_from(max).unwrap_or(i64::MAX))
+        .fetch_all(&mut *conn)
+        .await?;
     rows.iter().map(|r| row_of(queue, r)).collect()
 }
 

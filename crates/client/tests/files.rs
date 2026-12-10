@@ -408,11 +408,16 @@ struct Tally {
     transfers: usize,
     /// Files uploaded or downloaded, or found done.
     done: usize,
+    /// Files a store could not serve now, left due.
+    away: usize,
     fetched: usize,
     evicted: usize,
     /// Download runs stalled past their lease while another took over.
     stalled: usize,
 }
+
+/// A queue row's hash, size, tries, when it is due and refusal.
+type QueuedRow = (Vec<u8>, i64, i64, i64, Option<i64>);
 
 struct World {
     server: Arc<Server>,
@@ -506,6 +511,35 @@ impl World {
             2 => server.hang_at(at, rng.one_in(2)),
             _ => {}
         }
+        // The store cannot serve one queued file throughout the run, or answers so at one
+        // operation.
+        let table = if up {
+            "fongo_client_uploads"
+        } else {
+            "fongo_client_downloads"
+        };
+        let mut away = None;
+        if faults && rng.one_in(4) {
+            let queued: Vec<QueuedRow> = sqlx::query_as(&format!(
+                "SELECT hash, size, tries, retry_at, refusal FROM {table}"
+            ))
+            .fetch_all(&mut device.conn)
+            .await
+            .unwrap();
+            if !queued.is_empty() {
+                let (hash, size, tries, retry_at, refusal) =
+                    queued[rng.below(queued.len() as u64) as usize].clone();
+                let file = FileRef {
+                    hash: ContentHash(hash.try_into().unwrap()),
+                    size: size as u64,
+                };
+                device.store.set_away(&file, true);
+                away = Some((file, (tries, retry_at, refusal)));
+            }
+        }
+        if faults && rng.one_in(8) {
+            device.store.away_at(Some(1 + rng.below(12) as usize));
+        }
         let clock = || server.time();
         let max = 1 + rng.below(4) as usize;
         let result = if up {
@@ -538,10 +572,28 @@ impl World {
             .await
         };
         server.behave();
+        device.store.away_at(None);
+        if let Some((file, before)) = away {
+            device.store.set_away(&file, false);
+            // Left as it was, unless done without the store, as a file the server holds is.
+            let after: Option<(i64, i64, Option<i64>)> = sqlx::query_as(&format!(
+                "SELECT tries, retry_at, refusal FROM {table} WHERE hash = ? AND size = ?"
+            ))
+            .bind(&file.hash.0[..])
+            .bind(file.size as i64)
+            .fetch_optional(&mut device.conn)
+            .await
+            .unwrap();
+            assert!(
+                after.is_none_or(|after| after == before),
+                "a file the store could not serve was set aside: {before:?}, then {after:?}"
+            );
+        }
         self.tally.transfers += 1;
         match result {
             Some(Ok(report)) => {
                 self.tally.done += report.done;
+                self.tally.away += report.away;
             }
             Some(Err(Error::Transport(_))) | None => assert!(fault < 3, "a clean transfer failed"),
             Some(Err(error)) => panic!("a transfer failed: {error}"),
@@ -1350,12 +1402,17 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         total.early += tally.early;
         total.transfers += tally.transfers;
         total.done += tally.done;
+        total.away += tally.away;
         total.fetched += tally.fetched;
         total.evicted += tally.evicted;
         total.stalled += tally.stalled;
     }
     println!("all: {total:?}");
     assert!(total.deleted > 0, "the schedules deleted nothing");
+    assert!(
+        total.away > 0,
+        "no store answered that it could not serve a file now"
+    );
 }
 
 impl Device {

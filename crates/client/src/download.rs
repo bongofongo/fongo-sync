@@ -50,8 +50,8 @@ use crate::queue::{self, FileRefusal, FileStatus, LEASE_SECS, Queue, Queued, at,
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
-    DAY, Outcome, READ_LEN, Run, TransferReport, begin, file_failure, refused, rescan, store_error,
-    write,
+    DAY, Outcome, READ_LEN, Run, TransferReport, begin, file_failure, not_now, refused, rescan,
+    store_error, write,
 };
 use crate::transport::Transport;
 
@@ -354,7 +354,8 @@ async fn accepted<T: Transport, N: Fn() -> u64 + Sync>(
 /// content under its reference stays damaged for as long as anything refers to it, a limit of
 /// this version of the protocol. A library that is not entitled still downloads. A store failure,
 /// or an answer this build does not expect, about one file sets that file aside, and the run goes
-/// on with the next.
+/// on with the next; a file the store cannot serve now ([`crate::StoreError::not_now`]) is left
+/// due with its progress, and the run takes the next in its place.
 ///
 /// A file another run is downloading is left to it. A run that ends, with an error or a file set
 /// aside, lets go of its file, and the next run resumes it; one dropped or crashed holds it for
@@ -382,9 +383,29 @@ pub async fn download<T: Transport, S: FileStore>(
         return Ok(report);
     }
     rescan(&run, conn, store).await?;
-    let rows = queue::due(conn, Queue::Downloads, run.library, run.now(), max_files).await?;
-    for row in &rows {
-        download_row(&run, conn, store, row, &mut report).await?;
+    let (mut taken, mut after) = (0, None);
+    while taken < max_files {
+        let want = max_files - taken;
+        let rows = queue::due(
+            conn,
+            Queue::Downloads,
+            run.library,
+            run.now(),
+            after.as_ref(),
+            want,
+        )
+        .await?;
+        after = rows.last().copied();
+        for row in &rows {
+            let away = report.away;
+            download_row(&run, conn, store, row, &mut report).await?;
+            if report.away == away {
+                taken += 1;
+            }
+        }
+        if rows.len() < want {
+            break;
+        }
     }
     report.waiting = queue::count_due(conn, Queue::Downloads, run.library, run.now()).await?;
     Ok(report)
@@ -455,6 +476,7 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     };
     let outcome = match download_one(run, conn, store, row, &claim, report).await {
         Ok(outcome) => outcome,
+        Err(error) if not_now(&error) => Outcome::Away,
         Err(error) if file_failure(&error) => Outcome::Park(None, run.backoff(row.tries, DAY)),
         Err(error) => {
             // A run that ends lets the file go at once; one dropped holds it until its lease
@@ -465,6 +487,10 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     };
     match outcome {
         Outcome::Elsewhere => {}
+        Outcome::Away => {
+            report.away += 1;
+            queue::release(conn, Queue::Downloads, library, &row.file, owner).await?;
+        }
         Outcome::Done => {
             report.done += 1;
             // A row kept because the file was queued again meanwhile is due at once.

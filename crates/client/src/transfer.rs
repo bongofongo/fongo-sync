@@ -49,6 +49,9 @@ pub struct TransferReport {
     pub bytes: u64,
     /// Files set aside with a refusal of their own, to try again later.
     pub parked: usize,
+    /// Files the store could not serve now ([`crate::StoreError::not_now`]), left due as they
+    /// were.
+    pub away: usize,
     /// A refusal for the whole library that ended the run: [`FileRefusal::NotEntitled`],
     /// [`FileRefusal::OverAllowance`] or [`FileRefusal::LibraryFull`].
     pub stopped: Option<FileRefusal>,
@@ -65,6 +68,13 @@ pub(crate) enum Outcome {
     Stop(FileRefusal),
     /// Another run holds the file now: left to it, nothing written.
     Elsewhere,
+    /// The store cannot serve the file now: left due as it was.
+    Away,
+}
+
+/// Whether the store answered that it cannot serve a file now.
+pub(crate) fn not_now(error: &Error) -> bool {
+    matches!(error, Error::Store(e) if e.is_not_now())
 }
 
 /// Whether a failure is the file's own, to set it aside and go on with the next: the store
@@ -346,7 +356,9 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 ///
 /// One run at a time works on a file, across connections and processes: a run that finds another
 /// holding it leaves it alone. A store failure, or an answer this build does not expect, about
-/// one file sets that file aside with the same backoff, and the run goes on with the next. It
+/// one file sets that file aside with the same backoff, and the run goes on with the next; a
+/// file the store cannot serve now ([`crate::StoreError::not_now`]) is left due as it was, and
+/// the run takes the next in its place. It
 /// stops at a refusal for the whole library ([`TransferReport::stopped`]), and fails, leaving the
 /// queue as it was, on a transport error, [`Error::ClockSkew`], a removed device, a server over a
 /// temporary limit ([`Error::is_temporary`]) or a database error. `now` gives the current unix
@@ -373,52 +385,75 @@ pub async fn upload<T: Transport, S: FileStore>(
         return Ok(report);
     }
     rescan(&run, conn, store).await?;
-    let library = run.library;
-    let rows = queue::due(conn, Queue::Uploads, library, run.now(), max_files).await?;
-    let ids: Vec<BlobId> = rows.iter().map(|r| run.id(&r.file)).collect();
-    let complete = run.complete(&ids).await?;
-    let token = &run.token;
-    for (row, id) in rows.iter().zip(&ids) {
-        if !queue::lease(conn, library, &row.file, token, run.now()).await? {
-            continue;
+    let (library, token) = (run.library, &run.token);
+    let (mut taken, mut after) = (0, None);
+    'run: while taken < max_files {
+        let want = max_files - taken;
+        let rows = queue::due(
+            conn,
+            Queue::Uploads,
+            library,
+            run.now(),
+            after.as_ref(),
+            want,
+        )
+        .await?;
+        after = rows.last().copied();
+        let ids: Vec<BlobId> = rows.iter().map(|r| run.id(&r.file)).collect();
+        let complete = run.complete(&ids).await?;
+        for (row, id) in rows.iter().zip(&ids) {
+            taken += 1;
+            if !queue::lease(conn, library, &row.file, token, run.now()).await? {
+                continue;
+            }
+            let outcome = if complete.contains(id) {
+                Outcome::Done
+            } else {
+                match upload_one(&run, conn, store, row, &mut report).await {
+                    Ok(outcome) => outcome,
+                    Err(error) if not_now(&error) => Outcome::Away,
+                    Err(error) if file_failure(&error) => {
+                        Outcome::Park(None, run.backoff(row.tries, DAY))
+                    }
+                    Err(error) => {
+                        // A run that ends lets the file go at once; one dropped holds it until
+                        // its lease runs out.
+                        let _ =
+                            queue::release(conn, Queue::Uploads, library, &row.file, token).await;
+                        return Err(error);
+                    }
+                }
+            };
+            match outcome {
+                Outcome::Elsewhere => {}
+                Outcome::Away => {
+                    taken -= 1;
+                    report.away += 1;
+                    queue::release(conn, Queue::Uploads, library, &row.file, token).await?;
+                }
+                Outcome::Done => {
+                    report.done += 1;
+                    uploaded(&run, conn, row).await?;
+                }
+                Outcome::Park(refusal, until) => {
+                    report.parked += 1;
+                    write(conn, async |tx: &mut SqliteConnection| {
+                        queue::park(tx, Queue::Uploads, library, row, refusal, until, token).await
+                    })
+                    .await?;
+                }
+                Outcome::Stop(refusal) => {
+                    report.stopped = Some(refusal);
+                    write(conn, async |tx: &mut SqliteConnection| {
+                        queue::note(tx, library, row, refusal, token).await
+                    })
+                    .await?;
+                    break 'run;
+                }
+            }
         }
-        let outcome = if complete.contains(id) {
-            Outcome::Done
-        } else {
-            match upload_one(&run, conn, store, row, &mut report).await {
-                Ok(outcome) => outcome,
-                Err(error) if file_failure(&error) => {
-                    Outcome::Park(None, run.backoff(row.tries, DAY))
-                }
-                Err(error) => {
-                    // A run that ends lets the file go at once; one dropped holds it until its
-                    // lease runs out.
-                    let _ = queue::release(conn, Queue::Uploads, library, &row.file, token).await;
-                    return Err(error);
-                }
-            }
-        };
-        match outcome {
-            Outcome::Elsewhere => {}
-            Outcome::Done => {
-                report.done += 1;
-                uploaded(&run, conn, row).await?;
-            }
-            Outcome::Park(refusal, until) => {
-                report.parked += 1;
-                write(conn, async |tx: &mut SqliteConnection| {
-                    queue::park(tx, Queue::Uploads, library, row, refusal, until, token).await
-                })
-                .await?;
-            }
-            Outcome::Stop(refusal) => {
-                report.stopped = Some(refusal);
-                write(conn, async |tx: &mut SqliteConnection| {
-                    queue::note(tx, library, row, refusal, token).await
-                })
-                .await?;
-                break;
-            }
+        if rows.len() < want {
+            break;
         }
     }
     report.waiting = queue::count_due(conn, Queue::Uploads, library, run.now()).await?;
