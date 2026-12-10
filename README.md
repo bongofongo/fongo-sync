@@ -132,8 +132,8 @@ edge. The kernel writes that text itself, by integer arithmetic alone, so it is 
 platform, and reads a key's values back itself, so a key finds its row exactly. The capture
 triggers write a key with the SQLite linked, since they run in the application's own writes, and
 a release that writes a real otherwise, as SQLite 3.46 does with fifteen digits, writes one
-text for every real within half a unit of the fifteenth digit: its marks would name another row,
-or none. So every device that syncs a natural key holding reals must link a SQLite that writes
+text for every real within half a unit of the fifteenth digit, and one rounding without a wider
+float may write it a unit off: its marks would name another row, or none. So every device that syncs a natural key holding reals must link a SQLite that writes
 reals in JSON as SQLite 3.54.1 does. The kernel reads, once in a process, how the SQLite linked
 writes a few hundred reals that tell the ways apart, and under one that writes them otherwise
 an install refuses a registry keying a collection by a column of `REAL` affinity (declared
@@ -150,7 +150,8 @@ as 3.54.1 does, since such a build may have kept the database again after the la
 record to the row it stands for: the row whose key values its
 gid derives from, else the row holding the values of the record's image (that build may have
 collected another row into it), else, of the rows its text may stand for that no other record
-stands for, the one whose text sorts first. It sends, as made then, the removal of each record
+stands for, the one nearest the real the text reads as. A text stands for the rows within a unit
+of its fifteenth digit. It sends, as made then, the removal of each record
 keyed by a real whose row is gone and whose key no mark names; and a row keyed by a real that no
 record, mark or found row then stands for is collected as a new row, dated as an install dates
 the rows it adopts, so what was written to it elsewhere wins over it. Every install, and every

@@ -3,8 +3,9 @@
 //! text the kernel writes for the rows they stand for; and marks, by every collect and apply.
 //!
 //! Such text names a row only by rounding: every real within half a unit of its fifteenth digit
-//! is written the same, so one text may stand for several rows, and reads as a real that is none
-//! of them. The rows a text may stand for are those whose reals lie within that span ([`near`]).
+//! is written the same, and a SQLite rounding without a wider float may write one a unit off, so
+//! one text may stand for several rows, and reads as a real that is none of them. The rows a text
+//! may stand for are those whose reals lie within a unit of its fifteenth digit ([`near`]).
 
 use fongo_sync_core::{Gid, Value};
 
@@ -90,10 +91,11 @@ fn read_through(db: &Db) -> Result<()> {
 }
 
 /// Each record held under other text than the kernel's for the row it stands for moves to that
-/// row: the row whose key values its gid derives from, else the row holding its image's values,
-/// else, of the rows the text may stand for that no record stands for, the one whose text sorts
-/// first. A build under fifteen digits may have collected another row of the text into the
-/// image, so the gid decides first.
+/// row: of the rows the text may stand for, the row whose key values its gid derives from, else
+/// the row holding its image's values, else, of those no record stands for, the one nearest the
+/// real the text reads as. A build under fifteen digits may have collected another row of the
+/// text into the image, so the gid decides before the image does, and before the row the text
+/// names exactly.
 fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     let held = db.query(
         &format!(
@@ -136,12 +138,16 @@ fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
             Some(own)
         } else {
             let mut free = Vec::new();
-            for t in rows.iter().filter_map(|v| key_text::write(v)) {
-                if t == text || !recorded(db, c, &t)? {
-                    free.push(t);
+            for v in &rows {
+                if let Some(t) = key_text::write(v)
+                    && (t == text || !recorded(db, c, &t)?)
+                {
+                    free.push((distance(&parts, v), t));
                 }
             }
-            free.into_iter().min()
+            free.into_iter()
+                .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                .map(|(_, t)| t)
         };
         let Some(to) = to else {
             continue;
@@ -340,9 +346,7 @@ fn holds_real(table: &str) -> String {
 }
 
 /// The key values of the rows of `c` a key reading as `parts` may stand for: its other values
-/// equal, and each real within half a unit of the fifteenth digit of the real it reads as, a
-/// little more for the rounding of that span. A key reading as an endless real stands for the
-/// rows past the largest real fifteen digits write.
+/// equal, and each real within its [`span`].
 fn near(db: &Db, c: &Collection, parts: &[Value]) -> Result<Vec<Vec<Value>>> {
     let Key::Natural { fields } = &c.key else {
         return Ok(Vec::new());
@@ -398,6 +402,24 @@ fn within(parts: &[Value], values: &[Value]) -> bool {
         })
 }
 
+/// How far the values of a row lie from those a key reads as: the sum of the distances of its
+/// reals.
+fn distance(parts: &[Value], values: &[Value]) -> f64 {
+    parts
+        .iter()
+        .zip(values)
+        .map(|(p, v)| match (p, v) {
+            (Value::Real(p), Value::Real(v)) => (p - v).abs(),
+            (Value::Real(p), Value::Int(v)) => (p - *v as f64).abs(),
+            _ => 0.0,
+        })
+        .sum()
+}
+
+/// The lowest and highest reals a key reading as `r` may stand for: those within a unit of its
+/// fifteenth significant digit, worked out in decimal, so that a unit below the smallest normal
+/// real is not lost. A key reading as an endless real stands for the reals past the largest real
+/// fifteen digits write.
 fn span(r: f64) -> (f64, f64) {
     if r.is_infinite() {
         let edge = 1e308_f64.copysign(r);
@@ -406,8 +428,23 @@ fn span(r: f64) -> (f64, f64) {
     if r == 0.0 {
         return (0.0, 0.0);
     }
-    let half = 0.5 * 10f64.powi(r.abs().log10().floor() as i32 - 14) * 1.001;
-    (r - half, r + half)
+    let written = format!("{:.14e}", r.abs());
+    let Some((digits, exponent)) = written.split_once('e') else {
+        return (r, r);
+    };
+    let (Ok(digits), Ok(exponent)) = (
+        digits.replace('.', "").parse::<i64>(),
+        exponent.parse::<i32>(),
+    ) else {
+        return (r, r);
+    };
+    let at = |d: i64| {
+        format!("{d}e{}", exponent - 14)
+            .parse::<f64>()
+            .unwrap_or(r.abs())
+    };
+    let (low, high) = (at(digits - 1), at(digits + 1));
+    if r < 0.0 { (-high, -low) } else { (low, high) }
 }
 
 /// The keys of the records of `c`, not given up, that a key reading as `parts` may stand for and

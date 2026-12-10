@@ -565,7 +565,6 @@ async fn writes_another_program_marked_under_fifteen_digits_are_collected_as_wri
 /// their fifteenth digit is below the smallest normal real, and beside them, stand for their rows
 /// at the next install.
 #[tokio::test]
-#[ignore = "the span of a real below 1e-294 is empty: its mark stands for no row"]
 async fn marks_under_fifteen_digits_of_the_smallest_reals_stand_for_their_rows() {
     let world = World::new(12);
     let mut probe = world.connect(9).await;
@@ -593,7 +592,6 @@ async fn marks_under_fifteen_digits_of_the_smallest_reals_stand_for_their_rows()
 /// one unit off: 7.55339899418917e+204 for the real 7.553398994189165e+204, whose fifteen digits
 /// end in 6. Its mark stands for its row at the next install.
 #[tokio::test]
-#[ignore = "the real lies past half a unit of the text's fifteenth digit"]
 async fn a_mark_whose_fifteenth_digit_is_one_unit_off_stands_for_its_row() {
     let world = World::new(13);
     let mut probe = world.connect(9).await;
@@ -627,7 +625,6 @@ async fn a_mark_whose_fifteenth_digit_is_one_unit_off_stands_for_its_row() {
 /// 7.553398994189165e+204 at the text of 7.55339899418917e+204, with the image of that row,
 /// collected into it.
 #[tokio::test]
-#[ignore = "the row the gid derives from lies past half a unit of the text's fifteenth digit"]
 async fn a_record_one_unit_off_goes_to_the_row_its_gid_derives_from_before_the_row_its_text_names()
 {
     let world = World::new(14);
