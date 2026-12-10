@@ -27,6 +27,9 @@ package(fongo-sync-sqlite) & (
     | (binary(placings) & test(=steps_land_where_some_placing_of_collects_does))
     | (binary(regressions) & test(=deleting_an_owner_of_many_rows_takes_work_in_proportion))
     | (binary(crash) & test(=a_step_of_installing_stopped_at_any_statement_changes_nothing_and_the_steps_finish))
+    | (binary(identity_upgrade) & (
+        test(=an_identity_declared_over_hundreds_of_rows_joins_them_in_steps)
+        | test(=replicas_upgrading_to_an_identity_at_different_times_agree_with_the_model)))
 )
 '''
 slow-timeout = { period = "60s", terminate-after = 30 }
