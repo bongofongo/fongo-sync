@@ -27,9 +27,22 @@ pub enum Standing {
     /// another one, that is refused too.
     NotAMember,
     /// [`ErrorCode::LibraryNotFound`]: the server holds no such library. The address is wrong, a
-    /// create never took effect, or the server deleted its copy, as a hosted service may after a
-    /// subscription lapses. Stop syncing and tell the user so.
+    /// create never took effect, or the server deleted its copy and does not say so with
+    /// [`ErrorCode::LibraryDeleted`]. Stop syncing and tell the user so.
     NoSuchLibrary,
+    /// [`ErrorCode::LibraryLapsed`]: the library's subscription lapsed past the read-only stage of
+    /// [`Standing::NotEntitled`], and the server serves nothing of the library until it is
+    /// renewed; it keeps its copy meanwhile. Tell the user that the library is unavailable on this
+    /// server until the subscription is renewed. Keep everything on this device, and sync on a
+    /// slow timer: once the subscription is renewed the library is served as before. A client
+    /// that does not know this code reads it as [`Standing::NotEntitled`], the fallback a server
+    /// sends with it.
+    LibraryLapsed,
+    /// [`ErrorCode::LibraryDeleted`]: the server deleted its copy of the library, as a hosted
+    /// service may after a subscription lapses. What this device holds stays. Stop syncing and
+    /// tell the user that the server no longer holds the library. A client that does not know
+    /// this code reads it as [`Standing::NoSuchLibrary`], the fallback a server sends with it.
+    LibraryDeleted,
     /// [`ErrorCode::NotEntitled`]: the server wants a valid entitlement for this request. It
     /// comes in three situations:
     /// - On a sync, or another write to a library that exists: the library's entitlement lapsed,
@@ -85,6 +98,8 @@ impl Error {
             ErrorCode::DeviceRemoved => Standing::DeviceRemoved,
             ErrorCode::UnknownDevice => Standing::NotAMember,
             ErrorCode::LibraryNotFound => Standing::NoSuchLibrary,
+            ErrorCode::LibraryLapsed => Standing::LibraryLapsed,
+            ErrorCode::LibraryDeleted => Standing::LibraryDeleted,
             ErrorCode::NotEntitled => Standing::NotEntitled,
             ErrorCode::LibraryFull => Standing::LibraryFull,
             ErrorCode::QuotaExceeded => Standing::OverAllowance,
@@ -111,6 +126,8 @@ mod tests {
             (ErrorCode::DeviceRemoved, Standing::DeviceRemoved),
             (ErrorCode::UnknownDevice, Standing::NotAMember),
             (ErrorCode::LibraryNotFound, Standing::NoSuchLibrary),
+            (ErrorCode::LibraryLapsed, Standing::LibraryLapsed),
+            (ErrorCode::LibraryDeleted, Standing::LibraryDeleted),
             (ErrorCode::NotEntitled, Standing::NotEntitled),
             (ErrorCode::LibraryFull, Standing::LibraryFull),
             (ErrorCode::QuotaExceeded, Standing::OverAllowance),

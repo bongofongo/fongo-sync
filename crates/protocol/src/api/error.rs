@@ -71,6 +71,9 @@ codes! {
     DeviceLimit = "device_limit", 403, "the library has as many devices as it may";
     NotFound = "not_found", 404, "no such endpoint";
     LibraryNotFound = "library_not_found", 404, "no such library";
+    LibraryLapsed = "library_lapsed", 402,
+        "the library's subscription lapsed; the server keeps its copy but serves nothing until it is renewed";
+    LibraryDeleted = "library_deleted", 410, "the server deleted this library's copy";
     BlobNotFound = "blob_not_found", 404, "no such blob";
     MethodNotAllowed = "method_not_allowed", 405, "method not allowed on this endpoint";
     LibraryExists = "library_exists", 409, "a library with this id already exists";
@@ -105,19 +108,47 @@ impl<'de> Deserialize<'de> for ErrorCode {
 }
 
 /// The JSON body of every error response. `message` is for people: a client acts on `code`, and a
-/// server may word the message otherwise.
+/// server may word the message otherwise. `fallback`, when present, is a code for a client that
+/// does not know `code` to act on instead, so a code added later reaches clients made before it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub code: ErrorCode,
+    #[serde(default)]
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<ErrorCode>,
 }
 
 impl ErrorBody {
-    /// The body for `code`, with its fixed message.
+    /// The body for `code`, with its fixed message and its [`ErrorCode::fallback`].
     pub fn new(code: ErrorCode) -> ErrorBody {
         ErrorBody {
             code,
             message: code.message().to_owned(),
+            fallback: code.fallback(),
+        }
+    }
+
+    /// The code to act on: `code` where this version knows it, otherwise `fallback` where it
+    /// knows that, otherwise [`ErrorCode::Unknown`].
+    pub fn acted_on(&self) -> ErrorCode {
+        match (self.code, self.fallback) {
+            (ErrorCode::Unknown, Some(fallback)) => fallback,
+            (code, _) => code,
+        }
+    }
+}
+
+impl ErrorCode {
+    /// The code a server sends as [`ErrorBody::fallback`] with this one, for clients made before
+    /// it: [`ErrorCode::NotEntitled`] for [`ErrorCode::LibraryLapsed`] and
+    /// [`ErrorCode::LibraryNotFound`] for [`ErrorCode::LibraryDeleted`]; none for the others,
+    /// which every client knows.
+    pub fn fallback(self) -> Option<ErrorCode> {
+        match self {
+            ErrorCode::LibraryLapsed => Some(ErrorCode::NotEntitled),
+            ErrorCode::LibraryDeleted => Some(ErrorCode::LibraryNotFound),
+            _ => None,
         }
     }
 }
@@ -156,7 +187,7 @@ mod tests {
 
     #[test]
     fn every_code_round_trips_through_its_string() {
-        assert_eq!(ErrorCode::ALL.len(), 28);
+        assert_eq!(ErrorCode::ALL.len(), 30);
         for &code in ErrorCode::ALL {
             assert_eq!(ErrorCode::parse(code.as_str()), code);
             assert!((400..600).contains(&code.status()));

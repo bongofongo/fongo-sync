@@ -8,13 +8,14 @@ use fongo_sync_client::protocol::api::{
     BlobDigest, BlobInfo, BlobState, CompleteBlob, ErrorBody, ErrorCode, HaveChunk,
 };
 use fongo_sync_client::protocol::{
-    BlobId, FILE_CHUNK_LEN, FileRef, SEALED_CHUNK_LEN, random_request_nonce, sign_request,
+    BlobId, DeviceId, FILE_CHUNK_LEN, FileRef, SEALED_CHUNK_LEN, random_request_nonce, sign_request,
 };
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
     StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
-    file_status, join_library, may_drop, note_files, sync, upload,
+    file_status, join_library, library_status, list_devices, may_drop, note_files, remove_device,
+    sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -954,6 +955,54 @@ async fn automatic_files_download_as_they_appear_and_on_demand_ones_when_asked()
     // The writer's own row is dropped once a run finds the file held.
     assert_eq!(a.download(&server).await.unwrap().done, 1);
     assert_eq!(a.status(&[cover]).await, [FileStatus::Idle]);
+}
+
+/// A server that adds fields a later version of the protocol may to every object of every JSON
+/// answer, error bodies included, is understood throughout: creating and joining, syncing,
+/// uploading, downloading and fetching, the device list and the library's status.
+#[tokio::test]
+async fn answers_with_fields_from_a_later_version_are_understood() {
+    let server = Server::new();
+    server.set_blobs(true);
+    server.with(|s| s.widen = true);
+    let [mut a, mut b] = pair(&server).await;
+    let (small, large) = (bytes(30, 2000), bytes(31, FILE_CHUNK_LEN + 5));
+    let cover = a.write("Middlemarch", "cover", &small).await;
+    let text = a.write("Middlemarch", "text", &large).await;
+    a.sync(&server).await.unwrap();
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (2, 0, None));
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(b.fetch(&server, text).await.unwrap(), FileStatus::Idle);
+    assert_eq!(b.accepted(), [(cover, true), (text, true)]);
+    assert_eq!(b.may_drop(&server, &[cover]).await, [false]);
+    let devices = list_devices(&server, &a.credentials, now).await.unwrap();
+    assert_eq!(devices.live().count(), 2);
+    assert!(
+        library_status(&server, &a.credentials, now)
+            .await
+            .unwrap()
+            .entitled
+    );
+    // A refusal's body is widened too, and still read by its code.
+    server.with(|s| s.caps.device_removal = true);
+    let recovery = DeviceId::of(
+        &a.credentials
+            .library()
+            .recovery_signing_key()
+            .verifying_key(),
+    );
+    let refused = remove_device(&server, &a.credentials, recovery, now).await;
+    assert!(
+        matches!(
+            refused,
+            Err(Error::Server {
+                code: ErrorCode::Forbidden,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
 }
 
 /// A file asked for before it is on the server waits as not on the server, with the request
