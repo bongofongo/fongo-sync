@@ -12,14 +12,14 @@
       "steps": 499310
     },
     "apply": {
-      "scanned": 47047,
-      "statements": 37544,
-      "steps": 921824
+      "scanned": 94,
+      "statements": 36545,
+      "steps": 767974
     },
     "apply, under one owner": {
-      "scanned": 41041,
-      "statements": 41044,
-      "steps": 1165243
+      "scanned": 82,
+      "statements": 40045,
+      "steps": 1029379
     },
     "collect": {
       "scanned": 1301,
@@ -32,9 +32,9 @@
       "steps": 1251349
     },
     "join from the log": {
-      "scanned": 61010,
-      "statements": 37652,
-      "steps": 966811
+      "scanned": 1070,
+      "statements": 36653,
+      "steps": 774004
     },
     "open 50 libraries at once": {
       "scanned": 50700,
