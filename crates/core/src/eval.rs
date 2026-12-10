@@ -228,6 +228,18 @@ impl<'a, S: Source> Session<'a, S> {
         self.shared(collection, gid).map(|t| (*t).clone())
     }
 
+    /// Each entity, with its collection, whose facts the session's answers so far have read:
+    /// facts of no other entity can change those answers.
+    pub fn consulted(&self) -> Vec<(String, Gid)> {
+        self.infos
+            .iter()
+            .filter_map(|(gid, info)| {
+                let home = info.as_ref().ok()?.home?;
+                Some((self.schema.collections[home].name.clone(), *gid))
+            })
+            .collect()
+    }
+
     /// [`Session::target`] without copying the target out of the session's cache.
     pub(crate) fn shared(&mut self, collection: &str, gid: Gid) -> Answer<Rc<Target>> {
         let Some(home) = self

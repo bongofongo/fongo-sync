@@ -1409,7 +1409,9 @@ impl Replica {
     /// they were. That holds when no row marked past the prefix is one collecting the prefix
     /// reads and could find changed (a row it names, or one naming a row it gives a new entity),
     /// one standing for an entity the prefix's changes affect, or one standing for a member of a
-    /// group the step evaluated, or that it looked at, in bringing rows up to date. A prefix that
+    /// group the step evaluated, or that it looked at, in bringing rows up to date, or one
+    /// standing for an entity whose facts decided which member of a group an edit the prefix
+    /// records goes to. A prefix that
     /// breaks this is undone and grown until it holds, at worst to every marked row; one always
     /// takes every row found at a first install. Returns whether rows are still marked past it.
     fn bounded(&self, cx: &mut Ctx, set: BTreeSet<(String, Gid)>, want: usize) -> Result<bool> {
@@ -1489,7 +1491,12 @@ impl Replica {
 
     /// The latest place past `place` of a marked row that `watch` names, or that stands for an
     /// entity it names.
-    fn marked_beyond(&self, db: &Db, watch: &Watch, place: &Place) -> Result<Option<Place>> {
+    pub(crate) fn marked_beyond(
+        &self,
+        db: &Db,
+        watch: &Watch,
+        place: &Place,
+    ) -> Result<Option<Place>> {
         let mut beyond: Option<Place> = None;
         let mut see = |found: Place| {
             if found > *place && beyond.as_ref().is_none_or(|b| *b < found) {
@@ -2563,7 +2570,9 @@ impl Replica {
     /// A step takes more than `rows` where rows it takes depend on later ones: a row naming
     /// one made since, made again, or removed, and written again later; rows naming a row the
     /// step makes again; what a removed owner owned, written later; rows found to be one; and a
-    /// row made again later at an id named by a row the step writes or removes. Most of these are
+    /// row made again later at an id named by a row the step writes or removes; and an edit to a
+    /// record several entities make one, with a later row deciding which of them is live, such as
+    /// the removal of what one of them belongs to. Most of these are
     /// found by reading the rows before anything is collected, so a chain of rows each needing a
     /// later one, such as rows each naming the next, is taken as one step as long as the chain.
     /// The rest are found only once the step's changes are merged; the step then gives up what it

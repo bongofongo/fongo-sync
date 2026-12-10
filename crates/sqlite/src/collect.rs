@@ -28,7 +28,7 @@ use crate::db::{Db, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
 use crate::registry::Key;
-use crate::replica::{Base, Ctx, Mapped, Replica, TooLarge, key_fields, mapping, same};
+use crate::replica::{Base, Ctx, Mapped, Replica, TooLarge, Watch, key_fields, mapping, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, read_row};
 
@@ -597,7 +597,17 @@ impl Replica {
         }
         db.check()?;
         drop(session);
-        self.write_to_the_living(cx, &facts, &mut changes, written, bases);
+        let decided =
+            self.write_to_the_living(cx, &facts, &mut changes, written, bases, through.is_some());
+        if let Some(place) = through {
+            let watch = Watch {
+                entities: decided,
+                ..Watch::default()
+            };
+            if let Some(past) = self.marked_beyond(db, &watch, place)? {
+                return Ok(Edits::Beyond(past));
+            }
+        }
         self.wait_behind(cx, &items, &index);
 
         for i in done {
@@ -823,7 +833,9 @@ impl Replica {
     /// Moves each write of `written` that went to a member this step's own changes leave dead to
     /// the smallest member they leave live, so that the group shows it: a deletion or a move the
     /// step records, before or after the write, can kill the member chosen as things stood before
-    /// it. A write to an owner field goes to every member and stays.
+    /// it. A write to an owner field goes to every member and stays. In a bounded step, returns
+    /// the entities whose facts decided where the writes went: a row past the step standing for
+    /// one may leave the member a write went to dead once it is collected.
     fn write_to_the_living(
         &self,
         cx: &mut Ctx,
@@ -831,7 +843,8 @@ impl Replica {
         changes: &mut [Change],
         written: Vec<(std::ops::Range<usize>, String, Gid)>,
         bases: usize,
-    ) {
+        bounded: bool,
+    ) -> BTreeSet<(String, Gid)> {
         let owner = |collection: &str, field: &str| {
             self.schema.collection(collection).is_some_and(|c| {
                 c.fields
@@ -842,8 +855,8 @@ impl Replica {
         let kills = |ch: &Change| {
             ch.field == DELETED && ch.value == Value::Int(1) || owner(&ch.collection, &ch.field)
         };
-        if written.is_empty() || !changes.iter().any(kills) {
-            return;
+        if written.is_empty() || !bounded && !changes.iter().any(kills) {
+            return BTreeSet::new();
         }
         let ev = self.evaluator();
         let overlay = Overlay::new(&self.schema, facts, changes);
@@ -866,6 +879,11 @@ impl Replica {
                 }
             }
         }
+        let decided = if bounded {
+            after.consulted().into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
         drop(after);
         for (k, live) in moved {
             for base in cx.bases[bases..].iter_mut() {
@@ -875,6 +893,7 @@ impl Replica {
             }
             changes[k].gid = live;
         }
+        decided
     }
 
     /// Notes in `cx` each row left waiting because it names, itself or through other waiting
