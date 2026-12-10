@@ -747,7 +747,6 @@ impl Replica {
                 // A target equal to a write held would make the image the row's, and the write lost.
                 if let Some(v) = values.remove(&f)
                     && holding
-                    && !cx.adopting
                     && same(row.get(&f).unwrap_or(&Value::Null), &v)
                 {
                     match was.get(&f) {
