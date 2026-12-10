@@ -824,6 +824,9 @@ pub(crate) struct Ctx<'d> {
     /// Whether the store stood as this build last left it when this began, or an install's
     /// re-key read it whole: then [`Ctx::finish`] records how it stands as left again.
     pub kept: bool,
+    /// Whether this read the marks made since the last reading: then [`Ctx::finish`] records
+    /// every write counted by then as read.
+    pub read: bool,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -883,6 +886,7 @@ impl<'d> Ctx<'d> {
             too_large: Vec::new(),
             behind: Vec::new(),
             kept: rekey::kept(db)?,
+            read: false,
         })
     }
 
@@ -955,10 +959,7 @@ impl<'d> Ctx<'d> {
     pub(crate) fn finish(&self) -> Result<()> {
         meta_set(self.db, "clock", Value::Text(self.clock.last().encode()))?;
         meta_set(self.db, "applying", Value::Int(0))?;
-        if self.kept {
-            rekey::keep(self.db)?;
-        }
-        Ok(())
+        rekey::finish(self.db, self.kept, self.read)
     }
 
     /// The clock of a write found in a row that predates the kernel: older than any a replica
@@ -1295,6 +1296,7 @@ impl Replica {
         take: Option<usize>,
     ) -> Result<bool> {
         rekey::remark(cx.db, &self.registry)?;
+        cx.read = true;
         cx.collected += self.adopt_as_recorded(cx)?;
         if adopt::recorded(cx.db)? {
             // Found rows are adopted before anything written since: a step adopts the next
@@ -1634,6 +1636,7 @@ impl Replica {
         }
         let mut cx = Ctx::begin(db)?;
         cx.kept = true;
+        cx.read = true;
         self.watch_files(&mut cx)?;
         let mut set = BTreeSet::new();
         let mut adopted = Vec::new();

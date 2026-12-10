@@ -490,7 +490,6 @@ async fn a_row_an_earlier_build_never_collected_is_sent_as_a_new_row() {
 /// marks of rows those digits write alike, which it found as recorded, and sent nothing: the
 /// store stands as this build left it. The next install of this build sends both.
 #[tokio::test]
-#[ignore = "an install reads only the marks where the store stands as this build left it"]
 async fn writes_whose_marks_an_open_earlier_build_took_and_sent_nothing_for_are_sent() {
     let world = World::new(29);
     let mut probe = world.connect(9).await;
@@ -915,9 +914,10 @@ async fn count_work(conn: &mut SqliteConnection) -> Arc<AtomicU64> {
 
 /// In SQLite's work, a store keyed by reals that fifteen digits hold, which nothing but this
 /// build has kept, costs each step of a first install, and an install after, at most a tenth
-/// more than a twin keyed by the same values as text.
+/// more than a twin keyed by the same values as text: neither reads the store whole. An install
+/// after a write this build has not read reads it whole, and costs many times the twin's.
 #[tokio::test]
-async fn reading_keys_again_adds_a_tenth_at_most_to_a_store_only_this_build_kept() {
+async fn an_install_reads_a_store_only_this_build_kept_whole_only_after_a_write_unread() {
     let world = World::new(27);
     let mut probe = world.connect(9).await;
     if !alike(&mut probe).await {
@@ -950,10 +950,22 @@ async fn reading_keys_again_adds_a_tenth_at_most_to_a_store_only_this_build_kept
         let before = work.load(Ordering::Relaxed);
         replica.install(&mut conn).await.unwrap();
         let again = work.load(Ordering::Relaxed) - before;
-        eprintln!("{key}: steps {steps:?}, install after {again}");
-        costs.push((steps, again));
+        run(
+            &mut conn,
+            "UPDATE p SET label = 'unread' WHERE label = 'row 1'",
+        )
+        .await;
+        let before = work.load(Ordering::Relaxed);
+        replica.install(&mut conn).await.unwrap();
+        let unread = work.load(Ordering::Relaxed) - before;
+        eprintln!("{key}: steps {steps:?}, install after {again}, after a write unread {unread}");
+        costs.push((steps, again, unread));
     }
-    let [(real_steps, real_again), (text_steps, text_again)] = &costs[..] else {
+    let [
+        (real_steps, real_again, real_unread),
+        (text_steps, text_again, text_unread),
+    ] = &costs[..]
+    else {
         unreachable!()
     };
     assert_eq!(real_steps.len(), text_steps.len());
@@ -963,6 +975,10 @@ async fn reading_keys_again_adds_a_tenth_at_most_to_a_store_only_this_build_kept
     assert!(
         real_again * 10 <= text_again * 11,
         "an install after: {real_again} against {text_again}"
+    );
+    assert!(
+        *real_unread > 10 * text_unread,
+        "an install after a write unread: {real_unread} against {text_unread}"
     );
 }
 

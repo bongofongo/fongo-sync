@@ -36,14 +36,15 @@ const KEPT: &str = "keys_kept";
 /// may have marked it; marks as removed each record keyed by a real whose row is gone unmarked;
 /// and marks each adopted row keyed by a real that nothing stands for. A build before this one
 /// may have kept the store under such a SQLite since the last install. Where the store stands as
-/// this build last left it ([`kept`]), no other build has kept it since, and only the marks made
-/// since are read, as [`remark`] reads them.
+/// this build last left it ([`kept`]) and this build has read every write counted since, nothing
+/// is read: a process of such a build can lose a row only by taking a mark this build has not
+/// read, and every mark is a write counted.
 pub(crate) fn rekey(db: &Db, registry: &Registry) -> Result<()> {
     if !key_text::alike(db)? {
         return Ok(());
     }
-    if kept(db)? {
-        return remark(db, registry);
+    if kept(db)? && written(db)? == marks_read(db)? {
+        return Ok(());
     }
     for c in registry.collections() {
         let Key::Natural { fields } = &c.key else {
@@ -71,10 +72,7 @@ pub(crate) fn remark(db: &Db, registry: &Registry) -> Result<()> {
     if !key_text::alike(db)? {
         return Ok(());
     }
-    let since = match meta_get(db, MARKS_READ)? {
-        Some(Value::Int(n)) => n,
-        _ => i64::MIN,
-    };
+    let since = marks_read(db)?;
     if written(db)? == since {
         return Ok(());
     }
@@ -109,12 +107,28 @@ pub(crate) fn kept(db: &Db) -> Result<bool> {
     Ok(key_text::alike(db)? && meta_get(db, KEPT)? == Some(standing(db)?))
 }
 
-/// Records how the store stands, as this build leaves it.
-pub(crate) fn keep(db: &Db) -> Result<()> {
-    if key_text::alike(db)? {
+/// At the end of a call of this build: records every write counted so far as read where the
+/// call read the marks ([`remark`]), the kernel's own marks since among them, and how the store
+/// stands where it stood as this build left it when the call began.
+pub(crate) fn finish(db: &Db, kept: bool, read: bool) -> Result<()> {
+    if !key_text::alike(db)? {
+        return Ok(());
+    }
+    if read {
+        read_through(db)?;
+    }
+    if kept {
         meta_set(db, KEPT, standing(db)?)?;
     }
     Ok(())
+}
+
+/// The number of the last write whose mark was read.
+fn marks_read(db: &Db) -> Result<i64> {
+    Ok(match meta_get(db, MARKS_READ)? {
+        Some(Value::Int(n)) => n,
+        _ => i64::MIN,
+    })
 }
 
 /// The number of the last write counted.
