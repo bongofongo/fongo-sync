@@ -531,6 +531,17 @@ impl Replica {
         let mut touched = BTreeSet::new();
         let mut done = Vec::new();
         for i in order {
+            let item = &items[i];
+            let placed = if cx.installing
+                && item.seq == 0
+                && item.recorded.is_none()
+                && item.unsendable.is_none()
+                && !item.found
+            {
+                Some(cx.adoption_clock()?)
+            } else {
+                None
+            };
             if items[i].waits {
                 continue;
             }
@@ -582,6 +593,8 @@ impl Replica {
                         counter: seq,
                         node: cx.node,
                     }
+                } else if let Some(clock) = placed {
+                    clock
                 } else if item.seq == 0 {
                     cx.adoption_clock()?
                 } else {
@@ -1038,6 +1051,11 @@ impl Replica {
                 // A given-up row whose id was taken again has no old entity, so no rows naming it
                 // are looked for: with foreign keys enforced, its removal changed or refused them.
                 item.old = item.usable().map(|m| m.gid);
+                // A row held whole records nothing, so it takes no gid, as recording found rows
+                // gives it none.
+                if item.unsendable.is_some() {
+                    return Ok(());
+                }
                 let gid = match minted.get(&(item.idx, item.key.clone())) {
                     Some(gid) => *gid,
                     None => {

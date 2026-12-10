@@ -753,7 +753,12 @@ fn arb_write() -> impl Strategy<Value = (u8, u8, u8)> {
 fn arb_case() -> impl Strategy<Value = Case> {
     (
         any::<u64>(),
-        prop_oneof![Just(Mode::First), Just(Mode::Collect), Just(Mode::Upgrade)],
+        prop_oneof![
+            Just(Mode::First),
+            Just(Mode::FirstHeld),
+            Just(Mode::Collect),
+            Just(Mode::Upgrade)
+        ],
         any::<bool>(),
         proptest::collection::vec(
             prop_oneof![
@@ -802,6 +807,7 @@ proptest! {
 fn every_kind_of_write_collects_alike_in_steps() {
     for (mode, fk) in [
         (Mode::First, true),
+        (Mode::FirstHeld, true),
         (Mode::Collect, true),
         (Mode::Upgrade, true),
         (Mode::Collect, false),
@@ -842,7 +848,6 @@ fn every_kind_of_write_collects_alike_in_steps() {
 /// A first install that finds rows it cannot send, with rows naming them and one sharing an
 /// identity with a row it can, gives every row it sends the gid and clock it gives in steps.
 #[test]
-#[ignore = "a first install in steps that finds held rows gives other gids and clocks"]
 fn a_first_install_finding_held_rows_installs_alike_in_steps() {
     for seed in 0..4 {
         for burst in [vec![], vec![(9, 1, 2), (17, 2, 5), (26, 0, 7)]] {
@@ -975,7 +980,7 @@ fn hard_shapes_collect_alike_in_steps() {
         &[(5, 1, 0), (5, 0, 1), (5, 2, 0), (4, 0, 1)],
     ];
     for (i, burst) in shapes.iter().enumerate() {
-        for mode in [Mode::First, Mode::Collect, Mode::Upgrade] {
+        for mode in [Mode::First, Mode::FirstHeld, Mode::Collect, Mode::Upgrade] {
             check(&Case {
                 every: 0,
                 still: false,

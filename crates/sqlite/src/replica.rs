@@ -844,6 +844,9 @@ pub(crate) struct Ctx<'d> {
     /// A step adopting found rows from their records: what it writes to a row the application
     /// has written since, it writes only to fields the application left as the image holds them.
     pub adopting: bool,
+    /// An install's own step: each row found at a first install takes the adoption counter of
+    /// its place among them, as recording them gives it, whether or not it waits.
+    pub installing: bool,
     /// The last clock this database had issued when the operation began.
     pub issued: Hlc,
     /// Nodes two databases write as, each with the earliest clock that shows it.
@@ -918,6 +921,7 @@ impl<'d> Ctx<'d> {
             abandoned: 0,
             watch: None,
             adopting: false,
+            installing: false,
             keep: None,
             files: None,
             too_large: Vec::new(),
@@ -1882,7 +1886,9 @@ impl Replica {
             )?;
         }
         self.record_found(db, &to_record)?;
+        cx.installing = true;
         let more = self.step(&mut cx, &[], set, take)?;
+        cx.installing = false;
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         Ok(Collected {
