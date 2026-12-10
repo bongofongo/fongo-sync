@@ -52,6 +52,10 @@
 //!    while no transfer runs;
 //! 6. calls [`note_files`] for the operations it runs itself.
 //!
+//! A store that cannot serve a file now, as when the folder holding it is away, answers
+//! [`StoreError::not_now`] for it: a transfer run leaves that file due as it was, with its
+//! progress, sets nothing aside and starts no backoff, and takes the next file in its place.
+//!
 //! Whether a file is fetched as it appears or only on request is a property of its field in the
 //! registry ([`fongo_sync_sqlite::Fetch`]). A file fetched on demand and never asked for has no
 //! queue row and nothing in the store, but is uploaded, claimed and counted as referred to like

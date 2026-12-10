@@ -660,6 +660,19 @@ change of fetch modes. An application using it implements `FileStore` over its o
    queue row names, which a crash can leave, while no transfer runs;
 6. calls `note_files` for operations it runs itself.
 
+A store that cannot serve a file now, as when the folder holding it is away, answers
+`StoreError::not_now` for it, from any operation: a transfer run lets go of that file and leaves
+its queue row due as it was, keeping a download's progress, with no try counted, no refusal and
+no backoff, and takes the next file in its place, so such files do not count against the run's
+`max_files`. A later run asks again. A run reads the queue ahead of where it works and takes a
+row only while it is still due: one that another run or connection finished or set aside
+meanwhile does not count either, and the run takes the next in its place. A `discard` of a partial file no queue row names any more
+is the exception: what became of the file is decided by then and stands, whatever `discard`
+answers, and a partial file it does not drop is left behind, as a crash can leave one. Every run
+that passes a file away still pays two short write transactions for it, to take and let go of
+its hold, and an upload's run a place in a query to the server, which asks about the files it
+passes over in lists of up to 100.
+
 `may_drop` says yes only when no upload of the content is queued, no automatic field names it,
 nothing of the device's own that could name it is unsent, being sent or appended without its
 claim, and the server answers that it holds the file complete. A local file that nothing refers

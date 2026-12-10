@@ -50,8 +50,8 @@ use crate::queue::{self, FileRefusal, FileStatus, LEASE_SECS, Queue, Queued, at,
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
-    DAY, Outcome, READ_LEN, Run, TransferReport, begin, file_failure, refused, rescan, store_error,
-    write,
+    DAY, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, file_failure, not_now, refused,
+    rescan, store_error, write,
 };
 use crate::transport::Transport;
 
@@ -85,7 +85,8 @@ struct Claim {
 }
 
 enum Claimed {
-    /// No row: another run finished it.
+    /// No row, or one no longer due where only a due row is taken: another run or connection
+    /// finished it or set it aside.
     Gone,
     /// Another run holds it.
     Busy {
@@ -113,12 +114,14 @@ async fn claim(
     file: &FileRef,
     owner: &[u8; 16],
     now: u64,
+    due_only: bool,
 ) -> Result<Claimed, Error> {
     let fresh = PartialToken(random_request_nonce().map_err(|_| Error::Randomness)?);
     let size = size_of(file)?;
     write(conn, async |tx: &mut SqliteConnection| {
         let found = sqlx::query(&format!(
-            "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until
+            "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until,
+                    retry_at
                FROM fongo_client_downloads WHERE {KEY}"
         ))
         .bind(&library.0[..])
@@ -129,6 +132,10 @@ async fn claim(
         let Some(r) = found else {
             return Ok(Claimed::Gone);
         };
+        let retry_at: i64 = r.try_get(7)?;
+        if due_only && retry_at > at(now) {
+            return Ok(Claimed::Gone);
+        }
         let chunks_done = queue::count_of(r.try_get(2)?)?;
         let partial = token_of(r.try_get(3)?)?;
         let accepting: bool = r.try_get(4)?;
@@ -235,8 +242,15 @@ async fn let_go<S: FileStore>(
         Ok(named > 0)
     })
     .await?;
-    store.discard(file, token).await.map_err(store_error)?;
+    discard_unnamed(store, file, token).await;
     Ok(named)
+}
+
+/// Discards `token`'s partial file, which the row no longer names: what becomes of the file no
+/// longer depends on it, so one the store cannot discard, now or at all, is left behind, as a
+/// crash can leave one.
+async fn discard_unnamed<S: FileStore>(store: &S, file: &FileRef, token: &PartialToken) {
+    let _ = store.discard(file, token).await;
 }
 
 /// What the check before accepting found.
@@ -354,7 +368,10 @@ async fn accepted<T: Transport, N: Fn() -> u64 + Sync>(
 /// content under its reference stays damaged for as long as anything refers to it, a limit of
 /// this version of the protocol. A library that is not entitled still downloads. A store failure,
 /// or an answer this build does not expect, about one file sets that file aside, and the run goes
-/// on with the next.
+/// on with the next; a file the store cannot serve now ([`crate::StoreError::not_now`]) is left
+/// due with its progress, and the run takes the next in its place. A partial file no row names
+/// any more is discarded; one the store cannot discard, now or at all, is left behind, and what
+/// became of its file stands.
 ///
 /// A file another run is downloading is left to it. A run that ends, with an error or a file set
 /// aside, lets go of its file, and the next run resumes it; one dropped or crashed holds it for
@@ -382,9 +399,32 @@ pub async fn download<T: Transport, S: FileStore>(
         return Ok(report);
     }
     rescan(&run, conn, store).await?;
-    let rows = queue::due(conn, Queue::Downloads, run.library, run.now(), max_files).await?;
-    for row in &rows {
-        download_row(&run, conn, store, row, &mut report).await?;
+    let (mut taken, mut after, mut read) = (0, None, max_files);
+    'run: while taken < max_files {
+        let rows = queue::due(
+            conn,
+            Queue::Downloads,
+            run.library,
+            run.now(),
+            after.as_ref(),
+            read,
+        )
+        .await?;
+        after = rows.last().copied();
+        for row in &rows {
+            if taken == max_files {
+                break 'run;
+            }
+            let away = report.away;
+            let came = download_row(&run, conn, store, row, &mut report, true).await?;
+            if !matches!(came, Came::Gone) && report.away == away {
+                taken += 1;
+            }
+        }
+        if rows.len() < read {
+            break;
+        }
+        read = (max_files - taken).max(READ_ON);
     }
     report.waiting = queue::count_due(conn, Queue::Downloads, run.library, run.now()).await?;
     Ok(report)
@@ -425,8 +465,15 @@ pub async fn fetch<T: Transport, S: FileStore>(
     let run = begin(conn, replica, transport, credentials, &now).await?;
     if run.caps.blobs
         && let Some(row) = queue::row(conn, Queue::Downloads, library, &file).await?
-        && let Some(chunks_done) =
-            download_row(&run, conn, store, &row, &mut TransferReport::default()).await?
+        && let Came::Busy(chunks_done) = download_row(
+            &run,
+            conn,
+            store,
+            &row,
+            &mut TransferReport::default(),
+            false,
+        )
+        .await?
     {
         return Ok(FileStatus::Downloading {
             chunks_done,
@@ -439,22 +486,34 @@ pub async fn fetch<T: Transport, S: FileStore>(
         .unwrap_or(FileStatus::Idle))
 }
 
-/// Works on one row; the progress another run holding it has made, where it left it to that run.
+/// What a run that came to a row did.
+enum Came {
+    /// Nothing: the row was gone, or no longer due where only a due row is taken.
+    Gone,
+    /// Nothing: another run holds the row, having made this progress.
+    Busy(u64),
+    /// Worked on it.
+    Worked,
+}
+
+/// Works on one row, where it is due or `due_only` is false.
 async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
     row: &Queued,
     report: &mut TransferReport,
-) -> Result<Option<u64>, Error> {
+    due_only: bool,
+) -> Result<Came, Error> {
     let (library, owner) = (run.library, &run.token);
-    let claim = match claim(conn, library, &row.file, owner, run.now()).await? {
-        Claimed::Gone => return Ok(None),
-        Claimed::Busy { chunks_done } => return Ok(Some(chunks_done)),
+    let claim = match claim(conn, library, &row.file, owner, run.now(), due_only).await? {
+        Claimed::Gone => return Ok(Came::Gone),
+        Claimed::Busy { chunks_done } => return Ok(Came::Busy(chunks_done)),
         Claimed::Mine(claim) => claim,
     };
     let outcome = match download_one(run, conn, store, row, &claim, report).await {
         Ok(outcome) => outcome,
+        Err(error) if not_now(&error) => Outcome::Away,
         Err(error) if file_failure(&error) => Outcome::Park(None, run.backoff(row.tries, DAY)),
         Err(error) => {
             // A run that ends lets the file go at once; one dropped holds it until its lease
@@ -465,6 +524,10 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     };
     match outcome {
         Outcome::Elsewhere => {}
+        Outcome::Away => {
+            report.away += 1;
+            queue::release(conn, Queue::Downloads, library, &row.file, owner).await?;
+        }
         Outcome::Done => {
             report.done += 1;
             // A row kept because the file was queued again meanwhile is due at once.
@@ -483,7 +546,7 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         }
         Outcome::Stop(refusal) => report.stopped = Some(refusal),
     }
-    Ok(None)
+    Ok(Came::Worked)
 }
 
 async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
@@ -496,7 +559,7 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 ) -> Result<Outcome, Error> {
     let (file, library, token) = (row.file, run.library, &claim.token);
     if let Some(stale) = &claim.stale {
-        store.discard(&file, stale).await.map_err(store_error)?;
+        discard_unnamed(store, &file, stale).await;
     }
     if store.open(&file).await.map_err(store_error)?.is_some() {
         let_go(conn, store, library, &file, token, Some(claim.added)).await?;
@@ -535,7 +598,7 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         done = 0;
         if !progress(run, conn, &file, token, 0).await? {
             drop(partial);
-            store.discard(&file, token).await.map_err(store_error)?;
+            discard_unnamed(store, &file, token).await;
             return Ok(Outcome::Elsewhere);
         }
         partial.truncate(0).await.map_err(store_error)?;
@@ -569,7 +632,7 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             partial.sync().await.map_err(store_error)?;
             if !progress(run, conn, &file, token, n + 1).await? {
                 drop(partial);
-                store.discard(&file, token).await.map_err(store_error)?;
+                discard_unnamed(store, &file, token).await;
                 return Ok(Outcome::Elsewhere);
             }
         }
@@ -585,11 +648,11 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     match mark(run, conn, &file, claim).await? {
         Marked::Yes => {}
         Marked::Unwanted => {
-            store.discard(&file, token).await.map_err(store_error)?;
+            discard_unnamed(store, &file, token).await;
             return Ok(Outcome::Done);
         }
         Marked::Lost => {
-            store.discard(&file, token).await.map_err(store_error)?;
+            discard_unnamed(store, &file, token).await;
             return Ok(Outcome::Elsewhere);
         }
     }

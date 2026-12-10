@@ -6,6 +6,7 @@
 //! its whole record with the one the request makes.
 
 pub mod blobs;
+pub mod seeded;
 pub mod store;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1743,10 +1744,13 @@ pub fn is_read(request: &Request) -> bool {
     request.method == Method::Get && request.target.contains("/batches")
 }
 
-/// A directory of its own for one test's files.
+/// A directory of its own for one call's files, even where tests running at once in one process
+/// give the same name.
 pub fn scratch(name: &str) -> std::path::PathBuf {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("client-{name}-{}", std::process::id()));
+        .join(format!("client-{name}-{}-{call}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
