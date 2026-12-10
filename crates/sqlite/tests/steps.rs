@@ -347,10 +347,22 @@ const LIBRARY: &[&str] = &[
     "INSERT INTO volumes (id, series_id, title) VALUES (1, 1, 'v'), (2, 2, 'w')",
 ];
 
+/// Rows a first install finds that cannot be sent as written, held, with rows naming them and
+/// one sharing the identity of a row that can be sent.
+const HELD: &[&str] = &[
+    "UPDATE books SET title = CAST(x'ff41' AS TEXT) WHERE id = 3",
+    "INSERT INTO tags (book_id, tag, note) VALUES (5, 'tag2', CAST(x'ff42' AS TEXT))",
+    "INSERT INTO series (id, code, name) VALUES (3, 'c0', CAST(x'ff43' AS TEXT))",
+    "INSERT INTO volumes (id, series_id, title) VALUES (3, 3, 'x')",
+    "INSERT INTO settings VALUES ('key2', CAST(x'ff44' AS TEXT))",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     /// Rows found and written before the first install, which is made in steps.
     First,
+    /// As `First`, with rows found that cannot be sent as written, held.
+    FirstHeld,
     /// A collect after some history, in steps.
     Collect,
     /// An install of a registry that adds a field, in steps.
@@ -440,12 +452,19 @@ async fn outcome(case: &Case, step: Option<usize>) -> Outcome {
         assert!(steps < 100_000, "the steps never end");
         more
     };
-    if case.mode == Mode::First {
+    if matches!(case.mode, Mode::First | Mode::FirstHeld) {
         run(
             &mut a,
             &LIBRARY.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         )
         .await;
+        if case.mode == Mode::FirstHeld {
+            run(
+                &mut a,
+                &HELD.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .await;
+        }
         if case.still {
             world.later(7);
             world.hold(true);
@@ -817,6 +836,28 @@ fn every_kind_of_write_collects_alike_in_steps() {
             burst,
         })
         .unwrap();
+    }
+}
+
+/// A first install that finds rows it cannot send, with rows naming them and one sharing an
+/// identity with a row it can, gives every row it sends the gid and clock it gives in steps.
+#[test]
+#[ignore = "a first install in steps that finds held rows gives other gids and clocks"]
+fn a_first_install_finding_held_rows_installs_alike_in_steps() {
+    for seed in 0..4 {
+        for burst in [vec![], vec![(9, 1, 2), (17, 2, 5), (26, 0, 7)]] {
+            check(&Case {
+                every: 0,
+                still: false,
+                back: 0,
+                seed,
+                mode: Mode::FirstHeld,
+                fk: seed.is_multiple_of(2),
+                history: vec![],
+                burst,
+            })
+            .unwrap();
+        }
     }
 }
 
