@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fongo_sync_client::protocol::api::{
-    BatchPage, ErrorBody, ErrorCode, Notification, ReadBatches, Route, StoredBatch, batches_path,
-    devices_path,
+    BatchPage, CAPABILITIES_PATH, ErrorBody, ErrorCode, Notification, ReadBatches, Route,
+    StoredBatch, batches_path, devices_path,
 };
 use fongo_sync_client::protocol::{
     DeviceId, LibraryId, LibraryKeys, SigningKey, generate_signing_key, random_nonce, seal,
@@ -826,6 +826,20 @@ async fn a_sync_reports_how_far_this_clock_is_from_the_servers() {
         clock_offset(&server, || NOW + 3720 + 5).await.unwrap(),
         Some(5)
     );
+    // A date header that does not read, here for its weekday, is passed over for one that does.
+    let caps = server.with(|s| serde_json::to_vec(&s.caps).unwrap());
+    server.respond(move |r| {
+        (r.target == CAPABILITIES_PATH).then(|| Response {
+            status: 200,
+            headers: vec![
+                ("date".into(), "Mon, 06 Nov 1994 08:49:37 GMT".into()),
+                ("Date".into(), support::http_date(NOW + 3713)),
+            ],
+            body: caps.clone(),
+        })
+    });
+    assert_eq!(clock_offset(&server, now).await.unwrap(), Some(-3713));
+    server.behave();
     server.with(|s| s.dates = false);
     assert_eq!(clock_offset(&server, now).await.unwrap(), None);
     server.with(|s| s.now = NOW);
@@ -2223,4 +2237,72 @@ async fn an_upgrade_declaring_a_field_over_a_long_value_stops_the_sync_and_loses
         b.lines("SELECT COALESCE(body, '-') FROM notes").await,
         ["-"]
     );
+}
+
+/// A change stamped one millisecond short of the last the clock's text form holds, with its
+/// counter full, is applied and reported; every device that receives it stamps its later edits in
+/// that last millisecond, so a report then names such a device. A device whose clock has issued
+/// every reading there stamps each further edit with its last one: it goes on writing and
+/// syncing, and the replicas converge, the greater value winning between its own edits.
+#[tokio::test]
+async fn a_change_at_the_end_of_the_clock_is_reported_and_devices_go_on_writing() {
+    const LAST_MS: u64 = 0xFFFF_FFFF_FFFF;
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let keys = a.credentials.library().clone();
+    let mut far = setting("far", LAST_MS - 1);
+    for change in &mut far {
+        change.clock.counter = u32::MAX;
+    }
+    server.inject(keys.id, sealed_by(&far, &keys, a.credentials.device()));
+    let t = server.with(|s| s.now);
+    let report = sync(&mut b.conn, &b.replica, &server, &b.credentials, || t)
+        .await
+        .unwrap();
+    let ahead = report.ahead.map(|x| (x.device, x.by_ms));
+    assert_eq!(
+        ahead,
+        Some((a.credentials.device_id(), LAST_MS - 1 - t * 1000))
+    );
+    b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    sync(&mut b.conn, &b.replica, &server, &b.credentials, || t)
+        .await
+        .unwrap();
+    let report = sync(&mut a.conn, &a.replica, &server, &a.credentials, || t)
+        .await
+        .unwrap();
+    let ahead = report.ahead.map(|x| (x.device, x.by_ms));
+    assert_eq!(ahead, Some((b.credentials.device_id(), LAST_MS - t * 1000)));
+
+    // b's clock has issued every reading of the last millisecond.
+    b.run(
+        "UPDATE fongo_meta SET value = 'ffffffffffffffffffff' || substr(value, 21)
+          WHERE key = 'clock'",
+    )
+    .await;
+    for value in ["light", "amber"] {
+        b.run(&format!(
+            "UPDATE settings SET value = '{value}' WHERE key = 'theme'"
+        ))
+        .await;
+        let report = sync(&mut b.conn, &b.replica, &server, &b.credentials, || t)
+            .await
+            .unwrap();
+        assert_eq!(report.sent, 1, "{value}");
+    }
+    for _ in 0..2 {
+        for peer in [&mut a, &mut b] {
+            sync(
+                &mut peer.conn,
+                &peer.replica,
+                &server,
+                &peer.credentials,
+                || t,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    assert_eq!(b.settings().await, ["far=far", "theme=light"]);
+    assert_converged(&mut [a, b]).await;
 }

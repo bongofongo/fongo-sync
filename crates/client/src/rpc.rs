@@ -98,8 +98,8 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Rpc<'_, T, N> {
         let offset = response
             .headers
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("date"))
-            .and_then(|(_, value)| http_date(value))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("date"))
+            .find_map(|(_, value)| http_date(value))
             .map(|server| {
                 i64::try_from(now).unwrap_or(i64::MAX) - i64::try_from(server).unwrap_or(i64::MAX)
             });
@@ -120,13 +120,15 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Rpc<'_, T, N> {
 }
 
 /// The unix time of an HTTP date in the form servers send, `Sun, 06 Nov 1994 08:49:37 GMT`
-/// (IMF-fixdate); `None` for any other text.
+/// (IMF-fixdate); `None` for any other text, and for a date that never was or whose weekday is
+/// not its own.
 pub(crate) fn http_date(value: &str) -> Option<u64> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
+    const WEEKDAYS: [&str; 7] = ["Thu,", "Fri,", "Sat,", "Sun,", "Mon,", "Tue,", "Wed,"];
     let parts: Vec<&str> = value.split_ascii_whitespace().collect();
-    let [_, day, month, year, time, "GMT"] = parts[..] else {
+    let [weekday, day, month, year, time, "GMT"] = parts[..] else {
         return None;
     };
     let number = |text: &str, digits: usize| {
@@ -143,12 +145,19 @@ pub(crate) fn http_date(value: &str) -> Option<u64> {
         number(clock.next()?, 2)?,
         number(clock.next()?, 2)?,
     );
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
     if clock.next().is_some()
         || year < 1970
-        || !(1..=31).contains(&day)
+        || !(1..=month_days).contains(&day)
         || hour > 23
         || minute > 59
-        || second > 60
+        || second > 59
     {
         return None;
     }
@@ -162,7 +171,14 @@ pub(crate) fn http_date(value: &str) -> Option<u64> {
     let of_year = (153 * m + 2) / 5 + day - 1;
     let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
     let days = (era * 146_097 + of_cycle).checked_sub(719_468)?;
+    if WEEKDAYS[(days % 7) as usize] != weekday {
+        return None;
+    }
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+pub(crate) fn json<V: DeserializeOwned>(body: &[u8], what: &'static str) -> Result<V, Error> {
+    serde_json::from_slice(body).map_err(|_| Error::MalformedResponse(what))
 }
 
 #[cfg(test)]
@@ -182,13 +198,18 @@ mod tests {
             ("Sun Nov  6 08:49:37 1994", None),
             ("Sun, 6 Nov 1994 08:49:37 GMT", None),
             ("Sun, 06 Nov 1994 24:00:00 GMT", None),
+            ("Mon, 06 Nov 1994 08:49:37 GMT", None),
+            ("Sun 06 Nov 1994 08:49:37 GMT", None),
+            ("Wed, 31 Dec 1969 23:59:60 GMT", None),
+            ("Sun, 06 Nov 1994 08:49:60 GMT", None),
+            ("Mon, 29 Feb 2100 00:00:00 GMT", None),
+            ("Mon, 01 Mar 2100 00:00:00 GMT", Some(4_107_542_400)),
+            ("Fri, 31 Feb 2023 00:00:00 GMT", None),
+            ("Sat, 31 Apr 2027 00:00:00 GMT", None),
+            ("Fri, 31 Dec 9999 23:59:59 GMT", Some(253_402_300_799)),
             ("", None),
         ] {
             assert_eq!(http_date(text), unix, "{text}");
         }
     }
-}
-
-pub(crate) fn json<V: DeserializeOwned>(body: &[u8], what: &'static str) -> Result<V, Error> {
-    serde_json::from_slice(body).map_err(|_| Error::MalformedResponse(what))
 }
