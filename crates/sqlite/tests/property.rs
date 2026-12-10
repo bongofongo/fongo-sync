@@ -339,7 +339,7 @@ impl Peer {
                 .await;
         }
         while more {
-            self.between().await;
+            self.between().await?;
             self.before_step().await;
             let collected = self
                 .replica
@@ -371,7 +371,6 @@ impl Peer {
     async fn collected(&mut self) -> Result<(), String> {
         let seen = self.holding().await;
         support::midway(&mut self.conn, &self.replica, &seen).await?;
-        self.living().await?;
         self.files = self.files_now().await?;
         Ok(())
     }
@@ -438,11 +437,11 @@ impl Peer {
     }
 
     /// Between two steps of collecting, now and then, a write of the application's.
-    async fn between(&mut self) {
+    async fn between(&mut self) -> Result<(), String> {
         self.steps += 1;
         let pick = mix(self.seed, self.steps);
         if !pick.is_multiple_of(3) {
-            return;
+            return Ok(());
         }
         let n = (pick >> 8) % 7;
         let row = |table: &str| {
@@ -481,14 +480,16 @@ impl Peer {
                 row("notes")
             ),
         };
+        self.living().await?;
         self.run(&sql).await;
+        Ok(())
     }
 
-    /// Checks the replica against the model, and records what it answers of who made each live
-    /// group and wrote each field, with the changes and registry it answers from.
     /// Every write in a bundle sent since the last look went to a member its group shows, as
-    /// the replica holds things once it was sent, unless none is: a write to an owner field goes
-    /// to every member, and one to an entity the bundle makes to it.
+    /// the replica holds things once every step of the collect that made it is in, unless none
+    /// is: a write to an owner field goes to every member, and one to an entity the bundle makes
+    /// to it. What the application writes between two steps is collected as by a later collect,
+    /// so the writes collected before it are judged before it.
     async fn living(&mut self) -> Result<(), String> {
         let before = self.held_before.take();
         let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
@@ -543,6 +544,8 @@ impl Peer {
         Ok(())
     }
 
+    /// Checks the replica against the model, and records what it answers of who made each live
+    /// group and wrote each field, with the changes and registry it answers from.
     async fn midway(&mut self) -> Result<(), String> {
         self.living().await?;
         let (seen, answers) =
@@ -637,6 +640,172 @@ impl Peer {
 
     /// Declares two rows of a minted collection one record. A refusal must leave everything as
     /// it was, what the application wrote since the last collect still to be collected.
+    /// Writes to a record that several entities make one and, before or after (`first`), leaves
+    /// dead the entity the write goes to as the replica holds things, its smallest live one,
+    /// where another stays live: `kind` 0 retitles a book and deletes the shelf that entity is
+    /// on, 1 writes a tag's note and deletes the shelf of the book that entity is on, and 2
+    /// writes a note and moves the book that entity is on to a shelf of its own, then deletes
+    /// that shelf. The record is the `n`th row, or the first after it, that offers this; where
+    /// none does, two rows that would are first declared one record.
+    async fn written_as_it_dies(
+        &mut self,
+        n: usize,
+        kind: u8,
+        v: u8,
+        first: bool,
+    ) -> Result<(), String> {
+        if self.write_as_it_dies(n, kind, v, first).await? {
+            return Ok(());
+        }
+        let (collection, pairs) = match kind {
+            0 | 1 => (
+                "books",
+                "SELECT a.id, b.id FROM books a JOIN books b ON a.id < b.id AND a.shelf_id != b.shelf_id
+                  ORDER BY 1, 2",
+            ),
+            _ => (
+                "notes",
+                "SELECT a.id, b.id FROM notes a JOIN notes b ON a.id < b.id AND a.book_id != b.book_id
+                  ORDER BY 1, 2",
+            ),
+        };
+        let pairs: Vec<(i64, i64)> = sqlx::query_as(pairs)
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        let Some(&(a, b)) = pairs.get(n % pairs.len().max(1)) else {
+            return Ok(());
+        };
+        if kind == 1 {
+            self.run(&format!(
+                "INSERT OR IGNORE INTO tags (book_id, tag) VALUES ({a}, 'tag{v}'), ({b}, 'tag{v}')"
+            ))
+            .await;
+        }
+        self.declare_rows(collection, a, b, true).await?;
+        self.write_as_it_dies(n, kind, v, first).await.map(drop)
+    }
+
+    /// [`Peer::written_as_it_dies`] on a record that offers it, if any; whether one did.
+    async fn write_as_it_dies(
+        &mut self,
+        n: usize,
+        kind: u8,
+        v: u8,
+        first: bool,
+    ) -> Result<bool, String> {
+        let (collection, owner, rows) = match kind {
+            0 => (
+                "books",
+                "shelf_id",
+                "SELECT json_array(id), id FROM books ORDER BY id",
+            ),
+            1 => (
+                "tags",
+                "book_id",
+                "SELECT json_array(book_id, tag), rowid FROM tags ORDER BY rowid",
+            ),
+            _ => (
+                "notes",
+                "book_id",
+                "SELECT json_array(id), id FROM notes ORDER BY id",
+            ),
+        };
+        let rows: Vec<(String, i64)> = sqlx::query_as(rows)
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        let schema = self.replica.registry().model_schema();
+        let merge = model::merge(&schema, &self.holding().await);
+        let names = |gid: Gid, field: &str| match merge.entities.get(&gid)?.registers.get(field) {
+            Some((Value::Ref(to), _)) => Some(*to),
+            _ => None,
+        };
+        for i in 0..rows.len() {
+            let (key, row) = &rows[(n + i) % rows.len()];
+            let Some(gid) = self
+                .replica
+                .gid_for_key(&mut self.conn, collection, key)
+                .await
+                .unwrap()
+            else {
+                continue;
+            };
+            let Some(canonical) = merge.entities.get(&gid).map(|e| e.canonical) else {
+                continue;
+            };
+            let live: Vec<Gid> = merge
+                .entities
+                .iter()
+                .filter(|(_, e)| e.collection == collection && e.canonical == canonical && e.live)
+                .map(|(g, _)| *g)
+                .collect();
+            let Some(on) = live
+                .first()
+                .and_then(|w| names(*w, owner))
+                .filter(|_| live.len() > 1)
+            else {
+                continue;
+            };
+            let (dies, holder) = match kind {
+                0 => (Some(on), "shelves"),
+                1 => (names(on, "shelf_id"), "shelves"),
+                _ => (Some(on), "books"),
+            };
+            let Some(dies) = dies else {
+                continue;
+            };
+            let Some(local) = self
+                .replica
+                .key_for_gid(&mut self.conn, holder, dies)
+                .await
+                .unwrap()
+                .and_then(|k| k.trim_matches(['[', ']']).parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let shown = match kind {
+                0 => format!("SELECT shelf_id FROM books WHERE id = {row}"),
+                1 => format!(
+                    "SELECT b.shelf_id FROM tags t JOIN books b ON b.id = t.book_id
+                      WHERE t.rowid = {row}"
+                ),
+                _ => format!("SELECT book_id FROM notes WHERE id = {row}"),
+            };
+            if self.one(&shown).await == Some(local) {
+                continue;
+            }
+            let write = match kind {
+                0 => format!("UPDATE books SET title = 'dying{v}' WHERE id = {row}"),
+                1 => format!("UPDATE tags SET note = 'dying{v}' WHERE rowid = {row}"),
+                _ => format!("UPDATE notes SET body = 'dying{v}' WHERE id = {row}"),
+            };
+            let mut writes = match kind {
+                0 | 1 => vec![format!("DELETE FROM shelves WHERE id = {local}")],
+                _ => {
+                    self.run(&format!(
+                        "INSERT OR IGNORE INTO shelves (name) VALUES ('aside{local}')"
+                    ))
+                    .await;
+                    vec![
+                        format!(
+                            "UPDATE books SET shelf_id =
+                               (SELECT id FROM shelves WHERE name = 'aside{local}')
+                              WHERE id = {local}"
+                        ),
+                        format!("DELETE FROM shelves WHERE name = 'aside{local}'"),
+                    ]
+                }
+            };
+            writes.insert(if first { 0 } else { 1 }, write);
+            for sql in &writes {
+                self.run(sql).await;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn declare(&mut self, which: usize, n: usize, m: usize) -> Result<(), String> {
         let collection = ["shelves", "authors", "books", "notes", "series"][which % 5];
         let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM {collection} ORDER BY 1"))
@@ -650,13 +819,25 @@ impl Peer {
         let others: Vec<i64> = ids.into_iter().filter(|id| *id != keep).collect();
         let fold = others[m % others.len()];
         // Every other draw clears the folded row's identity first, so that more of them merge.
+        self.declare_rows(collection, keep, fold, m % 2 == 1).await
+    }
+
+    /// Declares rows `keep` and `fold` of `collection` one record, first clearing the identity of
+    /// `fold` if `clear`, and checks that a refusal changes nothing.
+    async fn declare_rows(
+        &mut self,
+        collection: &str,
+        keep: i64,
+        fold: i64,
+        clear: bool,
+    ) -> Result<(), String> {
         let identity = match collection {
             "shelves" => Some("name"),
             "books" => Some("isbn"),
             "series" => Some("code"),
             _ => None,
         };
-        if let Some(column) = identity.filter(|_| m % 2 == 1) {
+        if let Some(column) = identity.filter(|_| clear) {
             self.run(&format!(
                 "UPDATE {collection} SET {column} = NULL WHERE id = {fold}"
             ))
@@ -766,7 +947,7 @@ impl Peer {
                     break;
                 }
                 if !quiet {
-                    self.between().await;
+                    self.between().await?;
                 }
                 self.before_step().await;
             },
@@ -997,6 +1178,8 @@ enum Op {
     MoveNoteDeleteShelf(usize, usize),
     MoveNoteDeleteBook(usize, usize),
     MoveMarkDeleteBook(usize, usize),
+    /// See [`Peer::written_as_it_dies`].
+    WrittenAsItDies(usize, u8, u8, bool),
     AddAuthor(u8),
     DeleteAuthor(usize),
     SetFavourite(usize, usize),
@@ -1066,6 +1249,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveNoteDeleteShelf(a, b)),
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveNoteDeleteBook(a, b)),
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveMarkDeleteBook(a, b)),
+        4 => (n.clone(), 0u8..3, v.clone(), any::<bool>())
+            .prop_map(|(a, b, c, d)| Op::WrittenAsItDies(a, b, c, d)),
         2 => v.clone().prop_map(Op::AddAuthor),
         1 => n.clone().prop_map(Op::DeleteAuthor),
         2 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::SetFavourite(a, b)),
@@ -1172,6 +1357,9 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
         }
         Op::Push => return peer.push(hub).await,
         Op::Declare(which, n, m) => return peer.declare(which, n, m).await,
+        Op::WrittenAsItDies(n, kind, v, first) => {
+            return peer.written_as_it_dies(n, kind, v, first).await;
+        }
         Op::Deliver(seed, reverse, twice) => {
             return peer
                 .deliver(hub, |i| !mix(seed, i).is_multiple_of(3), reverse, twice)
