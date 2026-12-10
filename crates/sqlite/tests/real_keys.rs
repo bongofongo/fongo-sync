@@ -258,6 +258,69 @@ async fn a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_a
     }
 }
 
+/// A first install in steps, and a step adopting rows a first install found, refuse where they
+/// meet a real in a natural key, changing nothing, under a SQLite writing reals otherwise, as a
+/// whole install and a collect do; two rows that SQLite writes alike are refused as one.
+#[tokio::test]
+#[ignore = "an install in steps records the rows under the text that SQLite writes"]
+async fn steps_meeting_a_real_in_a_key_are_refused_under_a_sqlite_writing_reals_otherwise() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("q", "q", &["x"])
+                .field("x")
+                .field("label"),
+        ])
+        .unwrap()
+    };
+    let table = "CREATE TABLE q (x NUMERIC NOT NULL PRIMARY KEY, label TEXT)";
+    for (n, rows) in [
+        "(-1, 'neg'), (0.1 + 0.2, 'pt')",
+        "(-1, 'neg'), (0.1 + 0.2, 'pt'), (0.3, 'three')",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut conn = World::new(16).connect(n as u64).await;
+        run(&mut conn, table).await;
+        run(&mut conn, &format!("INSERT INTO q VALUES {rows}")).await;
+        let replica = Replica::new(registry());
+        let stepped = replica.install_step(&mut conn, 1).await;
+        if alike(&mut conn).await {
+            stepped.unwrap();
+            while replica.collect_step(&mut conn, 1).await.unwrap().more {}
+        } else {
+            refused_for(stepped, "q");
+            assert_eq!(kernel_objects(&mut conn).await, Vec::<String>::new());
+        }
+    }
+    let mut conn = World::new(16).connect(2).await;
+    if alike(&mut conn).await {
+        return;
+    }
+    run(&mut conn, table).await;
+    run(
+        &mut conn,
+        "INSERT INTO q VALUES (-1, 'neg'), (2, 'two'), (3, 'three')",
+    )
+    .await;
+    let replica = Replica::new(registry());
+    replica.install_step(&mut conn, 1).await.unwrap();
+    // What a build before this one, under that SQLite, would have recorded for a row it found
+    // holding a real.
+    run(
+        &mut conn,
+        "UPDATE fongo_found SET key = '[2.5]' WHERE key = '[2]'",
+    )
+    .await;
+    let found = lines(&mut conn, "SELECT key FROM fongo_found ORDER BY key").await;
+    refused_for(replica.collect_step(&mut conn, 1).await, "q");
+    refused_for(replica.collect(&mut conn).await, "q");
+    assert_eq!(
+        lines(&mut conn, "SELECT key FROM fongo_found ORDER BY key").await,
+        found
+    );
+}
+
 /// Reals that fifteen digits do not hold, and two that fifteen digits write alike, each keep a
 /// row of their own: sent, found by their own keys and edited there.
 #[tokio::test]
@@ -317,7 +380,7 @@ async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand
     run(&mut u.conn, "INSERT INTO p VALUES (0.1 + 0.7, 'h')").await;
     // What a SQLite writing 15 digits would hold: one record and one mark for two rows whose
     // keys those digits write alike, the one first in order kept.
-    let fifteen = "'[' || printf('%!.15g', json_extract(key, '$[0]')) || ']'";
+    let fifteen = fifteen("key");
     run(
         &mut u.conn,
         &format!(
@@ -439,6 +502,169 @@ async fn a_record_an_earlier_build_gave_another_rows_image_moves_to_its_own_row(
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
+/// A build before this one, under a SQLite writing fifteen digits, ran a store this build had
+/// already installed, and took in a row from elsewhere under those digits. The next install under
+/// a SQLite writing reals as the kernel moves the record to its row, and a row written later at
+/// the text it was held under is a row of its own.
+#[tokio::test]
+#[ignore = "the record stays under the fifteen digits, which a row written there takes"]
+async fn a_record_an_earlier_build_made_after_an_install_of_this_one_moves_at_the_next() {
+    let world = World::new(10);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(&mut v.conn, "INSERT INTO p VALUES (0.1 + 0.2, 'pt')").await;
+    let sent = v.push().await;
+    u.take(&sent).await;
+    run(&mut u.conn, &records_under_fifteen()).await;
+    assert_eq!(
+        lines(&mut u.conn, "SELECT key FROM fongo_ids").await,
+        ["[0.3]"]
+    );
+    u.replica.install(&mut u.conn).await.unwrap();
+    run(&mut u.conn, "INSERT INTO p VALUES (0.3, 'three')").await;
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["three", "pt"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// Another program, linking a SQLite writing fifteen digits, writes the tables between two
+/// collects, and its triggers mark the rows under those digits: two rows they write alike under
+/// one mark, and a removed row under a text that names none. The next collect, whole or in steps,
+/// sends every write.
+#[tokio::test]
+#[ignore = "the collect takes the marks as they read: one row of the pair, and no removal"]
+async fn writes_another_program_marked_under_fifteen_digits_are_collected_as_written() {
+    for steps in [false, true] {
+        let world = World::new(11);
+        let mut probe = world.connect(9).await;
+        if !alike(&mut probe).await {
+            return;
+        }
+        let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+        run(
+            &mut u.conn,
+            "INSERT INTO p VALUES (0.1 + 0.2, 'pt'), (0.3, 'three'), (1e15 / 3, 'a')",
+        )
+        .await;
+        settle(&mut u, &mut v).await;
+        run(
+            &mut u.conn,
+            "UPDATE p SET label = label || '~'; DELETE FROM p WHERE label = 'a~'",
+        )
+        .await;
+        run(&mut u.conn, &marks_under_fifteen()).await;
+        if steps {
+            while u.replica.collect_step(&mut u.conn, 1).await.unwrap().more {}
+        }
+        settle(&mut u, &mut v).await;
+        assert_eq!(u.rows().await, v.rows().await, "steps {steps}");
+        assert_eq!(v.labels().await, ["three~", "pt~"], "steps {steps}");
+        assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+    }
+}
+
+/// Marks a SQLite writing fifteen digits left for rows keyed by reals so small that a unit of
+/// their fifteenth digit is below the smallest normal real, and beside them, stand for their rows
+/// at the next install.
+#[tokio::test]
+#[ignore = "the span of a real below 1e-294 is empty: its mark stands for no row"]
+async fn marks_under_fifteen_digits_of_the_smallest_reals_stand_for_their_rows() {
+    let world = World::new(12);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (2.7733463786329744e-303, 'tiny'), (0.1 + 0.2, 'pt'),
+             (4.2167187048205253e-283, 'small'), (5e-324 * 7, 'sub')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(&mut u.conn, "UPDATE p SET label = label || '~'").await;
+    run(&mut u.conn, &marks_under_fifteen()).await;
+    u.replica.install(&mut u.conn).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["sub~", "tiny~", "small~", "pt~"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// A SQLite writing fifteen digits with no wider float to round them by may write the fifteenth
+/// one unit off: 7.55339899418917e+204 for the real 7.553398994189165e+204, whose fifteen digits
+/// end in 6. Its mark stands for its row at the next install.
+#[tokio::test]
+#[ignore = "the real lies past half a unit of the text's fifteenth digit"]
+async fn a_mark_whose_fifteenth_digit_is_one_unit_off_stands_for_its_row() {
+    let world = World::new(13);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (7.553398994189165e+204, 'big'), (0.1 + 0.2, 'pt')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(&mut u.conn, "UPDATE p SET label = label || '~'").await;
+    run(&mut u.conn, &marks_under_fifteen()).await;
+    run(
+        &mut u.conn,
+        "UPDATE fongo_dirty SET key = '[7.55339899418917e+204]'
+             WHERE key = '[7.55339899418916e+204]'",
+    )
+    .await;
+    u.replica.install(&mut u.conn).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["pt~", "big~"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// Of the rows a record's text may stand for, the record goes to the row its gid derives from
+/// before the row the text names exactly: a build under fifteen digits one unit off held the row
+/// 7.553398994189165e+204 at the text of 7.55339899418917e+204, with the image of that row,
+/// collected into it.
+#[tokio::test]
+#[ignore = "the row the gid derives from lies past half a unit of the text's fifteenth digit"]
+async fn a_record_one_unit_off_goes_to_the_row_its_gid_derives_from_before_the_row_its_text_names()
+{
+    let world = World::new(14);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (7.553398994189165e+204, 'big'), (7.55339899418917e+204, 'exact')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(
+        &mut u.conn,
+        "UPDATE fongo_ids SET image = (SELECT image FROM fongo_ids WHERE key = (SELECT json_array(x) FROM p WHERE label = 'exact'))
+             WHERE key = (SELECT json_array(x) FROM p WHERE label = 'big');
+         DELETE FROM fongo_ids WHERE key = (SELECT json_array(x) FROM p WHERE label = 'exact');
+         UPDATE fongo_ids SET key = '[7.55339899418917e+204]'
+             WHERE key = (SELECT json_array(x) FROM p WHERE label = 'big');
+         DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'",
+    )
+    .await;
+    u.replica.install(&mut u.conn).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(u.labels().await, ["big", "exact"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
 /// Reals that fifteen digits write alike, and reals beside them, as keys.
 const NEAR: &[&str] = &[
     "0.3",
@@ -462,26 +688,35 @@ fn draw(state: &mut u64, below: usize) -> usize {
     ((z ^ (z >> 31)) % below as u64) as usize
 }
 
-/// What a device would hold had an earlier build run it under a SQLite writing fifteen digits:
-/// its marks under the text that SQLite writes, two at one text made one as its triggers make
-/// them (a removal kept, the later time); and each record under that text where no other record
-/// would share it, as if the record had been made then.
-fn under_fifteen() -> String {
-    let fifteen =
-        |key: &str| format!("'[' || printf('%!.15g', json_extract({key}, '$[0]')) || ']'");
-    let mut sql = format!(
+/// The text a SQLite writing fifteen digits writes for a key of `p` that the SQL `key` holds.
+fn fifteen(key: &str) -> String {
+    format!("'[' || printf('%!.15g', json_extract({key}, '$[0]')) || ']'")
+}
+
+/// What the marks of a device would be had a SQLite writing fifteen digits run its triggers: under
+/// the text that SQLite writes, two at one text made one as its triggers make them (a removal
+/// kept, the later time).
+fn marks_under_fifteen() -> String {
+    format!(
         "DROP TABLE IF EXISTS temp.marks;
          CREATE TEMP TABLE marks AS SELECT collection, {} AS key, max(at) AS at,
              max(seq) AS seq, max(gone) AS gone
          FROM fongo_dirty WHERE collection = 'p' GROUP BY 2;
          DELETE FROM fongo_dirty WHERE collection = 'p';
          INSERT INTO fongo_dirty (collection, key, at, seq, gone)
-             SELECT collection, key, at, seq, gone FROM temp.marks;
-         DROP TABLE IF EXISTS temp.alone;
+             SELECT collection, key, at, seq, gone FROM temp.marks;",
+        fifteen("key")
+    )
+}
+
+/// What the records of a device would be had an earlier build made them under a SQLite writing
+/// fifteen digits: each under that text where no other record would share it.
+fn records_under_fifteen() -> String {
+    let mut sql = format!(
+        "DROP TABLE IF EXISTS temp.alone;
          CREATE TEMP TABLE alone AS SELECT key, {} AS written FROM fongo_ids
              WHERE collection = 'p' GROUP BY 2 HAVING count(*) = 1;",
-        fifteen("key"),
-        fifteen("key"),
+        fifteen("key")
     );
     for table in ["fongo_ids", "fongo_pins", "fongo_bases"] {
         sql.push_str(&format!(
@@ -489,8 +724,17 @@ fn under_fifteen() -> String {
              WHERE collection = 'p' AND key IN (SELECT key FROM temp.alone);"
         ));
     }
-    sql.push_str("DELETE FROM fongo_meta WHERE key = 'keys_rekeyed';");
     sql
+}
+
+/// What a device would hold had an earlier build run it under a SQLite writing fifteen digits:
+/// its marks and records as [`marks_under_fifteen`] and [`records_under_fifteen`] make them.
+fn under_fifteen() -> String {
+    format!(
+        "{}{}DELETE FROM fongo_meta WHERE key = 'keys_rekeyed';",
+        marks_under_fifteen(),
+        records_under_fifteen()
+    )
 }
 
 /// Three devices write rows keyed by reals fifteen digits write alike, edit, remove and move them,
