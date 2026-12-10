@@ -1109,14 +1109,12 @@ async fn a_place_keyed_by_a_book_and_a_real_moves_with_its_edit() {
 }
 
 #[tokio::test]
-#[ignore = "the record's gid is never found derived from a row's key, as references are compared as local ids"]
 async fn a_place_beside_which_a_place_of_its_text_was_made_and_removed_is_kept() {
     let write = "INSERT INTO h VALUES (1, 0.3, 'three'); DELETE FROM h WHERE label = 'three'";
     a_place_keyed_by_a_book_and_a_real(37, write, "pt").await;
 }
 
 #[tokio::test]
-#[ignore = "the record's gid is never found derived from a row's key, as references are compared as local ids"]
 async fn a_place_removed_and_made_again_is_kept() {
     let write = "DELETE FROM h WHERE label = 'pt'; INSERT INTO h VALUES (1, 0.1 + 0.2, 'pt-again')";
     a_place_keyed_by_a_book_and_a_real(38, write, "pt-again").await;
@@ -1127,7 +1125,6 @@ async fn a_place_removed_and_made_again_is_kept() {
 /// After the upgrade both places stand on that device and another, and edits of each reach the
 /// other.
 #[tokio::test]
-#[ignore = "the record's gid is never found derived from a row's key, as references are compared as local ids"]
 async fn two_places_an_earlier_build_took_in_under_one_record_both_stand() {
     let world = World::new(39);
     let mut probe = world.connect(9).await;

@@ -10,13 +10,14 @@
 
 use std::collections::BTreeSet;
 
-use fongo_sync_core::{Gid, Value};
+use fongo_sync_core::Value;
 
 use crate::db::{Db, as_gid, as_int, as_text, main_table, quoted};
 use crate::error::Result;
 use crate::image;
 use crate::key_text;
-use crate::registry::{Collection, Key, Registry};
+use crate::registry::{Collection, Key};
+use crate::replica::Replica;
 use crate::replica::{meta_get, meta_set};
 use crate::store::WRITTEN;
 use crate::tables::{REMOVED, mark, may_hold_real, now, where_key};
@@ -52,14 +53,15 @@ pub(crate) fn upgraded(db: &Db) -> Result<()> {
 }
 
 /// Under a SQLite that writes reals as the kernel does, at every install and resume and at every
-/// step of a collect or an apply, for each collection of `registry`: once after the kernel's
+/// step of a collect or an apply, for each collection of `replica`'s registry: once after the kernel's
 /// tables were upgraded from an earlier layout ([`upgraded`]), moves the keys a build of that
 /// layout kept ([`moved`]); else marks under the kernel's text each row a mark made since the last
 /// reading may stand for. Another program, linking a SQLite that writes reals otherwise, may have
 /// written the tables meanwhile, and its triggers marked rows under that SQLite's text. A
 /// collection the registry leaves out keeps its keys to be moved by the first call whose registry
 /// holds it.
-pub(crate) fn remark(db: &Db, registry: &Registry) -> Result<()> {
+pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<()> {
+    let registry = &replica.registry;
     if !key_text::alike(db)? {
         return Ok(());
     }
@@ -83,7 +85,7 @@ pub(crate) fn remark(db: &Db, registry: &Registry) -> Result<()> {
     let since = if written < read { i64::MIN } else { read };
     for c in registry.collections() {
         if unmoved.contains(&c.name) {
-            moved(db, c)?;
+            moved(db, replica, c)?;
             db.exec(
                 "DELETE FROM fongo_meta WHERE key = ?1",
                 &[Value::Text(format!("{UNMOVED}{}", c.name))],
@@ -102,14 +104,14 @@ pub(crate) fn remark(db: &Db, registry: &Registry) -> Result<()> {
 /// gone unmarked; and marks each adopted row keyed by a real that nothing stands for. A build of
 /// an earlier layout may have kept the store under such a SQLite; none keeps it after, as each
 /// refuses every call on this layout.
-fn moved(db: &Db, c: &Collection) -> Result<()> {
+fn moved(db: &Db, replica: &Replica, c: &Collection) -> Result<()> {
     let Key::Natural { fields } = &c.key else {
         return Ok(());
     };
     if !may_hold_real(db, c)? {
         return Ok(());
     }
-    records(db, c, fields)?;
+    records(db, replica, c, fields)?;
     found(db, c, fields)?;
     marks(db, c, i64::MIN)?;
     lost(db, c, fields)?;
@@ -141,15 +143,16 @@ fn read_through(db: &Db) -> Result<()> {
 }
 
 /// Each record held under other text than the kernel's for the row it stands for moves to that
-/// row: of the rows the text may stand for, the row whose key values its gid derives from, else
-/// the row holding its image's values. A build under fifteen digits may have collected another row
-/// of the text into the image, so the gid decides before the image does. A record standing for
+/// row: of the rows the text may stand for, the row whose key values its gid derives from as a
+/// collect derives it ([`Replica::key_gid`]), else the row holding its image's values. A build
+/// under fifteen digits may have collected another row of the text into the image, so the gid
+/// decides before the image does. A record standing for
 /// neither stays, its row gone, to be sent as removed: another row its text may stand for may be
 /// one whose own record has not moved yet. Where its text names a row exactly, it first moves to
 /// a text naming none ([`vacant`]): removing it at its text would remove that row. A record whose
 /// text is marked as a row's removal goes by its gid alone: that build may have recorded one row's
 /// gid over another's image, and the removal be its own row's.
-fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
+fn records(db: &Db, replica: &Replica, c: &Collection, fields: &[String]) -> Result<()> {
     let held = db.query(
         &format!(
             "SELECT key, image, gid FROM fongo_ids WHERE collection = ?1 AND {}",
@@ -180,14 +183,18 @@ fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
             continue;
         };
         let gid = as_gid(&row[2])?;
-        if own == text && Gid::derive(&c.name, &values) == gid {
+        if own == text && replica.key_gid(db, c, fields, &values)? == gid {
             continue;
         }
-        let to = match near(db, c, &parts)?
-            .iter()
-            .find(|v| Gid::derive(&c.name, v) == gid)
-        {
-            Some(v) => key_text::write(v),
+        let mut derived = None;
+        for v in near(db, c, &parts)? {
+            if replica.key_gid(db, c, fields, &v)? == gid {
+                derived = Some(v);
+                break;
+            }
+        }
+        let to = match derived {
+            Some(v) => key_text::write(&v),
             None if !removed_at(db, c, &text)? && exists(db, c, &values)? => Some(own),
             None if exists(db, c, &parts)? => vacant(db, c, &values, &row[2])?,
             None => None,

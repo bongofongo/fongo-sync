@@ -149,28 +149,29 @@ alike under one record; and that build may have taken the mark of one row for th
 another, so that a new row or a removal went unsent. After this build upgrades the kernel's tables
 of an earlier layout, the first install, resume, collect or apply under a SQLite writing reals as
 3.54.1 does whose registry holds a collection moves each of its records to the row it stands for:
-the row whose key values its gid derives from, else the row holding the values of the record's
-image (that build may have collected another row into it), unless that build marked a removal at
-the record's text, which may be the removal of the row the gid stands for; a record standing for
-neither has lost its row. A text stands for the rows within a unit of its fifteenth digit. It
-sends, as made then, the removal of each record keyed by a real whose row is gone and whose key no
-mark names; and a row keyed by a real that no record, mark or found row then stands for is
-collected as a new row, dated as an install dates the rows it adopts, so what was written to it
-elsewhere wins over it. Such rows are collected together, in one step even through `install_step`:
-an upgrade over many of them holds SQLite's write lock for about 0.25 ms a row. That call, and
-every collect and apply for the marks made since the last, marks each row that a mark of fifteen
-digits or fewer may stand for, and sends a removal or move such a mark records for each record it
-may stand for whose row is gone: another program linking such a SQLite may write the tables
-between two collects. No row is removed but one the application removed, and no edit goes to
-another row. That call reads every record and found row keyed by a real, and every row, of a
-collection whose key may hold a real: one with a key column not of text affinity in a table that
-is not strict, or declared `REAL` or `ANY` in a strict one; no other call reads any of it. An
-earlier build refuses a database this build has installed, so none keeps it under fifteen digits
-after. What such a build did before stands: an edit it made to a row and sent as another row's,
-which the upgrade then sets back, is lost, and the row it was made on is collected as an install
-dates the rows it adopts. A row such a build took in from another device under the record of a row
-it writes alike, and that the application removed here before the upgrade, stays on the other
-devices, as this device holds no record of it as a row of its own.
+the row whose key values its gid derives from (a reference among them read as the gid of the row
+it names, as a collect reads it), else the row holding the values of the record's image (that
+build may have collected another row into it), unless that build marked a removal at the record's
+text, which may be the removal of the row the gid stands for; a record standing for neither has
+lost its row. A text stands for the rows within a unit of its fifteenth digit. It sends, as made
+then, the removal of each record keyed by a real whose row is gone and whose key no mark names;
+and a row keyed by a real that no record, mark or found row then stands for is collected as a new
+row, dated as an install dates the rows it adopts, so what was written to it elsewhere wins over
+it. Such rows are collected together, in one step even through `install_step`: an upgrade over
+many of them holds SQLite's write lock for about 0.25 ms a row. That call, and every collect and
+apply for the marks made since the last, marks each row that a mark of fifteen digits or fewer may
+stand for, and sends a removal or move such a mark records for each record it may stand for whose
+row is gone: another program linking such a SQLite may write the tables between two collects. No
+row is removed but one the application removed, and no edit goes to another row. That call reads
+every record and found row keyed by a real, and every row, of a collection whose key may hold a
+real: one with a key column not of text affinity in a table that is not strict, or declared `REAL`
+or `ANY` in a strict one; no other call reads any of it. An earlier build refuses a database this
+build has installed, so none keeps it under fifteen digits after. What such a build did before
+stands: an edit it made to a row and sent as another row's, which the upgrade then sets back, is
+lost, and the row it was made on is collected as an install dates the rows it adopts. A row such a
+build took in from another device under the record of a row it writes alike, and that the
+application removed here before the upgrade, stays on the other devices, as this device holds no
+record of it as a row of its own.
 
 A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last

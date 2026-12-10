@@ -1037,6 +1037,25 @@ impl Replica {
         Ok(out)
     }
 
+    /// The gid a collect derives for a row of natural collection `c` at key `values`, of `fields`,
+    /// where the rows its references name are collected already: references in gid terms, through
+    /// the mapping as it is.
+    pub(crate) fn key_gid(
+        &self,
+        db: &Db,
+        c: &crate::registry::Collection,
+        fields: &[String],
+        values: &[Value],
+    ) -> Result<Gid> {
+        let key: Row = fields.iter().cloned().zip(values.iter().cloned()).collect();
+        let key = self.image_gids(db, c, &key)?;
+        let values: Vec<Value> = fields
+            .iter()
+            .map(|f| key.get(f).cloned().unwrap_or(Value::Null))
+            .collect();
+        Ok(Gid::derive(&c.name, &values))
+    }
+
     /// A row in gid terms, through the mapping as it will be.
     fn row_gids(
         &self,

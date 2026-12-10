@@ -1286,7 +1286,7 @@ impl Replica {
         mut set: BTreeSet<(String, Gid)>,
         take: Option<usize>,
     ) -> Result<bool> {
-        rekey::remark(cx.db, &self.registry)?;
+        rekey::remark(cx.db, self)?;
         cx.collected += self.adopt_as_recorded(cx)?;
         if adopt::recorded(cx.db)? {
             // Found rows are adopted before anything written since: a step adopts the next
@@ -1616,7 +1616,7 @@ impl Replica {
             &[],
         )?;
         tables::columns(db, &self.registry)?;
-        rekey::remark(db, &self.registry)?;
+        rekey::remark(db, self)?;
         self.fill_pins(db, true)?;
         drop_kernel(db, "trigger")?;
         for c in self.registry.collections() {
