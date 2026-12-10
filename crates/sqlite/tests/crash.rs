@@ -269,6 +269,13 @@ enum Steps {
     /// An install over [`setting`] of a registry that declares a field and a collection the
     /// tables gained since, which collects whole.
     Upgrade,
+    /// An application's open after migrating its tables: capture suspended under the old
+    /// registry, a column and a table added and rows written meanwhile, then a resume that takes
+    /// what changed as the replica's baseline, under a registry that declares the new field and
+    /// collection.
+    UpgradeBaseline,
+    /// The same open, resumed sending what changed.
+    UpgradeSend,
     /// A suspend while a first install in steps has records waiting, which it adopts first.
     Suspend,
     /// A suspend after a table was renamed away and written, whose marks it sets aside.
@@ -294,6 +301,20 @@ async fn begin(op: Steps) -> (SqliteConnection, Replica) {
                 "UPDATE books SET pages = 800 WHERE title = 'Middlemarch'",
                 "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
                 "INSERT INTO shelves (name) VALUES ('novels'), ('essays')",
+            ] {
+                run(&mut conn, sql).await;
+            }
+            (conn, Replica::new(upgraded()))
+        }
+        Steps::UpgradeBaseline | Steps::UpgradeSend => {
+            let (mut conn, _) = found(&world, true).await;
+            for sql in [
+                "ALTER TABLE books ADD COLUMN pages INTEGER",
+                "UPDATE books SET pages = 800 WHERE title = 'Middlemarch'",
+                "UPDATE books SET title = 'Felix Holt, the Radical' WHERE id = 3",
+                "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+                "INSERT INTO shelves (name) VALUES ('novels'), ('essays')",
+                "DELETE FROM tags WHERE tag = 'classic' AND book_id = 3",
             ] {
                 run(&mut conn, sql).await;
             }
@@ -336,14 +357,14 @@ async fn away(world: &World) -> (SqliteConnection, Replica) {
 async fn call(op: Steps, i: usize, replica: &Replica, conn: &mut SqliteConnection) -> Option<bool> {
     let done = match (op, i) {
         (Steps::Install | Steps::First | Steps::Upgrade, 0) => replica.install_step(conn, 1).await,
-        (Steps::ResumeBaseline, _) => {
+        (Steps::ResumeBaseline | Steps::UpgradeBaseline, _) => {
             return replica
                 .resume(conn, fongo_sync_sqlite::Resume::Baseline)
                 .await
                 .ok()
                 .map(|()| false);
         }
-        (Steps::Resume, _) => {
+        (Steps::Resume | Steps::UpgradeSend, _) => {
             return replica
                 .resume(conn, fongo_sync_sqlite::Resume::Send)
                 .await
@@ -487,6 +508,8 @@ async fn every_statement_of_every_step(op: Steps) -> u64 {
                 op,
                 Steps::Resume
                     | Steps::ResumeBaseline
+                    | Steps::UpgradeBaseline
+                    | Steps::UpgradeSend
                     | Steps::Upgrade
                     | Steps::First
                     | Steps::Suspend
@@ -522,6 +545,12 @@ async fn a_resume_taking_a_baseline_stopped_at_any_statement_changes_nothing_and
 #[tokio::test]
 async fn a_step_of_installing_a_changed_registry_stopped_at_any_statement_changes_nothing() {
     every_statement_of_every_step(Steps::Upgrade).await;
+}
+
+#[tokio::test]
+async fn an_open_after_migrations_resumed_under_a_changed_registry_stopped_at_any_statement() {
+    every_statement_of_every_step(Steps::UpgradeBaseline).await;
+    every_statement_of_every_step(Steps::UpgradeSend).await;
 }
 
 #[tokio::test]
