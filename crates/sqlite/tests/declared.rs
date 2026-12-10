@@ -7,6 +7,7 @@ mod support;
 
 use fongo_sync_sqlite::core::{ALIAS, Change, Strategy, Value};
 use fongo_sync_sqlite::{Collection, Error, Refusal, Registry, Touched};
+use support::Counted;
 use support::peer::{Peer, later, make, same_everywhere, settle};
 
 const SCHEMA: &[&str] = &[
@@ -664,7 +665,11 @@ async fn a_collect_in_steps_left_half_done_is_finished_first() {
     peer.writes
         .before(&mut peer.conn, &replica, &peer.taken)
         .await;
-    let step = replica.collect_step(&mut peer.conn, 1).await.unwrap();
+    let step = replica
+        .collect_step(&mut peer.conn, 1)
+        .await
+        .counted()
+        .unwrap();
     assert!(step.more);
     peer.writes.touched(&step.touched);
     peer.writes.after_step(&mut peer.conn, &replica).await;

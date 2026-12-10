@@ -66,6 +66,7 @@ use drawn::spec::{self, Mistake, Profile, Spec, Stage};
 use drawn::tally::Tally;
 use fongo_sync_sqlite::{Error, Replica};
 use proptest::prelude::*;
+use support::Counted;
 use support::world::World;
 
 #[test]
@@ -858,7 +859,12 @@ async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
     peer.run("DELETE FROM t WHERE id = 3").await;
     peer.run("INSERT INTO t (id, r) VALUES (3, NULL)").await;
     loop {
-        let step = peer.replica.collect_step(&mut peer.conn, 1).await.unwrap();
+        let step = peer
+            .replica
+            .collect_step(&mut peer.conn, 1)
+            .await
+            .counted()
+            .unwrap();
         let rows = peer
             .lines("SELECT id || ':' || ifnull(r, 'null') FROM t ORDER BY id")
             .await;

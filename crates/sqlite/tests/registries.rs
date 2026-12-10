@@ -11,6 +11,7 @@ mod support;
 use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume};
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::peer::{Peer, later};
 
 const SCHEMA: &[&str] = &[
@@ -240,7 +241,7 @@ async fn every_operation_refuses_a_registry_lacking_a_known_field_and_changes_no
     newer_registry(older.suspend_reported(c).await);
     newer_registry(older.collect(c).await);
     newer_registry(older.collect_reported(c).await);
-    newer_registry(older.collect_step(c, 1).await);
+    newer_registry(older.collect_step(c, 1).await.counted());
     newer_registry(older.uncollected_rows(c, 10).await);
     newer_registry(older.apply(c, &[]).await);
     newer_registry(older.resend(c).await);

@@ -5,6 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::Counted;
 use fongo_sync_sqlite::core::{Change, Gid};
 use fongo_sync_sqlite::{Applied, Declared, Registry, Replica, Resume};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -120,6 +121,7 @@ impl Peer {
             .await;
         let replica = self.replica.clone();
         let mut step = replica.install_step(&mut self.conn, rows).await.unwrap();
+        let (most, mut steps) = (super::most_steps(&mut self.conn).await, 0);
         self.writes.touched(&step.touched);
         if step.more {
             self.writes
@@ -136,7 +138,16 @@ impl Peer {
             self.writes
                 .before(&mut self.conn, &self.replica, &seen)
                 .await;
-            step = replica.collect_step(&mut self.conn, rows).await.unwrap();
+            step = replica
+                .collect_step(&mut self.conn, rows)
+                .await
+                .counted()
+                .unwrap();
+            steps += 1;
+            assert!(
+                steps <= most,
+                "steps of {rows} rows do not end: {steps} steps"
+            );
             self.writes.touched(&step.touched);
             if step.more {
                 self.writes.after_step(&mut self.conn, &self.replica).await;
@@ -213,6 +224,43 @@ impl Peer {
             .await;
         self.replica.collect(&mut self.conn).await.unwrap();
         self.writes.after(&mut self.conn, &self.replica).await;
+        self.send(log).await
+    }
+
+    /// [`Peer::push`] with a collect in steps of `rows`, checked midway after each, which must
+    /// end within [`super::most_steps`].
+    pub async fn push_in_steps(&mut self, log: &mut Vec<Change>, rows: usize) -> Vec<Change> {
+        let most = super::most_steps(&mut self.conn).await;
+        let replica = self.replica.clone();
+        let mut steps = 0;
+        loop {
+            let seen = super::seen(&mut self.conn, &self.replica, &self.taken).await;
+            self.writes
+                .before(&mut self.conn, &self.replica, &seen)
+                .await;
+            let step = replica
+                .collect_step(&mut self.conn, rows)
+                .await
+                .counted()
+                .unwrap();
+            steps += 1;
+            self.writes.touched(&step.touched);
+            if !step.more {
+                self.writes.after(&mut self.conn, &self.replica).await;
+                break;
+            }
+            assert!(
+                steps < most,
+                "steps of {rows} rows do not end: {steps} steps"
+            );
+            self.writes.after_step(&mut self.conn, &self.replica).await;
+            self.midway().await;
+        }
+        self.send(log).await
+    }
+
+    /// Sends what the outbox holds to `log`, checking that it holds every write collected.
+    async fn send(&mut self, log: &mut Vec<Change>) -> Vec<Change> {
         let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
         let unwritten = self
             .writes

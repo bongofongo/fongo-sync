@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use fongo_sync_sqlite::core::Change;
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -277,6 +278,7 @@ impl Peer {
                     .replica
                     .collect_step(&mut self.conn, rows)
                     .await
+                    .counted()
                     .unwrap();
                 self.writes.after(&mut self.conn, &self.replica).await;
                 let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();

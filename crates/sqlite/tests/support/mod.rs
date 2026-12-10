@@ -23,11 +23,12 @@ pub mod statements;
 pub mod world;
 pub mod writes;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use fongo_sync_sqlite::core::model::{self, Merge, Row, View};
 use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value, wins};
-use fongo_sync_sqlite::{Collection, Key, Kind, Made, Registry, Replica};
+use fongo_sync_sqlite::{Collected, Collection, Error, Key, Kind, Made, Registry, Replica};
 use sqlx::sqlite::LockedSqliteHandle;
 use sqlx::{Connection, SqliteConnection};
 
@@ -329,6 +330,77 @@ pub async fn read(conn: &mut SqliteConnection, replica: &Replica) -> Kernel {
         }
     }
     kernel
+}
+
+/// More steps in a row that each leave more to collect than any test takes: a stepped collect
+/// that takes this many does not end.
+pub const MOST_STEPS: usize = 100_000;
+
+thread_local! {
+    static STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts the steps of stepped collects on this thread that leave more, back to none at one that
+/// does not, and fails at [`MOST_STEPS`] in a row.
+pub trait Counted {
+    fn counted(self) -> Self;
+}
+
+impl Counted for Result<Collected, Error> {
+    fn counted(self) -> Self {
+        let more = self.as_ref().is_ok_and(|step| step.more);
+        let steps = STEPS.with(|n| {
+            n.set(if more { n.get() + 1 } else { 0 });
+            n.get()
+        });
+        assert!(
+            steps < MOST_STEPS,
+            "stepped collects do not end: {steps} steps in a row"
+        );
+        self
+    }
+}
+
+/// The most steps a stepped collect of what `conn` holds now may take, where nothing is written
+/// between them: each step that leaves more takes at least one marked or found row for good.
+pub async fn most_steps(conn: &mut SqliteConnection) -> usize {
+    let mut rows = 0;
+    for table in ["fongo_dirty", "fongo_found"] {
+        let there: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        )
+        .bind(table)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        if there == 1 {
+            let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            rows += usize::try_from(n).unwrap();
+        }
+    }
+    rows + 1
+}
+
+/// Collects in steps of `rows` until none is left, and asserts that the steps end within
+/// [`most_steps`]; how many it took.
+pub async fn collect_in_steps(
+    replica: &Replica,
+    conn: &mut SqliteConnection,
+    rows: usize,
+) -> usize {
+    let most = most_steps(conn).await;
+    let mut steps = 1;
+    while replica.collect_step(conn, rows).await.unwrap().more {
+        steps += 1;
+        assert!(
+            steps <= most,
+            "steps of {rows} rows do not end: {steps} steps"
+        );
+    }
+    steps
 }
 
 /// The changes a replica has taken in: `taken`, which the caller keeps as it applies and sends,

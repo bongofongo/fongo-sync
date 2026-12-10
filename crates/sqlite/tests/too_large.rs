@@ -6,6 +6,7 @@ mod support;
 use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collection, Error, FileRef, Refusal, Registry, Replica, TooLarge};
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::peer::{Peer, later, same_everywhere, settle};
 
 const SCHEMA: &[&str] = &[
@@ -280,7 +281,9 @@ async fn a_recorded_limit_holds_for_every_replica() {
                 let collected = app.collect_reported(c).await.unwrap();
                 assert_eq!(names(&collected.too_large), [("books", "[1]", "title")]);
             }
-            "collect_step" => while app.collect_step(c, 1).await.unwrap().more {},
+            "collect_step" => {
+                support::collect_in_steps(&app, c, 1).await;
+            }
             _ => {
                 let applied = app.apply(c, &[]).await.unwrap();
                 assert_eq!(names(&applied.too_large), [("books", "[1]", "title")]);
@@ -323,7 +326,7 @@ async fn a_first_install_over_long_rows() {
             let mut step = replica.install_step(c, 1).await.unwrap();
             held.extend(step.too_large);
             while step.more {
-                step = replica.collect_step(c, 1).await.unwrap();
+                step = replica.collect_step(c, 1).await.counted().unwrap();
                 held.extend(step.too_large);
             }
         } else {

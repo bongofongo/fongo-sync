@@ -14,6 +14,7 @@ use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume};
 use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
+use support::Counted;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -346,7 +347,11 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
         Call::Resume => replica.resume(conn, Resume::Send).await.map(none),
         Call::Uninstall => replica.uninstall(conn).await.map(none),
         Call::Collect => replica.collect(conn).await.map(|_| String::new()),
-        Call::CollectStep => replica.collect_step(conn, 1).await.map(|_| String::new()),
+        Call::CollectStep => replica
+            .collect_step(conn, 1)
+            .await
+            .counted()
+            .map(|_| String::new()),
         Call::UncollectedRows => replica
             .uncollected_rows(conn, 10)
             .await
@@ -733,7 +738,7 @@ const WRITERS: &[Writer] = &[
 async fn write(w: Writer, replica: &Replica, conn: &mut SqliteConnection) -> Result<(), Error> {
     match w {
         Writer::Collect => replica.collect(conn).await.map(drop),
-        Writer::CollectStep => replica.collect_step(conn, 100).await.map(drop),
+        Writer::CollectStep => replica.collect_step(conn, 100).await.counted().map(drop),
         Writer::Apply => replica.apply(conn, &[]).await.map(drop),
         Writer::Install => replica.install(conn).await,
         Writer::InstallStep => replica.install_step(conn, 100).await.map(drop),
@@ -1031,7 +1036,7 @@ async fn capture_never_laid_is_not_taken_for_lost() {
     );
     assert!(books.install_step(&mut c, 1).await.unwrap().more);
     assert!(!books.suspended(&mut c).await.unwrap());
-    while books.collect_step(&mut c, 1).await.unwrap().more {}
+    support::collect_in_steps(&books, &mut c, 1).await;
     books.install(&mut c).await.unwrap();
     let both = Replica::new(registry());
     assert!(!both.suspended(&mut c).await.unwrap());

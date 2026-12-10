@@ -45,6 +45,7 @@ use libsqlite3_sys as ffi;
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -864,7 +865,7 @@ impl<'s> Both<'s> {
                 peer.collect(conn).await.unwrap();
             }
             Some(rows) => loop {
-                let collected = peer.collect_step(conn, rows).await.unwrap();
+                let collected = peer.collect_step(conn, rows).await.counted().unwrap();
                 let mut seen = self.taken[i].clone();
                 seen.extend(peer.outbox(conn, 1_000_000).await.unwrap().changes);
                 support::midway(conn, peer, &seen)

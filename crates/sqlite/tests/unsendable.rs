@@ -8,6 +8,7 @@ mod support;
 use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collected, Collection, Error, Refusal, Registry, Replica, Resume, Unsent};
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::peer::Peer;
 use support::world::World;
 
@@ -103,7 +104,14 @@ impl Devices {
             }
             How::Steps => {
                 let mut steps = 0;
-                while self.replica.collect_step(conn, 1).await.unwrap().more {
+                while self
+                    .replica
+                    .collect_step(conn, 1)
+                    .await
+                    .counted()
+                    .unwrap()
+                    .more
+                {
                     steps += 1;
                     assert!(steps < 1000, "the steps do not end");
                 }
@@ -574,7 +582,13 @@ async fn steps_go_past_a_held_row_whose_key_finds_its_twin() {
             let marked = d.marks(0).await;
             let (replica, conn) = (d.replica.clone(), &mut d.conns[0]);
             let mut steps = 0;
-            while replica.collect_step(conn, rows).await.unwrap().more {
+            while replica
+                .collect_step(conn, rows)
+                .await
+                .counted()
+                .unwrap()
+                .more
+            {
                 steps += 1;
                 assert!(steps <= marked, "{case}: the steps do not end");
             }
@@ -746,7 +760,7 @@ async fn every_collect_reports_the_rows_it_holds() {
         for _ in 0..2 {
             let collected: Collected = replica.collect_reported(conn).await.unwrap();
             assert_eq!(listed(&collected.unsendable), held);
-            let stepped = replica.collect_step(conn, 1).await.unwrap();
+            let stepped = replica.collect_step(conn, 1).await.counted().unwrap();
             assert_eq!(listed(&stepped.unsendable), held);
             assert!(!stepped.more);
             let applied = replica.apply(conn, &[]).await.unwrap();

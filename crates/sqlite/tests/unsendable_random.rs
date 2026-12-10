@@ -203,14 +203,22 @@ async fn held_texts(p: &mut Peer) -> Vec<String> {
 
 /// Collects and sends what `p` has. Nothing sent is a value that cannot be sent, and the collect
 /// reports the rows that cannot be, each once.
-async fn push(p: &mut Peer, me: usize, hub: &mut Vec<Change>, log: &mut Log) {
+async fn push(p: &mut Peer, me: usize, hub: &mut Vec<Change>, log: &mut Log, steps: bool) {
     let expected = unsendable(p).await;
     // The check that everything written was sent does not know of rows held.
     p.checking = expected.is_empty();
-    let sent = p.push(hub).await;
+    let sent = if steps {
+        p.push_in_steps(hub, 1).await
+    } else {
+        p.push(hub).await
+    };
     p.checking = true;
     p.midway().await;
-    log.0.push(format!("r{me} sent {}", sent.len()));
+    log.0.push(format!(
+        "r{me} sent {}{}",
+        sent.len(),
+        if steps { " in steps of 1" } else { "" }
+    ));
     for change in &sent {
         match &change.value {
             Value::Text(text) => assert!(!text.contains('\u{fffd}'), "sent altered: {change:?}"),
@@ -249,7 +257,8 @@ async fn case(seed: u64, ops: usize) {
     let mut seq = 0u64;
     for _ in 0..ops {
         let me = rng.below(3) as usize;
-        push(&mut peers[me], me, &mut hub, &mut log).await;
+        let steps = rng.below(2) == 0;
+        push(&mut peers[me], me, &mut hub, &mut log, steps).await;
         let ids = peers[me].lines("SELECT CAST(id AS TEXT) FROM t").await;
         let pick = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize].clone();
         let key = |rng: &mut Rng| KEYS[rng.below(KEYS.len() as u64) as usize];

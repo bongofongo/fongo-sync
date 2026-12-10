@@ -7,6 +7,7 @@ mod support;
 use fongo_sync_sqlite::core::Change;
 use fongo_sync_sqlite::{Collection, Registry, Replica};
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::statements::Statements;
 use support::world::World;
 
@@ -321,7 +322,7 @@ async fn call(op: Steps, i: usize, replica: &Replica, conn: &mut SqliteConnectio
                 .ok()
                 .map(|()| false);
         }
-        _ => replica.collect_step(conn, 1).await,
+        _ => replica.collect_step(conn, 1).await.counted(),
     };
     done.ok().map(|collected| collected.more)
 }
@@ -585,13 +586,13 @@ async fn no_transaction_left(conn: &mut SqliteConnection) -> Result<(), String> 
 async fn a_step_stopped_at_any_statement_leaves_no_transaction_open() {
     let (mut conn, replica) = begin(Steps::Collect).await;
     let statements = Statements::watch(&mut conn).await;
-    replica.collect_step(&mut conn, 1).await.unwrap();
+    replica.collect_step(&mut conn, 1).await.counted().unwrap();
     let count = statements.count();
     for n in 1..=count {
         let (mut conn, replica) = begin(Steps::Collect).await;
         let statements = Statements::watch(&mut conn).await;
         statements.stop_at(n);
-        let step = replica.collect_step(&mut conn, 1).await;
+        let step = replica.collect_step(&mut conn, 1).await.counted();
         statements.stop_at(0);
         no_transaction_left(&mut conn)
             .await
@@ -600,7 +601,7 @@ async fn a_step_stopped_at_any_statement_leaves_no_transaction_open() {
         let statements = Statements::watch(&mut conn).await;
         sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
         statements.stop_at(n + 1);
-        let step = replica.collect_step(&mut conn, 1).await;
+        let step = replica.collect_step(&mut conn, 1).await.counted();
         statements.stop_at(0);
         for savepoint in ["fongo", "fongo_step"] {
             assert!(
@@ -647,7 +648,7 @@ async fn a_step_kept_from_the_lock_leaves_the_connection_sound() {
         let before = replica.uncollected_rows(&mut a, usize::MAX).await.unwrap();
         let mut other = options.connect().await.unwrap();
         run(&mut other, "BEGIN IMMEDIATE").await;
-        assert!(replica.collect_step(&mut a, 100).await.is_err());
+        assert!(replica.collect_step(&mut a, 100).await.counted().is_err());
         no_transaction_left(&mut a).await.unwrap();
         run(&mut other, "ROLLBACK").await;
         assert_eq!(
@@ -656,7 +657,7 @@ async fn a_step_kept_from_the_lock_leaves_the_connection_sound() {
         );
         run(&mut other, "BEGIN").await;
         run(&mut other, "SELECT count(*) FROM books").await;
-        let step = replica.collect_step(&mut a, 100).await;
+        let step = replica.collect_step(&mut a, 100).await.counted();
         no_transaction_left(&mut a).await.unwrap();
         run(&mut other, "COMMIT").await;
         if step.is_err() {
@@ -665,7 +666,7 @@ async fn a_step_kept_from_the_lock_leaves_the_connection_sound() {
                 before
             );
         }
-        while replica.collect_step(&mut a, 100).await.unwrap().more {}
+        support::collect_in_steps(&replica, &mut a, 100).await;
         assert_eq!(
             replica.uncollected_rows(&mut a, usize::MAX).await.unwrap(),
             0
