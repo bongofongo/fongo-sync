@@ -469,7 +469,8 @@ async fn moved_to_endless(note: &str) {
 }
 
 /// Two keys that are not UTF-8 and read alike with a replacement character for each such byte
-/// are two rows held, and a row whose key is that reading itself is held by neither.
+/// are two rows held, and a row whose key is that reading itself is held by neither: it is sent,
+/// and a change to it from elsewhere is applied.
 #[tokio::test]
 async fn a_key_that_reads_as_a_held_key_reads_is_not_taken_for_it() {
     let mut d = Devices::new(91, How::Collect, &[], false).await;
@@ -492,20 +493,20 @@ async fn a_key_that_reads_as_a_held_key_reads_is_not_taken_for_it() {
             .iter()
             .all(|u| u.key == "[\"\u{fffd}A\"]")
     );
-    let reading = "[\"\u{fffd}A\"]";
-    let declared = d
-        .replica
-        .declare_same(&mut d.conns[0], "tags", reading, "[\"q\"]")
-        .await;
-    assert!(
-        !matches!(declared, Err(Error::Refused(Refusal::Unsendable { .. }))),
-        "{declared:?}"
-    );
     let outbox = d.replica.outbox(&mut d.conns[0], u32::MAX).await.unwrap();
     d.hub.extend(outbox.changes);
     d.receive(1).await;
     let sent = "SELECT count(*) FROM tags WHERE tag = char(65533) || 'A' AND n = 3";
     assert_eq!(d.int(1, sent).await, 1);
+    d.run(1, "UPDATE tags SET note = 'theirs' WHERE n = 3")
+        .await;
+    d.send(1).await;
+    d.receive(0).await;
+    let notes = "SELECT hex(tag) || ' ' || n || ' ' || note FROM tags ORDER BY n";
+    assert_eq!(
+        d.lines(0, notes).await,
+        ["FF41 1 x", "FE41 2 y", "EFBFBD41 3 theirs", "71 4 w"]
+    );
 }
 
 /// A row whose key is the key recorded for a held row, and which that key finds, is not held
