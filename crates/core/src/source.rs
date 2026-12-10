@@ -351,7 +351,7 @@ impl Source for Store {
 }
 
 /// A source as it will be once `batch` is merged into `base`, without merging it.
-pub(crate) struct Overlay<'a, S> {
+pub struct Overlay<'a, S> {
     schema: &'a Schema,
     base: &'a S,
     batch: Store,
@@ -362,7 +362,7 @@ pub(crate) struct Overlay<'a, S> {
 }
 
 impl<'a, S: Source> Overlay<'a, S> {
-    pub(crate) fn new(schema: &'a Schema, base: &'a S, batch: &[Change]) -> Overlay<'a, S> {
+    pub fn new(schema: &'a Schema, base: &'a S, batch: &[Change]) -> Overlay<'a, S> {
         let mut store = Store::default();
         for change in batch {
             store.merge(schema, change);

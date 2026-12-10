@@ -19,9 +19,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fongo_sync_core::model::Row;
+use fongo_sync_core::model::{FieldKind, Row};
 use fongo_sync_core::plan::{self, FieldEdit, NewEntity};
-use fongo_sync_core::{Change, Gid, Hlc, Value};
+use fongo_sync_core::source::Overlay;
+use fongo_sync_core::{Change, DELETED, Gid, Hlc, Value};
 
 use crate::db::{Db, as_gid, as_int, as_text};
 use crate::error::Result;
@@ -485,6 +486,9 @@ impl Replica {
         let mut changes: Vec<Change> = Vec::new();
         let mut touched = BTreeSet::new();
         let mut done = Vec::new();
+        // The writes each went to the member of a group of several chosen before this step.
+        let mut written: Vec<(std::ops::Range<usize>, String, Gid)> = Vec::new();
+        let bases = cx.bases.len();
         for i in order {
             if items[i].waits {
                 continue;
@@ -550,6 +554,14 @@ impl Replica {
                     None => None,
                 };
                 let recorded = plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
+                if let Some(t) = &old
+                    && t.members.len() > 1
+                    && !found.contains(&FieldEdit::Created)
+                {
+                    let writer = t.live.first().copied().unwrap_or(t.canonical);
+                    let at = changes.len();
+                    written.push((at..at + recorded.len(), name.clone(), writer));
+                }
                 self.saw_collected(cx, &item.key, &recorded);
                 if let (Some(_), Some(t)) = (item.keeps, &old) {
                     let members = if t.live.is_empty() {
@@ -585,6 +597,7 @@ impl Replica {
         }
         db.check()?;
         drop(session);
+        self.write_to_the_living(cx, &facts, &mut changes, written, bases);
         self.wait_behind(cx, &items, &index);
 
         for i in done {
@@ -805,6 +818,63 @@ impl Replica {
             }
         }
         Ok(())
+    }
+
+    /// Moves each write of `written` that went to a member this step's own changes leave dead to
+    /// the smallest member they leave live, so that the group shows it: a deletion or a move the
+    /// step records, before or after the write, can kill the member chosen as things stood before
+    /// it. A write to an owner field goes to every member and stays.
+    fn write_to_the_living(
+        &self,
+        cx: &mut Ctx,
+        facts: &Facts<'_>,
+        changes: &mut [Change],
+        written: Vec<(std::ops::Range<usize>, String, Gid)>,
+        bases: usize,
+    ) {
+        let owner = |collection: &str, field: &str| {
+            self.schema.collection(collection).is_some_and(|c| {
+                c.fields
+                    .iter()
+                    .any(|f| f.name == field && matches!(f.kind, FieldKind::Owner(_)))
+            })
+        };
+        let kills = |ch: &Change| {
+            ch.field == DELETED && ch.value == Value::Int(1) || owner(&ch.collection, &ch.field)
+        };
+        if written.is_empty() || !changes.iter().any(kills) {
+            return;
+        }
+        let ev = self.evaluator();
+        let overlay = Overlay::new(&self.schema, facts, changes);
+        let mut after = ev.session(&overlay);
+        let mut moved = Vec::new();
+        for (range, collection, writer) in written {
+            let Ok(t) = after.target(&collection, writer) else {
+                continue;
+            };
+            let Some(&live) = t.live.first() else {
+                continue;
+            };
+            if t.live.contains(&writer) {
+                continue;
+            }
+            for k in range {
+                let ch = &changes[k];
+                if ch.gid == writer && ch.field != DELETED && !owner(&ch.collection, &ch.field) {
+                    moved.push((k, live));
+                }
+            }
+        }
+        drop(after);
+        for (k, live) in moved {
+            for base in cx.bases[bases..].iter_mut() {
+                if base.change == changes[k] {
+                    base.change.gid = live;
+                }
+            }
+            changes[k].gid = live;
+        }
     }
 
     /// Notes in `cx` each row left waiting because it names, itself or through other waiting

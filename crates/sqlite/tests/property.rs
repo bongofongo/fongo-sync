@@ -20,7 +20,8 @@ mod support;
 
 use std::collections::BTreeSet;
 
-use fongo_sync_sqlite::core::{Change, Gid, Hlc, Value, model};
+use fongo_sync_sqlite::core::model::FieldKind;
+use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value, model};
 use fongo_sync_sqlite::{
     COLLECT_ROWS, Collection, Error, LocalDefault, Made, Registry, Replica, Resume,
 };
@@ -210,6 +211,11 @@ struct Peer {
     files: support::files::Reported,
     /// The changes its purges sent, which must never show.
     purged: Vec<Change>,
+    /// The clocks of the bundles sent whose writers [`Peer::living`] has judged.
+    judged: BTreeSet<Hlc>,
+    /// What the replica held before the apply under way: the collect that begins it chose its
+    /// writers from that, before the changes it merges.
+    held_before: Option<Vec<Change>>,
 }
 
 impl Peer {
@@ -264,6 +270,8 @@ impl Peer {
             node: Gid([0; 16]),
             files: Default::default(),
             purged: Vec::new(),
+            judged: BTreeSet::new(),
+            held_before: None,
         };
         peer.install().await.unwrap();
         let node = peer.replica.inspect(&mut peer.conn).await.unwrap().node;
@@ -295,6 +303,8 @@ impl Peer {
             node: self.node,
             files: self.files.clone(),
             purged: self.purged.clone(),
+            judged: self.judged.clone(),
+            held_before: None,
         }
     }
 
@@ -361,6 +371,7 @@ impl Peer {
     async fn collected(&mut self) -> Result<(), String> {
         let seen = self.holding().await;
         support::midway(&mut self.conn, &self.replica, &seen).await?;
+        self.living().await?;
         self.files = self.files_now().await?;
         Ok(())
     }
@@ -475,7 +486,65 @@ impl Peer {
 
     /// Checks the replica against the model, and records what it answers of who made each live
     /// group and wrote each field, with the changes and registry it answers from.
+    /// Every write in a bundle sent since the last look went to a member its group shows, as
+    /// the replica holds things once it was sent, unless none is: a write to an owner field goes
+    /// to every member, and one to an entity the bundle makes to it.
+    async fn living(&mut self) -> Result<(), String> {
+        let before = self.held_before.take();
+        let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
+        let fresh: Vec<&Change> = outbox
+            .changes
+            .iter()
+            .filter(|ch| !self.judged.contains(&ch.clock))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let schema = self.replica.registry().model_schema();
+        let mut held = match before {
+            Some(held) => held,
+            None => self.holding().await,
+        };
+        held.extend(fresh.iter().map(|ch| (*ch).clone()));
+        let merge = model::merge(&schema, &held);
+        let owner = |ch: &Change| {
+            schema.collection(&ch.collection).is_some_and(|c| {
+                c.fields
+                    .iter()
+                    .any(|f| f.name == ch.field && matches!(f.kind, FieldKind::Owner(_)))
+            })
+        };
+        for ch in fresh
+            .iter()
+            .filter(|ch| ch.field != DELETED && ch.field != ALIAS)
+        {
+            let made = fresh.iter().any(|m| {
+                m.gid == ch.gid
+                    && m.clock == ch.clock
+                    && m.field == DELETED
+                    && m.value == Value::Int(0)
+            });
+            let Some(e) = merge.entities.get(&ch.gid) else {
+                continue;
+            };
+            let shown = merge
+                .entities
+                .values()
+                .any(|m| m.collection == e.collection && m.canonical == e.canonical && m.live);
+            if !e.live && shown && !made && !owner(ch) {
+                return Err(format!(
+                    "{} {:?}.{} = {:?} at {:?} went to a member that is not live, where its \
+                     group has one that is",
+                    ch.collection, ch.gid, ch.field, ch.value, ch.clock
+                ));
+            }
+        }
+        self.judged.extend(fresh.iter().map(|ch| ch.clock));
+        Ok(())
+    }
+
     async fn midway(&mut self) -> Result<(), String> {
+        self.living().await?;
         let (seen, answers) =
             support::midway_answering(&mut self.conn, &self.replica, &self.taken).await?;
         let mut held: BTreeSet<String> = seen.iter().map(|c| format!("{c:?}")).collect();
@@ -535,6 +604,8 @@ impl Peer {
     }
 
     async fn apply(&mut self, batch: &[Change]) -> Result<(), String> {
+        self.living().await?;
+        self.held_before = Some(self.holding().await);
         let before = self.files_now().await?;
         let waiting = self
             .replica

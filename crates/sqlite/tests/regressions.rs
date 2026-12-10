@@ -265,7 +265,6 @@ async fn a_book_on_a_shelf_deleted_meanwhile_does_not_take_its_live_twin_with_it
 /// the row shows, is on another, and retitles the book, before or after, ahead of the next
 /// collect. The title is shown everywhere whichever of the two books has the smaller gid.
 #[tokio::test]
-#[ignore = "the title goes to the smaller book's gid, whose shelf the same collect deletes"]
 async fn a_title_collected_with_the_deletion_of_its_books_shelf_is_shown() {
     let schema = [
         "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
