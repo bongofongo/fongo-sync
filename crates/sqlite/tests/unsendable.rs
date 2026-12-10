@@ -420,7 +420,6 @@ async fn a_row_moved_to_the_real_its_old_key_reads_as_is_held_once() {
 /// As [`a_row_moved_to_the_real_its_old_key_reads_as_is_held_once`], the row holding text that is
 /// not UTF-8: the old key does not read it.
 #[tokio::test]
-#[ignore = "the old key reads the moved row's text and holds that key too"]
 async fn a_row_holding_text_not_utf8_moved_to_the_real_its_old_key_reads_as_is_held_once() {
     moved_to_endless("CAST(x'ff7a' AS TEXT)").await;
 }
