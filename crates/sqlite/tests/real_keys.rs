@@ -620,7 +620,6 @@ async fn writes_another_program_marked_under_fifteen_digits_are_collected_as_wri
 /// fifteen digits, then writes the tables, and its triggers mark the rows under those digits. The
 /// next collect reads those marks and sends every write.
 #[tokio::test]
-#[ignore = "marks counted below the last reading are taken as read"]
 async fn writes_marked_under_fifteen_digits_after_the_count_of_writes_was_lost_are_collected() {
     let world = World::new(31);
     let mut probe = world.connect(9).await;

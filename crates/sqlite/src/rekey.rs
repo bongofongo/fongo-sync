@@ -83,10 +83,12 @@ pub(crate) fn remark(db: &Db, registry: &Registry) -> Result<()> {
     if meta_get(db, UNMOVED)?.is_some() {
         return rekey(db, registry);
     }
-    let since = marks_read(db)?;
-    if written(db)? == since {
+    let (read, written) = (marks_read(db)?, written(db)?);
+    if written == read {
         return Ok(());
     }
+    // A count below the last read was lost and begun again, so any mark may be unread.
+    let since = if written < read { i64::MIN } else { read };
     for c in registry.collections() {
         if may_hold_real(db, c)? {
             marks(db, c, since)?;
