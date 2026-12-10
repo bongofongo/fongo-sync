@@ -59,6 +59,49 @@ pub(crate) fn key_json(c: &Collection, row: &str) -> String {
     format!("json_array({})", parts.join(", "))
 }
 
+/// What a write of a blob to a natural key column fails with: SQLite's words for the blobs
+/// that JSON refuses.
+pub(crate) const BLOB_IN_KEY: &str = "JSON cannot hold BLOB values";
+
+/// Refuses a table whose natural key holds a blob, which a key recorded as JSON does not carry.
+pub(crate) fn no_blob_in_key(db: &Db, c: &Collection) -> Result<()> {
+    let Key::Natural { fields } = &c.key else {
+        return Ok(());
+    };
+    for f in fields {
+        let found = db.query(
+            &format!(
+                "SELECT 1 FROM {} WHERE typeof({}) = 'blob' LIMIT 1",
+                main_table(&c.table),
+                quoted(f)
+            ),
+            &[],
+        )?;
+        if !found.is_empty() {
+            return Err(Error::Registry(format!(
+                "a row of `{}` holds a blob in key column `{f}` of a natural collection; the key the kernel records holds no blob",
+                c.table
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the capture triggers on `c`'s table are those this build lays for it.
+pub(crate) fn laid(db: &Db, c: &Collection) -> Result<bool> {
+    for sql in triggers(c) {
+        let name = sql.split_whitespace().nth(2).unwrap_or_default();
+        let found = db.query(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+            &[Value::Text(name.to_string())],
+        )?;
+        if found.first().map(|r| &r[0]) != Some(&Value::Text(sql)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The condition that picks a row by its key, bound as `?1`.
 pub(crate) fn where_key(c: &Collection) -> String {
     match &c.key {
@@ -360,7 +403,23 @@ pub(crate) fn natural_key(db: &Db, values: &[Value]) -> Result<Option<String>> {
 pub(crate) fn triggers(c: &Collection) -> Vec<String> {
     let name = &c.name;
     let table = quoted(&c.table);
-    let (new, old) = (key_json(c, "NEW."), key_json(c, "OLD."));
+    let old = key_json(c, "OLD.");
+    // JSON reads some blobs as the JSON they encode, so a blob is refused before it is written.
+    let new = match &c.key {
+        Key::Minted { .. } => key_json(c, "NEW."),
+        Key::Natural { fields } => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    let column = format!("NEW.{}", quoted(f));
+                    format!(
+                        "iif(typeof({column}) = 'blob', RAISE(ABORT, '{BLOB_IN_KEY}'), {column})"
+                    )
+                })
+                .collect();
+            format!("json_array({})", parts.join(", "))
+        }
+    };
     let mut watched: Vec<String> = c.key_columns().iter().map(|k| k.to_string()).collect();
     for f in &c.fields {
         if !watched.contains(&f.name) {

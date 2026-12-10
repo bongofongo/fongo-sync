@@ -947,34 +947,6 @@ async fn real_natural_keys_read_back_as_themselves() {
     assert_eq!(rows, ["a!", "b!", "c!", "d!"]);
 }
 
-/// A blob as a natural key: each row is found by its own key, and another replica shows it. The
-/// capture trigger records the key with `json_array`, which refuses most blobs ("JSON cannot hold
-/// BLOB values"), so the application's own insert fails, and takes a blob that happens to be
-/// valid JSONB, such as `x'00'`, for the JSON value it encodes.
-#[tokio::test]
-#[ignore = "known fault: a blob natural key fails the application's write or is recorded as the JSON it happens to encode"]
-async fn blob_natural_keys_arrive_on_another_replica() {
-    let schema = ["CREATE TABLE t (k BLOB NOT NULL PRIMARY KEY, v TEXT)"];
-    let registry = || {
-        fongo_sync_sqlite::Registry::new(vec![
-            fongo_sync_sqlite::Collection::natural("t", "t", &["k"])
-                .field("k")
-                .field("v"),
-        ])
-        .unwrap()
-    };
-    let mut peers = steady(2, &schema, registry).await;
-    peers[0].run("INSERT INTO t VALUES (x'00', 'a')").await;
-    let mut hub = Vec::new();
-    support::peer::settle(&mut peers, &mut hub).await;
-    let rows = support::peer::same_everywhere(&mut peers, "SELECT hex(k) || v FROM t").await;
-    assert_eq!(rows, ["00a"]);
-    let refused = sqlx::query("INSERT INTO t VALUES (x'ff', 'b')")
-        .execute(&mut peers[0].conn)
-        .await;
-    assert!(refused.is_ok(), "{refused:?}");
-}
-
 fn merging() -> fongo_sync_sqlite::Registry {
     fongo_sync_sqlite::Registry::new(vec![
         fongo_sync_sqlite::Collection::minted("t", "t", "id")

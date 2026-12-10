@@ -137,7 +137,11 @@ replace as the removal of the row and a new record at its key, as it collects a 
 `INSERT`. A natural
 key holds integers and text. A blob written to a natural key column fails the statement that
 writes it, with SQLite's `JSON cannot hold BLOB values`, as the key the capture triggers record
-is JSON. A real in a key is recorded as the SQLite linked writes it in JSON: the release this
+is JSON, which holds no blob; an install or resume that finds one already there refuses with
+`Error::Registry`, changing nothing. An install looks in a collection's key columns when it
+first takes in the collection's rows, and when the capture triggers on its table are not the ones
+it lays, as after a build that let blobs through; a resume looks in those of every collection it
+compares with its images. Neither looks otherwise. A real in a key is recorded as the SQLite linked writes it in JSON: the release this
 workspace bundles (3.46) writes 15 significant digits, and later ones write every digit. So a
 natural key column that holds reals ties every device, and every reopening of a database, to
 one SQLite release: a key recorded by one release is not the key another records for the same

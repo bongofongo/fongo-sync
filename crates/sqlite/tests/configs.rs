@@ -1842,31 +1842,175 @@ async fn text_that_is_not_utf8_is_sent_as_written_or_refused() {
     .await;
 }
 
-/// A blob written to a natural key column is refused where it is written: the key the triggers
-/// record is JSON, which holds none, so the application's own statement fails and changes
-/// nothing.
+/// Two natural keys, one of a column declared `TEXT` and one of a column with no type.
+fn keyed() -> Registry {
+    Registry::new(vec![
+        Collection::natural("tags", "tags", &["tag"])
+            .field("tag")
+            .field("n"),
+        Collection::natural("labels", "labels", &["label"])
+            .field("label")
+            .field("n"),
+    ])
+    .unwrap()
+}
+
+const KEYED: &[&str] = &[
+    "CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)",
+    "CREATE TABLE labels (label NOT NULL PRIMARY KEY, n INTEGER)",
+];
+
+/// Blobs that JSON reads as JSON, `x'00'` as `null` and `x'01'` as `true`, and blobs it refuses.
+const BLOBS: &[&str] = &["x'00'", "x'01'", "x'00ff'", "x''"];
+
+/// A blob written to a natural key column is refused where it is written, whatever it holds: a
+/// key is recorded as JSON, which holds no blob, so the application's own statement fails and
+/// changes nothing.
 #[tokio::test]
-async fn a_blob_written_to_a_text_natural_key_fails_the_write() {
+async fn a_blob_written_to_a_natural_key_fails_the_write() {
     let world = World::new(41);
-    let schema = &["CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)"];
-    let mut peers = peers_in(&world, 2, schema, tags).await;
-    for write in [
-        "INSERT INTO tags (tag, n) VALUES (x'00ff', 1)",
-        "UPDATE tags SET tag = x'00ff'",
-    ] {
+    let mut peers = peers_in(&world, 2, KEYED, keyed).await;
+    for (table, column) in [("tags", "tag"), ("labels", "label")] {
         peers[0]
-            .run("INSERT OR IGNORE INTO tags (tag, n) VALUES ('a', 1)")
+            .run(&format!(
+                "INSERT INTO {table} ({column}, n) VALUES ('a', 1)"
+            ))
             .await;
-        let written = sqlx::query(write).execute(&mut peers[0].conn).await;
-        assert!(
-            matches!(&written, Err(e) if e.to_string().contains("JSON cannot hold BLOB")),
-            "{write}: {written:?}"
-        );
+        for blob in BLOBS {
+            for write in [
+                format!("INSERT INTO {table} ({column}, n) VALUES ({blob}, 2)"),
+                format!("UPDATE {table} SET {column} = {blob}"),
+            ] {
+                let written = sqlx::query(&write).execute(&mut peers[0].conn).await;
+                assert!(
+                    matches!(&written, Err(e) if e.to_string().contains("JSON cannot hold BLOB")),
+                    "{write}: {written:?}"
+                );
+            }
+        }
     }
     let mut hub = Vec::new();
     settle(&mut peers, &mut hub).await;
-    let read = "SELECT typeof(tag) || ' ' || tag || ' ' || n FROM tags";
-    assert_eq!(same_everywhere(&mut peers, read).await, ["text a 1"]);
+    for read in [
+        "SELECT typeof(tag) || ' ' || tag || ' ' || n FROM tags",
+        "SELECT typeof(label) || ' ' || label || ' ' || n FROM labels",
+    ] {
+        assert_eq!(same_everywhere(&mut peers, read).await, ["text a 1"]);
+    }
+}
+
+/// A blob a natural key column already holds, written before an install or while capture was
+/// suspended, is refused by the install or the resume, which changes nothing.
+#[tokio::test]
+async fn a_blob_already_in_a_natural_key_is_refused_by_an_install_or_a_resume() {
+    for (table, column) in [("tags", "tag"), ("labels", "label")] {
+        for blob in BLOBS {
+            let written = format!("INSERT INTO {table} ({column}, n) VALUES ('a', 1), ({blob}, 2)");
+            let mut schema = KEYED.to_vec();
+            schema.push(&written);
+            refused(&schema, keyed()).await;
+            for how in [Resume::Send, Resume::Baseline] {
+                let mut conn = World::new(43).connect(0).await;
+                for sql in KEYED {
+                    sqlx::query(sql).execute(&mut conn).await.unwrap();
+                }
+                let replica = Replica::new(keyed());
+                replica.install(&mut conn).await.unwrap();
+                replica.suspend(&mut conn).await.unwrap();
+                sqlx::query(&written).execute(&mut conn).await.unwrap();
+                let resumed = replica.resume(&mut conn, how).await;
+                assert!(
+                    matches!(resumed, Err(Error::Registry(_))),
+                    "{written}, {how:?}: {resumed:?}"
+                );
+                assert!(replica.suspended(&mut conn).await.unwrap());
+            }
+        }
+    }
+}
+
+/// Lays on `labels` capture triggers that let a blob into the key, as a build from before the
+/// refusal did.
+async fn unguarded(conn: &mut SqliteConnection) {
+    let triggers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'labels'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    let guard = "iif(typeof(NEW.\"label\") = 'blob', RAISE(ABORT, 'JSON cannot hold BLOB values'), NEW.\"label\")";
+    let mut changed = 0;
+    for (name, sql) in triggers {
+        let earlier = sql.replace(guard, "NEW.\"label\"");
+        if earlier != sql {
+            changed += 1;
+            sqlx::query(&format!("DROP TRIGGER \"{name}\""))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query(&earlier).execute(&mut *conn).await.unwrap();
+        }
+    }
+    assert!(changed > 0, "no trigger refuses a blob in the key");
+}
+
+/// The statements `conn` runs while installing `replica` that look for a blob in a key.
+async fn looks_for_blob_keys(conn: &mut SqliteConnection, replica: &Replica) -> Vec<String> {
+    let statements = support::statements::Statements::watch(conn).await;
+    let installed = replica.install(conn).await;
+    let looked = statements
+        .texts()
+        .into_iter()
+        .filter(|t| t.contains("= 'blob' LIMIT 1"))
+        .collect();
+    assert!(installed.is_ok(), "{installed:?}");
+    looked
+}
+
+/// An install over capture triggers that let a blob into a natural key, laid by a build from
+/// before the refusal, looks in the key columns and refuses a blob the application wrote under
+/// them, changing nothing; over the triggers it lays itself, it does not look.
+#[tokio::test]
+async fn an_install_over_triggers_that_let_a_blob_into_a_key_refuses_the_blob() {
+    let mut conn = World::new(44).connect(0).await;
+    for sql in KEYED {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    let replica = Replica::new(keyed());
+    replica.install(&mut conn).await.unwrap();
+    assert_eq!(
+        looks_for_blob_keys(&mut conn, &replica).await,
+        Vec::<String>::new()
+    );
+    unguarded(&mut conn).await;
+    assert_eq!(looks_for_blob_keys(&mut conn, &replica).await.len(), 1);
+
+    unguarded(&mut conn).await;
+    sqlx::query("INSERT INTO labels (label, n) VALUES (jsonb('[1,2]'), 1), ('plain', 2)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    replica.collect(&mut conn).await.unwrap();
+    let schema = "SELECT name || ' ' || COALESCE(sql, '') FROM sqlite_master ORDER BY name";
+    let before = support::rows(&mut conn, schema, &[]).await;
+    let installed = replica.install(&mut conn).await;
+    assert!(
+        matches!(&installed, Err(Error::Registry(m)) if m.contains("blob")),
+        "{installed:?}"
+    );
+    assert_eq!(support::rows(&mut conn, schema, &[]).await, before);
+    sqlx::query("DELETE FROM labels WHERE typeof(label) = 'blob'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    replica.install(&mut conn).await.unwrap();
+    let written = sqlx::query("INSERT INTO labels (label, n) VALUES (x'01', 3)")
+        .execute(&mut conn)
+        .await;
+    assert!(
+        matches!(&written, Err(e) if e.to_string().contains("JSON cannot hold BLOB")),
+        "{written:?}"
+    );
 }
 
 #[tokio::test]

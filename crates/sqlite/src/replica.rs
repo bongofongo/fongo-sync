@@ -1712,6 +1712,19 @@ impl Replica {
         )?;
         tables::columns(db, &self.registry)?;
         self.fill_pins(db, true)?;
+        // Only the triggers this build lays refuse a blob in a natural key: under others, an
+        // earlier build's, one may have been written. A resume looks at the tables it compares.
+        let mut unguarded = BTreeSet::new();
+        for (idx, c) in self.registry.collections().iter().enumerate() {
+            let compared = match &resuming {
+                Some((_, None)) => true,
+                Some((_, Some(only))) => only.contains(&idx),
+                None => false,
+            };
+            if matches!(c.key, Key::Natural { .. }) && !compared && !tables::laid(db, c)? {
+                unguarded.insert(idx);
+            }
+        }
         drop_kernel(db, "trigger")?;
         for c in self.registry.collections() {
             for sql in tables::triggers(c) {
@@ -1775,7 +1788,10 @@ impl Replica {
             }
             record_strategies(db, c)?;
             if meta_get(db, &adoption)?.is_none() {
+                tables::no_blob_in_key(db, c)?;
                 fresh.insert(idx);
+            } else if unguarded.contains(&idx) {
+                tables::no_blob_in_key(db, c)?;
             }
             if meta_get(db, &adoption)?.is_none() && record {
                 to_record.push(idx);
@@ -2511,6 +2527,7 @@ impl Replica {
             )?;
             // A row that cannot be sent as written is marked for a collect to hold, whatever
             // was written to it.
+            tables::no_blob_in_key(db, c)?;
             let scanned = every_row(db, c)?;
             let mut unsendable = BTreeSet::new();
             for raw in scanned.unsendable {
