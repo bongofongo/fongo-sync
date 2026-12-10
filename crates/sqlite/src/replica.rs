@@ -3444,8 +3444,9 @@ impl Replica {
                         out.insert(f.to_string(), value);
                     }
                 }
+                type Latest<'a> = (Hlc, BTreeMap<&'a str, (Value, Hlc)>);
                 for set in &c.together {
-                    let mut best: Option<(Hlc, BTreeMap<&str, (Value, Hlc)>)> = None;
+                    let mut best: Option<Latest<'_>> = None;
                     for &m in &members {
                         let mut held = BTreeMap::new();
                         for f in set {
