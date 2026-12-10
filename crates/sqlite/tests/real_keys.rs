@@ -662,6 +662,106 @@ async fn a_record_one_unit_off_goes_to_the_row_its_gid_derives_from_before_the_r
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
+/// A first install in steps by a build before this one, under a SQLite writing fifteen digits,
+/// recorded the rows it found under those digits, and adopted one. The install of this build
+/// adopts each as the row it stands for, under a SQLite writing reals as the kernel: no row is
+/// removed, and each is sent once.
+#[tokio::test]
+async fn rows_an_earlier_build_found_under_fifteen_digits_are_adopted_as_themselves() {
+    let world = World::new(17);
+    let mut conn = world.connect(0).await;
+    if !alike(&mut conn).await {
+        return;
+    }
+    run(&mut conn, POINTS).await;
+    run(
+        &mut conn,
+        "INSERT INTO p VALUES (-1, 'neg'), (0.1 + 0.2, 'pt'), (1e15 / 3, 'a'),
+             (2.7733463786329744e-303, 'tiny')",
+    )
+    .await;
+    let replica = Replica::new(points());
+    assert!(replica.install_step(&mut conn, 1).await.unwrap().more);
+    run(
+        &mut conn,
+        &format!(
+            "UPDATE fongo_found SET key = {} WHERE collection = 'p'",
+            fifteen("key")
+        ),
+    )
+    .await;
+    assert!(
+        lines(&mut conn, "SELECT key FROM fongo_found")
+            .await
+            .contains(&"[0.3]".to_string())
+    );
+    replica.install(&mut conn).await.unwrap();
+    let mut u = Device { conn, replica };
+    let mut v = Device::new(&world, 1).await;
+    let sent = u.push().await;
+    assert_eq!(sent.len(), 12, "{sent:?}");
+    v.take(&sent).await;
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["neg", "tiny", "pt", "a"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// Rows held back for their size, one recorded and edited and one new, the two written alike by
+/// fifteen digits, keep their writes through a move from those digits and an edit from elsewhere,
+/// and arrive as last written once they fit.
+#[tokio::test]
+async fn rows_held_back_for_their_size_keep_their_writes_through_a_move_from_fifteen_digits() {
+    let world = World::new(18);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    for d in [&mut u, &mut v] {
+        d.replica
+            .record_max_envelope(&mut d.conn, Some(400))
+            .await
+            .unwrap();
+    }
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (0.1 + 0.2, 'pt'), (0.5, 'half')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    let long = "x".repeat(500);
+    run(
+        &mut u.conn,
+        &format!(
+            "UPDATE p SET label = '{long}' WHERE label = 'pt';
+             INSERT INTO p VALUES (0.3, '{long}')"
+        ),
+    )
+    .await;
+    run(
+        &mut v.conn,
+        "UPDATE p SET label = 'pt-v' WHERE label = 'pt'",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(&mut u.conn, &under_fifteen()).await;
+    u.replica.install(&mut u.conn).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(v.labels().await, ["pt-v", "half"]);
+    assert_eq!(u.labels().await, [long.as_str(), long.as_str(), "half"]);
+    run(
+        &mut u.conn,
+        "UPDATE p SET label = 'three' WHERE x = 0.3;
+         UPDATE p SET label = 'pt-u' WHERE x = 0.1 + 0.2",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["three", "pt-u", "half"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
 /// Reals that fifteen digits write alike, and reals beside them, as keys.
 const NEAR: &[&str] = &[
     "0.3",
