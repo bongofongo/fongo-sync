@@ -1,0 +1,235 @@
+//! [`Device`], [`settle`] and [`assert_converged`]: several replicas of an application's schema
+//! syncing through one [`TestServer`], and the check that they ended up holding the same thing.
+
+use std::str::FromStr;
+
+use fongo_sync_client::sqlite::{Key, Kind, Replica};
+use fongo_sync_client::{Apply, Credentials, Error, SyncReport};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow};
+use sqlx::{ConnectOptions, Row};
+
+use crate::TestServer;
+
+/// One replica: a connection to a database that holds the application's schema, the replica
+/// installed over it, and the credentials of the device it stands for.
+pub struct Device {
+    pub conn: SqliteConnection,
+    pub replica: Replica,
+    pub credentials: Credentials,
+}
+
+impl Device {
+    /// Installs `replica` over `conn`, which holds the application's schema already.
+    pub async fn install(
+        mut conn: SqliteConnection,
+        replica: Replica,
+        credentials: Credentials,
+    ) -> Result<Device, Error> {
+        replica.install(&mut conn).await?;
+        Ok(Device {
+            conn,
+            replica,
+            credentials,
+        })
+    }
+
+    /// A database in memory, with foreign keys enforced, in which each statement of `schema` is
+    /// run in turn before `replica` is installed over it.
+    pub async fn in_memory(
+        schema: &[&str],
+        replica: Replica,
+        credentials: Credentials,
+    ) -> Result<Device, Error> {
+        let mut conn = SqliteConnectOptions::from_str("sqlite::memory:")
+            .map_err(sql)?
+            .foreign_keys(true)
+            .connect()
+            .await
+            .map_err(sql)?;
+        for statement in schema {
+            sqlx::query(statement)
+                .execute(&mut conn)
+                .await
+                .map_err(sql)?;
+        }
+        Device::install(conn, replica, credentials).await
+    }
+
+    /// Runs one statement, as the application would write.
+    pub async fn execute(&mut self, statement: &str) -> Result<u64, Error> {
+        let done = sqlx::query(statement)
+            .execute(&mut self.conn)
+            .await
+            .map_err(sql)?;
+        Ok(done.rows_affected())
+    }
+
+    /// One sync with `server`, signed by the server's clock.
+    pub async fn sync(&mut self, server: &TestServer) -> Result<SyncReport, Error> {
+        fongo_sync_client::sync(
+            &mut self.conn,
+            &self.replica,
+            server,
+            &self.credentials,
+            || server.time(),
+        )
+        .await
+    }
+
+    /// [`Device::sync`] with the application's own step around applying and collecting.
+    pub async fn sync_with<A: Apply>(
+        &mut self,
+        server: &TestServer,
+        apply: &mut A,
+    ) -> Result<SyncReport, Error> {
+        fongo_sync_client::sync_with(
+            &mut self.conn,
+            &self.replica,
+            server,
+            &self.credentials,
+            || server.time(),
+            apply,
+        )
+        .await
+    }
+
+    /// Every row of every synced table, one line each, sorted, in a form that does not depend
+    /// on the replica: a minted key and every reference are shown as the id of the entity they
+    /// hold or name, or `UNMAPPED` where the replica has none; other values as SQLite quotes
+    /// them. Only the fields the registry declares are shown.
+    pub async fn rows(&mut self) -> Result<Vec<String>, Error> {
+        let collections = self.replica.registry().collections().to_vec();
+        let mut lines = Vec::new();
+        for c in &collections {
+            let key = match &c.key {
+                Key::Minted { column } => quoted(column),
+                Key::Natural { .. } => "NULL".to_owned(),
+            };
+            let mut columns = vec![key];
+            for field in &c.fields {
+                columns.push(match field.kind {
+                    Kind::Ref { .. } => quoted(&field.name),
+                    _ => format!("quote({})", quoted(&field.name)),
+                });
+            }
+            let query = format!("SELECT {} FROM {}", columns.join(", "), quoted(&c.table));
+            let rows: Vec<SqliteRow> = sqlx::query(&query)
+                .fetch_all(&mut self.conn)
+                .await
+                .map_err(sql)?;
+            for row in rows {
+                let mut line = c.name.clone();
+                if let Key::Minted { .. } = c.key {
+                    let local: i64 = row.try_get(0).map_err(sql)?;
+                    line.push(' ');
+                    line.push_str(&self.gid(&c.name, Some(local)).await?);
+                }
+                for (i, field) in c.fields.iter().enumerate() {
+                    let value = match &field.kind {
+                        Kind::Ref { collection, .. } => {
+                            let local: Option<i64> = row.try_get(i + 1).map_err(sql)?;
+                            self.gid(collection, local).await?
+                        }
+                        _ => row.try_get(i + 1).map_err(sql)?,
+                    };
+                    line.push_str(&format!(" {}={value}", field.name));
+                }
+                lines.push(line);
+            }
+        }
+        lines.sort();
+        Ok(lines)
+    }
+
+    async fn gid(&mut self, collection: &str, local: Option<i64>) -> Result<String, Error> {
+        let Some(local) = local else {
+            return Ok("NULL".to_owned());
+        };
+        let gid = self
+            .replica
+            .gid_of(&mut self.conn, collection, local)
+            .await?;
+        Ok(gid.map_or_else(|| "UNMAPPED".to_owned(), |g| g.to_hex()))
+    }
+
+    /// The merged state: the winning write of every field, with its clock, and which entities
+    /// were found to be one. Replicas that have seen the same writes hold the same.
+    pub async fn merged(&mut self) -> Result<String, Error> {
+        let inspection = self.replica.inspect(&mut self.conn).await?;
+        Ok(format!(
+            "{:#?}\n{:#?}",
+            inspection.registers, inspection.aliases
+        ))
+    }
+}
+
+fn quoted(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+fn sql(error: sqlx::Error) -> Error {
+    Error::Database(error.into())
+}
+
+/// Creates a library on `server`, as a first device does: the credentials of that device.
+pub async fn new_library(server: &TestServer) -> Result<Credentials, Error> {
+    fongo_sync_client::create_library(server, || server.time()).await
+}
+
+/// Adds another device to the library of `credentials` with its recovery code, as a device that
+/// joins does: the credentials of the new device.
+pub async fn join(server: &TestServer, credentials: &Credentials) -> Result<Credentials, Error> {
+    fongo_sync_client::join_library(server, &credentials.recovery_code(), || server.time()).await
+}
+
+/// Syncs every device in turn, in order, until a whole round sends and receives nothing: how
+/// many rounds that took, the quiet one included. Panics if the devices are still sending after
+/// sixteen rounds, which a correct replica never needs.
+pub async fn settle(devices: &mut [Device], server: &TestServer) -> Result<usize, Error> {
+    for round in 1..=16 {
+        let mut moved = false;
+        for device in devices.iter_mut() {
+            let report = device.sync(server).await?;
+            moved |= report.sent > 0 || report.received > 0;
+        }
+        if !moved {
+            return Ok(round);
+        }
+    }
+    panic!("the devices were still sending after sixteen rounds");
+}
+
+/// Panics unless every device holds the same rows ([`Device::rows`]) and the same merged state
+/// ([`Device::merged`]), and every row of a minted collection has an id. The rows, which a test
+/// can go on to check against what it wrote.
+pub async fn assert_converged(devices: &mut [Device]) -> Vec<String> {
+    let (first, rest) = devices
+        .split_first_mut()
+        .expect("convergence needs at least one device");
+    let rows = first.rows().await.expect("the first device's rows");
+    let merged = first
+        .merged()
+        .await
+        .expect("the first device's merged state");
+    assert!(
+        rows.iter().all(|r| !r.contains("UNMAPPED")),
+        "a row has no id on the first device:\n{rows:#?}"
+    );
+    for (i, device) in rest.iter_mut().enumerate() {
+        let theirs = device.rows().await.expect("a device's rows");
+        assert_eq!(
+            theirs,
+            rows,
+            "device {} holds other rows than device 0",
+            i + 1
+        );
+        let theirs = device.merged().await.expect("a device's merged state");
+        assert_eq!(
+            theirs,
+            merged,
+            "device {} holds another merged state than device 0",
+            i + 1
+        );
+    }
+    rows
+}

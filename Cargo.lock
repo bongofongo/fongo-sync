@@ -476,6 +476,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fongo-sync-testkit"
+version = "0.1.0"
+dependencies = [
+ "fongo-sync-client",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
