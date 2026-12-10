@@ -46,6 +46,10 @@
 //!   `collect`, `collect_step`, `apply`, `purge_step` and `uncollected_rows` refuse
 //!   ([`Error::Suspended`]); the reads, `acknowledge` and `release_bases` answer as at any other
 //!   time.
+//! - Under a SQLite that writes a real in JSON otherwise than SQLite 3.54.1 does, `install`,
+//!   `install_step` and `resume` refuse a registry keying a collection by a column of `REAL`
+//!   affinity, and every call refuses where it meets a real in a natural key
+//!   ([`Error::RealKeys`]).
 //!
 //! Every call that writes, called with no transaction open, takes SQLite's write lock with its
 //! first statement, so while another connection writes it waits in the busy handler. Called
@@ -148,6 +152,7 @@ mod db;
 mod error;
 mod files;
 mod image;
+mod key_text;
 mod reconcile;
 mod registry;
 mod replica;

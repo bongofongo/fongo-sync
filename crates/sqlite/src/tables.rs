@@ -9,6 +9,7 @@ use fongo_sync_core::plan::Columns;
 
 use crate::db::{Db, as_int, as_text, main_table, quoted};
 use crate::error::{Error, Result};
+use crate::key_text;
 use crate::registry::{Collection, Key, LocalDefault, Registry};
 
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
@@ -49,7 +50,8 @@ pub(crate) fn next_write(db: &Db) -> Result<i64> {
     }
 }
 
-/// A row's key as the triggers write it: the JSON array of its key columns.
+/// A row's key as the triggers write it: the JSON array of its key columns, in SQL, which is the
+/// text [`natural_key`] writes where the SQLite linked writes reals as the kernel does.
 pub(crate) fn key_json(c: &Collection, row: &str) -> String {
     let parts: Vec<String> = c
         .key_columns()
@@ -59,14 +61,14 @@ pub(crate) fn key_json(c: &Collection, row: &str) -> String {
     format!("json_array({})", parts.join(", "))
 }
 
-/// The condition that picks a row by its key, bound as `?1`.
+/// The condition that picks a row by its key, bound from `?1` on by [`key_params`].
 pub(crate) fn where_key(c: &Collection) -> String {
     match &c.key {
         Key::Minted { column } => format!("{} = ?1", quoted(column)),
         Key::Natural { fields } => fields
             .iter()
             .enumerate()
-            .map(|(i, f)| format!("{} = json_extract(?1, '$[{i}]')", quoted(f)))
+            .map(|(i, f)| format!("{} = ?{}", quoted(f), i + 1))
             .collect::<Vec<_>>()
             .join(" AND "),
     }
@@ -85,13 +87,24 @@ pub(crate) fn minted_key(local: i64) -> String {
     format!("[{local}]")
 }
 
-/// What binds `?1` of [`where_key`] for this key.
-pub(crate) fn key_param(c: &Collection, key: &str) -> Result<Value> {
+/// What binds [`where_key`] for this key: a minted row's id, or a natural key's values as
+/// [`key_text::read`] reads them. A natural key holding a real is refused where the SQLite linked
+/// writes reals otherwise ([`key_text::alike`]): its text may be a mark the triggers wrote, which
+/// would name another row.
+pub(crate) fn key_params(db: &Db, c: &Collection, key: &str) -> Result<Vec<Value>> {
     match &c.key {
         Key::Minted { .. } => local_of(key)
-            .map(Value::Int)
+            .map(|local| vec![Value::Int(local)])
             .ok_or_else(|| Error::Corrupt(format!("`{key}` is not a minted key"))),
-        Key::Natural { .. } => Ok(Value::Text(key.to_string())),
+        Key::Natural { fields } => {
+            let values = key_text::read(key)
+                .filter(|v| v.len() == fields.len())
+                .ok_or_else(|| Error::Corrupt(format!("`{key}` is not a key of `{}`", c.name)))?;
+            if values.iter().any(|v| matches!(v, Value::Real(_))) && !key_text::alike(db)? {
+                return Err(key_text::refused(&c.name));
+            }
+            Ok(values)
+        }
     }
 }
 
@@ -108,7 +121,7 @@ pub(crate) fn read_row(db: &Db, c: &Collection, key: &str) -> Result<Option<Row>
         main_table(&c.table),
         where_key(c)
     );
-    let rows = db.query(&sql, &[key_param(c, key)?])?;
+    let rows = db.query(&sql, &key_params(db, c, key)?)?;
     Ok(rows.into_iter().next().map(|values| {
         c.fields
             .iter()
@@ -160,27 +173,18 @@ pub(crate) fn rows_naming(
         .collect()
 }
 
-/// The key the triggers would record for a natural row holding these key values, or `None` if
-/// they could not record one: SQLite's JSON holds no blob, and a non-finite real would not read
-/// back as itself.
-pub(crate) fn natural_key(db: &Db, values: &[Value]) -> Result<Option<String>> {
-    let storable = |v: &Value| match v {
-        Value::Null | Value::Int(_) | Value::Text(_) => true,
-        Value::Real(r) => r.is_finite(),
-        Value::Blob(_) | Value::Ref(_) => false,
-    };
-    if !values.iter().all(storable) {
+/// The key the kernel records for a row of `c` holding these key values, [`key_text::write`], or
+/// `None` if it records none: JSON holds no blob, a real that is not finite would not read back
+/// as itself, and SQLite stores no text longer than its limit. A real is refused where the SQLite
+/// linked writes reals otherwise, as [`key_params`] refuses it.
+pub(crate) fn natural_key(db: &Db, c: &Collection, values: &[Value]) -> Result<Option<String>> {
+    let Some(key) = key_text::write(values) else {
         return Ok(None);
+    };
+    if values.iter().any(|v| matches!(v, Value::Real(_))) && !key_text::alike(db)? {
+        return Err(key_text::refused(&c.name));
     }
-    let marks = vec!["?"; values.len()].join(", ");
-    match db.query(&format!("SELECT json_array({marks})"), values) {
-        Ok(rows) => match rows.first().map(|r| &r[0]) {
-            Some(Value::Text(key)) => Ok(Some(key.clone())),
-            _ => Ok(None),
-        },
-        Err(e) if crate::db::refused(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
+    Ok((key.len() <= db.length_limit()).then_some(key))
 }
 
 pub(crate) fn triggers(c: &Collection) -> Vec<String> {
@@ -345,6 +349,14 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
                         return bad(format!(
                             "key column `{table}.{f}` of a natural collection is declared `{kind}`; the key the kernel records holds no blob"
                         ));
+                    }
+                    let real = ["REAL", "FLOA", "DOUB"];
+                    if real.iter().any(|t| kind.contains(t))
+                        && !other.iter().any(|t| kind.contains(t))
+                        && !kind.contains("BLOB")
+                        && !key_text::alike(db)?
+                    {
+                        return Err(key_text::refused(&c.name));
                     }
                 }
                 let by_rowid = rowid.is_some_and(|r| fields.iter().any(|f| f == r));

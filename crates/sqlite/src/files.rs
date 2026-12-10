@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::registry::{Collection, Fetch, Key, Kind, file_of};
 use crate::replica::{Ctx, Replica, files_ever_declared, rows_of, with_db};
 use crate::store::{Facts, MAY_NAME_A_FILE, as_clock, state};
-use crate::tables::{key_param, where_key};
+use crate::tables::{key_params, where_key};
 
 /// What an operation did to the files this replica refers to, as [`Replica::refers`] counts them,
 /// by content hash.
@@ -299,7 +299,7 @@ fn row_files(db: &Db, c: &Collection, columns: &[String], key: &str) -> Result<V
         where_key(c)
     );
     Ok(db
-        .query(&sql, &[key_param(c, key)?])?
+        .query(&sql, &key_params(db, c, key)?)?
         .iter()
         .flatten()
         .filter_map(file_of)

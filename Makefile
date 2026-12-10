@@ -1,4 +1,4 @@
-.PHONY: check deep bench fmt-check lint deny advisories test wasm lean lean-diff
+.PHONY: check deep bench fmt-check lint deny advisories test test-sqlite wasm lean lean-diff FORCE
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
@@ -30,6 +30,33 @@ test:
 		|| { echo 'make test needs cargo-nextest: cargo install cargo-nextest --locked' >&2; exit 1; }
 	cargo nextest run --workspace --all-features --locked
 	cargo test --doc --workspace --all-features --locked
+
+# The adapter's and the client's tests against another SQLite than the one the build bundles:
+# `make test-sqlite SQLITE_SRC=dir`, for a directory holding that release's amalgamation
+# (sqlite3.c and sqlite3.h), which is compiled into target/sqlite. The bundled release writes a
+# real as other text than the kernel keys rows by, so tests of reals in natural keys check only
+# the refusal under it; under a release that writes reals as SQLite 3.54.1 does, they run whole.
+SQLITE_OUT := $(CURDIR)/target/sqlite
+SQLITE_FLAGS := -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_API_ARMOR \
+	-DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_FTS3 \
+	-DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 \
+	-DSQLITE_ENABLE_LOAD_EXTENSION=1 -DSQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_ENABLE_RTREE \
+	-DSQLITE_ENABLE_STAT4 -DSQLITE_ENABLE_UNLOCK_NOTIFY -DSQLITE_SOUNDEX -DSQLITE_THREADSAFE=1 \
+	-DSQLITE_USE_URI -DHAVE_USLEEP=1 -DHAVE_ISNAN
+SQLITE_OTHER := LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_STATIC=1 SQLITE3_LIB_DIR=$(SQLITE_OUT)/lib \
+	SQLITE3_INCLUDE_DIR="$(SQLITE_SRC)" CARGO_TARGET_DIR=$(SQLITE_OUT)
+$(SQLITE_SRC)/sqlite3.c:
+	@echo 'make $(MAKECMDGOALS) SQLITE_SRC=<directory holding sqlite3.c and sqlite3.h>' >&2; exit 1
+# Names the directory the library was compiled from, so another one compiles it again.
+$(SQLITE_OUT)/lib/source: FORCE
+	@mkdir -p $(@D); echo "$(SQLITE_SRC)" | cmp -s - $@ || echo "$(SQLITE_SRC)" > $@
+$(SQLITE_OUT)/lib/libsqlite3.a: $(SQLITE_SRC)/sqlite3.c $(SQLITE_OUT)/lib/source
+	mkdir -p $(SQLITE_OUT)/lib
+	$(CC) -O2 -w $(SQLITE_FLAGS) -c "$(SQLITE_SRC)/sqlite3.c" -o $(SQLITE_OUT)/lib/sqlite3.o
+	$(AR) rcs $@ $(SQLITE_OUT)/lib/sqlite3.o
+
+test-sqlite: $(SQLITE_OUT)/lib/libsqlite3.a
+	$(SQLITE_OTHER) cargo nextest run -p fongo-sync-sqlite -p fongo-sync-client --all-features --locked
 
 wasm:
 	cargo build -p fongo-sync-protocol --target wasm32-unknown-unknown --locked
@@ -77,3 +104,5 @@ lean-diff:
 	lean/.lake/build/bin/cases > lean/.lake/cases-lean.txt
 	cargo run --quiet -p fongo-sync-core --example view_cases --locked > lean/.lake/cases-rust.txt
 	diff -u lean/.lake/cases-lean.txt lean/.lake/cases-rust.txt
+
+FORCE:

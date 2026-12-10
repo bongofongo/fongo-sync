@@ -123,9 +123,24 @@ collections, and 28% more the first time. An
 application that uses `REPLACE`, or an insert or update `OR REPLACE`, on a synced table with a
 unique index must write with `PRAGMA recursive_triggers` on: with it off SQLite runs no trigger
 for a row such a statement removes because another row takes its value, so the removal is never
-collected and the row stays on the other devices. With it on the removal is sent as a delete. A natural
-key holds integers and text: a real is recorded to 15 significant digits,
-so a row whose key needs more is not sent. A row of a natural collection whose key changes is
+collected and the row stays on the other devices. With it on the removal is sent as a delete.
+
+A natural key is recorded as the JSON array of its values, in the text SQLite 3.54.1's
+`json_array` writes: a real as `printf("%!0.17g")`, seventeen significant digits, or the fewest
+of fifteen or sixteen that read back as the same real where the seventeenth falls on a rounding
+edge. The kernel writes that text itself, by integer arithmetic alone, so it is the same on every
+platform, and reads a key's values back itself, so a key finds its row exactly. The capture
+triggers write a key with the SQLite linked, since they run in the application's own writes, and
+a release that writes a real otherwise, as SQLite 3.46 does with fifteen digits, writes one
+text for every real within half a unit of the fifteenth digit: its marks would name another row,
+or none. So every device that syncs a natural key holding reals must link a SQLite that writes
+reals in JSON as SQLite 3.54.1 does. The kernel reads, once in a process, how the SQLite linked
+writes a few hundred reals that tell the ways apart, and under one that writes them otherwise
+an install refuses a registry keying a collection by a column of `REAL` affinity (declared
+`REAL`, `FLOAT` or `DOUBLE`, say), and every call refuses where it meets a real in a natural key,
+all with `Error::RealKeys` and before changing anything; the bundled SQLite of this workspace
+is such a release, so its own tests of real keys check the refusal, and `make test-sqlite
+SQLITE_SRC=<dir>` runs them under another. A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last
 collected at by the next collect, by whatever way and edited or not, is the record it was, and
 only its edits are sent. One that reaches a key another row was collected at is sent as a new
