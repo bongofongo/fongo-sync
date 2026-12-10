@@ -1,6 +1,10 @@
 //! What the application wrote, told apart from what the kernel wrote, by comparing its tables
 //! before each kernel step with how the previous step left them, and by triggers of the test's
-//! own that see a row made again at the same key or a field set back to what it held. A replica may send a field of an
+//! own that see a row made again at the same key or a field set back to what it held. A row
+//! inserted at a key a row held, where no delete trigger ran for that row and no row moved off
+//! the key, as when `REPLACE` writes a row at its own key with `recursive_triggers` off, is an
+//! edit of the row there; with a delete trigger run, as with the pragma on, it is a row made
+//! again. A replica may send a field of an
 //! entity only when the application wrote that field of its row, or wrote any part of a set the
 //! field changes with, or made or removed the row; besides that it sends aliases, what an
 //! install adopts, and the sets an install completes after they are redrawn, at the clock just
@@ -134,8 +138,9 @@ fn gone_for_good(merge: &model::Merge, m: &model::Entity) -> bool {
 /// in the table.
 async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
     for sql in [
-        "CREATE TABLE IF NOT EXISTS witness_made (collection TEXT, key TEXT)",
+        "CREATE TABLE IF NOT EXISTS witness_made (collection TEXT, key TEXT, moved INTEGER)",
         "CREATE TABLE IF NOT EXISTS witness_set (collection TEXT, key TEXT, field TEXT)",
+        "CREATE TABLE IF NOT EXISTS witness_left (collection TEXT, key TEXT)",
     ] {
         sqlx::query(sql).execute(&mut *conn).await.unwrap();
     }
@@ -149,13 +154,22 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
         };
         let (new, old) = (key("NEW"), key("OLD"));
         // A row its key does not find is no row of that key, as `now` reads rows.
-        let found: Vec<String> = key_columns(c)
-            .iter()
-            .enumerate()
-            .map(|(i, k)| format!("NEW.{} IS json_extract({new}, '$[{i}]')", quoted(k)))
-            .collect();
-        let found = found.join(" AND ");
-        let made = format!("INSERT INTO witness_made VALUES ('{}', {new});", c.name);
+        let found = |row: &str, key: &str| {
+            key_columns(c)
+                .iter()
+                .enumerate()
+                .map(|(i, k)| format!("{row}.{} IS json_extract({key}, '$[{i}]')", quoted(k)))
+                .collect::<Vec<String>>()
+                .join(" AND ")
+        };
+        let (found_new, found_old) = (found("NEW", &new), found("OLD", &old));
+        let made = |moved| {
+            format!(
+                "INSERT INTO witness_made VALUES ('{}', {new}, {moved});",
+                c.name
+            )
+        };
+        let left = format!("INSERT INTO witness_left VALUES ('{}', {old});", c.name);
         let set: String = c
             .fields
             .iter()
@@ -175,20 +189,34 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
         };
         for sql in [
             format!(
-                "CREATE TRIGGER IF NOT EXISTS witness_{}_as AFTER UPDATE ON {} WHEN {found}
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_as AFTER UPDATE ON {} WHEN {found_new}
                  BEGIN {set} END",
                 c.name,
                 quoted(&c.table)
             ),
             format!(
-                "CREATE TRIGGER IF NOT EXISTS witness_{}_ai AFTER INSERT ON {} WHEN {found}
-                 BEGIN {made} END",
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_ai AFTER INSERT ON {} WHEN {found_new}
+                 BEGIN {} END",
+                c.name,
+                quoted(&c.table),
+                made(0)
+            ),
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_au AFTER UPDATE ON {}
+                 WHEN {old} <> {new} AND {found_new} BEGIN {} END",
+                c.name,
+                quoted(&c.table),
+                made(1)
+            ),
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_al AFTER UPDATE ON {}
+                 WHEN {old} <> {new} AND {found_old} BEGIN {left} END",
                 c.name,
                 quoted(&c.table)
             ),
             format!(
-                "CREATE TRIGGER IF NOT EXISTS witness_{}_au AFTER UPDATE ON {}
-                 WHEN {old} <> {new} AND {found} BEGIN {made} END",
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_ad AFTER DELETE ON {} WHEN {found_old}
+                 BEGIN {left} END",
                 c.name,
                 quoted(&c.table)
             ),
@@ -226,12 +254,16 @@ impl Writes {
         self.removed.retain(|at, _| {
             !(natural(&at.0) && current.contains_key(at) && !self.after.contains_key(at))
         });
-        let remade: BTreeSet<(String, String)> =
-            rows(conn, "SELECT collection, key FROM witness_made", &[])
-                .await
-                .iter()
-                .map(|row| (text(&row[0]), text(&row[1])))
-                .collect();
+        let remade: BTreeSet<(String, String)> = rows(
+            conn,
+            "SELECT collection, key FROM witness_made
+              WHERE moved OR (collection, key) IN (SELECT collection, key FROM witness_left)",
+            &[],
+        )
+        .await
+        .iter()
+        .map(|row| (text(&row[0]), text(&row[1])))
+        .collect();
         let mut set: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for row in rows(conn, "SELECT collection, key, field FROM witness_set", &[]).await {
             set.entry((text(&row[0]), text(&row[1])))
@@ -388,7 +420,11 @@ impl Writes {
     /// After a kernel step: the rows as it left them.
     pub async fn after(&mut self, conn: &mut SqliteConnection, replica: &Replica) {
         witness(conn, replica).await;
-        for sql in ["DELETE FROM witness_made", "DELETE FROM witness_set"] {
+        for sql in [
+            "DELETE FROM witness_made",
+            "DELETE FROM witness_set",
+            "DELETE FROM witness_left",
+        ] {
             sqlx::query(sql).execute(&mut *conn).await.unwrap();
         }
         self.after = now(conn, replica).await;
@@ -426,7 +462,7 @@ impl Writes {
                 next.insert(key, row.clone());
             }
         }
-        for table in ["witness_made", "witness_set"] {
+        for table in ["witness_made", "witness_set", "witness_left"] {
             for row in rows(
                 conn,
                 &format!("SELECT rowid, collection, key FROM {table}"),
