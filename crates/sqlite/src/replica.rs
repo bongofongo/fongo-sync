@@ -663,7 +663,10 @@ fn capture_names_free(db: &Db, registry: &Registry) -> Result<()> {
     let needed: BTreeSet<String> = registry
         .collections()
         .iter()
-        .flat_map(|c| ["ai", "au", "ad"].map(|s| format!("fongo_{}_{s}", c.name).to_lowercase()))
+        .flat_map(|c| {
+            ["_ai", "_au", "_ad", "$moved_au"]
+                .map(|s| format!("fongo_{}{s}", c.name).to_lowercase())
+        })
         .collect();
     for row in db.query(
         "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'fongo%'",

@@ -22,6 +22,12 @@ pub(crate) const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
 const QUIET: &str = "WHEN COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
 
+/// The end of [`QUIET`] with a further condition joined to it, as an update trigger named
+/// `fongo_<collection>_au` has it only where it runs for rows that keep their key: by it a
+/// reader of the schema knows that trigger for one that leaves a row whose key changed to the
+/// trigger laid for those.
+pub(crate) const LEAVES: &str = "<> 1 AND ";
+
 /// Counts one write in [`crate::store::WRITTEN`], the first making the count.
 const COUNT_WRITE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 1)
      ON CONFLICT (key) DO UPDATE SET value = value + 1";
@@ -195,6 +201,19 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
         }
     }
     let watched: Vec<String> = watched.iter().map(|w| quoted(w)).collect();
+    let mut moving: Vec<String> = c.key_columns().iter().map(|k| k.to_string()).collect();
+    for alias in ["rowid", "oid", "_rowid_"] {
+        if !moving.iter().any(|w| w.eq_ignore_ascii_case(alias)) {
+            moving.push(alias.into());
+        }
+    }
+    let moving: Vec<String> = moving.iter().map(|w| quoted(w)).collect();
+    // Exactly one of the two update triggers runs for an update: the plain one where the row
+    // keeps its key, as the recorded key spells it, and the other where it does not.
+    let stays = match &c.key {
+        Key::Minted { column } => format!("OLD.{0} = NEW.{0}", quoted(column)),
+        Key::Natural { .. } => format!("{old} = {new}"),
+    };
     // Each write is counted, and the row it marks takes its number. A row moved to another key
     // leaves the old key before it arrives at the new one: the old key takes the number before
     // the new key's.
@@ -211,21 +230,18 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
     // home where the mark it reaches holds that number and says only that a row moved from
     // there. At any other key a row has left, it is a new row if the kernel holds an entity for
     // that key; if it holds none the row is new there whatever the mark says, so the mark
-    // keeps what the row carries. A row whose key stays gives 0, which leaves the mark's `gone`
-    // as it is. This runs before the key left is marked, which overwrites what its mark
-    // carried, and is one statement so that an update off the key pays for one.
+    // keeps what the row carries. This runs before the key left is marked, which overwrites
+    // what its mark carried.
     let reach = match &c.key {
-        Key::Minted { .. } => stamp,
+        Key::Minted { .. } => stamp.clone(),
         Key::Natural { .. } => format!(
             "INSERT INTO fongo_dirty (collection, key, at, seq, gone)
              VALUES ('{name}', {new}, {NOW}, {THIS_WRITE},
-                     CASE WHEN {old} = {new} THEN 0
-                          ELSE COALESCE((SELECT gone FROM fongo_dirty
-                                          WHERE collection = '{name}' AND key = {old} AND gone < 0),
-                                        1 - {THIS_WRITE}) END)
+                     COALESCE((SELECT gone FROM fongo_dirty
+                                WHERE collection = '{name}' AND key = {old} AND gone < 0),
+                              1 - {THIS_WRITE}))
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
-                gone = CASE WHEN excluded.gone = 0 THEN gone
-                            WHEN gone <= 0 THEN excluded.gone
+                gone = CASE WHEN gone <= 0 THEN excluded.gone
                             WHEN gone = 1 AND excluded.gone = -seq THEN 1
                             WHEN EXISTS (SELECT 1 FROM fongo_ids
                                           WHERE collection = '{name}' AND key = {new}) THEN 2
@@ -241,13 +257,20 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
                 gone = CASE WHEN gone > 0 THEN 2 ELSE 0 END; END"
         ),
         format!(
-            "CREATE TRIGGER fongo_{name}_au AFTER UPDATE OF {} ON {table} {QUIET} BEGIN {COUNT_UPDATE};
+            "CREATE TRIGGER fongo_{name}_au AFTER UPDATE OF {} ON {table} {QUIET} AND {stays}
+             BEGIN {COUNT_UPDATE}; {stamp} END",
+            watched.join(", ")
+        ),
+        format!(
+            "CREATE TRIGGER {} AFTER UPDATE OF {} ON {table} {QUIET} AND NOT ({stays})
+             BEGIN {COUNT_UPDATE};
              {reach}
              INSERT INTO fongo_dirty (collection, key, at, gone, seq)
-             SELECT '{name}', {old}, {NOW}, 1, {THIS_WRITE} - 1 WHERE {old} <> {new}
+             VALUES ('{name}', {old}, {NOW}, 1, {THIS_WRITE} - 1)
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
                 gone = max(gone, 1); END",
-            watched.join(", ")
+            quoted(&format!("fongo_{name}$moved_au")),
+            moving.join(", ")
         ),
         format!(
             "CREATE TRIGGER fongo_{name}_ad AFTER DELETE ON {table} {QUIET} BEGIN {COUNT_WRITE};

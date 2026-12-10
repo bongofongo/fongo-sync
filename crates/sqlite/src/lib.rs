@@ -60,8 +60,9 @@
 //! Names beginning `fongo_`, in any case, are reserved to the kernel and its client, for tables,
 //! indexes and triggers; a registry naming such a table is refused. What the kernel does to
 //! objects so named: `install`, `install_step`, `resume`, `suspend` and `uninstall` drop the
-//! capture triggers, those named `fongo_<collection>_ai`, `_au` or `_ad` whose body marks rows
-//! in `fongo_dirty`; `uninstall` drops the tables any layout of the kernel made (from
+//! capture triggers, those named `fongo_<collection>_ai`, `_au` or `_ad`, or
+//! `fongo_<collection>$moved_au`, whose body marks rows in
+//! `fongo_dirty`; `uninstall` drops the tables any layout of the kernel made (from
 //! `fongo_alias` to `fongo_shadow`, a fixed list) and those whose names begin exactly
 //! `fongo_client_`; a first install drops the latter. Every call reads the kernel's objects
 //! from the schema by name. Nothing else so named is touched, but an application's object
@@ -138,10 +139,8 @@
 //! unique index. Outside it, ignored tests record what is known not to hold: with foreign keys
 //! off, a reference to an id taken again after its row was collected gone can be lost (as with
 //! ordinary collects), and natural rows naming a row that is gone make steps cost many times one
-//! collect; many rows that cannot be collected yet, among others, make every step read them
-//! again; and with an identity no index enforces, a first install in steps can send changes that
-//! differ from a whole install's where it gives up a row found to be one with another whose id
-//! was taken again before it was adopted.
+//! collect; and many rows that cannot be collected yet, among others, make every step read them
+//! again.
 
 mod adopt;
 mod collect;

@@ -42,6 +42,7 @@ pub async fn lock(conn: &mut SqliteConnection) -> LockedSqliteHandle<'_> {
 /// downgrade starts from: marks without the number of their write, indexed by time, and capture
 /// triggers that number none. The layout recorded is left for the caller to set.
 pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
+    one_update_trigger(conn).await;
     let triggers = rows(
         conn,
         "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%INTO fongo_dirty%'",
@@ -57,7 +58,7 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
             let end = count + old[count..].find(';').unwrap() + 1;
             old = format!("{}{}", &old[..count], &old[end..]);
         }
-        let old = uncarried(&old)
+        let old = old
             .replace(
                 ", (SELECT value FROM fongo_meta WHERE key = 'written') - 1",
                 "",
@@ -81,35 +82,69 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
     }
 }
 
-/// The text of a capture trigger as builds laid it before a natural row's mark carried the key
-/// the row left: an update stamps the key reached and nothing more.
-fn uncarried(sql: &str) -> String {
-    let Some(carried) = sql.find("gone < 0") else {
-        return sql.to_string();
-    };
-    let start = sql[..carried].rfind("INSERT INTO fongo_dirty").unwrap();
-    let end = carried + sql[carried..].find(';').unwrap() + 1;
-    let reach = &sql[start..end];
-    let value = reach[..reach.find("CASE WHEN").unwrap()]
-        .rfind(',')
-        .unwrap();
-    let conflict = reach.find("ON CONFLICT").unwrap();
-    let set = reach[..reach.find("gone = CASE").unwrap()]
-        .rfind(',')
-        .unwrap();
-    format!(
-        "{}{}) {};{}",
-        &sql[..start],
-        reach[..value].replace(", seq, gone)", ", seq)"),
-        &reach[conflict..set],
-        &sql[end..]
+/// Whether a trigger is one a build from before this one takes for a capture trigger of its
+/// own, which its install drops before laying its three.
+pub fn an_earlier_build_drops(name: &str, sql: &str) -> bool {
+    name.starts_with("fongo_")
+        && ["_ai", "_au", "_ad"].iter().any(|s| name.ends_with(s))
+        && sql.contains("INTO fongo_dirty")
+}
+
+/// Replaces each collection's two update triggers by the one that builds laid before a row
+/// that moved had a trigger of its own, and before a natural row's mark carried the key the
+/// row left: it stamps the key reached, and marks the key left where the two differ.
+async fn one_update_trigger(conn: &mut SqliteConnection) {
+    let moved = rows(
+        conn,
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%$moved!_au' ESCAPE '!'",
+        &[],
     )
+    .await;
+    for t in moved {
+        let (Value::Text(name), Value::Text(moved)) = (&t[0], &t[1]) else {
+            panic!("a trigger without a name or text");
+        };
+        assert!(an_earlier_build_drops(name, moved), "{name}");
+        let plain = name.replace("$moved_au", "_au");
+        let found = rows(
+            conn,
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+            &[Value::Text(plain.clone())],
+        )
+        .await;
+        let Value::Text(update) = &found[0][0] else {
+            panic!("a trigger without text");
+        };
+        let quiet = update.find("<> 1 AND ").unwrap() + "<> 1".len();
+        let begin = update.find("BEGIN").unwrap();
+        let stays = update[quiet + " AND ".len()..begin].trim();
+        let leave = &moved[moved.rfind("INSERT INTO fongo_dirty").unwrap()..];
+        let values = leave.find("VALUES (").unwrap();
+        let conflict = leave.find("ON CONFLICT").unwrap();
+        let tuple = leave[values + "VALUES (".len()..conflict].trim_end();
+        let leave = format!(
+            "{}SELECT {} WHERE NOT ({stays}) {}",
+            &leave[..values],
+            tuple.strip_suffix(')').unwrap(),
+            &leave[conflict..]
+        );
+        let body = update[begin..].trim_end().strip_suffix("END").unwrap();
+        let old = format!("{} {body} {leave}", &update[..quiet]);
+        for sql in [
+            format!("DROP TRIGGER \"{name}\""),
+            format!("DROP TRIGGER \"{plain}\""),
+            old,
+        ] {
+            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+        }
+    }
 }
 
 /// Lays the capture triggers as the build before a mark carried anything laid them, which is
 /// what that build's install over this database does. Everything else it does with marks this
 /// build does alike.
 pub async fn earlier_triggers(conn: &mut SqliteConnection) {
+    one_update_trigger(conn).await;
     let triggers = rows(
         conn,
         "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%INTO fongo_dirty%'",
@@ -120,11 +155,8 @@ pub async fn earlier_triggers(conn: &mut SqliteConnection) {
         let (Value::Text(name), Value::Text(sql)) = (&t[0], &t[1]) else {
             panic!("a trigger without a name or text");
         };
-        let old = uncarried(sql);
-        assert!(!old.contains("gone <"), "{old}");
-        for sql in [format!("DROP TRIGGER \"{name}\""), old] {
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
-        }
+        assert!(an_earlier_build_drops(name, sql), "{name}");
+        assert!(!sql.contains("gone <"), "{sql}");
     }
 }
 

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use fongo_sync_sqlite::core::model;
 use fongo_sync_sqlite::core::{Change, DELETED, Strategy};
-use fongo_sync_sqlite::{Collection, Error, LocalDefault, Made, Registry, Replica};
+use fongo_sync_sqlite::{Collection, Error, LocalDefault, Made, Registry, Replica, Resume};
 use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -280,6 +280,61 @@ async fn a_natural_key_changed_through_the_rowid_is_sent() {
         same_everywhere(&mut peers, "SELECT n || ' ' || oid FROM counts").await,
         ["7 b"]
     );
+}
+
+/// An update that names the key, or the rowid, and leaves the key as it was is an edit: the row
+/// stays marked as present, and only the field it changed is sent.
+#[tokio::test]
+async fn an_update_naming_the_key_that_keeps_it_is_an_edit() {
+    let schema = &[
+        "CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)",
+    ];
+    fn both() -> Registry {
+        Registry::new(vec![
+            Collection::natural("tags", "tags", &["tag"])
+                .field("tag")
+                .field("n"),
+            Collection::minted("items", "items", "id").field("title"),
+        ])
+        .unwrap()
+    }
+    let read = "SELECT tag || ' ' || n FROM tags UNION ALL SELECT 'item ' || title FROM items
+                ORDER BY 1";
+    let writes = [
+        ("UPDATE tags SET tag = 'b', n = 4 WHERE tag = 'b'", "n"),
+        ("UPDATE tags SET tag = tag, n = 4", "n"),
+        ("UPDATE tags SET rowid = rowid, n = 4", "n"),
+        ("UPDATE items SET id = id, title = 'four'", "title"),
+        ("UPDATE items SET rowid = rowid, title = 'four'", "title"),
+        ("UPDATE items SET oid = oid, title = 'four'", "title"),
+    ];
+    for (n, (write, field)) in writes.into_iter().enumerate() {
+        let world = World::new(77 + n as u64);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, schema, both).await;
+        peers[0]
+            .run("INSERT INTO tags (tag, n) VALUES ('b', 1)")
+            .await;
+        peers[0]
+            .run("INSERT INTO items (id, title) VALUES (1, 'one')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[0].run(write).await;
+        let gone = "SELECT count(*) FROM fongo_dirty WHERE gone <> 0";
+        assert_eq!(peers[0].int(gone).await, 0, "{write}");
+        let sent = peers[0].push(&mut hub).await;
+        let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, [field], "{write}");
+        settle(&mut peers, &mut hub).await;
+        let shown: &[&str] = if field == "n" {
+            &["b 4", "item one"]
+        } else {
+            &["b 1", "item four"]
+        };
+        assert_eq!(same_everywhere(&mut peers, read).await, shown, "{write}");
+    }
 }
 
 // What the application's triggers write while the kernel writes is not captured. These two
@@ -1802,6 +1857,160 @@ async fn marks_that_carry_a_key_are_read_by_an_earlier_build() {
         let written = peers[0].lines(read).await;
         settle(&mut peers, &mut hub).await;
         assert_eq!(same_everywhere(&mut peers, read).await, written);
+    }
+}
+
+/// A build from before a moved row had a trigger of its own takes that trigger for one of its
+/// capture triggers and drops it at its install, with the others; the three it lays then
+/// capture a row that moves and one that does not, and this build's install lays its own again.
+#[tokio::test]
+async fn an_earlier_build_drops_the_trigger_for_moved_rows_and_captures_alone() {
+    let schema = &[
+        "CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER, note TEXT)",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)",
+    ];
+    fn both() -> Registry {
+        Registry::new(vec![
+            Collection::natural("tags", "tags", &["tag"])
+                .field("tag")
+                .field("n")
+                .field("note"),
+            Collection::minted("items", "items", "id").field("title"),
+        ])
+        .unwrap()
+    }
+    let triggers = "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'fongo%'
+                    ORDER BY 1";
+    let read = "SELECT tag || ' ' || n FROM tags UNION ALL SELECT 'item ' || title FROM items
+                ORDER BY 1";
+    let world = World::new(75);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, both).await;
+    let laid = peers[0].lines(triggers).await;
+    assert_eq!(
+        laid,
+        [
+            "fongo_items$moved_au",
+            "fongo_items_ad",
+            "fongo_items_ai",
+            "fongo_items_au",
+            "fongo_tags$moved_au",
+            "fongo_tags_ad",
+            "fongo_tags_ai",
+            "fongo_tags_au",
+        ]
+    );
+    for sql in [
+        "INSERT INTO tags (tag, n) VALUES ('a', 1), ('c', 3)",
+        "INSERT INTO items (id, title) VALUES (1, 'one'), (2, 'two')",
+    ] {
+        peers[0].run(sql).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    // The write check counts a row that reaches a key as written there whole.
+    peers[0].checking = false;
+    support::earlier_triggers(&mut peers[0].conn).await;
+    assert_eq!(
+        peers[0].lines(triggers).await,
+        [
+            "fongo_items_ad",
+            "fongo_items_ai",
+            "fongo_items_au",
+            "fongo_tags_ad",
+            "fongo_tags_ai",
+            "fongo_tags_au",
+        ]
+    );
+    for sql in [
+        "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+        "UPDATE tags SET n = 4 WHERE tag = 'c'",
+        "UPDATE items SET id = 7 WHERE id = 1",
+        "UPDATE items SET title = 'TWO' WHERE id = 2",
+    ] {
+        peers[0].run(sql).await;
+    }
+    let written = peers[0].lines(read).await;
+    assert_eq!(written, ["b 1", "c 4", "item TWO", "item one"]);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, read).await, written);
+    world.later(5);
+    peers[0].install().await;
+    assert_eq!(peers[0].lines(triggers).await, laid);
+    for sql in [
+        "UPDATE tags SET tag = 'd', n = 5 WHERE tag = 'c'",
+        "UPDATE tags SET n = 2 WHERE tag = 'b'",
+        "UPDATE items SET id = 8, title = 'two' WHERE id = 2",
+        "UPDATE items SET title = 'ONE' WHERE id = 7",
+    ] {
+        peers[0].run(sql).await;
+    }
+    let written = peers[0].lines(read).await;
+    assert_eq!(written, ["b 2", "d 5", "item ONE", "item two"]);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, read).await, written);
+}
+
+/// Without its trigger for moved rows a collection's row that changes its key goes unseen, so
+/// the loss of that trigger is capture lost, as the loss of any of the other three is: calls
+/// refuse until a resume has compared the tables.
+#[tokio::test]
+async fn a_dropped_trigger_for_moved_rows_is_capture_lost() {
+    let schema = &[
+        "CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER, note TEXT)",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)",
+    ];
+    fn both() -> Registry {
+        Registry::new(vec![
+            Collection::natural("tags", "tags", &["tag"])
+                .field("tag")
+                .field("n")
+                .field("note"),
+            Collection::minted("items", "items", "id").field("title"),
+        ])
+        .unwrap()
+    }
+    let read = "SELECT tag || ' ' || n FROM tags UNION ALL SELECT 'item ' || title FROM items
+                ORDER BY 1";
+    for (dropped, moves) in [
+        (
+            "fongo_tags$moved_au",
+            "UPDATE tags SET tag = 'b' WHERE tag = 'a'",
+        ),
+        (
+            "fongo_items$moved_au",
+            "UPDATE items SET id = 7 WHERE id = 1",
+        ),
+    ] {
+        let world = World::new(76);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, schema, both).await;
+        for sql in [
+            "INSERT INTO tags (tag, n) VALUES ('a', 1)",
+            "INSERT INTO items (id, title) VALUES (1, 'one')",
+        ] {
+            peers[0].run(sql).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[0].checking = false;
+        peers[0].run(&format!("DROP TRIGGER \"{dropped}\"")).await;
+        peers[0].run(moves).await;
+        let p = &mut peers[0];
+        let collected = p.replica.collect(&mut p.conn).await;
+        assert!(
+            matches!(collected, Err(Error::Suspended)),
+            "{dropped}: {collected:?}"
+        );
+        assert!(p.replica.suspended(&mut p.conn).await.unwrap(), "{dropped}");
+        p.replica.resume(&mut p.conn, Resume::Send).await.unwrap();
+        let written = peers[0].lines(read).await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, read).await,
+            written,
+            "{dropped}"
+        );
     }
 }
 
