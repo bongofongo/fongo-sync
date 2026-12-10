@@ -422,7 +422,7 @@ struct Tally {
     removed: usize,
 }
 
-/// A queue row's hash, size, tries, when it is due and refusal.
+/// A queue row's hash, size, tries, when it is due, refusal and when it was added.
 type QueuedRow = (Vec<u8>, i64, i64, i64, Option<i64>, i64);
 
 struct World {
