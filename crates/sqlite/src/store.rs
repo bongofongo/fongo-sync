@@ -10,7 +10,7 @@ use fongo_sync_core::{Gid, Hlc, Value};
 
 use crate::db::{Db, as_gid, as_text, loaded, stored};
 use crate::error::{Error, Result};
-use crate::tables::LEAVES;
+use crate::tables::{KERNEL_VARIABLES, LEAVES};
 
 /// The kernel's own tables. Layout 6: facts as `source::admit` keeps them, a row image and the
 /// entity each local row stands for, the rows written since the last collect with the number of
@@ -701,6 +701,13 @@ impl Source for Facts<'_> {
                 ));
             }
         }
+        debug_assert!(
+            params.len() <= KERNEL_VARIABLES,
+            "a lookup by {} fields binds {} variables, more than the {KERNEL_VARIABLES} every \
+             connection is checked to allow",
+            fields.len(),
+            params.len()
+        );
         let found: BTreeSet<Gid> = self
             .db
             .answer(&sql, &params)
