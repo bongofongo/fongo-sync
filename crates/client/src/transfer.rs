@@ -69,8 +69,8 @@ pub(crate) enum Outcome {
 
 /// Whether a failure is the file's own, to set it aside and go on with the next: the store
 /// failed on it, or the server answered it in a way this build does not expect. A transport
-/// failure, a clock too far off, a removed device, a server over a temporary limit or a database
-/// failure ends the run.
+/// failure, a clock too far off, a removed device, a library the server no longer serves, a server
+/// over a temporary limit or a database failure ends the run.
 pub(crate) fn file_failure(error: &Error) -> bool {
     match error {
         Error::Store(_) | Error::MalformedResponse(_) => true,
@@ -81,7 +81,13 @@ pub(crate) fn file_failure(error: &Error) -> bool {
 
 /// Whether a refusal is the run's rather than one request's.
 fn ends_the_run(code: ErrorCode) -> bool {
-    matches!(code, ErrorCode::DeviceRemoved | ErrorCode::RateLimited)
+    matches!(
+        code,
+        ErrorCode::DeviceRemoved
+            | ErrorCode::RateLimited
+            | ErrorCode::LibraryLapsed
+            | ErrorCode::LibraryDeleted
+    )
 }
 
 /// A request's answer: its body, or the code the server refused it with. Any other failure is

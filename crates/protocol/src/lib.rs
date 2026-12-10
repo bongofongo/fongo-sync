@@ -143,8 +143,9 @@ pub use request::{
 };
 pub use wire::DecodeError;
 
-/// The protocol version a server reports in [`api::Capabilities`]. It changes when any message,
-/// encoding or derivation in this crate changes incompatibly.
+/// The protocol version this crate speaks, which a server serving it lists in
+/// [`api::Capabilities`]. It changes when any message, encoding or derivation in this crate changes
+/// incompatibly; additions a client may ignore do not change it.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Settings for this crate's property tests: proptest's own, with the cases drawn from one fixed

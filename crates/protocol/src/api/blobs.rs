@@ -91,6 +91,7 @@ impl From<FileLayout> for BlobInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobState {
     pub complete: bool,
+    #[serde(deserialize_with = "super::null_as_empty")]
     pub have: Vec<HaveChunk>,
 }
 
@@ -256,12 +257,14 @@ pub struct BlobIds {
 /// The answer to a query: those of the ids asked about that are complete on the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteBlobs {
+    #[serde(deserialize_with = "super::null_as_empty")]
     pub complete: Vec<BlobId>,
 }
 
 /// The answer to a claim: those of the ids claimed that are not complete on the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissingBlobs {
+    #[serde(deserialize_with = "super::null_as_empty")]
     pub missing: Vec<BlobId>,
 }
 

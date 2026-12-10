@@ -71,6 +71,9 @@ codes! {
     DeviceLimit = "device_limit", 403, "the library has as many devices as it may";
     NotFound = "not_found", 404, "no such endpoint";
     LibraryNotFound = "library_not_found", 404, "no such library";
+    LibraryLapsed = "library_lapsed", 402,
+        "the library's subscription lapsed; the server keeps its copy but serves nothing until it is renewed";
+    LibraryDeleted = "library_deleted", 410, "the server deleted this library's copy";
     BlobNotFound = "blob_not_found", 404, "no such blob";
     MethodNotAllowed = "method_not_allowed", 405, "method not allowed on this endpoint";
     LibraryExists = "library_exists", 409, "a library with this id already exists";
@@ -105,19 +108,85 @@ impl<'de> Deserialize<'de> for ErrorCode {
 }
 
 /// The JSON body of every error response. `message` is for people: a client acts on `code`, and a
-/// server may word the message otherwise.
+/// server may word the message otherwise. `fallback`, when present, is a code for a client that
+/// does not know `code` to act on instead, so that a code added after this revision reaches the
+/// clients from this revision on that were made before it.
+///
+/// Each field is read on its own: one that is absent, `null` or of another type reads as
+/// [`ErrorCode::Unknown`], an empty message or no fallback, and the others are read all the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
+    #[serde(default = "unknown", deserialize_with = "code_or_unknown")]
     pub code: ErrorCode,
+    #[serde(default, deserialize_with = "or_default")]
     pub message: String,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fallback: Option<ErrorCode>,
+}
+
+/// A field's value, or another value that is not one.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Either<T> {
+    Read(T),
+    Other(serde::de::IgnoredAny),
+}
+
+fn unknown() -> ErrorCode {
+    ErrorCode::Unknown
+}
+
+fn code_or_unknown<'de, D: Deserializer<'de>>(d: D) -> Result<ErrorCode, D::Error> {
+    Ok(match Either::deserialize(d)? {
+        Either::Read(code) => code,
+        Either::Other(_) => ErrorCode::Unknown,
+    })
+}
+
+fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(match Either::deserialize(d)? {
+        Either::Read(value) => value,
+        Either::Other(_) => T::default(),
+    })
 }
 
 impl ErrorBody {
-    /// The body for `code`, with its fixed message.
+    /// The body for `code`, with its fixed message and its [`ErrorCode::fallback`].
     pub fn new(code: ErrorCode) -> ErrorBody {
         ErrorBody {
             code,
             message: code.message().to_owned(),
+            fallback: code.fallback(),
+        }
+    }
+
+    /// The code to act on: `code` where this version knows it, otherwise `fallback` where it
+    /// knows that, otherwise [`ErrorCode::Unknown`].
+    pub fn acted_on(&self) -> ErrorCode {
+        match (self.code, self.fallback) {
+            (ErrorCode::Unknown, Some(fallback)) => fallback,
+            (code, _) => code,
+        }
+    }
+}
+
+impl ErrorCode {
+    /// The code a server sends as [`ErrorBody::fallback`] with this one: [`ErrorCode::NotEntitled`]
+    /// for [`ErrorCode::LibraryLapsed`] and [`ErrorCode::LibraryNotFound`] for
+    /// [`ErrorCode::LibraryDeleted`], which every client that reads a fallback knows; none for the
+    /// codes of the first version. A code added after this revision names one that clients made
+    /// before it know.
+    pub fn fallback(self) -> Option<ErrorCode> {
+        match self {
+            ErrorCode::LibraryLapsed => Some(ErrorCode::NotEntitled),
+            ErrorCode::LibraryDeleted => Some(ErrorCode::LibraryNotFound),
+            _ => None,
         }
     }
 }
@@ -156,7 +225,7 @@ mod tests {
 
     #[test]
     fn every_code_round_trips_through_its_string() {
-        assert_eq!(ErrorCode::ALL.len(), 28);
+        assert_eq!(ErrorCode::ALL.len(), 30);
         for &code in ErrorCode::ALL {
             assert_eq!(ErrorCode::parse(code.as_str()), code);
             assert!((400..600).contains(&code.status()));

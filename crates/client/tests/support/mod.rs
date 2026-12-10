@@ -121,6 +121,9 @@ pub struct State {
     pub allowance: Option<u64>,
     /// Rewrites each chunk served, given its blob and index.
     tamper_chunk: Option<TamperChunk>,
+    /// Adds to every object of every JSON answer a field no version names, as a later version
+    /// of the protocol may.
+    pub widen: bool,
     /// Rewrites the answer to each begin that does not refuse.
     lie_have: Option<LieHave>,
     /// Answers each `GET` of a blob, `complete` and `whole` with this shape, where it gives one.
@@ -179,6 +182,33 @@ fn error(code: ErrorCode) -> Response {
     }
 }
 
+/// `response` with a field no version names added to every object of its body, where the body is
+/// JSON.
+fn widened(mut response: Response) -> Response {
+    fn widen(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.values_mut().for_each(widen);
+                fields.insert("from_a_later_version".into(), serde_json::json!({"n": [1]}));
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(widen),
+            _ => {}
+        }
+    }
+    let json = response
+        .headers
+        .iter()
+        .any(|(n, v)| n == "content-type" && v == "application/json");
+    if let (true, Ok(mut body)) = (
+        json,
+        serde_json::from_slice::<serde_json::Value>(&response.body),
+    ) {
+        widen(&mut body);
+        response.body = serde_json::to_vec(&body).unwrap();
+    }
+    response
+}
+
 fn json<T: serde::Serialize>(status: u16, value: &T) -> Response {
     Response {
         status,
@@ -202,6 +232,7 @@ impl Server {
             state: Mutex::new(State {
                 caps: Capabilities {
                     protocol_version: PROTOCOL_VERSION,
+                    protocol_versions: Vec::new(),
                     blobs: false,
                     notifications: true,
                     skew_secs: 300,
@@ -243,6 +274,7 @@ impl Server {
                 entitled: true,
                 allowance: None,
                 tamper_chunk: None,
+                widen: false,
                 lie_have: None,
                 lie_info: None,
                 store_wrong: None,
@@ -649,6 +681,11 @@ impl Server {
                 response
             }
             None => state.handle(&request).unwrap_or_else(error),
+        };
+        let response = if state.widen {
+            widened(response)
+        } else {
+            response
         };
         state.answered.push(response.body.len());
         if state.hang_at == Some((n, true)) {

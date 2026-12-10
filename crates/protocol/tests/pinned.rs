@@ -119,6 +119,7 @@ fn the_existing_json_messages_do_not_drift() {
     let recovery = SigningKey::from_bytes(&[4; 32]).verifying_key();
     let caps = Capabilities {
         protocol_version: 1,
+        protocol_versions: Vec::new(),
         blobs: false,
         notifications: true,
         skew_secs: 300,
@@ -299,6 +300,8 @@ fn error_codes_and_headers_do_not_drift() {
         ("device_limit", 403),
         ("not_found", 404),
         ("library_not_found", 404),
+        ("library_lapsed", 402),
+        ("library_deleted", 410),
         ("blob_not_found", 404),
         ("method_not_allowed", 405),
         ("library_exists", 409),

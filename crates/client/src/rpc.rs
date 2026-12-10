@@ -59,8 +59,10 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Rpc<'_, T, N> {
         if (200..300).contains(&response.status) {
             return Ok(response.body);
         }
+        // A body this version cannot read, or whose code and fallback it does not know, is a
+        // refusal all the same.
         let code = serde_json::from_slice::<ErrorBody>(&response.body)
-            .map_or(ErrorCode::Unknown, |body| body.code);
+            .map_or(ErrorCode::Unknown, |body| body.acted_on());
         Err(match code {
             ErrorCode::StaleRequest => Error::ClockSkew,
             code => Error::Server {
@@ -70,24 +72,26 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Rpc<'_, T, N> {
         })
     }
 
-    /// The server's capabilities, refusing a server that speaks another protocol version.
+    /// The server's capabilities, refusing a server that does not serve this client's protocol
+    /// version.
     pub(crate) async fn capabilities(&self) -> Result<Capabilities, Error> {
         let body = self
             .call(Method::Get, CAPABILITIES_PATH.to_owned(), Body::Empty, None)
             .await?;
         let caps: Capabilities = json(&body, "capabilities are not the documented JSON")?;
-        if caps.protocol_version > PROTOCOL_VERSION {
+        if caps.serves(PROTOCOL_VERSION) {
+            return Ok(caps);
+        }
+        let mut served = caps.protocol_versions.iter().copied();
+        if caps.protocol_version > PROTOCOL_VERSION && served.all(|v| v > PROTOCOL_VERSION) {
             return Err(Error::NewerProtocol {
                 server: caps.protocol_version,
                 client: PROTOCOL_VERSION,
             });
         }
-        if caps.protocol_version < PROTOCOL_VERSION {
-            return Err(Error::MalformedResponse(
-                "capabilities name a protocol version older than the first",
-            ));
-        }
-        Ok(caps)
+        Err(Error::MalformedResponse(
+            "capabilities name no protocol version this client speaks, and one older than it",
+        ))
     }
 }
 

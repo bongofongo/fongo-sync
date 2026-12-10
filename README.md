@@ -383,6 +383,27 @@ anyone who holds the library secret. The storage adapter answers what a device n
 state to follow these rules (see [Files](#files)); the client uploads files and downloads them,
 those of automatic fields and any the application asks for.
 
+Later versions of the protocol add to it without breaking the clients from this revision on. A
+client ignores any field of a JSON answer it does not know, and reads a list written as `null`,
+as some encoders write an empty one, as empty. A server names the versions it serves
+in its capabilities: `protocol_version` is the newest, and `protocol_versions`, when present, lists
+every one, as in `{"protocol_version": 2, "protocol_versions": [1, 2], ...}`; absent, `null` or
+empty, it is `[protocol_version]`. A client goes on where its own version is served. Otherwise it
+fails with `Error::NewerProtocol` where `protocol_version` and every listed version are above its
+own, and in any other case with `Error::MalformedResponse`, as for
+`{"protocol_version": 2, "protocol_versions": [0, 2]}` or
+`{"protocol_version": 1, "protocol_versions": [2]}`. A request names no version, and is one of
+version 1. Every error answer is a body `{"code": "...", "message": "..."}`, and a code added
+after this revision comes with a `fallback` that the clients made before it know. The two codes
+this revision adds carry one too, though every client that reads `fallback` knows them:
+`{"code": "library_lapsed", "message": "...", "fallback": "not_entitled"}` (402: the library's
+subscription lapsed past the read-only stage, and the server serves nothing of it until it is
+renewed) and `{"code": "library_deleted", "message": "...", "fallback": "library_not_found"}`
+(410: the server deleted its copy). A client reads each field of the body on its own, so that a
+`message` or `fallback` it cannot read loses no `code`, and acts on `code` where it knows it,
+otherwise on `fallback` where it knows that; a body whose code and fallback it knows neither of,
+or that it cannot read, is a refusal it does not know, never a malformed answer.
+
 `fongo-sync-client` drives a `Replica` against such a server: `sync` reads what devices appended
 after its cursor, refuses envelopes it cannot trust, waits at one from a signer the device list
 does not hold yet, stops at one a later version of the protocol may have written and reports it,
@@ -471,7 +492,7 @@ library id, and passes it to `create_library_with_entitlement`, which never stor
 a repeat after a lost response succeeds whatever the token, and the flag is cleared once it does,
 as a create made with stored credentials outside a pending creation could quietly make a deleted
 library again. `Error::standing` says what a refusal means for the device: removed, not a member,
-no such library, not entitled, full, over its file allowance or at the device limit, each with
+no such library, lapsed, deleted, not entitled, full, over its file allowance or at the device limit, each with
 what to tell the user and do. A library that is not entitled is read-only: its syncs still
 receive, and the device's own edits wait in its outbox until a renewed entitlement lets the next
 sync send them. Where the server offers files, `library_status` reads whether the library is

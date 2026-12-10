@@ -5,8 +5,8 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use fongo_sync_client::protocol::api::{
-    BatchPage, ErrorBody, ErrorCode, Notification, ReadBatches, Route, StoredBatch, batches_path,
-    devices_path,
+    BatchPage, CAPABILITIES_PATH, ErrorBody, ErrorCode, Notification, ReadBatches, Route,
+    StoredBatch, batches_path, devices_path,
 };
 use fongo_sync_client::protocol::{
     DeviceId, LibraryId, LibraryKeys, SigningKey, generate_signing_key, random_nonce, seal,
@@ -14,9 +14,9 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Conflict, Held, Replica};
 use fongo_sync_client::{
-    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, SyncReport,
-    Transport, TransportError, add_device, create_library, join_library, max_envelope, sync,
-    sync_with, worth_syncing,
+    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, Standing,
+    SyncReport, Transport, TransportError, add_device, create_library, join_library, max_envelope,
+    sync, sync_with, worth_syncing,
 };
 use sqlx::SqliteConnection;
 use support::{
@@ -771,6 +771,78 @@ async fn garbage_and_refusals_from_the_server_are_typed_errors() {
     settle(&mut [a, b], &server).await;
 }
 
+/// An error body a later version of the protocol writes is a refusal, never a malformed answer:
+/// read by its code where this client knows it, otherwise by its fallback where it knows that,
+/// otherwise as a refusal it does not know, whatever other fields the body holds.
+#[tokio::test]
+async fn an_error_body_from_a_later_version_is_read_by_its_fallback() {
+    let server = Server::new();
+    let [mut a, b] = pair(&server).await;
+    a.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    let cases: [(&str, u16, ErrorCode, Option<Standing>); 9] = [
+        (
+            r#"{"code":"not_entitled","message":null}"#,
+            402,
+            ErrorCode::NotEntitled,
+            Some(Standing::NotEntitled),
+        ),
+        (
+            r#"{"code":"library_lapsed","message":3,"fallback":7}"#,
+            402,
+            ErrorCode::LibraryLapsed,
+            Some(Standing::LibraryLapsed),
+        ),
+        (
+            r#"{"code":7,"message":"m","fallback":"library_not_found"}"#,
+            404,
+            ErrorCode::LibraryNotFound,
+            Some(Standing::NoSuchLibrary),
+        ),
+        (r#"{"message":null}"#, 500, ErrorCode::Unknown, None),
+        (
+            r#"{"code":"library_frozen","message":"m","fallback":"not_entitled","detail":{"until":3}}"#,
+            451,
+            ErrorCode::NotEntitled,
+            Some(Standing::NotEntitled),
+        ),
+        (
+            r#"{"code":"library_frozen","message":"m","detail":{"until":3}}"#,
+            451,
+            ErrorCode::Unknown,
+            None,
+        ),
+        (
+            r#"{"code":"library_frozen","fallback":"library_thawing"}"#,
+            451,
+            ErrorCode::Unknown,
+            None,
+        ),
+        (
+            r#"{"code":"library_lapsed","message":"m","fallback":"not_entitled"}"#,
+            402,
+            ErrorCode::LibraryLapsed,
+            Some(Standing::LibraryLapsed),
+        ),
+        (
+            r#"{"code":"library_deleted","message":"m","fallback":"library_not_found","since":7}"#,
+            410,
+            ErrorCode::LibraryDeleted,
+            Some(Standing::LibraryDeleted),
+        ),
+    ];
+    for (body, status, code, standing) in cases {
+        server.respond(move |r| answer_if(r.method == Method::Post, status, body.as_bytes()));
+        let error = a.sync(&server).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Server { status: s, code: c } if s == status && c == code),
+            "{body}: {error:?}"
+        );
+        assert_eq!(error.standing(), standing, "{body}");
+        server.behave();
+    }
+    settle(&mut [a, b], &server).await;
+}
+
 /// A server over a temporary limit fails the sync with an error that reads as temporary and as no
 /// standing; nothing is lost, as the outbox stays and the next sync sends it. Any refusal of a read
 /// or an append already failed the sync; this pins how the error reads.
@@ -821,6 +893,37 @@ async fn a_server_speaking_a_newer_protocol_or_a_wrong_clock_is_named() {
         Err(Error::NewerProtocol { .. })
     ));
     server.with(|s| s.caps.protocol_version -= 1);
+
+    // A server that also serves later versions serves this client; one that serves only later
+    // ones, or none this client speaks and an older one, does not.
+    server.with(|s| (s.caps.protocol_version, s.caps.protocol_versions) = (3, vec![1, 2, 3]));
+    a.sync(&server).await.unwrap();
+    server.with(|s| s.caps.protocol_versions = vec![2, 3]);
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::NewerProtocol {
+            server: 3,
+            client: 1
+        })
+    ));
+    server.with(|s| s.caps.protocol_versions = vec![0, 3]);
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::MalformedResponse(_))
+    ));
+    server.with(|s| (s.caps.protocol_version, s.caps.protocol_versions) = (1, vec![2]));
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::MalformedResponse(_))
+    ));
+    server.with(|s| (s.caps.protocol_version, s.caps.protocol_versions) = (1, Vec::new()));
+    // A list written as `null`, as some encoders write an empty one, names the newest alone.
+    server.respond(|r| {
+        let caps = r#"{"protocol_version":1,"protocol_versions":null,"blobs":true,"notifications":false,"skew_secs":300}"#;
+        answer_if(r.target == CAPABILITIES_PATH, 200, caps.as_bytes())
+    });
+    a.sync(&server).await.unwrap();
+    server.behave();
 
     server.with(|s| s.now += 3600);
     assert!(matches!(a.sync(&server).await, Err(Error::ClockSkew)));
