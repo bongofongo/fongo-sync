@@ -50,8 +50,8 @@ use crate::queue::{self, FileRefusal, FileStatus, LEASE_SECS, Queue, Queued, at,
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
-    DAY, Outcome, READ_LEN, Run, TransferReport, begin, file_failure, not_now, refused, rescan,
-    store_error, write,
+    DAY, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, file_failure, not_now, refused,
+    rescan, store_error, write,
 };
 use crate::transport::Transport;
 
@@ -392,29 +392,32 @@ pub async fn download<T: Transport, S: FileStore>(
         return Ok(report);
     }
     rescan(&run, conn, store).await?;
-    let (mut taken, mut after) = (0, None);
-    while taken < max_files {
-        let want = max_files - taken;
+    let (mut taken, mut after, mut read) = (0, None, max_files);
+    'run: while taken < max_files {
         let rows = queue::due(
             conn,
             Queue::Downloads,
             run.library,
             run.now(),
             after.as_ref(),
-            want,
+            read,
         )
         .await?;
         after = rows.last().copied();
         for row in &rows {
+            if taken == max_files {
+                break 'run;
+            }
             let away = report.away;
             download_row(&run, conn, store, row, &mut report).await?;
             if report.away == away {
                 taken += 1;
             }
         }
-        if rows.len() < want {
+        if rows.len() < read {
             break;
         }
+        read = (max_files - taken).max(READ_ON);
     }
     report.waiting = queue::count_due(conn, Queue::Downloads, run.library, run.now()).await?;
     Ok(report)

@@ -152,6 +152,10 @@ impl StoreError {
     /// which it takes in its place: such a file does not count against the run's `max_files`.
     /// A later run asks again. The one exception is [`FileStore::discard`] of a partial file no
     /// queue row names any more: what became of the file is decided by then, and stands.
+    ///
+    /// Such a file still costs every run that passes it two short write transactions, taking
+    /// and letting go of its hold, and an upload's run its place in a query to the server: the
+    /// run asks about the files it passes over in lists of up to 100.
     pub fn not_now(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
         StoreError {
             error: error.into(),

@@ -34,6 +34,10 @@ use crate::transport::{Method, Transport};
 pub(crate) const DAY: u64 = 86_400;
 /// Bytes read from the store at a time.
 pub(crate) const READ_LEN: usize = 1 << 16;
+/// Rows a run reads from its queue at a time, at least, once files the store cannot serve now
+/// took the place of others: however few are left to take, such files are passed over in
+/// batches, and an upload asks the server about them in lists as long as it takes.
+pub(crate) const READ_ON: usize = 100;
 
 /// What one [`upload`] or [`crate::download`] run did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -386,22 +390,24 @@ pub async fn upload<T: Transport, S: FileStore>(
     }
     rescan(&run, conn, store).await?;
     let (library, token) = (run.library, &run.token);
-    let (mut taken, mut after) = (0, None);
+    let (mut taken, mut after, mut read) = (0, None, max_files);
     'run: while taken < max_files {
-        let want = max_files - taken;
         let rows = queue::due(
             conn,
             Queue::Uploads,
             library,
             run.now(),
             after.as_ref(),
-            want,
+            read,
         )
         .await?;
         after = rows.last().copied();
         let ids: Vec<BlobId> = rows.iter().map(|r| run.id(&r.file)).collect();
         let complete = run.complete(&ids).await?;
         for (row, id) in rows.iter().zip(&ids) {
+            if taken == max_files {
+                break 'run;
+            }
             taken += 1;
             if !queue::lease(conn, library, &row.file, token, run.now()).await? {
                 continue;
@@ -452,9 +458,10 @@ pub async fn upload<T: Transport, S: FileStore>(
                 }
             }
         }
-        if rows.len() < want {
+        if rows.len() < read {
             break;
         }
+        read = (max_files - taken).max(id_limit(&run.caps).min(READ_ON));
     }
     report.waiting = queue::count_due(conn, Queue::Uploads, library, run.now()).await?;
     Ok(report)

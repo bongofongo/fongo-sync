@@ -582,7 +582,10 @@ its queue row due as it was, keeping a download's progress, with no try counted,
 no backoff, and takes the next file in its place, so such files do not count against the run's
 `max_files`. A later run asks again. A `discard` of a partial file no queue row names any more
 is the exception: what became of the file is decided by then and stands, whatever `discard`
-answers, and a partial file it does not drop is left behind, as a crash can leave one.
+answers, and a partial file it does not drop is left behind, as a crash can leave one. Every run
+that passes a file away still pays two short write transactions for it, to take and let go of
+its hold, and an upload's run a place in a query to the server, which asks about the files it
+passes over in lists of up to 100.
 
 `may_drop` says yes only when no upload of the content is queued, no automatic field names it,
 nothing of the device's own that could name it is unsent, being sent or appended without its

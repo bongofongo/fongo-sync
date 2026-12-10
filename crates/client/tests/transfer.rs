@@ -1600,6 +1600,47 @@ async fn a_download_the_store_cannot_go_on_with_now_keeps_its_progress_and_is_du
     }
 }
 
+/// An upload run asks the server about the files the store cannot serve now in lists as long
+/// as it takes, not one query for each: with the one file it may take behind 39 away, a run of
+/// one file asks once about the first row, as a run that finds none away does, and then about
+/// the rest in lists of up to 100.
+#[tokio::test]
+async fn files_the_store_cannot_serve_now_are_asked_about_in_whole_lists() {
+    for (limit, queries) in [(None, 2), (Some(10), 5)] {
+        let (server, [mut a, _b]) = blob_server().await;
+        server.with(|s| s.caps.max_query_ids = limit);
+        for n in 0..40 {
+            let content = bytes(100 + n, 300 + usize::from(n));
+            a.write(&format!("Middlemarch {n}"), "cover", &content)
+                .await;
+        }
+        a.sync(&server).await.unwrap();
+        // The first run's walk of the state's references opens each file: walk it first.
+        a.download(&server).await.unwrap();
+        let queued = a.queue("fongo_client_uploads").await;
+        for row in &queued[..39] {
+            a.store.set_away(&row.file, true);
+        }
+        let asked = || {
+            server.with(|s| {
+                s.requests
+                    .iter()
+                    .filter(|(m, t)| *m == Method::Post && t.ends_with("/blobs/query"))
+                    .count()
+            })
+        };
+        let before = asked();
+        let report = a.upload_up_to(&server, 1).await.unwrap();
+        assert_eq!(
+            (report.done, report.away, report.waiting),
+            (1, 39, 39),
+            "{limit:?}: {report:?}"
+        );
+        assert!(complete(&server, &a, &queued[39].file));
+        assert_eq!(asked() - before, queries, "{limit:?}");
+    }
+}
+
 /// A file the store cannot serve now, asked for by `fetch`, stays asked for and due, with no
 /// refusal: the next run downloads it.
 #[tokio::test]
