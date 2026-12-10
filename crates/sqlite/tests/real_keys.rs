@@ -756,6 +756,48 @@ async fn a_record_whose_row_is_gone_takes_no_row_another_record_stands_for() {
     }
 }
 
+/// A build under fifteen digits held two rows those digits write alike, 1e16 + 2 and 1e16, under
+/// one record, that of 1e16 + 2, at the text [1.0e+16]; the application removed 1e16 + 2, which
+/// that build marked at the same text. The record's row is gone, and its text reads back as
+/// exactly the other row's key. The install sends the removal and keeps the other row, which
+/// reaches every device.
+#[tokio::test]
+#[ignore = "the removal of the record whose row is gone removes the row its text names"]
+async fn a_record_whose_row_is_gone_at_a_text_naming_another_row_removes_only_its_own() {
+    let world = World::new(30);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (1e16 + 2, 'mc'), (1e16, 'md')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(
+        &mut u.conn,
+        &format!(
+            "DELETE FROM p WHERE label = 'mc';
+             DELETE FROM fongo_ids WHERE key = '[10000000000000000.0]';
+             UPDATE fongo_ids SET key = '[1.0e+16]' WHERE key = '[10000000000000002.0]';
+             UPDATE fongo_dirty SET key = '[1.0e+16]' WHERE key = '[10000000000000002.0]';
+             {EARLIER_INSTALL}"
+        ),
+    )
+    .await;
+    assert_eq!(
+        lines(&mut u.conn, "SELECT key FROM fongo_ids").await,
+        ["[1.0e+16]"]
+    );
+    u.replica.install(&mut u.conn).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["md"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
 /// Where the row a record stands for is gone and a row its text may stand for is new, the install
 /// sends the removal of the record's row and the new row as made, as it would were the text none.
 #[tokio::test]
