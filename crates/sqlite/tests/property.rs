@@ -659,13 +659,14 @@ impl Peer {
     /// writes a note and moves the book that entity is on to a shelf of its own, then deletes
     /// that shelf. The record is the `n`th row, or the first after it, that offers this; where
     /// none does, two rows that would are first declared one record, made here on two shelves
-    /// of their own where the replica holds no such two.
+    /// of their own where the replica holds no such two and `apart` asks for them.
     async fn written_as_it_dies(
         &mut self,
         n: usize,
         kind: u8,
         v: u8,
         first: bool,
+        apart: bool,
     ) -> Result<(), String> {
         if self.write_as_it_dies(n, kind, v, first).await? {
             return Ok(());
@@ -686,7 +687,7 @@ impl Peer {
             .fetch_all(&mut self.conn)
             .await
             .unwrap();
-        if found.is_empty() {
+        if found.is_empty() && apart {
             for side in ["a", "b"] {
                 self.run(&format!(
                     "INSERT OR IGNORE INTO shelves (name) VALUES ('apart{side}')"
@@ -1216,7 +1217,7 @@ enum Op {
     MoveNoteDeleteBook(usize, usize),
     MoveMarkDeleteBook(usize, usize),
     /// See [`Peer::written_as_it_dies`].
-    WrittenAsItDies(usize, u8, u8, bool),
+    WrittenAsItDies(usize, u8, u8, bool, bool),
     AddAuthor(u8),
     DeleteAuthor(usize),
     SetFavourite(usize, usize),
@@ -1287,7 +1288,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveNoteDeleteBook(a, b)),
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveMarkDeleteBook(a, b)),
         4 => (n.clone(), 0u8..3, v.clone(), any::<bool>())
-            .prop_map(|(a, b, c, d)| Op::WrittenAsItDies(a, b, c, d)),
+            .prop_map(|(a, b, c, d)| Op::WrittenAsItDies(a, b, c, d, false)),
         2 => v.clone().prop_map(Op::AddAuthor),
         1 => n.clone().prop_map(Op::DeleteAuthor),
         2 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::SetFavourite(a, b)),
@@ -1337,7 +1338,7 @@ fn arb_op_dying() -> impl Strategy<Value = Op> {
         1 => n.clone().prop_map(Op::DeleteShelf),
         1 => n.clone().prop_map(Op::DeleteBook),
         12 => (n.clone(), 0u8..3, v.clone(), any::<bool>())
-            .prop_map(|(a, b, c, d)| Op::WrittenAsItDies(a, b, c, d)),
+            .prop_map(|(a, b, c, d)| Op::WrittenAsItDies(a, b, c, d, true)),
         1 => Just(Op::Upgrade),
         4 => Just(Op::Sync),
         4 => Just(Op::Push),
@@ -1417,8 +1418,8 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
         }
         Op::Push => return peer.push(hub).await,
         Op::Declare(which, n, m) => return peer.declare(which, n, m).await,
-        Op::WrittenAsItDies(n, kind, v, first) => {
-            return peer.written_as_it_dies(n, kind, v, first).await;
+        Op::WrittenAsItDies(n, kind, v, first, apart) => {
+            return peer.written_as_it_dies(n, kind, v, first, apart).await;
         }
         Op::Deliver(seed, reverse, twice) => {
             return peer
