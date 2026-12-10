@@ -430,6 +430,39 @@ async fn a_merge_by_identity_keeps_a_held_write() {
     panic!("only one order of the two rows was seen: {seen:?}");
 }
 
+/// A write to a row held for its size stays the application's where a change from elsewhere
+/// brings the same value: a later change from elsewhere, older than the write, does not replace
+/// it, as it does not that of a row never held.
+#[tokio::test]
+#[ignore = "the apply gives a held field's image the value brought, so the write it equals is forgotten"]
+async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
+    for held in [false, true] {
+        let (mut peers, mut hub) = pair().await;
+        peers[1].run("UPDATE books SET title = 'Romola'").await;
+        peers[1].push(&mut hub).await;
+        let first = hub.len();
+        later();
+        peers[1].run("UPDATE books SET title = 'Felix Holt'").await;
+        peers[1].push(&mut hub).await;
+        later();
+        let isbn = if held { long() } else { "b".to_string() };
+        peers[0]
+            .run(&format!(
+                "UPDATE books SET title = 'Romola', isbn = '{isbn}'"
+            ))
+            .await;
+        peers[0].pull(&hub[..first]).await;
+        peers[0].pull(&hub).await;
+        peers[0].run("UPDATE books SET isbn = 'a'").await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, BOOKS).await,
+            ["Romola a"],
+            "held {held}"
+        );
+    }
+}
+
 /// The same write, short, and declared: the ordinary path keeps it, and the held one is refused
 /// until shortened, after which the declaration keeps it too.
 #[tokio::test]

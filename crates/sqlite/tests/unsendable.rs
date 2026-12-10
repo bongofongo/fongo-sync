@@ -9,7 +9,7 @@ use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collected, Collection, Error, Refusal, Registry, Replica, Resume, Unsent};
 use sqlx::SqliteConnection;
 use support::Counted;
-use support::peer::Peer;
+use support::peer::{Peer, later, same_everywhere, settle};
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -837,6 +837,49 @@ async fn a_change_from_elsewhere_to_a_held_row_is_applied_around_the_write_held(
             assert_eq!(d.marks(0).await, 0, "{case}");
             assert_eq!(shown, end, "{case}");
         }
+    }
+}
+
+/// A write to a held row stays the application's where a change from elsewhere brings the same
+/// value: a later change from elsewhere, older than the write, does not replace it, and once the
+/// row can be sent the write reaches every device, as it does from a row that was never held.
+#[tokio::test]
+#[ignore = "the apply gives a held field's image the value brought, so the write it equals is forgotten"]
+async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
+    for held in [false, true] {
+        let mut peers = vec![
+            Peer::new(SCHEMA, registry()).await,
+            Peer::new(SCHEMA, registry()).await,
+        ];
+        let mut hub = Vec::new();
+        peers[0]
+            .run("INSERT INTO tags (tag, n, note) VALUES ('a', 1, 'one')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        peers[1].run("UPDATE tags SET n = 2").await;
+        peers[1].push(&mut hub).await;
+        let first = hub.len();
+        later();
+        peers[1].run("UPDATE tags SET n = 3").await;
+        peers[1].push(&mut hub).await;
+        later();
+        let note = if held {
+            "CAST(x'ff41' AS TEXT)"
+        } else {
+            "'two'"
+        };
+        peers[0]
+            .run(&format!("UPDATE tags SET n = 2, note = {note}"))
+            .await;
+        peers[0].pull(&hub[..first]).await;
+        peers[0].pull(&hub).await;
+        peers[0].run("UPDATE tags SET note = 'mended'").await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, TAGS).await,
+            ["text a 2 mended"],
+            "held {held}"
+        );
     }
 }
 
