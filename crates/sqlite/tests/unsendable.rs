@@ -844,7 +844,6 @@ async fn a_change_from_elsewhere_to_a_held_row_is_applied_around_the_write_held(
 /// value: a later change from elsewhere, older than the write, does not replace it, and once the
 /// row can be sent the write reaches every device, as it does from a row that was never held.
 #[tokio::test]
-#[ignore = "the apply gives a held field's image the value brought, so the write it equals is forgotten"]
 async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
     for held in [false, true] {
         let mut peers = vec![

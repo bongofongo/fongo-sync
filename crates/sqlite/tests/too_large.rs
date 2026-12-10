@@ -434,7 +434,6 @@ async fn a_merge_by_identity_keeps_a_held_write() {
 /// brings the same value: a later change from elsewhere, older than the write, does not replace
 /// it, as it does not that of a row never held.
 #[tokio::test]
-#[ignore = "the apply gives a held field's image the value brought, so the write it equals is forgotten"]
 async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
     for held in [false, true] {
         let (mut peers, mut hub) = pair().await;

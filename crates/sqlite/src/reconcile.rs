@@ -720,7 +720,8 @@ impl Replica {
         let mut values = values;
         // So is a field of a row collecting held back for its size, or left waiting behind one:
         // the write it holds back is the application's, collected once it fits.
-        let keeping = cx.adopting || cx.keeps_write(&c.name, &key);
+        let holding = cx.keeps_write(&c.name, &key);
+        let keeping = cx.adopting || holding;
         // A row removed or made again since stands for no recorded entity: it is left to the
         // collect of its mark.
         let remade = keeping && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
@@ -743,7 +744,17 @@ impl Replica {
                 .collect();
             image.extend(values.clone());
             for f in kept {
-                values.remove(&f);
+                // A target equal to a write held would make the image the row's, and the write lost.
+                if let Some(v) = values.remove(&f)
+                    && holding
+                    && !cx.adopting
+                    && same(row.get(&f).unwrap_or(&Value::Null), &v)
+                {
+                    match was.get(&f) {
+                        Some(held) => image.insert(f, held.clone()),
+                        None => image.remove(&f),
+                    };
+                }
             }
         } else {
             image.extend(values.clone());
