@@ -102,6 +102,8 @@ pub struct State {
     pub stale_devices: bool,
     /// Keys every device list leaves out.
     pub hidden: Vec<VerifyingKey>,
+    /// Keys every device list marks as a recovery key, as a dishonest relay may.
+    pub marked_recovery: Vec<VerifyingKey>,
     /// Stores this as every registered device's membership proof in place of the one sent, as a
     /// server that drops or mangles the field would.
     pub stored_proof: Option<Option<ListedMemberProof>>,
@@ -233,6 +235,7 @@ impl Server {
                 respond: None,
                 stale_devices: false,
                 hidden: Vec::new(),
+                marked_recovery: Vec::new(),
                 stored_proof: None,
                 stored_wrap: None,
                 hold: None,
@@ -1211,6 +1214,9 @@ impl State {
                     devices.pop();
                 }
                 devices.retain(|d| !self.hidden.contains(&d.public_key));
+                for d in &mut devices {
+                    d.recovery |= self.marked_recovery.contains(&d.public_key);
+                }
                 Ok(json(200, &Devices { devices }))
             }
             (Route::Devices(id), Method::Post) => {

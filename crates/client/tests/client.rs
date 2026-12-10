@@ -325,6 +325,26 @@ async fn the_recovery_keys_envelope_is_refused_and_an_unlisted_signer_blocks_the
     assert_converged(&mut [a, b]).await;
 }
 
+/// Only the relay vouches for the device list, so a signer's being the recovery key is read from
+/// the library's secret, never from the list: a relay that marks a device as a recovery key in
+/// some lists and not in others cannot make devices disagree about its envelopes.
+#[tokio::test]
+async fn a_device_the_relay_marks_as_a_recovery_key_is_still_applied() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    a.sync(&server).await.unwrap();
+    let key = a.credentials.device().verifying_key();
+    server.with(|s| s.marked_recovery = vec![key]);
+    let report = b.sync(&server).await.unwrap();
+    server.with(|s| s.marked_recovery.clear());
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert_eq!(b.settings().await, ["theme=dark"]);
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_converged(&mut [a, b]).await;
+}
+
 #[tokio::test]
 async fn a_server_that_keeps_leaving_a_device_out_blocks_at_its_envelope_every_time() {
     let server = Server::new();
