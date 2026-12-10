@@ -485,6 +485,39 @@ async fn a_row_an_earlier_build_never_collected_is_sent_as_a_new_row() {
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
+/// A process of a build before this one, open before this one installed and collected, and
+/// linking a SQLite writing fifteen digits, took the marks of a new row and of a removal for the
+/// marks of rows those digits write alike, which it found as recorded, and sent nothing: the
+/// store stands as this build left it. The next install of this build sends both.
+#[tokio::test]
+#[ignore = "an install reads only the marks where the store stands as this build left it"]
+async fn writes_whose_marks_an_open_earlier_build_took_and_sent_nothing_for_are_sent() {
+    let world = World::new(29);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (0.3, 'three'), (1e16, 'even'), (1e16 + 2, 'odd')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (0.1 + 0.2, 'sum');
+         DELETE FROM p WHERE label = 'odd';
+         DELETE FROM fongo_dirty",
+    )
+    .await;
+    u.replica.install(&mut u.conn).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["three", "sum", "even"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
 /// A build before this one, under a SQLite writing fifteen digits, took in two rows those digits
 /// write alike under one record, with the gid of one and, from a later collect, the image of the
 /// other. The next install under a SQLite writing reals as the kernel moves the record to the row
