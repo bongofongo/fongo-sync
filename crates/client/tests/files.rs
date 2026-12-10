@@ -520,12 +520,21 @@ impl World {
         };
         let mut away = None;
         if faults && rng.one_in(4) {
-            let queued: Vec<QueuedRow> = sqlx::query_as(&format!(
-                "SELECT hash, size, tries, retry_at, refusal FROM {table}"
+            let synced: Option<i64> = sqlx::query_scalar(&format!(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '{table}'"
             ))
-            .fetch_all(&mut device.conn)
+            .fetch_optional(&mut device.conn)
             .await
             .unwrap();
+            let queued: Vec<QueuedRow> = match synced {
+                Some(_) => sqlx::query_as(&format!(
+                    "SELECT hash, size, tries, retry_at, refusal FROM {table}"
+                ))
+                .fetch_all(&mut device.conn)
+                .await
+                .unwrap(),
+                None => Vec::new(),
+            };
             if !queued.is_empty() {
                 let (hash, size, tries, retry_at, refusal) =
                     queued[rng.below(queued.len() as u64) as usize].clone();
