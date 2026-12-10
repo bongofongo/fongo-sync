@@ -615,6 +615,50 @@ async fn writes_another_program_marked_under_fifteen_digits_are_collected_as_wri
     }
 }
 
+/// The count of writes lost from the kernel's records, the capture triggers count again from
+/// the start, below the last write whose mark was read. Another program, linking a SQLite writing
+/// fifteen digits, then writes the tables, and its triggers mark the rows under those digits. The
+/// next collect reads those marks and sends every write.
+#[tokio::test]
+#[ignore = "marks counted below the last reading are taken as read"]
+async fn writes_marked_under_fifteen_digits_after_the_count_of_writes_was_lost_are_collected() {
+    let world = World::new(31);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (0.1 + 0.2, 'pt'), (0.3, 'three'), (1e15 / 3, 'a');
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+         INSERT INTO p SELECT 100 + i, 'more' FROM n;
+         DELETE FROM p WHERE label = 'more'",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(
+        &mut u.conn,
+        "DELETE FROM fongo_meta WHERE key = 'written';
+         UPDATE p SET label = label || '~'; DELETE FROM p WHERE label = 'a~'",
+    )
+    .await;
+    run(&mut u.conn, &marks_under_fifteen()).await;
+    assert_eq!(
+        lines(
+            &mut u.conn,
+            "SELECT CAST(value < (SELECT value FROM fongo_meta WHERE key = 'keys_marks_read')
+                 AS TEXT) FROM fongo_meta WHERE key = 'written'"
+        )
+        .await,
+        ["1"]
+    );
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["three~", "pt~"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
 /// Marks a SQLite writing fifteen digits left for rows keyed by reals so small that a unit of
 /// their fifteenth digit is below the smallest normal real, and beside them, stand for their rows
 /// at the next install.
