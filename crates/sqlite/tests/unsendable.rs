@@ -414,8 +414,20 @@ async fn a_real_in_a_key_is_sent_as_written_or_its_row_is_held() {
 /// a row at infinity too. A row moved from the one to the other is held once, at its new key.
 #[tokio::test]
 async fn a_row_moved_to_the_real_its_old_key_reads_as_is_held_once() {
+    moved_to_endless("'z'").await;
+}
+
+/// As [`a_row_moved_to_the_real_its_old_key_reads_as_is_held_once`], the row holding text that is
+/// not UTF-8: the old key does not read it.
+#[tokio::test]
+#[ignore = "the old key reads the moved row's text and holds that key too"]
+async fn a_row_holding_text_not_utf8_moved_to_the_real_its_old_key_reads_as_is_held_once() {
+    moved_to_endless("CAST(x'ff7a' AS TEXT)").await;
+}
+
+async fn moved_to_endless(note: &str) {
     for how in HOWS {
-        let case = format!("{how:?}");
+        let case = format!("{how:?}: {note}");
         let mut d = Devices::new(92, how, &[], false).await;
         let endless = d.recorded(ENDLESS).await;
         d.run(0, "INSERT INTO tags VALUES ('a', 1, 'x')").await;
@@ -423,7 +435,7 @@ async fn a_row_moved_to_the_real_its_old_key_reads_as_is_held_once() {
         d.receive(1).await;
         d.run(
             0,
-            "INSERT INTO tags VALUES (1.7976931348623157e308, 2, 'z')",
+            &format!("INSERT INTO tags VALUES (1.7976931348623157e308, 2, {note})"),
         )
         .await;
         d.send(0).await;
@@ -443,7 +455,8 @@ async fn a_row_moved_to_the_real_its_old_key_reads_as_is_held_once() {
                 .collect();
             assert!(endless.is_empty(), "{case}: sent {endless:?}");
         }
-        d.run(0, "UPDATE tags SET tag = 'm' WHERE n = 2").await;
+        d.run(0, "UPDATE tags SET tag = 'm', note = 'z' WHERE n = 2")
+            .await;
         d.ends(TAGS, &["text a 1 x", "text m 2 z"], &case).await;
     }
 }
