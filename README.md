@@ -519,6 +519,19 @@ position one of them reports can stand for changes only the other holds, so a fi
 refers to can be deleted. The protocol carries no way to tell them apart. A sync that receives a
 change this database's node wrote and this database did not reports it in `applied.shared`, as a
 `SharedNode` that is `here`: the sign of such a copy, though not every copy shows it.
+Each sync reports how far this device's clock is from the server's, `SyncReport::clock_offset`,
+read from the `Date` header of the server's answer, and the change it received stamped furthest
+ahead of this device's clock, `SyncReport::ahead`, with the device that sent it; `clock_offset`
+reads the first without a sync, as where the clock is too far off for the server to take any
+signed request. Nothing is held back or refused for either: a device whose clock runs ahead
+stamps its edits ahead, and they win over later edits made elsewhere until real time catches up,
+so the application warns the user. A change stamped one millisecond short of the last the clock
+holds, with its counter full, carries every device that receives it into that last millisecond:
+there a device's edits no longer move past what it has received, so an edit can lose to one it
+followed, and a device whose clock has issued all 2^32 readings there stamps each further edit
+with the last, so that the greater value wins between its own edits. Writing and syncing go on,
+and the replicas converge. `SyncReport::ahead` reports the change and then the edits of the devices it carried along, each
+the furthest ahead by a millisecond, so it may name a device whose clock is right.
 `sync_with` takes an `Apply` that applies each batch in the client's transaction, so what an
 application derives from the rows an apply touched is committed with them and the cursor, and that
 is called once a pull has read the whole log, before the outbox is sent.

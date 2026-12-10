@@ -124,6 +124,8 @@ pub struct State {
     /// Adds to every object of every JSON answer a field no version names, as a later version
     /// of the protocol may.
     pub widen: bool,
+    /// Whether every answer carries a `Date` header, from [`State::now`].
+    pub dates: bool,
     /// Rewrites the answer to each begin that does not refuse.
     lie_have: Option<LieHave>,
     /// Answers each `GET` of a blob, `complete` and `whole` with this shape, where it gives one.
@@ -209,6 +211,31 @@ fn widened(mut response: Response) -> Response {
     response
 }
 
+/// Unix time `secs` as an HTTP date, `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn http_date(secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb",
+    ];
+    let (days, of_day) = (secs / 86_400, secs % 86_400);
+    // A proleptic Gregorian date from days since 1970-01-01, counting years from March.
+    let z = days + 719_468;
+    let (era, of_cycle) = (z / 146_097, z % 146_097);
+    let of_era = (of_cycle - of_cycle / 1460 + of_cycle / 36_524 - of_cycle / 146_096) / 365;
+    let of_year = of_cycle - (365 * of_era + of_era / 4 - of_era / 100);
+    let m = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * m + 2) / 5 + 1;
+    let year = era * 400 + of_era + u64::from(m >= 10);
+    format!(
+        "{}, {day:02} {} {year} {:02}:{:02}:{:02} GMT",
+        DAYS[(days % 7) as usize],
+        MONTHS[m as usize],
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60
+    )
+}
+
 fn json<T: serde::Serialize>(status: u16, value: &T) -> Response {
     Response {
         status,
@@ -275,6 +302,7 @@ impl Server {
                 allowance: None,
                 tamper_chunk: None,
                 widen: false,
+                dates: true,
                 lie_have: None,
                 lie_info: None,
                 store_wrong: None,
@@ -682,11 +710,14 @@ impl Server {
             }
             None => state.handle(&request).unwrap_or_else(error),
         };
-        let response = if state.widen {
+        let mut response = if state.widen {
             widened(response)
         } else {
             response
         };
+        if state.dates {
+            response.headers.push(("date".into(), http_date(state.now)));
+        }
         state.answered.push(response.body.len());
         if state.hang_at == Some((n, true)) {
             state.hang();
