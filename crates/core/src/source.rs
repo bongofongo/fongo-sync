@@ -205,8 +205,9 @@ pub trait Source {
     /// and the gids that answer for it.
     ///
     /// A gid qualifies for the field at index `i` if all three hold:
-    /// - it is kept in `collection`: of the claims [`Source::claims`] returns for it, the one in
-    ///   `collection` has the smallest `first`, ties going to the smaller collection name;
+    /// - it is kept in `collection`: of the claims [`Source::claims`] returns for it in
+    ///   collections `schema` declares, the one in `collection` has the smallest `first`, ties
+    ///   going to the smaller collection name;
     /// - its entry of [`DELETED`] in `collection`, if it has one, is not `Int(1)`;
     /// - it has an entry of `fields[i].0` in `collection` whose value equals one of `fields[i].1`
     ///   under `Value::total_cmp`.
@@ -215,10 +216,13 @@ pub trait Source {
     /// any other gid. The choice must depend only on the facts kept and the arguments, and should
     /// be the field with the fewest qualifying gids, as far as the source can tell cheaply;
     /// [`Store`] chooses exactly that, ties to the smaller index. A caller's answer must not
-    /// depend on the choice. The claims of collections the evaluator's schema does not declare,
-    /// which it ignores, would make this definition differ from its own; a source that keeps
-    /// only facts [`admit`] returns has none.
-    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>);
+    /// depend on the choice.
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>);
     /// Every gid with a claim.
     fn gids(&self) -> Vec<Gid>;
 }
@@ -293,10 +297,11 @@ impl Store {
     }
 
     /// Whether `gid` qualifies for [`Source::holders`] in `collection`, but for holding a value.
-    fn kept_live(&self, collection: &str, gid: Gid) -> bool {
+    fn kept_live(&self, schema: &Schema, collection: &str, gid: Gid) -> bool {
         let kept = self.claims.get(&gid).and_then(|claims| {
             claims
                 .iter()
+                .filter(|(c, _)| schema.collection(c).is_some())
                 .min_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0)))
                 .map(|(c, _)| c.as_str())
         }) == Some(collection);
@@ -378,7 +383,12 @@ impl Source for Store {
             .collect()
     }
 
-    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>) {
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>) {
         let qualifying: Vec<BTreeSet<Gid>> = fields
             .iter()
             .map(|(field, values)| {
@@ -393,7 +403,7 @@ impl Source for Store {
                     })
                     .flatten()
                     .copied()
-                    .filter(|g| self.kept_live(collection, *g))
+                    .filter(|g| self.kept_live(schema, collection, *g))
                     .collect()
             })
             .collect();
@@ -538,10 +548,15 @@ impl<S: Source> Source for Overlay<'_, S> {
         found.into_iter().collect()
     }
 
-    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>) {
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>) {
         // A gid the batch does not touch in `collection` qualifies after the merge as it did
         // before: no other fact can make it kept here, or delete it here.
-        let (i, base) = self.base.holders(collection, fields);
+        let (i, base) = self.base.holders(schema, collection, fields);
         let empty = BTreeSet::new();
         let touched = self.touched.get(collection).unwrap_or(&empty);
         let mut found: BTreeSet<Gid> = base.into_iter().filter(|g| !touched.contains(g)).collect();
@@ -556,6 +571,7 @@ impl<S: Source> Source for Overlay<'_, S> {
                 let kept = self
                     .claims(g)
                     .into_iter()
+                    .filter(|c| schema.collection(&c.collection).is_some())
                     .min_by(|a, b| a.first.cmp(&b.first).then(a.collection.cmp(&b.collection)))
                     .is_some_and(|c| c.collection == collection);
                 let deleted = self
@@ -660,16 +676,16 @@ mod tests {
                 .collect();
             let fields: Vec<(&str, &[Value])> =
                 fields.iter().map(|(f, v)| (*f, v.as_slice())).collect();
-            let (i, found) = overlay.holders(collection, &fields);
+            let (i, found) = overlay.holders(&schema, collection, &fields);
             let found: BTreeSet<Gid> = found.into_iter().collect();
             let expected: BTreeSet<Gid> =
-                after.holders(collection, &fields[i..=i]).1.into_iter().collect();
+                after.holders(&schema, collection, &fields[i..=i]).1.into_iter().collect();
             prop_assert!(expected.is_subset(&found), "{:?} of {:?}", expected, found);
             let qualifying: BTreeSet<Gid> = found
                 .iter()
                 .copied()
                 .filter(|&g| {
-                    after.kept_live(collection, g)
+                    after.kept_live(&schema, collection, g)
                         && after.entries(collection, g).iter().any(|e| {
                             e.field == fields[i].0 && fields[i].1.iter().any(|v| same(v, &e.value))
                         })

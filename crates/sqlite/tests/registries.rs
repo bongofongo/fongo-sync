@@ -366,7 +366,6 @@ async fn a_registry_that_retires_a_known_field_installs() {
 /// registry, in the next collection it was claimed in, and an entity arriving there with its
 /// identity is found to be one with it.
 #[tokio::test]
-#[ignore = "the identity clash search counts a claim in a collection no longer declared"]
 async fn a_gid_first_claimed_in_a_collection_no_longer_declared_clashes_where_it_is_kept() {
     let schema = [
         "CREATE TABLE x (id INTEGER PRIMARY KEY, name TEXT)",

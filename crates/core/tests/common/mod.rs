@@ -820,8 +820,13 @@ impl fongo_sync_core::source::Source for Counting<'_> {
         self.count(self.inner.holding(collection, fields))
     }
 
-    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>) {
-        let (i, gids) = self.inner.holders(collection, fields);
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>) {
+        let (i, gids) = self.inner.holders(schema, collection, fields);
         (i, self.count(gids))
     }
 

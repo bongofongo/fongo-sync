@@ -437,7 +437,7 @@ proptest! {
                 .collect()
         };
         let all: Vec<BTreeSet<Gid>> = fields.iter().map(qualifying).collect();
-        let (i, gids) = store.holders(&coll.name, &asked);
+        let (i, gids) = store.holders(&schema, &coll.name, &asked);
         prop_assert_eq!(gids.into_iter().collect::<BTreeSet<_>>(), all[i].clone());
         let fewest = all.iter().map(BTreeSet::len).min().unwrap();
         prop_assert_eq!(all[i].len(), fewest);
@@ -534,7 +534,7 @@ fn clashes_answer_where_a_holder_of_the_chosen_field_is_undetermined() {
     let b = [Value::Int(2)];
     assert_eq!(
         store
-            .holders("items", &[("a", &[Value::Int(1)]), ("b", &b)])
+            .holders(&schema, "items", &[("a", &[Value::Int(1)]), ("b", &b)])
             .0,
         1
     );
@@ -572,9 +572,14 @@ impl Source for Forced<'_> {
         self.inner.holding(collection, fields)
     }
 
-    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>) {
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>) {
         let i = self.field.min(fields.len() - 1);
-        (i, self.inner.holders(collection, &fields[i..=i]).1)
+        (i, self.inner.holders(schema, collection, &fields[i..=i]).1)
     }
 
     fn gids(&self) -> Vec<Gid> {

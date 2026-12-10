@@ -684,17 +684,35 @@ impl Source for Facts<'_> {
         found.into_iter().collect()
     }
 
-    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>) {
-        // The holders, kept in the collection and not deleted there, of a value.
-        const HOLDERS: &str = "SELECT DISTINCT s.gid FROM fongo_shadow s INDEXED BY fongo_shadow_value
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>) {
+        // The holders of a value, kept in the collection as their claims in declared collections
+        // say, and not deleted there.
+        let declared: Vec<Value> = schema
+            .collections
+            .iter()
+            .map(|c| Value::Text(c.name.clone()))
+            .collect();
+        let holders = format!(
+            "SELECT DISTINCT s.gid FROM fongo_shadow s INDEXED BY fongo_shadow_value
               JOIN fongo_claims h ON h.gid = s.gid AND h.collection = ?1
              WHERE s.collection = ?1 AND s.field = ?2 AND s.value IS ?3 AND s.is_ref = ?4
                AND NOT EXISTS (SELECT 1 FROM fongo_claims o
                                 WHERE o.gid = s.gid
-                                  AND (o.first < h.first OR (o.first = h.first AND o.collection < h.collection)))
+                                  AND (o.first < h.first OR (o.first = h.first AND o.collection < h.collection))
+                                  AND o.collection IN ({}))
                AND NOT EXISTS (SELECT 1 FROM fongo_shadow d INDEXED BY fongo_shadow_entity
                                 WHERE d.collection = ?1 AND d.gid = s.gid AND d.field = '$deleted'
-                                  AND d.value = 1 AND d.is_ref = 0)";
+                                  AND d.value = 1 AND d.is_ref = 0)",
+            (0..declared.len())
+                .map(|n| format!("?{}", n + 5))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         // The field with the fewest entries holding its values, as far as counts of index rows
         // bounded by 8, then 256, tell, ties to the first: a count reads no more rows than its
         // bound, whether they qualify or not, and a field with as many values as the bound
@@ -749,15 +767,14 @@ impl Source for Facts<'_> {
             .iter()
             .flat_map(|value| {
                 let (value, kind) = stored(value);
-                self.db.answer(
-                    HOLDERS,
-                    &[
-                        Value::Text(collection.into()),
-                        Value::Text((*field).into()),
-                        value,
-                        kind,
-                    ],
-                )
+                let mut params = vec![
+                    Value::Text(collection.into()),
+                    Value::Text((*field).into()),
+                    value,
+                    kind,
+                ];
+                params.extend(declared.iter().cloned());
+                self.db.answer(&holders, &params)
             })
             .filter_map(|r| as_gid(&r[0]).ok())
             .collect();
@@ -920,7 +937,7 @@ mod tests {
         let members: Vec<Value> = (0..2_000).map(|k| Value::Ref(numbered(k))).collect();
         let one = [Value::Int(1)];
         let before = started.load(AtomicOrdering::Relaxed);
-        let found = facts.holders("a", &[("r", &members), ("p", &one)]);
+        let found = facts.holders(&schema, "a", &[("r", &members), ("p", &one)]);
         let asked = started.load(AtomicOrdering::Relaxed) - before;
         assert!(asked <= 4, "{asked} statements");
         assert_eq!(found, (1, vec![g]));
@@ -943,7 +960,7 @@ mod tests {
         }
         keep_all(&schema, &facts, &changes);
         let (one, two) = ([Value::Int(1)], [Value::Int(2)]);
-        let (i, found) = facts.holders("a", &[("p", &one), ("r", &two)]);
+        let (i, found) = facts.holders(&schema, "a", &[("p", &one), ("r", &two)]);
         assert_eq!((i, found.len()), (0, 300));
         db.check().unwrap();
     }
@@ -971,8 +988,8 @@ mod tests {
             facts.keep(&admit(&schema, &c).unwrap()).unwrap();
         }
         let one = [Value::Int(1)];
-        assert_eq!(facts.holders("a", &[("p", &one)]), (0, vec![g]));
-        assert_eq!(facts.holders("b", &[("p", &one)]), (0, vec![]));
+        assert_eq!(facts.holders(&schema, "a", &[("p", &one)]), (0, vec![g]));
+        assert_eq!(facts.holders(&schema, "b", &[("p", &one)]), (0, vec![]));
         db.check().unwrap();
     }
 
@@ -986,12 +1003,14 @@ mod tests {
 
         /// The adapter's `holders` names every gid the in-memory store names for the field the
         /// adapter chose, and nothing more once filtered as the definition says, choosing the
-        /// same field every time it is asked.
+        /// same field every time it is asked, under the schema the facts were kept under or one
+        /// that no longer declares a collection they claim gids in.
         #[test]
         fn holders_name_every_gid_the_store_names_for_the_chosen_field(
             raw in proptest::collection::vec(any::<(u8, u8, u8, u8, u8, u8)>(), 0..120),
             asked in proptest::collection::vec((0..4u8, any::<u8>(), 1..4u8), 1..4),
             collection in 0..4usize,
+            narrower in any::<bool>(),
         ) {
             let schema = schema();
             let db = open();
@@ -1003,7 +1022,13 @@ mod tests {
                     store.keep(&fact);
                 }
             }
-            let collection = ["a", "a", "b", "n"][collection];
+            let (schema, collection) = if narrower {
+                let mut fewer = schema;
+                fewer.collections.retain(|c| c.name != "n");
+                (fewer, ["a", "a", "b", "b"][collection])
+            } else {
+                (schema, ["a", "a", "b", "n"][collection])
+            };
             let fields: Vec<(&str, Vec<Value>)> = asked
                 .iter()
                 .map(|&(f, v, n)| {
@@ -1016,18 +1041,20 @@ mod tests {
             let mut questions = vec![fields.clone()];
             questions.extend(fields.iter().map(|f| vec![*f]));
             for fields in &questions {
-                let (i, found) = facts.holders(collection, fields);
+                let (i, found) = facts.holders(&schema, collection, fields);
                 db.check().unwrap();
-                prop_assert_eq!(facts.holders(collection, fields), (i, found.clone()));
+                prop_assert_eq!(facts.holders(&schema, collection, fields), (i, found.clone()));
                 let found: BTreeSet<Gid> = found.into_iter().collect();
                 let reference: BTreeSet<Gid> =
-                    store.holders(collection, &fields[i..=i]).1.into_iter().collect();
+                    store.holders(&schema, collection, &fields[i..=i]).1.into_iter().collect();
                 prop_assert!(reference.is_subset(&found), "{:?} of {:?}", reference, found);
                 let (field, values) = fields[i];
                 let qualifies = |g: Gid| {
-                    let home = store.claims(g).into_iter().min_by(|a, b| {
-                        a.first.cmp(&b.first).then(a.collection.cmp(&b.collection))
-                    });
+                    let home = store
+                        .claims(g)
+                        .into_iter()
+                        .filter(|c| schema.collection(&c.collection).is_some())
+                        .min_by(|a, b| a.first.cmp(&b.first).then(a.collection.cmp(&b.collection)));
                     let entries = store.entries(collection, g);
                     home.is_some_and(|h| h.collection == collection)
                         && !entries

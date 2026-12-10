@@ -388,7 +388,7 @@ fn narrowed<S: Source>(
             .map(String::as_str)
             .zip(lists.iter().map(Vec::as_slice))
             .collect();
-        let (i, gids) = session.source.holders(&coll.name, &asked);
+        let (i, gids) = session.source.holders(schema, &coll.name, &asked);
         let Some(held) = lists.get(i) else {
             continue;
         };

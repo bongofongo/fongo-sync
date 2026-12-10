@@ -1772,8 +1772,13 @@ impl Source for Loose<'_> {
         self.inner.holding(collection, fields)
     }
 
-    fn holders(&self, collection: &str, fields: &[(&str, &[Value])]) -> (usize, Vec<Gid>) {
-        let (i, mut gids) = self.inner.holders(collection, fields);
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>) {
+        let (i, mut gids) = self.inner.holders(schema, collection, fields);
         gids.extend(&self.extra);
         (i, gids)
     }
