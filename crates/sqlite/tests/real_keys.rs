@@ -404,6 +404,42 @@ async fn a_row_an_earlier_build_never_collected_is_sent_as_a_new_row() {
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
+/// A build before this one, under a SQLite writing fifteen digits, took in two rows those digits
+/// write alike under one record, with the gid of one and, from a later collect, the image of the
+/// other. The next install under a SQLite writing reals as the kernel moves the record to the row
+/// its gid stands for and collects the other as a new row: neither row is removed, and no edit
+/// goes to another row.
+#[tokio::test]
+#[ignore = "known fault: the record moves to the row of its image, not of its gid"]
+async fn a_record_an_earlier_build_gave_another_rows_image_moves_to_its_own_row() {
+    let world = World::new(8);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (1e15, 'p14'), (1e15 + 0.5, 'p15')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(
+        &mut u.conn,
+        "UPDATE fongo_ids SET image = (SELECT image FROM fongo_ids WHERE key = '[1000000000000000.0]')
+             WHERE key = '[1000000000000000.5]';
+         DELETE FROM fongo_ids WHERE key = '[1000000000000000.0]';
+         UPDATE fongo_ids SET key = '[1.0e+15]' WHERE key = '[1000000000000000.5]';
+         DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'",
+    )
+    .await;
+    u.replica.install(&mut u.conn).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(u.labels().await, ["p14", "p15"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
 /// Reals that fifteen digits write alike, and reals beside them, as keys.
 const NEAR: &[&str] = &[
     "0.3",
