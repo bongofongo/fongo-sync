@@ -1,0 +1,477 @@
+//! Keys holding a real that another SQLite wrote, as a release that writes fifteen digits of a
+//! real does: moved by an install, under a SQLite that writes reals as the kernel does, to the
+//! text the kernel writes for the rows they stand for.
+//!
+//! Such text names a row only by rounding: every real within half a unit of its fifteenth digit
+//! is written the same, so one text may stand for several rows, and reads as a real that is none
+//! of them. The rows a text may stand for are those whose reals lie within that span ([`near`]).
+
+use fongo_sync_core::Value;
+
+use crate::db::{Db, as_int, as_text, main_table, quoted};
+use crate::error::Result;
+use crate::image;
+use crate::key_text;
+use crate::registry::{Collection, Key, Registry};
+use crate::replica::{meta_get, meta_set};
+use crate::tables::{NOW, REMOVED, next_write, where_key};
+
+/// The `fongo_meta` key recording that the records and found rows were moved to the kernel's
+/// text, which an install does once.
+pub(crate) const REKEYED: &str = "keys_rekeyed";
+
+/// Under a SQLite that writes reals as the kernel does: at every install, marks under the
+/// kernel's text each row a mark holding a real may stand for, since the triggers of a SQLite
+/// that writes reals otherwise may have marked it; and once, moves each record and found row held
+/// under other text to the kernel's text for its row, marks as removed each record keyed by a
+/// real whose row is gone unmarked, and marks each adopted row keyed by a real that nothing stands
+/// for.
+pub(crate) fn rekey(db: &Db, registry: &Registry) -> Result<()> {
+    if !key_text::alike(db)? {
+        return Ok(());
+    }
+    let once = meta_get(db, REKEYED)?.is_none();
+    for c in registry.collections() {
+        let Key::Natural { fields } = &c.key else {
+            continue;
+        };
+        if once {
+            records(db, c, fields)?;
+            found(db, c, fields)?;
+        }
+        marks(db, c)?;
+        if once {
+            lost(db, c, fields)?;
+            if meta_get(db, &format!("adopted:{}", c.name))?.is_some() {
+                unrecorded(db, c, fields)?;
+            }
+        }
+    }
+    if once {
+        meta_set(db, REKEYED, Value::Int(1))?;
+    }
+    Ok(())
+}
+
+/// Each record held under other text than the kernel's for the values its image holds moves to
+/// the row it stands for: the row holding those values, else, of the rows the text may stand for
+/// that no record stands for, the one whose text sorts first.
+fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
+    let held = db.query(
+        &format!(
+            "SELECT key, image, gid FROM fongo_ids WHERE collection = ?1 AND {}",
+            holds_real("fongo_ids")
+        ),
+        &[Value::Text(c.name.clone())],
+    )?;
+    for row in held {
+        let text = as_text(&row[0])?.to_string();
+        let Some(parts) = key_text::read(&text) else {
+            continue;
+        };
+        let Value::Blob(bytes) = &row[1] else {
+            continue;
+        };
+        let image = image::decode(bytes)?;
+        let Some(values) = fields
+            .iter()
+            .map(|f| image.get(f).cloned())
+            .collect::<Option<Vec<Value>>>()
+        else {
+            continue;
+        };
+        let Some(own) = key_text::write(&values) else {
+            continue;
+        };
+        if own == text {
+            continue;
+        }
+        let to = if exists(db, c, &values)? {
+            Some(own)
+        } else {
+            let mut free = Vec::new();
+            for t in near(db, c, &parts)?
+                .iter()
+                .filter_map(|v| key_text::write(v))
+            {
+                if t == text || !recorded(db, c, &t)? {
+                    free.push(t);
+                }
+            }
+            free.into_iter().min()
+        };
+        let Some(to) = to else {
+            continue;
+        };
+        if to != text {
+            match recorded_gid(db, c, &to)? {
+                None => {
+                    move_record(db, c, &text, &to)?;
+                    mark(db, c, &to, None)?;
+                }
+                // A record of the same entity under the kernel's text already: the other is
+                // left over.
+                Some(gid) if gid == row[2] => drop_record(db, c, &text)?,
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Marks as removed, now, each record keyed by a real that a merge has not given up nor holds back,
+/// whose row is gone and whose key is unmarked: a build before this one, under a SQLite writing
+/// fifteen digits, took the mark of its removal for the mark of another row.
+fn lost(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
+    let held = db.query(
+        &format!(
+            "SELECT key, image FROM fongo_ids WHERE collection = ?1 AND doomed = 0 AND {}
+             AND gid NOT IN (SELECT gid FROM fongo_held WHERE collection = ?1)
+             AND key NOT IN (SELECT key FROM fongo_dirty WHERE collection = ?1)",
+            holds_real("fongo_ids")
+        ),
+        &[Value::Text(c.name.clone())],
+    )?;
+    for row in held {
+        let text = as_text(&row[0])?.to_string();
+        let Value::Blob(bytes) = &row[1] else {
+            continue;
+        };
+        let image = image::decode(bytes)?;
+        let Some(values) = fields
+            .iter()
+            .map(|f| image.get(f).cloned())
+            .collect::<Option<Vec<Value>>>()
+        else {
+            continue;
+        };
+        if !exists(db, c, &values)? {
+            let (at, seq) = now(db)?;
+            mark(db, c, &text, Some((at, seq, REMOVED)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Marks each row whose key holds a real and that no record, mark or found row stands for under
+/// the kernel's text, to be collected as a new row, as an install adopts a row: a row another
+/// SQLite wrote alike with a row recorded before it, or whose text named no row, was never
+/// collected.
+fn unrecorded(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
+    let columns: Vec<String> = fields.iter().map(|f| quoted(f)).collect();
+    let real: Vec<String> = columns
+        .iter()
+        .map(|f| format!("typeof({f}) = 'real'"))
+        .collect();
+    let rows = db.query(
+        &format!(
+            "SELECT {} FROM {} WHERE {}",
+            columns.join(", "),
+            main_table(&c.table),
+            real.join(" OR ")
+        ),
+        &[],
+    )?;
+    for values in rows {
+        let Some(text) = key_text::write(&values) else {
+            continue;
+        };
+        let held = !db
+            .query(
+                "SELECT 1 FROM fongo_dirty WHERE collection = ?1 AND key = ?2
+                 UNION ALL SELECT 1 FROM fongo_ids WHERE collection = ?1 AND key = ?2
+                 UNION ALL SELECT 1 FROM fongo_found WHERE collection = ?1 AND key = ?2",
+                &[Value::Text(c.name.clone()), Value::Text(text.clone())],
+            )?
+            .is_empty();
+        if !held {
+            mark(db, c, &text, Some((0, 0, 0)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Each row a first install in steps found, recorded under other text than the kernel's for the
+/// values it found, moves to the kernel's text where the row still holds them.
+fn found(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
+    let held = db.query(
+        &format!(
+            "SELECT key, image FROM fongo_found WHERE collection = ?1 AND {}",
+            holds_real("fongo_found")
+        ),
+        &[Value::Text(c.name.clone())],
+    )?;
+    for row in held {
+        let text = as_text(&row[0])?.to_string();
+        let Value::Blob(bytes) = &row[1] else {
+            continue;
+        };
+        let image = image::decode(bytes)?;
+        let Some(values) = fields
+            .iter()
+            .map(|f| image.get(f).cloned())
+            .collect::<Option<Vec<Value>>>()
+        else {
+            continue;
+        };
+        let Some(own) = key_text::write(&values) else {
+            continue;
+        };
+        if own == text || !exists(db, c, &values)? {
+            continue;
+        }
+        db.exec(
+            "UPDATE OR IGNORE fongo_found SET key = ?3 WHERE collection = ?1 AND key = ?2",
+            &[
+                Value::Text(c.name.clone()),
+                Value::Text(text),
+                Value::Text(own),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// For each mark holding a real that another SQLite may have written: marks every row it may
+/// stand for under the kernel's text, as written; where a row left it, marks as left each record
+/// it may stand for whose row is gone; and drops it where it is not the kernel's text for the
+/// real it reads as and no record is held under it.
+fn marks(db: &Db, c: &Collection) -> Result<()> {
+    let held = db.query(
+        &format!(
+            "SELECT key, at, gone, seq FROM fongo_dirty WHERE collection = ?1 AND {}",
+            holds_real("fongo_dirty")
+        ),
+        &[Value::Text(c.name.clone())],
+    )?;
+    let mut records: Option<Vec<(String, Vec<Value>)>> = None;
+    for row in held {
+        let text = as_text(&row[0])?.to_string();
+        let Some(parts) = key_text::read(&text) else {
+            continue;
+        };
+        if !fifteen(&parts) {
+            continue;
+        }
+        let (at, gone, seq) = (as_int(&row[1])?, as_int(&row[2])?, as_int(&row[3])?);
+        for values in near(db, c, &parts)? {
+            if let Some(t) = key_text::write(&values)
+                && t != text
+            {
+                mark(db, c, &t, Some((at, seq, 0)))?;
+            }
+        }
+        if gone > 0 {
+            if records.is_none() {
+                records = Some(held_records(db, c)?);
+            }
+            for (key, values) in records.iter().flatten() {
+                if *key != text && within(&parts, values) && !exists(db, c, values)? {
+                    mark(db, c, key, Some((at, seq, gone)))?;
+                }
+            }
+        }
+        if key_text::write(&parts).as_deref() != Some(text.as_str()) && !recorded(db, c, &text)? {
+            db.exec(
+                "DELETE FROM fongo_dirty WHERE collection = ?1 AND key = ?2",
+                &[Value::Text(c.name.clone()), Value::Text(text)],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a release writing fifteen significant digits may have written a key reading as
+/// `parts`: each real in it is one that fifteen digits write exactly. Seventeen digits name one
+/// real, so a mark holding more than fifteen was written by a SQLite writing reals as the kernel.
+fn fifteen(parts: &[Value]) -> bool {
+    parts.iter().all(|p| match p {
+        Value::Real(r) => !r.is_finite() || format!("{r:.14e}").parse::<f64>() == Ok(*r),
+        _ => true,
+    })
+}
+
+/// The condition that a key of `table`, as JSON, holds a number written as a real.
+fn holds_real(table: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM json_each({table}.key) WHERE type = 'real')")
+}
+
+/// The key values of the rows of `c` a key reading as `parts` may stand for: its other values
+/// equal, and each real within half a unit of the fifteenth digit of the real it reads as, a
+/// little more for the rounding of that span. A key reading as an endless real stands for the
+/// rows past the largest real fifteen digits write.
+fn near(db: &Db, c: &Collection, parts: &[Value]) -> Result<Vec<Vec<Value>>> {
+    let Key::Natural { fields } = &c.key else {
+        return Ok(Vec::new());
+    };
+    if parts.len() != fields.len() {
+        return Ok(Vec::new());
+    }
+    let mut conditions = Vec::new();
+    let mut params = Vec::new();
+    for (f, part) in fields.iter().zip(parts) {
+        match part {
+            Value::Real(r) => {
+                let (low, high) = span(*r);
+                params.extend([Value::Real(low), Value::Real(high)]);
+                conditions.push(format!(
+                    "{} BETWEEN ?{} AND ?{}",
+                    quoted(f),
+                    params.len() - 1,
+                    params.len()
+                ));
+            }
+            other => {
+                params.push(other.clone());
+                conditions.push(format!("{} = ?{}", quoted(f), params.len()));
+            }
+        }
+    }
+    let columns: Vec<String> = fields.iter().map(|f| quoted(f)).collect();
+    db.query(
+        &format!(
+            "SELECT {} FROM {} WHERE {}",
+            columns.join(", "),
+            main_table(&c.table),
+            conditions.join(" AND ")
+        ),
+        &params,
+    )
+}
+
+/// Whether a record's key values lie where a key reading as `parts` may stand for them.
+fn within(parts: &[Value], values: &[Value]) -> bool {
+    parts.len() == values.len()
+        && parts.iter().zip(values).all(|(p, v)| match (p, v) {
+            (Value::Real(p), Value::Real(v)) => {
+                let (low, high) = span(*p);
+                low <= *v && *v <= high
+            }
+            (Value::Real(p), Value::Int(v)) => {
+                let (low, high) = span(*p);
+                low <= *v as f64 && *v as f64 <= high
+            }
+            (p, v) => p == v,
+        })
+}
+
+fn span(r: f64) -> (f64, f64) {
+    if r.is_infinite() {
+        let edge = 1e308_f64.copysign(r);
+        return (edge.min(r), edge.max(r));
+    }
+    if r == 0.0 {
+        return (0.0, 0.0);
+    }
+    let half = 0.5 * 10f64.powi(r.abs().log10().floor() as i32 - 14) * 1.001;
+    (r - half, r + half)
+}
+
+/// The records of `c` whose keys hold a real and that a merge has not given up, with their keys'
+/// values.
+fn held_records(db: &Db, c: &Collection) -> Result<Vec<(String, Vec<Value>)>> {
+    let rows = db.query(
+        &format!(
+            "SELECT key FROM fongo_ids WHERE collection = ?1 AND doomed = 0 AND {}",
+            holds_real("fongo_ids")
+        ),
+        &[Value::Text(c.name.clone())],
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        let key = as_text(&row[0])?.to_string();
+        if let Some(values) = key_text::read(&key) {
+            out.push((key, values));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a row of `c` holds exactly these key values.
+fn exists(db: &Db, c: &Collection, values: &[Value]) -> Result<bool> {
+    Ok(!db
+        .query(
+            &format!(
+                "SELECT 1 FROM {} WHERE {} LIMIT 1",
+                main_table(&c.table),
+                where_key(c)
+            ),
+            values,
+        )?
+        .is_empty())
+}
+
+fn recorded(db: &Db, c: &Collection, key: &str) -> Result<bool> {
+    Ok(recorded_gid(db, c, key)?.is_some())
+}
+
+fn recorded_gid(db: &Db, c: &Collection, key: &str) -> Result<Option<Value>> {
+    Ok(db
+        .query(
+            "SELECT gid FROM fongo_ids WHERE collection = ?1 AND key = ?2",
+            &[Value::Text(c.name.clone()), Value::Text(key.into())],
+        )?
+        .into_iter()
+        .next()
+        .map(|mut r| r.remove(0)))
+}
+
+fn move_record(db: &Db, c: &Collection, from: &str, to: &str) -> Result<()> {
+    let at = [
+        Value::Text(c.name.clone()),
+        Value::Text(from.into()),
+        Value::Text(to.into()),
+    ];
+    for table in ["fongo_ids", "fongo_pins", "fongo_bases"] {
+        db.exec(
+            &format!("UPDATE {table} SET key = ?3 WHERE collection = ?1 AND key = ?2"),
+            &at,
+        )?;
+    }
+    Ok(())
+}
+
+fn drop_record(db: &Db, c: &Collection, key: &str) -> Result<()> {
+    let at = [Value::Text(c.name.clone()), Value::Text(key.into())];
+    for table in ["fongo_ids", "fongo_pins"] {
+        db.exec(
+            &format!("DELETE FROM {table} WHERE collection = ?1 AND key = ?2"),
+            &at,
+        )?;
+    }
+    Ok(())
+}
+
+/// The time and number a write made now is marked with.
+fn now(db: &Db) -> Result<(i64, i64)> {
+    let at = match db.query(&format!("SELECT {NOW}"), &[])?.first() {
+        Some(r) => as_int(&r[0])?,
+        None => 0,
+    };
+    Ok((at, next_write(db)?))
+}
+
+/// Marks the row at `key`, as a write would, unless it is marked: with `None`, as written now;
+/// else with the time, number and `gone` given.
+fn mark(db: &Db, c: &Collection, key: &str, from: Option<(i64, i64, i64)>) -> Result<()> {
+    let (at, seq, gone) = match from {
+        Some(m) => m,
+        None => {
+            let (at, seq) = now(db)?;
+            (at, seq, 0)
+        }
+    };
+    let (at, seq, gone) = (Value::Int(at), Value::Int(seq), Value::Int(gone));
+    db.exec(
+        "INSERT INTO fongo_dirty (collection, key, at, seq, gone) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (collection, key) DO NOTHING",
+        &[
+            Value::Text(c.name.clone()),
+            Value::Text(key.into()),
+            at,
+            seq,
+            gone,
+        ],
+    )?;
+    Ok(())
+}

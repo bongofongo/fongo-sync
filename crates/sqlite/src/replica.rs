@@ -26,6 +26,7 @@ use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
 use crate::registry::{Collection, Key, Kind, Registry};
+use crate::rekey;
 use crate::store::{
     Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock, read, state,
 };
@@ -1614,6 +1615,7 @@ impl Replica {
             &[],
         )?;
         tables::columns(db, &self.registry)?;
+        rekey::rekey(db, &self.registry)?;
         self.fill_pins(db, true)?;
         drop_kernel(db, "trigger")?;
         for c in self.registry.collections() {

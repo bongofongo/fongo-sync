@@ -296,7 +296,6 @@ async fn rows_keyed_by_reals_are_sent_found_and_edited_as_themselves() {
 /// kernel moves each record to the row it stands for, makes the other row of the pair a row of its
 /// own, and marks every row a mark may stand for: no row is lost, and no edit goes to another.
 #[tokio::test]
-#[ignore = "known fault: records and marks another SQLite kept under fifteen digits stand for the wrong rows"]
 async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand_for() {
     let world = World::new(4);
     let mut probe = world.connect(9).await;
@@ -351,7 +350,6 @@ async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand
 /// removal as the mark of another row those digits write alike, and the removal went unsent. The
 /// next install under a SQLite writing reals as the kernel sends it.
 #[tokio::test]
-#[ignore = "known fault: records and marks another SQLite kept under fifteen digits stand for the wrong rows"]
 async fn a_removal_an_earlier_build_took_for_another_row_is_sent() {
     let world = World::new(6);
     let mut probe = world.connect(9).await;
@@ -383,7 +381,6 @@ async fn a_removal_an_earlier_build_took_for_another_row_is_sent() {
 /// row as the mark of the row those digits write alike, recorded already, and the new row went
 /// unsent. The next install under a SQLite writing reals as the kernel sends it as a new row.
 #[tokio::test]
-#[ignore = "known fault: records and marks another SQLite kept under fifteen digits stand for the wrong rows"]
 async fn a_row_an_earlier_build_never_collected_is_sent_as_a_new_row() {
     let world = World::new(7);
     let mut probe = world.connect(9).await;
@@ -470,7 +467,6 @@ fn under_fifteen() -> String {
 /// install refuses. `FONGO_REAL_SEED` and `FONGO_REAL_CASES` set the seed and the cases, and
 /// `FONGO_REAL_CASE` runs only that case.
 #[tokio::test]
-#[ignore = "known fault: records and marks another SQLite kept under fifteen digits stand for the wrong rows"]
 async fn devices_writing_rows_keyed_by_near_reals_agree_and_edit_only_those_rows() {
     let seed: u64 = std::env::var("FONGO_REAL_SEED")
         .ok()

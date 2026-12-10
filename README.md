@@ -140,7 +140,24 @@ an install refuses a registry keying a collection by a column of `REAL` affinity
 `REAL`, `FLOAT` or `DOUBLE`, say), and every call refuses where it meets a real in a natural key,
 all with `Error::RealKeys` and before changing anything; the bundled SQLite of this workspace
 is such a release, so its own tests of real keys check the refusal, and `make test-sqlite
-SQLITE_SRC=<dir>` runs them under another. A row of a natural collection whose key changes is
+SQLITE_SRC=<dir>` runs them under another.
+
+A database kept under a release writing fifteen digits, by an earlier build or by the capture
+triggers while this one refused, holds records and marks under that text, and two rows it writes
+alike under one record; and that build may have taken the mark of one row for the mark of
+another, so that a new row or a removal went unsent. The first install under a SQLite writing
+reals as 3.54.1 does moves each record to the row it stands for: the row holding the values of
+the record's image, else, of the rows its text may stand for that no other record stands for,
+the one whose text sorts first. It sends, as made then, the removal of each record keyed by a
+real whose row is gone and whose key no mark names; and a row keyed by a real that no record,
+mark or found row then stands for is collected as a new row, dated as an install dates the rows
+it adopts, so what was written to it elsewhere wins over it. Every install marks each row that a
+mark of fifteen digits or fewer may stand for, and sends a removal or move such a mark records
+for each record it may stand for whose row is gone. No row is removed but one the application
+removed, and no edit goes to another row; the first such install reads every row and record
+keyed by a real once.
+
+A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last
 collected at by the next collect, by whatever way and edited or not, is the record it was, and
 only its edits are sent. One that reaches a key another row was collected at is sent as a new

@@ -49,7 +49,10 @@
 //! - Under a SQLite that writes a real in JSON otherwise than SQLite 3.54.1 does, `install`,
 //!   `install_step` and `resume` refuse a registry keying a collection by a column of `REAL`
 //!   affinity, and every call refuses where it meets a real in a natural key
-//!   ([`Error::RealKeys`]).
+//!   ([`Error::RealKeys`]). Under one that writes reals as 3.54.1 does, the first install moves
+//!   what another SQLite recorded for rows keyed by reals to the rows it stands for, and collects
+//!   the rows and removals such a record or mark left unsent; every install marks the rows a mark
+//!   another SQLite wrote may stand for.
 //!
 //! Every call that writes, called with no transaction open, takes SQLite's write lock with its
 //! first statement, so while another connection writes it waits in the busy handler. Called
@@ -155,6 +158,7 @@ mod image;
 mod key_text;
 mod reconcile;
 mod registry;
+mod rekey;
 mod replica;
 mod store;
 mod tables;
