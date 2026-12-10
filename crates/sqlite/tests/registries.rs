@@ -8,7 +8,7 @@
 
 mod support;
 
-use fongo_sync_sqlite::core::{Change, Value};
+use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume};
 use sqlx::SqliteConnection;
 use support::peer::{Peer, later};
@@ -360,4 +360,58 @@ async fn a_registry_that_retires_a_known_field_installs() {
     let sent = a.push(&mut hub).await;
     assert!(sent.iter().all(|c| c.field != "subtitle"), "{sent:?}");
     assert!(sent.iter().any(|c| c.field == "title"), "{sent:?}");
+}
+
+/// A gid first claimed in a collection a registry no longer declares is kept, under that
+/// registry, in the next collection it was claimed in, and an entity arriving there with its
+/// identity is found to be one with it.
+#[tokio::test]
+#[ignore = "the identity clash search counts a claim in a collection no longer declared"]
+async fn a_gid_first_claimed_in_a_collection_no_longer_declared_clashes_where_it_is_kept() {
+    let schema = [
+        "CREATE TABLE x (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE j (id INTEGER PRIMARY KEY, name TEXT)",
+    ];
+    let j = || {
+        Collection::minted("j", "j", "id")
+            .field("name")
+            .identity(&["name"])
+    };
+    let both = Registry::new(vec![Collection::minted("x", "x", "id").field("name"), j()]).unwrap();
+    let at = |collection: &str, gid: Gid, field: &str, value: Value, wall_ms: u64| Change {
+        collection: collection.into(),
+        gid,
+        field: field.into(),
+        value,
+        clock: Hlc {
+            wall_ms,
+            counter: 0,
+            node: Gid([9; 16]),
+        },
+    };
+    let (kept, arriving) = (Gid([5; 16]), Gid([6; 16]));
+    let name = || Value::Text("n".into());
+    let mut a = Peer::new(&schema, both).await;
+    a.apply(&[at("x", kept, DELETED, Value::Int(0), 1_700_000_000_001)])
+        .await;
+    a.replica = Replica::new(Registry::new(vec![j()]).unwrap());
+    a.install().await;
+    a.apply(&[
+        at("j", kept, DELETED, Value::Int(0), 1_700_000_000_002),
+        at("j", kept, "name", name(), 1_700_000_000_002),
+    ])
+    .await;
+    a.apply(&[
+        at("j", arriving, DELETED, Value::Int(0), 1_700_000_000_003),
+        at("j", arriving, "name", name(), 1_700_000_000_003),
+    ])
+    .await;
+    let sent = a.push(&mut Vec::new()).await;
+    assert!(
+        sent.iter().any(|c| c.collection == "j"
+            && c.gid == arriving
+            && c.field == ALIAS
+            && c.value == Value::Ref(kept)),
+        "{sent:?}"
+    );
 }
