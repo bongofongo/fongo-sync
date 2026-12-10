@@ -114,6 +114,54 @@ fn an_error_body_from_a_later_version_reads_by_its_fallback() {
     }
 }
 
+/// Each field of an error body is read on its own: one absent, `null` or of another type loses
+/// none of the others.
+#[test]
+fn an_error_body_field_that_does_not_read_loses_none_of_the_others() {
+    let read = |body: serde_json::Value| -> ErrorBody {
+        serde_json::from_value::<ErrorBody>(body.clone())
+            .unwrap_or_else(|e| panic!("{body} does not read: {e}"))
+    };
+    let body = |code, message: &str, fallback| ErrorBody {
+        code,
+        message: message.into(),
+        fallback,
+    };
+    for (json, read_as) in [
+        (
+            serde_json::json!({"code": "device_removed", "message": null}),
+            body(ErrorCode::DeviceRemoved, "", None),
+        ),
+        (
+            serde_json::json!({"code": "device_removed", "message": 7, "fallback": {"a": 1}}),
+            body(ErrorCode::DeviceRemoved, "", None),
+        ),
+        (
+            serde_json::json!({"code": "library_lapsed", "message": "m", "fallback": null}),
+            body(ErrorCode::LibraryLapsed, "m", None),
+        ),
+        (
+            serde_json::json!({"code": 402, "message": "m", "fallback": "not_entitled"}),
+            body(ErrorCode::Unknown, "m", Some(ErrorCode::NotEntitled)),
+        ),
+        (
+            serde_json::json!({"code": null, "fallback": "library_not_found"}),
+            body(ErrorCode::Unknown, "", Some(ErrorCode::LibraryNotFound)),
+        ),
+        (
+            serde_json::json!({"message": "m"}),
+            body(ErrorCode::Unknown, "m", None),
+        ),
+        (serde_json::json!({}), body(ErrorCode::Unknown, "", None)),
+    ] {
+        assert_eq!(read(json.clone()), read_as, "{json}");
+    }
+    assert_eq!(
+        read(serde_json::json!({"code": 402, "fallback": "not_entitled"})).acted_on(),
+        ErrorCode::NotEntitled
+    );
+}
+
 /// The codes and their statuses are pinned in `pinned.rs`; this adds the body's keys, the
 /// fallbacks sent with the codes added since the first, and the reading of a code this version
 /// does not know.
@@ -365,6 +413,24 @@ fn every_capability_field_is_named() {
         &caps,
         r#"{"protocol_version":2,"protocol_versions":[1,2],"blobs":true,"notifications":true,"skew_secs":300,"max_batch_bytes":1,"max_library_bytes":2,"max_devices":3,"max_page_batches":4,"max_page_bytes":5,"max_blob_bytes":6,"max_query_ids":7,"blob_wait_days":8,"blob_incomplete_days":9,"device_removal":true}"#,
     );
+}
+
+/// A list of versions that is absent, `null` or empty names `protocol_version` alone.
+#[test]
+fn capabilities_without_a_list_of_versions_serve_their_newest_alone() {
+    for list in [
+        "",
+        r#","protocol_versions":null"#,
+        r#","protocol_versions":[]"#,
+    ] {
+        let json = format!(
+            r#"{{"protocol_version":2{list},"blobs":true,"notifications":false,"skew_secs":300}}"#
+        );
+        let caps: Capabilities =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json} does not read: {e}"));
+        assert!(caps.protocol_versions.is_empty(), "{json}");
+        assert!(caps.serves(2) && !caps.serves(1), "{json}");
+    }
 }
 
 #[test]

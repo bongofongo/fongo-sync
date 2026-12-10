@@ -109,14 +109,51 @@ impl<'de> Deserialize<'de> for ErrorCode {
 
 /// The JSON body of every error response. `message` is for people: a client acts on `code`, and a
 /// server may word the message otherwise. `fallback`, when present, is a code for a client that
-/// does not know `code` to act on instead, so a code added later reaches clients made before it.
+/// does not know `code` to act on instead, so that a code added after this revision reaches the
+/// clients from this revision on that were made before it.
+///
+/// Each field is read on its own: one that is absent, `null` or of another type reads as
+/// [`ErrorCode::Unknown`], an empty message or no fallback, and the others are read all the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
+    #[serde(default = "unknown", deserialize_with = "code_or_unknown")]
     pub code: ErrorCode,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fallback: Option<ErrorCode>,
+}
+
+/// A field's value, or another value that is not one.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Either<T> {
+    Read(T),
+    Other(serde::de::IgnoredAny),
+}
+
+fn unknown() -> ErrorCode {
+    ErrorCode::Unknown
+}
+
+fn code_or_unknown<'de, D: Deserializer<'de>>(d: D) -> Result<ErrorCode, D::Error> {
+    Ok(match Either::deserialize(d)? {
+        Either::Read(code) => code,
+        Either::Other(_) => ErrorCode::Unknown,
+    })
+}
+
+fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(match Either::deserialize(d)? {
+        Either::Read(value) => value,
+        Either::Other(_) => T::default(),
+    })
 }
 
 impl ErrorBody {
@@ -140,10 +177,11 @@ impl ErrorBody {
 }
 
 impl ErrorCode {
-    /// The code a server sends as [`ErrorBody::fallback`] with this one, for clients made before
-    /// it: [`ErrorCode::NotEntitled`] for [`ErrorCode::LibraryLapsed`] and
-    /// [`ErrorCode::LibraryNotFound`] for [`ErrorCode::LibraryDeleted`]; none for the others,
-    /// which every client knows.
+    /// The code a server sends as [`ErrorBody::fallback`] with this one: [`ErrorCode::NotEntitled`]
+    /// for [`ErrorCode::LibraryLapsed`] and [`ErrorCode::LibraryNotFound`] for
+    /// [`ErrorCode::LibraryDeleted`], which every client that reads a fallback knows; none for the
+    /// codes of the first version. A code added after this revision names one that clients made
+    /// before it know.
     pub fn fallback(self) -> Option<ErrorCode> {
         match self {
             ErrorCode::LibraryLapsed => Some(ErrorCode::NotEntitled),

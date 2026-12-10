@@ -10,19 +10,25 @@
 //!
 //! A server names the protocol versions it serves in [`Capabilities`]: `protocol_version` is the
 //! newest, and `protocol_versions`, when present, lists every one, the newest among them, as in
-//! `{"protocol_version": 2, "protocol_versions": [1, 2], ...}`. Absent, the list is
-//! `protocol_version` alone. A client goes on only where its own version is served. A request
-//! names no version, and is one of version 1.
+//! `{"protocol_version": 2, "protocol_versions": [1, 2], ...}`. Absent, `null` or empty, the
+//! list is `protocol_version` alone. A client goes on where its own version is served. Otherwise
+//! it fails with a newer protocol where `protocol_version` and every listed version are above its
+//! own, and in any other case takes the answer as malformed, as for
+//! `{"protocol_version": 2, "protocol_versions": [0, 2]}` or
+//! `{"protocol_version": 1, "protocol_versions": [2]}`. A request names no version, and is one of
+//! version 1.
 //!
-//! Later versions add to these messages without breaking the clients before them. A client
-//! ignores any field of a JSON answer it does not know, and reads a code it does not know as
-//! [`ErrorCode::Unknown`]. A code added after the first version comes with a fallback that a
-//! client made before it knows, as in
-//! `{"code": "library_lapsed", "message": "...", "fallback": "not_entitled"}`: so far
+//! Later versions add to these messages without breaking the clients from this revision on. A
+//! client ignores any field of a JSON answer it does not know, and reads a code it does not know
+//! as [`ErrorCode::Unknown`]. A code added after this revision comes with a fallback that clients
+//! made before the code know, as in
+//! `{"code": "library_lapsed", "message": "...", "fallback": "not_entitled"}`. The two codes this
+//! revision adds carry one too, though every client that reads a fallback knows them:
 //! [`ErrorCode::LibraryLapsed`] falls back to [`ErrorCode::NotEntitled`] and
-//! [`ErrorCode::LibraryDeleted`] to [`ErrorCode::LibraryNotFound`] ([`ErrorCode::fallback`]). An
-//! answer whose code and fallback a client does not know, or that it cannot read at all, is a
-//! refusal it does not know, never a malformed answer.
+//! [`ErrorCode::LibraryDeleted`] to [`ErrorCode::LibraryNotFound`] ([`ErrorCode::fallback`]). A
+//! client reads each field of an error body on its own, so that one it cannot read loses none of
+//! the others. An answer whose code and fallback a client does not know, or that it cannot read
+//! at all, is a refusal it does not know, never a malformed answer.
 //!
 //! [`Capabilities::blobs`] says whether [`BATCHES_CLAIMING_PATH`], the blob routes
 //! ([`BLOB_PATH`] to [`BLOBS_RETIRE_PATH`]), [`SETTLED_PATH`], [`STATUS_PATH`] and
@@ -545,9 +551,14 @@ pub fn notifications_path(library: LibraryId) -> String {
 pub struct Capabilities {
     /// The newest protocol version the server serves.
     pub protocol_version: u32,
-    /// Every protocol version the server serves, `protocol_version` among them; absent when it
-    /// serves that one alone. A request names no version, and is one of version 1.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Every protocol version the server serves, `protocol_version` among them; absent, `null`
+    /// or empty when it serves that one alone. A request names no version, and is one of
+    /// version 1.
+    #[serde(
+        default,
+        deserialize_with = "null_as_empty",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub protocol_versions: Vec<u32>,
     /// Whether [`BATCHES_CLAIMING_PATH`], the blob routes ([`BLOB_PATH`] to
     /// [`BLOBS_RETIRE_PATH`]), [`SETTLED_PATH`], [`STATUS_PATH`] and [`ENTITLEMENT_PATH`] are
@@ -595,6 +606,10 @@ pub struct Capabilities {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
+    Ok(Option::<Vec<u32>>::deserialize(d)?.unwrap_or_default())
 }
 
 impl Capabilities {

@@ -34,14 +34,11 @@ pub enum Standing {
     /// [`Standing::NotEntitled`], and the server serves nothing of the library until it is
     /// renewed; it keeps its copy meanwhile. Tell the user that the library is unavailable on this
     /// server until the subscription is renewed. Keep everything on this device, and sync on a
-    /// slow timer: once the subscription is renewed the library is served as before. A client
-    /// that does not know this code reads it as [`Standing::NotEntitled`], the fallback a server
-    /// sends with it.
+    /// slow timer: once the subscription is renewed the library is served as before.
     LibraryLapsed,
     /// [`ErrorCode::LibraryDeleted`]: the server deleted its copy of the library, as a hosted
     /// service may after a subscription lapses. What this device holds stays. Stop syncing and
-    /// tell the user that the server no longer holds the library. A client that does not know
-    /// this code reads it as [`Standing::NoSuchLibrary`], the fallback a server sends with it.
+    /// tell the user that the server no longer holds the library.
     LibraryDeleted,
     /// [`ErrorCode::NotEntitled`]: the server wants a valid entitlement for this request. It
     /// comes in three situations:

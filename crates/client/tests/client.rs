@@ -5,8 +5,8 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use fongo_sync_client::protocol::api::{
-    BatchPage, ErrorBody, ErrorCode, Notification, ReadBatches, Route, StoredBatch, batches_path,
-    devices_path,
+    BatchPage, CAPABILITIES_PATH, ErrorBody, ErrorCode, Notification, ReadBatches, Route,
+    StoredBatch, batches_path, devices_path,
 };
 use fongo_sync_client::protocol::{
     DeviceId, LibraryId, LibraryKeys, SigningKey, generate_signing_key, random_nonce, seal,
@@ -757,9 +757,28 @@ async fn garbage_and_refusals_from_the_server_are_typed_errors() {
 #[tokio::test]
 async fn an_error_body_from_a_later_version_is_read_by_its_fallback() {
     let server = Server::new();
-    let [mut a, mut b] = pair(&server).await;
+    let [mut a, b] = pair(&server).await;
     a.run("INSERT INTO settings VALUES ('font', 'serif')").await;
-    let cases: [(&str, u16, ErrorCode, Option<Standing>); 5] = [
+    let cases: [(&str, u16, ErrorCode, Option<Standing>); 9] = [
+        (
+            r#"{"code":"not_entitled","message":null}"#,
+            402,
+            ErrorCode::NotEntitled,
+            Some(Standing::NotEntitled),
+        ),
+        (
+            r#"{"code":"library_lapsed","message":3,"fallback":7}"#,
+            402,
+            ErrorCode::LibraryLapsed,
+            Some(Standing::LibraryLapsed),
+        ),
+        (
+            r#"{"code":7,"message":"m","fallback":"library_not_found"}"#,
+            404,
+            ErrorCode::LibraryNotFound,
+            Some(Standing::NoSuchLibrary),
+        ),
+        (r#"{"message":null}"#, 500, ErrorCode::Unknown, None),
         (
             r#"{"code":"library_frozen","message":"m","fallback":"not_entitled","detail":{"until":3}}"#,
             451,
@@ -872,7 +891,19 @@ async fn a_server_speaking_a_newer_protocol_or_a_wrong_clock_is_named() {
         a.sync(&server).await,
         Err(Error::MalformedResponse(_))
     ));
+    server.with(|s| (s.caps.protocol_version, s.caps.protocol_versions) = (1, vec![2]));
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::MalformedResponse(_))
+    ));
     server.with(|s| (s.caps.protocol_version, s.caps.protocol_versions) = (1, Vec::new()));
+    // A list written as `null`, as some encoders write an empty one, names the newest alone.
+    server.respond(|r| {
+        let caps = r#"{"protocol_version":1,"protocol_versions":null,"blobs":true,"notifications":false,"skew_secs":300}"#;
+        answer_if(r.target == CAPABILITIES_PATH, 200, caps.as_bytes())
+    });
+    a.sync(&server).await.unwrap();
+    server.behave();
 
     server.with(|s| s.now += 3600);
     assert!(matches!(a.sync(&server).await, Err(Error::ClockSkew)));
