@@ -82,8 +82,8 @@ or a new collection. An install under a registry that declares an identity the l
 reconciles every row of that collection in its one transaction, so rows that already share the
 identity become one; an install in steps does so within its steps. A database that recorded no
 shape does not say which identities it knew, so the install that first records one reconciles
-every collection that declares any, once. The reads `outbox`, `gid_of`, `inspect` and
-`suspended` check neither the fields nor the shape recorded: they answer under any registry.
+every collection that declares any, once. The reads `outbox`, `gid_of`, `gids_of`, `inspect`
+and `suspended` check neither the fields nor the shape recorded: they answer under any registry.
 The database also records how each field merges, by clock or by greatest value, at each install
 by a build that does, and the same operations refuse, with `Error::Registry`, a registry under
 which a field so recorded merges the other way: a replica that already dropped the value that
