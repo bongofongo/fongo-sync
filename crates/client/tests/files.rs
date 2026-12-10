@@ -442,6 +442,10 @@ struct World {
     /// Contents a device wrote a reference to, without their bytes, after some device let go of
     /// them: the rule that bytes come before the reference was broken, so nobody may hold them.
     bare_after_eviction: BTreeSet<ContentHash>,
+    /// Contents a device wrote a reference to, without their bytes, while the server lacked them.
+    /// An upload is owed only by a device that sent a reference with the bytes, so a device that
+    /// holds them from elsewhere does not send them on this reference's account.
+    bare_while_lacking: BTreeSet<ContentHash>,
     /// The clock every database of the world reads.
     wall: Arc<Mutex<Wall>>,
     /// Where the streams of random bytes of the world's connections are drawn from.
@@ -451,6 +455,9 @@ struct World {
     /// Contents only a removed device held, not complete on the server and still queued there to
     /// upload when it was removed: they went with it.
     held_by_removed: BTreeSet<ContentHash>,
+    /// Contents a removed device held, not complete on the server and still queued there to
+    /// upload when it was removed, whoever else holds them: the upload was owed by that device.
+    owed_by_removed: BTreeSet<ContentHash>,
     tally: Tally,
 }
 
@@ -510,10 +517,12 @@ impl World {
             held_once: BTreeSet::new(),
             evicted: BTreeSet::new(),
             bare_after_eviction: BTreeSet::new(),
+            bare_while_lacking: BTreeSet::new(),
             wall,
             streams,
             removed: Vec::new(),
             held_by_removed: BTreeSet::new(),
+            owed_by_removed: BTreeSet::new(),
             tally: Tally::default(),
         }
     }
@@ -555,11 +564,11 @@ impl World {
         let key = self.keys.file_name_key();
         for k in queued {
             let file = content(k);
-            if gone.store.holds(&file)
-                && !self.devices.iter().any(|e| e.store.holds(&file))
-                && !files.is_complete(&key.blob_id(&file.hash))
-            {
-                self.held_by_removed.insert(file.hash);
+            if gone.store.holds(&file) && !files.is_complete(&key.blob_id(&file.hash)) {
+                self.owed_by_removed.insert(file.hash);
+                if !self.devices.iter().any(|e| e.store.holds(&file)) {
+                    self.held_by_removed.insert(file.hash);
+                }
             }
         }
         self.removed.push(gone);
@@ -1146,6 +1155,10 @@ impl World {
                 if self.evicted.contains(&content(k).hash) {
                     self.bare_after_eviction.insert(content(k).hash);
                 }
+                let id = self.keys.file_name_key().blob_id(&content(k).hash);
+                if !self.server.files(self.keys.id).is_complete(&id) {
+                    self.bare_while_lacking.insert(content(k).hash);
+                }
                 let device = &mut self.devices[d];
                 device.since_report.insert(content(k).hash);
                 device
@@ -1222,14 +1235,15 @@ impl World {
     /// content is queued unasked; every content a device asked for, names and the server holds
     /// complete is held once asked again; no upload row is left for a file its device holds and
     /// the server holds complete, and every file a device holds and queues to upload with no
-    /// refusal is complete on the server; every content a device holds and some device's state
-    /// names is complete on the server, queued or not, unless its upload stands refused for a
-    /// reason the final state still gives (a file too large, a library at its limit of records) or
-    /// one of the excuses that follow covers it; and every content a device names that some
-    /// device once held is held by some device or complete on the server, unless it was deleted
-    /// within a limit of the protocol, a device wrote a reference to it without its bytes after
-    /// some device let go of it, or it went with a removed device before it was uploaded. Every
-    /// upload a device lets go of along the way is complete on the server.
+    /// refusal is complete on the server; every content a device holds and the log refers to is
+    /// complete on the server, queued or not, unless its upload stands refused for a reason the
+    /// final state still gives (a file too large, a library at its limit of records), a device
+    /// wrote a reference to it without its bytes while the server lacked it, a removed device
+    /// owed its upload, or one of the excuses that follow covers it; and every content a device
+    /// names that some device once held is held by some device or complete on the server, unless
+    /// it was deleted within a limit of the protocol, a device wrote a reference to it without its
+    /// bytes after some device let go of it, or it went with a removed device before it was
+    /// uploaded. Every upload a device lets go of along the way is complete on the server.
     async fn available(&mut self) {
         for _ in 0..3 {
             for d in 0..self.devices.len() {
@@ -1325,11 +1339,19 @@ impl World {
             }
         }
         let library = self.keys.id;
+        // A value only a device's own state keeps, such as a row held back, is not the server's
+        // to hold until it is sent.
+        let log = referred_by_prefix(&envelopes(&self.server, &self.keys))
+            .pop()
+            .unwrap_or_default();
         let mut owed = Vec::new();
         for (d, device) in self.devices.iter_mut().enumerate() {
-            for &k in &named {
+            for k in 0..8 {
                 let file = content(k);
-                if device.store.holds(&file) && !files.is_complete(&key.blob_id(&file.hash)) {
+                if device.store.holds(&file)
+                    && log.contains(&file.hash)
+                    && !files.is_complete(&key.blob_id(&file.hash))
+                {
                     let status = file_status(&mut device.conn, library, &[file])
                         .await
                         .unwrap()[0];
@@ -1344,14 +1366,15 @@ impl World {
                     refused: Some(refusal),
                 } => assert!(
                     self.refusal_stands(refusal, &file),
-                    "device {d} holds content {k}, which is named and the server lacks, \
+                    "device {d} holds content {k}, which the log refers to and the server lacks, \
                      refused as {refusal:?}, which the final state does not give"
                 ),
                 _ => assert!(
                     self.lost.contains(&file.hash)
                         || self.bare_after_eviction.contains(&file.hash)
-                        || self.held_by_removed.contains(&file.hash),
-                    "device {d} holds content {k}, which is named, but the server lacks it \
+                        || self.bare_while_lacking.contains(&file.hash)
+                        || self.owed_by_removed.contains(&file.hash),
+                    "device {d} holds content {k}, which the log refers to, but the server lacks it \
                      ({status:?})"
                 ),
             }
