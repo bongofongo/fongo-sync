@@ -8,10 +8,11 @@
 //! 2. Under fifteen digits each device's install, collect and apply refuse, changing nothing. The
 //!    application writes its rows meanwhile, so the triggers mark them under fifteen digits; and
 //!    what the first device holds for its rows is put under fifteen digits too, as an earlier
-//!    build under that SQLite kept it.
-//! 3. Back under 3.54.1's way, the first device installs, collects and sends; the second takes it
-//!    and edits rows of the pairs. Both show the same rows, the ones the application kept, with
-//!    its edits on the rows it made them to, and hold one record for each row under its key.
+//!    build under that SQLite kept it, at that build's layout, 6.
+//! 3. Back under 3.54.1's way, the first device installs, upgrading its tables, collects and
+//!    sends; the second takes it and edits rows of the pairs. Both show the same rows, the ones
+//!    the application kept, with its edits on the rows it made them to, and hold one record for
+//!    each row under its key.
 //! 4. Under fifteen digits both refuse again, changing nothing.
 
 mod support;
@@ -206,7 +207,7 @@ const WRITTEN: &str = "UPDATE p SET label = 'a2' WHERE label = 'a';
     DELETE FROM m WHERE label = 'mc'";
 
 /// What an earlier build under fifteen digits would hold: each record under the text this SQLite
-/// writes for it, one for two rows it writes alike, the one first in order kept.
+/// writes for it, one for two rows it writes alike, the one first in order kept; and its layout.
 const FIFTEEN: &str = "CREATE TEMP TABLE fifteen AS SELECT collection, key,
         CASE collection WHEN 'p' THEN json_array(json_extract(key, '$[0]'))
         ELSE json_array(json_extract(key, '$[0]'), json_extract(key, '$[1]'),
@@ -215,7 +216,7 @@ const FIFTEEN: &str = "CREATE TEMP TABLE fifteen AS SELECT collection, key,
         WHERE f.collection = fongo_ids.collection AND f.key = fongo_ids.key);
     DELETE FROM fongo_ids WHERE key NOT IN (SELECT written FROM temp.fifteen f
         WHERE f.collection = fongo_ids.collection);
-    DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'";
+    UPDATE fongo_meta SET value = 6 WHERE key = 'layout'";
 
 #[tokio::test]
 #[ignore = "a stage of make test-sqlite-pair"]

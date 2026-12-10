@@ -615,11 +615,11 @@ fn found_rows_not_adopted_yet_count_as_uncollected() {
     });
 }
 
-/// A database of layout 3, as it was without or with the index of marks, or of layout 4 or 5, is
-/// upgraded in place by its next install, whole or in steps: what it held is kept and it goes on
-/// collecting.
+/// A database of layout 3, as it was without or with the index of marks, or of layout 4, 5 or 6,
+/// is upgraded in place by its next install, whole or in steps: what it held is kept and it goes
+/// on collecting.
 #[test]
-fn layouts_three_four_and_five_are_upgraded_in_place() {
+fn layouts_three_to_six_are_upgraded_in_place() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -633,6 +633,8 @@ fn layouts_three_four_and_five_are_upgraded_in_place() {
             (4, true, true),
             (5, true, false),
             (5, true, true),
+            (6, true, false),
+            (6, true, true),
         ] {
             let world = World::new(10);
             let mut a = database(&world, 0).await;
@@ -647,7 +649,9 @@ fn layouts_three_four_and_five_are_upgraded_in_place() {
             );
             // As layout 4, or 3, laid its tables down.
             let set = format!("UPDATE fongo_meta SET value = {layout} WHERE key = 'layout'");
-            support::unnumbered_marks(&mut a).await;
+            if layout < 6 {
+                support::unnumbered_marks(&mut a).await;
+            }
             let mut downgrade = vec![set.as_str()];
             if layout < 5 {
                 downgrade.extend([
@@ -676,7 +680,7 @@ fn layouts_three_four_and_five_are_upgraded_in_place() {
                     .fetch_one(&mut a)
                     .await
                     .unwrap();
-            assert_eq!(now, 6);
+            assert_eq!(now, 7);
             let objects: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM sqlite_master WHERE name IN ('fongo_found', 'fongo_found_batch',
                     'fongo_dirty_order', 'fongo_shadow_files', 'fongo_foreign_files',

@@ -821,12 +821,6 @@ pub(crate) struct Ctx<'d> {
     pub too_large: Vec<TooLarge>,
     /// Rows collecting left waiting behind one of `too_large`, by collection and key.
     pub behind: Vec<(String, String)>,
-    /// Whether the store stood as this build last left it when this began, or an install's
-    /// re-key read it whole: then [`Ctx::finish`] records how it stands as left again.
-    pub kept: bool,
-    /// Whether this read the marks made since the last reading: then [`Ctx::finish`] records
-    /// every write counted by then as read.
-    pub read: bool,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -885,8 +879,6 @@ impl<'d> Ctx<'d> {
             files: None,
             too_large: Vec::new(),
             behind: Vec::new(),
-            kept: rekey::kept(db)?,
-            read: false,
         })
     }
 
@@ -958,8 +950,7 @@ impl<'d> Ctx<'d> {
 
     pub(crate) fn finish(&self) -> Result<()> {
         meta_set(self.db, "clock", Value::Text(self.clock.last().encode()))?;
-        meta_set(self.db, "applying", Value::Int(0))?;
-        rekey::finish(self.db, self.kept, self.read)
+        meta_set(self.db, "applying", Value::Int(0))
     }
 
     /// The clock of a write found in a row that predates the kernel: older than any a replica
@@ -1296,7 +1287,6 @@ impl Replica {
         take: Option<usize>,
     ) -> Result<bool> {
         rekey::remark(cx.db, &self.registry)?;
-        cx.read = true;
         cx.collected += self.adopt_as_recorded(cx)?;
         if adopt::recorded(cx.db)? {
             // Found rows are adopted before anything written since: a step adopts the next
@@ -1535,7 +1525,7 @@ impl Replica {
     /// possible writes, so they fill gaps in a library but never overwrite it. Refuses a
     /// registry whose tables lack a column it names, or whose natural key columns accept NULL,
     /// and kernel tables of a layout it cannot upgrade, which [`Replica::uninstall`] removes;
-    /// layouts 3, 4 and 5 are upgraded in place. Where there are no kernel tables, the client's own
+    /// layouts 3 to 6 are upgraded in place. Where there are no kernel tables, the client's own
     /// tables (named `fongo_client_...`) are removed first: they describe a state that is gone.
     /// Refuses with [`Error::Suspended`] while capture is
     /// suspended: only [`Replica::resume`] puts the triggers back then, having compared the
@@ -1635,8 +1625,6 @@ impl Replica {
             }
         }
         let mut cx = Ctx::begin(db)?;
-        cx.kept = true;
-        cx.read = true;
         self.watch_files(&mut cx)?;
         let mut set = BTreeSet::new();
         let mut adopted = Vec::new();
@@ -1839,6 +1827,7 @@ impl Replica {
         if matches!(state, State::Older(_)) {
             self.show_pins(db)?;
             number_marks(db)?;
+            rekey::upgraded(db)?;
         }
         for sql in TABLES {
             db.exec(sql, &[])?;

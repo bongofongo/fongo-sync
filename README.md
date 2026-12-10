@@ -27,10 +27,10 @@ a new row written again after the rows naming it is collected with all of them. 
 in a collection's tables when it is first installed in steps are recorded by that install and
 adopted by the steps after it, in batches, as a whole install at that moment would adopt them;
 what the application writes meanwhile is collected after them as its edits. The kernel's tables
-are of layout 6: a build of layout 3 or 4 refuses to install over them and one of layout 5
-refuses every call on them, and this one upgrades layouts 3, 4 and 5 in place at its next
+are of layout 7: a build of layout 3 or 4 refuses to install over them and one of layout 5 or 6
+refuses every call on them, and this one upgrades layouts 3, 4, 5 and 6 in place at its next
 install or suspend. Every call reads the layout first: this build refuses tables of a later
-layout in every call, and layouts 3, 4 and 5 in every call but `install`, `install_step`,
+layout in every call, and layouts 3 to 6 in every call but `install`, `install_step`,
 `resume`, `suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that
 needs them fails with `Error::NotInstalled`, and with some of them missing every call but
 `uninstall` fails with `Error::Corrupt`.
@@ -146,32 +146,26 @@ SQLITE_SRC=<dir>` runs them under another.
 A database kept under a release writing fifteen digits, by an earlier build or by the capture
 triggers while this one refused, holds records and marks under that text, and two rows it writes
 alike under one record; and that build may have taken the mark of one row for the mark of
-another, so that a new row or a removal went unsent. An install under a SQLite writing reals as
-3.54.1 does, where the database has moved since this build last left it or holds a write this
-build has not read, since such a build may have kept it meanwhile, moves each record to the row
-it stands for: the row whose key values its gid derives from, else the row holding the values of
-the record's image (that build may have collected another row into it); a record standing for
-neither has lost its row. A text stands for the rows within a unit of its fifteenth digit. It
-sends, as made then, the removal of each record
-keyed by a real whose row is gone and whose key no mark names; and a row keyed by a real that no
-record, mark or found row then stands for is collected as a new row, dated as an install dates
-the rows it adopts, so what was written to it elsewhere wins over it. Every install, and every
-collect and apply for the marks made since the last, marks each row that a mark of fifteen digits
-or fewer may stand for, and sends a removal or move such a mark records for each record it may
-stand for whose row is gone: another program linking such a SQLite may write the tables between
-two collects. No row is removed but one the
-application removed, and no edit goes to another row. The database has moved where the version
-of its schema has, which every install of any build moves as it lays the capture triggers again,
-or its clock, which a write sent or taken later than any before moves, or its last record; such
-an install reads every record and found row keyed by a real, and every row, of a collection
-whose key may hold a real: one with a key column not of text affinity in a table that is not
-strict, or declared `REAL` or `ANY` in a strict one. A write this build has not read is enough,
-as a process of such a build open before the install may have taken its mark and sent nothing;
-any other install, a step of one included, reads none of it. What such a build did meanwhile
-stands. An edit it made to a row and sent as another row's, which the install then sets back, is
-lost, and the row it was made on is collected as an install dates the rows it adopts; an edit
-whose mark it took for another row's, sending nothing, is lost too, though the row keeps it
-here.
+another, so that a new row or a removal went unsent. The first install, resume, collect or apply
+under a SQLite writing reals as 3.54.1 does after this build upgrades the kernel's tables of an
+earlier layout moves each record to the row it stands for: the row whose key values its gid
+derives from, else the row holding the values of the record's image (that build may have
+collected another row into it); a record standing for neither has lost its row. A text stands
+for the rows within a unit of its fifteenth digit. It sends, as made then, the removal of each
+record keyed by a real whose row is gone and whose key no mark names; and a row keyed by a real
+that no record, mark or found row then stands for is collected as a new row, dated as an install
+dates the rows it adopts, so what was written to it elsewhere wins over it. That call, and every
+collect and apply for the marks made since the last, marks each row that a mark of fifteen
+digits or fewer may stand for, and sends a removal or move such a mark records for each record
+it may stand for whose row is gone: another program linking such a SQLite may write the tables
+between two collects. No row is removed but one the application removed, and no edit goes to
+another row. That call reads every record and found row keyed by a real, and every row, of a
+collection whose key may hold a real: one with a key column not of text affinity in a table that
+is not strict, or declared `REAL` or `ANY` in a strict one; no other call reads any of it. An
+earlier build refuses a database this build has installed, so none keeps it under fifteen digits
+after. What such a build did before stands: an edit it made to a row and sent as another row's,
+which the upgrade then sets back, is lost, and the row it was made on is collected as an install
+dates the rows it adopts.
 
 A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last
@@ -180,12 +174,9 @@ only its edits are sent. One that reaches a key another row was collected at is 
 record there, as a row inserted there is, so it outlasts a removal of that key made elsewhere
 meanwhile; so is a row that comes back to its own key after resting at a key another row was
 collected at. What tells a row that came back from another row is a number the row's mark
-carries from the key it left, kept as a negative `gone` in `fongo_dirty`; the layout is still 6.
-A build from before reads such a mark as it reads one that carries nothing, and the triggers
-its install lays carry nothing, so under it a row moved into a key another row left is sent as
-edits of the record at that key, as that build always sent it, and nothing else differs. A
-resume forgets what the marks carry, since rows may have moved unseen while capture was off:
-a row that comes back to its key after one is sent as a new record. A collection can also
+carries from the key it left, kept as a negative `gone` in `fongo_dirty`. A resume forgets what
+the marks carry, since rows may have moved unseen while capture was off: a row that comes back
+to its key after one is sent as a new record. A collection can also
 declare:
 
 - identities, such as an ISBN column. When two replicas create the same thing independently,

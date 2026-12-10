@@ -809,7 +809,7 @@ async fn an_upgrade_indexes_the_files_already_held() {
         }
         let refused = one.refers(&mut b, &[hash(1)]).await;
         assert!(
-            matches!(refused, Err(Error::OlderLayout { found, known: 6 }) if found == layout),
+            matches!(refused, Err(Error::OlderLayout { found, known: 7 }) if found == layout),
             "{refused:?}"
         );
         one.install(&mut b).await.unwrap();
@@ -1842,7 +1842,7 @@ async fn an_upgrade_records_which_fields_name_files_with_it() {
                 records,
                 [
                     ("files:books".into(), String::new()),
-                    ("layout".into(), "6".into()),
+                    ("layout".into(), "7".into()),
                     ("plain:books".into(), "cover,title".into()),
                 ]
             );

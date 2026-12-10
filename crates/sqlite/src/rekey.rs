@@ -1,6 +1,7 @@
 //! Keys holding a real that another SQLite wrote, as a release that writes fifteen digits of a
-//! real does: moved by every install, under a SQLite that writes reals as the kernel does, to the
-//! text the kernel writes for the rows they stand for; and marks, by every collect and apply.
+//! real does: moved once, under a SQLite that writes reals as the kernel does, after the kernel's
+//! tables of an earlier layout are upgraded, to the text the kernel writes for the rows they stand
+//! for; and marks, by every collect and apply.
 //!
 //! Such text names a row only by rounding: every real within half a unit of its fifteenth digit
 //! is written the same, and a SQLite rounding without a wider float may write one a unit off, so
@@ -18,32 +19,34 @@ use crate::replica::{meta_get, meta_set};
 use crate::store::WRITTEN;
 use crate::tables::{REMOVED, mark, may_hold_real, now, where_key};
 
-/// The `fongo_meta` key holding the number of the last write whose mark an install or
-/// [`remark`] has read.
+/// The `fongo_meta` key holding the number of the last write whose mark [`rekey`] or [`remark`]
+/// has read.
 const MARKS_READ: &str = "keys_marks_read";
 
 /// The most key values [`gone_near`] looks up before it reads every record keyed by a real.
 const SPANNED: usize = 4096;
 
-/// The `fongo_meta` key holding how the store stood when this build last finished a call on it
-/// ([`standing`]).
-const KEPT: &str = "keys_kept";
+/// The `fongo_meta` key recording that the kernel's tables were upgraded from an earlier layout
+/// and the keys a build of that layout kept are still to be moved ([`rekey`]).
+const UNMOVED: &str = "keys_unmoved";
 
-/// Under a SQLite that writes reals as the kernel does, at every install, for each natural
-/// collection whose key may hold a real ([`may_hold_real`]): moves each record and found row held
-/// under other text to the kernel's text for its row; marks under the kernel's text each row a
-/// mark holding a real may stand for, since the triggers of a SQLite that writes reals otherwise
-/// may have marked it; marks as removed each record keyed by a real whose row is gone unmarked;
-/// and marks each adopted row keyed by a real that nothing stands for. A build before this one
-/// may have kept the store under such a SQLite since the last install. Where the store stands as
-/// this build last left it ([`kept`]) and this build has read every write counted since, nothing
-/// is read: a process of such a build can lose a row only by taking a mark this build has not
-/// read, and every mark is a write counted.
+/// Records, with the upgrade of the kernel's tables from an earlier layout, that the keys a build
+/// of that layout kept are still to be moved: whatever call upgrades the tables, under whatever
+/// SQLite.
+pub(crate) fn upgraded(db: &Db) -> Result<()> {
+    meta_set(db, UNMOVED, Value::Int(1))
+}
+
+/// Under a SQLite that writes reals as the kernel does, once after the kernel's tables were
+/// upgraded from an earlier layout ([`upgraded`]), for each natural collection whose key may hold
+/// a real ([`may_hold_real`]): moves each record and found row held under other text to the
+/// kernel's text for its row; marks under the kernel's text each row a mark holding a real may
+/// stand for, since the triggers of a SQLite that writes reals otherwise may have marked it; marks
+/// as removed each record keyed by a real whose row is gone unmarked; and marks each adopted row
+/// keyed by a real that nothing stands for. A build of an earlier layout may have kept the store
+/// under such a SQLite; none keeps it after, as each refuses every call on this layout.
 pub(crate) fn rekey(db: &Db, registry: &Registry) -> Result<()> {
-    if !key_text::alike(db)? {
-        return Ok(());
-    }
-    if kept(db)? && written(db)? == marks_read(db)? {
+    if !key_text::alike(db)? || meta_get(db, UNMOVED)?.is_none() {
         return Ok(());
     }
     for c in registry.collections() {
@@ -61,16 +64,24 @@ pub(crate) fn rekey(db: &Db, registry: &Registry) -> Result<()> {
             unrecorded(db, c, fields)?;
         }
     }
+    db.exec(
+        "DELETE FROM fongo_meta WHERE key = ?1",
+        &[Value::Text(UNMOVED.into())],
+    )?;
     read_through(db)
 }
 
-/// Under a SQLite that writes reals as the kernel does, before a collect or an apply: marks
-/// under the kernel's text each row a mark made since the last install or reading may stand for,
-/// as an install does. Another program, linking a SQLite that writes reals otherwise, may have
-/// written the tables meanwhile, and its triggers marked rows under that SQLite's text.
+/// Under a SQLite that writes reals as the kernel does, at every step of a collect, an apply or
+/// an install: moves the keys an upgrade left to be moved, as [`rekey`] does; else marks under
+/// the kernel's text each row a mark made since the last reading may stand for. Another program,
+/// linking a SQLite that writes reals otherwise, may have written the tables meanwhile, and its
+/// triggers marked rows under that SQLite's text.
 pub(crate) fn remark(db: &Db, registry: &Registry) -> Result<()> {
     if !key_text::alike(db)? {
         return Ok(());
+    }
+    if meta_get(db, UNMOVED)?.is_some() {
+        return rekey(db, registry);
     }
     let since = marks_read(db)?;
     if written(db)? == since {
@@ -82,45 +93,6 @@ pub(crate) fn remark(db: &Db, registry: &Registry) -> Result<()> {
         }
     }
     read_through(db)
-}
-
-/// How the store stands, by what any build moves in keeping it: the version of its schema, which
-/// the capture triggers every install lays move; its clock, which a write sent or taken moves;
-/// and its last record, which a record made moves.
-fn standing(db: &Db) -> Result<Value> {
-    let rows = db.query(
-        "SELECT printf('%d %s %d', (SELECT schema_version FROM pragma_schema_version),
-                (SELECT value FROM fongo_meta WHERE key = 'clock'),
-                (SELECT max(rowid) FROM fongo_ids))",
-        &[],
-    )?;
-    Ok(rows
-        .into_iter()
-        .next()
-        .and_then(|mut r| r.pop())
-        .unwrap_or(Value::Null))
-}
-
-/// Whether the store stands as this build last left it, under a SQLite that writes reals as the
-/// kernel does.
-pub(crate) fn kept(db: &Db) -> Result<bool> {
-    Ok(key_text::alike(db)? && meta_get(db, KEPT)? == Some(standing(db)?))
-}
-
-/// At the end of a call of this build: records every write counted so far as read where the
-/// call read the marks ([`remark`]), the kernel's own marks since among them, and how the store
-/// stands where it stood as this build left it when the call began.
-pub(crate) fn finish(db: &Db, kept: bool, read: bool) -> Result<()> {
-    if !key_text::alike(db)? {
-        return Ok(());
-    }
-    if read {
-        read_through(db)?;
-    }
-    if kept {
-        meta_set(db, KEPT, standing(db)?)?;
-    }
-    Ok(())
 }
 
 /// The number of the last write whose mark was read.

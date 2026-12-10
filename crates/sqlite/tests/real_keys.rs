@@ -16,9 +16,9 @@ use support::world::World;
 
 const POINTS: &str = "CREATE TABLE p (x REAL NOT NULL PRIMARY KEY, label TEXT)";
 
-/// What an install of an earlier build leaves besides what it holds: its triggers laid again,
-/// which moves the version of the schema as making and dropping a table does.
-const EARLIER_INSTALL: &str = "CREATE TABLE earlier (x); DROP TABLE earlier;";
+/// What a build before this one leaves besides what it holds: the kernel's tables at its layout,
+/// 6, which the next install of this one upgrades.
+const EARLIER_LAYOUT: &str = "UPDATE fongo_meta SET value = 6 WHERE key = 'layout';";
 
 fn points() -> Registry {
     Registry::new(vec![
@@ -407,7 +407,7 @@ async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand
              INSERT INTO fongo_dirty (collection, key, at, gone, seq)
                SELECT collection, key, at, gone, seq FROM m;
              DROP TABLE m;
-             {EARLIER_INSTALL}"
+             {EARLIER_LAYOUT}"
         ),
     )
     .await;
@@ -445,7 +445,7 @@ async fn a_removal_an_earlier_build_took_for_another_row_is_sent() {
         &format!(
             "DELETE FROM p WHERE label = 'odd';
              DELETE FROM fongo_dirty;
-             {EARLIER_INSTALL}"
+             {EARLIER_LAYOUT}"
         ),
     )
     .await;
@@ -474,7 +474,7 @@ async fn a_row_an_earlier_build_never_collected_is_sent_as_a_new_row() {
         &format!(
             "INSERT INTO p VALUES (0.1 + 0.2, 'sum');
              DELETE FROM fongo_dirty;
-             {EARLIER_INSTALL}"
+             {EARLIER_LAYOUT}"
         ),
     )
     .await;
@@ -482,38 +482,6 @@ async fn a_row_an_earlier_build_never_collected_is_sent_as_a_new_row() {
     settle(&mut u, &mut v).await;
     assert_eq!(u.rows().await, v.rows().await);
     assert_eq!(v.labels().await, ["three", "sum"]);
-    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
-}
-
-/// A process of a build before this one, open before this one installed and collected, and
-/// linking a SQLite writing fifteen digits, took the marks of a new row and of a removal for the
-/// marks of rows those digits write alike, which it found as recorded, and sent nothing: the
-/// store stands as this build left it. The next install of this build sends both.
-#[tokio::test]
-async fn writes_whose_marks_an_open_earlier_build_took_and_sent_nothing_for_are_sent() {
-    let world = World::new(29);
-    let mut probe = world.connect(9).await;
-    if !alike(&mut probe).await {
-        return;
-    }
-    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
-    run(
-        &mut u.conn,
-        "INSERT INTO p VALUES (0.3, 'three'), (1e16, 'even'), (1e16 + 2, 'odd')",
-    )
-    .await;
-    settle(&mut u, &mut v).await;
-    run(
-        &mut u.conn,
-        "INSERT INTO p VALUES (0.1 + 0.2, 'sum');
-         DELETE FROM p WHERE label = 'odd';
-         DELETE FROM fongo_dirty",
-    )
-    .await;
-    u.replica.install(&mut u.conn).await.unwrap();
-    settle(&mut u, &mut v).await;
-    assert_eq!(u.rows().await, v.rows().await);
-    assert_eq!(v.labels().await, ["three", "sum", "even"]);
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
@@ -543,7 +511,7 @@ async fn a_record_an_earlier_build_gave_another_rows_image_moves_to_its_own_row(
                  WHERE key = '[1000000000000000.5]';
              DELETE FROM fongo_ids WHERE key = '[1000000000000000.0]';
              UPDATE fongo_ids SET key = '[1.0e+15]' WHERE key = '[1000000000000000.5]';
-             {EARLIER_INSTALL}"
+             {EARLIER_LAYOUT}"
         ),
     )
     .await;
@@ -554,18 +522,20 @@ async fn a_record_an_earlier_build_gave_another_rows_image_moves_to_its_own_row(
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
-/// A build before this one, under a SQLite writing fifteen digits, ran a store this build had
-/// already installed, and took in a row from elsewhere under those digits. The next install under
-/// a SQLite writing reals as the kernel moves the record to its row, and a row written later at
-/// the text it was held under is a row of its own.
+/// A store this build has installed, or upgraded from layout 6, is of layout 7, which every call
+/// of a build of layout 6 refuses, changing nothing, as every call of this one refuses a layout
+/// after its own: no build before this one keeps a store under fifteen digits once this one has
+/// moved its keys off them.
 #[tokio::test]
-async fn a_record_an_earlier_build_made_after_an_install_of_this_one_moves_at_the_next() {
+async fn a_build_before_this_one_refuses_every_call_on_a_store_this_one_installed() {
     let world = World::new(10);
     let mut probe = world.connect(9).await;
     if !alike(&mut probe).await {
         return;
     }
     let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    let layout = "SELECT CAST(value AS TEXT) FROM fongo_meta WHERE key = 'layout'";
+    assert_eq!(lines(&mut u.conn, layout).await, ["7"]);
     run(&mut v.conn, "INSERT INTO p VALUES (0.1 + 0.2, 'pt')").await;
     let sent = v.push().await;
     u.take(&sent).await;
@@ -575,7 +545,35 @@ async fn a_record_an_earlier_build_made_after_an_install_of_this_one_moves_at_th
         ["[0.3]"]
     );
     u.replica.install(&mut u.conn).await.unwrap();
-    run(&mut u.conn, "INSERT INTO p VALUES (0.3, 'three')").await;
+    assert_eq!(lines(&mut u.conn, layout).await, ["7"]);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (0.3, 'three');
+         UPDATE fongo_meta SET value = 8 WHERE key = 'layout'",
+    )
+    .await;
+    let held = "SELECT 'id ' || key FROM fongo_ids UNION ALL SELECT 'mark ' || key FROM fongo_dirty
+        UNION ALL SELECT 'meta ' || key || ' ' || quote(value) FROM fongo_meta ORDER BY 1";
+    let before = lines(&mut u.conn, held).await;
+    let (r, c) = (&u.replica, &mut u.conn);
+    let answers = [
+        format!("{:?}", r.install(c).await),
+        format!("{:?}", r.install_step(c, 1).await),
+        format!("{:?}", r.collect(c).await),
+        format!("{:?}", r.collect_step(c, 1).await),
+        format!("{:?}", r.apply(c, &sent).await),
+        format!("{:?}", r.outbox(c, 10).await),
+        format!("{:?}", r.inspect(c).await),
+    ];
+    for answer in answers {
+        assert_eq!(answer, "Err(NewerLayout { found: 8, known: 7 })");
+    }
+    assert_eq!(lines(&mut u.conn, held).await, before);
+    run(
+        &mut u.conn,
+        "UPDATE fongo_meta SET value = 7 WHERE key = 'layout'",
+    )
+    .await;
     settle(&mut u, &mut v).await;
     assert_eq!(u.rows().await, v.rows().await);
     assert_eq!(v.labels().await, ["three", "pt"]);
@@ -703,7 +701,7 @@ async fn a_record_one_unit_off_goes_to_the_row_its_gid_derives_from_before_the_r
              DELETE FROM fongo_ids WHERE key = (SELECT json_array(x) FROM p WHERE label = 'exact');
              UPDATE fongo_ids SET key = '[7.55339899418917e+204]'
                  WHERE key = (SELECT json_array(x) FROM p WHERE label = 'big');
-             {EARLIER_INSTALL}"
+             {EARLIER_LAYOUT}"
         ),
     )
     .await;
@@ -782,7 +780,7 @@ async fn a_record_whose_row_is_gone_at_a_text_naming_another_row_removes_only_it
              DELETE FROM fongo_ids WHERE key = '[10000000000000000.0]';
              UPDATE fongo_ids SET key = '[1.0e+16]' WHERE key = '[10000000000000002.0]';
              UPDATE fongo_dirty SET key = '[1.0e+16]' WHERE key = '[10000000000000002.0]';
-             {EARLIER_INSTALL}"
+             {EARLIER_LAYOUT}"
         ),
     )
     .await;
@@ -953,12 +951,12 @@ async fn count_work(conn: &mut SqliteConnection) -> Arc<AtomicU64> {
     work
 }
 
-/// In SQLite's work, a store keyed by reals that fifteen digits hold, which nothing but this
-/// build has kept, costs each step of a first install, and an install after, at most a tenth
-/// more than a twin keyed by the same values as text: neither reads the store whole. An install
-/// after a write this build has not read reads it whole, and costs many times the twin's.
+/// In SQLite's work, a store keyed by reals costs each step of a first install, and an install
+/// after a write, at most a tenth more than a twin keyed by the same values as text: neither reads
+/// the store whole. The install that upgrades it from layout 6 reads it whole, once, and costs
+/// many times the twin's.
 #[tokio::test]
-async fn an_install_reads_a_store_only_this_build_kept_whole_only_after_a_write_unread() {
+async fn an_install_reads_a_store_keyed_by_reals_whole_only_when_it_upgrades_it() {
     let world = World::new(27);
     let mut probe = world.connect(9).await;
     if !alike(&mut probe).await {
@@ -988,23 +986,20 @@ async fn an_install_reads_a_store_only_this_build_kept_whole_only_after_a_write_
             }
         }
         replica.collect(&mut conn).await.unwrap();
-        let before = work.load(Ordering::Relaxed);
-        replica.install(&mut conn).await.unwrap();
-        let again = work.load(Ordering::Relaxed) - before;
-        run(
-            &mut conn,
-            "UPDATE p SET label = 'unread' WHERE label = 'row 1'",
-        )
-        .await;
-        let before = work.load(Ordering::Relaxed);
-        replica.install(&mut conn).await.unwrap();
-        let unread = work.load(Ordering::Relaxed) - before;
-        eprintln!("{key}: steps {steps:?}, install after {again}, after a write unread {unread}");
-        costs.push((steps, again, unread));
+        let mut install = async |sql: &str| {
+            run(&mut conn, sql).await;
+            let before = work.load(Ordering::Relaxed);
+            replica.install(&mut conn).await.unwrap();
+            work.load(Ordering::Relaxed) - before
+        };
+        let after = install("UPDATE p SET label = 'written' WHERE label = 'row 1'").await;
+        let upgrade = install(EARLIER_LAYOUT).await;
+        eprintln!("{key}: steps {steps:?}, install after a write {after}, upgrade {upgrade}");
+        costs.push((steps, after, upgrade));
     }
     let [
-        (real_steps, real_again, real_unread),
-        (text_steps, text_again, text_unread),
+        (real_steps, real_after, real_upgrade),
+        (text_steps, text_after, text_upgrade),
     ] = &costs[..]
     else {
         unreachable!()
@@ -1014,12 +1009,12 @@ async fn an_install_reads_a_store_only_this_build_kept_whole_only_after_a_write_
         assert!(real * 10 <= text * 11, "a step: {real} against {text}");
     }
     assert!(
-        real_again * 10 <= text_again * 11,
-        "an install after: {real_again} against {text_again}"
+        real_after * 10 <= text_after * 11,
+        "an install after a write: {real_after} against {text_after}"
     );
     assert!(
-        *real_unread > 10 * text_unread,
-        "an install after a write unread: {real_unread} against {text_unread}"
+        *real_upgrade > 10 * text_upgrade,
+        "the upgrade: {real_upgrade} against {text_upgrade}"
     );
 }
 
@@ -1047,9 +1042,9 @@ async fn a_change_keyed_by_a_real_that_is_not_a_number_waits() {
 }
 
 /// A first install in steps by a build before this one, under a SQLite writing fifteen digits,
-/// recorded the rows it found under those digits, and adopted one. The install of this build
-/// adopts each as the row it stands for, under a SQLite writing reals as the kernel: no row is
-/// removed, and each is sent once.
+/// recorded the rows it found under those digits, and adopted one. The install of this build, in
+/// steps too, upgrades the tables at its first step and adopts each as the row it stands for,
+/// under a SQLite writing reals as the kernel: no row is removed, and each is sent once.
 #[tokio::test]
 async fn rows_an_earlier_build_found_under_fifteen_digits_are_adopted_as_themselves() {
     let world = World::new(17);
@@ -1069,7 +1064,7 @@ async fn rows_an_earlier_build_found_under_fifteen_digits_are_adopted_as_themsel
     run(
         &mut conn,
         &format!(
-            "UPDATE fongo_found SET key = {} WHERE collection = 'p'; {EARLIER_INSTALL}",
+            "UPDATE fongo_found SET key = {} WHERE collection = 'p'; {EARLIER_LAYOUT}",
             fifteen("key")
         ),
     )
@@ -1079,7 +1074,18 @@ async fn rows_an_earlier_build_found_under_fifteen_digits_are_adopted_as_themsel
             .await
             .contains(&"[0.3]".to_string())
     );
-    replica.install(&mut conn).await.unwrap();
+    let mut more = replica.install_step(&mut conn, 1).await.unwrap().more;
+    assert_eq!(
+        lines(
+            &mut conn,
+            "SELECT CAST(value AS TEXT) FROM fongo_meta WHERE key = 'layout'"
+        )
+        .await,
+        ["7"]
+    );
+    while more {
+        more = replica.install_step(&mut conn, 1).await.unwrap().more;
+    }
     let mut u = Device { conn, replica };
     let mut v = Device::new(&world, 1).await;
     let sent = u.push().await;
@@ -1206,7 +1212,7 @@ fn records_under_fifteen() -> String {
              WHERE collection = 'p' AND key IN (SELECT key FROM temp.alone);"
         ));
     }
-    sql.push_str(EARLIER_INSTALL);
+    sql.push_str(EARLIER_LAYOUT);
     sql
 }
 

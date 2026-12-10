@@ -12,7 +12,7 @@ use crate::db::{Db, as_gid, as_text, loaded, stored};
 use crate::error::{Error, Result};
 use crate::tables::LEAVES;
 
-/// The kernel's own tables. Layout 6: facts as `source::admit` keeps them, a row image and the
+/// The kernel's own tables. Layout 7, the tables of layout 6: facts as `source::admit` keeps them, a row image and the
 /// entity each local row stands for, the rows written since the last collect with the number of
 /// each one's last write, what waits, the rows a first install found that it has not adopted
 /// yet, and indexes of the values kept that may be file references.
@@ -64,26 +64,30 @@ use crate::tables::LEAVES;
 ///
 /// # Upgrades
 ///
-/// Layouts 3, 4 and 5 are upgraded in place by the next install or suspend, in its transaction.
+/// Layouts 3, 4, 5 and 6 are upgraded in place by the next install or suspend, in its transaction.
 /// Layout 3 gains the empty `fongo_found` table; layouts 3 and 4 gain the indexes of values that
-/// may name files, and the column `shown` of `fongo_pins` with its index, filled from the rows
-/// by that install, or by the resume after that suspend (and by the suspend itself where the
-/// tables already hold the pinned column). All three gain the column `seq` of `fongo_dirty` and
+/// may name files, and the column `shown` of `fongo_pins` with its index, filled from the rows by
+/// that install, or by the resume after that suspend (and by the suspend itself where the tables
+/// already hold the pinned column). Layouts 3, 4 and 5 gain the column `seq` of `fongo_dirty` and
 /// the index of marks in collecting order on it: the rows marked then are numbered in the order
 /// they were collected in before (by the time of their last write, then by collection and key),
-/// rows marked with one time sharing one number, found rows (time 0) taking 0 and any marked
-/// before that time less, so the upgrade changes nothing about how they are collected;
-/// [`WRITTEN`] starts past the greatest number, and the install puts back every capture trigger,
-/// now numbering writes. Every install also puts [`WRITTEN`] back past every mark if it was lost
-/// or is not an integer. Everything else is kept as it was. The move is one way: a build of
-/// layout 3, 4 or 5 refuses to install over layout 6, as over any layout it does not know. It
-/// must: its capture triggers would mark rows without a number; besides, the registry recorded
-/// with found rows (`found_registry`) may hold a field of the file kind, which a build of layout
-/// 3 or 4 cannot read, and pins it would write leave `shown` empty. A build of layout 3 or 4
-/// calling `collect` or `apply` without installing first is not refused; an application installs
-/// at every open. A build of layout 5 refuses every call on layout 6, changing nothing. This
-/// build refuses every call on a later layout, and every call but an install, a resume, a
-/// suspend, an uninstall or asking whether capture is suspended on layouts 3, 4 and 5.
+/// rows marked with one time sharing one number, found rows (time 0) taking 0 and any marked before
+/// that time less, so the upgrade changes nothing about how they are collected; [`WRITTEN`] starts
+/// past the greatest number, and the install puts back every capture trigger, now numbering writes.
+/// Every install also puts [`WRITTEN`] back past every mark if it was lost or is not an integer.
+/// Every upgrade also records that the keys a build of the earlier layout kept, under a SQLite
+/// writing reals otherwise than the kernel, are still to be moved, which the first install, resume,
+/// collect or apply under a SQLite writing them as the kernel does then does once (`rekey`); layout
+/// 6 gains nothing else. Everything else is kept as it was. The move is one way: a build of layout
+/// 3 or 4 refuses to install over layout 7, as over any layout it does not know. It must: its
+/// capture triggers would mark rows without a number; besides, the registry recorded with found
+/// rows (`found_registry`) may hold a field of the file kind, which a build of layout 3 or 4 cannot
+/// read, and pins it would write leave `shown` empty. A build of layout 3 or 4 calling `collect` or
+/// `apply` without installing first is not refused; an application installs at every open. A build
+/// of layout 5 or 6 refuses every call on layout 7, changing nothing, so none keeps a store under
+/// its own keys after this build has moved them. This build refuses every call on a later layout,
+/// and every call but an install, a resume, a suspend, an uninstall or asking whether capture is
+/// suspended on layouts 3, 4, 5 and 6.
 pub(crate) const TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS fongo_meta (key TEXT PRIMARY KEY, value)",
     // The smallest clock among a gid's facts in each collection.
@@ -197,10 +201,10 @@ pub(crate) const TABLES: &[&str] = &[
         PRIMARY KEY (collection, gid, field))",
 ];
 
-pub(crate) const LAYOUT: i64 = 6;
+pub(crate) const LAYOUT: i64 = 7;
 
 /// Earlier layouts the next install upgrades in place, adding what `TABLES` adds.
-pub(crate) const UPGRADES: &[i64] = &[3, 4, 5];
+pub(crate) const UPGRADES: &[i64] = &[3, 4, 5, 6];
 
 /// The `fongo_meta` key that counts the writes the capture triggers mark: each one adds one and
 /// stamps the row it marks with the count, in the transaction of the write; an update adds two,
@@ -271,7 +275,7 @@ pub(crate) fn kernel_tables() -> impl Iterator<Item = &'static str> {
 }
 
 /// The table layout 4 added to layout 3; layout 5 added indexes and a column of `fongo_pins`;
-/// layout 6 the column `seq` of `fongo_dirty`.
+/// layout 6 the column `seq` of `fongo_dirty`; layout 7 nothing.
 const ADDED: &str = "fongo_found";
 
 /// The suffixes of the capture triggers named `fongo_<collection>_<suffix>`; the fourth, for a
