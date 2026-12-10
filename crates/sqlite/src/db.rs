@@ -303,6 +303,14 @@ impl Db {
         usize::try_from(limit).unwrap_or(0)
     }
 
+    /// The most variables a statement on this connection binds.
+    pub(crate) fn variable_limit(&self) -> usize {
+        // SAFETY: the handle is open; a negative value reads the limit without changing it.
+        let limit =
+            unsafe { ffi::sqlite3_limit(self.raw.as_ptr(), ffi::SQLITE_LIMIT_VARIABLE_NUMBER, -1) };
+        usize::try_from(limit).unwrap_or(0)
+    }
+
     /// Runs `work` inside a savepoint: everything it does is kept, or none of it is.
     pub(crate) fn atomically<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
         self.exec("SAVEPOINT fongo", &[])?;

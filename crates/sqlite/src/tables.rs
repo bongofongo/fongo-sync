@@ -462,9 +462,17 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
 /// which is then one of its columns, or by a unique index over some of them, and none of its
 /// columns is declared `BLOB`, which the recorded key does not carry. Key and identity columns
 /// compare as `BINARY`, as the model compares them. A local dependent names a column that
-/// exists, and a local default given as SQL prepares.
+/// exists, and a local default given as SQL prepares. The connection binds to a statement as many
+/// variables as the kernel's own statements and a write of a row of each collection bind.
 pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
     let bad = |message: String| Err(Error::Registry(message));
+    let allowed = db.variable_limit();
+    if allowed < KERNEL_VARIABLES {
+        return bad(format!(
+            "the kernel's own statements bind up to {KERNEL_VARIABLES} variables, and this \
+             connection binds at most {allowed} to a statement (SQLITE_LIMIT_VARIABLE_NUMBER)"
+        ));
+    }
     let mut tables = BTreeSet::new();
     for c in registry.collections() {
         let table = &c.table;
@@ -590,8 +598,34 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
                 ));
             }
         }
+        let needed = row_variables(c);
+        if needed > allowed {
+            return bad(format!(
+                "writing a row of `{table}` binds {needed} variables, and this connection binds \
+                 at most {allowed} to a statement (SQLITE_LIMIT_VARIABLE_NUMBER)"
+            ));
+        }
     }
     Ok(())
+}
+
+/// The most variables a statement of the kernel's own binds, whatever the registry: recording the
+/// base of a local edit to a field that reports conflicts binds this many.
+pub(crate) const KERNEL_VARIABLES: usize = 11;
+
+/// The most variables a write of one row of `c` binds: an insert binds every field, each local
+/// default given as a value and a minted key; an update binds the fields it sets and the key.
+pub(crate) fn row_variables(c: &Collection) -> usize {
+    let values = c
+        .local_defaults
+        .iter()
+        .filter(|(_, d)| matches!(d, LocalDefault::Value(_)))
+        .count();
+    c.fields.len()
+        + match c.key {
+            Key::Minted { .. } => 1 + values,
+            Key::Natural { .. } => values.max(1),
+        }
 }
 
 struct ColumnInfo {

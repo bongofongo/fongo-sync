@@ -1356,6 +1356,287 @@ async fn a_natural_key_that_includes_the_rowid_installs_and_syncs() {
     );
 }
 
+/// Lowers the number of variables `conn` binds to a statement to `variables`.
+async fn limit_variables(conn: &mut SqliteConnection, variables: c_int) {
+    let mut handle = support::lock(conn).await;
+    // SAFETY: the handle is open and locked.
+    unsafe {
+        ffi::sqlite3_limit(
+            handle.as_raw_handle().as_ptr(),
+            ffi::SQLITE_LIMIT_VARIABLE_NUMBER,
+            variables,
+        )
+    };
+}
+
+/// A registry whose widest row takes more variables to write than the connection binds to a
+/// statement is refused at install, rather than failing the first apply that writes such a row.
+/// One at the limit installs, and an apply writes and rewrites its rows, every field at once.
+#[tokio::test]
+async fn a_row_taking_more_variables_than_the_connection_binds_is_refused_at_install() {
+    for natural in [false, true] {
+        for fields in [11usize, 12] {
+            let names: Vec<String> = (0..fields).map(|i| format!("f{i}")).collect();
+            let columns: Vec<String> = names.iter().map(|n| format!("{n} TEXT NOT NULL")).collect();
+            let table = if natural {
+                format!(
+                    "CREATE TABLE items ({}, PRIMARY KEY (f0))",
+                    columns.join(", ")
+                )
+            } else {
+                format!(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, {})",
+                    columns.join(", ")
+                )
+            };
+            let registry = || {
+                let mut c = if natural {
+                    Collection::natural("items", "items", &["f0"])
+                } else {
+                    Collection::minted("items", "items", "id")
+                };
+                for n in &names {
+                    c = c.field(n);
+                }
+                Registry::new(vec![c]).unwrap()
+            };
+            let case = format!("natural {natural}, {fields} fields");
+            let world = World::new(53);
+            let mut from = world.connect(0).await;
+            let mut to = world.connect(1).await;
+            for conn in [&mut from, &mut to] {
+                sqlx::raw_sql(&table).execute(&mut *conn).await.unwrap();
+            }
+            limit_variables(&mut to, 12).await;
+            if fields == 12 {
+                refused_on(&mut to, registry()).await;
+                continue;
+            }
+            let replica = Replica::new(registry());
+            replica.install(&mut from).await.unwrap();
+            replica.install(&mut to).await.unwrap();
+            let values =
+                |v: &str| -> Vec<String> { names.iter().map(|n| format!("'{v}{n}'")).collect() };
+            let sets = |v: &str| -> Vec<String> {
+                names.iter().map(|n| format!("{n} = '{v}{n}'")).collect()
+            };
+            for sql in [
+                format!(
+                    "INSERT INTO items ({}) VALUES ({})",
+                    names.join(", "),
+                    values("a").join(", ")
+                ),
+                format!("UPDATE items SET {}", sets("b").join(", ")),
+            ] {
+                sqlx::raw_sql(&sql).execute(&mut from).await.unwrap();
+                replica.collect(&mut from).await.unwrap();
+                let outbox = replica.outbox(&mut from, u32::MAX).await.unwrap();
+                replica
+                    .acknowledge(&mut from, outbox.through)
+                    .await
+                    .unwrap();
+                let applied = replica.apply(&mut to, &outbox.changes).await;
+                assert!(applied.is_ok(), "{case}: {applied:?}");
+            }
+            let q = format!("SELECT {} FROM items", names.join(" || ' ' || "));
+            assert_eq!(
+                support::rows(&mut to, &q, &[]).await,
+                support::rows(&mut from, &q, &[]).await,
+                "{case}"
+            );
+            assert_eq!(support::rows(&mut to, &q, &[]).await.len(), 1, "{case}");
+        }
+    }
+}
+
+/// Keeps in `widest` the most variables any statement started on `conn` binds.
+async fn measure_variables(conn: &mut SqliteConnection, widest: &Arc<AtomicUsize>) {
+    unsafe extern "C" fn started(
+        _: std::ffi::c_uint,
+        ctx: *mut c_void,
+        stmt: *mut c_void,
+        _: *mut c_void,
+    ) -> c_int {
+        // SAFETY: `ctx` is the counter leaked for the life of the connection, and `stmt` the
+        // statement starting.
+        let widest = unsafe { &*ctx.cast::<AtomicUsize>() };
+        let bound = unsafe { ffi::sqlite3_bind_parameter_count(stmt.cast()) };
+        widest.fetch_max(usize::try_from(bound).unwrap_or(0), Ordering::Relaxed);
+        0
+    }
+    let mut handle = support::lock(conn).await;
+    let ctx = Arc::into_raw(widest.clone()) as *mut c_void;
+    // SAFETY: the handle is open and locked; the counter outlives the connection, being leaked.
+    let status = unsafe {
+        ffi::sqlite3_trace_v2(
+            handle.as_raw_handle().as_ptr(),
+            ffi::SQLITE_TRACE_STMT as std::ffi::c_uint,
+            Some(started),
+            ctx,
+        )
+    };
+    assert_eq!(status, ffi::SQLITE_OK);
+}
+
+/// [`library`], with a title that reports conflicts.
+fn reporting_library() -> Registry {
+    let mut collections = library().collections().to_vec();
+    collections[1] = Collection::minted("books", "books", "id")
+        .owner("shelf_id", "shelves")
+        .field_reporting_conflicts("title")
+        .field("status")
+        .field("archived")
+        .field("isbn")
+        .identity(&["isbn"]);
+    Registry::new(collections).unwrap()
+}
+
+/// Installs, edits concurrently, merges by identity, deletes, suspends and resumes, settling
+/// after each.
+async fn every_kind_of_work(peers: &mut [Peer]) {
+    let mut hub = Vec::new();
+    for peer in peers.iter_mut() {
+        peer.install().await;
+    }
+    peers[0]
+        .run("INSERT INTO shelves (id, name) VALUES (1, 'S'), (2, 'T')")
+        .await;
+    peers[0]
+        .run("INSERT INTO books (id, shelf_id, title, isbn) VALUES (1, 1, 'Middlemarch', 'x')")
+        .await;
+    peers[0]
+        .run("INSERT INTO notes (id, book_id, body) VALUES (1, 1, 'slow')")
+        .await;
+    settle(peers, &mut hub).await;
+    peers[0]
+        .run("UPDATE books SET title = 'Romola' WHERE id = 1")
+        .await;
+    peers[1]
+        .run("UPDATE books SET title = 'Felix Holt', status = 'read' WHERE id = 1")
+        .await;
+    settle(peers, &mut hub).await;
+    for (i, peer) in peers.iter_mut().enumerate() {
+        peer.run(&format!(
+            "INSERT INTO books (shelf_id, title, isbn) VALUES (2, 'copy {i}', 'y')"
+        ))
+        .await;
+    }
+    settle(peers, &mut hub).await;
+    peers[1].run("DELETE FROM shelves WHERE id = 2").await;
+    peers[1].run("DELETE FROM notes WHERE id = 1").await;
+    settle(peers, &mut hub).await;
+    peers[0].suspend().await;
+    peers[0]
+        .run("UPDATE books SET archived = 1 WHERE id = 1")
+        .await;
+    peers[0].resume(Resume::Send).await;
+    settle(peers, &mut hub).await;
+    same_everywhere(peers, LIBRARY_ROWS).await;
+}
+
+/// An install asks the connection to bind as many variables as the widest statement the kernel
+/// runs, here the record of a local edit's base for a field that reports conflicts: one fewer is
+/// refused, and at that many every kind of work goes through.
+#[tokio::test]
+async fn an_install_asks_for_as_many_variables_as_the_kernels_widest_statement() {
+    let widest = Arc::new(AtomicUsize::new(0));
+    let world = World::new(54);
+    let mut peers = peers_in(&world, 2, LIBRARY, reporting_library).await;
+    for peer in &mut peers {
+        measure_variables(&mut peer.conn, &widest).await;
+    }
+    every_kind_of_work(&mut peers).await;
+    let widest = widest.load(Ordering::Relaxed);
+    assert!(
+        widest > 6,
+        "no statement of the kernel's own was the widest: {widest}"
+    );
+
+    let mut conn = World::new(55).connect(0).await;
+    for sql in LIBRARY {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    limit_variables(&mut conn, (widest - 1) as c_int).await;
+    refused_on(&mut conn, reporting_library()).await;
+    limit_variables(&mut conn, widest as c_int).await;
+    Replica::new(reporting_library())
+        .install(&mut conn)
+        .await
+        .unwrap();
+
+    let world = World::new(54);
+    let mut peers = peers_in(&world, 2, LIBRARY, reporting_library).await;
+    for peer in &mut peers {
+        limit_variables(&mut peer.conn, widest as c_int).await;
+    }
+    every_kind_of_work(&mut peers).await;
+}
+
+/// A connection that binds fewer variables than a row of a collection takes to write, lowered
+/// after the install, holds the rows an apply would write there, each with the reason, until an
+/// apply on a connection that binds enough writes them.
+#[tokio::test]
+async fn a_row_held_for_a_limit_lowered_since_the_install_says_so() {
+    let names: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
+    let columns: Vec<String> = names.iter().map(|n| format!("{n} TEXT")).collect();
+    let table = format!(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, {})",
+        columns.join(", ")
+    );
+    let registry = || {
+        let mut c = Collection::minted("items", "items", "id");
+        for n in &names {
+            c = c.field(n);
+        }
+        Registry::new(vec![c]).unwrap()
+    };
+    let world = World::new(56);
+    let mut from = world.connect(0).await;
+    let mut to = world.connect(1).await;
+    let replica = Replica::new(registry());
+    for conn in [&mut from, &mut to] {
+        sqlx::raw_sql(&table).execute(&mut *conn).await.unwrap();
+        replica.install(&mut *conn).await.unwrap();
+    }
+    limit_variables(&mut to, 12).await;
+    let values: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+    sqlx::raw_sql(&format!(
+        "INSERT INTO items ({}) VALUES ({})",
+        names.join(", "),
+        values.join(", ")
+    ))
+    .execute(&mut from)
+    .await
+    .unwrap();
+    replica.collect(&mut from).await.unwrap();
+    let outbox = replica.outbox(&mut from, u32::MAX).await.unwrap();
+    let applied = replica.apply(&mut to, &outbox.changes).await.unwrap();
+    let reasons: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+    assert_eq!(
+        reasons,
+        [Some(fongo_sync_sqlite::HeldReason::VariableLimit {
+            needed: 13,
+            allowed: 12
+        })]
+    );
+    assert_eq!(
+        support::rows(&mut to, "SELECT f0 FROM items", &[])
+            .await
+            .len(),
+        0
+    );
+
+    limit_variables(&mut to, 13).await;
+    let applied = replica.apply(&mut to, &[]).await.unwrap();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
+    assert_eq!(
+        support::rows(&mut to, "SELECT f0 FROM items", &[])
+            .await
+            .len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn a_table_that_is_only_temporary_or_a_view_is_refused_at_install() {
     for schema in [

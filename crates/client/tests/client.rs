@@ -1787,6 +1787,7 @@ async fn a_row_this_database_refuses_is_reported_held_until_a_sync_can_write_it(
             collection: "books".into(),
             gid: book.unwrap(),
             key: None,
+            reason: None,
         }]
     );
     assert!(b.dump().await.is_empty());
