@@ -746,8 +746,6 @@ async fn replaced_at_own_key(recursive: &str) -> Vec<String> {
     let mut sent_by = Vec::new();
     for (kind, schema, registry) in replacing_both() {
         let mut peer = steady_one(&schema, registry).await;
-        // The write check takes a replaced row for a new one, every field of it to be sent.
-        peer.checking = false;
         peer.run(&format!("PRAGMA recursive_triggers = {recursive}"))
             .await;
         peer.run("INSERT INTO t (id, u, v) VALUES (1, 'a', 'x')")
