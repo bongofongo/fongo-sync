@@ -2,9 +2,9 @@
   "rows": 1000,
   "scenarios": {
     "a write, until another device holds it": {
-      "scanned": 1210,
-      "statements": 360,
-      "steps": 21688
+      "scanned": 610,
+      "statements": 370,
+      "steps": 18658
     },
     "an identity declared, in steps": {
       "scanned": 505,
@@ -42,14 +42,14 @@
       "steps": 332850
     },
     "send to the server": {
-      "scanned": 8099,
+      "scanned": 7093,
       "statements": 40914,
       "steps": 964429
     },
     "sync 50 idle libraries": {
-      "scanned": 21500,
-      "statements": 5600,
-      "steps": 371000
+      "scanned": 12500,
+      "statements": 5750,
+      "steps": 324700
     },
     "writes, captured": {
       "scanned": 998,

@@ -1965,3 +1965,93 @@ async fn pins_of_an_older_layout_are_shown_across_a_suspended_migration() {
         }
     }
 }
+
+/// Two connections to one new file in `journal` mode, holding the application's tables.
+async fn two_connections(name: &str, journal: &str) -> (SqliteConnection, SqliteConnection) {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("guards-schema-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}-{journal}.db"));
+    let _ = std::fs::remove_file(&path);
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let mut a = options.connect().await.unwrap();
+    run(&mut a, &format!("PRAGMA journal_mode = {journal}")).await;
+    for sql in SCHEMA {
+        run(&mut a, sql).await;
+    }
+    let b = options.connect().await.unwrap();
+    (a, b)
+}
+
+/// Every call reads which of the kernel's tables there are as of its own transaction, so it
+/// sees what another connection made or dropped since its last call.
+#[tokio::test]
+async fn kernel_tables_another_connection_makes_or_drops_are_seen_at_the_next_call() {
+    for journal in ["delete", "wal"] {
+        let (mut a, mut b) = two_connections("made-or-dropped", journal).await;
+        let replica = Replica::new(registry());
+        assert!(
+            !fongo_sync_sqlite::installed(&mut a).await.unwrap(),
+            "{journal}"
+        );
+        replica.install(&mut b).await.unwrap();
+        assert!(
+            fongo_sync_sqlite::installed(&mut a).await.unwrap(),
+            "{journal}"
+        );
+        run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+        replica.collect(&mut a).await.unwrap();
+
+        let made: Vec<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'fongo_found' AND sql IS NOT NULL
+              ORDER BY type = 'table' DESC",
+        )
+        .fetch_all(&mut b)
+        .await
+        .unwrap();
+        run(&mut b, "DROP TABLE fongo_found").await;
+        let gone = fongo_sync_sqlite::installed(&mut a).await;
+        assert!(
+            matches!(gone, Err(Error::Corrupt(_))),
+            "{journal}: {gone:?}"
+        );
+        let gone = replica.collect(&mut a).await;
+        assert!(
+            matches!(gone, Err(Error::Corrupt(_))),
+            "{journal}: {gone:?}"
+        );
+
+        for sql in &made {
+            run(&mut b, sql).await;
+        }
+        assert!(
+            fongo_sync_sqlite::installed(&mut a).await.unwrap(),
+            "{journal}"
+        );
+        run(&mut a, "UPDATE books SET title = 'Romola'").await;
+        replica.collect(&mut a).await.unwrap();
+        assert!(sends(&sent(&replica, &mut a).await, "Romola"), "{journal}");
+    }
+}
+
+/// A kernel table dropped in an application's transaction is missing to calls made inside it,
+/// and there again once the transaction is rolled back.
+#[tokio::test]
+async fn a_kernel_table_dropped_in_a_transaction_rolled_back_is_there_again() {
+    let world = World::new(11);
+    let (mut c, replica) = installed(&world).await;
+    run(&mut c, "BEGIN").await;
+    run(&mut c, "DROP TABLE fongo_found").await;
+    let gone = fongo_sync_sqlite::installed(&mut c).await;
+    assert!(matches!(gone, Err(Error::Corrupt(_))), "{gone:?}");
+    let gone = replica.collect(&mut c).await;
+    assert!(matches!(gone, Err(Error::Corrupt(_))), "{gone:?}");
+    run(&mut c, "ROLLBACK").await;
+    assert!(fongo_sync_sqlite::installed(&mut c).await.unwrap());
+    replica.collect(&mut c).await.unwrap();
+    assert!(sends(&sent(&replica, &mut c).await, "Romola"));
+}
