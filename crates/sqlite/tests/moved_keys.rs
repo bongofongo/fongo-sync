@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use fongo_sync_sqlite::core::Change;
 use fongo_sync_sqlite::{Collection, Registry, Resume};
+use support::Counted;
 use support::peer::{Peer, same_everywhere, settle};
 use support::world::World;
 
@@ -105,7 +106,11 @@ async fn step(p: &mut Peer, rows: usize) {
     let seen = support::seen(&mut p.conn, &p.replica, &p.taken).await;
     p.writes.before(&mut p.conn, &p.replica, &seen).await;
     let replica = p.replica.clone();
-    let step = replica.collect_step(&mut p.conn, rows).await.unwrap();
+    let step = replica
+        .collect_step(&mut p.conn, rows)
+        .await
+        .counted()
+        .unwrap();
     p.writes.touched(&step.touched);
     if step.more {
         p.writes.after_step(&mut p.conn, &p.replica).await;

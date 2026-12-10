@@ -19,6 +19,7 @@ use fongo_sync_sqlite::{COLLECT_ROWS, Collection, Inspection, LocalDefault, Regi
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -346,10 +347,22 @@ const LIBRARY: &[&str] = &[
     "INSERT INTO volumes (id, series_id, title) VALUES (1, 1, 'v'), (2, 2, 'w')",
 ];
 
+/// Rows a first install finds that cannot be sent as written, held, with rows naming them and
+/// one sharing the identity of a row that can be sent.
+const HELD: &[&str] = &[
+    "UPDATE books SET title = CAST(x'ff41' AS TEXT) WHERE id = 3",
+    "INSERT INTO tags (book_id, tag, note) VALUES (5, 'tag2', CAST(x'ff42' AS TEXT))",
+    "INSERT INTO series (id, code, name) VALUES (3, 'c0', CAST(x'ff43' AS TEXT))",
+    "INSERT INTO volumes (id, series_id, title) VALUES (3, 3, 'x')",
+    "INSERT INTO settings VALUES ('key2', CAST(x'ff44' AS TEXT))",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     /// Rows found and written before the first install, which is made in steps.
     First,
+    /// As `First`, with rows found that cannot be sent as written, held.
+    FirstHeld,
     /// A collect after some history, in steps.
     Collect,
     /// An install of a registry that adds a field, in steps.
@@ -439,12 +452,19 @@ async fn outcome(case: &Case, step: Option<usize>) -> Outcome {
         assert!(steps < 100_000, "the steps never end");
         more
     };
-    if case.mode == Mode::First {
+    if matches!(case.mode, Mode::First | Mode::FirstHeld) {
         run(
             &mut a,
             &LIBRARY.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         )
         .await;
+        if case.mode == Mode::FirstHeld {
+            run(
+                &mut a,
+                &HELD.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .await;
+        }
         if case.still {
             world.later(7);
             world.hold(true);
@@ -457,7 +477,14 @@ async fn outcome(case: &Case, step: Option<usize>) -> Outcome {
             Some(rows) => {
                 let mut more = stepped(plain.install_step(&mut a, rows).await.unwrap().more);
                 while more {
-                    more = stepped(plain.collect_step(&mut a, rows).await.unwrap().more);
+                    more = stepped(
+                        plain
+                            .collect_step(&mut a, rows)
+                            .await
+                            .counted()
+                            .unwrap()
+                            .more,
+                    );
                 }
             }
         }
@@ -504,10 +531,22 @@ async fn outcome(case: &Case, step: Option<usize>) -> Outcome {
                 let mut more = stepped(if mode == Mode::Upgrade {
                     replica.install_step(&mut a, rows).await.unwrap().more
                 } else {
-                    replica.collect_step(&mut a, rows).await.unwrap().more
+                    replica
+                        .collect_step(&mut a, rows)
+                        .await
+                        .counted()
+                        .unwrap()
+                        .more
                 });
                 while more {
-                    more = stepped(replica.collect_step(&mut a, rows).await.unwrap().more);
+                    more = stepped(
+                        replica
+                            .collect_step(&mut a, rows)
+                            .await
+                            .counted()
+                            .unwrap()
+                            .more,
+                    );
                 }
             }
         }
@@ -714,7 +753,12 @@ fn arb_write() -> impl Strategy<Value = (u8, u8, u8)> {
 fn arb_case() -> impl Strategy<Value = Case> {
     (
         any::<u64>(),
-        prop_oneof![Just(Mode::First), Just(Mode::Collect), Just(Mode::Upgrade)],
+        prop_oneof![
+            Just(Mode::First),
+            Just(Mode::FirstHeld),
+            Just(Mode::Collect),
+            Just(Mode::Upgrade)
+        ],
         any::<bool>(),
         proptest::collection::vec(
             prop_oneof![
@@ -763,6 +807,7 @@ proptest! {
 fn every_kind_of_write_collects_alike_in_steps() {
     for (mode, fk) in [
         (Mode::First, true),
+        (Mode::FirstHeld, true),
         (Mode::Collect, true),
         (Mode::Upgrade, true),
         (Mode::Collect, false),
@@ -800,6 +845,27 @@ fn every_kind_of_write_collects_alike_in_steps() {
     }
 }
 
+/// A first install that finds rows it cannot send, with rows naming them and one sharing an
+/// identity with a row it can, gives every row it sends the gid and clock it gives in steps.
+#[test]
+fn a_first_install_finding_held_rows_installs_alike_in_steps() {
+    for seed in 0..4 {
+        for burst in [vec![], vec![(9, 1, 2), (17, 2, 5), (26, 0, 7)]] {
+            check(&Case {
+                every: 0,
+                still: false,
+                back: 0,
+                seed,
+                mode: Mode::FirstHeld,
+                fk: seed.is_multiple_of(2),
+                history: vec![],
+                burst,
+            })
+            .unwrap();
+        }
+    }
+}
+
 /// Rows that do not depend on one another, each written in a millisecond of its own, are
 /// collected `rows` at a time, the earliest written first, and the last step says no more are
 /// left.
@@ -821,7 +887,7 @@ async fn a_step_takes_as_many_independent_rows_as_asked() {
     }
     let mut left = Vec::new();
     loop {
-        let collected = replica.collect_step(&mut conn, 10).await.unwrap();
+        let collected = replica.collect_step(&mut conn, 10).await.counted().unwrap();
         left.push((
             replica.uncollected_rows(&mut conn, 1_000).await.unwrap(),
             collected.produced,
@@ -869,7 +935,7 @@ async fn rows_written_in_one_millisecond_are_taken_in_steps_in_the_order_written
         .unwrap();
     let mut taken = Vec::new();
     loop {
-        let step = replica.collect_step(&mut conn, 10).await.unwrap();
+        let step = replica.collect_step(&mut conn, 10).await.counted().unwrap();
         taken.push(step.rows);
         if !step.more {
             break;
@@ -914,7 +980,7 @@ fn hard_shapes_collect_alike_in_steps() {
         &[(5, 1, 0), (5, 0, 1), (5, 2, 0), (4, 0, 1)],
     ];
     for (i, burst) in shapes.iter().enumerate() {
-        for mode in [Mode::First, Mode::Collect, Mode::Upgrade] {
+        for mode in [Mode::First, Mode::FirstHeld, Mode::Collect, Mode::Upgrade] {
             check(&Case {
                 every: 0,
                 still: false,
@@ -998,7 +1064,9 @@ async fn an_alias_found_by_an_early_step_leaves_later_writes_their_times() {
             None => {
                 replica.collect(&mut a).await.unwrap();
             }
-            Some(rows) => while replica.collect_step(&mut a, rows).await.unwrap().more {},
+            Some(rows) => {
+                support::collect_in_steps(&replica, &mut a, rows).await;
+            }
         }
         let aliased = replica
             .outbox(&mut a, u32::MAX)
@@ -1090,7 +1158,13 @@ async fn a_prefix_that_must_grow_keeps_nothing_before_it_does() {
                 replica.collect(&mut a).await.unwrap();
             }
             Some(rows) => {
-                while replica.collect_step(&mut a, rows).await.unwrap().more {
+                while replica
+                    .collect_step(&mut a, rows)
+                    .await
+                    .counted()
+                    .unwrap()
+                    .more
+                {
                     steps += 1;
                 }
             }
@@ -1143,7 +1217,9 @@ async fn a_found_row_ticks_after_the_rows_of_its_millisecond() {
             None => {
                 replica.collect(&mut a).await.unwrap();
             }
-            Some(rows) => while replica.collect_step(&mut a, rows).await.unwrap().more {},
+            Some(rows) => {
+                support::collect_in_steps(&replica, &mut a, rows).await;
+            }
         }
         replica.outbox(&mut a, u32::MAX).await.unwrap().changes
     }
@@ -1208,9 +1284,14 @@ async fn rows_found_at_a_first_install_are_adopted_before_its_next_step() {
                 let mut more = replica.install_step(&mut a, rows).await.unwrap().more;
                 run(&mut a, &between).await;
                 while more {
-                    more = replica.collect_step(&mut a, rows).await.unwrap().more;
+                    more = replica
+                        .collect_step(&mut a, rows)
+                        .await
+                        .counted()
+                        .unwrap()
+                        .more;
                 }
-                while replica.collect_step(&mut a, rows).await.unwrap().more {}
+                support::collect_in_steps(&replica, &mut a, rows).await;
             }
         }
         send(&replica, &mut a, &mut b).await;
@@ -1261,7 +1342,12 @@ async fn steps_over_rows_that_depend_on_each_other_stay_near_their_size() {
         let (mut largest, mut total) = (0, 0);
         loop {
             let before = replica.uncollected_rows(&mut a, usize::MAX).await.unwrap();
-            let more = replica.collect_step(&mut a, rows).await.unwrap().more;
+            let more = replica
+                .collect_step(&mut a, rows)
+                .await
+                .counted()
+                .unwrap()
+                .more;
             let taken = before - replica.uncollected_rows(&mut a, usize::MAX).await.unwrap();
             largest = largest.max(taken);
             total += taken;
@@ -1394,7 +1480,14 @@ async fn a_row_written_back_between_steps_sends_what_two_collects_would() {
         )
         .await;
         if first_by_step {
-            assert!(replica.collect_step(&mut a, 1).await.unwrap().more);
+            assert!(
+                replica
+                    .collect_step(&mut a, 1)
+                    .await
+                    .counted()
+                    .unwrap()
+                    .more
+            );
         }
         world.later(100);
         run(
@@ -1406,7 +1499,7 @@ async fn a_row_written_back_between_steps_sends_what_two_collects_would() {
         )
         .await;
         if first_by_step {
-            while replica.collect_step(&mut a, 1).await.unwrap().more {}
+            support::collect_in_steps(&replica, &mut a, 1).await;
         } else {
             replica.collect(&mut a).await.unwrap();
         }
@@ -1673,7 +1766,7 @@ async fn steps_cost_at_most_about_twice_one_collect() {
             let work = count_work(&mut a).await;
             let (mut taken, mut tried) = (0, 0);
             loop {
-                let step = replica.collect_step(&mut a, rows).await.unwrap();
+                let step = replica.collect_step(&mut a, rows).await.counted().unwrap();
                 assert!(
                     step.abandoned == 0 || step.abandoned < step.rows,
                     "{shape}, steps of {rows}: gave up {} rows to take {}",
@@ -1720,7 +1813,7 @@ async fn a_step_that_grows_to_every_row_gave_up_fewer_than_it_takes() {
             let world = World::new(3);
             let (mut a, replica) = chained(&world, "owners", n).await;
             loop {
-                let step = replica.collect_step(&mut a, rows).await.unwrap();
+                let step = replica.collect_step(&mut a, rows).await.counted().unwrap();
                 assert!(
                     step.abandoned == 0 || step.abandoned < step.rows,
                     "{n} books, steps of {rows}: gave up {} rows to take {}",
@@ -1782,7 +1875,13 @@ async fn steps_go_on_past_a_row_that_waits() {
         .await;
     }
     let mut steps = 0;
-    while replica.collect_step(&mut a, 1).await.unwrap().more {
+    while replica
+        .collect_step(&mut a, 1)
+        .await
+        .counted()
+        .unwrap()
+        .more
+    {
         steps += 1;
         assert!(steps < 20, "steps of one never got past the row that waits");
     }
@@ -1986,7 +2085,7 @@ async fn steps_over_many_rows_and_rows_that_wait_cost_at_most_twice_one_collect(
             let work = count_work(&mut a).await;
             let mut taken = 0;
             loop {
-                let step = replica.collect_step(&mut a, rows).await.unwrap();
+                let step = replica.collect_step(&mut a, rows).await.counted().unwrap();
                 taken += step.rows;
                 if !step.more {
                     break;
@@ -2054,7 +2153,7 @@ async fn a_try_given_up_is_followed_by_one_reaching_the_row_it_needed() {
         &["UPDATE series SET name = 'edited' WHERE id = 1".into()],
     )
     .await;
-    let step = replica.collect_step(&mut a, 1).await.unwrap();
+    let step = replica.collect_step(&mut a, 1).await.counted().unwrap();
     assert_eq!((step.abandoned, step.rows), (1, 102));
 }
 
@@ -2101,7 +2200,9 @@ async fn a_row_a_merge_keeps_takes_its_later_edit_with_the_step() {
             None => {
                 replica.collect(&mut a).await.unwrap();
             }
-            Some(rows) => while replica.collect_step(&mut a, rows).await.unwrap().more {},
+            Some(rows) => {
+                support::collect_in_steps(&replica, &mut a, rows).await;
+            }
         }
         let names = support::rows(&mut a, "SELECT id, name FROM series ORDER BY id", &[]).await;
         let sent: Vec<_> = replica
@@ -2182,7 +2283,9 @@ async fn a_row_released_after_a_removal_marked_later_takes_the_id_one_collect_gi
             None => {
                 replica.collect(&mut a).await.unwrap();
             }
-            Some(rows) => while replica.collect_step(&mut a, rows).await.unwrap().more {},
+            Some(rows) => {
+                support::collect_in_steps(&replica, &mut a, rows).await;
+            }
         }
         ids.push(support::rows(&mut a, "SELECT id, name FROM authors ORDER BY id", &[]).await);
     }
@@ -2207,7 +2310,7 @@ async fn steps_over_rows_that_wait_among_others_cost_at_most_twice_one_collect()
         let world = World::new(3);
         let (mut a, replica) = waiting_and_new(&world, n, wait, "among").await;
         let work = count_work(&mut a).await;
-        while replica.collect_step(&mut a, rows).await.unwrap().more {}
+        support::collect_in_steps(&replica, &mut a, rows).await;
         let work = work.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
             work <= 2 * whole,
@@ -2261,7 +2364,7 @@ async fn tags_naming_a_gone_book_cost_at_most_twice_one_collect() {
     let world = World::new(3);
     let (mut a, replica) = tags(&world).await;
     let work = count_work(&mut a).await;
-    while replica.collect_step(&mut a, 1_000).await.unwrap().more {}
+    support::collect_in_steps(&replica, &mut a, 1_000).await;
     let work = work.load(std::sync::atomic::Ordering::Relaxed);
     assert!(work <= 2 * whole, "work {work} against {whole}");
 }

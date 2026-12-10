@@ -27,6 +27,7 @@ use fongo_sync_sqlite::{
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::world::World;
 
 /// A shelf's name is its identity. It accepts NULL: where an identity column refuses NULL,
@@ -335,6 +336,7 @@ impl Peer {
                 .replica
                 .collect_step(&mut self.conn, rows)
                 .await
+                .counted()
                 .unwrap();
             self.writes.touched(&collected.touched);
             more = collected.more;
@@ -679,6 +681,7 @@ impl Peer {
                     .replica
                     .collect_step(&mut self.conn, rows)
                     .await
+                    .counted()
                     .unwrap();
                 self.writes.touched(&collected.touched);
                 if collected.more {

@@ -80,6 +80,8 @@ pub struct Collected {
     /// The rows the step held back whole because a change to them is too large to send; see
     /// [`Replica::with_max_envelope`].
     pub too_large: Vec<TooLarge>,
+    /// The rows the step held back whole because they cannot be sent as they are written.
+    pub unsendable: Vec<Unsendable>,
 }
 
 /// A row that collecting holds back whole, because one of the changes it would make of the
@@ -113,6 +115,42 @@ pub struct TooLarge {
     pub bytes: usize,
     /// The longest envelope allowed.
     pub max: u64,
+}
+
+/// A row that collecting holds back whole because a change would carry it otherwise than the
+/// application wrote it. It is held as a row too large to send is ([`TooLarge`]): nothing of it
+/// is put in the outbox, it stays marked, every later collect looks at it again and reports it,
+/// rows naming it while it is new wait with it, and an apply keeps the application's write to
+/// it. Every other row is collected and every other change applied as usual. It is sent by the
+/// first collect after the application has rewritten the value; a row the application removes
+/// instead is no longer reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Unsendable {
+    pub collection: String,
+    /// The key recorded for the row, as [`Touched::key`] writes keys. Where the key itself is
+    /// not UTF-8 this shows a replacement character for each byte that is not, and where it is
+    /// [`Unsent::InexactKey`] it is not the key the row holds.
+    pub key: String,
+    /// The bytes of the key recorded: those of `key`, unless the key is not UTF-8. Two rows
+    /// held are two rows where these differ, though `key` reads the same.
+    pub key_bytes: Vec<u8>,
+    pub why: Unsent,
+}
+
+/// Why a row cannot be sent as it is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unsent {
+    /// A synced field of the row holds text that is not UTF-8, which a change carries as UTF-8.
+    NotUtf8,
+    /// The row is of a collection keyed by its fields, and its key holds text that is not UTF-8.
+    KeyNotUtf8,
+    /// The row is of a collection keyed by its fields, and its key holds a real that the key
+    /// recorded for the row does not carry: one of more digits than the key recorded holds, so
+    /// that the key does not find the row, or one that is not finite, which no device that
+    /// received it could record.
+    InexactKey,
 }
 
 /// Local changes waiting to be sent, oldest first.
@@ -167,6 +205,8 @@ pub struct Applied {
     /// The rows the collect that begins this apply held back whole because a change to them is
     /// too large to send; see [`Replica::with_max_envelope`].
     pub too_large: Vec<TooLarge>,
+    /// The rows that collect held back whole because they cannot be sent as they are written.
+    pub unsendable: Vec<Unsendable>,
 }
 
 /// Evidence that two databases write as one node: a copied database file, or a backup restored
@@ -807,6 +847,9 @@ pub(crate) struct Ctx<'d> {
     /// A step adopting found rows from their records: what it writes to a row the application
     /// has written since, it writes only to fields the application left as the image holds them.
     pub adopting: bool,
+    /// An install's own step: each row found at a first install takes the adoption counter of
+    /// its place among them, as recording them gives it, whether or not it waits.
+    pub installing: bool,
     /// The last clock this database had issued when the operation began.
     pub issued: Hlc,
     /// Nodes two databases write as, each with the earliest clock that shows it.
@@ -818,7 +861,12 @@ pub(crate) struct Ctx<'d> {
     pub files: Option<FileWatch>,
     /// Rows collecting held back whole for a change too large to send.
     pub too_large: Vec<TooLarge>,
-    /// Rows collecting left waiting behind one of `too_large`, by collection and key.
+    /// Rows collecting held back whole because they cannot be sent as written.
+    pub unsendable: Vec<Unsendable>,
+    /// Rows that cannot be sent for their key, held beside the row their key finds, which is
+    /// collected as any row is.
+    pub beside: Vec<Unsendable>,
+    /// Rows collecting left waiting behind a row it held back whole, by collection and key.
     pub behind: Vec<(String, String)>,
 }
 
@@ -840,6 +888,8 @@ struct Saved {
     touched: BTreeMap<(usize, String, Gid), (usize, bool)>,
     bases: usize,
     too_large: usize,
+    unsendable: usize,
+    beside: usize,
     behind: usize,
 }
 
@@ -874,9 +924,12 @@ impl<'d> Ctx<'d> {
             abandoned: 0,
             watch: None,
             adopting: false,
+            installing: false,
             keep: None,
             files: None,
             too_large: Vec::new(),
+            unsendable: Vec::new(),
+            beside: Vec::new(),
             behind: Vec::new(),
         })
     }
@@ -896,6 +949,24 @@ impl<'d> Ctx<'d> {
         out
     }
 
+    /// The rows held back because they cannot be sent as written, once each, by collection and
+    /// the bytes of the key.
+    pub(crate) fn unsendable(&self) -> Vec<Unsendable> {
+        let mut out: Vec<Unsendable> = Vec::new();
+        for u in self.unsendable.iter().chain(&self.beside) {
+            if !out
+                .iter()
+                .any(|o| o.collection == u.collection && o.key_bytes == u.key_bytes)
+            {
+                out.push(u.clone());
+            }
+        }
+        out.sort_by(|a, b| {
+            (&a.collection, &a.key, &a.key_bytes).cmp(&(&b.collection, &b.key, &b.key_bytes))
+        });
+        out
+    }
+
     /// Whether collecting held back the row at `key` for its size.
     pub(crate) fn held_for_size(&self, collection: &str, key: &str) -> bool {
         self.too_large
@@ -903,15 +974,24 @@ impl<'d> Ctx<'d> {
             .any(|t| t.collection == collection && t.key == key)
     }
 
-    /// Notes that collecting left the row at `key` waiting behind a row held back for its size.
+    /// Whether collecting held back the row at `key` whole.
+    pub(crate) fn held_whole(&self, collection: &str, key: &str) -> bool {
+        self.held_for_size(collection, key)
+            || self
+                .unsendable
+                .iter()
+                .any(|u| u.collection == collection && u.key_bytes == key.as_bytes())
+    }
+
+    /// Notes that collecting left the row at `key` waiting behind a row it held back whole.
     pub(crate) fn waits_behind(&mut self, collection: &str, key: &str) {
         self.behind.push((collection.to_string(), key.to_string()));
     }
 
-    /// Whether the row at `key` holds a write back that an apply must keep: held back for its
-    /// size, or waiting behind such a row.
+    /// Whether the row at `key` holds a write back that an apply must keep: held back whole, or
+    /// waiting behind such a row.
     pub(crate) fn keeps_write(&self, collection: &str, key: &str) -> bool {
-        self.held_for_size(collection, key)
+        self.held_whole(collection, key)
             || self.behind.iter().any(|(c, k)| c == collection && k == key)
     }
 
@@ -924,6 +1004,8 @@ impl<'d> Ctx<'d> {
             touched: self.touched.clone(),
             bases: self.bases.len(),
             too_large: self.too_large.len(),
+            unsendable: self.unsendable.len(),
+            beside: self.beside.len(),
             behind: self.behind.len(),
         }
     }
@@ -936,6 +1018,8 @@ impl<'d> Ctx<'d> {
         self.touched = saved.touched;
         self.bases.truncate(saved.bases);
         self.too_large.truncate(saved.too_large);
+        self.unsendable.truncate(saved.unsendable);
+        self.beside.truncate(saved.beside);
         self.behind.truncate(saved.behind);
         self.watch = None;
     }
@@ -1805,7 +1889,9 @@ impl Replica {
             )?;
         }
         self.record_found(db, &to_record)?;
+        cx.installing = true;
         let more = self.step(&mut cx, &[], set, take)?;
+        cx.installing = false;
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         Ok(Collected {
@@ -1814,6 +1900,7 @@ impl Replica {
             abandoned: cx.abandoned,
             more,
             too_large: cx.too_large(),
+            unsendable: cx.unsendable(),
             touched: self.touched_rows(cx.touched),
             files,
         })
@@ -1967,10 +2054,15 @@ impl Replica {
         for r in mapped {
             let key = as_text(&r[0])?.to_string();
             let gid = as_gid(&r[1])?;
+            let altered = db.altered();
             let (Some(row), Some(mut m)) = (read_row(db, c, &key)?, mapping(db, &c.name, &key)?)
             else {
                 continue;
             };
+            if db.altered() != altered {
+                self.leave_marked(db, &c.name, &key)?;
+                continue;
+            }
             let mut found = Vec::new();
             let mut grouped = false;
             for f in added {
@@ -2048,9 +2140,14 @@ impl Replica {
         for r in mapped {
             let key = as_text(&r[0])?.to_string();
             let gid = as_gid(&r[1])?;
+            let altered = db.altered();
             let Some(row) = read_row(db, c, &key)? else {
                 continue;
             };
+            if db.altered() != altered {
+                self.leave_marked(db, &c.name, &key)?;
+                continue;
+            }
             let Ok(target) = ev.target(&facts, &c.name, gid) else {
                 continue;
             };
@@ -2113,6 +2210,27 @@ impl Replica {
         }
         db.check()?;
         Ok((changes, set))
+    }
+
+    /// Marks a row that holds text read altered, whose values no change may carry, for a
+    /// collect to hold ([`Unsendable`]); what a field new to the registry holds in it is then
+    /// sent as an edit once the application has rewritten the text.
+    fn leave_marked(&self, db: &Db, collection: &str, key: &str) -> Result<()> {
+        if marked_at(db, collection, key)?.is_some() {
+            return Ok(());
+        }
+        let written = tables::next_write(db)?;
+        db.exec(
+            &format!(
+                "INSERT INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, {NOW}, ?3)"
+            ),
+            &[
+                Value::Text(collection.into()),
+                Value::Text(key.into()),
+                Value::Int(written),
+            ],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn write_image(
@@ -2378,7 +2496,25 @@ impl Replica {
                 "UPDATE fongo_dirty SET gone = 0 WHERE collection = ?1 AND gone < 0",
                 &[Value::Text(c.name.clone())],
             )?;
-            let rows: BTreeMap<String, Row> = every_row(db, c)?.into_iter().collect();
+            // A row that cannot be sent as written is marked for a collect to hold, whatever
+            // was written to it.
+            let scanned = every_row(db, c)?;
+            let mut unsendable = BTreeSet::new();
+            for raw in scanned.unsendable {
+                db.exec(
+                    &format!(
+                        "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
+                         VALUES (?1, CAST(?2 AS TEXT), {NOW}, ?3)"
+                    ),
+                    &[
+                        Value::Text(c.name.clone()),
+                        Value::Blob(raw.clone()),
+                        written.clone(),
+                    ],
+                )?;
+                unsendable.extend(String::from_utf8(raw));
+            }
+            let rows: BTreeMap<String, Row> = scanned.rows.into_iter().collect();
             let mapped = db.query(
                 "SELECT key, gid, image, doomed FROM fongo_ids WHERE collection = ?1",
                 &[Value::Text(c.name.clone())],
@@ -2387,6 +2523,9 @@ impl Replica {
             for r in mapped {
                 let key = as_text(&r[0])?.to_string();
                 known.insert(key.clone());
+                if unsendable.contains(&key) {
+                    continue;
+                }
                 let Some(row) = rows.get(&key) else {
                     mark(&c.name, &key, true)?;
                     continue;
@@ -2527,6 +2666,7 @@ impl Replica {
                     abandoned: cx.abandoned,
                     more: false,
                     too_large: cx.too_large(),
+                    unsendable: cx.unsendable(),
                     touched: self.touched_rows(cx.touched),
                     files,
                 })
@@ -2572,11 +2712,12 @@ impl Replica {
     /// takes ([`Collected::abandoned`]). At worst a step takes every row. Rows found in a
     /// collection's tables when it is first installed are collected by that install.
     ///
-    /// A row that cannot be collected yet, such as one naming a row that has no entity, stays
-    /// marked, as it does after a collect, and every later step reads it again. So a step goes on
-    /// past such rows until it has collected `rows` rows and at least as many as wait ahead of
-    /// them; a step that finds only rows that wait says none are left. The rows marked are
-    /// indexed in the order they are collected, so a step reads only the rows it takes. In the
+    /// A row that cannot be collected yet, such as one naming a row that has no entity, or one
+    /// held back because it cannot be sent, also where the row its recorded key finds is sent,
+    /// stays marked, as it does after a collect, and every later step reads it again. So a step
+    /// goes on past such rows until it has collected `rows` rows and at least as many as wait
+    /// ahead of them; a step that finds only rows that wait says none are left. The rows marked
+    /// are indexed in the order they are collected, so a step reads only the rows it takes. In the
     /// supported shape (see the crate's documentation), in SQLite's work, steps of 100 or 1,000
     /// rows over 100,000 rows written one at a time cost 1.12 times one collect of them, and over
     /// 5,000 rows behind 999 that wait at most 1.7 times, and each step costs at most about twice
@@ -2613,6 +2754,7 @@ impl Replica {
                     abandoned: cx.abandoned,
                     more,
                     too_large: cx.too_large(),
+                    unsendable: cx.unsendable(),
                     touched: self.touched_rows(cx.touched),
                     files,
                 })
@@ -2807,6 +2949,7 @@ impl Replica {
             accepted: cx.accepted,
             waiting: held.len(),
             too_large: cx.too_large(),
+            unsendable: cx.unsendable(),
             touched: self.touched_rows(cx.touched),
             conflicts,
             held,
@@ -2926,6 +3069,9 @@ impl Replica {
         for key in [keep, fold] {
             if cx.held_for_size(collection, key) {
                 return Err(Refusal::TooLarge { key: key.into() }.into());
+            }
+            if cx.held_whole(collection, key) {
+                return Err(Refusal::Unsendable { key: key.into() }.into());
             }
         }
         let ev = self.evaluator();

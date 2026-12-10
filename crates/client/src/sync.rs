@@ -286,7 +286,8 @@ pub struct SyncReport {
     /// seals to an envelope longer than the server accepts, which the sync records in the
     /// database as it begins ([`Replica::record_max_envelope`]) for every collect there, the
     /// application's own included: everything else was sent, and such a row is sent whole once
-    /// the application shortens the value.
+    /// the application shortens the value. `unsendable` lists the rows held back whole because
+    /// they cannot be sent as they are written, each sent once the application rewrites it.
     pub applied: Applied,
     /// The first refusals, at most 100.
     pub refused: Vec<Refused>,
@@ -1417,6 +1418,7 @@ impl<A: Apply> Steps<'_, A> {
             if !collected.touched.is_empty()
                 || collected.files != Default::default()
                 || !collected.too_large.is_empty()
+                || !collected.unsendable.is_empty()
             {
                 let mut applied = Applied::default();
                 applied.touched = collected.touched;
@@ -1431,6 +1433,16 @@ impl<A: Apply> Steps<'_, A> {
                         .any(|t| t.collection == too.collection && t.key == too.key)
                     {
                         applied.too_large.push(too);
+                    }
+                }
+                applied.unsendable = report.applied.unsendable.clone();
+                for row in collected.unsendable {
+                    if !applied
+                        .unsendable
+                        .iter()
+                        .any(|u| u.collection == row.collection && u.key_bytes == row.key_bytes)
+                    {
+                        applied.unsendable.push(row);
                     }
                 }
                 merge_applied(&mut report.applied, applied);
@@ -2364,9 +2376,9 @@ fn varint_len(mut n: usize) -> usize {
 ///   and one apply of everything would have reported only that. Each conflict in `from` replaces
 ///   at most one earlier one. A different local edit of the same field, such as one written
 ///   between two applies, is a different conflict, and both are kept.
-/// - `waiting`, `held` and `too_large` are taken from `from`: each apply reports every entity
-///   still held, and every row its collect held back for its size, so the later report replaces
-///   the earlier.
+/// - `waiting`, `held`, `too_large` and `unsendable` are taken from `from`: each apply reports
+///   every entity still held, and every row its collect held back whole, so the later report
+///   replaces the earlier.
 /// - `touched` lists keys in the order they were first touched, each key's entries together.
 ///   Within a key it holds one entry per entity, that entity's last, in the order those entries
 ///   came, so the entities that left a key come before the one it was left holding.
@@ -2379,6 +2391,7 @@ pub fn merge_applied(into: &mut Applied, from: Applied) {
     into.waiting = from.waiting;
     into.held = from.held;
     into.too_large = from.too_large;
+    into.unsendable = from.unsendable;
     merge_conflicts(&mut into.conflicts, from.conflicts);
     for shared in from.shared {
         match into.shared.iter_mut().find(|s| s.node == shared.node) {

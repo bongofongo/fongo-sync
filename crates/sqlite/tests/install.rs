@@ -15,6 +15,7 @@ use fongo_sync_sqlite::{Inspection, Replica};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::library::{self, existing, registry, write};
 use support::world::World;
 
@@ -177,12 +178,21 @@ async fn both(case: &Case) -> (Outcome, Outcome, usize) {
         }
         // Steps adopt between the writes; collecting what they wrote is left to the end.
         if more && found_left(&mut a).await > 0 {
-            more = replica.collect_step(&mut a, case.step).await.unwrap().more;
+            more = replica
+                .collect_step(&mut a, case.step)
+                .await
+                .counted()
+                .unwrap()
+                .more;
             steps += 1;
         }
     }
     while found_left(&mut a).await > 0 {
-        replica.collect_step(&mut a, case.step).await.unwrap();
+        replica
+            .collect_step(&mut a, case.step)
+            .await
+            .counted()
+            .unwrap();
         steps += 1;
     }
     let records: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_found")
@@ -360,7 +370,7 @@ fn a_second_registry_installed_while_records_wait() {
         // reads the node's id afresh.
         let mut more = second.install_step(&mut a, 2).await.unwrap().more;
         while more {
-            more = second.collect_step(&mut a, 2).await.unwrap().more;
+            more = second.collect_step(&mut a, 2).await.counted().unwrap().more;
         }
         first.install(&mut b).await.unwrap();
         second.install(&mut b).await.unwrap();
@@ -452,7 +462,7 @@ fn series_found_twice(writes: &[&str]) -> [Sent; 2] {
             }
         }
         while found_left(&mut a).await > 0 {
-            replica.collect_step(&mut a, 1).await.unwrap();
+            replica.collect_step(&mut a, 1).await.counted().unwrap();
         }
         let mut out = Vec::new();
         for conn in [&mut a, &mut b] {
@@ -558,7 +568,13 @@ fn a_found_row_naming_an_id_made_since_is_collected_after_it() {
         )
         .await;
         let mut steps = 0;
-        while replica.collect_step(&mut a, 1).await.unwrap().more {
+        while replica
+            .collect_step(&mut a, 1)
+            .await
+            .counted()
+            .unwrap()
+            .more
+        {
             steps += 1;
             assert!(steps < 20, "the steps do not end");
         }
@@ -788,7 +804,12 @@ async fn an_install_in_steps_costs_at_most_twice_a_whole_one() {
         let (mut more, mut steps, mut longest) = (first.more, 1, first_took);
         while more {
             let t = std::time::Instant::now();
-            more = replica.collect_step(&mut a, rows).await.unwrap().more;
+            more = replica
+                .collect_step(&mut a, rows)
+                .await
+                .counted()
+                .unwrap()
+                .more;
             longest = longest.max(t.elapsed());
             steps += 1;
         }
@@ -898,14 +919,14 @@ fn a_registry_changed_while_records_wait() {
                     } else if stepped {
                         let mut more = after.install_step(conn, 2).await.unwrap().more;
                         while more {
-                            more = after.collect_step(conn, 2).await.unwrap().more;
+                            more = after.collect_step(conn, 2).await.counted().unwrap().more;
                         }
                     } else {
                         after.install(conn).await.unwrap();
                     }
                 }
                 while found_left(&mut a).await > 0 {
-                    after.collect_step(&mut a, 2).await.unwrap();
+                    after.collect_step(&mut a, 2).await.counted().unwrap();
                 }
                 let (x, y) = (
                     finish(&world, &after, &mut a).await,
@@ -1073,7 +1094,7 @@ fn a_collection_holding_entities_from_elsewhere_is_adopted_whole() {
                 .await
                 .unwrap();
         }
-        while second.collect_step(&mut a, 1).await.unwrap().more {}
+        support::collect_in_steps(&second, &mut a, 1).await;
         assert_eq!(
             finish(&world, &second, &mut a).await,
             finish(&twin, &second, &mut b).await

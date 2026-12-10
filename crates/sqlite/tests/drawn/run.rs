@@ -16,6 +16,7 @@ use super::render;
 use super::spec::Spec;
 use super::tally::{self, Outcome, Tally};
 use crate::support;
+use crate::support::Counted;
 use crate::support::writes::Writes;
 
 pub struct Node {
@@ -132,7 +133,10 @@ impl Node {
                 .await;
             let collected = kernel(
                 "collect_step",
-                self.replica.collect_step(&mut self.conn, rows).await,
+                self.replica
+                    .collect_step(&mut self.conn, rows)
+                    .await
+                    .counted(),
             )?;
             self.writes.touched(&collected.touched);
             more = collected.more;
@@ -286,7 +290,10 @@ impl Node {
             Some(rows) => loop {
                 let collected = kernel(
                     "collect_step",
-                    self.replica.collect_step(&mut self.conn, rows).await,
+                    self.replica
+                        .collect_step(&mut self.conn, rows)
+                        .await
+                        .counted(),
                 )?;
                 self.writes.touched(&collected.touched);
                 if !collected.touched.is_empty() {

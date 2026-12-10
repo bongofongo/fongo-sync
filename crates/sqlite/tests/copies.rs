@@ -8,6 +8,7 @@ mod support;
 
 use fongo_sync_sqlite::core::{Change, DELETED, Gid, Strategy, Value};
 use fongo_sync_sqlite::{Applied, Collection, Registry, Resume, SharedNode};
+use support::Counted;
 use support::peer::{Peer, same_everywhere, settle};
 use support::world::World;
 
@@ -402,6 +403,7 @@ async fn rows_found_at_install_are_adopted_without_a_report_whole_or_in_steps() 
                         while replica
                             .collect_step(&mut peer.conn, rows)
                             .await
+                            .counted()
                             .unwrap()
                             .more
                         {}

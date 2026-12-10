@@ -13,6 +13,7 @@ mod support;
 use fongo_sync_sqlite::core::{DELETED, Value};
 use fongo_sync_sqlite::{Collection, Registry, Resume};
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::peer::{Peer, same_everywhere, settle};
 use support::statements::Statements;
 use support::world::World;
@@ -126,7 +127,12 @@ async fn shown(writes: &[&str], clock: Clock, through: Through) -> Vec<String> {
         Through::Steps => {
             p.writes.before(&mut p.conn, &p.replica, &p.taken).await;
             loop {
-                let step = p.replica.collect_step(&mut p.conn, 1).await.unwrap();
+                let step = p
+                    .replica
+                    .collect_step(&mut p.conn, 1)
+                    .await
+                    .counted()
+                    .unwrap();
                 p.writes.touched(&step.touched);
                 if !step.more {
                     p.writes.after(&mut p.conn, &p.replica).await;

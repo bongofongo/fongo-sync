@@ -23,11 +23,13 @@ use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::{self, FieldEdit, NewEntity};
 use fongo_sync_core::{Change, Gid, Hlc, Value};
 
-use crate::db::{Db, as_gid, as_int, as_text};
+use crate::db::{Db, as_blob, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
 use crate::registry::Key;
-use crate::replica::{Base, Ctx, Mapped, Replica, TooLarge, key_fields, mapping, same};
+use crate::replica::{
+    Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
+};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, read_row};
 
@@ -168,6 +170,10 @@ struct Item {
     recorded: Option<u32>,
     row: Option<Row>,
     mapped: Option<Mapped>,
+    /// Why the row cannot be sent as it is written, where it cannot.
+    unsendable: Option<Unsent>,
+    /// Another row the key is recorded for cannot be sent for it, the key not finding it.
+    beside: bool,
     waits: bool,
     /// The row still stands for this entity.
     keeps: Option<Gid>,
@@ -228,11 +234,11 @@ impl Replica {
         let marked = match through {
             _ if !records.is_empty() => Vec::new(),
             None => db.query(
-                "SELECT collection, key, at, gone, seq FROM fongo_dirty ORDER BY seq, collection, key",
+                "SELECT collection, CAST(key AS BLOB), at, gone, seq FROM fongo_dirty ORDER BY seq, collection, key",
                 &[],
             )?,
             Some((seq, collection, key)) => db.query(
-                "SELECT collection, key, at, gone, seq FROM fongo_dirty
+                "SELECT collection, CAST(key AS BLOB), at, gone, seq FROM fongo_dirty
                   WHERE (seq, collection, key) <= (?1, ?2, ?3) ORDER BY seq, collection, key",
                 &[
                     Value::Int(*seq),
@@ -254,12 +260,30 @@ impl Replica {
         let mut index: BTreeMap<(usize, String), usize> = BTreeMap::new();
         for r in marked {
             let name = as_text(&r[0])?;
-            let key = as_text(&r[1])?.to_string();
-            let Some(idx) = self.registry.index(name) else {
+            let raw = as_blob(&r[1])?;
+            let unmark = || {
                 db.exec(
-                    "DELETE FROM fongo_dirty WHERE collection = ?1 AND key = ?2",
+                    "DELETE FROM fongo_dirty WHERE collection = ?1 AND key = CAST(?2 AS TEXT)",
                     &[r[0].clone(), r[1].clone()],
-                )?;
+                )
+            };
+            let Some(idx) = self.registry.index(name) else {
+                unmark()?;
+                continue;
+            };
+            // A key that is not UTF-8 names no row to anything that reads it as text: its row
+            // is held while the table holds it, and the mark of one that is gone is dropped.
+            let Ok(key) = std::str::from_utf8(raw).map(str::to_string) else {
+                if tables::holds_raw(db, self.collection(idx), raw)? {
+                    cx.unsendable.push(Unsendable {
+                        collection: name.to_string(),
+                        key: String::from_utf8_lossy(raw).into_owned(),
+                        key_bytes: raw.to_vec(),
+                        why: Unsent::KeyNotUtf8,
+                    });
+                } else {
+                    unmark()?;
+                }
                 continue;
             };
             let item = self.item(
@@ -290,6 +314,8 @@ impl Replica {
                 removed: false,
                 found: false,
                 recorded: Some(f.seq),
+                unsendable: None,
+                beside: false,
                 waits: false,
                 keeps: None,
                 old: None,
@@ -335,10 +361,26 @@ impl Replica {
                 }
             }
         }
-        // A row with a change too large to send waits whole, as a new row's referrers learn
-        // before they record a reference to it.
+        // A row that cannot be sent as written, or with a change too large to send, waits
+        // whole, as a new row's referrers learn before they record a reference to it.
         let max = self.envelope_limit(db)?;
         for item in items.iter_mut() {
+            if let Some(why) = item.unsendable {
+                cx.unsendable.push(Unsendable {
+                    collection: self.collection(item.idx).name.clone(),
+                    key: item.key.clone(),
+                    key_bytes: item.key.clone().into_bytes(),
+                    why,
+                });
+                item.waits = true;
+            } else if item.beside {
+                cx.beside.push(Unsendable {
+                    collection: self.collection(item.idx).name.clone(),
+                    key: item.key.clone(),
+                    key_bytes: item.key.clone().into_bytes(),
+                    why: Unsent::InexactKey,
+                });
+            }
             if item.waits {
                 continue;
             }
@@ -397,6 +439,9 @@ impl Replica {
                 continue;
             };
             self.decide_common(&mut items[i]);
+            if items[i].row.is_none() && items[i].mapped.is_none() {
+                items[i].old = self.held_at(db, c, fields, &items[i].key)?;
+            }
             if items[i].waits {
                 continue;
             }
@@ -486,6 +531,17 @@ impl Replica {
         let mut touched = BTreeSet::new();
         let mut done = Vec::new();
         for i in order {
+            let item = &items[i];
+            let placed = if cx.installing
+                && item.seq == 0
+                && item.recorded.is_none()
+                && item.unsendable.is_none()
+                && !item.found
+            {
+                Some(cx.adoption_clock()?)
+            } else {
+                None
+            };
             if items[i].waits {
                 continue;
             }
@@ -537,6 +593,8 @@ impl Replica {
                         counter: seq,
                         node: cx.node,
                     }
+                } else if let Some(clock) = placed {
+                    clock
                 } else if item.seq == 0 {
                     cx.adoption_clock()?
                 } else {
@@ -668,6 +726,18 @@ impl Replica {
                 &at,
             )?;
         }
+        // The row held beside a row collected stays marked, for each collect to report it.
+        for item in items.iter().filter(|i| i.beside && !i.waits) {
+            db.exec(
+                "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
+                &[
+                    Value::Text(self.collection(item.idx).name.clone()),
+                    Value::Text(item.key.clone()),
+                    Value::Int(item.at),
+                    Value::Int(item.seq),
+                ],
+            )?;
+        }
         for item in items.iter().filter(|i| i.waits && i.found) {
             db.exec(
                 "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
@@ -680,9 +750,10 @@ impl Replica {
             )?;
         }
 
+        // A row held beside its twin stays marked, so it counts as waiting, as a held row does.
         let collected = items
             .iter()
-            .filter(|i| !i.waits && !i.found && i.recorded.is_none())
+            .filter(|i| !i.waits && !i.beside && !i.found && i.recorded.is_none())
             .count();
         let mut set = match self.merge_unless(cx, &changes, true, through)? {
             Ok(set) => set,
@@ -706,12 +777,12 @@ impl Replica {
         loop {
             let marked = match &after {
                 None => db.query(
-                    "SELECT collection, key, seq, gone FROM fongo_dirty
+                    "SELECT collection, CAST(key AS BLOB), seq, gone FROM fongo_dirty
                       ORDER BY seq, collection, key LIMIT ?1",
                     &[Value::Int(chunk)],
                 )?,
                 Some(after) => db.query(
-                    "SELECT collection, key, seq, gone FROM fongo_dirty
+                    "SELECT collection, CAST(key AS BLOB), seq, gone FROM fongo_dirty
                       WHERE (seq, collection, key) > (?1, ?2, ?3)
                       ORDER BY seq, collection, key LIMIT ?4",
                     &[
@@ -722,13 +793,17 @@ impl Replica {
                     ],
                 )?,
             };
-            if marked.is_empty() {
-                return Ok(None);
-            }
+            // A mark whose key is not UTF-8 is no place to read on from: it is passed over,
+            // and read again with the next chunk, which is longer.
+            let whole = i64::try_from(marked.len()).unwrap_or(i64::MAX) == chunk;
+            let mut placed = false;
             chunk = chunk.saturating_mul(2);
-            for r in marked {
+            for r in &marked {
                 let name = as_text(&r[0])?.to_string();
-                let key = as_text(&r[1])?.to_string();
+                let Ok(key) = std::str::from_utf8(as_blob(&r[1])?).map(str::to_string) else {
+                    continue;
+                };
+                placed = true;
                 let (seq, gone) = (as_int(&r[2])?, as_int(&r[3])? > 0);
                 let place = (seq, name.clone(), key.clone());
                 taken += 1;
@@ -776,6 +851,9 @@ impl Replica {
                 }
                 to = Some(to_now);
             }
+            if !placed && !whole {
+                return Ok(None);
+            }
         }
     }
 
@@ -808,13 +886,12 @@ impl Replica {
     }
 
     /// Notes in `cx` each row left waiting because it names, itself or through other waiting
-    /// rows, a row held back for its size, so that an apply keeps its write as it keeps the held
+    /// rows, a row held back whole, so that an apply keeps its write as it keeps the held
     /// row's.
     fn wait_behind(&self, cx: &mut Ctx, items: &[Item], index: &BTreeMap<(usize, String), usize>) {
         let mut behind: BTreeSet<usize> = (0..items.len())
             .filter(|&i| {
-                items[i].waits
-                    && cx.held_for_size(&self.collection(items[i].idx).name, &items[i].key)
+                items[i].waits && cx.held_whole(&self.collection(items[i].idx).name, &items[i].key)
             })
             .collect();
         if behind.is_empty() {
@@ -915,9 +992,29 @@ impl Replica {
         found: bool,
     ) -> Result<Item> {
         let c = self.collection(idx);
+        let altered = db.altered();
+        let row = if tables::overread(db, c, &key)? {
+            None
+        } else {
+            read_row(db, c, &key)?
+        };
+        let (unsendable, beside) = if db.altered() != altered {
+            (Some(Unsent::NotUtf8), false)
+        } else if tables::inexact(db, c, &key)? {
+            // A row the key finds is the key's own, sent as any row unless the key is endless.
+            if row.is_some() && !tables::endless(db, &key)? {
+                (None, true)
+            } else {
+                (Some(Unsent::InexactKey), false)
+            }
+        } else {
+            (None, false)
+        };
         Ok(Item {
             idx,
-            row: read_row(db, c, &key)?,
+            row,
+            unsendable,
+            beside,
             mapped: mapping(db, &c.name, &key)?,
             key,
             at,
@@ -954,6 +1051,11 @@ impl Replica {
                 // A given-up row whose id was taken again has no old entity, so no rows naming it
                 // are looked for: with foreign keys enforced, its removal changed or refused them.
                 item.old = item.usable().map(|m| m.gid);
+                // A row held whole records nothing, so it takes no gid, as recording found rows
+                // gives it none.
+                if item.unsendable.is_some() {
+                    return Ok(());
+                }
                 let gid = match minted.get(&(item.idx, item.key.clone())) {
                     Some(gid) => *gid,
                     None => {
@@ -1035,6 +1137,39 @@ impl Replica {
             }
         }
         Ok(out)
+    }
+
+    /// The entity the key of natural collection `c` derives, if it waits on a row held at the
+    /// key: a row the application made there and that a collect held stood for the entity once
+    /// an apply brought it, whether or not the row was ever recorded.
+    fn held_at(
+        &self,
+        db: &Db,
+        c: &crate::registry::Collection,
+        fields: &[String],
+        key: &str,
+    ) -> Result<Option<Gid>> {
+        let read: Vec<String> = (0..fields.len())
+            .map(|i| format!("json_extract(?1, '$[{i}]')"))
+            .collect();
+        let rows = db.query(
+            &format!("SELECT {}", read.join(", ")),
+            &[Value::Text(key.to_string())],
+        )?;
+        let Some(values) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let named = self.image_gids(db, c, &fields.iter().cloned().zip(values).collect())?;
+        let values: Vec<Value> = fields
+            .iter()
+            .map(|f| named.get(f).cloned().unwrap_or(Value::Null))
+            .collect();
+        let gid = Gid::derive(&c.name, &values);
+        let held = db.query(
+            "SELECT 1 FROM fongo_held WHERE collection = ?1 AND gid = ?2",
+            &[Value::Text(c.name.clone()), Value::Ref(gid)],
+        )?;
+        Ok((!held.is_empty()).then_some(gid))
     }
 
     /// A row in gid terms, through the mapping as it will be.
