@@ -439,6 +439,9 @@ impl Replica {
                 continue;
             };
             self.decide_common(&mut items[i]);
+            if items[i].row.is_none() && items[i].mapped.is_none() {
+                items[i].old = self.held_at(db, c, fields, &items[i].key)?;
+            }
             if items[i].waits {
                 continue;
             }
@@ -1116,6 +1119,39 @@ impl Replica {
             }
         }
         Ok(out)
+    }
+
+    /// The entity the key of natural collection `c` derives, if it waits on a row held at the
+    /// key: a row the application made there and that a collect held stood for the entity once
+    /// an apply brought it, whether or not the row was ever recorded.
+    fn held_at(
+        &self,
+        db: &Db,
+        c: &crate::registry::Collection,
+        fields: &[String],
+        key: &str,
+    ) -> Result<Option<Gid>> {
+        let read: Vec<String> = (0..fields.len())
+            .map(|i| format!("json_extract(?1, '$[{i}]')"))
+            .collect();
+        let rows = db.query(
+            &format!("SELECT {}", read.join(", ")),
+            &[Value::Text(key.to_string())],
+        )?;
+        let Some(values) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let named = self.image_gids(db, c, &fields.iter().cloned().zip(values).collect())?;
+        let values: Vec<Value> = fields
+            .iter()
+            .map(|f| named.get(f).cloned().unwrap_or(Value::Null))
+            .collect();
+        let gid = Gid::derive(&c.name, &values);
+        let held = db.query(
+            "SELECT 1 FROM fongo_held WHERE collection = ?1 AND gid = ?2",
+            &[Value::Text(c.name.clone()), Value::Ref(gid)],
+        )?;
+        Ok((!held.is_empty()).then_some(gid))
     }
 
     /// A row in gid terms, through the mapping as it will be.

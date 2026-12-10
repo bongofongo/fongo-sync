@@ -466,7 +466,6 @@ async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
 /// an apply then gives the entity, and then deletes or moves to another key, is sent deleted or
 /// moved as any row is, collected whole or in steps of one: no collect writes the entity back.
 #[tokio::test]
-#[ignore = "a held row's delete or key move is lost, and a collect writes the row back"]
 async fn a_row_held_for_its_size_given_an_entity_then_deleted_or_moved_is_sent_so() {
     let schema = ["CREATE TABLE w (a REAL NOT NULL, b TEXT NOT NULL, v TEXT, PRIMARY KEY (a, b))"];
     let registry = || {

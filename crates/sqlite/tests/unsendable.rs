@@ -886,7 +886,6 @@ async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
 /// gives it, and then deletes or moves to another key, is sent deleted or moved as any row is,
 /// collected whole or in steps of one: no collect writes the entity back.
 #[tokio::test]
-#[ignore = "a held row's delete or key move is lost, and a collect writes the row back"]
 async fn a_held_row_given_an_entity_then_deleted_or_moved_is_sent_so() {
     let writes: [(&str, &[&str]); 2] = [
         ("DELETE FROM tags", &[]),
