@@ -81,6 +81,21 @@ pub(crate) fn no_blob_in_key(db: &Db, c: &Collection) -> Result<()> {
     Ok(())
 }
 
+/// Whether the capture triggers on `c`'s table are those this build lays for it.
+pub(crate) fn laid(db: &Db, c: &Collection) -> Result<bool> {
+    for sql in triggers(c) {
+        let name = sql.split_whitespace().nth(2).unwrap_or_default();
+        let found = db.query(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+            &[Value::Text(name.to_string())],
+        )?;
+        if found.first().map(|r| &r[0]) != Some(&Value::Text(sql)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The condition that picks a row by its key, bound as `?1`.
 pub(crate) fn where_key(c: &Collection) -> String {
     match &c.key {

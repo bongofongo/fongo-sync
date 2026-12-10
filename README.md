@@ -118,7 +118,10 @@ key holds integers and text: a real is recorded to 15 significant digits,
 so a row whose key needs more is not sent. A blob written to a natural key column fails the
 statement that writes it, with `JSON cannot hold BLOB values`, as the key the capture triggers
 record is JSON, which holds no blob; an install or resume that finds one already there refuses
-with `Error::Registry`, changing nothing. A row of a natural collection whose key changes is
+with `Error::Registry`, changing nothing. An install looks in a collection's key columns when it
+first takes in the collection's rows, and when the capture triggers on its table are not the ones
+it lays, as after a build that let blobs through; a resume looks in those of every collection it
+compares with its images. Neither looks otherwise. A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last
 collected at by the next collect, by whatever way and edited or not, is the record it was, and
 only its edits are sent. One that reaches a key another row was collected at is sent as a new
