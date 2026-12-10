@@ -6,7 +6,7 @@
 
 mod support;
 
-use fongo_sync_sqlite::core::Change;
+use fongo_sync_sqlite::core::{Change, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use sqlx::SqliteConnection;
 use support::world::World;
@@ -660,6 +660,159 @@ async fn a_record_one_unit_off_goes_to_the_row_its_gid_derives_from_before_the_r
     assert_eq!(u.rows().await, v.rows().await);
     assert_eq!(u.labels().await, ["big", "exact"]);
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// A build under fifteen digits took in two rows those digits write apart, and removed one, whose
+/// text may stand for the other; another device edited the other. The install of this build
+/// leaves the removed row's record to be sent as removed, and the edit stands everywhere.
+#[tokio::test]
+#[ignore = "the removed row's record takes the other row, whose record has not moved yet"]
+async fn a_record_whose_row_is_gone_takes_no_row_another_record_stands_for() {
+    let world = World::new(19);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let mut u = Device::new(&world, 0).await;
+    let mut v = Device::new(&world, 1).await;
+    let mut r = Device::new(&world, 2).await;
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (0.29999999999999893, 'g'), (0.29999999999999993, 'h')",
+    )
+    .await;
+    let from_u = u.push().await;
+    v.take(&from_u).await;
+    run(&mut v.conn, "UPDATE p SET label = 'h-v' WHERE label = 'h'").await;
+    let from_v = v.push().await;
+    r.take(&from_u).await;
+    run(&mut r.conn, "DELETE FROM p WHERE label = 'g'").await;
+    run(&mut r.conn, &under_fifteen()).await;
+    assert_eq!(
+        lines(&mut r.conn, "SELECT key FROM fongo_ids ORDER BY key").await,
+        ["[0.299999999999999]", "[0.3]"]
+    );
+    r.replica.install(&mut r.conn).await.unwrap();
+    let from_r = r.push().await;
+    r.take(&from_v).await;
+    for d in [&mut u, &mut v] {
+        d.take(&from_r).await;
+    }
+    u.take(&from_v).await;
+    for d in [&mut u, &mut v, &mut r] {
+        assert_eq!(d.rows().await, ["h-v[0.29999999999999993]"]);
+        assert!(d.recorded_as_rows().await);
+    }
+}
+
+/// Where the row a record stands for is gone and a row its text may stand for is new, the install
+/// sends the removal of the record's row and the new row as made, as it would were the text none.
+#[tokio::test]
+async fn a_record_whose_row_is_gone_beside_a_new_row_sends_the_removal_and_the_row() {
+    let world = World::new(20);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut r) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(&mut u.conn, "INSERT INTO p VALUES (0.1 + 0.2, 'pt')").await;
+    let from_u = u.push().await;
+    r.take(&from_u).await;
+    run(
+        &mut r.conn,
+        "DELETE FROM p WHERE label = 'pt'; INSERT INTO p VALUES (0.3000000000000001, 'near')",
+    )
+    .await;
+    run(&mut r.conn, &under_fifteen()).await;
+    r.replica.install(&mut r.conn).await.unwrap();
+    let from_r = r.push().await;
+    let (pt, near) = (
+        Gid::derive("p", &[Value::Real(0.1 + 0.2)]),
+        Gid::derive("p", &[Value::Real(0.3000000000000001)]),
+    );
+    let mut made = vec![
+        says(pt, "$deleted", &Value::Int(1)),
+        says(near, "$deleted", &Value::Int(0)),
+        says(near, "x", &Value::Real(0.3000000000000001)),
+        says(near, "label", &Value::Text("near".into())),
+    ];
+    made.sort();
+    assert_eq!(sent(&from_r), made);
+    u.take(&from_r).await;
+    settle(&mut u, &mut r).await;
+    assert_eq!(u.rows().await, ["near[0.3000000000000001]"]);
+    assert!(u.recorded_as_rows().await && r.recorded_as_rows().await);
+}
+
+/// What changes say, each as [`says`] writes it, in order of that text.
+fn sent(changes: &[Change]) -> Vec<String> {
+    let mut said: Vec<String> = changes
+        .iter()
+        .map(|c| says(c.gid, &c.field, &c.value))
+        .collect();
+    said.sort();
+    said
+}
+
+/// A change by its entity, field and value.
+fn says(gid: Gid, field: &str, value: &Value) -> String {
+    format!("{gid:?}:{field}={value:?}")
+}
+
+/// An install in steps under a SQLite writing reals as the kernel, paused with rows found and not
+/// yet adopted, one of them removed by a build under fifteen digits, whose mark names no found
+/// row: finished, it sends what it sends where the mark names the row, the removal.
+#[tokio::test]
+#[ignore = "the found row is adopted from its image and sent as standing"]
+async fn a_found_row_removed_under_fifteen_digits_in_an_install_is_sent_removed() {
+    found_row_written_in_an_install(21, "DELETE FROM p WHERE label = 'e15p'").await;
+}
+
+/// The same, the found row moved to another key: one row arrives, at its new key.
+#[tokio::test]
+#[ignore = "the found row is adopted from its image and sent beside its row at the new key"]
+async fn a_found_row_moved_under_fifteen_digits_in_an_install_is_sent_moved() {
+    found_row_written_in_an_install(23, "UPDATE p SET x = 7.5 WHERE label = 'e15p'").await;
+}
+
+/// Runs `write` on a found row while an install in steps is paused, its mark as written under the
+/// kernel's text and under fifteen digits, finishes the install, and checks that both send the
+/// same and that another device then shows the rows as they stand.
+async fn found_row_written_in_an_install(seed: u64, write: &str) {
+    let mut said = Vec::new();
+    for (n, digits) in [(0, false), (1, true)] {
+        let world = World::new(seed + n);
+        let mut conn = world.connect(0).await;
+        if !alike(&mut conn).await {
+            return;
+        }
+        run(&mut conn, POINTS).await;
+        run(
+            &mut conn,
+            "INSERT INTO p VALUES (-1, 'neg'), (1e15, 'e15'), (1e15 + 0.5, 'e15p')",
+        )
+        .await;
+        let replica = Replica::new(points());
+        assert!(replica.install_step(&mut conn, 1).await.unwrap().more);
+        run(&mut conn, write).await;
+        if digits {
+            run(&mut conn, &marks_under_fifteen()).await;
+            assert!(
+                lines(&mut conn, "SELECT key FROM fongo_dirty")
+                    .await
+                    .contains(&"[1.0e+15]".to_string())
+            );
+        }
+        replica.install(&mut conn).await.unwrap();
+        let mut u = Device { conn, replica };
+        let mut z = Device::new(&world, 1).await;
+        let from_u = u.push().await;
+        said.push(sent(&from_u));
+        z.take(&from_u).await;
+        assert_eq!(z.rows().await, u.rows().await, "fifteen digits {digits}");
+        assert!(u.recorded_as_rows().await, "fifteen digits {digits}");
+    }
+    assert_eq!(said[0], said[1]);
 }
 
 /// A first install in steps by a build before this one, under a SQLite writing fifteen digits,
