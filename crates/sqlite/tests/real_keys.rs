@@ -6,6 +6,9 @@
 
 mod support;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use fongo_sync_sqlite::core::{Change, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use sqlx::SqliteConnection;
@@ -846,6 +849,72 @@ async fn rows_keyed_by_endless_reals_are_sent_and_edited_as_any_other() {
     assert_eq!(v.rows().await, ["half[0.5]", "inf-v[9.0e+999]"]);
     assert_eq!(u.rows().await, v.rows().await);
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// SQLite's work on a connection, in units of 64 virtual machine instructions.
+async fn count_work(conn: &mut SqliteConnection) -> Arc<AtomicU64> {
+    let work = Arc::new(AtomicU64::new(0));
+    let counter = work.clone();
+    let mut handle = support::lock(conn).await;
+    handle.set_progress_handler(64, move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        true
+    });
+    work
+}
+
+/// In SQLite's work, a store keyed by reals that fifteen digits hold, which nothing but this
+/// build has kept, costs each step of a first install, and an install after, at most a tenth
+/// more than a twin keyed by the same values as text.
+#[tokio::test]
+#[ignore = "every install reads every record and every row keyed by a real"]
+async fn reading_keys_again_adds_a_tenth_at_most_to_a_store_only_this_build_kept() {
+    let world = World::new(27);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let mut costs = Vec::new();
+    for (n, key) in [(0, "REAL"), (1, "TEXT")] {
+        let mut conn = world.connect(n).await;
+        run(
+            &mut conn,
+            &format!(
+                "CREATE TABLE p (x {key} NOT NULL PRIMARY KEY, label TEXT);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+                 INSERT INTO p SELECT CAST(i / 4.0 AS {key}), 'row ' || i FROM n"
+            ),
+        )
+        .await;
+        let replica = Replica::new(points());
+        let work = count_work(&mut conn).await;
+        let mut steps = Vec::new();
+        loop {
+            let before = work.load(Ordering::Relaxed);
+            let more = replica.install_step(&mut conn, 500).await.unwrap().more;
+            steps.push(work.load(Ordering::Relaxed) - before);
+            if !more {
+                break;
+            }
+        }
+        replica.collect(&mut conn).await.unwrap();
+        let before = work.load(Ordering::Relaxed);
+        replica.install(&mut conn).await.unwrap();
+        let again = work.load(Ordering::Relaxed) - before;
+        eprintln!("{key}: steps {steps:?}, install after {again}");
+        costs.push((steps, again));
+    }
+    let [(real_steps, real_again), (text_steps, text_again)] = &costs[..] else {
+        unreachable!()
+    };
+    assert_eq!(real_steps.len(), text_steps.len());
+    for (real, text) in real_steps.iter().zip(text_steps) {
+        assert!(real * 10 <= text * 11, "a step: {real} against {text}");
+    }
+    assert!(
+        real_again * 10 <= text_again * 11,
+        "an install after: {real_again} against {text_again}"
+    );
 }
 
 /// A change keyed by a real that is not a number, which no key text holds, is held back as
