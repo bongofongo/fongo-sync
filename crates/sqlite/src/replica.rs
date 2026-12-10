@@ -3664,6 +3664,42 @@ impl Replica {
         .await
     }
 
+    /// [`Replica::gid_of`] of each of `local_ids`, in their order, read in one savepoint, so
+    /// from one state of the database.
+    pub async fn gids_of(
+        &self,
+        conn: &mut SqliteConnection,
+        collection: &str,
+        local_ids: &[i64],
+    ) -> Result<Vec<Option<Gid>>> {
+        with_db(conn, |db| {
+            db.atomically(|db| {
+                state(db)?.current()?;
+                if self.registry.index(collection).is_none() {
+                    return Ok(vec![None; local_ids.len()]);
+                }
+                let ev = self.evaluator();
+                let facts = Facts { db };
+                let mut session = ev.session(&facts);
+                let mut out = Vec::with_capacity(local_ids.len());
+                for &id in local_ids {
+                    let gid = match mapping(db, collection, &tables::minted_key(id))? {
+                        Some(m) => Some(
+                            session
+                                .target(collection, m.gid)
+                                .map_or(m.gid, |t| t.canonical),
+                        ),
+                        None => None,
+                    };
+                    out.push(gid);
+                }
+                db.check()?;
+                Ok(out)
+            })
+        })
+        .await
+    }
+
     /// Everything this replica holds that decides what its rows show; see [`Inspection`].
     pub async fn inspect(&self, conn: &mut SqliteConnection) -> Result<Inspection> {
         with_db(conn, |db| db.atomically(|db| self.inspect_in(db))).await

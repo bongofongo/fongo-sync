@@ -701,6 +701,7 @@ pub async fn midway_answering(
     let kernel = read(conn, replica).await;
     let mut wrong = bookkeeping(registry, &merge, &kernel, &seen);
     wrong.extend(tables(conn, replica, &kernel).await);
+    wrong.extend(gids_differ(conn, replica).await);
     let pinned = pinned(&kernel);
     wrong.extend(rows_differ(
         &expected,
@@ -730,6 +731,38 @@ pub fn without(view: &mut View, fields: &BTreeSet<(String, Gid, String)>) {
             row.remove(field);
         }
     }
+}
+
+/// Where [`Replica::gids_of`] of every row of a minted collection, last first, an id no row
+/// holds and one id again, differs from [`Replica::gid_of`] of each.
+async fn gids_differ(conn: &mut SqliteConnection, replica: &Replica) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for c in replica.registry().collections() {
+        let Key::Minted { column } = &c.key else {
+            continue;
+        };
+        let mut ids: Vec<i64> = sqlx::query_scalar(&format!(
+            "SELECT {} FROM {} ORDER BY 1 DESC",
+            quoted(column),
+            quoted(&c.table)
+        ))
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        ids.push(ids.first().map_or(1, |top| top.wrapping_add(1)));
+        ids.push(ids[0]);
+        let batch = replica.gids_of(conn, &c.name, &ids).await.unwrap();
+        for (id, gid) in ids.iter().zip(batch) {
+            let one = replica.gid_of(conn, &c.name, *id).await.unwrap();
+            if gid != one {
+                wrong.push(format!(
+                    "{} row {id}: gids_of answers {gid:?}, gid_of {one:?}",
+                    c.name
+                ));
+            }
+        }
+    }
+    wrong
 }
 
 /// The groups and what waits, to read a failure by.
