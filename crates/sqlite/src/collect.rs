@@ -172,6 +172,8 @@ struct Item {
     mapped: Option<Mapped>,
     /// Why the row cannot be sent as it is written, where it cannot.
     unsendable: Option<Unsent>,
+    /// Another row the key is recorded for cannot be sent for it, the key not finding it.
+    beside: bool,
     waits: bool,
     /// The row still stands for this entity.
     keeps: Option<Gid>,
@@ -313,6 +315,7 @@ impl Replica {
                 found: false,
                 recorded: Some(f.seq),
                 unsendable: None,
+                beside: false,
                 waits: false,
                 keeps: None,
                 old: None,
@@ -370,6 +373,13 @@ impl Replica {
                     why,
                 });
                 item.waits = true;
+            } else if item.beside {
+                cx.beside.push(Unsendable {
+                    collection: self.collection(item.idx).name.clone(),
+                    key: item.key.clone(),
+                    key_bytes: item.key.clone().into_bytes(),
+                    why: Unsent::InexactKey,
+                });
             }
             if item.waits {
                 continue;
@@ -700,6 +710,18 @@ impl Replica {
                 &at,
             )?;
         }
+        // The row held beside a row collected stays marked, for each collect to report it.
+        for item in items.iter().filter(|i| i.beside && !i.waits) {
+            db.exec(
+                "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
+                &[
+                    Value::Text(self.collection(item.idx).name.clone()),
+                    Value::Text(item.key.clone()),
+                    Value::Int(item.at),
+                    Value::Int(item.seq),
+                ],
+            )?;
+        }
         for item in items.iter().filter(|i| i.waits && i.found) {
             db.exec(
                 "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
@@ -958,17 +980,23 @@ impl Replica {
         if row.is_some() && tables::overread(db, c, &key)? {
             row = None;
         }
-        let unsendable = if db.altered() != altered {
-            Some(Unsent::NotUtf8)
+        let (unsendable, beside) = if db.altered() != altered {
+            (Some(Unsent::NotUtf8), false)
         } else if tables::inexact(db, c, &key)? {
-            Some(Unsent::InexactKey)
+            // A row the key finds is the key's own, sent as any row unless the key is endless.
+            if row.is_some() && !tables::endless(db, &key)? {
+                (None, true)
+            } else {
+                (Some(Unsent::InexactKey), false)
+            }
         } else {
-            None
+            (None, false)
         };
         Ok(Item {
             idx,
             row,
             unsendable,
+            beside,
             mapped: mapping(db, &c.name, &key)?,
             key,
             at,

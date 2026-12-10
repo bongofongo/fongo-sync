@@ -309,7 +309,7 @@ async fn a_key_the_key_recorded_does_not_find_holds_its_row_however_it_came() {
             cases.push((
                 "INSERT INTO tags VALUES (0.333333333333333, 2, 'exact'), (1.0 / 3, 3, 'inexact')"
                     .into(),
-                &["text a 1 x"],
+                &["real 0.333333333333333 2 exact", "text a 1 x"],
                 vec![
                     "real 0.333333333333333 2 exact".into(),
                     "text a 1 x".into(),
@@ -491,7 +491,6 @@ async fn a_key_that_reads_as_a_held_key_reads_is_not_taken_for_it() {
 /// A row whose key is the key recorded for a held row, and which that key finds, is not held
 /// with it: a change from elsewhere removes, moves or edits it as any row.
 #[tokio::test]
-#[ignore = "a row the key of a held row finds is held with it"]
 async fn a_change_from_elsewhere_to_a_row_the_key_of_a_held_row_finds_is_applied() {
     let cases: [(&str, &[&str], &[&str]); 3] = [
         ("DELETE FROM tags WHERE n = 2", &[], &["text m 3 held"]),
@@ -537,7 +536,6 @@ async fn a_change_from_elsewhere_to_a_row_the_key_of_a_held_row_finds_is_applied
 
 /// A key of a real and text that reads as infinity, `Inf`, is sent: the text is no real.
 #[tokio::test]
-#[ignore = "text that reads as infinity in a key with a real holds its row"]
 async fn a_key_of_a_real_and_text_reading_as_infinity_is_sent() {
     let schema = &[
         "CREATE TABLE marks (at REAL NOT NULL, label TEXT NOT NULL, note TEXT,

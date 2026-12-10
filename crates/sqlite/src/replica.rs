@@ -857,6 +857,9 @@ pub(crate) struct Ctx<'d> {
     pub too_large: Vec<TooLarge>,
     /// Rows collecting held back whole because they cannot be sent as written.
     pub unsendable: Vec<Unsendable>,
+    /// Rows that cannot be sent for their key, held beside the row their key finds, which is
+    /// collected as any row is.
+    pub beside: Vec<Unsendable>,
     /// Rows collecting left waiting behind a row it held back whole, by collection and key.
     pub behind: Vec<(String, String)>,
 }
@@ -880,6 +883,7 @@ struct Saved {
     bases: usize,
     too_large: usize,
     unsendable: usize,
+    beside: usize,
     behind: usize,
 }
 
@@ -918,6 +922,7 @@ impl<'d> Ctx<'d> {
             files: None,
             too_large: Vec::new(),
             unsendable: Vec::new(),
+            beside: Vec::new(),
             behind: Vec::new(),
         })
     }
@@ -941,7 +946,7 @@ impl<'d> Ctx<'d> {
     /// the bytes of the key.
     pub(crate) fn unsendable(&self) -> Vec<Unsendable> {
         let mut out: Vec<Unsendable> = Vec::new();
-        for u in &self.unsendable {
+        for u in self.unsendable.iter().chain(&self.beside) {
             if !out
                 .iter()
                 .any(|o| o.collection == u.collection && o.key_bytes == u.key_bytes)
@@ -993,6 +998,7 @@ impl<'d> Ctx<'d> {
             bases: self.bases.len(),
             too_large: self.too_large.len(),
             unsendable: self.unsendable.len(),
+            beside: self.beside.len(),
             behind: self.behind.len(),
         }
     }
@@ -1006,6 +1012,7 @@ impl<'d> Ctx<'d> {
         self.bases.truncate(saved.bases);
         self.too_large.truncate(saved.too_large);
         self.unsendable.truncate(saved.unsendable);
+        self.beside.truncate(saved.beside);
         self.behind.truncate(saved.behind);
         self.watch = None;
     }

@@ -174,7 +174,12 @@ fn unfound(c: &Collection, key: &str) -> String {
         .collect();
     let endless: Vec<String> = fields
         .iter()
-        .map(|f| format!("{} IN (9e999, -9e999)", quoted(f)))
+        .map(|f| {
+            format!(
+                "(typeof({0}) = 'real' AND {0} IN (9e999, -9e999))",
+                quoted(f)
+            )
+        })
         .collect();
     format!(
         "(({}) AND (NOT ({}) OR {}))",
@@ -206,6 +211,15 @@ pub(crate) fn overread(db: &Db, c: &Collection, key: &str) -> Result<bool> {
             key_json(c, "")
         ),
         &[key_param(c, key)?],
+    )?;
+    Ok(!found.is_empty())
+}
+
+/// Whether `key` holds a real that is not finite.
+pub(crate) fn endless(db: &Db, key: &str) -> Result<bool> {
+    let found = db.query(
+        "SELECT 1 FROM json_each(?1) WHERE type = 'real' AND atom IN (9e999, -9e999) LIMIT 1",
+        &[Value::Text(key.into())],
     )?;
     Ok(!found.is_empty())
 }

@@ -127,7 +127,10 @@ infinity, which no device receiving it could record. Such a row is not sent alte
 collect holds it back whole and reports it (`Collected::unsendable`, `Applied::unsendable`, and
 `SyncReport::applied.unsendable` from the client, each with the bytes of the key recorded, as
 two keys that are not UTF-8 may read alike), as it holds a row too large to send, and sends and
-receives everything else. The row stays marked and is sent by the first collect after the
+receives everything else. A row that the key recorded for a held row also finds, as the key 15
+digits record for 1/3 finds 0.333333333333333, is not held with it: it is sent, and takes changes
+from elsewhere, as any row. A real is compared with infinity only where a key holds a real, so
+text such as `Inf` beside a real in a key is sent. The row stays marked and is sent by the first collect after the
 application has rewritten the value; one the application removes is forgotten. Rows an install
 or a resume finds, and rows over which a registry newly declares a field, are held the same
 way. A row whose key moved to one that cannot be sent is removed at the old key, as any row
