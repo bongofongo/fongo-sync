@@ -952,6 +952,72 @@ async fn a_held_row_passed_over_in_steps_and_merged_once_mended_is_sent_as_writt
     panic!("the merge kept the same row every time: {kept:?}");
 }
 
+/// A row held for one field the application wrote, while a change from elsewhere to another
+/// field arrives, sends once mended only the field the application wrote, whether the collect
+/// that held it went whole or in steps of one.
+#[tokio::test]
+async fn a_held_write_once_mended_sends_only_what_the_application_wrote() {
+    let schema = ["CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, n TEXT)"];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("t", "t", "id")
+                .field("a")
+                .field("b")
+                .field("n")
+                .identity(&["n"]),
+        ])
+        .unwrap()
+    };
+    for steps in [false, true] {
+        let mut peers = vec![
+            Peer::new(&schema, registry()).await,
+            Peer::new(&schema, registry()).await,
+        ];
+        let mut hub = Vec::new();
+        peers[1]
+            .run("INSERT INTO t (a, b, n) VALUES ('a0', 'b0', 'x')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[0].run("UPDATE t SET a = CAST(x'ff41' AS TEXT)").await;
+        assert!(peers[0].push(&mut hub).await.is_empty());
+        later();
+        peers[1].run("UPDATE t SET b = 'b1'").await;
+        peers[1].push(&mut hub).await;
+        peers[0].pull(&hub).await;
+        for n in 0..3 {
+            peers[0]
+                .run(&format!(
+                    "INSERT INTO t (a, b, n) VALUES ('o', 'o', 'o{n}')"
+                ))
+                .await;
+        }
+        if steps {
+            peers[0].push_in_steps(&mut hub, 1).await;
+        } else {
+            peers[0].push(&mut hub).await;
+        }
+        later();
+        peers[0]
+            .run("UPDATE t SET a = 'mended' WHERE n = 'x'")
+            .await;
+        later();
+        let sent = peers[0].push(&mut hub).await;
+        let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, ["a"], "in steps {steps}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(
+                &mut peers,
+                "SELECT a || ' ' || b || ' ' || n FROM t ORDER BY n"
+            )
+            .await,
+            ["o o o0", "o o o1", "o o o2", "mended b1 x"],
+            "in steps {steps}"
+        );
+    }
+}
+
 /// A registry that declares a field over a column already holding text that is not UTF-8 holds
 /// the row, and sends what the column holds once it is rewritten.
 #[tokio::test]
