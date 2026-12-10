@@ -702,6 +702,128 @@ async fn a_one_field_key_reads_every_holder_of_its_value_in_the_same_statements(
     }
 }
 
+/// Books, and marks owned by a book: minted with an identity led by their book, or natural,
+/// keyed by their book and a hash of their text.
+fn marks_registry(natural: bool) -> Registry {
+    let marks = if natural {
+        Collection::natural("marks", "marks", &["book_id", "hash"])
+    } else {
+        Collection::minted("marks", "marks", "id").identity(&["book_id", "hash"])
+    };
+    Registry::new(vec![
+        Collection::minted("books", "books", "id").field("title"),
+        marks
+            .owner("book_id", "books")
+            .field("hash")
+            .field("text")
+            .field("page"),
+    ])
+    .unwrap()
+}
+
+async fn marks_database(replica: &Replica, natural: bool, books: u32) -> SqliteConnection {
+    let mut conn = SqliteConnectOptions::from_str("sqlite::memory:")
+        .unwrap()
+        .foreign_keys(true)
+        .connect()
+        .await
+        .unwrap();
+    let key = if natural {
+        "PRIMARY KEY (book_id, hash)"
+    } else {
+        "id INTEGER PRIMARY KEY, UNIQUE (book_id, hash)"
+    };
+    run(
+        &mut conn,
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
+    )
+    .await;
+    run(
+        &mut conn,
+        &format!(
+            "CREATE TABLE marks (
+                book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                hash TEXT NOT NULL, text TEXT, page INTEGER, {key})"
+        ),
+    )
+    .await;
+    if books > 0 {
+        run(
+            &mut conn,
+            &format!(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {books})
+                 INSERT INTO books (id, title) SELECT x, 'Middlemarch, part ' || x FROM n"
+            ),
+        )
+        .await;
+    }
+    replica.install(&mut conn).await.unwrap();
+    conn
+}
+
+/// Collecting in steps `n` marks inserted at once into a library already holding `n`, all of one
+/// book or each of a book of its own, then applying them elsewhere in parts, as a sync does.
+async fn marks_costs(n: u32, natural: bool, spread: bool) -> [Cost; 2] {
+    let replica = Replica::new(marks_registry(natural));
+    let books = if spread { 2 * n } else { 1 };
+    let mut a = marks_database(&replica, natural, books).await;
+    let mut b = marks_database(&replica, natural, 0).await;
+    let (sa, wa) = (Statements::watch(&mut a).await, count_work(&mut a).await);
+    let (sb, wb) = (Statements::watch(&mut b).await, count_work(&mut b).await);
+    let mut costs = Vec::new();
+    for round in 0..2 {
+        let book = if spread { "x" } else { "1" };
+        run(
+            &mut a,
+            &format!(
+                "WITH RECURSIVE n(x) AS (SELECT {} UNION ALL SELECT x + 1 FROM n WHERE x < {})
+                 INSERT INTO marks (book_id, hash, text, page)
+                 SELECT {book}, 'hash ' || x, 'passage ' || x, x FROM n",
+                round * n + 1,
+                (round + 1) * n
+            ),
+        )
+        .await;
+        sa.reset();
+        wa.swap(0, Ordering::Relaxed);
+        while replica.collect_step(&mut a, 100).await.unwrap().more {}
+        let collected = Cost::of(&sa, &wa);
+        let changes = drain(&replica, &mut a).await;
+        sb.reset();
+        wb.swap(0, Ordering::Relaxed);
+        for part in changes.chunks(400) {
+            replica.apply(&mut b, part).await.unwrap();
+        }
+        costs = vec![collected, Cost::of(&sb, &wb)];
+    }
+    costs.try_into().map_err(|_| ()).unwrap()
+}
+
+/// Rows owned by one row, or each by a row of its own, cost in proportion to their number to
+/// collect in steps and to apply in parts, whether an identity led by the owner or a natural key
+/// beginning with it makes them its own: no row's collect or apply reads its siblings.
+#[tokio::test]
+async fn owned_rows_cost_in_proportion_to_their_number_under_one_owner_or_many() {
+    for natural in [false, true] {
+        for spread in [false, true] {
+            let small = marks_costs(200, natural, spread).await;
+            let large = marks_costs(800, natural, spread).await;
+            for ((what, s), l) in ["collect in steps", "apply in parts"]
+                .iter()
+                .zip(&small)
+                .zip(&large)
+            {
+                near_linear(
+                    &format!("{what}, natural {natural}, one owner {}", !spread),
+                    4,
+                    s,
+                    l,
+                );
+            }
+        }
+    }
+}
+
 /// `chapters_costs` at three sizes, printed: `make bench`.
 #[tokio::test]
 #[ignore = "a benchmark: make bench"]
