@@ -124,7 +124,9 @@ fn read_through(db: &Db) -> Result<()> {
 /// of the text into the image, so the gid decides before the image does. A record standing for
 /// neither stays, its row gone, to be sent as removed: another row its text may stand for may be
 /// one whose own record has not moved yet. Where its text names a row exactly, it first moves to
-/// a text naming none ([`vacant`]): removing it at its text would remove that row.
+/// a text naming none ([`vacant`]): removing it at its text would remove that row. A record whose
+/// text is marked as a row's removal goes by its gid alone: that build may have recorded one row's
+/// gid over another's image, and the removal be its own row's.
 fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     let held = db.query(
         &format!(
@@ -164,7 +166,7 @@ fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
             .find(|v| Gid::derive(&c.name, v) == gid)
         {
             Some(v) => key_text::write(v),
-            None if exists(db, c, &values)? => Some(own),
+            None if !removed_at(db, c, &text)? && exists(db, c, &values)? => Some(own),
             None if exists(db, c, &parts)? => vacant(db, c, &values, &row[2])?,
             None => None,
         };
@@ -592,6 +594,20 @@ fn vacant(db: &Db, c: &Collection, values: &[Value], gid: &Value) -> Result<Opti
         *r = r.next_up();
     }
     Ok(None)
+}
+
+/// Whether the mark at `key` records a row's removal there.
+fn removed_at(db: &Db, c: &Collection, key: &str) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM fongo_dirty WHERE collection = ?1 AND key = ?2 AND gone = ?3",
+            &[
+                Value::Text(c.name.clone()),
+                Value::Text(key.into()),
+                Value::Int(REMOVED),
+            ],
+        )?
+        .is_empty())
 }
 
 fn recorded(db: &Db, c: &Collection, key: &str) -> Result<bool> {

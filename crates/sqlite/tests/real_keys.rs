@@ -891,13 +891,11 @@ async fn a_removal_marked_where_a_record_holds_another_rows_image(seed: u64, hel
 }
 
 #[tokio::test]
-#[ignore = "the record moves to the row its image names, and the removal marked at its text is dropped"]
 async fn a_removal_marked_where_a_record_holds_another_rows_image_is_sent() {
     a_removal_marked_where_a_record_holds_another_rows_image(32, false).await;
 }
 
 #[tokio::test]
-#[ignore = "the record moves to the row its image names, and the removal marked at its text is dropped"]
 async fn a_removal_marked_where_a_held_record_holds_another_rows_image_is_sent() {
     a_removal_marked_where_a_record_holds_another_rows_image(33, true).await;
 }
