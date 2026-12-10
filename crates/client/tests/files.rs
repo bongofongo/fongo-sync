@@ -33,7 +33,7 @@ use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileStatus, Method, Request, Response, SyncReport, Transport,
     TransportError, add_device, create_library_with, download, fetch, join_library_with, may_drop,
-    note_files, sync, upload,
+    note_files, remove_device, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -418,6 +418,8 @@ struct Tally {
     evicted: usize,
     /// Download runs stalled past their lease while another took over.
     stalled: usize,
+    /// Devices removed.
+    removed: usize,
 }
 
 /// A queue row's hash, size, tries, when it is due and refusal.
@@ -444,6 +446,11 @@ struct World {
     wall: Arc<Mutex<Wall>>,
     /// Where the streams of random bytes of the world's connections are drawn from.
     streams: u64,
+    /// Devices removed, which take no more steps and whose state protects nothing.
+    removed: Vec<Device>,
+    /// Contents only a removed device held, not complete on the server and still queued there to
+    /// upload when it was removed: they went with it.
+    held_by_removed: BTreeSet<ContentHash>,
     tally: Tally,
 }
 
@@ -505,6 +512,8 @@ impl World {
             bare_after_eviction: BTreeSet::new(),
             wall,
             streams,
+            removed: Vec::new(),
+            held_by_removed: BTreeSet::new(),
             tally: Tally::default(),
         }
     }
@@ -522,6 +531,41 @@ impl World {
         conn
     }
 
+    /// Removes device `d`, from another device, as a user does with a lost one: whatever it had
+    /// not sent or uploaded is gone, and the server no longer waits for it to delete files. A
+    /// content goes with it only where no device left holds it, the server lacks it whole and the
+    /// removed device had not yet uploaded it.
+    async fn remove(&mut self, rng: &mut Rng, d: usize) {
+        let others: Vec<usize> = (0..self.devices.len()).filter(|&e| e != d).collect();
+        let e = others[rng.below(others.len() as u64) as usize];
+        let server = self.server.clone();
+        let device = self.devices[d].credentials.device_id();
+        let removal = remove_device(&*server, &self.devices[e].credentials, device, || {
+            server.time()
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(removal, fongo_sync_client::Removal::Removed(_)),
+            "{removal:?}"
+        );
+        let mut gone = self.devices.remove(d);
+        let queued = gone.queued_uploads().await;
+        let files = self.server.files(self.keys.id);
+        let key = self.keys.file_name_key();
+        for k in queued {
+            let file = content(k);
+            if gone.store.holds(&file)
+                && !self.devices.iter().any(|e| e.store.holds(&file))
+                && !files.is_complete(&key.blob_id(&file.hash))
+            {
+                self.held_by_removed.insert(file.hash);
+            }
+        }
+        self.removed.push(gone);
+        self.tally.removed += 1;
+    }
+
     /// Runs an upload or a download on device `d`, with a fault at a random request or none,
     /// after putting into its store, sometimes, the bytes it wrote references to too early.
     async fn transfer(&mut self, rng: &mut Rng, d: usize, faults: bool, up: bool) {
@@ -533,6 +577,11 @@ impl World {
                 self.held_once.insert(content(k).hash);
             }
         }
+        let before = if up {
+            device.queued_uploads().await
+        } else {
+            BTreeSet::new()
+        };
         let fault = if faults { rng.below(6) } else { 5 };
         let at = 1 + rng.below(8) as usize;
         match fault {
@@ -658,6 +707,22 @@ impl World {
             .await
             .unwrap();
         device.check_accepts(d).await;
+        self.uploads_reached(d, &before).await;
+    }
+
+    /// Checks that every upload device `d` queued at `before` and queues no more is complete on
+    /// the server: the device lets a row go only once the server holds its file whole, and nothing
+    /// is deleted while a run goes on.
+    async fn uploads_reached(&mut self, d: usize, before: &BTreeSet<u64>) {
+        let after = self.devices[d].queued_uploads().await;
+        let files = self.server.files(self.keys.id);
+        let key = self.keys.file_name_key();
+        for k in before.difference(&after) {
+            assert!(
+                files.is_complete(&key.blob_id(&content(*k).hash)),
+                "device {d} let go of the upload of content {k}, which the server lacks"
+            );
+        }
     }
 
     /// Asks device `d` for content `k` with `fetch`, with a fault at a random request or none.
@@ -996,7 +1061,7 @@ impl World {
     async fn step(&mut self, rng: &mut Rng, faults: bool) {
         self.tally.steps += 1;
         let d = rng.below(self.devices.len() as u64) as usize;
-        match rng.below(112) {
+        match rng.below(113) {
             0..25 => self.write(rng, d).await,
             25..55 => {
                 self.sync(rng, d, faults).await;
@@ -1125,6 +1190,7 @@ impl World {
                 .await
                 .unwrap();
             }
+            112 if self.devices.len() > 1 && rng.one_in(3) => self.remove(rng, d).await,
             _ => {}
         }
     }
@@ -1133,16 +1199,19 @@ impl World {
     /// in an automatic field and the server holds complete is held by that device; no on-demand
     /// content is queued unasked; every content a device asked for, names and the server holds
     /// complete is held once asked again; no upload row is left for a file its device holds and
-    /// the server holds complete; and every content a device names that some device once held is
-    /// held by some device or complete on the server, unless it was deleted within a limit of the
-    /// protocol or a device wrote a reference to it without its bytes after some device let go of
-    /// it.
+    /// the server holds complete, and every file a device holds and queues to upload with no
+    /// refusal is complete on the server; and every content a device names that some device once
+    /// held is held by some device or complete on the server, unless it was deleted within a limit
+    /// of the protocol, a device wrote a reference to it without its bytes after some device let go
+    /// of it, or it went with a removed device before it was uploaded. Every upload a device lets
+    /// go of along the way is complete on the server.
     async fn available(&mut self) {
         for _ in 0..3 {
             for d in 0..self.devices.len() {
                 let server = self.server.clone();
-                let device = &mut self.devices[d];
                 let clock = || server.time();
+                let before = self.devices[d].queued_uploads().await;
+                let device = &mut self.devices[d];
                 upload(
                     &mut device.conn,
                     &device.replica,
@@ -1154,6 +1223,8 @@ impl World {
                 )
                 .await
                 .unwrap();
+                self.uploads_reached(d, &before).await;
+                let device = &mut self.devices[d];
                 download(
                     &mut device.conn,
                     &device.replica,
@@ -1211,6 +1282,21 @@ impl World {
                     .unwrap();
                     assert_eq!(rows, 0, "device {d} still queues content {k} to upload");
                 }
+                if device.store.holds(&file) && !complete {
+                    let unrefused: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM fongo_client_uploads
+                          WHERE hash = ? AND refusal IS NULL",
+                    )
+                    .bind(&file.hash.0[..])
+                    .fetch_one(&mut device.conn)
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        unrefused, 0,
+                        "device {d} holds content {k} and queues it to upload with no refusal, \
+                         but the server lacks it"
+                    );
+                }
             }
         }
         for k in named {
@@ -1222,7 +1308,8 @@ impl World {
                     || held
                     || self.lost.contains(&file.hash)
                     || !self.held_once.contains(&file.hash)
-                    || self.bare_after_eviction.contains(&file.hash),
+                    || self.bare_after_eviction.contains(&file.hash)
+                    || self.held_by_removed.contains(&file.hash),
                 "content {k} is named and held nowhere"
             );
         }
@@ -1411,7 +1498,9 @@ impl World {
 
 /// `FONGO_FILES_CASES` seeds from `FONGO_FILES_SEED` (8 from 1 by default), each of
 /// `FONGO_FILES_STEPS` random steps (300 by default) and a quiet end. The databases read their
-/// clock and random bytes from the seed, so a case runs alike each time.
+/// clock and random bytes from the seed, so a case runs alike each time. A device may be removed
+/// by another along the way; it takes no more steps and what it holds protects nothing, and the
+/// quiet end then deletes what only it held back.
 #[tokio::test]
 async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_names_is() {
     let first = env("FONGO_FILES_SEED", 1);
@@ -1422,6 +1511,7 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         let mut world = World::new(seed).await;
         world.server.with(|s| {
             s.caps.blobs = true;
+            s.caps.device_removal = true;
             s.caps.max_query_ids = Some(1 + (seed % 3) as u32);
             s.caps.blob_wait_days = Some(1 + (seed % 2) as u32);
             s.caps.max_page_batches = Some(1 + (seed % 4) as u32);
@@ -1453,6 +1543,7 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         total.fetched += tally.fetched;
         total.evicted += tally.evicted;
         total.stalled += tally.stalled;
+        total.removed += tally.removed;
     }
     println!("all: {total:?}");
     assert!(total.deleted > 0, "the schedules deleted nothing");
@@ -1460,6 +1551,7 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         total.away > 0,
         "no store answered that it could not serve a file now"
     );
+    assert!(total.removed > 0, "the schedules removed no device");
 }
 
 impl Device {
@@ -1486,6 +1578,26 @@ impl Device {
             );
         }
         assert_eq!(self.store.with(|s| s.shared_writes), 0);
+    }
+
+    /// The contents this device queues to upload, none before its first sync made the queue.
+    async fn queued_uploads(&mut self) -> BTreeSet<u64> {
+        let made: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_uploads'",
+        )
+        .fetch_optional(&mut self.conn)
+        .await
+        .unwrap();
+        if made.is_none() {
+            return BTreeSet::new();
+        }
+        let hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT hash FROM fongo_client_uploads")
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        (0..8)
+            .filter(|&k| hashes.iter().any(|h| h[..] == content(k).hash.0[..]))
+            .collect()
     }
 
     async fn run(&mut self, sql: &str, value: Option<FileRef>) {
