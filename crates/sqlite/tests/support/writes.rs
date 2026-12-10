@@ -77,9 +77,22 @@ async fn now(conn: &mut SqliteConnection, replica: &Replica) -> Rows {
     let mut out = Rows::new();
     for c in replica.registry().collections() {
         let keys: Vec<String> = key_columns(c).iter().map(|k| quoted(k)).collect();
-        let mut columns = vec![format!("json_array({})", keys.join(", "))];
+        let key = format!("json_array({})", keys.join(", "));
+        let found: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{k} IS json_extract({key}, '$[{i}]')"))
+            .collect();
+        let mut columns = vec![key.clone()];
         columns.extend(c.fields.iter().map(|f| quoted(&f.name)));
-        let sql = format!("SELECT {} FROM {}", columns.join(", "), quoted(&c.table));
+        // A row its key does not find is no row of that key: it is held, and another row may
+        // be the key's.
+        let sql = format!(
+            "SELECT {} FROM {} WHERE {}",
+            columns.join(", "),
+            quoted(&c.table),
+            found.join(" AND ")
+        );
         for row in rows(conn, &sql, &[]).await {
             out.insert(
                 (c.name.clone(), text(&row[0])),
@@ -132,6 +145,13 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
             format!("json_array({})", parts.join(", "))
         };
         let (new, old) = (key("NEW"), key("OLD"));
+        // A row its key does not find is no row of that key, as `now` reads rows.
+        let found: Vec<String> = key_columns(c)
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("NEW.{} IS json_extract({new}, '$[{i}]')", quoted(k)))
+            .collect();
+        let found = found.join(" AND ");
         let made = format!("INSERT INTO witness_made VALUES ('{}', {new});", c.name);
         let set: String = c
             .fields
@@ -152,18 +172,20 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
         };
         for sql in [
             format!(
-                "CREATE TRIGGER IF NOT EXISTS witness_{}_as AFTER UPDATE ON {} BEGIN {set} END",
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_as AFTER UPDATE ON {} WHEN {found}
+                 BEGIN {set} END",
                 c.name,
                 quoted(&c.table)
             ),
             format!(
-                "CREATE TRIGGER IF NOT EXISTS witness_{}_ai AFTER INSERT ON {} BEGIN {made} END",
-                c.name,
-                quoted(&c.table)
-            ),
-            format!(
-                "CREATE TRIGGER IF NOT EXISTS witness_{}_au AFTER UPDATE ON {} WHEN {old} <> {new}
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_ai AFTER INSERT ON {} WHEN {found}
                  BEGIN {made} END",
+                c.name,
+                quoted(&c.table)
+            ),
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_au AFTER UPDATE ON {}
+                 WHEN {old} <> {new} AND {found} BEGIN {made} END",
                 c.name,
                 quoted(&c.table)
             ),
