@@ -165,9 +165,10 @@ or its clock, which a write sent or taken later than any before moves, or its la
 an install reads every record and found row keyed by a real, and every row, of a collection
 whose key may hold a real: one with a key column not of text affinity in a table that is not
 strict, or declared `REAL` or `ANY` in a strict one. Another install, and each of its steps,
-reads only the marks made since the last. What such a build sent meanwhile stays sent: an edit
-it made to a row and sent as another row's, which the install then sets back, is lost, and the
-row it was made on is collected as an install dates the rows it adopts. A process of such
+reads only the marks made since the last. What such a build did meanwhile stands. An edit it
+made to a row and sent as another row's, which the install then sets back, is lost, and the row
+it was made on is collected as an install dates the rows it adopts; an edit whose mark it took
+for another row's, sending nothing, is lost too, though the row keeps it here. A process of such
 a build open since before the install moves none of the three where it collects and sends
 nothing: the new rows and removals behind the marks it so took go unsent until a build moves the
 database again.
