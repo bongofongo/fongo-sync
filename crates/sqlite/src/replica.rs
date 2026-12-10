@@ -820,6 +820,10 @@ pub(crate) struct Ctx<'d> {
     pub too_large: Vec<TooLarge>,
     /// Rows collecting left waiting behind one of `too_large`, by collection and key.
     pub behind: Vec<(String, String)>,
+    /// Writes an install recorded for rows it adopts fields or sets of, to be merged with what
+    /// its collect finds, so that each goes to a member live once that collect's deletions and
+    /// moves are taken.
+    pub recorded: Vec<Change>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -841,6 +845,7 @@ struct Saved {
     bases: usize,
     too_large: usize,
     behind: usize,
+    recorded: Vec<Change>,
 }
 
 pub(crate) struct Base {
@@ -878,6 +883,7 @@ impl<'d> Ctx<'d> {
             files: None,
             too_large: Vec::new(),
             behind: Vec::new(),
+            recorded: Vec::new(),
         })
     }
 
@@ -925,6 +931,7 @@ impl<'d> Ctx<'d> {
             bases: self.bases.len(),
             too_large: self.too_large.len(),
             behind: self.behind.len(),
+            recorded: self.recorded.clone(),
         }
     }
 
@@ -937,6 +944,7 @@ impl<'d> Ctx<'d> {
         self.bases.truncate(saved.bases);
         self.too_large.truncate(saved.too_large);
         self.behind.truncate(saved.behind);
+        self.recorded = saved.recorded;
         self.watch = None;
     }
 
@@ -1773,7 +1781,7 @@ impl Replica {
                 }
             }
         }
-        set.extend(self.merge(&mut cx, &adopted, true)?);
+        cx.recorded = adopted;
         let mut foreign = Vec::new();
         for c in self.registry.collections() {
             let at = [Value::Text(c.name.clone())];
@@ -1813,6 +1821,11 @@ impl Replica {
         }
         self.record_found(db, &to_record)?;
         let more = self.step(&mut cx, &[], set, take)?;
+        // A step that adopted found rows collected nothing, so nothing took the recorded writes.
+        if !cx.recorded.is_empty() {
+            let set = self.merge_recorded(&mut cx)?;
+            self.settle(&mut cx, set)?;
+        }
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         Ok(Collected {

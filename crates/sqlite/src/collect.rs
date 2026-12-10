@@ -242,7 +242,7 @@ impl Replica {
                 ],
             )?,
         };
-        if marked.is_empty() && records.is_empty() {
+        if marked.is_empty() && records.is_empty() && cx.recorded.is_empty() {
             return Ok(Edits::Recorded(BTreeSet::new(), 0));
         }
         let mut names = Names {
@@ -489,6 +489,11 @@ impl Replica {
         // The writes each went to the member of a group of several chosen before this step.
         let mut written: Vec<(std::ops::Range<usize>, String, Gid)> = Vec::new();
         let bases = cx.bases.len();
+        let earlier = records.is_empty() && !cx.recorded.is_empty();
+        if earlier {
+            written.extend(grouped(&mut session, &cx.recorded, changes.len()));
+            changes.extend(cx.recorded.iter().cloned());
+        }
         for i in order {
             if items[i].waits {
                 continue;
@@ -597,8 +602,15 @@ impl Replica {
         }
         db.check()?;
         drop(session);
-        let decided =
-            self.write_to_the_living(cx, &facts, &mut changes, written, bases, through.is_some());
+        let decided = self.write_to_the_living(
+            cx,
+            &facts,
+            &mut changes,
+            written,
+            bases,
+            through.is_some(),
+            earlier,
+        );
         if let Some(place) = through {
             let watch = Watch {
                 entities: decided,
@@ -711,6 +723,9 @@ impl Replica {
             Ok(set) => set,
             Err(past) => return Ok(Edits::Beyond(past)),
         };
+        if earlier {
+            cx.recorded.clear();
+        }
         set.extend(touched);
         self.remember_bases(cx)?;
         Ok(Edits::Recorded(set, collected))
@@ -830,12 +845,29 @@ impl Replica {
         Ok(())
     }
 
+    /// Merges the writes an install recorded for rows it adopted fields or sets of that no
+    /// collect took, each moved to a member live as the facts stand now.
+    pub(crate) fn merge_recorded(&self, cx: &mut Ctx) -> Result<BTreeSet<(String, Gid)>> {
+        let mut changes = std::mem::take(&mut cx.recorded);
+        if changes.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let facts = Facts { db: cx.db };
+        let ev = self.evaluator();
+        let written = grouped(&mut ev.session(&facts), &changes, 0);
+        let bases = cx.bases.len();
+        self.write_to_the_living(cx, &facts, &mut changes, written, bases, false, true);
+        self.merge(cx, &changes, true)
+    }
+
     /// Moves each write of `written` that went to a member this step's own changes leave dead to
     /// the smallest member they leave live, so that the group shows it: a deletion or a move the
     /// step records, before or after the write, can kill the member chosen as things stood before
-    /// it. A write to an owner field goes to every member and stays. In a bounded step, returns
-    /// the entities whose facts decided where the writes went: a row past the step standing for
-    /// one may leave the member a write went to dead once it is collected.
+    /// it, and with `earlier`, so can anything merged since some of the writes chose theirs. A
+    /// write to an owner field goes to every member and stays. In a bounded step, returns the
+    /// entities whose facts decided where the writes went: a row past the step standing for one
+    /// may leave the member a write went to dead once it is collected.
+    #[allow(clippy::too_many_arguments)]
     fn write_to_the_living(
         &self,
         cx: &mut Ctx,
@@ -844,6 +876,7 @@ impl Replica {
         written: Vec<(std::ops::Range<usize>, String, Gid)>,
         bases: usize,
         bounded: bool,
+        earlier: bool,
     ) -> BTreeSet<(String, Gid)> {
         let owner = |collection: &str, field: &str| {
             self.schema.collection(collection).is_some_and(|c| {
@@ -855,7 +888,7 @@ impl Replica {
         let kills = |ch: &Change| {
             ch.field == DELETED && ch.value == Value::Int(1) || owner(&ch.collection, &ch.field)
         };
-        if written.is_empty() || !bounded && !changes.iter().any(kills) {
+        if written.is_empty() || !bounded && !earlier && !changes.iter().any(kills) {
             return BTreeSet::new();
         }
         let ev = self.evaluator();
@@ -1150,4 +1183,23 @@ impl Replica {
         let _ = key_fields(c);
         Ok(out)
     }
+}
+
+/// The writes of `recorded`, placed from `at` among a step's changes, each to a member of a group
+/// of several as the facts `session` reads stand.
+fn grouped<S: fongo_sync_core::source::Source>(
+    session: &mut fongo_sync_core::eval::Session<'_, S>,
+    recorded: &[Change],
+    at: usize,
+) -> Vec<(std::ops::Range<usize>, String, Gid)> {
+    recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            session
+                .target(&c.collection, c.gid)
+                .is_ok_and(|t| t.members.len() > 1)
+        })
+        .map(|(i, c)| (at + i..at + i + 1, c.collection.clone(), c.gid))
+        .collect()
 }

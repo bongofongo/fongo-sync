@@ -543,13 +543,11 @@ async fn upgraded_as_its_member_dies(set: bool) {
 }
 
 #[tokio::test]
-#[ignore = "the subtitle goes to the smaller book's gid, whose shelf the install's collect deletes"]
 async fn a_field_adopted_as_the_install_collects_the_deletion_of_its_books_shelf_is_shown() {
     upgraded_as_its_member_dies(false).await;
 }
 
 #[tokio::test]
-#[ignore = "the set goes to the smaller book's gid, whose shelf the install's collect deletes"]
 async fn a_set_completed_as_the_install_collects_the_deletion_of_its_books_shelf_is_shown() {
     upgraded_as_its_member_dies(true).await;
 }
