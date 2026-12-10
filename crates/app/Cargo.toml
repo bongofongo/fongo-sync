@@ -1,0 +1,14 @@
+[package]
+name = "fongo-sync-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+fongo-sync-client = { path = "../client" }
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time", "test-util"] }
