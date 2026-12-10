@@ -80,9 +80,10 @@ pub enum Error {
     /// 3.54.1's: the key the capture triggers write for such a row would not name it, or name
     /// another. An install refuses a registry that keys a collection by a column of `REAL`
     /// affinity, and every call refuses where it meets a real in a natural key, before changing
-    /// anything. A SQLite that writes reals as 3.54.1 does opens the database as it was left.
+    /// anything. A SQLite that writes reals as 3.54.1 does, as releases from 3.53.2 do, opens the
+    /// database as it was left.
     #[error(
-        "`{collection}` is keyed by reals, and SQLite {release}, linked here, writes a real as other text than the sync kernel keys a row by; link a SQLite that writes reals as SQLite 3.54.1 does"
+        "`{collection}` is keyed by reals, and SQLite {release}, linked here, writes a real as other text than the sync kernel keys a row by; link SQLite 3.53.2 or later"
     )]
     RealKeys { collection: String, release: String },
     /// [`crate::Replica::declare_same`] refused to make two rows one; nothing was written.

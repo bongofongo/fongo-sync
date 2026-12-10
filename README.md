@@ -134,7 +134,8 @@ triggers write a key with the SQLite linked, since they run in the application's
 a release that writes a real otherwise, as SQLite 3.46 does with fifteen digits, writes one
 text for every real within half a unit of the fifteenth digit, and one rounding without a wider
 float may write it a unit off: its marks would name another row, or none. So every device that syncs a natural key holding reals must link a SQLite that writes
-reals in JSON as SQLite 3.54.1 does. The kernel reads, once in a process, how the SQLite linked
+reals in JSON as SQLite 3.54.1 does, as releases from 3.53.2 do (3.53.1 and those before it
+write fifteen digits). The kernel reads, once in a process, how the SQLite linked
 writes a few hundred reals that tell the ways apart, and under one that writes them otherwise
 an install refuses a registry keying a collection by a column of `REAL` affinity (declared
 `REAL`, `FLOAT` or `DOUBLE`, say), and every call refuses where it meets a real in a natural key,

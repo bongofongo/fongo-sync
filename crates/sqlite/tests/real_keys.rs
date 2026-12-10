@@ -52,12 +52,20 @@ async fn kernel_objects(conn: &mut SqliteConnection) -> Vec<String> {
 
 fn refused_for(result: Result<impl std::fmt::Debug, Error>, collection: &str) {
     match result {
-        Err(Error::RealKeys {
-            collection: c,
-            release,
-        }) => {
+        Err(e @ Error::RealKeys { .. }) => {
+            let Error::RealKeys {
+                collection: c,
+                release,
+            } = &e
+            else {
+                unreachable!()
+            };
             assert_eq!(c, collection);
             assert!(release.starts_with("3."), "{release}");
+            assert!(
+                e.to_string().ends_with("link SQLite 3.53.2 or later"),
+                "{e}"
+            );
         }
         other => panic!("expected the refusal of reals in keys, got {other:?}"),
     }
