@@ -527,13 +527,11 @@ async fn retitled_before_its_member_dies(elsewhere: bool) {
 }
 
 #[tokio::test]
-#[ignore = "the title goes only to the replica's own book, whose death leaves the twin's shown"]
 async fn a_title_sent_before_its_book_dies_here_is_kept() {
     retitled_before_its_member_dies(false).await;
 }
 
 #[tokio::test]
-#[ignore = "the title goes only to the replica's own book, whose death leaves the twin's shown"]
 async fn a_title_written_as_another_replica_kills_its_book_is_kept() {
     retitled_before_its_member_dies(true).await;
 }

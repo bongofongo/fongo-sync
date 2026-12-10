@@ -856,13 +856,14 @@ impl Replica {
         self.merge(cx, &changes, true)
     }
 
-    /// Moves each write of `written` that went to a member this step's own changes leave dead to
-    /// the smallest member they leave live, so that the group shows it: a deletion or a move the
-    /// step records, before or after the write, can kill the member chosen as things stood before
-    /// it, and with `earlier`, so can anything merged since some of the writes chose theirs. A
-    /// write to an owner field goes to every member and stays. In a bounded step, returns the
-    /// entities whose facts decided where the writes went: a row past the step standing for one
-    /// may leave the member a write went to dead once it is collected.
+    /// Moves the writes of `written` that went to the members of a group, where this step's own
+    /// changes leave every one of those members dead, to the smallest member they leave live, so
+    /// that the group shows them: a deletion or a move the step records, before or after the
+    /// writes, can kill the members live as things stood before it, and with `earlier`, so can
+    /// anything merged since some of the writes chose theirs. A write to an owner field goes to
+    /// every member and stays. In a bounded step, returns the entities whose facts decided where
+    /// the writes went: a row past the step standing for one may leave the member a write went
+    /// to dead once it is collected.
     #[allow(clippy::too_many_arguments)]
     fn write_to_the_living(
         &self,
@@ -898,7 +899,11 @@ impl Replica {
             let Some(&live) = t.live.first() else {
                 continue;
             };
-            if t.live.contains(&writer) {
+            let went = changes[range.clone()]
+                .iter()
+                .filter(|ch| ch.field != DELETED && !owner(&ch.collection, &ch.field))
+                .any(|ch| t.live.contains(&ch.gid));
+            if went || t.live.contains(&writer) {
                 continue;
             }
             for k in range {

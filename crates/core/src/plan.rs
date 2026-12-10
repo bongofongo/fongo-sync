@@ -160,12 +160,13 @@ pub struct NewEntity {
 ///   (an entity created again under the same natural key), every declared field the edits do not
 ///   set is written NULL too, so that old values do not come back; a `Max` field cannot be
 ///   reset this way and keeps the greatest value ever written.
-/// - Otherwise each `Set` goes to the smallest live member of `old` (its canonical gid if none is
-///   live), so the write is one the group shows. A `Set` of an owner field goes to every member,
-///   live or not: a member that is dead only because its owner has not arrived here would
-///   otherwise come back under its old owner when that owner arrives. A member that was dead
-///   only through its owner comes back with the move, and its fields compete as a live
-///   member's do.
+/// - Otherwise each `Set` goes to every live member of `old` (its canonical gid if none is live),
+///   so the group shows the write while any of them lives, whichever dies later, here or on
+///   another replica; a member this replica does not know of yet misses it. A `Set` of an owner
+///   field goes to every member, live or not: a member that is dead only because its owner has
+///   not arrived here would otherwise come back under its old owner when that owner arrives. A
+///   member that was dead only through its owner comes back with the move, and its fields compete
+///   as a live member's do.
 ///
 /// For `Created` without `new` only the tombstones of a `Deleted` are returned; a `Set` or
 /// `Deleted` without `old` records nothing.
@@ -223,7 +224,11 @@ pub fn record(
     let Some(old) = old else {
         return out;
     };
-    let writer = old.live.first().copied().unwrap_or(old.canonical);
+    let writers = if old.live.is_empty() {
+        vec![old.canonical]
+    } else {
+        old.live.clone()
+    };
     for e in edits {
         let FieldEdit::Set(f, v) = e else {
             continue;
@@ -237,7 +242,9 @@ pub fn record(
                 out.push(change(m, f, v.clone()));
             }
         } else {
-            out.push(change(writer, f, v.clone()));
+            for &m in &writers {
+                out.push(change(m, f, v.clone()));
+            }
         }
     }
     out
