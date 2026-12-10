@@ -546,6 +546,69 @@ async fn a_change_from_elsewhere_to_a_row_the_key_of_a_held_row_finds_is_applied
     }
 }
 
+/// Rows marked behind a held row whose key finds its twin are collected in steps as any: a step
+/// that takes such a pair takes the rows behind it too, and the steps end once only the held
+/// rows are left marked.
+#[tokio::test]
+#[ignore = "a held row's twin counts as collected, so a step stops at the pair and the next takes it again"]
+async fn steps_go_past_a_held_row_whose_key_finds_its_twin() {
+    let pairs = "INSERT INTO tags VALUES (0.333333333333333, 1, 'exact');
+                 INSERT INTO tags VALUES (1.0 / 3, 2, 'held');
+                 INSERT INTO tags VALUES (0.666666666666667, 3, 'exact');
+                 INSERT INTO tags VALUES (2.0 / 3, 4, 'held')";
+    let plain =
+        "INSERT INTO tags VALUES ('a', 5, 'plain'); INSERT INTO tags VALUES ('b', 6, 'plain')";
+    for rows in [1, 2, 3, 5] {
+        for pairs_first in [true, false] {
+            let case = format!("steps of {rows}, pairs first {pairs_first}");
+            let mut d = Devices::new(94, How::Steps, &[], false).await;
+            if d.carried(THIRD).await {
+                return;
+            }
+            let (first, second) = if pairs_first {
+                (pairs, plain)
+            } else {
+                (plain, pairs)
+            };
+            d.run(0, first).await;
+            d.run(0, second).await;
+            let marked = d.marks(0).await;
+            let (replica, conn) = (d.replica.clone(), &mut d.conns[0]);
+            let mut steps = 0;
+            while replica.collect_step(conn, rows).await.unwrap().more {
+                steps += 1;
+                assert!(steps <= marked, "{case}: the steps do not end");
+            }
+            let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
+            let mut sent: Vec<&str> = outbox
+                .changes
+                .iter()
+                .filter_map(|c| match &c.value {
+                    Value::Text(t) if c.field == "note" => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            sent.sort_unstable();
+            assert_eq!(sent, ["exact", "exact", "plain", "plain"], "{case}");
+            d.run(0, "UPDATE tags SET tag = 'm' || n WHERE note = 'held'")
+                .await;
+            d.ends(
+                TAGS,
+                &[
+                    "real 0.333333333333333 1 exact",
+                    "real 0.666666666666667 3 exact",
+                    "text a 5 plain",
+                    "text b 6 plain",
+                    "text m2 2 held",
+                    "text m4 4 held",
+                ],
+                &case,
+            )
+            .await;
+        }
+    }
+}
+
 /// A key of a real and text that reads as infinity, `Inf`, is sent: the text is no real.
 #[tokio::test]
 async fn a_key_of_a_real_and_text_reading_as_infinity_is_sent() {
