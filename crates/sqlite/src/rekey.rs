@@ -1,12 +1,14 @@
 //! Keys holding a real that another SQLite wrote, as a release that writes fifteen digits of a
-//! real does: moved once, under a SQLite that writes reals as the kernel does, after the kernel's
-//! tables of an earlier layout are upgraded, to the text the kernel writes for the rows they stand
-//! for; and marks, by every collect and apply.
+//! real does: moved once for each collection, under a SQLite that writes reals as the kernel does,
+//! after the kernel's tables of an earlier layout are upgraded, to the text the kernel writes for
+//! the rows they stand for; and marks, by every install, collect and apply.
 //!
 //! Such text names a row only by rounding: every real within half a unit of its fifteenth digit
 //! is written the same, and a SQLite rounding without a wider float may write one a unit off, so
 //! one text may stand for several rows, and reads as a real that is none of them. The rows a text
 //! may stand for are those whose reals lie within a unit of its fifteenth digit ([`near`]).
+
+use std::collections::BTreeSet;
 
 use fongo_sync_core::{Gid, Value};
 
@@ -19,82 +21,102 @@ use crate::replica::{meta_get, meta_set};
 use crate::store::WRITTEN;
 use crate::tables::{REMOVED, mark, may_hold_real, now, where_key};
 
-/// The `fongo_meta` key holding the number of the last write whose mark [`rekey`] or [`remark`]
-/// has read.
+/// The `fongo_meta` key holding the number of the last write whose mark [`remark`] has read.
 const MARKS_READ: &str = "keys_marks_read";
 
 /// The most key values [`gone_near`] looks up before it reads every record keyed by a real.
 const SPANNED: usize = 4096;
 
-/// The `fongo_meta` key recording that the kernel's tables were upgraded from an earlier layout
-/// and the keys a build of that layout kept are still to be moved ([`rekey`]).
-const UNMOVED: &str = "keys_unmoved";
+/// The prefix of the `fongo_meta` key recording, for the collection named after it, that the
+/// kernel's tables were upgraded from an earlier layout and the keys a build of that layout kept
+/// are still to be moved ([`remark`]).
+const UNMOVED: &str = "keys_unmoved:";
 
 /// Records, with the upgrade of the kernel's tables from an earlier layout, that the keys a build
-/// of that layout kept are still to be moved: whatever call upgrades the tables, under whatever
-/// SQLite.
+/// of that layout kept are still to be moved, for each collection the tables hold anything of:
+/// whatever call upgrades the tables, under whatever SQLite, and whatever collections its registry
+/// holds.
 pub(crate) fn upgraded(db: &Db) -> Result<()> {
-    meta_set(db, UNMOVED, Value::Int(1))
-}
-
-/// Under a SQLite that writes reals as the kernel does, once after the kernel's tables were
-/// upgraded from an earlier layout ([`upgraded`]), for each natural collection whose key may hold
-/// a real ([`may_hold_real`]): moves each record and found row held under other text to the
-/// kernel's text for its row; marks under the kernel's text each row a mark holding a real may
-/// stand for, since the triggers of a SQLite that writes reals otherwise may have marked it; marks
-/// as removed each record keyed by a real whose row is gone unmarked; and marks each adopted row
-/// keyed by a real that nothing stands for. A build of an earlier layout may have kept the store
-/// under such a SQLite; none keeps it after, as each refuses every call on this layout.
-pub(crate) fn rekey(db: &Db, registry: &Registry) -> Result<()> {
-    if !key_text::alike(db)? || meta_get(db, UNMOVED)?.is_none() {
-        return Ok(());
-    }
-    for c in registry.collections() {
-        let Key::Natural { fields } = &c.key else {
-            continue;
-        };
-        if !may_hold_real(db, c)? {
-            continue;
-        }
-        records(db, c, fields)?;
-        found(db, c, fields)?;
-        marks(db, c, i64::MIN)?;
-        lost(db, c, fields)?;
-        if meta_get(db, &format!("adopted:{}", c.name))?.is_some() {
-            unrecorded(db, c, fields)?;
-        }
-    }
     db.exec(
-        "DELETE FROM fongo_meta WHERE key = ?1",
+        "INSERT INTO fongo_meta (key, value)
+         SELECT ?1 || collection, 1 FROM (
+             SELECT collection FROM fongo_ids
+             UNION SELECT collection FROM fongo_dirty
+             UNION SELECT collection FROM fongo_found
+             UNION SELECT substr(key, 9) FROM fongo_meta WHERE key GLOB 'adopted:*')
+         WHERE true
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         &[Value::Text(UNMOVED.into())],
     )?;
-    read_through(db)
+    Ok(())
 }
 
-/// Under a SQLite that writes reals as the kernel does, at every step of a collect, an apply or
-/// an install: moves the keys an upgrade left to be moved, as [`rekey`] does; else marks under
-/// the kernel's text each row a mark made since the last reading may stand for. Another program,
-/// linking a SQLite that writes reals otherwise, may have written the tables meanwhile, and its
-/// triggers marked rows under that SQLite's text.
+/// Under a SQLite that writes reals as the kernel does, at every install and resume and at every
+/// step of a collect or an apply, for each collection of `registry`: once after the kernel's
+/// tables were upgraded from an earlier layout ([`upgraded`]), moves the keys a build of that
+/// layout kept ([`moved`]); else marks under the kernel's text each row a mark made since the last
+/// reading may stand for. Another program, linking a SQLite that writes reals otherwise, may have
+/// written the tables meanwhile, and its triggers marked rows under that SQLite's text. A
+/// collection the registry leaves out keeps its keys to be moved by the first call whose registry
+/// holds it.
 pub(crate) fn remark(db: &Db, registry: &Registry) -> Result<()> {
     if !key_text::alike(db)? {
         return Ok(());
     }
-    if meta_get(db, UNMOVED)?.is_some() {
-        return rekey(db, registry);
-    }
     let (read, written) = (marks_read(db)?, written(db)?);
-    if written == read {
+    let mut unmoved = BTreeSet::new();
+    for r in db.query(
+        "SELECT substr(key, length(?1) + 1) FROM fongo_meta WHERE key GLOB ?1 || '*'",
+        &[Value::Text(UNMOVED.into())],
+    )? {
+        unmoved.insert(as_text(&r[0])?.to_string());
+    }
+    if written == read
+        && !registry
+            .collections()
+            .iter()
+            .any(|c| unmoved.contains(&c.name))
+    {
         return Ok(());
     }
     // A count below the last read was lost and begun again, so any mark may be unread.
     let since = if written < read { i64::MIN } else { read };
     for c in registry.collections() {
-        if may_hold_real(db, c)? {
+        if unmoved.contains(&c.name) {
+            moved(db, c)?;
+            db.exec(
+                "DELETE FROM fongo_meta WHERE key = ?1",
+                &[Value::Text(format!("{UNMOVED}{}", c.name))],
+            )?;
+        } else if written != read && may_hold_real(db, c)? {
             marks(db, c, since)?;
         }
     }
     read_through(db)
+}
+
+/// For a natural collection whose key may hold a real ([`may_hold_real`]): moves each record and
+/// found row held under other text to the kernel's text for its row; marks under the kernel's
+/// text each row a mark holding a real may stand for, since the triggers of a SQLite that writes
+/// reals otherwise may have marked it; marks as removed each record keyed by a real whose row is
+/// gone unmarked; and marks each adopted row keyed by a real that nothing stands for. A build of
+/// an earlier layout may have kept the store under such a SQLite; none keeps it after, as each
+/// refuses every call on this layout.
+fn moved(db: &Db, c: &Collection) -> Result<()> {
+    let Key::Natural { fields } = &c.key else {
+        return Ok(());
+    };
+    if !may_hold_real(db, c)? {
+        return Ok(());
+    }
+    records(db, c, fields)?;
+    found(db, c, fields)?;
+    marks(db, c, i64::MIN)?;
+    lost(db, c, fields)?;
+    if meta_get(db, &format!("adopted:{}", c.name))?.is_some() {
+        unrecorded(db, c, fields)?;
+    }
+    Ok(())
 }
 
 /// The number of the last write whose mark was read.

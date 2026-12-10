@@ -75,9 +75,10 @@ use crate::tables::LEAVES;
 /// that time less, so the upgrade changes nothing about how they are collected; [`WRITTEN`] starts
 /// past the greatest number, and the install puts back every capture trigger, now numbering writes.
 /// Every install also puts [`WRITTEN`] back past every mark if it was lost or is not an integer.
-/// Every upgrade also records that the keys a build of the earlier layout kept, under a SQLite
-/// writing reals otherwise than the kernel, are still to be moved, which the first install, resume,
-/// collect or apply under a SQLite writing them as the kernel does then does once (`rekey`); layout
+/// Every upgrade also records, for each collection the tables hold anything of, that the keys a
+/// build of the earlier layout kept, under a SQLite writing reals otherwise than the kernel, are
+/// still to be moved, which the first install, resume, collect or apply under a SQLite writing
+/// them as the kernel does, whose registry holds the collection, then does once (`rekey`); layout
 /// 6 gains nothing else. Everything else is kept as it was. The move is one way: a build of layout
 /// 3 or 4 refuses to install over layout 7, as over any layout it does not know. It must: its
 /// capture triggers would mark rows without a number; besides, the registry recorded with found

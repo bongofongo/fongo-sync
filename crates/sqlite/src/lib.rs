@@ -50,11 +50,12 @@
 //!   `install_step` and `resume` refuse a registry keying a collection by a column of `REAL`
 //!   affinity, and every call refuses where it meets a real in a natural key
 //!   ([`Error::RealKeys`]). Under one that writes reals as 3.54.1 does, the first install,
-//!   resume, collect or apply after tables of an earlier layout are upgraded moves what another
-//!   SQLite recorded for rows keyed by reals to the rows it stands for, marks the rows a mark
-//!   another SQLite wrote may stand for, and collects the rows and removals such a record or mark
-//!   left unsent; every collect and apply marks the rows the marks made since may stand for. A
-//!   build of an earlier layout refuses every call on tables this build has installed.
+//!   resume, collect or apply after tables of an earlier layout are upgraded whose registry
+//!   holds a collection moves what another SQLite recorded for its rows keyed by reals to the rows
+//!   it stands for, marks the rows a mark another SQLite wrote may stand for, and collects the
+//!   rows and removals such a record or mark left unsent; every collect and apply marks the rows
+//!   the marks made since may stand for. A build of an earlier layout refuses every call on
+//!   tables this build has installed.
 //!
 //! Every call that writes, called with no transaction open, takes SQLite's write lock with its
 //! first statement, so while another connection writes it waits in the busy handler. Called

@@ -146,9 +146,10 @@ SQLITE_SRC=<dir>` runs them under another.
 A database kept under a release writing fifteen digits, by an earlier build or by the capture
 triggers while this one refused, holds records and marks under that text, and two rows it writes
 alike under one record; and that build may have taken the mark of one row for the mark of
-another, so that a new row or a removal went unsent. The first install, resume, collect or apply
-under a SQLite writing reals as 3.54.1 does after this build upgrades the kernel's tables of an
-earlier layout moves each record to the row it stands for: the row whose key values its gid
+another, so that a new row or a removal went unsent. After this build upgrades the kernel's
+tables of an earlier layout, the first install, resume, collect or apply under a SQLite writing
+reals as 3.54.1 does whose registry holds a collection moves each of its records to the row it
+stands for: the row whose key values its gid
 derives from, else the row holding the values of the record's image (that build may have
 collected another row into it); a record standing for neither has lost its row. A text stands
 for the rows within a unit of its fifteenth digit. It sends, as made then, the removal of each

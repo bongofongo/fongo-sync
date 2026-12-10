@@ -1616,7 +1616,7 @@ impl Replica {
             &[],
         )?;
         tables::columns(db, &self.registry)?;
-        rekey::rekey(db, &self.registry)?;
+        rekey::remark(db, &self.registry)?;
         self.fill_pins(db, true)?;
         drop_kernel(db, "trigger")?;
         for c in self.registry.collections() {
@@ -1827,10 +1827,12 @@ impl Replica {
         if matches!(state, State::Older(_)) {
             self.show_pins(db)?;
             number_marks(db)?;
-            rekey::upgraded(db)?;
         }
         for sql in TABLES {
             db.exec(sql, &[])?;
+        }
+        if matches!(state, State::Older(_)) {
+            rekey::upgraded(db)?;
         }
         count_past_marks(db)?;
         meta_set(db, "layout", Value::Int(LAYOUT))

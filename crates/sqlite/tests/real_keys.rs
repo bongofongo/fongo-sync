@@ -905,7 +905,6 @@ async fn a_removal_marked_where_a_held_record_holds_another_rows_image_is_sent()
 /// the other's move at the first install or resume whose registry holds it, and none of its rows
 /// is lost.
 #[tokio::test]
-#[ignore = "the upgrade's record that keys are to be moved goes with the first install's registry"]
 async fn keys_of_a_collection_an_upgrading_registry_leaves_out_move_when_it_comes_back() {
     let world = World::new(34);
     let mut probe = world.connect(9).await;
