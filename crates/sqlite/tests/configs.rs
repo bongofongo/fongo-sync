@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use fongo_sync_sqlite::core::model;
 use fongo_sync_sqlite::core::{Change, DELETED, Strategy};
-use fongo_sync_sqlite::{Collection, Error, LocalDefault, Made, Registry, Replica};
+use fongo_sync_sqlite::{Collection, Error, LocalDefault, Made, Registry, Replica, Resume};
 use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -1496,20 +1496,90 @@ async fn text_that_is_not_utf8_is_sent_as_written_or_refused() {
     .await;
 }
 
+/// Two natural keys, one of a column declared `TEXT` and one of a column with no type.
+fn keyed() -> Registry {
+    Registry::new(vec![
+        Collection::natural("tags", "tags", &["tag"])
+            .field("tag")
+            .field("n"),
+        Collection::natural("labels", "labels", &["label"])
+            .field("label")
+            .field("n"),
+    ])
+    .unwrap()
+}
+
+const KEYED: &[&str] = &[
+    "CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)",
+    "CREATE TABLE labels (label NOT NULL PRIMARY KEY, n INTEGER)",
+];
+
+/// Blobs that JSON reads as JSON, `x'00'` as `null` and `x'01'` as `true`, and blobs it refuses.
+const BLOBS: &[&str] = &["x'00'", "x'01'", "x'00ff'", "x''"];
+
+/// A blob written to a natural key column is refused where it is written, whatever it holds: a
+/// key is recorded as JSON, which holds no blob, so the application's own statement fails and
+/// changes nothing.
 #[tokio::test]
-#[ignore = "known fault: a blob written to a natural key column declared TEXT makes the application's own write fail in the kernel's trigger, with JSON cannot hold BLOB values"]
-async fn a_blob_written_to_a_text_natural_key_is_synced_or_refused() {
+#[ignore = "a blob that JSON reads as JSON is recorded as that JSON, and its row is never sent"]
+async fn a_blob_written_to_a_natural_key_fails_the_write() {
     let world = World::new(41);
-    let schema = &["CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)"];
-    let mut peers = peers_in(&world, 2, schema, tags).await;
-    exact_or_refused(
-        &mut peers,
-        "tags",
-        "INSERT INTO tags (tag, n) VALUES (x'00ff', 1)",
-        "SELECT typeof(tag) || ' ' || hex(tag) || ' ' || n FROM tags",
-        &["blob 00FF 1"],
-    )
-    .await;
+    let mut peers = peers_in(&world, 2, KEYED, keyed).await;
+    for (table, column) in [("tags", "tag"), ("labels", "label")] {
+        peers[0]
+            .run(&format!(
+                "INSERT INTO {table} ({column}, n) VALUES ('a', 1)"
+            ))
+            .await;
+        for blob in BLOBS {
+            for write in [
+                format!("INSERT INTO {table} ({column}, n) VALUES ({blob}, 2)"),
+                format!("UPDATE {table} SET {column} = {blob}"),
+            ] {
+                let written = sqlx::query(&write).execute(&mut peers[0].conn).await;
+                assert!(
+                    matches!(&written, Err(e) if e.to_string().contains("JSON cannot hold BLOB")),
+                    "{write}: {written:?}"
+                );
+            }
+        }
+    }
+    let mut hub = Vec::new();
+    settle(&mut peers, &mut hub).await;
+    for read in [
+        "SELECT typeof(tag) || ' ' || tag || ' ' || n FROM tags",
+        "SELECT typeof(label) || ' ' || label || ' ' || n FROM labels",
+    ] {
+        assert_eq!(same_everywhere(&mut peers, read).await, ["text a 1"]);
+    }
+}
+
+/// A blob a natural key column already holds, written before an install or while capture was
+/// suspended, is refused by the install or the resume, which changes nothing.
+#[tokio::test]
+#[ignore = "an install or resume takes a blob that JSON reads as JSON for that JSON, and fails on any other with SQLite's error"]
+async fn a_blob_already_in_a_natural_key_is_refused_by_an_install_or_a_resume() {
+    for (table, column) in [("tags", "tag"), ("labels", "label")] {
+        for blob in BLOBS {
+            let written = format!("INSERT INTO {table} ({column}, n) VALUES ('a', 1), ({blob}, 2)");
+            let mut schema = KEYED.to_vec();
+            schema.push(&written);
+            refused(&schema, keyed()).await;
+            for how in [Resume::Send, Resume::Baseline] {
+                let world = World::new(43);
+                let mut peers = peers_in(&world, 1, KEYED, keyed).await;
+                let p = &mut peers[0];
+                p.suspend().await;
+                p.run(&written).await;
+                let resumed = p.replica.resume(&mut p.conn, how).await;
+                assert!(
+                    matches!(resumed, Err(Error::Registry(_))),
+                    "{written}, {how:?}: {resumed:?}"
+                );
+                assert!(p.replica.suspended(&mut p.conn).await.unwrap());
+            }
+        }
+    }
 }
 
 #[tokio::test]
