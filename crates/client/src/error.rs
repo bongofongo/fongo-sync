@@ -17,7 +17,7 @@ pub enum Error {
     #[error("server refused the request ({status}): {}", code.message())]
     Server { status: u16, code: ErrorCode },
     /// The server refused the request's timestamp: this device's clock is too far from the
-    /// server's. The user has to fix the clock.
+    /// server's. The user has to fix the clock; [`crate::clock_offset`] says by how much.
     #[error("this device's clock is too far from the server's")]
     ClockSkew,
     /// The server answered with something the protocol does not allow. Nothing of it was applied.

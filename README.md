@@ -453,6 +453,13 @@ use the application on that device nor extract its stored secrets, so the applic
 rejoin only behind the recovery code or the device's own lock, never by itself, and warns before
 removing the last device, after which only the recovery code adds one. The protocol carries no
 device names; an application keeps them in its own synced data.
+Each sync reports how far this device's clock is from the server's, `SyncReport::clock_offset`,
+read from the `Date` header of the server's answer, and the change it received stamped furthest
+ahead of this device's clock, `SyncReport::ahead`, with the device that sent it; `clock_offset`
+reads the first without a sync, as where the clock is too far off for the server to take any
+signed request. Nothing is held back or refused for either: a device whose clock runs ahead
+stamps its edits ahead, and they win over later edits made elsewhere until real time catches up,
+so the application warns the user.
 `sync_with` takes an `Apply` that applies each batch in the client's transaction, so what an
 application derives from the rows an apply touched is committed with them and the cursor, and that
 is called once a pull has read the whole log, before the outbox is sent.

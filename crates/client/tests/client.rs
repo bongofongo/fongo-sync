@@ -3,6 +3,7 @@ mod support;
 
 use std::future::Future;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fongo_sync_client::protocol::api::{
     BatchPage, ErrorBody, ErrorCode, Notification, ReadBatches, Route, StoredBatch, batches_path,
@@ -15,13 +16,13 @@ use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Conflict, Held, Replica};
 use fongo_sync_client::{
     Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, SyncReport,
-    Transport, TransportError, add_device, create_library, join_library, max_envelope, sync,
-    sync_with, worth_syncing,
+    Transport, TransportError, add_device, clock_offset, create_library, join_library,
+    max_envelope, sync, sync_with, worth_syncing,
 };
 use sqlx::SqliteConnection;
 use support::{
-    Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, registry, scratch,
-    settle,
+    NOW, Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, registry,
+    scratch, settle,
 };
 
 /// A library made on one device and joined from its recovery code on another.
@@ -806,6 +807,68 @@ async fn a_server_speaking_a_newer_protocol_or_a_wrong_clock_is_named() {
     assert!(matches!(a.sync(&server).await, Err(Error::ClockSkew)));
     server.with(|s| s.now -= 3600);
     a.sync(&server).await.unwrap();
+}
+
+/// Each sync reports this device's clock less the server's, read from the `Date` header of its
+/// first answer, and `clock_offset` reads it without a sync, as where the clock is too far off for
+/// any signed request to pass; an answer without the header reports none.
+#[tokio::test]
+async fn a_sync_reports_how_far_this_clock_is_from_the_servers() {
+    let server = Server::new();
+    let [mut a, _] = pair(&server).await;
+    assert_eq!(a.sync(&server).await.unwrap().clock_offset, Some(0));
+    server.advance(120);
+    assert_eq!(a.sync(&server).await.unwrap().clock_offset, Some(-120));
+    server.advance(3600);
+    assert!(matches!(a.sync(&server).await, Err(Error::ClockSkew)));
+    assert_eq!(clock_offset(&server, now).await.unwrap(), Some(-3720));
+    assert_eq!(
+        clock_offset(&server, || NOW + 3720 + 5).await.unwrap(),
+        Some(5)
+    );
+    server.with(|s| s.dates = false);
+    assert_eq!(clock_offset(&server, now).await.unwrap(), None);
+    server.with(|s| s.now = NOW);
+    assert_eq!(a.sync(&server).await.unwrap().clock_offset, None);
+}
+
+/// A sync reports the change it received stamped furthest ahead of this device's clock, with the
+/// device that sent it; a change stamped behind this device's clock reports none.
+#[tokio::test]
+async fn a_sync_reports_a_change_stamped_ahead_of_this_clock() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let real = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // The replica stamps a's edit by real time; b reads it on a clock an hour behind.
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    a.sync(&server).await.unwrap();
+    let behind = real - 3600;
+    server.with(|s| s.now = behind);
+    let report = sync(&mut b.conn, &b.replica, &server, &b.credentials, || behind)
+        .await
+        .unwrap();
+    let ahead = report.ahead.expect("a change ahead");
+    assert_eq!(ahead.device, a.credentials.device_id());
+    assert!(
+        (3_600_000..3_600_000 + 300_000).contains(&ahead.by_ms),
+        "{ahead:?}"
+    );
+    assert_eq!(report.clock_offset, Some(0));
+
+    a.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    server.with(|s| s.now = NOW);
+    a.sync(&server).await.unwrap();
+    let later = real + 600;
+    server.with(|s| s.now = later);
+    let report = sync(&mut b.conn, &b.replica, &server, &b.credentials, || later)
+        .await
+        .unwrap();
+    assert!(report.received > 0);
+    assert_eq!(report.ahead, None);
+    assert_eq!(b.settings().await, ["font=serif", "theme=dark"]);
 }
 
 #[tokio::test]

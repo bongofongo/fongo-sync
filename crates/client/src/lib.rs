@@ -71,6 +71,12 @@
 //! too slow to carry a 4 MiB chunk within the server's allowed clock skew fails every chunk with
 //! [`Error::ClockSkew`].
 //!
+//! Each sync reports how far this device's clock is from the server's
+//! ([`SyncReport::clock_offset`]) and the change it received stamped furthest ahead of this
+//! device's clock ([`SyncReport::ahead`]); [`clock_offset`] reads the first without a sync.
+//! Nothing is held back or refused for either: an edit stamped ahead wins over later edits made
+//! elsewhere until real time catches up, so the application warns the user.
+//!
 //! Transfers run on a connection of their own beside [`sync`]; dropping the future cancels one
 //! safely at any point, at the cost of the chunk in flight. A run that ends with an error lets
 //! go of its file and the next run resumes it; a dropped or crashed run holds it for ten minutes,
@@ -161,6 +167,7 @@
 //! author had seen, so of two concurrent edits only the device whose envelope lands later in the
 //! log is told of the conflict; the other takes the winning value without a report.
 
+mod clock;
 mod conflicts;
 mod credentials;
 mod devices;
@@ -180,6 +187,7 @@ mod sync;
 mod transfer;
 mod transport;
 
+pub use clock::{Ahead, clock_offset};
 pub use credentials::{
     CREDENTIALS_FORMAT, CREDENTIALS_FORMAT_WITHOUT_WRAP, Credentials, CredentialsError,
 };
