@@ -690,29 +690,21 @@ impl Source for Facts<'_> {
         collection: &str,
         fields: &[(&str, &[Value])],
     ) -> (usize, Vec<Gid>) {
-        // The holders of a value, kept in the collection as their claims in declared collections
-        // say, and not deleted there.
-        let declared: Vec<Value> = schema
-            .collections
-            .iter()
-            .map(|c| Value::Text(c.name.clone()))
-            .collect();
-        let holders = format!(
-            "SELECT DISTINCT s.gid FROM fongo_shadow s INDEXED BY fongo_shadow_value
+        // The holders of a value, kept in the collection as their claims in the declared
+        // collections, bound as one value however many there are, say, and not deleted there.
+        const HOLDERS: &str = "SELECT DISTINCT s.gid FROM fongo_shadow s INDEXED BY fongo_shadow_value
               JOIN fongo_claims h ON h.gid = s.gid AND h.collection = ?1
              WHERE s.collection = ?1 AND s.field = ?2 AND s.value IS ?3 AND s.is_ref = ?4
                AND NOT EXISTS (SELECT 1 FROM fongo_claims o
                                 WHERE o.gid = s.gid
                                   AND (o.first < h.first OR (o.first = h.first AND o.collection < h.collection))
-                                  AND o.collection IN ({}))
+                                  AND o.collection IN (SELECT value FROM json_each(?5)))
                AND NOT EXISTS (SELECT 1 FROM fongo_shadow d INDEXED BY fongo_shadow_entity
                                 WHERE d.collection = ?1 AND d.gid = s.gid AND d.field = '$deleted'
-                                  AND d.value = 1 AND d.is_ref = 0)",
-            (0..declared.len())
-                .map(|n| format!("?{}", n + 5))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+                                  AND d.value = 1 AND d.is_ref = 0)";
+        let declared = Value::Text(json_texts(
+            schema.collections.iter().map(|c| c.name.as_str()),
+        ));
         // The field with the fewest entries holding its values, as far as counts of index rows
         // bounded by 8, then 256, tell, ties to the first: a count reads no more rows than its
         // bound, whether they qualify or not, and a field with as many values as the bound
@@ -767,14 +759,16 @@ impl Source for Facts<'_> {
             .iter()
             .flat_map(|value| {
                 let (value, kind) = stored(value);
-                let mut params = vec![
-                    Value::Text(collection.into()),
-                    Value::Text((*field).into()),
-                    value,
-                    kind,
-                ];
-                params.extend(declared.iter().cloned());
-                self.db.answer(&holders, &params)
+                self.db.answer(
+                    HOLDERS,
+                    &[
+                        Value::Text(collection.into()),
+                        Value::Text((*field).into()),
+                        value,
+                        kind,
+                        declared.clone(),
+                    ],
+                )
             })
             .filter_map(|r| as_gid(&r[0]).ok())
             .collect();
@@ -788,6 +782,28 @@ impl Source for Facts<'_> {
             .filter_map(|r| as_gid(&r[0]).ok())
             .collect()
     }
+}
+
+/// `texts` as a JSON array of strings.
+fn json_texts<'a>(texts: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::from("[");
+    for (i, text) in texts.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
 }
 
 #[cfg(test)]
@@ -898,6 +914,23 @@ mod tests {
         (db, started)
     }
 
+    /// A database on a connection that binds at most `variables` variables to a statement.
+    fn open_limited(variables: i32) -> Db {
+        let mut raw = ptr::null_mut();
+        let name = CString::new(":memory:").unwrap();
+        // SAFETY: a fresh in-memory connection, used by this test alone; it is never closed.
+        let status = unsafe { ffi::sqlite3_open(name.as_ptr(), &mut raw) };
+        assert_eq!(status, ffi::SQLITE_OK);
+        // SAFETY: as above.
+        unsafe { ffi::sqlite3_limit(raw, ffi::SQLITE_LIMIT_VARIABLE_NUMBER, variables) };
+        // SAFETY: as above.
+        let db = unsafe { Db::new(NonNull::new(raw).unwrap()) };
+        for sql in TABLES {
+            db.exec(sql, &[]).unwrap();
+        }
+        db
+    }
+
     fn keep_all(schema: &Schema, facts: &Facts<'_>, changes: &[Change]) {
         for c in changes {
             facts.keep(&admit(schema, c).unwrap()).unwrap();
@@ -962,6 +995,40 @@ mod tests {
         let (one, two) = ([Value::Int(1)], [Value::Int(2)]);
         let (i, found) = facts.holders(&schema, "a", &[("p", &one), ("r", &two)]);
         assert_eq!((i, found.len()), (0, 300));
+        db.check().unwrap();
+    }
+
+    /// A schema declaring more collections than a statement may bind variables, some named with
+    /// what JSON escapes, asks for holders on such a connection as on any other.
+    #[test]
+    fn holders_bind_the_declared_collections_as_one_value() {
+        let mut names: Vec<String> = (0..40).map(|k| format!("c{k}")).collect();
+        names.push("q\"b\\s\u{1}".into());
+        let schema = Schema::new(
+            names
+                .iter()
+                .map(|n| Collection::minted(n).plain("p", Strategy::Lww))
+                .collect(),
+        );
+        let db = open_limited(8);
+        let facts = Facts { db: &db };
+        let one = [Value::Int(1)];
+        for (k, name) in [&names[3], &names[40]].into_iter().enumerate() {
+            let g = Gid([10 + k as u8; 16]);
+            let c = Change {
+                collection: name.clone(),
+                gid: g,
+                field: "p".into(),
+                value: Value::Int(1),
+                clock: Hlc {
+                    wall_ms: 1,
+                    counter: 0,
+                    node: Gid([0; 16]),
+                },
+            };
+            facts.keep(&admit(&schema, &c).unwrap()).unwrap();
+            assert_eq!(facts.holders(&schema, name, &[("p", &one)]), (0, vec![g]));
+        }
         db.check().unwrap();
     }
 
