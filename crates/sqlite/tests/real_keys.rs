@@ -347,6 +347,66 @@ async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
+/// A build before this one, under a SQLite writing fifteen digits, collected the mark of a row's
+/// removal as the mark of another row those digits write alike, and the removal went unsent. The
+/// next install under a SQLite writing reals as the kernel sends it.
+#[tokio::test]
+#[ignore = "known fault: records and marks another SQLite kept under fifteen digits stand for the wrong rows"]
+async fn a_removal_an_earlier_build_took_for_another_row_is_sent() {
+    let world = World::new(6);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (1e16, 'even'), (1e16 + 2, 'odd'), (0.5, 'half')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(
+        &mut u.conn,
+        "DELETE FROM p WHERE label = 'odd';
+         DELETE FROM fongo_dirty;
+         DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'",
+    )
+    .await;
+    u.replica.install(&mut u.conn).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["half", "even"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// A build before this one, under a SQLite writing fifteen digits, collected the mark of a new
+/// row as the mark of the row those digits write alike, recorded already, and the new row went
+/// unsent. The next install under a SQLite writing reals as the kernel sends it as a new row.
+#[tokio::test]
+#[ignore = "known fault: records and marks another SQLite kept under fifteen digits stand for the wrong rows"]
+async fn a_row_an_earlier_build_never_collected_is_sent_as_a_new_row() {
+    let world = World::new(7);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(&mut u.conn, "INSERT INTO p VALUES (0.3, 'three')").await;
+    settle(&mut u, &mut v).await;
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (0.1 + 0.2, 'sum');
+         DELETE FROM fongo_dirty;
+         DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'",
+    )
+    .await;
+    u.replica.install(&mut u.conn).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["three", "sum"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
 /// Reals that fifteen digits write alike, and reals beside them, as keys.
 const NEAR: &[&str] = &[
     "0.3",
@@ -370,22 +430,34 @@ fn draw(state: &mut u64, below: usize) -> usize {
     ((z ^ (z >> 31)) % below as u64) as usize
 }
 
-/// What a device under a SQLite writing fifteen digits, under an earlier build, would have made
-/// of its records and marks: each under the text that SQLite writes, one for two keys it writes
-/// alike. An install then moves them back.
+/// What a device would hold had an earlier build run it under a SQLite writing fifteen digits:
+/// its marks under the text that SQLite writes, two at one text made one as its triggers make
+/// them (a removal kept, the later time); and each record under that text where no other record
+/// would share it, as if the record had been made then.
 fn under_fifteen() -> String {
-    let fifteen = "'[' || printf('%!.15g', json_extract(key, '$[0]')) || ']'";
-    let mut sql = String::new();
-    for table in ["fongo_ids", "fongo_dirty", "fongo_pins"] {
+    let fifteen =
+        |key: &str| format!("'[' || printf('%!.15g', json_extract({key}, '$[0]')) || ']'");
+    let mut sql = format!(
+        "DROP TABLE IF EXISTS temp.marks;
+         CREATE TEMP TABLE marks AS SELECT collection, {} AS key, max(at) AS at,
+             max(seq) AS seq, max(gone) AS gone
+         FROM fongo_dirty WHERE collection = 'p' GROUP BY 2;
+         DELETE FROM fongo_dirty WHERE collection = 'p';
+         INSERT INTO fongo_dirty (collection, key, at, seq, gone)
+             SELECT collection, key, at, seq, gone FROM temp.marks;
+         DROP TABLE IF EXISTS temp.alone;
+         CREATE TEMP TABLE alone AS SELECT key, {} AS written FROM fongo_ids
+             WHERE collection = 'p' GROUP BY 2 HAVING count(*) = 1;",
+        fifteen("key"),
+        fifteen("key"),
+    );
+    for table in ["fongo_ids", "fongo_pins", "fongo_bases"] {
         sql.push_str(&format!(
-            "UPDATE OR IGNORE {table} SET key = {fifteen} WHERE collection = 'p';
-             DELETE FROM {table} WHERE collection = 'p' AND key <> {fifteen};"
+            "UPDATE {table} SET key = (SELECT written FROM temp.alone a WHERE a.key = {table}.key)
+             WHERE collection = 'p' AND key IN (SELECT key FROM temp.alone);"
         ));
     }
-    sql.push_str(&format!(
-        "UPDATE fongo_bases SET key = {fifteen} WHERE collection = 'p' AND key IS NOT NULL;
-         DELETE FROM fongo_meta WHERE key = 'keys_rekeyed';"
-    ));
+    sql.push_str("DELETE FROM fongo_meta WHERE key = 'keys_rekeyed';");
     sql
 }
 
@@ -395,7 +467,8 @@ fn under_fifteen() -> String {
 /// everything is exchanged they show the same rows, each with a record under its own key, and
 /// every row's label is one written at its key: each write labels a row with the key it writes
 /// it at. Under a SQLite writing reals otherwise, the
-/// install refuses. `FONGO_REAL_SEED` and `FONGO_REAL_CASES` set the seed and the cases.
+/// install refuses. `FONGO_REAL_SEED` and `FONGO_REAL_CASES` set the seed and the cases, and
+/// `FONGO_REAL_CASE` runs only that case.
 #[tokio::test]
 #[ignore = "known fault: records and marks another SQLite kept under fifteen digits stand for the wrong rows"]
 async fn devices_writing_rows_keyed_by_near_reals_agree_and_edit_only_those_rows() {
@@ -414,7 +487,10 @@ async fn devices_writing_rows_keyed_by_near_reals_agree_and_edit_only_those_rows
         refused_for(Replica::new(points()).install(&mut probe).await, "p");
         return;
     }
-    for case in 0..cases {
+    let only: Option<u64> = std::env::var("FONGO_REAL_CASE")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    for case in only.map_or(0..cases, |c| c..c + 1) {
         let mut state = seed ^ case.wrapping_mul(0x2545_f491_4f6c_dd1d);
         let world = World::new(state);
         let mut devices = Vec::new();

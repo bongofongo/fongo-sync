@@ -207,14 +207,14 @@ const WRITTEN: &str = "UPDATE p SET label = 'a2' WHERE label = 'a';
 
 /// What an earlier build under fifteen digits would hold: each record under the text this SQLite
 /// writes for it, one for two rows it writes alike, the one first in order kept.
-const FIFTEEN: &str = "UPDATE OR IGNORE fongo_ids SET key = json_array(json_extract(key, '$[0]'))
-        WHERE collection = 'p';
-    DELETE FROM fongo_ids WHERE collection = 'p'
-        AND key <> json_array(json_extract(key, '$[0]'));
-    UPDATE OR IGNORE fongo_ids SET key = json_array(json_extract(key, '$[0]'),
-        json_extract(key, '$[1]'), json_extract(key, '$[2]')) WHERE collection = 'm';
-    DELETE FROM fongo_ids WHERE collection = 'm' AND key <> json_array(json_extract(key, '$[0]'),
-        json_extract(key, '$[1]'), json_extract(key, '$[2]'));
+const FIFTEEN: &str = "CREATE TEMP TABLE fifteen AS SELECT collection, key,
+        CASE collection WHEN 'p' THEN json_array(json_extract(key, '$[0]'))
+        ELSE json_array(json_extract(key, '$[0]'), json_extract(key, '$[1]'),
+            json_extract(key, '$[2]')) END AS written FROM fongo_ids;
+    UPDATE OR IGNORE fongo_ids SET key = (SELECT written FROM temp.fifteen f
+        WHERE f.collection = fongo_ids.collection AND f.key = fongo_ids.key);
+    DELETE FROM fongo_ids WHERE key NOT IN (SELECT written FROM temp.fifteen f
+        WHERE f.collection = fongo_ids.collection);
     DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'";
 
 #[tokio::test]
