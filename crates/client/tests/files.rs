@@ -435,7 +435,8 @@ struct World {
     bare_after_eviction: BTreeSet<ContentHash>,
     /// Devices removed, which take no more steps and whose state protects nothing.
     removed: Vec<Device>,
-    /// Contents a removed device held: held by nobody else, they went with it.
+    /// Contents only a removed device held, not complete on the server and still queued there to
+    /// upload when it was removed: they went with it.
     held_by_removed: BTreeSet<ContentHash>,
     tally: Tally,
 }
@@ -496,7 +497,9 @@ impl World {
     }
 
     /// Removes device `d`, from another device, as a user does with a lost one: whatever it had
-    /// not sent or uploaded is gone, and the server no longer waits for it to delete files.
+    /// not sent or uploaded is gone, and the server no longer waits for it to delete files. A
+    /// content goes with it only where no device left holds it, the server lacks it whole and the
+    /// removed device had not yet uploaded it.
     async fn remove(&mut self, rng: &mut Rng, d: usize) {
         let others: Vec<usize> = (0..self.devices.len()).filter(|&e| e != d).collect();
         let e = others[rng.below(others.len() as u64) as usize];
@@ -511,10 +514,17 @@ impl World {
             matches!(removal, fongo_sync_client::Removal::Removed(_)),
             "{removal:?}"
         );
-        let gone = self.devices.remove(d);
-        for k in 0..8 {
-            if gone.store.holds(&content(k)) {
-                self.held_by_removed.insert(content(k).hash);
+        let mut gone = self.devices.remove(d);
+        let queued = gone.queued_uploads().await;
+        let files = self.server.files(self.keys.id);
+        let key = self.keys.file_name_key();
+        for k in queued {
+            let file = content(k);
+            if gone.store.holds(&file)
+                && !self.devices.iter().any(|e| e.store.holds(&file))
+                && !files.is_complete(&key.blob_id(&file.hash))
+            {
+                self.held_by_removed.insert(file.hash);
             }
         }
         self.removed.push(gone);
@@ -532,6 +542,11 @@ impl World {
                 self.held_once.insert(content(k).hash);
             }
         }
+        let before = if up {
+            device.queued_uploads().await
+        } else {
+            BTreeSet::new()
+        };
         let fault = if faults { rng.below(6) } else { 5 };
         let at = 1 + rng.below(8) as usize;
         match fault {
@@ -584,6 +599,22 @@ impl World {
             .await
             .unwrap();
         device.check_accepts(d).await;
+        self.uploads_reached(d, &before).await;
+    }
+
+    /// Checks that every upload device `d` queued at `before` and queues no more is complete on
+    /// the server: the device lets a row go only once the server holds its file whole, and nothing
+    /// is deleted while a run goes on.
+    async fn uploads_reached(&mut self, d: usize, before: &BTreeSet<u64>) {
+        let after = self.devices[d].queued_uploads().await;
+        let files = self.server.files(self.keys.id);
+        let key = self.keys.file_name_key();
+        for k in before.difference(&after) {
+            assert!(
+                files.is_complete(&key.blob_id(&content(*k).hash)),
+                "device {d} let go of the upload of content {k}, which the server lacks"
+            );
+        }
     }
 
     /// Asks device `d` for content `k` with `fetch`, with a fault at a random request or none.
@@ -1072,14 +1103,16 @@ impl World {
     /// complete is held once asked again; no upload row is left for a file its device holds and
     /// the server holds complete; and every content a device names that some device once held is
     /// held by some device or complete on the server, unless it was deleted within a limit of the
-    /// protocol or a device wrote a reference to it without its bytes after some device let go of
-    /// it.
+    /// protocol, a device wrote a reference to it without its bytes after some device let go of
+    /// it, or it went with a removed device before it was uploaded. Every upload a device lets go
+    /// of along the way is complete on the server.
     async fn available(&mut self) {
         for _ in 0..3 {
             for d in 0..self.devices.len() {
                 let server = self.server.clone();
-                let device = &mut self.devices[d];
                 let clock = || server.time();
+                let before = self.devices[d].queued_uploads().await;
+                let device = &mut self.devices[d];
                 upload(
                     &mut device.conn,
                     &device.replica,
@@ -1091,6 +1124,8 @@ impl World {
                 )
                 .await
                 .unwrap();
+                self.uploads_reached(d, &before).await;
+                let device = &mut self.devices[d];
                 download(
                     &mut device.conn,
                     &device.replica,
@@ -1423,6 +1458,26 @@ impl Device {
             );
         }
         assert_eq!(self.store.with(|s| s.shared_writes), 0);
+    }
+
+    /// The contents this device queues to upload, none before its first sync made the queue.
+    async fn queued_uploads(&mut self) -> BTreeSet<u64> {
+        let made: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_uploads'",
+        )
+        .fetch_optional(&mut self.conn)
+        .await
+        .unwrap();
+        if made.is_none() {
+            return BTreeSet::new();
+        }
+        let hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT hash FROM fongo_client_uploads")
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        (0..8)
+            .filter(|&k| hashes.iter().any(|h| h[..] == content(k).hash.0[..]))
+            .collect()
     }
 
     async fn run(&mut self, sql: &str, value: Option<FileRef>) {
