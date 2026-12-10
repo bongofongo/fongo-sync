@@ -33,7 +33,7 @@ use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileStatus, Method, Request, Response, SyncReport, Transport,
     TransportError, add_device, create_library_with, download, fetch, join_library_with, may_drop,
-    note_files, sync, upload,
+    note_files, remove_device, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -412,6 +412,8 @@ struct Tally {
     evicted: usize,
     /// Download runs stalled past their lease while another took over.
     stalled: usize,
+    /// Devices removed.
+    removed: usize,
 }
 
 struct World {
@@ -431,6 +433,10 @@ struct World {
     /// Contents a device wrote a reference to, without their bytes, after some device let go of
     /// them: the rule that bytes come before the reference was broken, so nobody may hold them.
     bare_after_eviction: BTreeSet<ContentHash>,
+    /// Devices removed, which take no more steps and whose state protects nothing.
+    removed: Vec<Device>,
+    /// Contents a removed device held: held by nobody else, they went with it.
+    held_by_removed: BTreeSet<ContentHash>,
     tally: Tally,
 }
 
@@ -483,8 +489,36 @@ impl World {
             held_once: BTreeSet::new(),
             evicted: BTreeSet::new(),
             bare_after_eviction: BTreeSet::new(),
+            removed: Vec::new(),
+            held_by_removed: BTreeSet::new(),
             tally: Tally::default(),
         }
+    }
+
+    /// Removes device `d`, from another device, as a user does with a lost one: whatever it had
+    /// not sent or uploaded is gone, and the server no longer waits for it to delete files.
+    async fn remove(&mut self, rng: &mut Rng, d: usize) {
+        let others: Vec<usize> = (0..self.devices.len()).filter(|&e| e != d).collect();
+        let e = others[rng.below(others.len() as u64) as usize];
+        let server = self.server.clone();
+        let device = self.devices[d].credentials.device_id();
+        let removal = remove_device(&*server, &self.devices[e].credentials, device, || {
+            server.time()
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(removal, fongo_sync_client::Removal::Removed(_)),
+            "{removal:?}"
+        );
+        let gone = self.devices.remove(d);
+        for k in 0..8 {
+            if gone.store.holds(&content(k)) {
+                self.held_by_removed.insert(content(k).hash);
+            }
+        }
+        self.removed.push(gone);
+        self.tally.removed += 1;
     }
 
     /// Runs an upload or a download on device `d`, with a fault at a random request or none,
@@ -893,7 +927,7 @@ impl World {
     async fn step(&mut self, rng: &mut Rng, faults: bool) {
         self.tally.steps += 1;
         let d = rng.below(self.devices.len() as u64) as usize;
-        match rng.below(112) {
+        match rng.below(113) {
             0..25 => self.write(rng, d).await,
             25..55 => {
                 self.sync(rng, d, faults).await;
@@ -1027,6 +1061,7 @@ impl World {
                 .await
                 .unwrap();
             }
+            112 if self.devices.len() > 1 && rng.one_in(3) => self.remove(rng, d).await,
             _ => {}
         }
     }
@@ -1124,7 +1159,8 @@ impl World {
                     || held
                     || self.lost.contains(&file.hash)
                     || !self.held_once.contains(&file.hash)
-                    || self.bare_after_eviction.contains(&file.hash),
+                    || self.bare_after_eviction.contains(&file.hash)
+                    || self.held_by_removed.contains(&file.hash),
                 "content {k} is named and held nowhere"
             );
         }
@@ -1312,7 +1348,9 @@ impl World {
 }
 
 /// `FONGO_FILES_CASES` seeds from `FONGO_FILES_SEED` (8 from 1 by default), each of
-/// `FONGO_FILES_STEPS` random steps (300 by default) and a quiet end.
+/// `FONGO_FILES_STEPS` random steps (300 by default) and a quiet end. A device may be removed
+/// by another along the way; it takes no more steps and what it holds protects nothing, and the
+/// quiet end then deletes what only it held back.
 #[tokio::test]
 async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_names_is() {
     let first = env("FONGO_FILES_SEED", 1);
@@ -1323,6 +1361,7 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         let mut world = World::new(seed).await;
         world.server.with(|s| {
             s.caps.blobs = true;
+            s.caps.device_removal = true;
             s.caps.max_query_ids = Some(1 + (seed % 3) as u32);
             s.caps.blob_wait_days = Some(1 + (seed % 2) as u32);
             s.caps.max_page_batches = Some(1 + (seed % 4) as u32);
@@ -1353,9 +1392,11 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         total.fetched += tally.fetched;
         total.evicted += tally.evicted;
         total.stalled += tally.stalled;
+        total.removed += tally.removed;
     }
     println!("all: {total:?}");
     assert!(total.deleted > 0, "the schedules deleted nothing");
+    assert!(total.removed > 0, "the schedules removed no device");
 }
 
 impl Device {
