@@ -27,8 +27,8 @@ use fongo_sync_core::{Change, DELETED, Gid, Hlc, Value};
 use crate::db::{Db, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
-use crate::registry::Key;
-use crate::replica::{Base, Ctx, Mapped, Replica, TooLarge, Watch, key_fields, mapping, same};
+use crate::registry::{Key, Kind};
+use crate::replica::{Base, Ctx, Mapped, Replica, TooLarge, key_fields, mapping, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, read_row};
 
@@ -611,14 +611,10 @@ impl Replica {
             through.is_some(),
             earlier,
         );
-        if let Some(place) = through {
-            let watch = Watch {
-                entities: decided,
-                ..Watch::default()
-            };
-            if let Some(past) = self.marked_beyond(db, &watch, place)? {
-                return Ok(Edits::Beyond(past));
-            }
+        if let Some(place) = through
+            && let Some(past) = self.parting_beyond(db, &decided, place)?
+        {
+            return Ok(Edits::Beyond(past));
         }
         self.wait_behind(cx, &items, &index);
 
@@ -927,6 +923,64 @@ impl Replica {
             changes[k].gid = live;
         }
         decided
+    }
+
+    /// The latest place past `place` of a marked row standing for one of `entities` that, once
+    /// collected, may leave a member of a group dead or move it into or out of a group: a row
+    /// removed, moved or gone, or one whose owner fields, or fields of an identity, differ from
+    /// its image. Other writes to such a row change no member's life.
+    fn parting_beyond(
+        &self,
+        db: &Db,
+        entities: &BTreeSet<(String, Gid)>,
+        place: &Place,
+    ) -> Result<Option<Place>> {
+        let mut beyond: Option<Place> = None;
+        for (collection, gid) in entities {
+            let Some(idx) = self.registry.index(collection) else {
+                continue;
+            };
+            let c = self.collection(idx);
+            for r in db.query(
+                "SELECT d.seq, d.key, d.gone FROM fongo_ids AS i INDEXED BY fongo_ids_gid
+                   JOIN fongo_dirty AS d ON d.collection = i.collection AND d.key = i.key
+                  WHERE i.collection = ?1 AND i.gid = ?2",
+                &[Value::Text(collection.clone()), Value::Ref(*gid)],
+            )? {
+                let found = (
+                    as_int(&r[0])?,
+                    collection.clone(),
+                    as_text(&r[1])?.to_string(),
+                );
+                if found <= *place || beyond.as_ref().is_some_and(|b| *b >= found) {
+                    continue;
+                }
+                let parts = as_int(&r[2])? != 0
+                    || match (
+                        read_row(db, c, &found.2)?,
+                        mapping(db, collection, &found.2)?,
+                    ) {
+                        (Some(row), Some(m)) => c
+                            .fields
+                            .iter()
+                            .filter(|f| {
+                                matches!(f.kind, Kind::Ref { owned: true, .. })
+                                    || c.identity.iter().any(|set| set.contains(&f.name))
+                            })
+                            .any(|f| {
+                                !same(
+                                    m.image.get(&f.name).unwrap_or(&Value::Null),
+                                    row.get(&f.name).unwrap_or(&Value::Null),
+                                )
+                            }),
+                        _ => true,
+                    };
+                if parts {
+                    beyond = Some(found);
+                }
+            }
+        }
+        Ok(beyond)
     }
 
     /// Notes in `cx` each row left waiting because it names, itself or through other waiting

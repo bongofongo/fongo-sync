@@ -557,7 +557,6 @@ async fn a_set_completed_as_the_install_collects_the_deletion_of_its_books_shelf
 /// reaches past what it was asked to take for the rename: a rename leaves every member of every
 /// pair as live as it was, so no retitle needs it collected first.
 #[tokio::test]
-#[ignore = "a later rename of a consulted shelf grows the first step to every row"]
 async fn a_rename_written_after_edits_to_pairs_leaves_their_steps_as_asked() {
     let schema = [
         "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
