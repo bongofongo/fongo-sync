@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fongo_sync_sqlite::core::{Change, Gid, Value};
-use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
+use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume};
 use sqlx::SqliteConnection;
 use support::world::World;
 
@@ -835,6 +835,137 @@ async fn a_record_whose_row_is_gone_at_a_text_naming_another_row_removes_only_it
     settle(&mut u, &mut v).await;
     assert_eq!(u.rows().await, v.rows().await);
     assert_eq!(v.labels().await, ["md"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// A build under fifteen digits took in 1e16 and then 1e16 + 2 from elsewhere, which those digits
+/// write alike, under one record at [1.0e+16], with the gid of 1e16 + 2 and the image of 1e16; the
+/// application removed 1e16 + 2, and that build marked the removal at the same text. With `held`,
+/// that build had also held the entity of 1e16 + 2 back from its row. The upgrade sends the
+/// removal of 1e16 + 2 and keeps 1e16 as the entity it is everywhere, and an edit of it reaches
+/// every device as an edit of it.
+async fn a_removal_marked_where_a_record_holds_another_rows_image(seed: u64, held: bool) {
+    let world = World::new(seed);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut r) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    for row in ["(1e16, 'md')", "(1e16 + 2, 'mc')"] {
+        run(&mut u.conn, &format!("INSERT INTO p VALUES {row}")).await;
+        let sent = u.push().await;
+        r.take(&sent).await;
+    }
+    run(&mut r.conn, "DELETE FROM p WHERE label = 'mc'").await;
+    run(
+        &mut r.conn,
+        &format!(
+            "UPDATE fongo_ids SET image = (SELECT image FROM fongo_ids WHERE key = '[10000000000000000.0]')
+                 WHERE key = '[10000000000000002.0]';
+             DELETE FROM fongo_ids WHERE key = '[10000000000000000.0]';
+             UPDATE fongo_ids SET key = '[1.0e+16]' WHERE key = '[10000000000000002.0]';
+             UPDATE fongo_dirty SET key = '[1.0e+16]' WHERE key = '[10000000000000002.0]';
+             {}
+             {EARLIER_LAYOUT}",
+            if held {
+                "INSERT INTO fongo_held SELECT collection, gid FROM fongo_ids WHERE key = '[1.0e+16]';"
+            } else {
+                ""
+            }
+        ),
+    )
+    .await;
+    assert_eq!(
+        lines(&mut r.conn, "SELECT key || ' ' || gone FROM fongo_dirty").await,
+        ["[1.0e+16] 2"]
+    );
+    r.replica.install(&mut r.conn).await.unwrap();
+    settle(&mut r, &mut u).await;
+    assert_eq!(r.rows().await, ["md[10000000000000000.0]"], "held {held}");
+    assert_eq!(u.rows().await, r.rows().await, "held {held}");
+    run(&mut r.conn, "UPDATE p SET label = 'md2'").await;
+    settle(&mut r, &mut u).await;
+    assert_eq!(u.rows().await, ["md2[10000000000000000.0]"], "held {held}");
+    assert_eq!(u.rows().await, r.rows().await, "held {held}");
+    assert!(u.recorded_as_rows().await && r.recorded_as_rows().await);
+}
+
+#[tokio::test]
+#[ignore = "the record moves to the row its image names, and the removal marked at its text is dropped"]
+async fn a_removal_marked_where_a_record_holds_another_rows_image_is_sent() {
+    a_removal_marked_where_a_record_holds_another_rows_image(32, false).await;
+}
+
+#[tokio::test]
+#[ignore = "the record moves to the row its image names, and the removal marked at its text is dropped"]
+async fn a_removal_marked_where_a_held_record_holds_another_rows_image_is_sent() {
+    a_removal_marked_where_a_record_holds_another_rows_image(33, true).await;
+}
+
+/// A store an earlier build kept under fifteen digits holds two collections keyed by reals. An
+/// install whose registry holds only one of them upgrades the store and moves that one's keys;
+/// the other's move at the first install or resume whose registry holds it, and none of its rows
+/// is lost.
+#[tokio::test]
+#[ignore = "the upgrade's record that keys are to be moved goes with the first install's registry"]
+async fn keys_of_a_collection_an_upgrading_registry_leaves_out_move_when_it_comes_back() {
+    let world = World::new(34);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let both = || {
+        Registry::new(vec![
+            Collection::natural("p", "p", &["x"])
+                .field("x")
+                .field("label"),
+            Collection::natural("q", "q", &["x"])
+                .field("x")
+                .field("label"),
+        ])
+        .unwrap()
+    };
+    let mut devices = Vec::new();
+    for n in 0..2 {
+        let mut conn = world.connect(n).await;
+        run(
+            &mut conn,
+            &format!("{POINTS}; CREATE TABLE q (x REAL NOT NULL PRIMARY KEY, label TEXT)"),
+        )
+        .await;
+        let replica = Replica::new(both());
+        replica.install(&mut conn).await.unwrap();
+        devices.push(Device { conn, replica });
+    }
+    let [mut u, mut v] = <[Device; 2]>::try_from(devices).ok().unwrap();
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (0.1 + 0.2, 'pt'); INSERT INTO q VALUES (0.5, 'q')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(&mut u.conn, &records_under_fifteen()).await;
+    assert_eq!(
+        lines(
+            &mut u.conn,
+            "SELECT key FROM fongo_ids WHERE collection = 'p'"
+        )
+        .await,
+        ["[0.3]"]
+    );
+    let only_q = Registry::new(vec![
+        Collection::natural("q", "q", &["x"])
+            .field("x")
+            .field("label"),
+    ])
+    .unwrap();
+    Replica::new(only_q).install(&mut u.conn).await.unwrap();
+    let installed = u.replica.install(&mut u.conn).await;
+    assert!(matches!(installed, Err(Error::Suspended)), "{installed:?}");
+    u.replica.resume(&mut u.conn, Resume::Send).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(v.labels().await, ["pt"]);
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
