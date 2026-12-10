@@ -415,6 +415,25 @@ fn every_capability_field_is_named() {
     );
 }
 
+/// Every list in an answer a client reads, written as `null`, as some encoders write an empty
+/// one, reads as empty.
+#[test]
+fn a_list_in_an_answer_written_as_null_reads_as_empty() {
+    let devices: Devices = serde_json::from_str(r#"{"devices":null}"#).unwrap();
+    assert!(devices.devices.is_empty());
+    let missing: MissingBlobs = serde_json::from_str(r#"{"missing":null}"#).unwrap();
+    assert!(missing.missing.is_empty());
+    let complete: CompleteBlobs = serde_json::from_str(r#"{"complete":null}"#).unwrap();
+    assert!(complete.complete.is_empty());
+    let state: BlobState = serde_json::from_str(r#"{"complete":false,"have":null}"#).unwrap();
+    assert!(!state.complete && state.have.is_empty());
+    let caps: Capabilities = serde_json::from_str(
+        r#"{"protocol_version":1,"protocol_versions":null,"blobs":true,"notifications":false,"skew_secs":300}"#,
+    )
+    .unwrap();
+    assert!(caps.protocol_versions.is_empty());
+}
+
 /// A list of versions that is absent, `null` or empty names `protocol_version` alone.
 #[test]
 fn capabilities_without_a_list_of_versions_serve_their_newest_alone() {

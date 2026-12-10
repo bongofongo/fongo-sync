@@ -19,8 +19,8 @@
 //! version 1.
 //!
 //! Later versions add to these messages without breaking the clients from this revision on. A
-//! client ignores any field of a JSON answer it does not know, and reads a code it does not know
-//! as [`ErrorCode::Unknown`]. A code added after this revision comes with a fallback that clients
+//! client ignores any field of a JSON answer it does not know, reads a list in an answer written
+//! as `null` as empty, and reads a code it does not know as [`ErrorCode::Unknown`]. A code added after this revision comes with a fallback that clients
 //! made before the code know, as in
 //! `{"code": "library_lapsed", "message": "...", "fallback": "not_entitled"}`. The two codes this
 //! revision adds carry one too, though every client that reads a fallback knows them:
@@ -608,8 +608,11 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
-    Ok(Option::<Vec<u32>>::deserialize(d)?.unwrap_or_default())
+/// A list in an answer, read as empty where it is `null`, as some encoders write an empty one.
+pub(crate) fn null_as_empty<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }
 
 impl Capabilities {
@@ -1023,6 +1026,7 @@ impl TryFrom<RawDeviceRecord> for DeviceRecord {
 /// Every key a library knows, in the order they were added.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Devices {
+    #[serde(deserialize_with = "null_as_empty")]
     pub devices: Vec<DeviceRecord>,
 }
 

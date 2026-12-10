@@ -349,7 +349,8 @@ state to follow these rules (see [Files](#files)); the client uploads files and 
 those of automatic fields and any the application asks for.
 
 Later versions of the protocol add to it without breaking the clients from this revision on. A
-client ignores any field of a JSON answer it does not know. A server names the versions it serves
+client ignores any field of a JSON answer it does not know, and reads a list written as `null`,
+as some encoders write an empty one, as empty. A server names the versions it serves
 in its capabilities: `protocol_version` is the newest, and `protocol_versions`, when present, lists
 every one, as in `{"protocol_version": 2, "protocol_versions": [1, 2], ...}`; absent, `null` or
 empty, it is `[protocol_version]`. A client goes on where its own version is served. Otherwise it
