@@ -344,6 +344,185 @@ async fn a_title_collected_with_the_deletion_of_its_books_shelf_is_shown() {
     panic!("the trials did not give each order of the writes with each order of the gids");
 }
 
+/// How a replica collects what it wrote.
+#[derive(Clone, Copy, Debug)]
+enum Collecting {
+    Whole,
+    Steps(usize),
+    /// Written with capture suspended, and sent on resuming.
+    Suspended,
+}
+
+/// Collects in steps of about `rows` rows until none are left, checking each step.
+async fn collect_in_steps(p: &mut Peer, rows: usize) {
+    loop {
+        let seen = support::seen(&mut p.conn, &p.replica, &p.taken).await;
+        p.writes.before(&mut p.conn, &p.replica, &seen).await;
+        let step = p.replica.collect_step(&mut p.conn, rows).await.unwrap();
+        p.writes.touched(&step.touched);
+        if step.more {
+            p.writes.after_step(&mut p.conn, &p.replica).await;
+        } else {
+            p.writes.after(&mut p.conn, &p.replica).await;
+        }
+        p.midway().await;
+        if !step.more {
+            return;
+        }
+    }
+}
+
+/// A replica retitles a book whose row shows the book's twin from elsewhere, and in the same
+/// writes leaves its own book dead: `kill` deletes the shelf it is on, the room of that shelf,
+/// or moves the shelf into a room the writes then delete, before or after the title. However
+/// the writes are collected, the title is shown everywhere, whichever of the two books has the
+/// smaller gid.
+async fn retitled_as_its_member_dies(kill: &str) {
+    let schema = [
+        "CREATE TABLE rooms (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE shelves (
+            id INTEGER PRIMARY KEY,
+            room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+            name TEXT)",
+        "CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+            title TEXT,
+            isbn TEXT UNIQUE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("rooms", "rooms", "id").field("name"),
+            Collection::minted("shelves", "shelves", "id")
+                .owner("room_id", "rooms")
+                .field("name"),
+            Collection::minted("books", "books", "id")
+                .owner("shelf_id", "shelves")
+                .field("title")
+                .field("isbn")
+                .identity(&["isbn"]),
+        ])
+        .unwrap()
+    };
+    let rows = "SELECT b.title || ' on ' || s.name FROM books b
+                  JOIN shelves s ON s.id = b.shelf_id ORDER BY 1";
+    let made = |sent: &[Change]| {
+        sent.iter()
+            .find(|c| c.collection == "books" && c.field == DELETED)
+            .map(|c| c.gid)
+            .unwrap()
+    };
+    let kill_sql = match kill {
+        "shelf" => "DELETE FROM shelves WHERE name = 'mine'",
+        "room" => "DELETE FROM rooms WHERE name = 'rmine'",
+        _ => {
+            "UPDATE shelves SET room_id = (SELECT id FROM rooms WHERE name = 'rgone')
+               WHERE name = 'mine'"
+        }
+    };
+    for how in [
+        Collecting::Whole,
+        Collecting::Steps(1),
+        Collecting::Steps(2),
+        Collecting::Suspended,
+    ] {
+        let mut orders = BTreeSet::new();
+        for trial in 0..64 {
+            let first = trial % 2 == 0;
+            let mut hub = Vec::new();
+            let mut peers = make(3, &schema, registry).await;
+            peers[0]
+                .run("INSERT INTO rooms (name) VALUES ('rmine')")
+                .await;
+            peers[0]
+                .run("INSERT INTO shelves (room_id, name) SELECT id, 'mine' FROM rooms")
+                .await;
+            peers[0]
+                .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+                .await;
+            let own = made(&peers[0].push(&mut hub).await);
+            later();
+            peers[1]
+                .run("INSERT INTO rooms (name) VALUES ('rtheirs')")
+                .await;
+            peers[1]
+                .run("INSERT INTO shelves (room_id, name) SELECT id, 'theirs' FROM rooms")
+                .await;
+            peers[1]
+                .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+                .await;
+            let twin = made(&peers[1].push(&mut hub).await);
+            later();
+            peers[0].pull(&hub).await;
+            peers[2].pull(&hub).await;
+            assert_eq!(peers[0].lines(rows).await, ["two on theirs"]);
+            if kill == "move" {
+                peers[0]
+                    .run("INSERT INTO rooms (name) VALUES ('rgone')")
+                    .await;
+                peers[0].push(&mut hub).await;
+                peers[2].pull(&hub).await;
+            }
+            later();
+            let mut writes = vec![kill_sql, "UPDATE books SET title = 'three'"];
+            if kill == "move" {
+                writes.push("DELETE FROM rooms WHERE name = 'rgone'");
+            }
+            if !first {
+                writes.swap(0, 1);
+            }
+            if let Collecting::Suspended = how {
+                peers[0].suspend().await;
+            }
+            for sql in &writes {
+                peers[0].run(sql).await;
+            }
+            match how {
+                Collecting::Whole => {}
+                Collecting::Steps(n) => collect_in_steps(&mut peers[0], n).await,
+                Collecting::Suspended => peers[0].resume(Resume::Send).await,
+            }
+            peers[0].push(&mut hub).await;
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, rows).await,
+                ["three on theirs"],
+                "{kill} collected {how:?}, the title written {}, the replica's own book's gid \
+                 the {} of the two",
+                if first { "last" } else { "first" },
+                if own < twin { "smaller" } else { "larger" }
+            );
+            orders.insert((first, own < twin));
+            if orders.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(
+            orders.len(),
+            4,
+            "the trials did not give each order of the writes with each order of the gids"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "a stepped collect sends the title to the book the deletion of its shelf leaves dead"]
+async fn a_title_collected_with_the_deletion_of_its_books_shelf_is_shown_however_collected() {
+    retitled_as_its_member_dies("shelf").await;
+}
+
+#[tokio::test]
+#[ignore = "a stepped collect sends the title to the book the deletion of its room leaves dead"]
+async fn a_title_collected_with_the_deletion_of_its_books_room_is_shown_however_collected() {
+    retitled_as_its_member_dies("room").await;
+}
+
+#[tokio::test]
+#[ignore = "a stepped collect sends the title to the book a move of its shelf leaves dead"]
+async fn a_title_collected_with_a_move_of_its_books_shelf_into_a_room_deleted_is_shown() {
+    retitled_as_its_member_dies("move").await;
+}
+
 #[tokio::test]
 async fn a_tag_completed_by_a_local_write_joins_its_twin_everywhere() {
     let schema = [
