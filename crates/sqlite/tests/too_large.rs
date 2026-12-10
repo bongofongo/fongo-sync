@@ -462,6 +462,71 @@ async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
     }
 }
 
+/// A row the application makes at the key of an entity from elsewhere, held for its size, which
+/// an apply then gives the entity, and then deletes or moves to another key, is sent deleted or
+/// moved as any row is, collected whole or in steps of one: no collect writes the entity back.
+#[tokio::test]
+#[ignore = "a held row's delete or key move is lost, and a collect writes the row back"]
+async fn a_row_held_for_its_size_given_an_entity_then_deleted_or_moved_is_sent_so() {
+    let schema = ["CREATE TABLE w (a REAL NOT NULL, b TEXT NOT NULL, v TEXT, PRIMARY KEY (a, b))"];
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("w", "w", &["a", "b"])
+                .field("a")
+                .field("b")
+                .field("v"),
+        ])
+        .unwrap()
+    };
+    let writes: [(&str, &[&str]); 2] = [
+        ("DELETE FROM w", &[]),
+        ("UPDATE w SET b = 'y', v = 'mine'", &["0.5 y mine"]),
+    ];
+    for (write, end) in writes {
+        for steps in [false, true] {
+            let case = format!("{write}, in steps {steps}");
+            let mut peers = vec![
+                Peer::new(&schema, registry()).await,
+                Peer::new(&schema, registry()).await,
+            ];
+            for p in peers.iter_mut() {
+                p.replica
+                    .record_max_envelope(&mut p.conn, Some(MAX))
+                    .await
+                    .unwrap();
+            }
+            let mut hub = Vec::new();
+            peers[0]
+                .run("INSERT INTO w VALUES (0.5, 'x', 'theirs')")
+                .await;
+            peers[0].push(&mut hub).await;
+            later();
+            peers[1]
+                .run(&format!("INSERT INTO w VALUES (0.5, 'x', '{}')", long()))
+                .await;
+            assert!(peers[1].push(&mut hub).await.is_empty(), "{case}");
+            peers[1].pull(&hub).await;
+            assert_eq!(
+                peers[1]
+                    .lines("SELECT CAST(length(v) AS TEXT) FROM w")
+                    .await,
+                ["500"],
+                "{case}"
+            );
+            later();
+            peers[1].run(write).await;
+            if steps {
+                peers[1].push_in_steps(&mut hub, 1).await;
+            } else {
+                peers[1].push(&mut hub).await;
+            }
+            settle(&mut peers, &mut hub).await;
+            let rows = "SELECT a || ' ' || b || ' ' || v FROM w ORDER BY 1";
+            assert_eq!(same_everywhere(&mut peers, rows).await, end, "{case}");
+        }
+    }
+}
+
 /// The same write, short, and declared: the ordinary path keeps it, and the held one is refused
 /// until shortened, after which the declaration keeps it too.
 #[tokio::test]

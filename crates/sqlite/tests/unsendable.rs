@@ -882,6 +882,55 @@ async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
     }
 }
 
+/// A row the application makes, held, at the key of an entity from elsewhere, which an apply then
+/// gives it, and then deletes or moves to another key, is sent deleted or moved as any row is,
+/// collected whole or in steps of one: no collect writes the entity back.
+#[tokio::test]
+#[ignore = "a held row's delete or key move is lost, and a collect writes the row back"]
+async fn a_held_row_given_an_entity_then_deleted_or_moved_is_sent_so() {
+    let writes: [(&str, &[&str]); 2] = [
+        ("DELETE FROM tags", &[]),
+        (
+            "UPDATE tags SET tag = 'b', note = 'mine'",
+            &["text b 1 mine"],
+        ),
+    ];
+    for (write, end) in writes {
+        for steps in [false, true] {
+            let case = format!("{write}, in steps {steps}");
+            let mut peers = vec![
+                Peer::new(SCHEMA, registry()).await,
+                Peer::new(SCHEMA, registry()).await,
+            ];
+            let mut hub = Vec::new();
+            peers[0]
+                .run("INSERT INTO tags (tag, n, note) VALUES ('a', 1, 'theirs')")
+                .await;
+            peers[0].push(&mut hub).await;
+            later();
+            peers[1]
+                .run("INSERT INTO tags (tag, n, note) VALUES ('a', 1, CAST(x'ff41' AS TEXT))")
+                .await;
+            assert!(peers[1].push(&mut hub).await.is_empty(), "{case}");
+            peers[1].pull(&hub).await;
+            assert_eq!(
+                peers[1].lines("SELECT hex(note) FROM tags").await,
+                ["FF41"],
+                "{case}"
+            );
+            later();
+            peers[1].run(write).await;
+            if steps {
+                peers[1].push_in_steps(&mut hub, 1).await;
+            } else {
+                peers[1].push(&mut hub).await;
+            }
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(same_everywhere(&mut peers, TAGS).await, end, "{case}");
+        }
+    }
+}
+
 /// A row made while held that a collect in steps passes over, and that a row from elsewhere
 /// with the same identity then joins once it is mended, is sent as the application wrote it,
 /// whichever of the two rows the merge keeps; the trials see both.
