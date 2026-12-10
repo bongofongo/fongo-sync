@@ -1,0 +1,20 @@
+[package]
+name = "fongo-sync-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+fongo-sync-client = { path = "../client" }
+# Without default features: no native-tls (and so no OpenSSL), and no decompression, so a body's
+# size on the wire is its size.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+thiserror.workspace = true
+tracing = "0.1"
+url = "2.5"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
