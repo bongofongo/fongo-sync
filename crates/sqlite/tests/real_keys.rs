@@ -289,3 +289,212 @@ async fn rows_keyed_by_reals_are_sent_found_and_edited_as_themselves() {
     );
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
+
+/// A store a SQLite writing 15 digits of a real kept, as SQLite 3.46 does: what the kernel holds
+/// for each row and what the triggers marked is held under the 15 digits, so two rows those write
+/// alike share one record and one mark. The next install under a SQLite writing reals as the
+/// kernel moves each record to the row it stands for, makes the other row of the pair a row of its
+/// own, and marks every row a mark may stand for: no row is lost, and no edit goes to another.
+#[tokio::test]
+#[ignore = "known fault: records and marks another SQLite kept under fifteen digits stand for the wrong rows"]
+async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand_for() {
+    let world = World::new(4);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (0.1 + 0.2, 'a'), (0.3, 'b'), (1.0 / 3, 'c'), (1e15 + 0.5, 'd'),
+             (1e15, 'e'), (2.0 / 3, 'f'), (0.5, 'g')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(&mut u.conn, "UPDATE p SET label = 'a2' WHERE label = 'a'").await;
+    run(&mut u.conn, "UPDATE p SET label = 'e2' WHERE label = 'e'").await;
+    run(&mut u.conn, "DELETE FROM p WHERE label = 'c'").await;
+    run(&mut u.conn, "UPDATE p SET x = 7.5 WHERE label = 'f'").await;
+    run(&mut u.conn, "INSERT INTO p VALUES (0.1 + 0.7, 'h')").await;
+    // What a SQLite writing 15 digits would hold: one record and one mark for two rows whose
+    // keys those digits write alike, the one first in order kept.
+    let fifteen = "'[' || printf('%!.15g', json_extract(key, '$[0]')) || ']'";
+    run(
+        &mut u.conn,
+        &format!(
+            "UPDATE OR IGNORE fongo_ids SET key = {fifteen} WHERE collection = 'p';
+             DELETE FROM fongo_ids WHERE collection = 'p' AND key <> {fifteen};
+             CREATE TEMP TABLE m AS SELECT collection, {fifteen} AS key, max(at) AS at,
+                 max(gone) AS gone, max(seq) AS seq
+               FROM fongo_dirty WHERE collection = 'p' GROUP BY 1, 2;
+             DELETE FROM fongo_dirty WHERE collection = 'p';
+             INSERT INTO fongo_dirty (collection, key, at, gone, seq)
+               SELECT collection, key, at, gone, seq FROM m;
+             DROP TABLE m;
+             DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'"
+        ),
+    )
+    .await;
+    assert!(
+        lines(&mut u.conn, "SELECT key FROM fongo_ids")
+            .await
+            .contains(&"[0.3]".to_string())
+    );
+    u.replica.install(&mut u.conn).await.unwrap();
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.rows().await, v.rows().await);
+    assert_eq!(u.labels().await, ["b", "a2", "g", "h", "f", "e2", "d"]);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// Reals that fifteen digits write alike, and reals beside them, as keys.
+const NEAR: &[&str] = &[
+    "0.3",
+    "0.1 + 0.2",
+    "1e15",
+    "1e15 + 0.5",
+    "1e15 / 3",
+    "2.0 / 3",
+    "0.5",
+    "1e16",
+    "1e16 + 2",
+    "1.7976931348623157e308",
+    "5e-324",
+];
+
+fn draw(state: &mut u64, below: usize) -> usize {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ (z >> 31)) % below as u64) as usize
+}
+
+/// What a device under a SQLite writing fifteen digits, under an earlier build, would have made
+/// of its records and marks: each under the text that SQLite writes, one for two keys it writes
+/// alike. An install then moves them back.
+fn under_fifteen() -> String {
+    let fifteen = "'[' || printf('%!.15g', json_extract(key, '$[0]')) || ']'";
+    let mut sql = String::new();
+    for table in ["fongo_ids", "fongo_dirty", "fongo_pins"] {
+        sql.push_str(&format!(
+            "UPDATE OR IGNORE {table} SET key = {fifteen} WHERE collection = 'p';
+             DELETE FROM {table} WHERE collection = 'p' AND key <> {fifteen};"
+        ));
+    }
+    sql.push_str(&format!(
+        "UPDATE fongo_bases SET key = {fifteen} WHERE collection = 'p' AND key IS NOT NULL;
+         DELETE FROM fongo_meta WHERE key = 'keys_rekeyed';"
+    ));
+    sql
+}
+
+/// Three devices write rows keyed by reals fifteen digits write alike, edit, remove and move them,
+/// now and then have what they hold put under fifteen digits as an earlier build under such a
+/// SQLite would have, and take what the others send in any order, some of it again. Once
+/// everything is exchanged they show the same rows, each with a record under its own key, and
+/// every row's label is one written at its key: each write labels a row with the key it writes
+/// it at. Under a SQLite writing reals otherwise, the
+/// install refuses. `FONGO_REAL_SEED` and `FONGO_REAL_CASES` set the seed and the cases.
+#[tokio::test]
+#[ignore = "known fault: records and marks another SQLite kept under fifteen digits stand for the wrong rows"]
+async fn devices_writing_rows_keyed_by_near_reals_agree_and_edit_only_those_rows() {
+    let seed: u64 = std::env::var("FONGO_REAL_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20_261_210);
+    let cases: u64 = std::env::var("FONGO_REAL_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(24);
+    let world = World::new(seed);
+    let mut probe = world.connect(99).await;
+    if !alike(&mut probe).await {
+        run(&mut probe, POINTS).await;
+        refused_for(Replica::new(points()).install(&mut probe).await, "p");
+        return;
+    }
+    for case in 0..cases {
+        let mut state = seed ^ case.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let world = World::new(state);
+        let mut devices = Vec::new();
+        for n in 0..3 {
+            devices.push(Device::new(&world, n).await);
+        }
+        let mut sent: Vec<Vec<Vec<Change>>> = vec![Vec::new(); 3];
+        let mut script = Vec::new();
+        for step in 0..60 {
+            let d = draw(&mut state, 3);
+            let x = NEAR[draw(&mut state, NEAR.len())];
+            let y = NEAR[draw(&mut state, NEAR.len())];
+            let act = match draw(&mut state, 12) {
+                0..=2 => format!(
+                    "INSERT OR IGNORE INTO p VALUES ({x}, '@' || json_array({x}) || ' n{step}')"
+                ),
+                3..=4 => {
+                    format!("UPDATE p SET label = '@' || json_array(x) || ' e{step}' WHERE x = {x}")
+                }
+                5 => format!("DELETE FROM p WHERE x = {x}"),
+                6 => format!(
+                    "UPDATE OR IGNORE p SET x = {y}, label = '@' || json_array({y}) || ' m{step}'
+                     WHERE x = {x}"
+                ),
+                7..=8 => "collect".to_string(),
+                9..=10 => "take".to_string(),
+                _ => "fifteen".to_string(),
+            };
+            script.push(format!("{d}: {act}"));
+            let device = &mut devices[d];
+            match act.as_str() {
+                "collect" => {
+                    let changes = device.push().await;
+                    sent[d].push(changes);
+                }
+                "take" => {
+                    let from = (d + 1 + draw(&mut state, 2)) % 3;
+                    if !sent[from].is_empty() {
+                        let batch = draw(&mut state, sent[from].len());
+                        let changes = sent[from][batch].clone();
+                        device.take(&changes).await;
+                    }
+                }
+                "fifteen" => {
+                    run(&mut device.conn, &under_fifteen()).await;
+                    device.replica.install(&mut device.conn).await.unwrap();
+                }
+                sql => run(&mut device.conn, sql).await,
+            }
+        }
+        for _ in 0..6 {
+            for (device, batches) in devices.iter_mut().zip(sent.iter_mut()) {
+                batches.push(device.push().await);
+            }
+            for (d, device) in devices.iter_mut().enumerate() {
+                for (from, batches) in sent.iter().enumerate() {
+                    if from == d {
+                        continue;
+                    }
+                    let mut order: Vec<usize> = (0..batches.len()).collect();
+                    for i in (1..order.len()).rev() {
+                        order.swap(i, draw(&mut state, i + 1));
+                    }
+                    for batch in order {
+                        device.take(&batches[batch]).await;
+                    }
+                }
+            }
+        }
+        let rows = devices[0].rows().await;
+        for device in &mut devices {
+            assert_eq!(device.rows().await, rows, "case {case}: {script:#?}");
+            assert!(device.recorded_as_rows().await, "case {case}: {script:#?}");
+            let wrong = lines(
+                &mut device.conn,
+                "SELECT label || ' at ' || json_array(x) FROM p
+                 WHERE label NOT LIKE '@' || json_array(x) || ' %'",
+            )
+            .await;
+            assert!(wrong.is_empty(), "case {case}: {wrong:?} {script:#?}");
+        }
+    }
+}

@@ -1,4 +1,4 @@
-.PHONY: check deep bench fmt-check lint deny advisories test test-sqlite wasm lean lean-diff FORCE
+.PHONY: check deep bench fmt-check lint deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff FORCE
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
@@ -57,6 +57,16 @@ $(SQLITE_OUT)/lib/libsqlite3.a: $(SQLITE_SRC)/sqlite3.c $(SQLITE_OUT)/lib/source
 
 test-sqlite: $(SQLITE_OUT)/lib/libsqlite3.a
 	$(SQLITE_OTHER) cargo nextest run -p fongo-sync-sqlite -p fongo-sync-client --all-features --locked
+
+# One set of database files passed between the bundled SQLite and the other, a stage under each
+# in turn, starting with the other: tests/sqlite_releases.rs.
+STAGE := cargo test --quiet --locked -p fongo-sync-sqlite --test sqlite_releases -- --ignored
+test-sqlite-pair: $(SQLITE_OUT)/lib/libsqlite3.a
+	@set -e; dir=$$(mktemp -d); export FONGO_RELEASES_DIR=$$dir; echo "in $$dir"; \
+	for stage in 1 2 3 4; do \
+		if [ $$(( stage % 2 )) = 1 ]; then FONGO_RELEASES_STAGE=$$stage $(SQLITE_OTHER) $(STAGE); \
+		else FONGO_RELEASES_STAGE=$$stage $(STAGE); fi; \
+	done
 
 wasm:
 	cargo build -p fongo-sync-protocol --target wasm32-unknown-unknown --locked
