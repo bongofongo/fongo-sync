@@ -437,6 +437,123 @@ async fn a_title_collected_with_a_move_of_its_books_shelf_into_a_room_deleted_is
     retitled_as_its_member_dies("move").await;
 }
 
+/// A replica holds a book whose row shows the book's twin from elsewhere and deletes the shelf
+/// its own book is on. Before it collects, it upgrades: with `set` to a registry that draws the
+/// title and subtitle into one set, after editing the subtitle; else to one that syncs the
+/// subtitle, which only its own row holds. What the install records for the group goes to the
+/// member that the deletion it collects leaves live, so it is shown everywhere, whichever of the
+/// two books has the smaller gid and however the install collects.
+async fn upgraded_as_its_member_dies(set: bool) {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+            title TEXT,
+            isbn TEXT UNIQUE,
+            subtitle TEXT)",
+    ];
+    let registry = |wide: bool, together: bool| {
+        let mut books = Collection::minted("books", "books", "id")
+            .owner("shelf_id", "shelves")
+            .field("title")
+            .field("isbn")
+            .identity(&["isbn"]);
+        if wide {
+            books = books.field("subtitle");
+        }
+        if together {
+            books = books.together(&["title", "subtitle"]);
+        }
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            books,
+        ])
+        .unwrap()
+    };
+    let rows = "SELECT b.title || '/' || COALESCE(b.subtitle, '-') || ' on ' || s.name
+                  FROM books b JOIN shelves s ON s.id = b.shelf_id ORDER BY 1";
+    let made = |sent: &[Change]| {
+        sent.iter()
+            .find(|c| c.collection == "books" && c.field == DELETED)
+            .map(|c| c.gid)
+            .unwrap()
+    };
+    for steps in [None, Some(1), Some(2)] {
+        let mut orders = BTreeSet::new();
+        for _ in 0..64 {
+            let mut hub = Vec::new();
+            let mut peers = make(3, &schema, || registry(set, false)).await;
+            peers[0]
+                .run("INSERT INTO shelves (name) VALUES ('mine')")
+                .await;
+            peers[0]
+                .run(
+                    "INSERT INTO books (shelf_id, title, isbn, subtitle)
+                     SELECT id, 'one', 'i', 'sub' FROM shelves",
+                )
+                .await;
+            let own = made(&peers[0].push(&mut hub).await);
+            later();
+            peers[1]
+                .run("INSERT INTO shelves (name) VALUES ('theirs')")
+                .await;
+            peers[1]
+                .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+                .await;
+            let twin = made(&peers[1].push(&mut hub).await);
+            later();
+            peers[0].pull(&hub).await;
+            peers[2].pull(&hub).await;
+            if set {
+                later();
+                peers[0].run("UPDATE books SET subtitle = 'sub'").await;
+                peers[0].push(&mut hub).await;
+                peers[2].pull(&hub).await;
+            }
+            later();
+            peers[0]
+                .run("DELETE FROM shelves WHERE name = 'mine'")
+                .await;
+            for (n, p) in peers.iter_mut().enumerate() {
+                match steps {
+                    Some(rows) if n == 0 => p.upgrade_in_steps(registry(true, set), rows).await,
+                    _ => p.upgrade(registry(true, set)).await,
+                }
+            }
+            peers[0].push(&mut hub).await;
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, rows).await,
+                ["two/sub on theirs"],
+                "installed {steps:?}, the replica's own book's gid the {} of the two",
+                if own < twin { "smaller" } else { "larger" }
+            );
+            orders.insert(own < twin);
+            if orders.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(
+            orders.len(),
+            2,
+            "the trials did not give each order of the gids"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "the subtitle goes to the smaller book's gid, whose shelf the install's collect deletes"]
+async fn a_field_adopted_as_the_install_collects_the_deletion_of_its_books_shelf_is_shown() {
+    upgraded_as_its_member_dies(false).await;
+}
+
+#[tokio::test]
+#[ignore = "the set goes to the smaller book's gid, whose shelf the install's collect deletes"]
+async fn a_set_completed_as_the_install_collects_the_deletion_of_its_books_shelf_is_shown() {
+    upgraded_as_its_member_dies(true).await;
+}
+
 #[tokio::test]
 async fn a_tag_completed_by_a_local_write_joins_its_twin_everywhere() {
     let schema = [
