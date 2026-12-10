@@ -145,8 +145,9 @@ SQLITE_SRC=<dir>` runs them under another.
 A database kept under a release writing fifteen digits, by an earlier build or by the capture
 triggers while this one refused, holds records and marks under that text, and two rows it writes
 alike under one record; and that build may have taken the mark of one row for the mark of
-another, so that a new row or a removal went unsent. The first install under a SQLite writing
-reals as 3.54.1 does moves each record to the row it stands for: the row whose key values its
+another, so that a new row or a removal went unsent. Every install under a SQLite writing reals
+as 3.54.1 does, since such a build may have kept the database again after the last, moves each
+record to the row it stands for: the row whose key values its
 gid derives from, else the row holding the values of the record's image (that build may have
 collected another row into it), else, of the rows its text may stand for that no other record
 stands for, the one whose text sorts first. It sends, as made then, the removal of each record
@@ -155,8 +156,12 @@ record, mark or found row then stands for is collected as a new row, dated as an
 the rows it adopts, so what was written to it elsewhere wins over it. Every install marks each
 row that a mark of fifteen digits or fewer may stand for, and sends a removal or move such a
 mark records for each record it may stand for whose row is gone. No row is removed but one the
-application removed, and no edit goes to another row; the first such install reads every row and
-record keyed by a real once.
+application removed, and no edit goes to another row. Each install reads every record and found
+row keyed by a real, and every row, of a collection whose key may hold a real: one with a key
+column not of text affinity in a table that is not strict, or declared `REAL` or `ANY` in a
+strict one. What such a build sent meanwhile stays sent: an edit it made to a row and sent as
+another row's, which the install then sets back, is lost, and the row it was made on is collected
+as an install dates the rows it adopts.
 
 A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last

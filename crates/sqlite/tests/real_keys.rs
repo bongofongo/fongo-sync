@@ -392,8 +392,7 @@ async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand
              DELETE FROM fongo_dirty WHERE collection = 'p';
              INSERT INTO fongo_dirty (collection, key, at, gone, seq)
                SELECT collection, key, at, gone, seq FROM m;
-             DROP TABLE m;
-             DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'"
+             DROP TABLE m"
         ),
     )
     .await;
@@ -429,8 +428,7 @@ async fn a_removal_an_earlier_build_took_for_another_row_is_sent() {
     run(
         &mut u.conn,
         "DELETE FROM p WHERE label = 'odd';
-         DELETE FROM fongo_dirty;
-         DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'",
+         DELETE FROM fongo_dirty",
     )
     .await;
     u.replica.install(&mut u.conn).await.unwrap();
@@ -456,8 +454,7 @@ async fn a_row_an_earlier_build_never_collected_is_sent_as_a_new_row() {
     run(
         &mut u.conn,
         "INSERT INTO p VALUES (0.1 + 0.2, 'sum');
-         DELETE FROM fongo_dirty;
-         DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'",
+         DELETE FROM fongo_dirty",
     )
     .await;
     u.replica.install(&mut u.conn).await.unwrap();
@@ -491,8 +488,7 @@ async fn a_record_an_earlier_build_gave_another_rows_image_moves_to_its_own_row(
         "UPDATE fongo_ids SET image = (SELECT image FROM fongo_ids WHERE key = '[1000000000000000.0]')
              WHERE key = '[1000000000000000.5]';
          DELETE FROM fongo_ids WHERE key = '[1000000000000000.0]';
-         UPDATE fongo_ids SET key = '[1.0e+15]' WHERE key = '[1000000000000000.5]';
-         DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'",
+         UPDATE fongo_ids SET key = '[1.0e+15]' WHERE key = '[1000000000000000.5]'",
     )
     .await;
     u.replica.install(&mut u.conn).await.unwrap();
@@ -507,7 +503,6 @@ async fn a_record_an_earlier_build_gave_another_rows_image_moves_to_its_own_row(
 /// a SQLite writing reals as the kernel moves the record to its row, and a row written later at
 /// the text it was held under is a row of its own.
 #[tokio::test]
-#[ignore = "the record stays under the fifteen digits, which a row written there takes"]
 async fn a_record_an_earlier_build_made_after_an_install_of_this_one_moves_at_the_next() {
     let world = World::new(10);
     let mut probe = world.connect(9).await;
@@ -654,8 +649,7 @@ async fn a_record_one_unit_off_goes_to_the_row_its_gid_derives_from_before_the_r
              WHERE key = (SELECT json_array(x) FROM p WHERE label = 'big');
          DELETE FROM fongo_ids WHERE key = (SELECT json_array(x) FROM p WHERE label = 'exact');
          UPDATE fongo_ids SET key = '[7.55339899418917e+204]'
-             WHERE key = (SELECT json_array(x) FROM p WHERE label = 'big');
-         DELETE FROM fongo_meta WHERE key = 'keys_rekeyed'",
+             WHERE key = (SELECT json_array(x) FROM p WHERE label = 'big')",
     )
     .await;
     u.replica.install(&mut u.conn).await.unwrap();
@@ -730,11 +724,7 @@ fn records_under_fifteen() -> String {
 /// What a device would hold had an earlier build run it under a SQLite writing fifteen digits:
 /// its marks and records as [`marks_under_fifteen`] and [`records_under_fifteen`] make them.
 fn under_fifteen() -> String {
-    format!(
-        "{}{}DELETE FROM fongo_meta WHERE key = 'keys_rekeyed';",
-        marks_under_fifteen(),
-        records_under_fifteen()
-    )
+    format!("{}{}", marks_under_fifteen(), records_under_fifteen())
 }
 
 /// Three devices write rows keyed by reals fifteen digits write alike, edit, remove and move them,

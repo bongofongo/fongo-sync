@@ -432,6 +432,34 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
     Ok(())
 }
 
+/// Whether a key column of natural collection `c` may hold a real: one not of text affinity, which
+/// holds a number as text, in a table that is not strict; or one declared `REAL` or `ANY` in a
+/// strict table.
+pub(crate) fn may_hold_real(db: &Db, c: &Collection) -> Result<bool> {
+    let Key::Natural { fields } = &c.key else {
+        return Ok(false);
+    };
+    let info = table_info(db, &c.table)?;
+    let strict = !db
+        .query(
+            "SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND name = ?1 AND strict",
+            &[Value::Text(c.table.clone())],
+        )?
+        .is_empty();
+    Ok(fields.iter().any(|f| {
+        let kind = info
+            .iter()
+            .find(|i| i.name == *f)
+            .map(|i| i.declared.to_uppercase())
+            .unwrap_or_default();
+        if strict {
+            kind == "REAL" || kind == "ANY"
+        } else {
+            kind.contains("INT") || !["CHAR", "CLOB", "TEXT"].iter().any(|t| kind.contains(t))
+        }
+    }))
+}
+
 struct ColumnInfo {
     name: String,
     declared: String,

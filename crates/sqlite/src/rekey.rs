@@ -1,5 +1,5 @@
 //! Keys holding a real that another SQLite wrote, as a release that writes fifteen digits of a
-//! real does: moved by an install, under a SQLite that writes reals as the kernel does, to the
+//! real does: moved by every install, under a SQLite that writes reals as the kernel does, to the
 //! text the kernel writes for the rows they stand for.
 //!
 //! Such text names a row only by rounding: every real within half a unit of its fifteenth digit
@@ -13,42 +13,34 @@ use crate::error::Result;
 use crate::image;
 use crate::key_text;
 use crate::registry::{Collection, Key, Registry};
-use crate::replica::{meta_get, meta_set};
-use crate::tables::{NOW, REMOVED, next_write, where_key};
+use crate::replica::meta_get;
+use crate::tables::{NOW, REMOVED, may_hold_real, next_write, where_key};
 
-/// The `fongo_meta` key recording that the records and found rows were moved to the kernel's
-/// text, which an install does once.
-pub(crate) const REKEYED: &str = "keys_rekeyed";
-
-/// Under a SQLite that writes reals as the kernel does: at every install, marks under the
-/// kernel's text each row a mark holding a real may stand for, since the triggers of a SQLite
-/// that writes reals otherwise may have marked it; and once, moves each record and found row held
-/// under other text to the kernel's text for its row, marks as removed each record keyed by a
-/// real whose row is gone unmarked, and marks each adopted row keyed by a real that nothing stands
-/// for.
+/// Under a SQLite that writes reals as the kernel does, at every install, for each natural
+/// collection whose key may hold a real ([`may_hold_real`]): moves each record and found row held
+/// under other text to the kernel's text for its row; marks under the kernel's text each row a
+/// mark holding a real may stand for, since the triggers of a SQLite that writes reals otherwise
+/// may have marked it; marks as removed each record keyed by a real whose row is gone unmarked;
+/// and marks each adopted row keyed by a real that nothing stands for. A build before this one
+/// may have kept the store under such a SQLite since the last install.
 pub(crate) fn rekey(db: &Db, registry: &Registry) -> Result<()> {
     if !key_text::alike(db)? {
         return Ok(());
     }
-    let once = meta_get(db, REKEYED)?.is_none();
     for c in registry.collections() {
         let Key::Natural { fields } = &c.key else {
             continue;
         };
-        if once {
-            records(db, c, fields)?;
-            found(db, c, fields)?;
+        if !may_hold_real(db, c)? {
+            continue;
         }
+        records(db, c, fields)?;
+        found(db, c, fields)?;
         marks(db, c)?;
-        if once {
-            lost(db, c, fields)?;
-            if meta_get(db, &format!("adopted:{}", c.name))?.is_some() {
-                unrecorded(db, c, fields)?;
-            }
+        lost(db, c, fields)?;
+        if meta_get(db, &format!("adopted:{}", c.name))?.is_some() {
+            unrecorded(db, c, fields)?;
         }
-    }
-    if once {
-        meta_set(db, REKEYED, Value::Int(1))?;
     }
     Ok(())
 }
@@ -298,9 +290,13 @@ fn fifteen(parts: &[Value]) -> bool {
     })
 }
 
-/// The condition that a key of `table`, as JSON, holds a number written as a real.
+/// The condition that a key of `table`, as JSON, holds a number written as a real, which has a
+/// point or an exponent.
 fn holds_real(table: &str) -> String {
-    format!("EXISTS (SELECT 1 FROM json_each({table}.key) WHERE type = 'real')")
+    format!(
+        "({table}.key GLOB '*[.eE]*'
+          AND EXISTS (SELECT 1 FROM json_each({table}.key) WHERE type = 'real'))"
+    )
 }
 
 /// The key values of the rows of `c` a key reading as `parts` may stand for: its other values
