@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
-use fongo_sync_client::protocol::api::{BatchPage, ErrorBody, ErrorCode};
+use fongo_sync_client::protocol::api::{BatchPage, BlobInfo, ErrorBody, ErrorCode};
 use fongo_sync_client::protocol::{
     BlobId, ContentHash, DeviceId, Envelope, FileRef, LibraryId, LibraryKeys, SigningKey,
     WrapSecret, open,
@@ -31,9 +31,9 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
-    Credentials, Error, FileStatus, Method, Request, Response, SyncReport, Transport,
-    TransportError, add_device, create_library_with, download, fetch, join_library_with, may_drop,
-    note_files, remove_device, sync, upload,
+    Credentials, Error, FileRefusal, FileStatus, Method, Request, Response, SyncReport, Transport,
+    TransportError, add_device, create_library_with, download, fetch, file_status,
+    join_library_with, may_drop, note_files, remove_device, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -1195,16 +1195,41 @@ impl World {
         }
     }
 
+    /// Whether the final state still refuses `file` the upload `refusal` stopped: a file too large
+    /// for its layout or for the server, or a library at its limit of records. No other refusal
+    /// outlasts the quiet end.
+    fn refusal_stands(&self, refusal: FileRefusal, file: &FileRef) -> bool {
+        match refusal {
+            FileRefusal::TooLarge => match file.layout() {
+                Err(_) => true,
+                Ok(layout) => self
+                    .server
+                    .with(|s| s.caps.max_blob_bytes)
+                    .is_some_and(|max| BlobInfo::from(layout).size > max),
+            },
+            FileRefusal::LibraryFull => {
+                let records = self.server.files(self.keys.id).records();
+                self.server
+                    .with(|s| s.max_records)
+                    .is_some_and(|max| records >= max)
+            }
+            _ => false,
+        }
+    }
+
     /// Once quiet, and once uploads and downloads have run: every content a device's state names
     /// in an automatic field and the server holds complete is held by that device; no on-demand
     /// content is queued unasked; every content a device asked for, names and the server holds
     /// complete is held once asked again; no upload row is left for a file its device holds and
     /// the server holds complete, and every file a device holds and queues to upload with no
-    /// refusal is complete on the server; and every content a device names that some device once
-    /// held is held by some device or complete on the server, unless it was deleted within a limit
-    /// of the protocol, a device wrote a reference to it without its bytes after some device let go
-    /// of it, or it went with a removed device before it was uploaded. Every upload a device lets
-    /// go of along the way is complete on the server.
+    /// refusal is complete on the server; every content a device holds and some device's state
+    /// names is complete on the server, queued or not, unless its upload stands refused for a
+    /// reason the final state still gives (a file too large, a library at its limit of records) or
+    /// one of the excuses that follow covers it; and every content a device names that some
+    /// device once held is held by some device or complete on the server, unless it was deleted
+    /// within a limit of the protocol, a device wrote a reference to it without its bytes after
+    /// some device let go of it, or it went with a removed device before it was uploaded. Every
+    /// upload a device lets go of along the way is complete on the server.
     async fn available(&mut self) {
         for _ in 0..3 {
             for d in 0..self.devices.len() {
@@ -1297,6 +1322,38 @@ impl World {
                          but the server lacks it"
                     );
                 }
+            }
+        }
+        let library = self.keys.id;
+        let mut owed = Vec::new();
+        for (d, device) in self.devices.iter_mut().enumerate() {
+            for &k in &named {
+                let file = content(k);
+                if device.store.holds(&file) && !files.is_complete(&key.blob_id(&file.hash)) {
+                    let status = file_status(&mut device.conn, library, &[file])
+                        .await
+                        .unwrap()[0];
+                    owed.push((d, k, status));
+                }
+            }
+        }
+        for (d, k, status) in owed {
+            let file = content(k);
+            match status {
+                FileStatus::ToUpload {
+                    refused: Some(refusal),
+                } => assert!(
+                    self.refusal_stands(refusal, &file),
+                    "device {d} holds content {k}, which is named and the server lacks, \
+                     refused as {refusal:?}, which the final state does not give"
+                ),
+                _ => assert!(
+                    self.lost.contains(&file.hash)
+                        || self.bare_after_eviction.contains(&file.hash)
+                        || self.held_by_removed.contains(&file.hash),
+                    "device {d} holds content {k}, which is named, but the server lacks it \
+                     ({status:?})"
+                ),
             }
         }
         for k in named {
