@@ -50,7 +50,8 @@ last of the 2^48 a clock holds: a making dated at exactly 0 reads as such an ado
 (`Made::Adopted`), and a write dated in the last millisecond cannot be followed, so a deletion
 made after it elsewhere loses to it. Writes made while capture is suspended are dated after
 every write captured before the suspend, in no known order among themselves; a row captured before the suspend keeps its
-place, even if it was written again while suspended. A row that cannot be collected yet, such as
+place, even if it was written again while suspended. That rule is permanent: later versions keep
+it. A row that cannot be collected yet, such as
 one naming a row that has no entity yet, waits, and is dated when it is collected at last, so it
 can come after rows written later.
 
@@ -123,7 +124,12 @@ collections, and 28% more the first time. An
 application that uses `REPLACE`, or an insert or update `OR REPLACE`, on a synced table with a
 unique index must write with `PRAGMA recursive_triggers` on: with it off SQLite runs no trigger
 for a row such a statement removes because another row takes its value, so the removal is never
-collected and the row stays on the other devices. With it on the removal is sent as a delete. A natural
+collected and the row stays on the other devices. With it on the removal is sent as a delete. A row
+`REPLACE` writes at its own key is an edit of the record there, and only its changed fields are
+sent, where SQLite runs no delete trigger for the row it replaces, as with the pragma off. That
+rule is permanent: later versions keep it. With the pragma on, this version collects such a
+replace as the removal of the row and a new record at its key, as it collects a `DELETE` and an
+`INSERT`. A natural
 key holds integers and text: a real is recorded to 15 significant digits,
 so a row whose key needs more is not sent. A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last
@@ -252,7 +258,8 @@ The merge rules are a function of the set of changes seen, with no condition on 
 are `model::view` and a replica whose registry had a collection when that collection's changes
 arrived. A field merged by clock takes the change with the later clock and, of two at exactly one
 clock, the greater value; a field merged by greatest value takes the greater value and, of two
-equal ones, the later clock. Values have one total order: NULL, then numbers, then text, blobs and
+equal ones, the later clock. That a tie at one clock goes to the greater value is permanent:
+later versions keep it. Values have one total order: NULL, then numbers, then text, blobs and
 references, each by bytes. Numbers compare exactly as numbers, an integer just below a real of
 equal value, and two values are equal only when identical, so the integer 1 and the real 1.0 stay
 different values.
@@ -453,6 +460,15 @@ use the application on that device nor extract its stored secrets, so the applic
 rejoin only behind the recovery code or the device's own lock, never by itself, and warns before
 removing the last device, after which only the recovery code adds one. The protocol carries no
 device names; an application keeps them in its own synced data.
+Each device key is used by one database. A database restored from a backup, or copied to another
+machine, must join the library again as a new device before it syncs, with new credentials from
+the recovery code (`join_library`) or from another device (`Credentials::for_new_device` and
+`add_device`), and the key it was restored under is removed once no database uses it. Under that
+key the server takes it and the database it was taken from for one device, and the settled
+position one of them reports can stand for changes only the other holds, so a file only the other
+refers to can be deleted. The protocol carries no way to tell them apart. A sync that receives a
+change this database's node wrote and this database did not reports it in `applied.shared`, as a
+`SharedNode` that is `here`: the sign of such a copy, though not every copy shows it.
 `sync_with` takes an `Apply` that applies each batch in the client's transaction, so what an
 application derives from the rows an apply touched is committed with them and the cursor, and that
 is called once a pull has read the whole log, before the outbox is sent.

@@ -721,25 +721,71 @@ async fn a_row_insert_or_replace_removes_is_collected_as_removed() {
     peer.settled().await;
 }
 
-/// The same cause at a row's own key: the replaced row is taken for an edit of the row it
-/// replaced, so only its changed fields are sent, where deleting the row and inserting it again
-/// sends a tombstone and a new entity with every field. Which of the two a replace at a row's own
-/// key should be is not decided; this test states the second.
+/// A minted and a natural collection whose table has a unique index besides its key.
+fn replacing_both() -> [(&'static str, Vec<&'static str>, fongo_sync_sqlite::Registry); 2] {
+    let (minted, registry) = replacing();
+    let natural = fongo_sync_sqlite::Registry::new(vec![
+        fongo_sync_sqlite::Collection::natural("t", "t", &["u"])
+            .field("u")
+            .field("v"),
+    ])
+    .unwrap();
+    [
+        ("minted", minted, registry),
+        (
+            "natural",
+            vec!["CREATE TABLE t (id INTEGER PRIMARY KEY, u TEXT NOT NULL UNIQUE, v TEXT)"],
+            natural,
+        ),
+    ]
+}
+
+/// What each way of replacing a row at its own key sends, with `PRAGMA recursive_triggers` as
+/// given.
+async fn replaced_at_own_key(recursive: &str) -> Vec<String> {
+    let mut sent_by = Vec::new();
+    for (kind, schema, registry) in replacing_both() {
+        let mut peer = steady_one(&schema, registry).await;
+        // The write check takes a replaced row for a new one, every field of it to be sent.
+        peer.checking = false;
+        peer.run(&format!("PRAGMA recursive_triggers = {recursive}"))
+            .await;
+        peer.run("INSERT INTO t (id, u, v) VALUES (1, 'a', 'x')")
+            .await;
+        let mut log = Vec::new();
+        peer.push(&mut log).await;
+        for replace in [
+            "INSERT OR REPLACE INTO t (id, u, v) VALUES (1, 'a', 'z')",
+            "REPLACE INTO t (id, u, v) VALUES (1, 'a', 'w')",
+        ] {
+            peer.run(replace).await;
+            let sent = peer.push(&mut log).await;
+            let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
+            sent_by.push(format!("{kind}, {replace}: {fields:?}"));
+        }
+    }
+    sent_by
+}
+
+/// A row `REPLACE` writes at its own key, where SQLite runs no delete trigger for the row it
+/// replaces, is an edit of that row: only its changed fields are sent, as for an update, in a
+/// minted collection and a natural one. A permanent rule.
 #[tokio::test]
-#[ignore = "open decision: whether a row INSERT OR REPLACE makes at its own key is a new row or an edit of the old one"]
-async fn a_row_insert_or_replace_makes_at_its_key_is_a_new_row() {
-    let (schema, registry) = replacing();
-    let mut peer = steady_one(&schema, registry).await;
-    peer.run("INSERT INTO t (id, u, v) VALUES (1, 'a', 'x')")
-        .await;
-    let mut log = Vec::new();
-    peer.push(&mut log).await;
-    peer.run("INSERT OR REPLACE INTO t (id, u, v) VALUES (1, 'a', 'z')")
-        .await;
-    peer.checking = false;
-    let sent = peer.push(&mut log).await;
-    let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
-    assert_eq!(fields, ["$deleted", "$deleted", "u", "v"], "{sent:?}");
+async fn a_row_replace_makes_at_its_own_key_is_an_edit_of_the_old_one() {
+    for sent in replaced_at_own_key("OFF").await {
+        assert!(sent.ends_with(r#": ["v"]"#), "{sent}");
+    }
+}
+
+/// The same rule where SQLite runs the delete trigger for the row a replace removes, as an
+/// application that replaces rows of a table with a unique index must have it do: the kernel
+/// then collects a removal and a new record, as for a DELETE and an INSERT.
+#[tokio::test]
+#[ignore = "known gap: with recursive_triggers on, a REPLACE at a row's own key is collected as a removal and a new record"]
+async fn a_row_replace_makes_at_its_own_key_with_recursive_triggers_is_an_edit() {
+    for sent in replaced_at_own_key("ON").await {
+        assert!(sent.ends_with(r#": ["v"]"#), "{sent}");
+    }
 }
 
 /// Found by `two_replicas_on_clocks_of_their_own_match_the_model` at the default seed: a row
