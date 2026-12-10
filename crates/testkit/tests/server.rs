@@ -3,6 +3,7 @@ use std::net::TcpStream;
 
 use fongo_sync_client::protocol::api::{Capabilities, ErrorBody, ErrorCode, devices_path};
 use fongo_sync_client::protocol::sign_request;
+use fongo_sync_client::sqlite::core::Value;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{Credentials, Error, Method, Request, Response, Transport};
 use fongo_sync_testkit::http::{self, HttpResponse};
@@ -89,6 +90,19 @@ async fn three_devices_converge_on_rows_references_and_natural_keys() {
     assert!(
         note.ends_with(&format!("book_id={gid} body='Dorothea'")),
         "{note}"
+    );
+
+    let changes = server.changes(devices[0].credentials.library());
+    assert!(
+        changes.iter().any(|c| c.collection == "books"
+            && c.field == "title"
+            && c.value == Value::Text("Middlemarch".into())),
+        "the server's log opens with the library keys: {changes:#?}"
+    );
+    assert!(
+        server
+            .changes(Credentials::for_new_library().unwrap().library())
+            .is_empty()
     );
 }
 

@@ -12,6 +12,8 @@
 //!   rows and the same merged state.
 //! - [`http::serve`] answers HTTP on a loopback port with a closure, for the other services an
 //!   application talks to, such as a site it signs in through.
+//! - [`schema::left_out`] lists the tables outside the registry that name a synced table, whose
+//!   rows stay on one device while the rows they name sync.
 //!
 //! Nothing here opens a connection beyond loopback, reads the environment or writes a file.
 //!
@@ -54,6 +56,7 @@
 
 mod devices;
 pub mod http;
+pub mod schema;
 mod server;
 
 pub use devices::{Device, assert_converged, join, new_library, settle};
