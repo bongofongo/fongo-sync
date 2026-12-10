@@ -1446,7 +1446,7 @@ pub fn refusal(spec: &Spec) -> Option<Refusal> {
         if let Some(bad) = all.iter().find(|n| !is_identifier(n)) {
             return registry(format!("{bad:?} is not an identifier"));
         }
-        if !names.insert(c.name.clone()) {
+        if !names.insert(c.name.to_ascii_lowercase()) {
             return registry(format!("{} twice", c.name));
         }
         let fields: Vec<&str> = c.fields.iter().map(|f| f.name.as_str()).collect();
