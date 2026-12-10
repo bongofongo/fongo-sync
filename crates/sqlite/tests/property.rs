@@ -646,7 +646,8 @@ impl Peer {
     /// on, 1 writes a tag's note and deletes the shelf of the book that entity is on, and 2
     /// writes a note and moves the book that entity is on to a shelf of its own, then deletes
     /// that shelf. The record is the `n`th row, or the first after it, that offers this; where
-    /// none does, two rows that would are first declared one record.
+    /// none does, two rows that would are first declared one record, made here on two shelves
+    /// of their own where the replica holds no such two.
     async fn written_as_it_dies(
         &mut self,
         n: usize,
@@ -669,10 +670,34 @@ impl Peer {
                   ORDER BY 1, 2",
             ),
         };
-        let pairs: Vec<(i64, i64)> = sqlx::query_as(pairs)
+        let mut found: Vec<(i64, i64)> = sqlx::query_as(pairs)
             .fetch_all(&mut self.conn)
             .await
             .unwrap();
+        if found.is_empty() {
+            for side in ["a", "b"] {
+                self.run(&format!(
+                    "INSERT OR IGNORE INTO shelves (name) VALUES ('apart{side}')"
+                ))
+                .await;
+                self.run(&format!(
+                    "INSERT INTO books (shelf_id, title, seen)
+                     SELECT id, 'apart{v}', 0 FROM shelves WHERE name = 'apart{side}'"
+                ))
+                .await;
+                if kind == 2 {
+                    self.run(&format!(
+                        "INSERT INTO notes (book_id, body) SELECT max(id), 'apart{v}' FROM books"
+                    ))
+                    .await;
+                }
+            }
+            found = sqlx::query_as(pairs)
+                .fetch_all(&mut self.conn)
+                .await
+                .unwrap();
+        }
+        let pairs = found;
         let Some(&(a, b)) = pairs.get(n % pairs.len().max(1)) else {
             return Ok(());
         };
@@ -1282,6 +1307,29 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => Just(Op::Push),
         6 => (any::<u64>(), any::<bool>(), any::<bool>()).prop_map(|(a, b, c)| Op::Deliver(a, b, c)),
         4 => (0usize..5, any::<bool>()).prop_map(|(a, b)| Op::Log(a, b)),
+    ]
+}
+
+/// Writes made as their member dies, often, among the writes that make shelves, books, notes and
+/// tags and the exchanges that make members one.
+fn arb_op_dying() -> impl Strategy<Value = Op> {
+    let n = 0usize..6;
+    let v = 0u8..3;
+    prop_oneof![
+        3 => v.clone().prop_map(Op::AddShelf),
+        8 => (n.clone(), v.clone(), 0u8..4).prop_map(|(a, b, c)| Op::AddBook(a, b, c)),
+        3 => (n.clone(), 0u8..4).prop_map(|(a, b)| Op::SetIsbn(a, b)),
+        2 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::SetTitle(a, b)),
+        3 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::AddNote(a, b)),
+        2 => (n.clone(), 0u8..2).prop_map(|(a, b)| Op::AddTag(a, b)),
+        1 => n.clone().prop_map(Op::DeleteShelf),
+        1 => n.clone().prop_map(Op::DeleteBook),
+        12 => (n.clone(), 0u8..3, v.clone(), any::<bool>())
+            .prop_map(|(a, b, c, d)| Op::WrittenAsItDies(a, b, c, d)),
+        1 => Just(Op::Upgrade),
+        4 => Just(Op::Sync),
+        4 => Just(Op::Push),
+        4 => (any::<u64>(), any::<bool>(), any::<bool>()).prop_map(|(a, b, c)| Op::Deliver(a, b, c)),
     ]
 }
 
@@ -1911,7 +1959,12 @@ fn run_back(
             .map_err(|e| format!("while exchanging everything: {e}"))?;
         check(&mut peers, copied).await
     });
-    outcome.map_err(|e| format!("{e}\n\n{}", reproduction(found, seed, every, back, script)))
+    outcome.map_err(|e| {
+        format!(
+            "{e}\n\n{}",
+            reproduction(found, seed, every, back, script, step)
+        )
+    })
 }
 
 /// The registry of a version older than [`registry`]`(false)`: without the series and their
@@ -2478,13 +2531,22 @@ async fn copy(
 }
 
 /// A failing case as a test to paste below.
-fn reproduction(found: bool, seed: u64, every: u64, back: u64, script: &[(usize, Op)]) -> String {
-    let run = match (found, every, back) {
-        (false, 0, 0) => format!("run({seed}, &script)"),
-        (true, 0, 0) => format!("run_found({seed}, &script)"),
-        (found, every, 0) => format!("run_on(SCHEMA, {found}, {seed}, {every}, &script, None)"),
-        (found, every, back) => {
-            format!("run_back(SCHEMA, {found}, {seed}, {every}, {back}, &script, None)")
+fn reproduction(
+    found: bool,
+    seed: u64,
+    every: u64,
+    back: u64,
+    script: &[(usize, Op)],
+    step: Option<Option<usize>>,
+) -> String {
+    let run = match (found, every, back, step) {
+        (false, 0, 0, None) => format!("run({seed}, &script)"),
+        (true, 0, 0, None) => format!("run_found({seed}, &script)"),
+        (found, every, 0, step) => {
+            format!("run_on(SCHEMA, {found}, {seed}, {every}, &script, {step:?})")
+        }
+        (found, every, back, step) => {
+            format!("run_back(SCHEMA, {found}, {seed}, {every}, {back}, &script, {step:?})")
         }
     };
     let steps: Vec<String> = script
@@ -2511,6 +2573,15 @@ fn resend_cases() -> u32 {
     match std::env::var("PROPTEST_CASES") {
         Ok(_) => cases(),
         Err(_) => 8,
+    }
+}
+
+/// Cases of the property collecting a row at a time: a quarter of [`cases`] by default;
+/// `PROPTEST_CASES` sets both.
+fn dying_cases() -> u32 {
+    match std::env::var("PROPTEST_CASES") {
+        Ok(_) => cases(),
+        Err(_) => cases() / 4,
     }
 }
 
@@ -2547,6 +2618,31 @@ proptest! {
         script in proptest::collection::vec((0usize..5, arb_op()), 0..300)
     ) {
         let outcome = run_back(SCHEMA, found, seed, every, back, &script, None);
+        if let Err(error) = outcome {
+            prop_assert!(false, "{}", error);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: dying_cases(),
+        rng_seed: rng_seed(),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+    /// The same, with every replica collecting a row at a time, the writes of two of them drawn
+    /// from [`arb_op_dying`], so that a step that sends a write to a member a row past it leaves
+    /// dead is met.
+    #[test]
+    fn replicas_collecting_a_row_at_a_time_agree_as_members_die(
+        seed in any::<u64>(),
+        found in any::<bool>(),
+        every in prop_oneof![Just(0u64), Just(1), Just(3), Just(8), Just(40)],
+        back in prop_oneof![Just(0u64), Just(1), Just(2), Just(40)],
+        script in proptest::collection::vec((0usize..2, arb_op_dying()), 0..120)
+    ) {
+        let outcome = run_back(SCHEMA, found, seed, every, back, &script, Some(Some(1)));
         if let Err(error) = outcome {
             prop_assert!(false, "{}", error);
         }

@@ -12,6 +12,7 @@ filter = '''
 package(fongo-sync-sqlite) & (
     (binary(property) & (
         test(=replicas_agree_with_the_model_at_every_step_and_show_its_view_at_the_end)
+        | test(=replicas_collecting_a_row_at_a_time_agree_as_members_die)
         | test(=replicas_sharing_a_node_agree_with_the_model_at_every_step_and_show_its_view_at_the_end)
         | test(=what_a_replica_resends_shows_its_rows_elsewhere)
         | test(=a_half_delivered_set_is_not_sent_by_an_unrelated_edit)))
