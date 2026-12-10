@@ -718,8 +718,9 @@ impl Replica {
         // Adopting, a field the application wrote since is left as it wrote it: the image takes
         // the target, so the collect after finds the application's value as its edit.
         let mut values = values;
-        // So is a field of a row collecting held back for its size, or left waiting behind one:
-        // the write it holds back is the application's, collected once it fits.
+        // So is a field of a row collecting held back whole, for its size or as unsendable, or
+        // left waiting behind one: the write it holds back is the application's, collected once
+        // it can be sent.
         let holding = cx.keeps_write(&c.name, &key);
         let keeping = cx.adopting || holding;
         // A row removed or made again since stands for no recorded entity: it is left to the
@@ -833,8 +834,8 @@ impl Replica {
         let Some(key) = rows.slots[i].key.clone() else {
             return Ok(true);
         };
-        // A row a merge or a delete gives up that holds a write back for its size, or waits behind
-        // one that does, waits, as one another table holds does, until the write fits and is
+        // A row a merge or a delete gives up that holds a write back whole, or waits behind one
+        // that does, waits, as one another table holds does, until the write can be sent and is
         // collected onto its entity.
         if rows.slots[i].doomed && cx.keeps_write(&c.name, &key) {
             return Ok(false);

@@ -246,18 +246,21 @@ pub struct SharedNode {
 
 /// An entity whose row could not be written, a row a merge gave up that another table will not
 /// let go of, or a row a merge or a delete from elsewhere would give up while it holds a write
-/// back for its size ([`TooLarge`]) or waits behind one that does; that last waits until the
-/// application shortens the value, and needs nothing else. When the kernel cannot resolve what holds it back, such as a partial unique
-/// index another row already satisfies, the application can read the entity's merged values with
-/// [`Replica::merged`], change its own rows, and call [`Replica::apply`] with no changes to try
-/// again. [`Replica::made`] and [`Replica::written_here`] let one replica alone make that change.
+/// back whole, for its size ([`TooLarge`]) or because it cannot be sent as written
+/// ([`Unsendable`]), or waits behind one that does; that last waits until the application
+/// shortens or rewrites the value, and needs nothing else. When the kernel cannot resolve what
+/// holds it back, such as a partial unique index another row already satisfies, the application
+/// can read the entity's merged values with [`Replica::merged`], change its own rows, and call
+/// [`Replica::apply`] with no changes to try again. [`Replica::made`] and
+/// [`Replica::written_here`] let one replica alone make that change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Held {
     pub collection: String,
     pub gid: Gid,
     /// The key of the entity's local row, when it has one.
     pub key: Option<String>,
-    /// Why its row cannot be written on this connection, where the kernel can tell.
+    /// Why its row cannot be written on this connection, where the kernel can tell; `None` for a
+    /// row that waits on anything else, such as a write held back whole.
     pub reason: Option<HeldReason>,
 }
 
