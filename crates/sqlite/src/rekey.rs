@@ -6,9 +6,9 @@
 //! is written the same, so one text may stand for several rows, and reads as a real that is none
 //! of them. The rows a text may stand for are those whose reals lie within that span ([`near`]).
 
-use fongo_sync_core::Value;
+use fongo_sync_core::{Gid, Value};
 
-use crate::db::{Db, as_int, as_text, main_table, quoted};
+use crate::db::{Db, as_gid, as_int, as_text, main_table, quoted};
 use crate::error::Result;
 use crate::image;
 use crate::key_text;
@@ -53,9 +53,11 @@ pub(crate) fn rekey(db: &Db, registry: &Registry) -> Result<()> {
     Ok(())
 }
 
-/// Each record held under other text than the kernel's for the values its image holds moves to
-/// the row it stands for: the row holding those values, else, of the rows the text may stand for
-/// that no record stands for, the one whose text sorts first.
+/// Each record held under other text than the kernel's for the row it stands for moves to that
+/// row: the row whose key values its gid derives from, else the row holding its image's values,
+/// else, of the rows the text may stand for that no record stands for, the one whose text sorts
+/// first. A build under fifteen digits may have collected another row of the text into the
+/// image, so the gid decides first.
 fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     let held = db.query(
         &format!(
@@ -83,17 +85,22 @@ fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
         let Some(own) = key_text::write(&values) else {
             continue;
         };
-        if own == text {
+        let gid = as_gid(&row[2])?;
+        if own == text && Gid::derive(&c.name, &values) == gid {
             continue;
         }
-        let to = if exists(db, c, &values)? {
+        let rows = near(db, c, &parts)?;
+        let derived = rows
+            .iter()
+            .find(|v| Gid::derive(&c.name, v) == gid)
+            .and_then(|v| key_text::write(v));
+        let to = if derived.is_some() {
+            derived
+        } else if exists(db, c, &values)? {
             Some(own)
         } else {
             let mut free = Vec::new();
-            for t in near(db, c, &parts)?
-                .iter()
-                .filter_map(|v| key_text::write(v))
-            {
+            for t in rows.iter().filter_map(|v| key_text::write(v)) {
                 if t == text || !recorded(db, c, &t)? {
                     free.push(t);
                 }
@@ -111,7 +118,7 @@ fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
                 }
                 // A record of the same entity under the kernel's text already: the other is
                 // left over.
-                Some(gid) if gid == row[2] => drop_record(db, c, &text)?,
+                Some(other) if other == row[2] => drop_record(db, c, &text)?,
                 Some(_) => {}
             }
         }

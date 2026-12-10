@@ -410,7 +410,6 @@ async fn a_row_an_earlier_build_never_collected_is_sent_as_a_new_row() {
 /// its gid stands for and collects the other as a new row: neither row is removed, and no edit
 /// goes to another row.
 #[tokio::test]
-#[ignore = "known fault: the record moves to the row of its image, not of its gid"]
 async fn a_record_an_earlier_build_gave_another_rows_image_moves_to_its_own_row() {
     let world = World::new(8);
     let mut probe = world.connect(9).await;
