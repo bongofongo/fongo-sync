@@ -1540,6 +1540,7 @@ async fn the_application_resolves_what_the_kernel_reports_waiting() {
             collection: "books".into(),
             gid: theirs,
             key: None,
+            reason: None,
         }]
     );
     let replica = peers[1].replica.clone();

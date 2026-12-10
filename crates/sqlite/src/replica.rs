@@ -217,6 +217,19 @@ pub struct Held {
     pub gid: Gid,
     /// The key of the entity's local row, when it has one.
     pub key: Option<String>,
+    /// Why its row cannot be written on this connection, where the kernel can tell.
+    pub reason: Option<HeldReason>,
+}
+
+/// Why a held entity's row cannot be written on the connection that reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HeldReason {
+    /// Writing a row of the entity's collection binds `needed` variables, and this connection
+    /// binds at most `allowed` to a statement (`SQLITE_LIMIT_VARIABLE_NUMBER`), lowered since the
+    /// install, which refuses a connection that binds too few. An apply on a connection that binds
+    /// enough writes the row.
+    VariableLimit { needed: usize, allowed: usize },
 }
 
 /// A local edit not yet sent and a remote edit to the same field, neither made after seeing the
@@ -2821,6 +2834,7 @@ impl Replica {
         let facts = Facts { db };
         let mut session = ev.session(&facts);
         let mut held = Vec::new();
+        let allowed = db.variable_limit();
         for r in db.query(
             "SELECT collection, gid FROM fongo_held ORDER BY collection, gid",
             &[],
@@ -2840,10 +2854,19 @@ impl Replica {
                     .next()
                     .map(|(k, _)| k);
             }
+            let needed = self
+                .registry
+                .collections()
+                .iter()
+                .find(|c| c.name == collection)
+                .map_or(0, tables::row_variables);
+            let reason =
+                (needed > allowed).then_some(HeldReason::VariableLimit { needed, allowed });
             let entry = Held {
                 collection,
                 gid: canonical,
                 key,
+                reason,
             };
             if !held.contains(&entry) {
                 held.push(entry);
