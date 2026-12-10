@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 fongo-sync-client = { path = "../client" }
+sqlx.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
