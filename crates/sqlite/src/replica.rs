@@ -821,6 +821,9 @@ pub(crate) struct Ctx<'d> {
     pub too_large: Vec<TooLarge>,
     /// Rows collecting left waiting behind one of `too_large`, by collection and key.
     pub behind: Vec<(String, String)>,
+    /// Whether the store stood as this build last left it when this began, or an install's
+    /// re-key read it whole: then [`Ctx::finish`] records how it stands as left again.
+    pub kept: bool,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -879,6 +882,7 @@ impl<'d> Ctx<'d> {
             files: None,
             too_large: Vec::new(),
             behind: Vec::new(),
+            kept: rekey::kept(db)?,
         })
     }
 
@@ -950,7 +954,11 @@ impl<'d> Ctx<'d> {
 
     pub(crate) fn finish(&self) -> Result<()> {
         meta_set(self.db, "clock", Value::Text(self.clock.last().encode()))?;
-        meta_set(self.db, "applying", Value::Int(0))
+        meta_set(self.db, "applying", Value::Int(0))?;
+        if self.kept {
+            rekey::keep(self.db)?;
+        }
+        Ok(())
     }
 
     /// The clock of a write found in a row that predates the kernel: older than any a replica
@@ -1625,6 +1633,7 @@ impl Replica {
             }
         }
         let mut cx = Ctx::begin(db)?;
+        cx.kept = true;
         self.watch_files(&mut cx)?;
         let mut set = BTreeSet::new();
         let mut adopted = Vec::new();

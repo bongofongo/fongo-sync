@@ -25,16 +25,25 @@ const MARKS_READ: &str = "keys_marks_read";
 /// The most key values [`gone_near`] looks up before it reads every record keyed by a real.
 const SPANNED: usize = 4096;
 
+/// The `fongo_meta` key holding how the store stood when this build last finished a call on it
+/// ([`standing`]).
+const KEPT: &str = "keys_kept";
+
 /// Under a SQLite that writes reals as the kernel does, at every install, for each natural
 /// collection whose key may hold a real ([`may_hold_real`]): moves each record and found row held
 /// under other text to the kernel's text for its row; marks under the kernel's text each row a
 /// mark holding a real may stand for, since the triggers of a SQLite that writes reals otherwise
 /// may have marked it; marks as removed each record keyed by a real whose row is gone unmarked;
 /// and marks each adopted row keyed by a real that nothing stands for. A build before this one
-/// may have kept the store under such a SQLite since the last install.
+/// may have kept the store under such a SQLite since the last install. Where the store stands as
+/// this build last left it ([`kept`]), no other build has kept it since, and only the marks made
+/// since are read, as [`remark`] reads them.
 pub(crate) fn rekey(db: &Db, registry: &Registry) -> Result<()> {
     if !key_text::alike(db)? {
         return Ok(());
+    }
+    if kept(db)? {
+        return remark(db, registry);
     }
     for c in registry.collections() {
         let Key::Natural { fields } = &c.key else {
@@ -77,6 +86,37 @@ pub(crate) fn remark(db: &Db, registry: &Registry) -> Result<()> {
     read_through(db)
 }
 
+/// How the store stands, by what any build moves in keeping it: the version of its schema, which
+/// the capture triggers every install lays move; its clock, which a write sent or taken moves;
+/// and its last record, which a record made moves.
+fn standing(db: &Db) -> Result<Value> {
+    let rows = db.query(
+        "SELECT printf('%d %s %d', (SELECT schema_version FROM pragma_schema_version),
+                (SELECT value FROM fongo_meta WHERE key = 'clock'),
+                (SELECT max(rowid) FROM fongo_ids))",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .and_then(|mut r| r.pop())
+        .unwrap_or(Value::Null))
+}
+
+/// Whether the store stands as this build last left it, under a SQLite that writes reals as the
+/// kernel does.
+pub(crate) fn kept(db: &Db) -> Result<bool> {
+    Ok(key_text::alike(db)? && meta_get(db, KEPT)? == Some(standing(db)?))
+}
+
+/// Records how the store stands, as this build leaves it.
+pub(crate) fn keep(db: &Db) -> Result<()> {
+    if key_text::alike(db)? {
+        meta_set(db, KEPT, standing(db)?)?;
+    }
+    Ok(())
+}
+
 /// The number of the last write counted.
 fn written(db: &Db) -> Result<i64> {
     Ok(match meta_get(db, WRITTEN)? {
@@ -109,6 +149,9 @@ fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
         let Some(parts) = key_text::read(&text) else {
             continue;
         };
+        if !fifteen(&parts) {
+            continue;
+        }
         let Value::Blob(bytes) = &row[1] else {
             continue;
         };
@@ -191,37 +234,33 @@ fn lost(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
 /// Marks each row whose key holds a real and that no record, mark or found row stands for under
 /// the kernel's text, to be collected as a new row, as an install adopts a row: a row another
 /// SQLite wrote alike with a row recorded before it, or whose text named no row, was never
-/// collected.
+/// collected. The SQLite linked writes the kernel's text for a key, as it writes reals alike, and
+/// holds no blob in JSON.
 fn unrecorded(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     let columns: Vec<String> = fields.iter().map(|f| quoted(f)).collect();
     let real: Vec<String> = columns
         .iter()
         .map(|f| format!("typeof({f}) = 'real'"))
         .collect();
-    let rows = db.query(
+    let blob: Vec<String> = columns
+        .iter()
+        .map(|f| format!("typeof({f}) = 'blob'"))
+        .collect();
+    let unheld = db.query(
         &format!(
-            "SELECT {} FROM {} WHERE {}",
+            "SELECT k FROM (SELECT json_array({}) AS k FROM {} WHERE ({}) AND NOT ({}))
+              WHERE NOT EXISTS (SELECT 1 FROM fongo_dirty WHERE collection = ?1 AND key = k)
+                AND NOT EXISTS (SELECT 1 FROM fongo_ids WHERE collection = ?1 AND key = k)
+                AND NOT EXISTS (SELECT 1 FROM fongo_found WHERE collection = ?1 AND key = k)",
             columns.join(", "),
             main_table(&c.table),
-            real.join(" OR ")
+            real.join(" OR "),
+            blob.join(" OR ")
         ),
-        &[],
+        &[Value::Text(c.name.clone())],
     )?;
-    for values in rows {
-        let Some(text) = key_text::write(&values) else {
-            continue;
-        };
-        let held = !db
-            .query(
-                "SELECT 1 FROM fongo_dirty WHERE collection = ?1 AND key = ?2
-                 UNION ALL SELECT 1 FROM fongo_ids WHERE collection = ?1 AND key = ?2
-                 UNION ALL SELECT 1 FROM fongo_found WHERE collection = ?1 AND key = ?2",
-                &[Value::Text(c.name.clone()), Value::Text(text.clone())],
-            )?
-            .is_empty();
-        if !held {
-            mark(db, c, &text, Some((0, 0, 0)))?;
-        }
+    for row in unheld {
+        mark(db, c, as_text(&row[0])?, Some((0, 0, 0)))?;
     }
     Ok(())
 }
@@ -238,6 +277,9 @@ fn found(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     )?;
     for row in held {
         let text = as_text(&row[0])?.to_string();
+        if !key_text::read(&text).is_some_and(|parts| fifteen(&parts)) {
+            continue;
+        }
         let Value::Blob(bytes) = &row[1] else {
             continue;
         };

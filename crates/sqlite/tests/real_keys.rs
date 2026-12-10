@@ -16,6 +16,10 @@ use support::world::World;
 
 const POINTS: &str = "CREATE TABLE p (x REAL NOT NULL PRIMARY KEY, label TEXT)";
 
+/// What an install of an earlier build leaves besides what it holds: its triggers laid again,
+/// which moves the version of the schema as making and dropping a table does.
+const EARLIER_INSTALL: &str = "CREATE TABLE earlier (x); DROP TABLE earlier;";
+
 fn points() -> Registry {
     Registry::new(vec![
         Collection::natural("p", "p", &["x"])
@@ -402,7 +406,8 @@ async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand
              DELETE FROM fongo_dirty WHERE collection = 'p';
              INSERT INTO fongo_dirty (collection, key, at, gone, seq)
                SELECT collection, key, at, gone, seq FROM m;
-             DROP TABLE m"
+             DROP TABLE m;
+             {EARLIER_INSTALL}"
         ),
     )
     .await;
@@ -437,8 +442,11 @@ async fn a_removal_an_earlier_build_took_for_another_row_is_sent() {
     settle(&mut u, &mut v).await;
     run(
         &mut u.conn,
-        "DELETE FROM p WHERE label = 'odd';
-         DELETE FROM fongo_dirty",
+        &format!(
+            "DELETE FROM p WHERE label = 'odd';
+             DELETE FROM fongo_dirty;
+             {EARLIER_INSTALL}"
+        ),
     )
     .await;
     u.replica.install(&mut u.conn).await.unwrap();
@@ -463,8 +471,11 @@ async fn a_row_an_earlier_build_never_collected_is_sent_as_a_new_row() {
     settle(&mut u, &mut v).await;
     run(
         &mut u.conn,
-        "INSERT INTO p VALUES (0.1 + 0.2, 'sum');
-         DELETE FROM fongo_dirty",
+        &format!(
+            "INSERT INTO p VALUES (0.1 + 0.2, 'sum');
+             DELETE FROM fongo_dirty;
+             {EARLIER_INSTALL}"
+        ),
     )
     .await;
     u.replica.install(&mut u.conn).await.unwrap();
@@ -495,10 +506,13 @@ async fn a_record_an_earlier_build_gave_another_rows_image_moves_to_its_own_row(
     settle(&mut u, &mut v).await;
     run(
         &mut u.conn,
-        "UPDATE fongo_ids SET image = (SELECT image FROM fongo_ids WHERE key = '[1000000000000000.0]')
-             WHERE key = '[1000000000000000.5]';
-         DELETE FROM fongo_ids WHERE key = '[1000000000000000.0]';
-         UPDATE fongo_ids SET key = '[1.0e+15]' WHERE key = '[1000000000000000.5]'",
+        &format!(
+            "UPDATE fongo_ids SET image = (SELECT image FROM fongo_ids WHERE key = '[1000000000000000.0]')
+                 WHERE key = '[1000000000000000.5]';
+             DELETE FROM fongo_ids WHERE key = '[1000000000000000.0]';
+             UPDATE fongo_ids SET key = '[1.0e+15]' WHERE key = '[1000000000000000.5]';
+             {EARLIER_INSTALL}"
+        ),
     )
     .await;
     u.replica.install(&mut u.conn).await.unwrap();
@@ -651,11 +665,14 @@ async fn a_record_one_unit_off_goes_to_the_row_its_gid_derives_from_before_the_r
     settle(&mut u, &mut v).await;
     run(
         &mut u.conn,
-        "UPDATE fongo_ids SET image = (SELECT image FROM fongo_ids WHERE key = (SELECT json_array(x) FROM p WHERE label = 'exact'))
-             WHERE key = (SELECT json_array(x) FROM p WHERE label = 'big');
-         DELETE FROM fongo_ids WHERE key = (SELECT json_array(x) FROM p WHERE label = 'exact');
-         UPDATE fongo_ids SET key = '[7.55339899418917e+204]'
-             WHERE key = (SELECT json_array(x) FROM p WHERE label = 'big')",
+        &format!(
+            "UPDATE fongo_ids SET image = (SELECT image FROM fongo_ids WHERE key = (SELECT json_array(x) FROM p WHERE label = 'exact'))
+                 WHERE key = (SELECT json_array(x) FROM p WHERE label = 'big');
+             DELETE FROM fongo_ids WHERE key = (SELECT json_array(x) FROM p WHERE label = 'exact');
+             UPDATE fongo_ids SET key = '[7.55339899418917e+204]'
+                 WHERE key = (SELECT json_array(x) FROM p WHERE label = 'big');
+             {EARLIER_INSTALL}"
+        ),
     )
     .await;
     u.replica.install(&mut u.conn).await.unwrap();
@@ -867,7 +884,6 @@ async fn count_work(conn: &mut SqliteConnection) -> Arc<AtomicU64> {
 /// build has kept, costs each step of a first install, and an install after, at most a tenth
 /// more than a twin keyed by the same values as text.
 #[tokio::test]
-#[ignore = "every install reads every record and every row keyed by a real"]
 async fn reading_keys_again_adds_a_tenth_at_most_to_a_store_only_this_build_kept() {
     let world = World::new(27);
     let mut probe = world.connect(9).await;
@@ -963,7 +979,7 @@ async fn rows_an_earlier_build_found_under_fifteen_digits_are_adopted_as_themsel
     run(
         &mut conn,
         &format!(
-            "UPDATE fongo_found SET key = {} WHERE collection = 'p'",
+            "UPDATE fongo_found SET key = {} WHERE collection = 'p'; {EARLIER_INSTALL}",
             fifteen("key")
         ),
     )
@@ -1085,7 +1101,8 @@ fn marks_under_fifteen() -> String {
 }
 
 /// What the records of a device would be had an earlier build made them under a SQLite writing
-/// fifteen digits: each under that text where no other record would share it.
+/// fifteen digits, and installed since: each under that text where no other record would share
+/// it.
 fn records_under_fifteen() -> String {
     let mut sql = format!(
         "DROP TABLE IF EXISTS temp.alone;
@@ -1099,6 +1116,7 @@ fn records_under_fifteen() -> String {
              WHERE collection = 'p' AND key IN (SELECT key FROM temp.alone);"
         ));
     }
+    sql.push_str(EARLIER_INSTALL);
     sql
 }
 
