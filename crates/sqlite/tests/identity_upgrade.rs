@@ -348,10 +348,23 @@ async fn an_identity_declared_over_a_few_rows_joins_them_in_steps() {
     }
 }
 
+// One case to a test: together they outlast a test's time limit on a busy machine.
 #[tokio::test]
-async fn an_identity_declared_over_hundreds_of_rows_joins_them_in_steps() {
-    for shapeless in [false, true] {
-        upgraded_over(150, 7, shapeless).await;
-        upgraded_over(150, 64, shapeless).await;
-    }
+async fn an_identity_declared_over_hundreds_of_rows_joins_them_in_small_steps() {
+    upgraded_over(150, 7, false).await;
+}
+
+#[tokio::test]
+async fn an_identity_declared_over_hundreds_of_rows_joins_them_in_large_steps() {
+    upgraded_over(150, 64, false).await;
+}
+
+#[tokio::test]
+async fn an_identity_declared_over_hundreds_of_rows_recording_no_shape_joins_them_in_small_steps() {
+    upgraded_over(150, 7, true).await;
+}
+
+#[tokio::test]
+async fn an_identity_declared_over_hundreds_of_rows_recording_no_shape_joins_them_in_large_steps() {
+    upgraded_over(150, 64, true).await;
 }
