@@ -552,6 +552,100 @@ async fn a_set_completed_as_the_install_collects_the_deletion_of_its_books_shelf
     upgraded_as_its_member_dies(true).await;
 }
 
+/// A replica retitles each of many books, each one of a pair with a twin from elsewhere that its
+/// row shows, and then renames the shelf its own books are on. Collected in steps, no step
+/// reaches past what it was asked to take for the rename: a rename leaves every member of every
+/// pair as live as it was, so no retitle needs it collected first.
+#[tokio::test]
+#[ignore = "a later rename of a consulted shelf grows the first step to every row"]
+async fn a_rename_written_after_edits_to_pairs_leaves_their_steps_as_asked() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+            title TEXT,
+            isbn TEXT UNIQUE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            Collection::minted("books", "books", "id")
+                .owner("shelf_id", "shelves")
+                .field("title")
+                .field("isbn")
+                .identity(&["isbn"]),
+        ])
+        .unwrap()
+    };
+    let (pairs, rows) = (24, 3);
+    let mut hub = Vec::new();
+    let mut peers = make(3, &schema, registry).await;
+    for (p, tag) in [(0, "mine"), (1, "theirs")] {
+        peers[p]
+            .run(&format!("INSERT INTO shelves (name) VALUES ('{tag}')"))
+            .await;
+        peers[p]
+            .run(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < {pairs})
+                 INSERT INTO books (shelf_id, title, isbn)
+                 SELECT (SELECT id FROM shelves), 'b' || i, 'i' || i FROM n"
+            ))
+            .await;
+        peers[p].push(&mut hub).await;
+        later();
+    }
+    peers[0].pull(&hub).await;
+    later();
+    for id in peers[0]
+        .lines("SELECT CAST(id AS TEXT) FROM books ORDER BY id")
+        .await
+    {
+        peers[0]
+            .run(&format!(
+                "UPDATE books SET title = 'r' || id WHERE id = {id}"
+            ))
+            .await;
+    }
+    peers[0]
+        .run("UPDATE shelves SET name = 'renamed' WHERE name = 'mine'")
+        .await;
+    let p = &mut peers[0];
+    let mut taken = Vec::new();
+    loop {
+        let seen = support::seen(&mut p.conn, &p.replica, &p.taken).await;
+        p.writes.before(&mut p.conn, &p.replica, &seen).await;
+        let step = p.replica.collect_step(&mut p.conn, rows).await.unwrap();
+        p.writes.touched(&step.touched);
+        if step.more {
+            p.writes.after_step(&mut p.conn, &p.replica).await;
+        } else {
+            p.writes.after(&mut p.conn, &p.replica).await;
+        }
+        p.midway().await;
+        taken.push((step.rows, step.abandoned));
+        if !step.more {
+            break;
+        }
+    }
+    assert!(
+        taken
+            .iter()
+            .all(|&(n, given_up)| n <= rows && given_up == 0),
+        "rows taken and given up by each step of {rows}: {taken:?}"
+    );
+    peers[0].push(&mut hub).await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(
+            &mut peers,
+            "SELECT CAST(count(*) AS TEXT) FROM books WHERE title LIKE 'r%'"
+        )
+        .await,
+        [pairs.to_string()]
+    );
+}
+
 #[tokio::test]
 async fn a_tag_completed_by_a_local_write_joins_its_twin_everywhere() {
     let schema = [
