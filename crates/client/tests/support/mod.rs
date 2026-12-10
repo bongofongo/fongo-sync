@@ -1467,7 +1467,7 @@ impl State {
     }
 }
 
-const SCHEMA: &[&str] = &[
+pub const SCHEMA: &[&str] = &[
     "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, year INTEGER)",
     "CREATE TABLE notes (
         id INTEGER PRIMARY KEY,
