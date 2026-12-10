@@ -416,8 +416,31 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
                 ));
             }
         }
+        let needed = row_variables(c);
+        let allowed = db.variable_limit();
+        if needed > allowed {
+            return bad(format!(
+                "writing a row of `{table}` binds {needed} variables, and this connection binds \
+                 at most {allowed} to a statement (SQLITE_LIMIT_VARIABLE_NUMBER)"
+            ));
+        }
     }
     Ok(())
+}
+
+/// The most variables a write of one row of `c` binds: an insert binds every field, each local
+/// default given as a value and a minted key; an update binds the fields it sets and the key.
+fn row_variables(c: &Collection) -> usize {
+    let values = c
+        .local_defaults
+        .iter()
+        .filter(|(_, d)| matches!(d, LocalDefault::Value(_)))
+        .count();
+    c.fields.len()
+        + match c.key {
+            Key::Minted { .. } => 1 + values,
+            Key::Natural { .. } => values.max(1),
+        }
 }
 
 struct ColumnInfo {

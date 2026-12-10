@@ -1373,7 +1373,6 @@ async fn limit_variables(conn: &mut SqliteConnection, variables: c_int) {
 /// statement is refused at install, rather than failing the first apply that writes such a row.
 /// One at the limit installs, and an apply writes and rewrites its rows, every field at once.
 #[tokio::test]
-#[ignore = "an install accepts a row that takes more variables to write than the connection binds, and the first apply writing one fails"]
 async fn a_row_taking_more_variables_than_the_connection_binds_is_refused_at_install() {
     for natural in [false, true] {
         for fields in [7usize, 8] {

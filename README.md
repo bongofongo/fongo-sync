@@ -109,7 +109,10 @@ identity column declared with no type, as a blob, or as `ANY` in a `STRICT` tabl
 `1` and `1.0` as two values where a unique index holds them one (an `INTEGER` or `NUMERIC`
 column keeps one such pair, -9223372036854775808 and the real of that value, so of two rows
 that hold them on two replicas each waits on the other); a local dependent naming a
-table or column that does not exist; and a local default whose SQL does not prepare. The
+table or column that does not exist; a local default whose SQL does not prepare; and, at
+install, a collection whose row takes more variables to write than the connection binds to a
+statement (`SQLITE_LIMIT_VARIABLE_NUMBER`): one per field, one per local default given as a
+value, and one for the key. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again. Of a
