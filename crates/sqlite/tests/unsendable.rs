@@ -886,7 +886,6 @@ async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
 /// with the same identity then joins once it is mended, is sent as the application wrote it,
 /// whichever of the two rows the merge keeps; the trials see both.
 #[tokio::test]
-#[ignore = "a step over a held row forgets what the ledger owes of it, and the merge then sends it unowed"]
 async fn a_held_row_passed_over_in_steps_and_merged_once_mended_is_sent_as_written() {
     let schema = ["CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, n TEXT)"];
     let registry = || {

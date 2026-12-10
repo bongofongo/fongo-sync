@@ -424,10 +424,17 @@ impl Writes {
             }
         }
         // What is owed of a row still to collect is its change since it was last collected,
-        // which the next kernel step's look at the tables works out again.
-        let of_kept = |c: &str, k: &str| kept.contains(&(c.to_string(), k.to_string()));
-        self.owed.retain(|(c, k, _), _| !of_kept(c, k));
-        self.named.retain(|(c, k, _), _| !of_kept(c, k));
+        // which the next kernel step's look at the tables works out again, field by field
+        // against the row kept; a field the row kept already holds, as a whole step records a
+        // row it left uncollected, is not worked out again and stays owed.
+        let again = |c: &String, k: &String, f: &String| {
+            let at = (c.clone(), k.clone());
+            kept.contains(&at)
+                && self.after.get(&at).and_then(|row| row.get(f))
+                    != current.get(&at).and_then(|row| row.get(f))
+        };
+        self.owed.retain(|(c, k, f), _| !again(c, k, f));
+        self.named.retain(|(c, k, f), _| !again(c, k, f));
         self.after = next;
         for (collection, key) in current.keys() {
             self.remember(conn, replica, collection, key).await;
