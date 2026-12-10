@@ -1356,6 +1356,100 @@ async fn a_natural_key_that_includes_the_rowid_installs_and_syncs() {
     );
 }
 
+/// Lowers the number of variables `conn` binds to a statement to `variables`.
+async fn limit_variables(conn: &mut SqliteConnection, variables: c_int) {
+    let mut handle = support::lock(conn).await;
+    // SAFETY: the handle is open and locked.
+    unsafe {
+        ffi::sqlite3_limit(
+            handle.as_raw_handle().as_ptr(),
+            ffi::SQLITE_LIMIT_VARIABLE_NUMBER,
+            variables,
+        )
+    };
+}
+
+/// A registry whose widest row takes more variables to write than the connection binds to a
+/// statement is refused at install, rather than failing the first apply that writes such a row.
+/// One at the limit installs, and an apply writes and rewrites its rows, every field at once.
+#[tokio::test]
+#[ignore = "an install accepts a row that takes more variables to write than the connection binds, and the first apply writing one fails"]
+async fn a_row_taking_more_variables_than_the_connection_binds_is_refused_at_install() {
+    for natural in [false, true] {
+        for fields in [7usize, 8] {
+            let names: Vec<String> = (0..fields).map(|i| format!("f{i}")).collect();
+            let columns: Vec<String> = names.iter().map(|n| format!("{n} TEXT NOT NULL")).collect();
+            let table = if natural {
+                format!(
+                    "CREATE TABLE items ({}, PRIMARY KEY (f0))",
+                    columns.join(", ")
+                )
+            } else {
+                format!(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, {})",
+                    columns.join(", ")
+                )
+            };
+            let registry = || {
+                let mut c = if natural {
+                    Collection::natural("items", "items", &["f0"])
+                } else {
+                    Collection::minted("items", "items", "id")
+                };
+                for n in &names {
+                    c = c.field(n);
+                }
+                Registry::new(vec![c]).unwrap()
+            };
+            let case = format!("natural {natural}, {fields} fields");
+            let world = World::new(53);
+            let mut from = world.connect(0).await;
+            let mut to = world.connect(1).await;
+            for conn in [&mut from, &mut to] {
+                sqlx::raw_sql(&table).execute(&mut *conn).await.unwrap();
+            }
+            limit_variables(&mut to, 8).await;
+            if fields == 8 {
+                refused_on(&mut to, registry()).await;
+                continue;
+            }
+            let replica = Replica::new(registry());
+            replica.install(&mut from).await.unwrap();
+            replica.install(&mut to).await.unwrap();
+            let values =
+                |v: &str| -> Vec<String> { names.iter().map(|n| format!("'{v}{n}'")).collect() };
+            let sets = |v: &str| -> Vec<String> {
+                names.iter().map(|n| format!("{n} = '{v}{n}'")).collect()
+            };
+            for sql in [
+                format!(
+                    "INSERT INTO items ({}) VALUES ({})",
+                    names.join(", "),
+                    values("a").join(", ")
+                ),
+                format!("UPDATE items SET {}", sets("b").join(", ")),
+            ] {
+                sqlx::raw_sql(&sql).execute(&mut from).await.unwrap();
+                replica.collect(&mut from).await.unwrap();
+                let outbox = replica.outbox(&mut from, u32::MAX).await.unwrap();
+                replica
+                    .acknowledge(&mut from, outbox.through)
+                    .await
+                    .unwrap();
+                let applied = replica.apply(&mut to, &outbox.changes).await;
+                assert!(applied.is_ok(), "{case}: {applied:?}");
+            }
+            let q = format!("SELECT {} FROM items", names.join(" || ' ' || "));
+            assert_eq!(
+                support::rows(&mut to, &q, &[]).await,
+                support::rows(&mut from, &q, &[]).await,
+                "{case}"
+            );
+            assert_eq!(support::rows(&mut to, &q, &[]).await.len(), 1, "{case}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_table_that_is_only_temporary_or_a_view_is_refused_at_install() {
     for schema in [
