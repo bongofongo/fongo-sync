@@ -437,6 +437,107 @@ async fn a_title_collected_with_a_move_of_its_books_shelf_into_a_room_deleted_is
     retitled_as_its_member_dies("move").await;
 }
 
+/// A replica retitles a book whose row shows the book's twin from elsewhere, and its own book
+/// dies later: with `elsewhere`, another replica deletes the shelf it is on before the title
+/// arrives there; else the replica itself deletes that shelf after sending the title. The title
+/// is shown everywhere, whichever of the two books has the smaller gid.
+async fn retitled_before_its_member_dies(elsewhere: bool) {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+            title TEXT,
+            isbn TEXT UNIQUE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            Collection::minted("books", "books", "id")
+                .owner("shelf_id", "shelves")
+                .field("title")
+                .field("isbn")
+                .identity(&["isbn"]),
+        ])
+        .unwrap()
+    };
+    let rows = "SELECT b.title || ' on ' || s.name FROM books b
+                  JOIN shelves s ON s.id = b.shelf_id ORDER BY 1";
+    let made = |sent: &[Change]| {
+        sent.iter()
+            .find(|c| c.collection == "books" && c.field == DELETED)
+            .map(|c| c.gid)
+            .unwrap()
+    };
+    let mut orders = BTreeSet::new();
+    for _ in 0..64 {
+        let mut hub = Vec::new();
+        let mut peers = make(3, &schema, registry).await;
+        peers[0]
+            .run("INSERT INTO shelves (name) VALUES ('mine')")
+            .await;
+        peers[0]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+            .await;
+        let own = made(&peers[0].push(&mut hub).await);
+        later();
+        peers[1]
+            .run("INSERT INTO shelves (name) VALUES ('theirs')")
+            .await;
+        peers[1]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+            .await;
+        let twin = made(&peers[1].push(&mut hub).await);
+        later();
+        peers[0].pull(&hub).await;
+        peers[2].pull(&hub).await;
+        assert_eq!(peers[0].lines(rows).await, ["two on theirs"]);
+        later();
+        let kill = "DELETE FROM shelves WHERE name = 'mine'";
+        if elsewhere {
+            peers[2].run(kill).await;
+            peers[2].push(&mut hub).await;
+        }
+        later();
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        if !elsewhere {
+            settle(&mut peers, &mut hub).await;
+            later();
+            peers[0].run(kill).await;
+            peers[0].push(&mut hub).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            ["three on theirs"],
+            "the replica's own book's gid the {} of the two",
+            if own < twin { "smaller" } else { "larger" }
+        );
+        orders.insert(own < twin);
+        if orders.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        orders.len(),
+        2,
+        "the trials did not give both orders of the gids"
+    );
+}
+
+#[tokio::test]
+#[ignore = "the title goes only to the replica's own book, whose death leaves the twin's shown"]
+async fn a_title_sent_before_its_book_dies_here_is_kept() {
+    retitled_before_its_member_dies(false).await;
+}
+
+#[tokio::test]
+#[ignore = "the title goes only to the replica's own book, whose death leaves the twin's shown"]
+async fn a_title_written_as_another_replica_kills_its_book_is_kept() {
+    retitled_before_its_member_dies(true).await;
+}
+
 /// A replica holds a book whose row shows the book's twin from elsewhere and deletes the shelf
 /// its own book is on. Before it collects, it upgrades: with `set` to a registry that draws the
 /// title and subtitle into one set, after editing the subtitle; else to one that syncs the
