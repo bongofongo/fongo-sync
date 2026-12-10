@@ -812,6 +812,43 @@ async fn found_row_written_in_an_install(seed: u64, write: &str) {
     assert_eq!(said[0], said[1]);
 }
 
+/// Rows keyed by endless reals, which SQLite writes in JSON as 9.0e+999 and -9.0e+999, are sent,
+/// taken and edited as any other.
+#[tokio::test]
+#[ignore = "the kernel writes no text for an endless real, and the row is never sent"]
+async fn rows_keyed_by_endless_reals_are_sent_and_edited_as_any_other() {
+    let world = World::new(25);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (9e999, 'inf'), (-9e999, 'minf'), (0.5, 'half')",
+    )
+    .await;
+    let from_u = u.push().await;
+    assert_eq!(from_u.len(), 9, "{from_u:?}");
+    v.take(&from_u).await;
+    assert_eq!(
+        v.rows().await,
+        ["minf[-9.0e+999]", "half[0.5]", "inf[9.0e+999]"]
+    );
+    run(
+        &mut v.conn,
+        "UPDATE p SET label = label || '-v' WHERE x > 1",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    assert_eq!(u.labels().await, ["minf", "half", "inf-v"]);
+    run(&mut u.conn, "DELETE FROM p WHERE x < 0").await;
+    settle(&mut u, &mut v).await;
+    assert_eq!(v.rows().await, ["half[0.5]", "inf-v[9.0e+999]"]);
+    assert_eq!(u.rows().await, v.rows().await);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
 /// A first install in steps by a build before this one, under a SQLite writing fifteen digits,
 /// recorded the rows it found under those digits, and adopted one. The install of this build
 /// adopts each as the row it stands for, under a SQLite writing reals as the kernel: no row is
