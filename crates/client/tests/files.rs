@@ -573,7 +573,12 @@ impl World {
                     size: size as u64,
                 };
                 device.store.set_away(&file, true);
-                away = Some((file, (tries, retry_at, refusal)));
+                let walk: (Option<Vec<u8>>, bool) =
+                    sqlx::query_as("SELECT fetch_digest, rescan FROM fongo_client_state")
+                        .fetch_one(&mut device.conn)
+                        .await
+                        .unwrap();
+                away = Some((file, (tries, retry_at, refusal), walk));
             }
         }
         if faults && rng.one_in(8) {
@@ -612,9 +617,11 @@ impl World {
         };
         server.behave();
         device.store.away_at(None);
-        if let Some((file, before)) = away {
+        if let Some((file, before, (digest, rescan))) = away {
             device.store.set_away(&file, false);
-            // Left as it was, unless done without the store, as a file the server holds is.
+            // Left as it was, unless done without the store, as a file the server holds is; a run
+            // that walked the state's references, as one after a change of fetch modes does,
+            // queued it again, due at once.
             let after: Option<(i64, i64, Option<i64>)> = sqlx::query_as(&format!(
                 "SELECT tries, retry_at, refusal FROM {table} WHERE hash = ? AND size = ?"
             ))
@@ -623,8 +630,15 @@ impl World {
             .fetch_optional(&mut device.conn)
             .await
             .unwrap();
+            let digest_now: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT fetch_digest FROM fongo_client_state")
+                    .fetch_one(&mut device.conn)
+                    .await
+                    .unwrap();
+            let walked = rescan || digest_now != digest;
+            let (tries, _, refusal) = before;
             assert!(
-                after.is_none_or(|after| after == before),
+                after.is_none_or(|after| after == before || walked && after == (tries, 0, refusal)),
                 "a file the store could not serve was set aside: {before:?}, then {after:?}"
             );
         }
