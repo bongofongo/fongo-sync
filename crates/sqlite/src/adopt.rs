@@ -13,7 +13,7 @@ use crate::error::Result;
 use crate::image;
 use crate::registry::Key;
 use crate::replica::{Ctx, Replica, meta_get, meta_set};
-use crate::tables::{every_row, minted_key, read_row};
+use crate::tables::{every_row, minted_key, read_row, refuse_real};
 
 /// Whether found rows wait to be adopted from their records. The records' table is there: every
 /// call reads this only once it has found the kernel's tables at this layout, or laid them.
@@ -354,6 +354,7 @@ impl Replica {
                 )?;
                 continue;
             };
+            refuse_real(db, self.collection(idx), as_text(&r[1])?)?;
             let image = match &r[5] {
                 Value::Blob(bytes) => image::decode(bytes)?,
                 _ => continue,

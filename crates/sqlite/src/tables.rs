@@ -131,7 +131,21 @@ pub(crate) fn read_row(db: &Db, c: &Collection, key: &str) -> Result<Option<Row>
     }))
 }
 
-/// Every row of a table: its key and its synced fields.
+/// Refuses a natural key of `c` holding a real where the SQLite linked writes reals otherwise
+/// ([`key_text::alike`]), as [`key_params`] does: the text that SQLite writes for it may stand for
+/// another row too.
+pub(crate) fn refuse_real(db: &Db, c: &Collection, key: &str) -> Result<()> {
+    if matches!(c.key, Key::Natural { .. })
+        && !key_text::alike(db)?
+        && key_text::read(key).is_some_and(|v| v.iter().any(|v| matches!(v, Value::Real(_))))
+    {
+        return Err(key_text::refused(&c.name));
+    }
+    Ok(())
+}
+
+/// Every row of a table: its key and its synced fields. A real in a natural key is refused as
+/// [`refuse_real`] refuses it.
 pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Vec<(String, Row)>> {
     let mut columns = vec![key_json(c, "")];
     columns.extend(c.fields.iter().map(|f| quoted(&f.name)));
@@ -143,6 +157,7 @@ pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Vec<(String, Row)>> {
     let mut out = Vec::new();
     for values in db.query(&sql, &[])? {
         let key = as_text(&values[0])?.to_string();
+        refuse_real(db, c, &key)?;
         let row = c
             .fields
             .iter()

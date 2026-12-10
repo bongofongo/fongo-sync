@@ -262,7 +262,6 @@ async fn a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_a
 /// meet a real in a natural key, changing nothing, under a SQLite writing reals otherwise, as a
 /// whole install and a collect do; two rows that SQLite writes alike are refused as one.
 #[tokio::test]
-#[ignore = "an install in steps records the rows under the text that SQLite writes"]
 async fn steps_meeting_a_real_in_a_key_are_refused_under_a_sqlite_writing_reals_otherwise() {
     let registry = || {
         Registry::new(vec![
