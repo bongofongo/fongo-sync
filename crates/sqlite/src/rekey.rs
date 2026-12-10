@@ -1,6 +1,6 @@
 //! Keys holding a real that another SQLite wrote, as a release that writes fifteen digits of a
 //! real does: moved by every install, under a SQLite that writes reals as the kernel does, to the
-//! text the kernel writes for the rows they stand for.
+//! text the kernel writes for the rows they stand for; and marks, by every collect and apply.
 //!
 //! Such text names a row only by rounding: every real within half a unit of its fifteenth digit
 //! is written the same, so one text may stand for several rows, and reads as a real that is none
@@ -13,8 +13,16 @@ use crate::error::Result;
 use crate::image;
 use crate::key_text;
 use crate::registry::{Collection, Key, Registry};
-use crate::replica::meta_get;
+use crate::replica::{meta_get, meta_set};
+use crate::store::WRITTEN;
 use crate::tables::{NOW, REMOVED, may_hold_real, next_write, where_key};
+
+/// The `fongo_meta` key holding the number of the last write whose mark an install or
+/// [`remark`] has read.
+const MARKS_READ: &str = "keys_marks_read";
+
+/// The most key values [`gone_near`] looks up before it reads every record keyed by a real.
+const SPANNED: usize = 4096;
 
 /// Under a SQLite that writes reals as the kernel does, at every install, for each natural
 /// collection whose key may hold a real ([`may_hold_real`]): moves each record and found row held
@@ -36,13 +44,49 @@ pub(crate) fn rekey(db: &Db, registry: &Registry) -> Result<()> {
         }
         records(db, c, fields)?;
         found(db, c, fields)?;
-        marks(db, c)?;
+        marks(db, c, i64::MIN)?;
         lost(db, c, fields)?;
         if meta_get(db, &format!("adopted:{}", c.name))?.is_some() {
             unrecorded(db, c, fields)?;
         }
     }
-    Ok(())
+    read_through(db)
+}
+
+/// Under a SQLite that writes reals as the kernel does, before a collect or an apply: marks
+/// under the kernel's text each row a mark made since the last install or reading may stand for,
+/// as an install does. Another program, linking a SQLite that writes reals otherwise, may have
+/// written the tables meanwhile, and its triggers marked rows under that SQLite's text.
+pub(crate) fn remark(db: &Db, registry: &Registry) -> Result<()> {
+    if !key_text::alike(db)? {
+        return Ok(());
+    }
+    let since = match meta_get(db, MARKS_READ)? {
+        Some(Value::Int(n)) => n,
+        _ => i64::MIN,
+    };
+    if written(db)? == since {
+        return Ok(());
+    }
+    for c in registry.collections() {
+        if may_hold_real(db, c)? {
+            marks(db, c, since)?;
+        }
+    }
+    read_through(db)
+}
+
+/// The number of the last write counted.
+fn written(db: &Db) -> Result<i64> {
+    Ok(match meta_get(db, WRITTEN)? {
+        Some(Value::Int(n)) => n,
+        _ => 0,
+    })
+}
+
+/// Records that every mark made so far has been read.
+fn read_through(db: &Db) -> Result<()> {
+    meta_set(db, MARKS_READ, Value::Int(written(db)?))
 }
 
 /// Each record held under other text than the kernel's for the row it stands for moves to that
@@ -231,19 +275,18 @@ fn found(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// For each mark holding a real that another SQLite may have written: marks every row it may
-/// stand for under the kernel's text, as written; where a row left it, marks as left each record
-/// it may stand for whose row is gone; and drops it where it is not the kernel's text for the
-/// real it reads as and no record is held under it.
-fn marks(db: &Db, c: &Collection) -> Result<()> {
+/// For each mark numbered past `since` holding a real that another SQLite may have written:
+/// marks every row it may stand for under the kernel's text, as written; where a row left it,
+/// marks as left each record it may stand for whose row is gone; and drops it where it is not the
+/// kernel's text for the real it reads as and no record is held under it.
+fn marks(db: &Db, c: &Collection, since: i64) -> Result<()> {
     let held = db.query(
         &format!(
-            "SELECT key, at, gone, seq FROM fongo_dirty WHERE collection = ?1 AND {}",
+            "SELECT key, at, gone, seq FROM fongo_dirty WHERE collection = ?1 AND seq > ?2 AND {}",
             holds_real("fongo_dirty")
         ),
-        &[Value::Text(c.name.clone())],
+        &[Value::Text(c.name.clone()), Value::Int(since)],
     )?;
-    let mut records: Option<Vec<(String, Vec<Value>)>> = None;
     for row in held {
         let text = as_text(&row[0])?.to_string();
         let Some(parts) = key_text::read(&text) else {
@@ -261,12 +304,9 @@ fn marks(db: &Db, c: &Collection) -> Result<()> {
             }
         }
         if gone > 0 {
-            if records.is_none() {
-                records = Some(held_records(db, c)?);
-            }
-            for (key, values) in records.iter().flatten() {
-                if *key != text && within(&parts, values) && !exists(db, c, values)? {
-                    mark(db, c, key, Some((at, seq, gone)))?;
+            for key in gone_near(db, c, &parts)? {
+                if key != text {
+                    mark(db, c, &key, Some((at, seq, gone)))?;
                 }
             }
         }
@@ -368,6 +408,89 @@ fn span(r: f64) -> (f64, f64) {
     }
     let half = 0.5 * 10f64.powi(r.abs().log10().floor() as i32 - 14) * 1.001;
     (r - half, r + half)
+}
+
+/// The keys of the records of `c`, not given up, that a key reading as `parts` may stand for and
+/// whose rows are gone: looked up at the kernel's text for each value its spans hold, a whole
+/// number also as an integer, or, where they hold more than [`SPANNED`], read from every record
+/// keyed by a real.
+fn gone_near(db: &Db, c: &Collection, parts: &[Value]) -> Result<Vec<String>> {
+    let candidates = match spanned(parts) {
+        Some(keys) => {
+            let mut out = Vec::new();
+            for values in keys {
+                if let Some(key) = key_text::write(&values)
+                    && held(db, c, &key)?
+                {
+                    out.push((key, values));
+                }
+            }
+            out
+        }
+        None => held_records(db, c)?
+            .into_iter()
+            .filter(|(_, values)| within(parts, values))
+            .collect(),
+    };
+    let mut out = Vec::new();
+    for (key, values) in candidates {
+        if !exists(db, c, &values)? {
+            out.push(key);
+        }
+    }
+    Ok(out)
+}
+
+/// The values of every key a key reading as `parts` may stand for, or `None` where they come to
+/// more than [`SPANNED`].
+fn spanned(parts: &[Value]) -> Option<Vec<Vec<Value>>> {
+    let mut keys: Vec<Vec<Value>> = vec![Vec::new()];
+    for part in parts {
+        let mut values = Vec::new();
+        match part {
+            Value::Real(r) => {
+                let (low, high) = span(*r);
+                let mut v = low;
+                while v <= high {
+                    values.push(Value::Real(v));
+                    if v == 0.0 {
+                        values.push(Value::Real(-v));
+                    }
+                    if v.fract() == 0.0 && v.abs() < 9.0e18 {
+                        values.push(Value::Int(v as i64));
+                    }
+                    if values.len() > SPANNED {
+                        return None;
+                    }
+                    v = v.next_up();
+                }
+            }
+            other => values.push(other.clone()),
+        }
+        let mut next = Vec::new();
+        for key in &keys {
+            for v in &values {
+                let mut key = key.clone();
+                key.push(v.clone());
+                next.push(key);
+            }
+        }
+        if next.len() > SPANNED {
+            return None;
+        }
+        keys = next;
+    }
+    Some(keys)
+}
+
+/// Whether a record of `c` that a merge has not given up is held at `key`.
+fn held(db: &Db, c: &Collection, key: &str) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM fongo_ids WHERE collection = ?1 AND key = ?2 AND doomed = 0",
+            &[Value::Text(c.name.clone()), Value::Text(key.into())],
+        )?
+        .is_empty())
 }
 
 /// The records of `c` whose keys hold a real and that a merge has not given up, with their keys'

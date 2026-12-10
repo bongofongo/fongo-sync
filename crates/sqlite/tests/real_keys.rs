@@ -531,7 +531,6 @@ async fn a_record_an_earlier_build_made_after_an_install_of_this_one_moves_at_th
 /// one mark, and a removed row under a text that names none. The next collect, whole or in steps,
 /// sends every write.
 #[tokio::test]
-#[ignore = "the collect takes the marks as they read: one row of the pair, and no removal"]
 async fn writes_another_program_marked_under_fifteen_digits_are_collected_as_written() {
     for steps in [false, true] {
         let world = World::new(11);

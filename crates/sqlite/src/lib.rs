@@ -52,7 +52,8 @@
 //!   ([`Error::RealKeys`]). Under one that writes reals as 3.54.1 does, every install moves what
 //!   another SQLite recorded for rows keyed by reals to the rows it stands for, marks the rows a
 //!   mark another SQLite wrote may stand for, and collects the rows and removals such a record or
-//!   mark left unsent.
+//!   mark left unsent; every collect and apply marks the rows the marks made since may stand
+//!   for.
 //!
 //! Every call that writes, called with no transaction open, takes SQLite's write lock with its
 //! first statement, so while another connection writes it waits in the busy handler. Called

@@ -153,9 +153,11 @@ collected another row into it), else, of the rows its text may stand for that no
 stands for, the one whose text sorts first. It sends, as made then, the removal of each record
 keyed by a real whose row is gone and whose key no mark names; and a row keyed by a real that no
 record, mark or found row then stands for is collected as a new row, dated as an install dates
-the rows it adopts, so what was written to it elsewhere wins over it. Every install marks each
-row that a mark of fifteen digits or fewer may stand for, and sends a removal or move such a
-mark records for each record it may stand for whose row is gone. No row is removed but one the
+the rows it adopts, so what was written to it elsewhere wins over it. Every install, and every
+collect and apply for the marks made since the last, marks each row that a mark of fifteen digits
+or fewer may stand for, and sends a removal or move such a mark records for each record it may
+stand for whose row is gone: another program linking such a SQLite may write the tables between
+two collects. No row is removed but one the
 application removed, and no edit goes to another row. Each install reads every record and found
 row keyed by a real, and every row, of a collection whose key may hold a real: one with a key
 column not of text affinity in a table that is not strict, or declared `REAL` or `ANY` in a
