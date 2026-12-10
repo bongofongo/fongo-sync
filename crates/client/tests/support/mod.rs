@@ -6,6 +6,7 @@
 //! its whole record with the one the request makes.
 
 pub mod blobs;
+pub mod seeded;
 pub mod store;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
