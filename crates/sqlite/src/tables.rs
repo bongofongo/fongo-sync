@@ -50,6 +50,45 @@ pub(crate) fn next_write(db: &Db) -> Result<i64> {
     }
 }
 
+/// The time and number a write made now is marked with.
+pub(crate) fn now(db: &Db) -> Result<(i64, i64)> {
+    let at = match db.query(&format!("SELECT {NOW}"), &[])?.first() {
+        Some(r) => as_int(&r[0])?,
+        None => 0,
+    };
+    Ok((at, next_write(db)?))
+}
+
+/// Marks the row at `key`, as a write would, unless it is marked: with `None`, as written now;
+/// else with the time, number and `gone` given.
+pub(crate) fn mark(
+    db: &Db,
+    c: &Collection,
+    key: &str,
+    from: Option<(i64, i64, i64)>,
+) -> Result<()> {
+    let (at, seq, gone) = match from {
+        Some(m) => m,
+        None => {
+            let (at, seq) = now(db)?;
+            (at, seq, 0)
+        }
+    };
+    let (at, seq, gone) = (Value::Int(at), Value::Int(seq), Value::Int(gone));
+    db.exec(
+        "INSERT INTO fongo_dirty (collection, key, at, seq, gone) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (collection, key) DO NOTHING",
+        &[
+            Value::Text(c.name.clone()),
+            Value::Text(key.into()),
+            at,
+            seq,
+            gone,
+        ],
+    )?;
+    Ok(())
+}
+
 /// A row's key as the triggers write it: the JSON array of its key columns, in SQL, which is the
 /// text [`natural_key`] writes where the SQLite linked writes reals as the kernel does.
 pub(crate) fn key_json(c: &Collection, row: &str) -> String {

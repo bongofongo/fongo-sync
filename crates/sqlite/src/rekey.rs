@@ -16,7 +16,7 @@ use crate::key_text;
 use crate::registry::{Collection, Key, Registry};
 use crate::replica::{meta_get, meta_set};
 use crate::store::WRITTEN;
-use crate::tables::{NOW, REMOVED, may_hold_real, next_write, where_key};
+use crate::tables::{REMOVED, mark, may_hold_real, now, where_key};
 
 /// The `fongo_meta` key holding the number of the last write whose mark an install or
 /// [`remark`] has read.
@@ -574,39 +574,5 @@ fn drop_record(db: &Db, c: &Collection, key: &str) -> Result<()> {
             &at,
         )?;
     }
-    Ok(())
-}
-
-/// The time and number a write made now is marked with.
-fn now(db: &Db) -> Result<(i64, i64)> {
-    let at = match db.query(&format!("SELECT {NOW}"), &[])?.first() {
-        Some(r) => as_int(&r[0])?,
-        None => 0,
-    };
-    Ok((at, next_write(db)?))
-}
-
-/// Marks the row at `key`, as a write would, unless it is marked: with `None`, as written now;
-/// else with the time, number and `gone` given.
-fn mark(db: &Db, c: &Collection, key: &str, from: Option<(i64, i64, i64)>) -> Result<()> {
-    let (at, seq, gone) = match from {
-        Some(m) => m,
-        None => {
-            let (at, seq) = now(db)?;
-            (at, seq, 0)
-        }
-    };
-    let (at, seq, gone) = (Value::Int(at), Value::Int(seq), Value::Int(gone));
-    db.exec(
-        "INSERT INTO fongo_dirty (collection, key, at, seq, gone) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (collection, key) DO NOTHING",
-        &[
-            Value::Text(c.name.clone()),
-            Value::Text(key.into()),
-            at,
-            seq,
-            gone,
-        ],
-    )?;
     Ok(())
 }

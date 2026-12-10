@@ -762,14 +762,12 @@ fn says(gid: Gid, field: &str, value: &Value) -> String {
 /// yet adopted, one of them removed by a build under fifteen digits, whose mark names no found
 /// row: finished, it sends what it sends where the mark names the row, the removal.
 #[tokio::test]
-#[ignore = "the found row is adopted from its image and sent as standing"]
 async fn a_found_row_removed_under_fifteen_digits_in_an_install_is_sent_removed() {
     found_row_written_in_an_install(21, "DELETE FROM p WHERE label = 'e15p'").await;
 }
 
 /// The same, the found row moved to another key: one row arrives, at its new key.
 #[tokio::test]
-#[ignore = "the found row is adopted from its image and sent beside its row at the new key"]
 async fn a_found_row_moved_under_fifteen_digits_in_an_install_is_sent_moved() {
     found_row_written_in_an_install(23, "UPDATE p SET x = 7.5 WHERE label = 'e15p'").await;
 }
