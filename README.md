@@ -165,7 +165,9 @@ is not strict, or declared `REAL` or `ANY` in a strict one; no other call reads 
 earlier build refuses a database this build has installed, so none keeps it under fifteen digits
 after. What such a build did before stands: an edit it made to a row and sent as another row's,
 which the upgrade then sets back, is lost, and the row it was made on is collected as an install
-dates the rows it adopts.
+dates the rows it adopts. A row such a build took in from another device under the record of a
+row it writes alike, and that the application removed here before the upgrade, stays on the
+other devices, as this device holds no record of it as a row of its own.
 
 A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last
