@@ -20,6 +20,7 @@ pub mod files;
 pub mod library;
 pub mod peer;
 pub mod statements;
+pub mod visits;
 pub mod world;
 pub mod writes;
 
