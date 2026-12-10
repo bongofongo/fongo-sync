@@ -8,6 +8,7 @@ mod support;
 use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collected, Collection, Error, Refusal, Registry, Replica, Resume, Unsent};
 use sqlx::SqliteConnection;
+use support::peer::Peer;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -485,6 +486,95 @@ async fn a_key_that_reads_as_a_held_key_reads_is_not_taken_for_it() {
     d.receive(1).await;
     let sent = "SELECT count(*) FROM tags WHERE tag = char(65533) || 'A' AND n = 3";
     assert_eq!(d.int(1, sent).await, 1);
+}
+
+/// A row whose key is the key recorded for a held row, and which that key finds, is not held
+/// with it: a change from elsewhere removes, moves or edits it as any row.
+#[tokio::test]
+#[ignore = "a row the key of a held row finds is held with it"]
+async fn a_change_from_elsewhere_to_a_row_the_key_of_a_held_row_finds_is_applied() {
+    let cases: [(&str, &[&str], &[&str]); 3] = [
+        ("DELETE FROM tags WHERE n = 2", &[], &["text m 3 held"]),
+        (
+            "UPDATE tags SET tag = 'z' WHERE n = 2",
+            &["text z 2 exact"],
+            &["text m 3 held", "text z 2 exact"],
+        ),
+        (
+            "UPDATE tags SET note = 'theirs' WHERE n = 2",
+            &["real 0.333333333333333 2 theirs"],
+            &["real 0.333333333333333 2 theirs", "text m 3 held"],
+        ),
+    ];
+    let other = "SELECT typeof(tag) || ' ' || tag || ' ' || n || ' ' || note FROM tags
+                  WHERE n <> 3 ORDER BY 1";
+    for how in HOWS {
+        for (theirs, after, end) in cases {
+            let case = format!("{how:?}: {theirs}");
+            let mut d = Devices::new(93, how, &[], false).await;
+            if d.carried(THIRD).await {
+                return;
+            }
+            d.run(0, "INSERT INTO tags VALUES (0.333333333333333, 2, 'exact')")
+                .await;
+            d.send(0).await;
+            d.receive(1).await;
+            d.run(0, "INSERT INTO tags VALUES (1.0 / 3, 3, 'held')")
+                .await;
+            d.send(0).await;
+            d.run(1, theirs).await;
+            d.send(1).await;
+            for _ in 0..2 {
+                d.receive(0).await;
+                assert_eq!(d.lines(0, other).await, after, "{case}");
+                d.send(0).await;
+            }
+            d.run(0, "UPDATE tags SET tag = 'm' WHERE n = 3").await;
+            d.ends(TAGS, end, &case).await;
+        }
+    }
+}
+
+/// A key of a real and text that reads as infinity, `Inf`, is sent: the text is no real.
+#[tokio::test]
+#[ignore = "text that reads as infinity in a key with a real holds its row"]
+async fn a_key_of_a_real_and_text_reading_as_infinity_is_sent() {
+    let schema = &[
+        "CREATE TABLE marks (at REAL NOT NULL, label TEXT NOT NULL, note TEXT,
+                             PRIMARY KEY (at, label))",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("marks", "marks", &["at", "label"])
+                .field("at")
+                .field("label")
+                .field("note"),
+        ])
+        .unwrap()
+    };
+    let mut a = Peer::new(schema, registry()).await;
+    let mut b = Peer::new(schema, registry()).await;
+    a.run(
+        "INSERT INTO marks VALUES (1.5, 'Inf', 'one'), (2.5, '-Inf', 'two'),
+                                  (3.5, 'Infinity', 'three'), (9e999, 'x', 'endless')",
+    )
+    .await;
+    a.checking = false;
+    let mut hub = Vec::new();
+    for _ in 0..2 {
+        a.push(&mut hub).await;
+        let held = a.replica.collect_reported(&mut a.conn).await.unwrap();
+        let held: Vec<(&str, Unsent)> = held
+            .unsendable
+            .iter()
+            .map(|u| (u.key.as_str(), u.why))
+            .collect();
+        let endless = a.lines("SELECT json_array(9e999, 'x')").await.remove(0);
+        assert_eq!(held, [(endless.as_str(), Unsent::InexactKey)]);
+        b.pull(&hub).await;
+        let shown = b.lines("SELECT label FROM marks ORDER BY 1").await;
+        assert_eq!(shown, ["-Inf", "Inf", "Infinity"]);
+    }
 }
 
 const FOUND: &[&str] = &[
