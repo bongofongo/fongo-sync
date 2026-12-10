@@ -1,8 +1,11 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use fongo_sync_client::protocol::api::{Capabilities, ErrorBody, ErrorCode, devices_path};
-use fongo_sync_client::protocol::sign_request;
+use fongo_sync_client::protocol::api::{
+    BLOBS_QUERY_PATH, BLOBS_RETIRE_PATH, BlobIds, Capabilities, CreateLibrary, Devices, ErrorBody,
+    ErrorCode, LIBRARIES_PATH, RetireBlobs, devices_path,
+};
+use fongo_sync_client::protocol::{BlobId, LibraryId, SigningKey, sign_request};
 use fongo_sync_client::sqlite::core::Value;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{Credentials, Error, Method, Request, Response, Transport};
@@ -383,4 +386,222 @@ fn a_closure_answers_over_http_and_none_closes_the_connection() {
     assert!(answer.contains("retry-after: 5\r\n"), "{answer}");
     assert!(answer.ends_with(r#"{"echo":3}"#), "{answer}");
     assert_eq!(exchange(http.addr(), b"GET /lost HTTP/1.1\r\n\r\n"), "");
+}
+
+/// Whether `assert_converged` panics on `devices`.
+async fn converged(mut devices: Vec<Device>) -> bool {
+    tokio::spawn(async move {
+        assert_converged(&mut devices).await;
+    })
+    .await
+    .is_ok()
+}
+
+/// Texts that SQLite quotes alike, cut at a NUL, still differ.
+#[tokio::test]
+async fn devices_whose_values_differ_past_a_nul_have_not_converged() {
+    let server = TestServer::new();
+    let mut devices = devices(&server, 2).await;
+    devices[0]
+        .execute("INSERT INTO books (title) VALUES ('Middlemarch' || char(0) || 'I')")
+        .await
+        .unwrap();
+    settle(&mut devices, &server).await.unwrap();
+    devices[0]
+        .execute("UPDATE books SET title = 'Middlemarch' || char(0) || 'II'")
+        .await
+        .unwrap();
+    assert_eq!(
+        devices[0].rows().await.unwrap(),
+        devices[1].rows().await.unwrap()
+    );
+    assert!(!converged(devices).await);
+}
+
+/// A request signed by `credentials` at the server's time.
+fn signed_to(
+    server: &TestServer,
+    credentials: &Credentials,
+    method: Method,
+    template: &str,
+    body: Vec<u8>,
+    nonce: u8,
+) -> Request {
+    let target = template.replace("{library}", &credentials.library_id().to_hex());
+    let auth = sign_request(
+        credentials.device(),
+        method.as_str(),
+        &target,
+        &body,
+        server.time(),
+        [nonce; 16],
+    );
+    Request {
+        method,
+        target,
+        headers: auth.headers().into(),
+        body,
+    }
+}
+
+/// A retirement through a position past the log's head is malformed, which is answered before
+/// the library's lapse.
+#[tokio::test]
+async fn a_malformed_retirement_is_refused_as_that_before_a_lapse() {
+    let server = TestServer::new();
+    server.offer_files(true);
+    let credentials = new_library(&server).await.unwrap();
+    server.lapse();
+    let retire = |through: u64, nonce: u8| {
+        let body = serde_json::to_vec(&RetireBlobs {
+            through,
+            ids: vec![BlobId([7; 32])],
+        })
+        .unwrap();
+        signed_to(
+            &server,
+            &credentials,
+            Method::Post,
+            BLOBS_RETIRE_PATH,
+            body,
+            nonce,
+        )
+    };
+    let past = server.send(retire(99, 1)).await.unwrap();
+    assert_eq!(code(&past), ErrorCode::MalformedRequest);
+    let within = server.send(retire(0, 2)).await.unwrap();
+    assert_eq!(code(&within), ErrorCode::NotEntitled);
+}
+
+/// An id repeated in one list counts once, and the body bounds how many a list can repeat.
+#[tokio::test]
+async fn a_list_of_ids_counts_each_once_within_a_bounded_body() {
+    let server = TestServer::new();
+    server.offer_files(true);
+    let credentials = new_library(&server).await.unwrap();
+    let query = |ids: Vec<BlobId>, nonce: u8| {
+        let body = serde_json::to_vec(&BlobIds { ids }).unwrap();
+        signed_to(
+            &server,
+            &credentials,
+            Method::Post,
+            BLOBS_QUERY_PATH,
+            body,
+            nonce,
+        )
+    };
+    let distinct = |n: u8| (0..n).map(|i| BlobId([i; 32])).collect::<Vec<_>>();
+    assert_eq!(
+        server.send(query(distinct(64), 1)).await.unwrap().status,
+        200
+    );
+    let over = server.send(query(distinct(65), 2)).await.unwrap();
+    assert_eq!(code(&over), ErrorCode::MalformedRequest);
+    let repeated = vec![BlobId([1; 32]); 64];
+    assert_eq!(server.send(query(repeated, 3)).await.unwrap().status, 200);
+    let long = vec![BlobId([1; 32]); 100];
+    let long = server.send(query(long, 4)).await.unwrap();
+    assert_eq!(code(&long), ErrorCode::TooLarge);
+}
+
+/// The first device is seen at the library's creation; a creation whose device key is its
+/// recovery key is malformed.
+#[tokio::test]
+async fn a_library_is_created_with_its_first_device_seen_and_two_keys() {
+    let server = TestServer::new();
+    server.set_time(Some(1_700_000_000));
+    let first = new_library(&server).await.unwrap();
+    let second = join(&server, &first).await.unwrap();
+    let listed = server
+        .send(signed_to(
+            &server,
+            &second,
+            Method::Get,
+            "/v1/libraries/{library}/devices",
+            Vec::new(),
+            1,
+        ))
+        .await
+        .unwrap();
+    let listed: Devices = serde_json::from_slice(&listed.body).unwrap();
+    let creator = listed
+        .devices
+        .iter()
+        .find(|d| d.public_key == first.device().verifying_key())
+        .unwrap();
+    assert_eq!(
+        creator.last_seen,
+        Some(1_700_000_000 - 1_700_000_000 % 3600)
+    );
+
+    let device = SigningKey::from_bytes(&[5; 32]);
+    let create = CreateLibrary::new(LibraryId([6; 16]), &device, device.verifying_key());
+    let body = serde_json::to_vec(&create).unwrap();
+    let auth = sign_request(
+        &device,
+        "POST",
+        LIBRARIES_PATH,
+        &body,
+        server.time(),
+        [2; 16],
+    );
+    let refused = server
+        .send(Request {
+            method: Method::Post,
+            target: LIBRARIES_PATH.to_owned(),
+            headers: auth.headers().into(),
+            body,
+        })
+        .await
+        .unwrap();
+    assert_eq!(code(&refused), ErrorCode::MalformedRequest);
+}
+
+#[test]
+fn a_request_that_cannot_be_read_is_answered_400_and_a_panic_500() {
+    let http = http::serve(|request| {
+        assert_ne!(request.target, "/panic", "a test's answer that fails");
+        Some(HttpResponse::new(200, "fine"))
+    })
+    .unwrap();
+    for garbled in [
+        &b"GET\r\n\r\n"[..],
+        b"GET / HTTP/1.1\r\nno colon\r\n\r\n",
+        b"POST / HTTP/1.1\r\ncontent-length: x\r\n\r\n",
+    ] {
+        let answer = exchange(http.addr(), garbled);
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+    }
+    let answer = exchange(http.addr(), b"GET /panic HTTP/1.1\r\n\r\n");
+    assert!(answer.starts_with("HTTP/1.1 500 "), "{answer}");
+}
+
+#[test]
+fn a_body_sent_in_chunks_or_after_100_continue_is_read() {
+    let http = http::serve(|request| Some(HttpResponse::new(200, request.body))).unwrap();
+    let answer = exchange(
+        http.addr(),
+        b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n\
+          b\r\nMiddlemarch\r\n3;ext=1\r\n, a\r\n0\r\ntrailer: x\r\n\r\n",
+    );
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert!(answer.ends_with("\r\n\r\nMiddlemarch, a"), "{answer}");
+
+    let mut stream = TcpStream::connect(http.addr()).unwrap();
+    stream
+        .write_all(b"POST / HTTP/1.1\r\ncontent-length: 11\r\nexpect: 100-continue\r\n\r\n")
+        .unwrap();
+    let mut interim = [0u8; 25];
+    stream.read_exact(&mut interim).unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stream.write_all(b"Middlemarch").unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.ends_with("\r\n\r\nMiddlemarch"), "{answer}");
+
+    let answer = exchange(
+        http.addr(),
+        b"POST / HTTP/1.1\r\ncontent-length: 1\r\nexpect: something-else\r\n\r\nx",
+    );
+    assert!(answer.starts_with("HTTP/1.1 417 "), "{answer}");
 }

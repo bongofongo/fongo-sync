@@ -28,10 +28,16 @@ fn shelves() -> Collection {
 }
 
 fn loan(column: &str, collection: &str) -> LeftOut {
-    LeftOut {
+    LeftOut::Unsynced {
         table: "loans".into(),
         columns: vec![column.into()],
         collection: collection.into(),
+    }
+}
+
+async fn run(conn: &mut SqliteConnection, statements: &[&str]) {
+    for statement in statements {
+        sqlx::query(statement).execute(&mut *conn).await.unwrap();
     }
 }
 
@@ -89,4 +95,98 @@ async fn a_table_with_no_key_to_a_synced_table_is_not_reported() {
         Vec::new(),
         "loans names only tables that are not synced; books and shelves name nothing"
     );
+}
+
+/// The usual rebuild of a table renames it away, and SQLite rewrites every key naming it to name
+/// the old one, which is then dropped.
+#[tokio::test]
+async fn a_key_left_naming_a_table_that_is_gone_is_reported() {
+    let mut conn = schema().await;
+    run(
+        &mut conn,
+        &[
+            "ALTER TABLE books RENAME TO books_old",
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, subtitle TEXT)",
+            "INSERT INTO books (id, title) SELECT id, title FROM books_old",
+            "DROP TABLE books_old",
+        ],
+    )
+    .await;
+    let registry = Registry::new(vec![books(), shelves()]).unwrap();
+    assert_eq!(
+        left_out(&mut conn, &registry).await.unwrap(),
+        [
+            LeftOut::Unsynced {
+                table: "loans".into(),
+                columns: vec!["shelf_id".into()],
+                collection: "shelves".into(),
+            },
+            LeftOut::Dangling {
+                table: "loans".into(),
+                columns: vec!["book_id".into()],
+                names: "books_old".into(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_table_the_registry_names_that_is_not_there_or_is_hidden_is_reported() {
+    let mut conn = schema().await;
+    run(
+        &mut conn,
+        &[
+            "CREATE TEMP TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
+            "CREATE TEMP TABLE loans (id INTEGER PRIMARY KEY)",
+        ],
+    )
+    .await;
+    let registry = Registry::new(vec![
+        books().local_dependent("lendings", "book_id"),
+        shelves(),
+    ])
+    .unwrap();
+    assert_eq!(
+        left_out(&mut conn, &registry).await.unwrap(),
+        [
+            loan("book_id", "books"),
+            loan("shelf_id", "shelves"),
+            LeftOut::Missing {
+                table: "lendings".into()
+            },
+            LeftOut::Shadowed {
+                table: "books".into()
+            },
+        ],
+        "the temporary loans hides nothing the registry names, nor the keys of the main one"
+    );
+}
+
+/// A key of several columns is declared by the column that holds the collection's key.
+#[tokio::test]
+async fn a_key_of_several_columns_is_declared_by_its_column_holding_the_key() {
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    run(
+        &mut conn,
+        &[
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, UNIQUE (id, title))",
+            "CREATE TABLE loans (id INTEGER PRIMARY KEY, book INTEGER, title TEXT, \
+             FOREIGN KEY (book, title) REFERENCES books (id, title))",
+        ],
+    )
+    .await;
+    let both = LeftOut::Unsynced {
+        table: "loans".into(),
+        columns: vec!["book".into(), "title".into()],
+        collection: "books".into(),
+    };
+    let registry = Registry::new(vec![books()]).unwrap();
+    assert_eq!(
+        left_out(&mut conn, &registry).await.unwrap(),
+        std::slice::from_ref(&both)
+    );
+    let registry = Registry::new(vec![books().local_dependent("loans", "book")]).unwrap();
+    assert_eq!(left_out(&mut conn, &registry).await.unwrap(), []);
+    let registry = Registry::new(vec![books().local_dependent("loans", "title")]).unwrap();
+    assert_eq!(left_out(&mut conn, &registry).await.unwrap(), [both]);
 }

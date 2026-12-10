@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fongo_sync_client::protocol::api::{
     AddDevice, Appended, BatchPage, BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities,
@@ -19,7 +19,7 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
 
-use crate::http::{HttpRequest, HttpResponse, HttpServer, block_on};
+use crate::http::{HttpRequest, HttpResponse, HttpServer, block_on_for};
 
 /// The route a request went to, as [`TestServer`] counts, names and matches requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -124,10 +124,16 @@ impl fmt::Display for Endpoint {
     }
 }
 
+/// How long a request served over HTTP may wait to be answered.
+const GIVE_UP: Duration = Duration::from_secs(300);
+
 /// How far a request's timestamp may be from the server's clock, in seconds.
 const SKEW: u64 = 300;
-/// Most ids in one list.
+/// Most distinct ids in one list.
 const MAX_QUERY_IDS: u32 = 64;
+/// The longest JSON body listing ids that is read, as the protocol bounds it: room for
+/// [`MAX_QUERY_IDS`] ids, so that a list repeating ids is bounded too.
+const MAX_IDS_BODY: usize = 1024 + 67 * MAX_QUERY_IDS as usize;
 
 /// What the server keeps of one library.
 #[derive(Default)]
@@ -316,7 +322,10 @@ struct Hold {
 /// [`TestServer::sweep`] is the wait passing), a limit on blob records, rate limits.
 ///
 /// By default it offers no files and no device removal, pages of two envelopes, envelopes of up
-/// to a mebibyte, eight devices a library, 64 ids a list, and reads the system clock.
+/// to a mebibyte, eight devices a library, 64 distinct ids a list in a JSON body of at most
+/// 1024 bytes plus 67 for each, and reads the system clock. These are lower than a production
+/// server's, so that tests reach them with a few rows; a client keeps to whatever a server states,
+/// and one that does here does on a server with higher limits.
 ///
 /// Counting: a request has *arrived* as soon as the transport is called, and is *a request* once
 /// it is past any hold, whether it is then answered, dropped or hung. "From now on" counts start
@@ -689,7 +698,9 @@ impl TestServer {
         self.hold.released.notify_waiters();
     }
 
-    /// This server on a loopback port, over HTTP/1.1, until the returned handle is dropped.
+    /// This server on a loopback port, over HTTP/1.1, until the returned handle is dropped. A
+    /// request it hangs, holds or loses the answer to is given up after five minutes, its
+    /// connection closed with no answer, so that its thread ends.
     pub fn serve(&self) -> std::io::Result<HttpServer> {
         let server = self.clone();
         crate::http::serve(move |request| server.answer_http(request))
@@ -722,7 +733,7 @@ impl TestServer {
             headers,
             body: request.body,
         };
-        block_on(self.send(request)).ok().map(to_http)
+        block_on_for(self.send(request), GIVE_UP)?.ok().map(to_http)
     }
 }
 
@@ -807,6 +818,14 @@ fn binary(body: Vec<u8>) -> Response {
 
 fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ErrorCode> {
     serde_json::from_slice(body).map_err(|_| ErrorCode::MalformedRequest)
+}
+
+/// Refuses a list of ids whose body is longer than [`MAX_IDS_BODY`], before reading it.
+fn ids_body(request: &Request) -> Result<(), ErrorCode> {
+    if request.body.len() > MAX_IDS_BODY {
+        return Err(ErrorCode::TooLarge);
+    }
+    Ok(())
 }
 
 /// Whether a route is served only while files are offered.
@@ -1042,6 +1061,9 @@ impl State {
         if !create.verify() || (create.wrap.is_some() && !create.verify_wrap()) {
             return Err(ErrorCode::InvalidProof);
         }
+        if create.device_key == create.recovery_key {
+            return Err(ErrorCode::MalformedRequest);
+        }
         if self.libraries.contains_key(&create.library) {
             return Err(ErrorCode::LibraryExists);
         }
@@ -1053,8 +1075,12 @@ impl State {
         {
             return Err(ErrorCode::NotEntitled);
         }
+        let now = self.now();
         let devices = vec![
-            record(create.device_key, create.wrap, create.member_proof),
+            DeviceRecord {
+                last_seen: Some(now - now % 3600),
+                ..record(create.device_key, create.wrap, create.member_proof)
+            },
             DeviceRecord {
                 recovery: true,
                 ..record(create.recovery_key, None, None)
@@ -1194,6 +1220,10 @@ impl State {
     ) -> Result<Response, ErrorCode> {
         match (route, method) {
             (Route::BatchesClaiming(id), Method::Post) => {
+                let longest = self.max_batch_bytes as usize + 10 + 32 * MAX_QUERY_IDS as usize;
+                if request.body.len() > longest {
+                    return Err(ErrorCode::TooLarge);
+                }
                 let record = self.device(request, id)?;
                 let claiming = ClaimingAppend::decode(&request.body)
                     .map_err(|_| ErrorCode::MalformedRequest)?;
@@ -1230,6 +1260,7 @@ impl State {
                 self.whole(id, blob, &request.body)
             }
             (Route::BlobsQuery(id), Method::Post) => {
+                ids_body(request)?;
                 self.device(request, id)?;
                 let asked: BlobIds = parse(&request.body)?;
                 self.id_list(&asked.ids)?;
@@ -1237,6 +1268,7 @@ impl State {
                 Ok(json(200, &CompleteBlobs { complete }))
             }
             (Route::BlobsClaim(id), Method::Post) => {
+                ids_body(request)?;
                 self.device(request, id)?;
                 let asked: BlobIds = parse(&request.body)?;
                 self.id_list(&asked.ids)?;
@@ -1248,14 +1280,15 @@ impl State {
                 Ok(json(200, &MissingBlobs { missing }))
             }
             (Route::BlobsRetire(id), Method::Post) => {
+                ids_body(request)?;
                 self.device(request, id)?;
                 let retired: RetireBlobs = parse(&request.body)?;
                 self.id_list(&retired.ids)?;
-                self.writable(id)?;
-                let library = self.library(id);
-                if retired.through > library.log.len() as u64 {
+                if retired.through > self.libraries[&id].log.len() as u64 {
                     return Err(ErrorCode::MalformedRequest);
                 }
+                self.writable(id)?;
+                let library = self.library(id);
                 for blob in retired.ids {
                     library.files.retire(blob, retired.through);
                 }

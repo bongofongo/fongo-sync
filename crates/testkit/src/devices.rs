@@ -96,8 +96,19 @@ impl Device {
     /// Every row of every synced table, one line each, sorted, in a form that does not depend
     /// on the replica: a minted key and every reference are shown as the id of the entity they
     /// hold or name, or `UNMAPPED` where the replica has none; other values as SQLite quotes
-    /// them. Only the fields the registry declares are shown.
+    /// them, which ends a text at a NUL character. Only the fields the registry declares are
+    /// shown.
     pub async fn rows(&mut self) -> Result<Vec<String>, Error> {
+        self.lines(false).await
+    }
+
+    /// [`Device::rows`] with each value other than a key or a reference shown as its type and
+    /// its bytes in hex: what two values that read alike still differ by.
+    pub async fn exact_rows(&mut self) -> Result<Vec<String>, Error> {
+        self.lines(true).await
+    }
+
+    async fn lines(&mut self, exact: bool) -> Result<Vec<String>, Error> {
         let collections = self.replica.registry().collections().to_vec();
         let mut lines = Vec::new();
         for c in &collections {
@@ -107,9 +118,11 @@ impl Device {
             };
             let mut columns = vec![key];
             for field in &c.fields {
+                let name = quoted(&field.name);
                 columns.push(match field.kind {
-                    Kind::Ref { .. } => quoted(&field.name),
-                    _ => format!("quote({})", quoted(&field.name)),
+                    Kind::Ref { .. } => name,
+                    _ if exact => format!("typeof({name}) || ':' || hex({name})"),
+                    _ => format!("quote({name})"),
                 });
             }
             let query = format!("SELECT {} FROM {}", columns.join(", "), quoted(&c.table));
@@ -153,7 +166,8 @@ impl Device {
     }
 
     /// The merged state: the winning write of every field, with its clock, and which entities
-    /// were found to be one. Replicas that have seen the same writes hold the same.
+    /// were found to be one. Replicas that have seen the same writes hold the same. Which rows
+    /// wait is not part of it: such replicas may still hold back different rows.
     pub async fn merged(&mut self) -> Result<String, Error> {
         let inspection = self.replica.inspect(&mut self.conn).await?;
         Ok(format!(
@@ -199,14 +213,15 @@ pub async fn settle(devices: &mut [Device], server: &TestServer) -> Result<usize
     panic!("the devices were still sending after sixteen rounds");
 }
 
-/// Panics unless every device holds the same rows ([`Device::rows`]) and the same merged state
-/// ([`Device::merged`]), and every row of a minted collection has an id. The rows, which a test
-/// can go on to check against what it wrote.
+/// Panics unless every device holds the same rows, value for value ([`Device::rows`] and
+/// [`Device::exact_rows`]), and the same merged state ([`Device::merged`]), and every row of a
+/// minted collection has an id. The rows, which a test can go on to check against what it wrote.
 pub async fn assert_converged(devices: &mut [Device]) -> Vec<String> {
     let (first, rest) = devices
         .split_first_mut()
         .expect("convergence needs at least one device");
     let rows = first.rows().await.expect("the first device's rows");
+    let exact = first.exact_rows().await.expect("the first device's rows");
     let merged = first
         .merged()
         .await
@@ -221,6 +236,13 @@ pub async fn assert_converged(devices: &mut [Device]) -> Vec<String> {
             theirs,
             rows,
             "device {} holds other rows than device 0",
+            i + 1
+        );
+        let theirs = device.exact_rows().await.expect("a device's rows");
+        assert_eq!(
+            theirs,
+            exact,
+            "device {} holds other values than device 0, alike as SQLite quotes them",
             i + 1
         );
         let theirs = device.merged().await.expect("a device's merged state");
