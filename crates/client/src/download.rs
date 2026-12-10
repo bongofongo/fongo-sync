@@ -235,8 +235,15 @@ async fn let_go<S: FileStore>(
         Ok(named > 0)
     })
     .await?;
-    store.discard(file, token).await.map_err(store_error)?;
+    discard_unnamed(store, file, token).await;
     Ok(named)
+}
+
+/// Discards `token`'s partial file, which the row no longer names: what becomes of the file no
+/// longer depends on it, so one the store cannot discard, now or at all, is left behind, as a
+/// crash can leave one.
+async fn discard_unnamed<S: FileStore>(store: &S, file: &FileRef, token: &PartialToken) {
+    let _ = store.discard(file, token).await;
 }
 
 /// What the check before accepting found.
@@ -355,7 +362,9 @@ async fn accepted<T: Transport, N: Fn() -> u64 + Sync>(
 /// this version of the protocol. A library that is not entitled still downloads. A store failure,
 /// or an answer this build does not expect, about one file sets that file aside, and the run goes
 /// on with the next; a file the store cannot serve now ([`crate::StoreError::not_now`]) is left
-/// due with its progress, and the run takes the next in its place.
+/// due with its progress, and the run takes the next in its place. A partial file no row names
+/// any more is discarded; one the store cannot discard, now or at all, is left behind, and what
+/// became of its file stands.
 ///
 /// A file another run is downloading is left to it. A run that ends, with an error or a file set
 /// aside, lets go of its file, and the next run resumes it; one dropped or crashed holds it for
@@ -561,7 +570,7 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         done = 0;
         if !progress(run, conn, &file, token, 0).await? {
             drop(partial);
-            store.discard(&file, token).await.map_err(store_error)?;
+            discard_unnamed(store, &file, token).await;
             return Ok(Outcome::Elsewhere);
         }
         partial.truncate(0).await.map_err(store_error)?;
@@ -595,7 +604,7 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             partial.sync().await.map_err(store_error)?;
             if !progress(run, conn, &file, token, n + 1).await? {
                 drop(partial);
-                store.discard(&file, token).await.map_err(store_error)?;
+                discard_unnamed(store, &file, token).await;
                 return Ok(Outcome::Elsewhere);
             }
         }
@@ -611,11 +620,11 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     match mark(run, conn, &file, claim).await? {
         Marked::Yes => {}
         Marked::Unwanted => {
-            store.discard(&file, token).await.map_err(store_error)?;
+            discard_unnamed(store, &file, token).await;
             return Ok(Outcome::Done);
         }
         Marked::Lost => {
-            store.discard(&file, token).await.map_err(store_error)?;
+            discard_unnamed(store, &file, token).await;
             return Ok(Outcome::Elsewhere);
         }
     }

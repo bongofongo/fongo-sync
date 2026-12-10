@@ -44,6 +44,15 @@ pub enum Step {
     Write,
 }
 
+/// How an operation told to refuse answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// That the store cannot serve the file now.
+    NotNow,
+    /// A failure.
+    Failed,
+}
+
 #[derive(Default)]
 pub struct Inner {
     pub held: HashMap<FileRef, Vec<u8>>,
@@ -67,6 +76,8 @@ pub struct Inner {
     pub away: HashSet<FileRef>,
     /// The operation with this number answers that the store cannot serve its file now.
     pub away_at: Option<usize>,
+    /// Every `discard` answers so, dropping nothing.
+    pub refuse_discard: Option<Refusal>,
     /// Flips the first byte of every write.
     pub write_wrong: bool,
     /// Bytes read through readers, for counting.
@@ -363,6 +374,11 @@ impl FileStore for MemStore {
     async fn discard(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
         self.stop_at(Step::Discard).await;
         self.op(file)?;
+        match self.with(|s| s.refuse_discard) {
+            Some(Refusal::NotNow) => return Err(not_now()),
+            Some(Refusal::Failed) => return Err(failed()),
+            None => {}
+        }
         self.with(|s| s.partials.remove(&(*file, *token)));
         Ok(())
     }

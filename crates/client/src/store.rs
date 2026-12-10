@@ -67,6 +67,9 @@ pub trait FileStore: Send + Sync {
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Drops the partial file `token` names for `file`, if any. It never touches a stored file.
+    /// Where it fails, or answers [`StoreError::not_now`], for a partial file no queue row names
+    /// any more, what became of the file stands and the partial file is left behind, as a crash
+    /// can leave one.
     fn discard(
         &self,
         file: &FileRef,
@@ -147,7 +150,8 @@ impl StoreError {
     /// file's queue row due as it was, with no try counted and no refusal, lets go of its hold
     /// on it, keeping a download's progress and partial file, and goes on with the next file,
     /// which it takes in its place: such a file does not count against the run's `max_files`.
-    /// A later run asks again.
+    /// A later run asks again. The one exception is [`FileStore::discard`] of a partial file no
+    /// queue row names any more: what became of the file is decided by then, and stands.
     pub fn not_now(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
         StoreError {
             error: error.into(),

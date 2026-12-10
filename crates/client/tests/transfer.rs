@@ -21,7 +21,7 @@ use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
 use std::sync::{Arc, Mutex as StdMutex};
 use support::blobs::DAY;
-use support::store::MemStore;
+use support::store::{MemStore, Refusal};
 use support::{Server, now, sealed};
 
 const SCHEMA: &str =
@@ -1616,6 +1616,132 @@ async fn a_fetch_the_store_cannot_serve_now_stays_asked_for() {
     b.store.set_away(&file, false);
     assert_eq!(b.download(&server).await.unwrap().done, 1);
     assert!(b.store.holds(&file));
+}
+
+/// A download whose outcome is recorded stays done whatever the store answers when asked to
+/// discard the partial file nothing names any more: a file found held, one no longer wanted
+/// before its download, and one dropped while its download was in flight.
+#[tokio::test]
+async fn a_download_done_stays_done_whatever_the_discard_of_its_partial_file_answers() {
+    for refusal in [Refusal::NotNow, Refusal::Failed] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let content = bytes(42, 3000);
+        let held = a.write("Middlemarch", "cover", &content).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        b.store.put(&content);
+        b.store.with(|s| s.refuse_discard = Some(refusal));
+        let report = b.download(&server).await.unwrap();
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (1, 0, 0),
+            "held, {refusal:?}: {report:?}"
+        );
+        assert_eq!(b.queue("fongo_client_downloads").await, []);
+        assert!(b.store.holds(&held));
+
+        let unwanted = a.write("Romola", "cover", &bytes(43, 3000)).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        sqlx::query("UPDATE books SET cover = NULL")
+            .execute(&mut b.conn)
+            .await
+            .unwrap();
+        b.replica.collect(&mut b.conn).await.unwrap();
+        let report = b.download(&server).await.unwrap();
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (1, 0, 0),
+            "unwanted, {refusal:?}: {report:?}"
+        );
+        assert_eq!(b.status(&[unwanted]).await, [FileStatus::Idle]);
+        assert!(b.accepted().is_empty());
+
+        let (server, [mut a, joined]) = blob_server().await;
+        let path = support::scratch("discard-refused-in-flight").join("b.db");
+        let path = path.to_str().unwrap().to_string();
+        let mut b = Dev::at(&path, joined.credentials).await;
+        let mut other = SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await
+            .unwrap();
+        let dropped = a.write("Adam Bede", "cover", &bytes(44, 3000)).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        b.store.with(|s| s.refuse_discard = Some(refusal));
+        let hold = server.hold_if(
+            |r| r.method == Method::Get && r.target.ends_with("/chunks/0"),
+            true,
+        );
+        let replica = Replica::new(registry(Fetch::Automatic));
+        let (report, ()) = tokio::join!(b.download(&server), async {
+            hold.reached().await;
+            sqlx::query("UPDATE books SET cover = NULL")
+                .execute(&mut other)
+                .await
+                .unwrap();
+            replica.collect(&mut other).await.unwrap();
+            hold.release();
+        });
+        let report = report.unwrap();
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (1, 0, 0),
+            "dropped in flight, {refusal:?}: {report:?}"
+        );
+        assert_eq!(b.status(&[dropped]).await, [FileStatus::Idle]);
+        assert!(b.accepted().is_empty());
+    }
+}
+
+/// A download whose bytes fail the final check counts its try and waits out its backoff
+/// whatever the store answers when asked to discard the partial file it wrote: no run downloads
+/// it again meanwhile, and no partial file is left beyond that one.
+#[tokio::test]
+async fn a_damaged_download_backs_off_whatever_the_discard_of_its_partial_file_answers() {
+    for refusal in [Refusal::NotNow, Refusal::Failed] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let cover = a.write("Middlemarch", "cover", &bytes(45, 5000)).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        b.store.with(|s| {
+            s.write_wrong = true;
+            s.refuse_discard = Some(refusal);
+        });
+        let report = b.download(&server).await.unwrap();
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (0, 1, 0),
+            "{refusal:?}: {report:?}"
+        );
+        assert_eq!(
+            b.status(&[cover]).await,
+            [to_download(false, Some(FileRefusal::Damaged))],
+            "{refusal:?}"
+        );
+        let row = b.queue("fongo_client_downloads").await[0];
+        assert_eq!(
+            (row.tries, row.progress, row.held),
+            (1, 0, false),
+            "{refusal:?}"
+        );
+        assert!(row.retry_at > server.time() as i64, "{refusal:?}: {row:?}");
+        for _ in 0..3 {
+            let report = b.download(&server).await.unwrap();
+            assert_eq!(
+                (report.done, report.parked, report.away, report.bytes),
+                (0, 0, 0, 0),
+                "{refusal:?}: backing off"
+            );
+        }
+        assert_eq!(b.store.partials_of(&cover).len(), 1, "{refusal:?}");
+        assert!(b.accepted().is_empty());
+    }
 }
 
 /// A store failure on one file sets that file aside and the run goes on with the next.
