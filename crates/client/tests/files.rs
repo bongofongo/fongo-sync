@@ -1101,11 +1101,12 @@ impl World {
     /// in an automatic field and the server holds complete is held by that device; no on-demand
     /// content is queued unasked; every content a device asked for, names and the server holds
     /// complete is held once asked again; no upload row is left for a file its device holds and
-    /// the server holds complete; and every content a device names that some device once held is
-    /// held by some device or complete on the server, unless it was deleted within a limit of the
-    /// protocol, a device wrote a reference to it without its bytes after some device let go of
-    /// it, or it went with a removed device before it was uploaded. Every upload a device lets go
-    /// of along the way is complete on the server.
+    /// the server holds complete, and every file a device holds and queues to upload with no
+    /// refusal is complete on the server; and every content a device names that some device once
+    /// held is held by some device or complete on the server, unless it was deleted within a limit
+    /// of the protocol, a device wrote a reference to it without its bytes after some device let go
+    /// of it, or it went with a removed device before it was uploaded. Every upload a device lets
+    /// go of along the way is complete on the server.
     async fn available(&mut self) {
         for _ in 0..3 {
             for d in 0..self.devices.len() {
@@ -1182,6 +1183,21 @@ impl World {
                     .await
                     .unwrap();
                     assert_eq!(rows, 0, "device {d} still queues content {k} to upload");
+                }
+                if device.store.holds(&file) && !complete {
+                    let unrefused: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM fongo_client_uploads
+                          WHERE hash = ? AND refusal IS NULL",
+                    )
+                    .bind(&file.hash.0[..])
+                    .fetch_one(&mut device.conn)
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        unrefused, 0,
+                        "device {d} holds content {k} and queues it to upload with no refusal, \
+                         but the server lacks it"
+                    );
                 }
             }
         }
