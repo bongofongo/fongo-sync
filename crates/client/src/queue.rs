@@ -317,19 +317,32 @@ pub(crate) async fn done(
 /// Seconds a run's hold on a file lasts unless renewed; a run that crashed holds it no longer.
 pub(crate) const LEASE_SECS: u64 = 600;
 
-/// Takes or renews `token`'s hold on `file`'s upload until `now` plus [`LEASE_SECS`], unless
-/// another run holds it; whether this run holds it now. Nothing happens to a row that is gone.
+/// What a run that asked for a row's hold found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Leased {
+    /// This run holds it now.
+    Mine,
+    /// Another run holds it.
+    Held,
+    /// The row is gone, or no longer due: another run or connection finished it or set it aside
+    /// after this run read the queue.
+    Gone,
+}
+
+/// Renews `token`'s hold on `file`'s upload until `now` plus [`LEASE_SECS`], or takes it where the
+/// row is due and no other run holds it. Nothing happens to a row that is gone.
 pub(crate) async fn lease(
     conn: &mut SqliteConnection,
     library: LibraryId,
     file: &FileRef,
     token: &[u8; 16],
     now: u64,
-) -> Result<bool, Error> {
+) -> Result<Leased, Error> {
     let taken = sqlx::query(
         "UPDATE fongo_client_uploads SET lease_owner = ?1, lease_until = ?2
           WHERE library = ?3 AND hash = ?4 AND size = ?5
-            AND (lease_owner IS NULL OR lease_owner = ?1 OR lease_until <= ?6)",
+            AND (lease_owner IS ?1
+                 OR ((lease_owner IS NULL OR lease_until <= ?6) AND retry_at <= ?6))",
     )
     .bind(&token[..])
     .bind(at(now.saturating_add(LEASE_SECS)))
@@ -340,7 +353,24 @@ pub(crate) async fn lease(
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    Ok(taken == 1)
+    if taken == 1 {
+        return Ok(Leased::Mine);
+    }
+    let due: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM fongo_client_uploads
+          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND retry_at <= ?4",
+    )
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .bind(at(now))
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(if due.is_some() {
+        Leased::Held
+    } else {
+        Leased::Gone
+    })
 }
 
 /// Lets go of `token`'s hold on `file`'s row in `queue`, if it has one.

@@ -16,8 +16,9 @@ pub fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// A wall clock shared by every database of a run: it moves one reading in eight, and one reading
-/// in thirty-two steps back up to three milliseconds.
+/// A wall clock shared by every database of a run: it moves a millisecond one reading in eight,
+/// up to a second one reading in sixty-four, and one reading in thirty-two steps back up to three
+/// milliseconds; so clocks advance both by their counter and by their wall time.
 pub struct Wall {
     pub ms: u64,
     pub rng: u64,
@@ -84,6 +85,9 @@ unsafe extern "C" fn unixepoch(
     let roll = splitmix(&mut wall.rng);
     if roll.is_multiple_of(8) {
         wall.ms += 1;
+    }
+    if roll % 64 == 2 {
+        wall.ms += 1 + (roll >> 8) % 1000;
     }
     if roll % 32 == 1 {
         wall.ms -= 1 + (roll >> 8) % 3;

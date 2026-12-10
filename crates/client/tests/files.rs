@@ -421,7 +421,7 @@ struct Tally {
 }
 
 /// A queue row's hash, size, tries, when it is due and refusal.
-type QueuedRow = (Vec<u8>, i64, i64, i64, Option<i64>);
+type QueuedRow = (Vec<u8>, i64, i64, i64, Option<i64>, i64);
 
 struct World {
     server: Arc<Server>,
@@ -558,7 +558,7 @@ impl World {
             .unwrap();
             let queued: Vec<QueuedRow> = match synced {
                 Some(_) => sqlx::query_as(&format!(
-                    "SELECT hash, size, tries, retry_at, refusal FROM {table}"
+                    "SELECT hash, size, tries, retry_at, refusal, added FROM {table}"
                 ))
                 .fetch_all(&mut device.conn)
                 .await
@@ -566,7 +566,7 @@ impl World {
                 None => Vec::new(),
             };
             if !queued.is_empty() {
-                let (hash, size, tries, retry_at, refusal) =
+                let (hash, size, tries, retry_at, refusal, added) =
                     queued[rng.below(queued.len() as u64) as usize].clone();
                 let file = FileRef {
                     hash: ContentHash(hash.try_into().unwrap()),
@@ -578,7 +578,7 @@ impl World {
                         .fetch_one(&mut device.conn)
                         .await
                         .unwrap();
-                away = Some((file, (tries, retry_at, refusal), walk));
+                away = Some((file, (tries, retry_at, refusal), added, walk));
             }
         }
         if faults && rng.one_in(8) {
@@ -617,13 +617,13 @@ impl World {
         };
         server.behave();
         device.store.away_at(None);
-        if let Some((file, before, (digest, rescan))) = away {
+        if let Some((file, before, added, (digest, rescan))) = away {
             device.store.set_away(&file, false);
             // Left as it was, unless done without the store, as a file the server holds is; a run
             // that walked the state's references, as one after a change of fetch modes does,
-            // queued it again, due at once.
-            let after: Option<(i64, i64, Option<i64>)> = sqlx::query_as(&format!(
-                "SELECT tries, retry_at, refusal FROM {table} WHERE hash = ? AND size = ?"
+            // queued it again, due at once, as a new addition.
+            let after: Option<(i64, i64, Option<i64>, i64)> = sqlx::query_as(&format!(
+                "SELECT tries, retry_at, refusal, added FROM {table} WHERE hash = ? AND size = ?"
             ))
             .bind(&file.hash.0[..])
             .bind(file.size as i64)
@@ -638,8 +638,11 @@ impl World {
             let walked = rescan || digest_now != digest;
             let (tries, _, refusal) = before;
             assert!(
-                after.is_none_or(|after| after == before || walked && after == (tries, 0, refusal)),
-                "a file the store could not serve was set aside: {before:?}, then {after:?}"
+                after.is_none_or(|(t, r, f, a)| {
+                    (t, r, f) == before && a == added
+                        || walked && (t, r, f) == (tries, 0, refusal) && a > added
+                }),
+                "a file the store could not serve was set aside: {before:?} added {added}, then {after:?}"
             );
         }
         self.tally.transfers += 1;

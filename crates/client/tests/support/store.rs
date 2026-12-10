@@ -42,6 +42,8 @@ pub enum Step {
     ReadToEnd,
     /// Before a write to a partial file.
     Write,
+    /// Before the open numbered [`Inner::stop_at_open`].
+    Open,
 }
 
 /// How an operation told to refuse answers.
@@ -78,6 +80,10 @@ pub struct Inner {
     pub away_at: Option<usize>,
     /// Every `discard` answers so, dropping nothing.
     pub refuse_discard: Option<Refusal>,
+    /// Every file `open` was called for, in order.
+    pub opened: Vec<FileRef>,
+    /// The open with this number, counted from 1 in `opened`, stops at [`Step::Open`].
+    pub stop_at_open: Option<usize>,
     /// Flips the first byte of every write.
     pub write_wrong: bool,
     /// Bytes read through readers, for counting.
@@ -327,6 +333,13 @@ impl FileStore for MemStore {
     type Partial = Partial;
 
     async fn open(&self, file: &FileRef) -> Result<Option<Reader>, StoreError> {
+        let stop = self.with(|s| {
+            s.opened.push(*file);
+            s.stop_at_open == Some(s.opened.len())
+        });
+        if stop {
+            self.stop_at(Step::Open).await;
+        }
         self.op(file)?;
         if self.with(|s| s.fail_open == Some(*file)) {
             return Err(failed());

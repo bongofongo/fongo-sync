@@ -21,7 +21,7 @@ use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
 use std::sync::{Arc, Mutex as StdMutex};
 use support::blobs::DAY;
-use support::store::{MemStore, Refusal};
+use support::store::{MemStore, Refusal, Step};
 use support::{Server, now, sealed};
 
 const SCHEMA: &str =
@@ -2262,4 +2262,144 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
     );
     assert_eq!(b.upload(&server).await.unwrap().done, 1);
     assert!(complete(&server, &b, &own));
+}
+
+/// A run that takes over a row another run left first discards that run's partial file, which the
+/// row no longer names: a store that refuses the discard, now or at all, leaves it behind, and the
+/// file is downloaded all the same.
+#[tokio::test]
+async fn a_stale_partial_file_the_store_will_not_discard_holds_up_nothing() {
+    for refusal in [Refusal::NotNow, Refusal::Failed] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let cover = a
+            .write("Middlemarch", "cover", &bytes(46, 2 * FILE_CHUNK_LEN + 9))
+            .await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        // A run dropped while it waits for the second chunk leaves its row naming its partial
+        // file, one chunk done, held until its lease runs out.
+        let hold = server.hold_if(
+            |r| r.method == Method::Get && r.target.ends_with("/chunks/1"),
+            false,
+        );
+        tokio::select! {
+            _ = b.download(&server) => panic!("the run was to be dropped"),
+            () = hold.reached() => {}
+        }
+        server.behave();
+        server.advance(601);
+        b.store.with(|s| s.refuse_discard = Some(refusal));
+        let report = b.download(&server).await.unwrap();
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (1, 0, 0),
+            "{refusal:?}"
+        );
+        assert!(b.store.holds(&cover), "{refusal:?}");
+        assert_eq!(b.store.partials_of(&cover).len(), 1, "{refusal:?}");
+    }
+}
+
+/// A run reads the queue ahead of where it works, passing over rows whose files the store cannot
+/// serve now. A row it read that another run or connection then set aside or finished is not
+/// taken and does not count, so the run takes the next due row instead; one another run holds is
+/// not taken, and counts.
+#[tokio::test]
+async fn a_row_set_aside_or_finished_after_the_queue_was_read_is_passed_over() {
+    for up in [true, false] {
+        for change in ["none", "park", "delete", "held"] {
+            let server = Server::new();
+            server.set_blobs(true);
+            let made = create_library(&server, now).await.unwrap();
+            let path = support::scratch(&format!("read-ahead-{up}-{change}")).join("a.db");
+            let path = path.to_str().unwrap();
+            let mut a = Dev::at(path, made).await;
+            a.download(&server).await.unwrap();
+            let table = if up {
+                "fongo_client_uploads"
+            } else {
+                "fongo_client_downloads"
+            };
+            let insert = if up {
+                "INSERT INTO fongo_client_uploads (library, hash, size, queued_at)
+                 VALUES (?, ?, ?, ?)"
+            } else {
+                "INSERT INTO fongo_client_downloads (library, hash, size, queued_at, requested)
+                 VALUES (?, ?, ?, ?, 0)"
+            };
+            let library = a.credentials.library_id().0;
+            let file = |i: u8| FileRef {
+                hash: ContentHash([10 + i; 32]),
+                size: 5,
+            };
+            for i in 0..6u8 {
+                sqlx::query(insert)
+                    .bind(&library[..])
+                    .bind(&file(i).hash.0[..])
+                    .bind(5i64)
+                    .bind(10 * i64::from(i))
+                    .execute(&mut a.conn)
+                    .await
+                    .unwrap();
+            }
+            a.store.set_away(&file(0), true);
+            a.store.set_away(&file(1), true);
+            let store = a.store.clone();
+            store.with(|s| {
+                s.opened.clear();
+                s.stop_at_open = Some(2);
+            });
+            let gate = store.gate(Step::Open);
+            let mut other = SqliteConnectOptions::new()
+                .filename(path)
+                .connect()
+                .await
+                .unwrap();
+            let at = server.time() as i64;
+            let meanwhile = async {
+                gate.reached().await;
+                let sql = match change {
+                    "park" => format!(
+                        "UPDATE {table} SET tries = tries + 1, retry_at = {} WHERE hash = ?",
+                        at + 100_000
+                    ),
+                    "delete" => format!("DELETE FROM {table} WHERE hash = ?"),
+                    "held" => format!(
+                        "UPDATE {table} SET lease_owner = x'09090909090909090909090909090909',
+                                lease_until = {} WHERE hash = ?",
+                        at + 600
+                    ),
+                    _ => "SELECT ?".to_owned(),
+                };
+                sqlx::query(&sql)
+                    .bind(&file(2).hash.0[..])
+                    .execute(&mut other)
+                    .await
+                    .unwrap();
+                gate.release();
+            };
+            let run = async {
+                let clock = || server.time();
+                let (conn, replica, credentials) = (&mut a.conn, &a.replica, &a.credentials);
+                if up {
+                    upload(conn, replica, &server, credentials, &store, clock, 1).await
+                } else {
+                    download(conn, replica, &server, credentials, &store, clock, 1).await
+                }
+            };
+            let ((), report) = tokio::join!(meanwhile, run);
+            report.unwrap();
+            let expected = match change {
+                "none" => vec![file(0), file(1), file(2)],
+                "park" | "delete" => vec![file(0), file(1), file(3)],
+                _ => vec![file(0), file(1)],
+            };
+            assert_eq!(
+                store.with(|s| s.opened.clone()),
+                expected,
+                "up {up}, {change}"
+            );
+        }
+    }
 }

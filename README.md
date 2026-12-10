@@ -580,7 +580,9 @@ A store that cannot serve a file now, as when the folder holding it is away, ans
 `StoreError::not_now` for it, from any operation: a transfer run lets go of that file and leaves
 its queue row due as it was, keeping a download's progress, with no try counted, no refusal and
 no backoff, and takes the next file in its place, so such files do not count against the run's
-`max_files`. A later run asks again. A `discard` of a partial file no queue row names any more
+`max_files`. A later run asks again. A run reads the queue ahead of where it works and takes a
+row only while it is still due: one that another run or connection finished or set aside
+meanwhile does not count either, and the run takes the next in its place. A `discard` of a partial file no queue row names any more
 is the exception: what became of the file is decided by then and stands, whatever `discard`
 answers, and a partial file it does not drop is left behind, as a crash can leave one. Every run
 that passes a file away still pays two short write transactions for it, to take and let go of

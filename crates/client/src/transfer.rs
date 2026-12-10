@@ -24,7 +24,7 @@ use sqlx::{Connection, SqliteConnection};
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::files::{self, id_limit};
-use crate::queue::{self, FileRefusal, Queue, Queued};
+use crate::queue::{self, FileRefusal, Leased, Queue, Queued};
 use crate::rpc::{Body, Rpc, json};
 use crate::state;
 use crate::store::{FileReader, FileStore};
@@ -408,9 +408,13 @@ pub async fn upload<T: Transport, S: FileStore>(
             if taken == max_files {
                 break 'run;
             }
-            taken += 1;
-            if !queue::lease(conn, library, &row.file, token, run.now()).await? {
-                continue;
+            match queue::lease(conn, library, &row.file, token, run.now()).await? {
+                Leased::Mine => taken += 1,
+                Leased::Held => {
+                    taken += 1;
+                    continue;
+                }
+                Leased::Gone => continue,
             }
             let outcome = if complete.contains(id) {
                 Outcome::Done
@@ -694,7 +698,7 @@ async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             Ok(_) => {
                 report.bytes += sent;
                 let (library, now) = (run.library, run.now());
-                if !queue::lease(conn, library, &file, &run.token, now).await? {
+                if queue::lease(conn, library, &file, &run.token, now).await? != Leased::Mine {
                     return Ok(Chunked::Outcome(Outcome::Elsewhere));
                 }
             }

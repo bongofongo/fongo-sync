@@ -85,7 +85,8 @@ struct Claim {
 }
 
 enum Claimed {
-    /// No row: another run finished it.
+    /// No row, or one no longer due where only a due row is taken: another run or connection
+    /// finished it or set it aside.
     Gone,
     /// Another run holds it.
     Busy {
@@ -113,12 +114,14 @@ async fn claim(
     file: &FileRef,
     owner: &[u8; 16],
     now: u64,
+    due_only: bool,
 ) -> Result<Claimed, Error> {
     let fresh = PartialToken(random_request_nonce().map_err(|_| Error::Randomness)?);
     let size = size_of(file)?;
     write(conn, async |tx: &mut SqliteConnection| {
         let found = sqlx::query(&format!(
-            "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until
+            "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until,
+                    retry_at
                FROM fongo_client_downloads WHERE {KEY}"
         ))
         .bind(&library.0[..])
@@ -129,6 +132,10 @@ async fn claim(
         let Some(r) = found else {
             return Ok(Claimed::Gone);
         };
+        let retry_at: i64 = r.try_get(7)?;
+        if due_only && retry_at > at(now) {
+            return Ok(Claimed::Gone);
+        }
         let chunks_done = queue::count_of(r.try_get(2)?)?;
         let partial = token_of(r.try_get(3)?)?;
         let accepting: bool = r.try_get(4)?;
@@ -409,8 +416,8 @@ pub async fn download<T: Transport, S: FileStore>(
                 break 'run;
             }
             let away = report.away;
-            download_row(&run, conn, store, row, &mut report).await?;
-            if report.away == away {
+            let came = download_row(&run, conn, store, row, &mut report, true).await?;
+            if !matches!(came, Came::Gone) && report.away == away {
                 taken += 1;
             }
         }
@@ -458,8 +465,15 @@ pub async fn fetch<T: Transport, S: FileStore>(
     let run = begin(conn, replica, transport, credentials, &now).await?;
     if run.caps.blobs
         && let Some(row) = queue::row(conn, Queue::Downloads, library, &file).await?
-        && let Some(chunks_done) =
-            download_row(&run, conn, store, &row, &mut TransferReport::default()).await?
+        && let Came::Busy(chunks_done) = download_row(
+            &run,
+            conn,
+            store,
+            &row,
+            &mut TransferReport::default(),
+            false,
+        )
+        .await?
     {
         return Ok(FileStatus::Downloading {
             chunks_done,
@@ -472,18 +486,29 @@ pub async fn fetch<T: Transport, S: FileStore>(
         .unwrap_or(FileStatus::Idle))
 }
 
-/// Works on one row; the progress another run holding it has made, where it left it to that run.
+/// What a run that came to a row did.
+enum Came {
+    /// Nothing: the row was gone, or no longer due where only a due row is taken.
+    Gone,
+    /// Nothing: another run holds the row, having made this progress.
+    Busy(u64),
+    /// Worked on it.
+    Worked,
+}
+
+/// Works on one row, where it is due or `due_only` is false.
 async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
     row: &Queued,
     report: &mut TransferReport,
-) -> Result<Option<u64>, Error> {
+    due_only: bool,
+) -> Result<Came, Error> {
     let (library, owner) = (run.library, &run.token);
-    let claim = match claim(conn, library, &row.file, owner, run.now()).await? {
-        Claimed::Gone => return Ok(None),
-        Claimed::Busy { chunks_done } => return Ok(Some(chunks_done)),
+    let claim = match claim(conn, library, &row.file, owner, run.now(), due_only).await? {
+        Claimed::Gone => return Ok(Came::Gone),
+        Claimed::Busy { chunks_done } => return Ok(Came::Busy(chunks_done)),
         Claimed::Mine(claim) => claim,
     };
     let outcome = match download_one(run, conn, store, row, &claim, report).await {
@@ -521,7 +546,7 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         }
         Outcome::Stop(refusal) => report.stopped = Some(refusal),
     }
-    Ok(None)
+    Ok(Came::Worked)
 }
 
 async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
@@ -534,7 +559,7 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 ) -> Result<Outcome, Error> {
     let (file, library, token) = (row.file, run.library, &claim.token);
     if let Some(stale) = &claim.stale {
-        store.discard(&file, stale).await.map_err(store_error)?;
+        discard_unnamed(store, &file, stale).await;
     }
     if store.open(&file).await.map_err(store_error)?.is_some() {
         let_go(conn, store, library, &file, token, Some(claim.added)).await?;
