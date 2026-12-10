@@ -228,8 +228,8 @@ pub(crate) fn rows_naming(
 }
 
 /// The key the kernel records for a row of `c` holding these key values, [`key_text::write`], or
-/// `None` if it records none: JSON holds no blob, a real that is not finite would not read back
-/// as itself, and SQLite stores no text longer than its limit. A real is refused where the SQLite
+/// `None` if it records none: JSON holds no blob and no real that is not a number, and SQLite
+/// stores no text longer than its limit. A real is refused where the SQLite
 /// linked writes reals otherwise, as [`key_params`] refuses it.
 pub(crate) fn natural_key(db: &Db, c: &Collection, values: &[Value]) -> Result<Option<String>> {
     let Some(key) = key_text::write(values) else {

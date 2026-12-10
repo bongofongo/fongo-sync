@@ -815,7 +815,6 @@ async fn found_row_written_in_an_install(seed: u64, write: &str) {
 /// Rows keyed by endless reals, which SQLite writes in JSON as 9.0e+999 and -9.0e+999, are sent,
 /// taken and edited as any other.
 #[tokio::test]
-#[ignore = "the kernel writes no text for an endless real, and the row is never sent"]
 async fn rows_keyed_by_endless_reals_are_sent_and_edited_as_any_other() {
     let world = World::new(25);
     let mut probe = world.connect(9).await;
@@ -847,6 +846,29 @@ async fn rows_keyed_by_endless_reals_are_sent_and_edited_as_any_other() {
     assert_eq!(v.rows().await, ["half[0.5]", "inf-v[9.0e+999]"]);
     assert_eq!(u.rows().await, v.rows().await);
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// A change keyed by a real that is not a number, which no key text holds, is held back as
+/// waiting, not dropped.
+#[tokio::test]
+async fn a_change_keyed_by_a_real_that_is_not_a_number_waits() {
+    let world = World::new(26);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(&mut u.conn, "INSERT INTO p VALUES (0.5, 'half')").await;
+    let mut from_u = u.push().await;
+    for c in &mut from_u {
+        c.gid = Gid::derive("p", &[Value::Real(f64::NAN)]);
+        if c.field == "x" {
+            c.value = Value::Real(f64::NAN);
+        }
+    }
+    let applied = v.replica.apply(&mut v.conn, &from_u).await.unwrap();
+    assert_eq!(applied.waiting, 1);
+    assert!(v.rows().await.is_empty());
 }
 
 /// A first install in steps by a build before this one, under a SQLite writing fifteen digits,

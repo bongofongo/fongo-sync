@@ -14,8 +14,9 @@ use fongo_sync_core::Value;
 use crate::db::Db;
 use crate::error::{Error, Result};
 
-/// The text of a key holding `values`, or `None` where a value is one JSON does not hold as
-/// itself: a blob, a reference, or a real that is not finite.
+/// The text of a key holding `values`, or `None` where a value is one JSON does not hold: a blob,
+/// a reference, or a real that is not a number. An endless real is written as SQLite writes it,
+/// `9.0e+999` or `-9.0e+999`, which reads back as itself.
 pub(crate) fn write(values: &[Value]) -> Option<String> {
     let mut out = String::from("[");
     for (i, v) in values.iter().enumerate() {
@@ -26,6 +27,9 @@ pub(crate) fn write(values: &[Value]) -> Option<String> {
             Value::Null => out.push_str("null"),
             Value::Int(n) => out.push_str(&n.to_string()),
             Value::Real(r) if r.is_finite() => out.push_str(&real(*r)),
+            Value::Real(r) if r.is_infinite() => {
+                out.push_str(if *r > 0.0 { "9.0e+999" } else { "-9.0e+999" });
+            }
             Value::Text(t) => string(&mut out, t),
             Value::Real(_) | Value::Blob(_) | Value::Ref(_) => return None,
         }
@@ -93,7 +97,7 @@ pub(crate) fn refused(collection: &str) -> Error {
 }
 
 /// The reals [`alike`] compares: each side of every rounding a release has written differently,
-/// at every magnitude that changes how one is written.
+/// at every magnitude that changes how one is written, and the endless reals.
 fn probes() -> Vec<f64> {
     let mut out = vec![
         0.1 + 0.2,
@@ -134,7 +138,7 @@ fn probes() -> Vec<f64> {
         out.extend([p, next(p), prev(p)]);
     }
     out.retain(|r| r.is_finite() && *r != 0.0);
-    out.push(-0.0);
+    out.extend([-0.0, f64::INFINITY, f64::NEG_INFINITY]);
     out
 }
 
@@ -661,9 +665,10 @@ mod tests {
 
         /// Whether the SQLite linked writes the reals [`super::alike`] compares as this module.
         fn alike(&mut self) -> bool {
-            probes()
-                .into_iter()
-                .all(|r| self.json(&[Value::Real(r)]) == format!("[{}]", real(r)))
+            probes().into_iter().all(|r| {
+                let values = [Value::Real(r)];
+                Some(self.json(&values)) == write(&values)
+            })
         }
     }
 
@@ -872,11 +877,18 @@ mod tests {
             Some(vec![Value::Real(9223372036854775808.0)])
         );
         assert_eq!(read("[9.0e+999]"), Some(vec![Value::Real(f64::INFINITY)]));
+        assert_eq!(
+            read("[-9.0e+999]"),
+            Some(vec![Value::Real(f64::NEG_INFINITY)])
+        );
         assert_eq!(read("[]"), Some(Vec::new()));
         for bad in ["", "[", "[1,]", "[1] ", "[\"a]", "[nul]", "[1 2]", "1"] {
             assert_eq!(read(bad), None, "{bad}");
         }
-        assert_eq!(write(&[Value::Real(f64::INFINITY)]), None);
+        assert_eq!(
+            write(&[Value::Real(f64::INFINITY), Value::Real(f64::NEG_INFINITY)]).as_deref(),
+            Some("[9.0e+999,-9.0e+999]")
+        );
         assert_eq!(write(&[Value::Real(f64::NAN)]), None);
         assert_eq!(write(&[Value::Blob(vec![1])]), None);
     }

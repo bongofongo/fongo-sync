@@ -302,7 +302,7 @@ fn marks(db: &Db, c: &Collection, since: i64) -> Result<()> {
                 }
             }
         }
-        if key_text::write(&parts).as_deref() != Some(text.as_str()) && !recorded(db, c, &text)? {
+        if key_text::write(&parts).is_some_and(|t| t != text) && !recorded(db, c, &text)? {
             db.exec(
                 "DELETE FROM fongo_dirty WHERE collection = ?1 AND key = ?2",
                 &[Value::Text(c.name.clone()), Value::Text(text)],
