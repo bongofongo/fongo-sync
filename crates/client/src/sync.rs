@@ -1996,11 +1996,14 @@ fn check_page(page: &BatchPage, after: u64, limit: u32) -> Result<(), Error> {
 }
 
 /// The keys envelopes may be signed with: this device's own, and the library's device list,
-/// fetched when first needed and again on meeting each device it lacks.
+/// fetched when first needed and again on meeting each device it lacks. The recovery key is known
+/// from the library's secret, never from the list's flag, which only the server vouches for: a
+/// server that marked a device as recovery in some lists and not in others would otherwise have
+/// devices disagree about its envelopes for good.
 struct Keys<'a> {
     credentials: &'a Credentials,
     recovery: DeviceId,
-    devices: Option<HashMap<DeviceId, (VerifyingKey, bool)>>,
+    devices: Option<HashMap<DeviceId, VerifyingKey>>,
     looked_for: HashSet<DeviceId>,
 }
 
@@ -2098,15 +2101,14 @@ impl<'a> Keys<'a> {
         }
         Ok(match self.devices.as_ref().and_then(|d| d.get(&device)) {
             None => Signer::Unlisted,
-            Some((_, true)) => Signer::Refused(Refusal::RecoveryKey),
-            Some((key, false)) => Signer::Key(*key),
+            Some(key) => Signer::Key(*key),
         })
     }
 
     async fn fetch<T: Transport, N: Fn() -> u64 + Sync>(
         &self,
         rpc: &Rpc<'_, T, N>,
-    ) -> Result<HashMap<DeviceId, (VerifyingKey, bool)>, Error> {
+    ) -> Result<HashMap<DeviceId, VerifyingKey>, Error> {
         let body = rpc
             .call(
                 Method::Get,
@@ -2119,7 +2121,7 @@ impl<'a> Keys<'a> {
         Ok(devices
             .devices
             .into_iter()
-            .map(|d| (DeviceId::of(&d.public_key), (d.public_key, d.recovery)))
+            .map(|d| (DeviceId::of(&d.public_key), d.public_key))
             .collect())
     }
 }
