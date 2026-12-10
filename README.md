@@ -148,11 +148,10 @@ triggers while this one refused, holds records and marks under that text, and tw
 alike under one record; and that build may have taken the mark of one row for the mark of
 another, so that a new row or a removal went unsent. Every install under a SQLite writing reals
 as 3.54.1 does, since such a build may have kept the database again after the last, moves each
-record to the row it stands for: the row whose key values its
-gid derives from, else the row holding the values of the record's image (that build may have
-collected another row into it), else, of the rows its text may stand for that no other record
-stands for, the one nearest the real the text reads as. A text stands for the rows within a unit
-of its fifteenth digit. It sends, as made then, the removal of each record
+record to the row it stands for: the row whose key values its gid derives from, else the row
+holding the values of the record's image (that build may have collected another row into it); a
+record standing for neither has lost its row. A text stands for the rows within a unit of its
+fifteenth digit. It sends, as made then, the removal of each record
 keyed by a real whose row is gone and whose key no mark names; and a row keyed by a real that no
 record, mark or found row then stands for is collected as a new row, dated as an install dates
 the rows it adopts, so what was written to it elsewhere wins over it. Every install, and every

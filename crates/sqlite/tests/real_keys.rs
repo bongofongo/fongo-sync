@@ -666,7 +666,6 @@ async fn a_record_one_unit_off_goes_to_the_row_its_gid_derives_from_before_the_r
 /// text may stand for the other; another device edited the other. The install of this build
 /// leaves the removed row's record to be sent as removed, and the edit stands everywhere.
 #[tokio::test]
-#[ignore = "the removed row's record takes the other row, whose record has not moved yet"]
 async fn a_record_whose_row_is_gone_takes_no_row_another_record_stands_for() {
     let world = World::new(19);
     let mut probe = world.connect(9).await;

@@ -92,10 +92,10 @@ fn read_through(db: &Db) -> Result<()> {
 
 /// Each record held under other text than the kernel's for the row it stands for moves to that
 /// row: of the rows the text may stand for, the row whose key values its gid derives from, else
-/// the row holding its image's values, else, of those no record stands for, the one nearest the
-/// real the text reads as. A build under fifteen digits may have collected another row of the
-/// text into the image, so the gid decides before the image does, and before the row the text
-/// names exactly.
+/// the row holding its image's values. A build under fifteen digits may have collected another row
+/// of the text into the image, so the gid decides before the image does. A record standing for
+/// neither stays, its row gone, to be sent as removed: another row its text may stand for may be
+/// one whose own record has not moved yet.
 fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     let held = db.query(
         &format!(
@@ -127,27 +127,13 @@ fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
         if own == text && Gid::derive(&c.name, &values) == gid {
             continue;
         }
-        let rows = near(db, c, &parts)?;
-        let derived = rows
+        let to = match near(db, c, &parts)?
             .iter()
             .find(|v| Gid::derive(&c.name, v) == gid)
-            .and_then(|v| key_text::write(v));
-        let to = if derived.is_some() {
-            derived
-        } else if exists(db, c, &values)? {
-            Some(own)
-        } else {
-            let mut free = Vec::new();
-            for v in &rows {
-                if let Some(t) = key_text::write(v)
-                    && (t == text || !recorded(db, c, &t)?)
-                {
-                    free.push((distance(&parts, v), t));
-                }
-            }
-            free.into_iter()
-                .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-                .map(|(_, t)| t)
+        {
+            Some(v) => key_text::write(v),
+            None if exists(db, c, &values)? => Some(own),
+            None => None,
         };
         let Some(to) = to else {
             continue;
@@ -400,20 +386,6 @@ fn within(parts: &[Value], values: &[Value]) -> bool {
             }
             (p, v) => p == v,
         })
-}
-
-/// How far the values of a row lie from those a key reads as: the sum of the distances of its
-/// reals.
-fn distance(parts: &[Value], values: &[Value]) -> f64 {
-    parts
-        .iter()
-        .zip(values)
-        .map(|(p, v)| match (p, v) {
-            (Value::Real(p), Value::Real(v)) => (p - v).abs(),
-            (Value::Real(p), Value::Int(v)) => (p - *v as f64).abs(),
-            _ => 0.0,
-        })
-        .sum()
 }
 
 /// The lowest and highest reals a key reading as `r` may stand for: those within a unit of its
