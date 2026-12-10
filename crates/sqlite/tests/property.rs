@@ -485,11 +485,13 @@ impl Peer {
         Ok(())
     }
 
-    /// Every write in a bundle sent since the last look went to a member its group shows, as
+    /// Every write in a bundle sent since the last look reached a member its group shows, as
     /// the replica holds things once every step of the collect that made it is in, unless none
-    /// is: a write to an owner field goes to every member, and one to an entity the bundle makes
-    /// to it. What the application writes between two steps is collected as by a later collect,
-    /// so the writes collected before it are judged before it.
+    /// is: it went to that member, or went with its field, value and clock to members of the
+    /// group of which that member is one, as an edit goes to every live member. A write to an
+    /// owner field goes to every member, and one to an entity the bundle makes to it. What the
+    /// application writes between two steps is collected as by a later collect, so the writes
+    /// collected before it are judged before it.
     async fn living(&mut self) -> Result<(), String> {
         let before = self.held_before.take();
         let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
@@ -532,7 +534,17 @@ impl Peer {
                 .entities
                 .values()
                 .any(|m| m.collection == e.collection && m.canonical == e.canonical && m.live);
-            if !e.live && shown && !made && !owner(ch) {
+            let reached = fresh.iter().any(|w| {
+                w.collection == ch.collection
+                    && w.field == ch.field
+                    && w.clock == ch.clock
+                    && w.value == ch.value
+                    && merge
+                        .entities
+                        .get(&w.gid)
+                        .is_some_and(|m| m.live && m.canonical == e.canonical)
+            });
+            if !e.live && shown && !made && !reached && !owner(ch) {
                 return Err(format!(
                     "{} {:?}.{} = {:?} at {:?} went to a member that is not live, where its \
                      group has one that is",
