@@ -29,10 +29,12 @@
 //!   [`SEALED_CHUNK_LEN`](fongo_sync_client::protocol::SEALED_CHUNK_LEN); anything else is small
 //!   JSON. An answer over its bound fails with [`Failure::TooLarge`], whatever its
 //!   `Content-Length` said, rather than exhaust memory. Answers are never decompressed.
-//! - **Nothing of a request in an error or a log line.** A target carries the library's id and
-//!   the log position being read, and the headers a signature, so neither appears: errors say
-//!   what failed ([`Failure`]) and `debug` lines name the endpoint only. Nor does anything of a
-//!   response's body.
+//! - **Nothing of a request in an error or in this crate's log lines.** A target carries the
+//!   library's id and the log position being read, and the headers a signature, so neither
+//!   appears: errors say what failed ([`Failure`]) and this crate's `debug` lines name the
+//!   endpoint only. Nor does anything of a response's body. reqwest's and hyper-util's own `debug`
+//!   and `trace` lines do name the server's host and port; an application that keeps the address
+//!   out of its logs filters them out, as with `reqwest=info,hyper_util=info`.
 //!
 //! [`client_builder`], [`Origin::configure`] and [`read_limited`] build another client the same
 //! way, for an application's own service beside the sync server.
@@ -170,6 +172,10 @@ pub fn client_builder(
         .read_timeout(read)
         .timeout(request)
         .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
 }
 
 /// Why a request got no response, or its answer was not read. Says nothing of where it was going.

@@ -286,6 +286,19 @@ async fn a_refusal_is_a_response_and_a_redirect_is_not_followed() {
     assert_eq!(server.seen().len(), 2);
 }
 
+/// The transport asks for no compression and hands over a compressed answer as it came, though
+/// reqwest's decompression is built in here: an answer's size on the wire is the size it is
+/// bounded by.
+#[tokio::test]
+async fn an_answer_is_never_decompressed() {
+    const GZIP: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xab\x56\x2a\xc9\x2c\xc9\x49\x55\xb2\x52\xf2\xcd\x4c\x49\xc9\x49\xcd\x4d\x2c\x4a\xce\x50\xaa\x05\x00\xfd\x9c\x8d\xaa\x17\x00\x00\x00";
+    let server = Server::start(|_| Answer::Bytes(http(200, &[("content-encoding", "gzip")], GZIP)));
+    let t = transport(&server.origin);
+    let answer = t.send(capabilities()).await.unwrap();
+    assert_eq!(answer.body, GZIP);
+    assert_eq!(server.seen()[0].header("accept-encoding"), None);
+}
+
 /// A read of the log is bounded by the page limit, a read of a file chunk by the chunk limit, and
 /// every other answer, an append's among them, by the JSON limit.
 #[tokio::test]
