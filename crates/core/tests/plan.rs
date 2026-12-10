@@ -3,7 +3,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::{arb_case, arb_family, gid, same, same_row};
-use fongo_sync_core::eval::{Evaluator, Target};
+use fongo_sync_core::eval::{Evaluator, Limits, Target};
 use fongo_sync_core::model::{
     Collection, FieldKind, Identity, Row, Schema, unmerged_identities, view,
 };
@@ -340,6 +340,250 @@ proptest! {
             }
         }
         prop_assert_eq!(found, expected);
+    }
+
+    /// Whichever key field the source answers for, `clashes` finds the same groups, at the
+    /// default limits and at tight ones, wherever it answers; and what it finds is what the
+    /// model shows. Half the cases are drawn where merged groups often show a key's values from
+    /// different members.
+    #[test]
+    fn clashes_do_not_depend_on_the_field_the_source_chooses(
+        (schema, changes) in prop_oneof![arb_case(0..60), any::<u64>().prop_map(split_case)],
+    ) {
+        let store = store(&schema, &changes);
+        let shown = view(&schema, &changes);
+        let unmerged: BTreeSet<(String, Gid, Gid)> =
+            unmerged_identities(&schema, &shown).into_iter().collect();
+        let widest = schema
+            .collections
+            .iter()
+            .flat_map(|c| c.identity_keys.iter().map(Vec::len))
+            .max()
+            .unwrap_or(1);
+        let tight = [
+            Limits::default(),
+            Limits { region: 3, key_combinations: 2, lookups: 2 },
+            Limits { region: 1, key_combinations: 1, lookups: 1 },
+        ];
+        let full = Evaluator::new(&schema).unwrap();
+        let forced: Vec<Forced> = (0..widest).map(|field| Forced { inner: &store, field }).collect();
+        for limits in tight {
+            let ev = Evaluator::new(&schema).unwrap().with_limits(limits);
+            let mut plain = ev.session(&store);
+            let mut sessions: Vec<_> = forced.iter().map(|f| ev.session(f)).collect();
+            for c in &schema.collections {
+                for (g, _) in shown.rows(&c.name) {
+                    let t = full.target(&store, &c.name, *g).unwrap();
+                    let expected: BTreeSet<Gid> = unmerged
+                        .iter()
+                        .filter(|(k, a, b)| *k == c.name && (a == g || b == g))
+                        .map(|(_, a, b)| if a == g { *b } else { *a })
+                        .collect();
+                    let mut answers = vec![clashes(&mut plain, &t)];
+                    for session in &mut sessions {
+                        answers.push(clashes(session, &t));
+                    }
+                    for a in answers.iter().flatten() {
+                        prop_assert_eq!(a, &expected, "limits {:?}", limits);
+                    }
+                    if limits == Limits::default() {
+                        prop_assert!(answers.iter().all(Result::is_ok));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Store::holders` answers with exactly the gids that qualify for the field it chooses, by
+    /// its definition read from the store's other answers, and chooses the field with fewest.
+    #[test]
+    fn a_store_names_the_holders_of_the_field_fewest_hold(
+        (schema, changes) in arb_case(0..60),
+        picks in proptest::collection::vec((any::<usize>(), any::<usize>(), 1..4usize), 1..4),
+        which in any::<usize>(),
+    ) {
+        let store = store(&schema, &changes);
+        let coll = &schema.collections[which % schema.collections.len()];
+        let mut values: Vec<Value> = changes.iter().map(|c| c.value.clone()).collect();
+        values.push(Value::Int(1));
+        let fields: Vec<(&str, Vec<Value>)> = picks
+            .iter()
+            .map(|(f, v, n)| {
+                let field = coll.fields[f % coll.fields.len()].name.as_str();
+                let field = if f % 5 == 4 { fongo_sync_core::DELETED } else { field };
+                (field, (0..*n).map(|k| values[(v + k) % values.len()].clone()).collect())
+            })
+            .collect();
+        let asked: Vec<(&str, &[Value])> =
+            fields.iter().map(|(f, v)| (*f, v.as_slice())).collect();
+        let qualifying = |(field, values): &(&str, Vec<Value>)| -> BTreeSet<Gid> {
+            store
+                .gids()
+                .into_iter()
+                .filter(|&g| {
+                    let home = store
+                        .claims(g)
+                        .into_iter()
+                        .min_by(|a, b| a.first.cmp(&b.first).then(a.collection.cmp(&b.collection)));
+                    let entries = store.entries(&coll.name, g);
+                    home.is_some_and(|h| h.collection == coll.name)
+                        && !entries.iter().any(|e| {
+                            e.field == fongo_sync_core::DELETED && e.value == Value::Int(1)
+                        })
+                        && entries
+                            .iter()
+                            .any(|e| e.field == *field && values.iter().any(|v| same(v, &e.value)))
+                })
+                .collect()
+        };
+        let all: Vec<BTreeSet<Gid>> = fields.iter().map(qualifying).collect();
+        let (i, gids) = store.holders(&schema, &coll.name, &asked);
+        prop_assert_eq!(gids.into_iter().collect::<BTreeSet<_>>(), all[i].clone());
+        let fewest = all.iter().map(BTreeSet::len).min().unwrap();
+        prop_assert_eq!(all[i].len(), fewest);
+        prop_assert!(all[..i].iter().all(|s| s.len() > fewest));
+    }
+}
+
+/// The merged group of `clashes_find_a_group_whose_key_values_come_from_different_members`,
+/// found whichever key field the source answers for.
+#[test]
+fn clashes_find_a_group_whose_key_values_come_from_different_members_by_either_field() {
+    let schema = Schema::new(vec![
+        Collection::minted("items")
+            .plain("a", Merge::Lww)
+            .plain("b", Merge::Lww)
+            .identity_key(&["a", "b"]),
+    ]);
+    let ch = |g: Gid, f: &str, v: Value, n: u64| Change {
+        collection: "items".into(),
+        gid: g,
+        field: f.into(),
+        value: v,
+        clock: Hlc {
+            wall_ms: n,
+            counter: 0,
+            node: gid(1),
+        },
+    };
+    let (m1, m2, s) = (gid(10), gid(11), gid(12));
+    let changes = vec![
+        ch(m1, "a", Value::Int(1), 5),
+        ch(m1, "b", Value::Int(9), 1),
+        ch(m2, "a", Value::Int(7), 2),
+        ch(m2, "b", Value::Int(2), 6),
+        ch(m2, fongo_sync_core::model::ALIAS, Value::Ref(m1), 3),
+        ch(s, "a", Value::Int(1), 4),
+        ch(s, "b", Value::Int(2), 4),
+    ];
+    let store = store(&schema, &changes);
+    let ev = Evaluator::new(&schema).unwrap();
+    for field in 0..2 {
+        let forced = Forced {
+            inner: &store,
+            field,
+        };
+        let mut session = ev.session(&forced);
+        let t = session.target("items", s).unwrap();
+        assert_eq!(
+            clashes(&mut session, &t).unwrap(),
+            [m1].into(),
+            "field {field}"
+        );
+    }
+}
+
+/// The source answers for the second key field, whose holders include a gid merged with more
+/// gids than the region limit allows, so its group is undetermined; that group cannot clash,
+/// and every holder of the first field can be decided, so `clashes` still answers.
+#[test]
+fn clashes_answer_where_a_holder_of_the_chosen_field_is_undetermined() {
+    let schema = Schema::new(vec![
+        Collection::minted("items")
+            .plain("a", Merge::Lww)
+            .plain("b", Merge::Lww)
+            .identity_key(&["a", "b"]),
+    ]);
+    let ch = |g: Gid, f: &str, v: Value| Change {
+        collection: "items".into(),
+        gid: g,
+        field: f.into(),
+        value: v,
+        clock: Hlc {
+            wall_ms: 1,
+            counter: 0,
+            node: gid(1),
+        },
+    };
+    let (s, big) = (gid(1), gid(2));
+    let mut changes = vec![
+        ch(s, "a", Value::Int(1)),
+        ch(s, "b", Value::Int(2)),
+        ch(big, "a", Value::Int(7)),
+        ch(big, "b", Value::Int(2)),
+    ];
+    for k in 10..13 {
+        changes.push(ch(gid(k), "a", Value::Int(1)));
+        changes.push(ch(gid(k), "b", Value::Int(9)));
+    }
+    for k in 20..26 {
+        changes.push(ch(gid(k), "a", Value::Int(7)));
+        changes.push(ch(gid(k), fongo_sync_core::model::ALIAS, Value::Ref(big)));
+    }
+    let store = store(&schema, &changes);
+    let b = [Value::Int(2)];
+    assert_eq!(
+        store
+            .holders(&schema, "items", &[("a", &[Value::Int(1)]), ("b", &b)])
+            .0,
+        1
+    );
+    let ev = Evaluator::new(&schema).unwrap().with_limits(Limits {
+        region: 4,
+        ..Limits::default()
+    });
+    let mut session = ev.session(&store);
+    assert!(session.target("items", big).is_err());
+    let t = session.target("items", s).unwrap();
+    assert_eq!(clashes(&mut session, &t), Ok(BTreeSet::new()));
+}
+
+/// A store answering `holders` for the field at index `field` (the last, if there are fewer),
+/// whether or not it is the one fewest hold.
+struct Forced<'a> {
+    inner: &'a Store,
+    field: usize,
+}
+
+impl Source for Forced<'_> {
+    fn claims(&self, gid: Gid) -> Vec<fongo_sync_core::source::Claim> {
+        self.inner.claims(gid)
+    }
+
+    fn entries(&self, collection: &str, gid: Gid) -> Vec<fongo_sync_core::source::Entry> {
+        self.inner.entries(collection, gid)
+    }
+
+    fn aliases(&self, gid: Gid) -> Vec<fongo_sync_core::source::Alias> {
+        self.inner.aliases(gid)
+    }
+
+    fn holding(&self, collection: &str, fields: &[(&str, &Value)]) -> Vec<Gid> {
+        self.inner.holding(collection, fields)
+    }
+
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>) {
+        let i = self.field.min(fields.len() - 1);
+        (i, self.inner.holders(schema, collection, &fields[i..=i]).1)
+    }
+
+    fn gids(&self) -> Vec<Gid> {
+        self.inner.gids()
     }
 }
 
@@ -1112,6 +1356,55 @@ fn clashes_on_a_key_led_by_a_reference_look_through_the_referenced_group() {
     assert_eq!(clashes(&mut session, &t).unwrap(), [b].into());
 }
 
+/// A merged group shows each field's winner among its live members, so its row can agree with
+/// another's on every field of an identity key though no one member holds all those values. Such
+/// a group is found, so the gids holding a key's values together are not every candidate.
+#[test]
+fn clashes_find_a_group_whose_key_values_come_from_different_members() {
+    let schema = Schema::new(vec![
+        Collection::minted("items")
+            .plain("a", Merge::Lww)
+            .plain("b", Merge::Lww)
+            .identity_key(&["a", "b"]),
+    ]);
+    let ch = |g: Gid, f: &str, v: Value, n: u64| Change {
+        collection: "items".into(),
+        gid: g,
+        field: f.into(),
+        value: v,
+        clock: Hlc {
+            wall_ms: n,
+            counter: 0,
+            node: gid(1),
+        },
+    };
+    let (m1, m2, s) = (gid(10), gid(11), gid(12));
+    let changes = vec![
+        ch(m1, "a", Value::Int(1), 5),
+        ch(m1, "b", Value::Int(9), 1),
+        ch(m2, "a", Value::Int(7), 2),
+        ch(m2, "b", Value::Int(2), 6),
+        ch(m2, fongo_sync_core::model::ALIAS, Value::Ref(m1), 3),
+        ch(s, "a", Value::Int(1), 4),
+        ch(s, "b", Value::Int(2), 4),
+    ];
+    assert_eq!(
+        unmerged_identities(&schema, &view(&schema, &changes)),
+        [("items".to_string(), m1, s)]
+    );
+    let store = store(&schema, &changes);
+    assert!(
+        store
+            .holding("items", &[("a", &Value::Int(1)), ("b", &Value::Int(2))])
+            .into_iter()
+            .all(|g| g == s)
+    );
+    let ev = Evaluator::new(&schema).unwrap();
+    let mut session = ev.session(&store);
+    let t = session.target("items", s).unwrap();
+    assert_eq!(clashes(&mut session, &t).unwrap(), [m1].into());
+}
+
 #[test]
 fn independent_writes_come_in_ascending_order() {
     let schema = Schema::new(vec![Collection::minted("sites").plain("name", Merge::Lww)]);
@@ -1470,4 +1763,96 @@ fn a_long_doubly_linked_list_inserted_at_once_is_written() {
         tables.apply(&mut table, step).unwrap();
     }
     assert_eq!(table.len(), n as usize);
+}
+
+/// A schema of an item collection owned by `o`, itself owned by `w`, with one or two identity
+/// keys over plain fields, the owner and a reference; and changes over few gids and values:
+/// aliases merging items and owners, deletes of items, owners and their owners, mixed-type and
+/// NaN values, and gids claimed in another collection.
+fn split_case(seed: u64) -> (Schema, Vec<Change>) {
+    let mut rng = common::Rng(seed | 1);
+    let keys: [&[&str]; 5] = [&["a", "b"], &["up", "a"], &["r", "b"], &["a"], &["b", "up"]];
+    let mut items = Collection::minted("i")
+        .owner("up", "o")
+        .plain("a", Merge::Lww)
+        .plain(
+            "b",
+            if rng.one_in(4) {
+                Merge::Max
+            } else {
+                Merge::Lww
+            },
+        )
+        .reference("r", "o");
+    for _ in 0..1 + rng.below(2) {
+        items = items.identity_key(keys[rng.below(keys.len())]);
+    }
+    let schema = Schema::new(vec![
+        Collection::minted("w").plain("p", Merge::Lww),
+        Collection::minted("o")
+            .owner("w", "w")
+            .plain("p", Merge::Lww),
+        items,
+        Collection::minted("d").plain("a", Merge::Lww),
+    ]);
+    let g = |n: usize| gid(n as u8 + 1);
+    let values = [
+        Value::Int(1),
+        Value::Real(1.0),
+        Value::Real(-0.0),
+        Value::Real(0.0),
+        Value::Text("1".into()),
+        Value::Real(f64::NAN),
+        Value::Null,
+    ];
+    let mut changes = Vec::new();
+    for k in 0..10 + rng.below(50) {
+        let clock = Hlc {
+            wall_ms: rng.below(6) as u64,
+            counter: k as u32,
+            node: gid(200 + rng.below(2) as u8),
+        };
+        let deleted = Value::Int(rng.below(2) as i64);
+        let (collection, gid, field, value) = match rng.below(20) {
+            0 => ("w", g(rng.below(2)), fongo_sync_core::DELETED, deleted),
+            1 => ("o", g(2 + rng.below(3)), "w", Value::Ref(g(rng.below(2)))),
+            2 => ("o", g(2 + rng.below(3)), fongo_sync_core::DELETED, deleted),
+            3 => (
+                "o",
+                g(2 + rng.below(3)),
+                fongo_sync_core::model::ALIAS,
+                Value::Ref(g(2 + rng.below(3))),
+            ),
+            4 | 5 => (
+                "i",
+                g(5 + rng.below(5)),
+                fongo_sync_core::model::ALIAS,
+                Value::Ref(g(5 + rng.below(5))),
+            ),
+            6 | 7 => ("i", g(5 + rng.below(5)), fongo_sync_core::DELETED, deleted),
+            8 => ("d", g(5 + rng.below(5)), "a", rng.pick(&values).clone()),
+            9 | 10 => (
+                "i",
+                g(5 + rng.below(5)),
+                "up",
+                Value::Ref(g(2 + rng.below(3))),
+            ),
+            11 | 12 => (
+                "i",
+                g(5 + rng.below(5)),
+                "r",
+                Value::Ref(g(2 + rng.below(3))),
+            ),
+            13..=16 => ("i", g(5 + rng.below(5)), "a", rng.pick(&values).clone()),
+            _ => ("i", g(5 + rng.below(5)), "b", rng.pick(&values).clone()),
+        };
+        changes.push(Change {
+            collection: collection.into(),
+            gid,
+            field: field.into(),
+            value,
+            clock,
+        });
+    }
+    (schema, changes)
 }
