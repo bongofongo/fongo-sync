@@ -966,6 +966,208 @@ async fn keys_of_a_collection_an_upgrading_registry_leaves_out_move_when_it_come
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
+/// Books, and the places in them, keyed by the book they are in and a real.
+const PLACES: &str = "CREATE TABLE b (id INTEGER PRIMARY KEY, title TEXT);
+     CREATE TABLE h (book INTEGER NOT NULL REFERENCES b(id) ON DELETE CASCADE,
+                     pos REAL NOT NULL, label TEXT, PRIMARY KEY (book, pos))";
+
+fn places() -> Registry {
+    Registry::new(vec![
+        Collection::minted("b", "b", "id").field("title"),
+        Collection::natural("h", "h", &["book", "pos"])
+            .owner("book", "b")
+            .field("pos")
+            .field("label"),
+    ])
+    .unwrap()
+}
+
+impl Device {
+    async fn with_places(world: &World, n: u64) -> Device {
+        let mut conn = world.connect(n).await;
+        run(&mut conn, PLACES).await;
+        let replica = Replica::new(places());
+        replica.install(&mut conn).await.unwrap();
+        Device { conn, replica }
+    }
+
+    /// Each place, as its label and its key.
+    async fn places(&mut self) -> Vec<String> {
+        lines(
+            &mut self.conn,
+            "SELECT label || json_array(book, pos) FROM h ORDER BY book, pos, label",
+        )
+        .await
+    }
+
+    /// Whether the kernel holds a record for each place, under the place's key, and for no other.
+    async fn places_recorded(&mut self) -> bool {
+        let keys = lines(
+            &mut self.conn,
+            "SELECT key FROM fongo_ids WHERE collection = 'h' ORDER BY key",
+        )
+        .await;
+        keys == lines(
+            &mut self.conn,
+            "SELECT json_array(book, pos) FROM h ORDER BY 1",
+        )
+        .await
+    }
+}
+
+/// The text a SQLite writing fifteen digits writes for the key of a place, `key` as the kernel
+/// writes it.
+fn place_under_fifteen(key: &str) -> String {
+    format!(
+        "'[' || json_extract({key}, '$[0]') || ',' || printf('%!.15g', json_extract({key}, '$[1]')) || ']'"
+    )
+}
+
+/// What the marks and records of places would be had an earlier build made them under a SQLite
+/// writing fifteen digits, as [`under_fifteen`] makes those of points.
+fn places_under_fifteen() -> String {
+    let mut sql = format!(
+        "DROP TABLE IF EXISTS temp.marks;
+         CREATE TEMP TABLE marks AS SELECT collection, {} AS key, max(at) AS at,
+             max(seq) AS seq, max(gone) AS gone
+         FROM fongo_dirty WHERE collection = 'h' GROUP BY 2;
+         DELETE FROM fongo_dirty WHERE collection = 'h';
+         INSERT INTO fongo_dirty (collection, key, at, seq, gone)
+             SELECT collection, key, at, seq, gone FROM temp.marks;
+         DROP TABLE IF EXISTS temp.alone;
+         CREATE TEMP TABLE alone AS SELECT key, {} AS written FROM fongo_ids
+             WHERE collection = 'h' GROUP BY 2 HAVING count(*) = 1;",
+        place_under_fifteen("key"),
+        place_under_fifteen("key")
+    );
+    for table in ["fongo_ids", "fongo_pins", "fongo_bases"] {
+        sql.push_str(&format!(
+            "UPDATE {table} SET key = (SELECT written FROM temp.alone a WHERE a.key = {table}.key)
+             WHERE collection = 'h' AND key IN (SELECT key FROM temp.alone);"
+        ));
+    }
+    sql.push_str(EARLIER_LAYOUT);
+    sql
+}
+
+/// A place keyed by a book and a real that fifteen digits write otherwise came from another
+/// device to one an earlier build kept under fifteen digits, whose application then wrote
+/// `write`. After the upgrade, that device and a third agree on the place, labelled `kept`, and
+/// an edit made after reaches the third.
+async fn a_place_keyed_by_a_book_and_a_real(seed: u64, write: &str, kept: &str) {
+    let world = World::new(seed);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let mut u = Device::with_places(&world, 0).await;
+    let mut r = Device::with_places(&world, 1).await;
+    let mut w = Device::with_places(&world, 2).await;
+    run(
+        &mut u.conn,
+        "INSERT INTO b VALUES (1, 'mm'); INSERT INTO h VALUES (1, 0.1 + 0.2, 'pt')",
+    )
+    .await;
+    let from_u = u.push().await;
+    r.take(&from_u).await;
+    w.take(&from_u).await;
+    if !write.is_empty() {
+        run(&mut r.conn, write).await;
+    }
+    run(&mut r.conn, &places_under_fifteen()).await;
+    assert_eq!(
+        lines(
+            &mut r.conn,
+            "SELECT key FROM fongo_ids WHERE collection = 'h'"
+        )
+        .await,
+        ["[1,0.3]"]
+    );
+    r.replica.install(&mut r.conn).await.unwrap();
+    settle(&mut r, &mut w).await;
+    let at = "[1,0.30000000000000004]";
+    assert_eq!(r.places().await, [format!("{kept}{at}")], "{write}");
+    assert_eq!(w.places().await, r.places().await, "{write}");
+    run(&mut r.conn, "UPDATE h SET label = label || '-r'").await;
+    settle(&mut r, &mut w).await;
+    assert_eq!(w.places().await, [format!("{kept}-r{at}")], "{write}");
+    assert_eq!(w.places().await, r.places().await, "{write}");
+    assert!(
+        r.places_recorded().await && w.places_recorded().await,
+        "{write}"
+    );
+}
+
+#[tokio::test]
+async fn a_place_keyed_by_a_book_and_a_real_moves_as_it_stands() {
+    a_place_keyed_by_a_book_and_a_real(35, "", "pt").await;
+}
+
+#[tokio::test]
+async fn a_place_keyed_by_a_book_and_a_real_moves_with_its_edit() {
+    a_place_keyed_by_a_book_and_a_real(36, "UPDATE h SET label = 'pt-e'", "pt-e").await;
+}
+
+#[tokio::test]
+#[ignore = "the record's gid is never found derived from a row's key, as references are compared as local ids"]
+async fn a_place_beside_which_a_place_of_its_text_was_made_and_removed_is_kept() {
+    let write = "INSERT INTO h VALUES (1, 0.3, 'three'); DELETE FROM h WHERE label = 'three'";
+    a_place_keyed_by_a_book_and_a_real(37, write, "pt").await;
+}
+
+#[tokio::test]
+#[ignore = "the record's gid is never found derived from a row's key, as references are compared as local ids"]
+async fn a_place_removed_and_made_again_is_kept() {
+    let write = "DELETE FROM h WHERE label = 'pt'; INSERT INTO h VALUES (1, 0.1 + 0.2, 'pt-again')";
+    a_place_keyed_by_a_book_and_a_real(38, write, "pt-again").await;
+}
+
+/// A build under fifteen digits took in two places in one book at 1e16 and 1e16 + 2, which those
+/// digits write alike, under one record, with the gid of the second and the image of the first.
+/// After the upgrade both places stand on that device and another, and edits of each reach the
+/// other.
+#[tokio::test]
+#[ignore = "the record's gid is never found derived from a row's key, as references are compared as local ids"]
+async fn two_places_an_earlier_build_took_in_under_one_record_both_stand() {
+    let world = World::new(39);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let mut u = Device::with_places(&world, 0).await;
+    let mut r = Device::with_places(&world, 1).await;
+    let mut w = Device::with_places(&world, 2).await;
+    for write in [
+        "INSERT INTO b VALUES (1, 'mm'); INSERT INTO h VALUES (1, 1e16, 'md')",
+        "INSERT INTO h VALUES (1, 1e16 + 2, 'mc')",
+    ] {
+        run(&mut u.conn, write).await;
+        let sent = u.push().await;
+        r.take(&sent).await;
+        w.take(&sent).await;
+    }
+    run(
+        &mut r.conn,
+        &format!(
+            "UPDATE fongo_ids SET image = (SELECT image FROM fongo_ids WHERE key = '[1,10000000000000000.0]')
+                 WHERE key = '[1,10000000000000002.0]';
+             DELETE FROM fongo_ids WHERE key = '[1,10000000000000000.0]';
+             UPDATE fongo_ids SET key = '[1,1.0e+16]' WHERE key = '[1,10000000000000002.0]';
+             {EARLIER_LAYOUT}"
+        ),
+    )
+    .await;
+    r.replica.install(&mut r.conn).await.unwrap();
+    run(&mut r.conn, "UPDATE h SET label = label || '-e'").await;
+    settle(&mut r, &mut w).await;
+    assert_eq!(
+        r.places().await,
+        ["md-e[1,10000000000000000.0]", "mc-e[1,10000000000000002.0]"]
+    );
+    assert_eq!(w.places().await, r.places().await);
+    assert!(r.places_recorded().await && w.places_recorded().await);
+}
+
 /// Where the row a record stands for is gone and a row its text may stand for is new, the install
 /// sends the removal of the record's row and the new row as made, as it would were the text none.
 #[tokio::test]
