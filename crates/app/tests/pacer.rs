@@ -121,6 +121,33 @@ async fn after_another_writer_the_next_leaves_the_lock_free_first() {
     assert_eq!(waits(&pacer).await, Duration::ZERO);
 }
 
+/// A pause asked for after another writer is kept where the count is spent too, and the later
+/// of the two ends is waited for.
+#[tokio::test(start_paused = true)]
+async fn after_another_writer_holds_where_the_count_is_spent() {
+    let pacer = pacer();
+    write(&pacer, 300 * MS).await;
+    sleep(100 * MS).await;
+    pacer.after_another_writer();
+    assert_eq!(waits(&pacer).await, 150 * MS);
+    assert_eq!(waits(&pacer).await, Duration::ZERO);
+}
+
+/// What a sync reports it held since it last paused replaces what writers held before it, which
+/// the sync was given to start from.
+#[tokio::test(start_paused = true)]
+async fn a_sync_replaces_what_writers_held() {
+    let pacer = pacer();
+    write(&pacer, 200 * MS).await;
+    pacer.synced(100 * MS);
+    assert_eq!(waits(&pacer).await, Duration::ZERO);
+    let hold = pacer.begin();
+    advance(149 * MS).await;
+    assert!(!hold.spent());
+    advance(MS).await;
+    assert!(hold.spent());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_pause_of_zero_never_waits() {
     let pacer = Pacer::new(250 * MS, Duration::ZERO);

@@ -11,4 +11,4 @@ fongo-sync-client = { path = "../client" }
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["time", "test-util"] }
+tokio = { workspace = true, features = ["time", "test-util", "sync"] }

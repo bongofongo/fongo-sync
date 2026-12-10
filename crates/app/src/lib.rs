@@ -19,15 +19,18 @@ use tokio::time::Instant;
 ///
 /// Keep one per database, shared (in an `Arc`) by every task that writes much to it. It counts
 /// time; it does not keep two writers apart. Writers that run at once each take the lock in the
-/// other's pause, so give them turns as well, one at a time.
+/// other's pause, so give them turns as well, one at a time, and have each wait for
+/// [`Pacer::ready`] once it has its turn: one that waits first and then for its turn may find the
+/// writer before it has spent the budget, and take the lock in the pause.
 ///
-/// A bulk writer asks before each transaction and ends it when the budget is spent:
+/// A bulk writer, in its turn, asks before each transaction and ends it when the budget is spent:
 ///
 /// ```
 /// # use fongo_sync_app::Pacer;
-/// # async fn import(pacer: &Pacer, rows: &[u32]) {
+/// # async fn import(pacer: &Pacer, turns: &tokio::sync::Mutex<()>, rows: &[u32]) {
 /// let mut left = rows;
 /// while !left.is_empty() {
+///     let turn = turns.lock().await;
 ///     pacer.ready().await;
 ///     // BEGIN IMMEDIATE
 ///     let hold = pacer.begin();
@@ -41,12 +44,13 @@ use tokio::time::Instant;
 ///     }
 ///     // COMMIT
 ///     hold.end();
+///     drop(turn);
 ///     left = &left[written..];
 /// }
 /// # }
 /// ```
 ///
-/// A sync waits for [`Pacer::ready`] too, takes its pace from [`Pacer::pace_for_sync`], and gives
+/// A sync, in its turn, waits for [`Pacer::ready`] too, takes its pace from [`Pacer::pace_for_sync`], and gives
 /// [`SyncReport::held`](fongo_sync_client::SyncReport::held) to [`Pacer::synced`] when it ends.
 #[derive(Debug)]
 pub struct Pacer {
@@ -93,13 +97,18 @@ impl Pacer {
     }
 
     /// Waits until a writer may take the lock: where writers have held it for the hold since
-    /// they last left it free, until the pause has passed since the last of them ended.
+    /// they last left it free, until the pause has passed since the last of them ended, and after
+    /// [`Pacer::after_another_writer`], until the pause has passed since that call.
+    ///
+    /// Call it in the writer's turn, right before it takes the lock: what it waits for is what
+    /// the writers before it held.
     pub async fn ready(&self) {
         let until = {
             let mut state = self.state();
             if state.held >= self.hold {
                 state.held = Duration::ZERO;
-                state.free_until = state.ended.map(|ended| ended + self.pause);
+                let free = state.ended.map(|ended| ended + self.pause);
+                state.free_until = state.free_until.max(free);
             }
             state.free_until
         };
@@ -152,7 +161,8 @@ impl Pacer {
     /// without this pacer counting it, as when a turn was waited for: the next writer leaves the
     /// lock free for the pause first.
     pub fn after_another_writer(&self) {
-        self.state().free_until = Some(Instant::now() + self.pause);
+        let mut state = self.state();
+        state.free_until = state.free_until.max(Some(Instant::now() + self.pause));
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
