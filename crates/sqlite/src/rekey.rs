@@ -149,7 +149,8 @@ fn read_through(db: &Db) -> Result<()> {
 /// the row holding its image's values. A build under fifteen digits may have collected another row
 /// of the text into the image, so the gid decides before the image does. A record standing for
 /// neither stays, its row gone, to be sent as removed: another row its text may stand for may be
-/// one whose own record has not moved yet.
+/// one whose own record has not moved yet. Where its text names a row exactly, it first moves to
+/// a text naming none ([`vacant`]): removing it at its text would remove that row.
 fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     let held = db.query(
         &format!(
@@ -190,6 +191,7 @@ fn records(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
         {
             Some(v) => key_text::write(v),
             None if exists(db, c, &values)? => Some(own),
+            None if exists(db, c, &parts)? => vacant(db, c, &values, &row[2])?,
             None => None,
         };
         let Some(to) = to else {
@@ -590,6 +592,32 @@ fn exists(db: &Db, c: &Collection, values: &[Value]) -> Result<bool> {
             values,
         )?
         .is_empty())
+}
+
+/// The text of `values`, or of those values with their first real a unit in the last place
+/// higher, and so on, that names no row and holds no record but the entity `gid`'s: a text a
+/// record whose row is gone can be removed at, removing nothing.
+fn vacant(db: &Db, c: &Collection, values: &[Value], gid: &Value) -> Result<Option<String>> {
+    let mut values = values.to_vec();
+    for _ in 0..64 {
+        if let Some(text) = key_text::write(&values) {
+            let free = match recorded_gid(db, c, &text)? {
+                None => true,
+                Some(other) => &other == gid,
+            };
+            if free && !exists(db, c, &values)? {
+                return Ok(Some(text));
+            }
+        }
+        let Some(r) = values.iter_mut().find_map(|v| match v {
+            Value::Real(r) if r.is_finite() => Some(r),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        *r = r.next_up();
+    }
+    Ok(None)
 }
 
 fn recorded(db: &Db, c: &Collection, key: &str) -> Result<bool> {

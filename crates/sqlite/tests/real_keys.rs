@@ -762,7 +762,6 @@ async fn a_record_whose_row_is_gone_takes_no_row_another_record_stands_for() {
 /// exactly the other row's key. The install sends the removal and keeps the other row, which
 /// reaches every device.
 #[tokio::test]
-#[ignore = "the removal of the record whose row is gone removes the row its text names"]
 async fn a_record_whose_row_is_gone_at_a_text_naming_another_row_removes_only_its_own() {
     let world = World::new(30);
     let mut probe = world.connect(9).await;
