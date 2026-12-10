@@ -1675,6 +1675,7 @@ impl Replica {
             }
             record_strategies(db, c)?;
             if meta_get(db, &adoption)?.is_none() {
+                tables::no_blob_in_key(db, c)?;
                 fresh.insert(idx);
             }
             if meta_get(db, &adoption)?.is_none() && record {
@@ -2375,6 +2376,7 @@ impl Replica {
                 "UPDATE fongo_dirty SET gone = 0 WHERE collection = ?1 AND gone < 0",
                 &[Value::Text(c.name.clone())],
             )?;
+            tables::no_blob_in_key(db, c)?;
             let rows: BTreeMap<String, Row> = every_row(db, c)?.into_iter().collect();
             let mapped = db.query(
                 "SELECT key, gid, image, doomed FROM fongo_ids WHERE collection = ?1",

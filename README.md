@@ -115,7 +115,10 @@ unique index must write with `PRAGMA recursive_triggers` on: with it off SQLite 
 for a row such a statement removes because another row takes its value, so the removal is never
 collected and the row stays on the other devices. With it on the removal is sent as a delete. A natural
 key holds integers and text: a real is recorded to 15 significant digits,
-so a row whose key needs more is not sent. A row of a natural collection whose key changes is
+so a row whose key needs more is not sent. A blob written to a natural key column fails the
+statement that writes it, with `JSON cannot hold BLOB values`, as the key the capture triggers
+record is JSON, which holds no blob; an install or resume that finds one already there refuses
+with `Error::Registry`, changing nothing. A row of a natural collection whose key changes is
 removed at the old key and made at the new one. One that is back at the key it was last
 collected at by the next collect, by whatever way and edited or not, is the record it was, and
 only its edits are sent. One that reaches a key another row was collected at is sent as a new

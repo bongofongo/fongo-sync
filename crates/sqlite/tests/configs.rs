@@ -1521,7 +1521,6 @@ const BLOBS: &[&str] = &["x'00'", "x'01'", "x'00ff'", "x''"];
 /// key is recorded as JSON, which holds no blob, so the application's own statement fails and
 /// changes nothing.
 #[tokio::test]
-#[ignore = "a blob that JSON reads as JSON is recorded as that JSON, and its row is never sent"]
 async fn a_blob_written_to_a_natural_key_fails_the_write() {
     let world = World::new(41);
     let mut peers = peers_in(&world, 2, KEYED, keyed).await;
@@ -1557,7 +1556,6 @@ async fn a_blob_written_to_a_natural_key_fails_the_write() {
 /// A blob a natural key column already holds, written before an install or while capture was
 /// suspended, is refused by the install or the resume, which changes nothing.
 #[tokio::test]
-#[ignore = "an install or resume takes a blob that JSON reads as JSON for that JSON, and fails on any other with SQLite's error"]
 async fn a_blob_already_in_a_natural_key_is_refused_by_an_install_or_a_resume() {
     for (table, column) in [("tags", "tag"), ("labels", "label")] {
         for blob in BLOBS {
@@ -1566,17 +1564,20 @@ async fn a_blob_already_in_a_natural_key_is_refused_by_an_install_or_a_resume() 
             schema.push(&written);
             refused(&schema, keyed()).await;
             for how in [Resume::Send, Resume::Baseline] {
-                let world = World::new(43);
-                let mut peers = peers_in(&world, 1, KEYED, keyed).await;
-                let p = &mut peers[0];
-                p.suspend().await;
-                p.run(&written).await;
-                let resumed = p.replica.resume(&mut p.conn, how).await;
+                let mut conn = World::new(43).connect(0).await;
+                for sql in KEYED {
+                    sqlx::query(sql).execute(&mut conn).await.unwrap();
+                }
+                let replica = Replica::new(keyed());
+                replica.install(&mut conn).await.unwrap();
+                replica.suspend(&mut conn).await.unwrap();
+                sqlx::query(&written).execute(&mut conn).await.unwrap();
+                let resumed = replica.resume(&mut conn, how).await;
                 assert!(
                     matches!(resumed, Err(Error::Registry(_))),
                     "{written}, {how:?}: {resumed:?}"
                 );
-                assert!(p.replica.suspended(&mut p.conn).await.unwrap());
+                assert!(replica.suspended(&mut conn).await.unwrap());
             }
         }
     }
