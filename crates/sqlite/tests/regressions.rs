@@ -728,7 +728,6 @@ async fn a_title_whose_writer_is_gone_outlives_its_book_dying_elsewhere() {
 /// replica takes the twin and that deletion in one apply. The title is shown everywhere,
 /// whichever book has the smaller gid: the replica's book joins the twin as it dies.
 #[tokio::test]
-#[ignore = "reproduction: a book that joins its twin as it dies lends it nothing"]
 async fn a_title_outlives_its_book_dying_as_its_twin_arrives() {
     let mut smaller = BTreeSet::new();
     for _ in 0..64 {
@@ -774,7 +773,6 @@ async fn a_title_outlives_its_book_dying_as_its_twin_arrives() {
 /// one twin deletes it, not knowing the others. The title is shown everywhere, whichever twin has
 /// the smaller gid: it outlives the twin deleted while the other lives.
 #[tokio::test]
-#[ignore = "reproduction: the title moves to one twin alone, and dies with it"]
 async fn a_title_moved_off_a_dying_book_outlives_a_twin_deleted_elsewhere() {
     let mut smaller = BTreeSet::new();
     for _ in 0..64 {

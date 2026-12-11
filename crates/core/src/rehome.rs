@@ -21,9 +21,10 @@ impl Evaluator<'_> {
     /// showed before, where members of it die with their owners. For each member live before and
     /// dead after, not deleted itself, in a group that keeps a live member: each write the row
     /// showed that the dying member held, and that no write of a member live after passes, goes
-    /// with its value and clock to the smallest member live after. A `together` set's fields go
-    /// together, as the row showed them. Owner fields and a natural key's fields stay, and a
-    /// member deleted lends nothing.
+    /// with its value and clock to every member live after that holds nothing passing it, as an
+    /// edit of the group goes to every live member. A `together` set's fields go together, as the
+    /// row showed them. Owner fields and a natural key's fields stay, and a member deleted lends
+    /// nothing. The member may have joined the group in the batch that leaves it dead.
     ///
     /// A group shows only its live members' writes, so without these a write held only by
     /// members whose owners die is lost to the group, though it is the latest.
@@ -52,10 +53,7 @@ impl Evaluator<'_> {
             };
             let coll = &schema.collections[home];
             let old = was.shared(collection, *gid)?;
-            if old.members.len() < 2
-                || old.live.is_empty()
-                || !looked.insert((collection.clone(), old.canonical))
-            {
+            if old.live.is_empty() || !looked.insert((collection.clone(), old.canonical)) {
                 continue;
             }
             // The dying members, by the group each is in after the batch.
@@ -88,7 +86,6 @@ impl Evaluator<'_> {
             let shown = was.shown(home, &old.live)?;
             for (new, dead) in dying.values() {
                 let now = will.shown(home, &new.live)?;
-                let to = new.live[0];
                 let mut out = Vec::new();
                 for ((f, value, clock), (_, now_value, now_clock)) in shown.iter().zip(&now) {
                     if coll.together.iter().any(|s| s.contains(&f.name)) || stays(&f.name) {
@@ -143,14 +140,39 @@ impl Evaluator<'_> {
                     }
                 }
                 for (field, value, clock) in out {
-                    if sent.insert((to, field.clone(), clock)) {
-                        moved.push(Change {
-                            collection: collection.clone(),
-                            gid: to,
-                            field,
-                            value,
-                            clock,
-                        });
+                    let set = coll.together.iter().find(|s| s.contains(&field));
+                    let strategy = coll
+                        .fields
+                        .iter()
+                        .find(|f| f.name == field)
+                        .map(|f| f.strategy);
+                    for &to in &new.live {
+                        let passed = match set {
+                            Some(set) => {
+                                let mut latest = None;
+                                for name in set {
+                                    if let Some((_, k)) = will.register(to, name)? {
+                                        latest = latest.max(Some(k));
+                                    }
+                                }
+                                latest.is_some_and(|k| k >= clock)
+                            }
+                            None => match (strategy, will.register(to, &field)?) {
+                                (Some(st), Some((v, k))) => {
+                                    !wins(st, Some((&v, &k)), &value, &clock)
+                                }
+                                _ => false,
+                            },
+                        };
+                        if !passed && sent.insert((to, field.clone(), clock)) {
+                            moved.push(Change {
+                                collection: collection.clone(),
+                                gid: to,
+                                field: field.clone(),
+                                value: value.clone(),
+                                clock,
+                            });
+                        }
                     }
                 }
             }

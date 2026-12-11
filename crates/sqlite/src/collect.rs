@@ -873,7 +873,7 @@ impl Replica {
     }
 
     /// The writes that keep each group showing what it showed before `changes`, where members of
-    /// it die with their owners, each sent with its clock to the smallest member left live, and
+    /// it die with their owners, each sent with its clock to every member left live, and
     /// the entities whose facts decided where; see [`fongo_sync_core::Rehomed`]. Nothing where no
     /// change can kill, or where the answer needs more work than the evaluator's limits allow.
     pub(crate) fn rehomed(
