@@ -5,8 +5,9 @@
 //! does.
 //! Ten times the rows may cost at most a little more than ten times as much: work that grows with
 //! the square of the rows costs a hundred times as much, and fails. Idle work may cost no more at
-//! all. Counts, unlike times, answer the same on a loaded machine. `make speed` runs these with
-//! the speed ratchet in `crates/client/tests/speed.rs`.
+//! all. Opening a library is held instead to a few passes over its schema for each collection.
+//! Counts, unlike times, answer the same on a loaded machine. `make speed` runs these with the
+//! speed ratchet in `crates/client/tests/speed.rs`.
 
 mod support;
 
@@ -222,6 +223,70 @@ async fn sending_costs_in_proportion_to_the_changes_and_a_few_statements_a_page(
             c.statements <= 30 * pages && c.scanned <= changes + 100,
             "sending {changes} changes in pages of {PAGE}: {c}, where a page takes a few \
              statements and each change is stepped through once:\n{}",
+            tally.busiest(8)
+        );
+    }
+}
+
+/// Natural collections in the smaller of the libraries `opened` opens.
+const SHELVES: usize = 4;
+/// Passes over the schema an open may make for each collection.
+const PASSES: u64 = 6;
+
+/// What opening again a library of `shelves` natural collections, each a table of its own, cost,
+/// as an install over its own; and the rows of its schema.
+async fn opened(shelves: usize) -> (Tally, u64) {
+    let mut conn = SqliteConnectOptions::from_str("sqlite::memory:")
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut collections = Vec::new();
+    for i in 0..shelves {
+        let name = format!("shelf_{i}");
+        run(
+            &mut conn,
+            &format!("CREATE TABLE {name} (title TEXT NOT NULL PRIMARY KEY, copies INTEGER)"),
+        )
+        .await;
+        collections.push(
+            Collection::natural(&name, &name, &["title"])
+                .field("title")
+                .field("copies"),
+        );
+    }
+    let replica = Replica::new(Registry::new(collections).unwrap());
+    replica.install(&mut conn).await.unwrap();
+    let schema: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let visits = Visits::watch(&mut conn).await;
+    replica.install(&mut conn).await.unwrap();
+    (visits.take(), schema.unsigned_abs())
+}
+
+/// Opening a library passes over its whole schema, which has no index, about four times for each
+/// collection: SQLite drops each capture trigger the open lays again by a pass, and the open looks
+/// for each collection's table. The schema grows with the collections, so a further question of it
+/// for every collection or trigger costs in their square: one for each trigger makes about eight
+/// passes a collection, and fails.
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn opening_passes_over_the_schema_a_few_times_a_collection() {
+    for shelves in [SHELVES, SHELVES * 10] {
+        let (tally, schema) = opened(shelves).await;
+        let c = tally.total();
+        let shelves = shelves as u64;
+        eprintln!(
+            "opening {shelves} natural collections, {schema} rows of schema: {c}; {:.2} passes a \
+             collection",
+            c.scanned as f64 / (schema * shelves) as f64
+        );
+        assert!(
+            c.scanned <= PASSES * shelves * schema + 4 * schema,
+            "opening {shelves} natural collections passed over the {schema} rows of the schema \
+             more than {PASSES} times a collection: {c}\n{}",
             tally.busiest(8)
         );
     }
