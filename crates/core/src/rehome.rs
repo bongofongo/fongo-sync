@@ -4,7 +4,7 @@ use std::rc::Rc;
 use crate::change::{Change, DELETED, wins};
 use crate::clock::Hlc;
 use crate::eval::{Evaluator, Session, Shown, Target, Undetermined};
-use crate::model::{Collection, FieldKind, Identity};
+use crate::model::Collection;
 use crate::source::{Overlay, Source};
 use crate::value::{Gid, Value};
 
@@ -182,14 +182,6 @@ fn deleted<S: Source>(s: &mut Session<'_, S>, m: Gid) -> Result<bool, Undetermin
     Ok(matches!(s.register(m, DELETED)?, Some((Value::Int(1), _))))
 }
 
-/// Whether a field of `coll` stays with its member: an owner field, or a natural key's.
-fn stays(coll: &Collection, name: &str) -> bool {
-    coll.fields
-        .iter()
-        .any(|f| f.name == name && matches!(f.kind, FieldKind::Owner(_)))
-        || matches!(&coll.identity, Identity::Natural(key) if key.iter().any(|k| k == name))
-}
-
 /// The writes of `shown` that `now` does not pass, each as one of `holders` holds it in `held`:
 /// for a field, the write `shown` names; for a `together` set, the set's fields written at the
 /// set's latest clock in `shown`, by the holder whose latest write to the set that is.
@@ -202,7 +194,7 @@ fn lent<S: Source>(
 ) -> Result<Vec<(String, Value, Hlc)>, Undetermined> {
     let mut out = Vec::new();
     for ((f, value, clock), (_, now_value, now_clock)) in shown.iter().zip(now) {
-        if coll.together.iter().any(|s| s.contains(&f.name)) || stays(coll, &f.name) {
+        if coll.together.iter().any(|s| s.contains(&f.name)) || coll.stays(&f.name) {
             continue;
         }
         let (Some(value), Some(clock)) = (value, clock) else {
@@ -248,7 +240,7 @@ fn lent<S: Source>(
                 out.extend(
                     writes
                         .into_iter()
-                        .filter(|(name, _, k)| *k == at_was && !stays(coll, name)),
+                        .filter(|(name, _, k)| *k == at_was && !coll.stays(name)),
                 );
                 break;
             }
