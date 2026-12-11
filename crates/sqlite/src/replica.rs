@@ -2032,7 +2032,10 @@ impl Replica {
     /// Gives the pins of an older layout the column layout 5 added, and records that it is still
     /// to be filled from the rows.
     fn show_pins(&self, db: &Db) -> Result<()> {
-        let columns = db.query("SELECT name FROM pragma_table_info('fongo_pins')", &[])?;
+        let columns = db.query(
+            "SELECT name FROM main.pragma_table_info('fongo_pins', 'main')",
+            &[],
+        )?;
         if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("shown".into())) {
             return Ok(());
         }
@@ -2058,7 +2061,7 @@ impl Replica {
             pinned.fields.retain(|f| f.name == field);
             let mut present = BTreeSet::new();
             for c in db.query(
-                "SELECT name FROM pragma_table_info(?1, 'main')",
+                "SELECT name FROM main.pragma_table_info(?1, 'main')",
                 &[Value::Text(pinned.table.clone())],
             )? {
                 present.insert(as_text(&c[0])?.to_string());
@@ -3991,7 +3994,10 @@ pub(crate) fn key_fields(c: &Collection) -> &[String] {
 /// take 0 and marks before that time less; [`count_past_marks`] then numbers the writes from now
 /// on past them all.
 fn number_marks(db: &Db) -> Result<()> {
-    let columns = db.query("SELECT name FROM pragma_table_info('fongo_dirty')", &[])?;
+    let columns = db.query(
+        "SELECT name FROM main.pragma_table_info('fongo_dirty', 'main')",
+        &[],
+    )?;
     if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("seq".into())) {
         return Ok(());
     }

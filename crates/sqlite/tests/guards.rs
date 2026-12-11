@@ -2140,7 +2140,6 @@ async fn a_table_named_as_the_list_of_tables_is_not_read_as_it() {
 /// Temporary objects named as the tables SQLite's pragmas read break no call: the kernel reads
 /// each pragma in `main`.
 #[tokio::test]
-#[ignore = "reproduction: a pragma called by its bare name finds the temporary object, which is no function, and the call fails"]
 async fn temporary_objects_named_as_sqlite_s_pragmas_break_no_call() {
     for (n, name) in [
         "pragma_table_info",

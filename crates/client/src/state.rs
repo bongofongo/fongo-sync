@@ -326,7 +326,7 @@ async fn exists(conn: &mut SqliteConnection, table: &str) -> Result<bool, Error>
 
 async fn has_column(conn: &mut SqliteConnection, table: &str, column: &str) -> Result<bool, Error> {
     Ok(
-        sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
+        sqlx::query("SELECT 1 FROM main.pragma_table_info(?, 'main') WHERE name = ?")
             .bind(table)
             .bind(column)
             .fetch_optional(&mut *conn)

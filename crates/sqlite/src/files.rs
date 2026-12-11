@@ -270,7 +270,7 @@ fn file_columns(db: &Db, c: &Collection, ever: &BTreeSet<(String, String)>) -> R
     if !recorded.is_empty() {
         let columns: BTreeSet<String> = db
             .query(
-                "SELECT name FROM pragma_table_info(?1, 'main')",
+                "SELECT name FROM main.pragma_table_info(?1, 'main')",
                 &[Value::Text(c.table.clone())],
             )?
             .iter()

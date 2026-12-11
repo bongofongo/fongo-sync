@@ -542,7 +542,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         let declared = |column: &str| info.iter().find(|i| i.name == column);
         let primary: Vec<&ColumnInfo> = info.iter().filter(|i| i.primary).collect();
         let indexed = db.query(
-            "SELECT 1 FROM pragma_index_list(?1, 'main') WHERE origin = 'pk'",
+            "SELECT 1 FROM main.pragma_index_list(?1, 'main') WHERE origin = 'pk'",
             &[Value::Text(table.clone())],
         )?;
         let rowid = match primary[..] {
@@ -738,7 +738,7 @@ fn hidden(db: &Db, table: &str) -> Result<bool> {
 
 fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
     db.query(
-        "SELECT name, type, pk FROM pragma_table_info(?1, 'main')",
+        "SELECT name, type, pk FROM main.pragma_table_info(?1, 'main')",
         &[Value::Text(table.into())],
     )?
     .iter()
@@ -756,12 +756,12 @@ fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
 /// so that no two rows hold the same values in all of them.
 fn held_unique(db: &Db, table: &str, fields: &[String]) -> Result<bool> {
     let indexes = db.query(
-        "SELECT name FROM pragma_index_list(?1, 'main') WHERE \"unique\" = 1 AND partial = 0",
+        "SELECT name FROM main.pragma_index_list(?1, 'main') WHERE \"unique\" = 1 AND partial = 0",
         &[Value::Text(table.into())],
     )?;
     for index in indexes {
         let columns = db.query(
-            "SELECT name FROM pragma_index_info(?1, 'main')",
+            "SELECT name FROM main.pragma_index_info(?1, 'main')",
             &[index[0].clone()],
         )?;
         let within = |row: &Vec<Value>| matches!(&row[0], Value::Text(n) if fields.contains(n));
@@ -781,7 +781,9 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     for c in registry.collections() {
         let table = sql_text(&c.table);
         let info = db.query(
-            &format!("SELECT name, \"notnull\", pk, type FROM pragma_table_info({table}, 'main')"),
+            &format!(
+                "SELECT name, \"notnull\", pk, type FROM main.pragma_table_info({table}, 'main')"
+            ),
             &[],
         )?;
         if info.is_empty() {
@@ -840,7 +842,9 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
 /// and WITHOUT ROWID tables (always an index).
 fn has_primary_key_index(db: &Db, table: &str) -> Result<bool> {
     let rows = db.query(
-        &format!("SELECT count(*) FROM pragma_index_list({table}, 'main') WHERE origin = 'pk'"),
+        &format!(
+            "SELECT count(*) FROM main.pragma_index_list({table}, 'main') WHERE origin = 'pk'"
+        ),
         &[],
     )?;
     Ok(rows.first().map(|r| as_int(&r[0])).transpose()? != Some(0))
