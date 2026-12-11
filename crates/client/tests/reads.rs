@@ -10,7 +10,7 @@ use std::path::Path;
 
 use fongo_sync_client::protocol::{ContentHash, FileRef, LibraryId};
 use fongo_sync_client::sqlite::core::Gid;
-use fongo_sync_client::sqlite::{FileChanges, Mark, Replica, installed, installed_state};
+use fongo_sync_client::sqlite::{FileChanges, Mark, Replica, installed};
 use fongo_sync_client::{
     create_library, cursor, file_status, fingerprint, log_fault, note_files, queued_uploads,
 };
@@ -58,7 +58,7 @@ async fn every_read(state: &str, path: &Path, library: LibraryId) {
     alike!(state, conn, fingerprint(&mut conn, library));
     alike!(state, conn, file_status(&mut conn, library, &[file]));
     alike!(state, conn, installed(&mut conn));
-    alike!(state, conn, installed_state(&mut conn));
+    alike!(state, conn, replica.installed_state(&mut conn));
     alike!(state, conn, queued_uploads(&mut conn, library));
     let mark = Mark {
         node: [0; 16],

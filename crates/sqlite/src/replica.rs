@@ -796,17 +796,21 @@ pub async fn installed(conn: &mut SqliteConnection) -> Result<bool> {
     .await
 }
 
-/// What the kernel's tables in a database are, of whatever layout, as [`installed_state`] reads
-/// them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the kernel's tables in a database are, of whatever layout, as
+/// [`Replica::installed_state`] reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Installed {
     /// There are none: `install` installs.
     Absent,
-    /// Of the layout this build uses.
+    /// Of the layout this build uses, with capture running.
     Current,
+    /// Of the layout this build uses or of an earlier one, with capture stopped: every call that
+    /// would collect, merge or put the triggers back refuses with [`Error::Suspended`] until
+    /// [`Replica::resume`], which upgrades an earlier layout as it resumes.
+    Suspended(Suspension),
     /// Of an earlier layout that `install`, `install_step`, `resume` and `suspend` upgrade in
-    /// place.
+    /// place, with capture running.
     Older(i64),
     /// Of a later layout than this build knows: every call refuses them.
     Newer(i64),
@@ -818,22 +822,51 @@ pub enum Installed {
     Partial,
 }
 
-/// What the kernel's tables are, refusing no layout: [`installed`] for an application that needs
-/// a plain answer before it installs or upgrades. A read that writes nothing.
-pub async fn installed_state(conn: &mut SqliteConnection) -> Result<Installed> {
-    with_db(conn, |db| {
-        db.reading(|db| {
-            Ok(match state(db)? {
-                State::Absent => Installed::Absent,
-                State::Current { .. } => Installed::Current,
-                State::Older(found) => Installed::Older(found),
-                State::Newer(found) => Installed::Newer(found),
-                State::Unknown(found) => Installed::Unknown(found),
-                State::Partial => Installed::Partial,
+/// Why capture is stopped, as [`Installed::Suspended`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Suspension {
+    /// A suspend is recorded: [`Replica::suspend`] stopped it, as around an application's own
+    /// migrations.
+    Recorded,
+    /// None is recorded, but these collections of the registry lack a capture trigger on their
+    /// tables: the application rebuilt a table, or renamed it away, without suspending first, or
+    /// a build that recorded no suspension dropped them.
+    CaptureLost(Vec<String>),
+}
+
+impl Replica {
+    /// What the kernel's tables are, refusing no layout, and whether capture is suspended as
+    /// [`Replica::suspended`] finds it: [`installed`] for an application that needs a plain
+    /// answer before it installs, upgrades or resumes. A read that writes nothing.
+    pub async fn installed_state(&self, conn: &mut SqliteConnection) -> Result<Installed> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                let kernel = read(db)?;
+                let running = matches!(kernel.state, State::Current { .. } | State::Older(_));
+                let lost = if running {
+                    self.lost(&kernel)
+                } else {
+                    BTreeSet::new()
+                };
+                Ok(match kernel.state {
+                    _ if running && kernel.flagged => Installed::Suspended(Suspension::Recorded),
+                    _ if !lost.is_empty() => Installed::Suspended(Suspension::CaptureLost(
+                        lost.into_iter()
+                            .map(|idx| self.collection(idx).name.clone())
+                            .collect(),
+                    )),
+                    State::Absent => Installed::Absent,
+                    State::Current { .. } => Installed::Current,
+                    State::Older(found) => Installed::Older(found),
+                    State::Newer(found) => Installed::Newer(found),
+                    State::Unknown(found) => Installed::Unknown(found),
+                    State::Partial => Installed::Partial,
+                })
             })
         })
-    })
-    .await
+        .await
+    }
 }
 
 /// A local row: what the kernel last knew of it.

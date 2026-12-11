@@ -410,7 +410,8 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .purge_step(conn, u64::MAX, None, 10)
             .await
             .map(|_| String::new()),
-        Call::InstalledState => fongo_sync_sqlite::installed_state(conn)
+        Call::InstalledState => replica
+            .installed_state(conn)
             .await
             .map(|v| format!("{v:?}")),
         Call::Mark => replica.mark(conn).await.map(|_| String::new()),
@@ -564,7 +565,9 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
     );
     if call == InstalledState {
         let found = match state {
-            Laid::Installed | Laid::Suspended | Laid::TriggersLost | Laid::OddFlag => "Current",
+            Laid::Installed => "Current",
+            Laid::Suspended | Laid::OddFlag => "Suspended(Recorded)",
+            Laid::TriggersLost => "Suspended(CaptureLost([\"books\", \"notes\"]))",
             Laid::Newer => "Newer(8)",
             Laid::Older => "Older(3)",
             Laid::OlderFour => "Older(4)",

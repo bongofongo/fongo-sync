@@ -36,9 +36,10 @@ install or suspend. Every call reads the layout first: this build refuses tables
 layout in every call, and layouts 3 to 6 in every call but `install`, `install_step`,
 `resume`, `suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that
 needs them fails with `Error::NotInstalled`, and with some of them missing every call but
-`uninstall` fails with `Error::Corrupt`. `installed_state` says which of these the tables are,
-refusing none, for an application that decides before it installs; `installed` answers only
-whether they are there at this build's layout.
+`uninstall` fails with `Error::Corrupt`. `Replica::installed_state` says which of these the
+tables are, refusing none, and whether capture is suspended and why (a suspend recorded, or
+collections whose triggers are gone), for an application that decides before it installs,
+upgrades or resumes; `installed` answers only whether they are there at this build's layout.
 
 Within one collect, rows are dated in the order the application wrote them. The capture
 triggers number every write to a synced row, in the write's own transaction, and a collect,
@@ -63,10 +64,12 @@ can come after rows written later.
 An application that times its syncs by its writes takes a `Mark` with `Replica::mark`, as a sync
 starts: the database's node and the number of the last write counted, which it may store and
 compare across restarts. `Replica::unsent_since(conn, &mark)` then gives when the clock read at
-the first and the last write counted after the mark that no collect has taken. A row a collect
-held back, such as one that cannot be sent as written or one waiting on another, is left out
-until the application writes it again, whatever the mark, so a row that waits does not keep a
-sync due. With the `testing` feature, `Replica::date_writes` stamps the writes counted after a
+the first and the last of what is yet to be delivered: the writes counted after the mark that no
+collect has taken, and every change in the outbox not yet acknowledged, as after a send that
+failed, by its clock. A row a collect held back, such as one that cannot be sent as written or
+one waiting on another, is left out until the application writes it again, whatever the mark, so
+a row that waits does not keep a sync due. A mark past the count, as after the database was put
+back from an older copy, counts every write since the install. With the `testing` feature, `Replica::date_writes` stamps the writes counted after a
 mark with a time a test chooses, since the triggers stamp the wall clock in SQL.
 
 A registry only grows: a field is never left out of one. A field the application no longer uses,

@@ -1,5 +1,5 @@
-//! Where local writes stand: a mark in the count of writes, and the writes after it that no
-//! collect has taken or held back.
+//! Where local writes stand: a mark in the count of writes, and what is yet to be delivered: the
+//! writes after it that no collect has taken or held back, and the changes not acknowledged.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -56,13 +56,21 @@ fn too_long() -> String {
 
 const NOT_UTF8: &str = "INSERT INTO books (title) VALUES (CAST(x'ff41' AS TEXT))";
 
-/// Collects everything, whole or in steps of one row.
-async fn collect(replica: &Replica, conn: &mut SqliteConnection, steps: bool) {
+/// Collects everything, whole or in steps of one row, and acknowledges it, as a sync whose send
+/// succeeded does.
+async fn sync(replica: &Replica, conn: &mut SqliteConnection, steps: bool) {
     if steps {
         while replica.collect_step(conn, 1).await.unwrap().more {}
     } else {
         replica.collect(conn).await.unwrap();
     }
+    delivered(replica, conn).await;
+}
+
+/// Acknowledges every change in the outbox.
+async fn delivered(replica: &Replica, conn: &mut SqliteConnection) {
+    let outbox = replica.outbox(conn, 1_000).await.unwrap();
+    replica.acknowledge(conn, outbox.through).await.unwrap();
 }
 
 #[tokio::test]
@@ -91,8 +99,43 @@ async fn the_writes_after_a_mark_count_until_a_collect_takes_them() {
     // The update marks the row again: it now waits from its last write.
     assert!(from_first >= b && from_first == from_second && from_second == to);
 
-    r.collect(&mut c).await.unwrap();
+    sync(&r, &mut c, false).await;
     assert_eq!(r.unsent_since(&mut c, &first).await.unwrap(), None);
+}
+
+/// Changes a collect took that were never acknowledged, as after a send that failed, count
+/// whatever the mark, as their clocks read, until they are.
+#[tokio::test]
+async fn changes_not_acknowledged_count_until_they_are() {
+    let mut c = memory().await;
+    let r = replica();
+    r.install(&mut c).await.unwrap();
+    let before = wall();
+    run(&mut c, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+    r.collect(&mut c).await.unwrap();
+    let collected = wall();
+    let mark = r.mark(&mut c).await.unwrap();
+    let (first, last) = r.unsent_since(&mut c, &mark).await.unwrap().unwrap();
+    assert!(
+        before <= first && first <= last && last <= collected,
+        "{before} {first} {last} {collected}"
+    );
+
+    std::thread::sleep(Duration::from_millis(2));
+    run(&mut c, "INSERT INTO books (title) VALUES ('Romola')").await;
+    let (with_write, written) = r.unsent_since(&mut c, &mark).await.unwrap().unwrap();
+    assert!(
+        with_write == first && written > collected,
+        "{with_write} {written}"
+    );
+
+    delivered(&r, &mut c).await;
+    assert_eq!(
+        r.unsent_since(&mut c, &mark).await.unwrap(),
+        Some((written, written))
+    );
+    sync(&r, &mut c, false).await;
+    assert_eq!(r.unsent_since(&mut c, &mark).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -106,7 +149,7 @@ async fn a_row_held_back_is_left_out_until_it_is_written_again() {
         run(&mut c, NOT_UTF8).await;
         // No collect has looked at them: a sync is due to try.
         assert!(r.unsent_since(&mut c, &mark).await.unwrap().is_some());
-        collect(&r, &mut c, steps).await;
+        sync(&r, &mut c, steps).await;
         assert_eq!(r.uncollected_rows(&mut c, 10).await.unwrap(), 2);
         assert_eq!(
             r.unsent_since(&mut c, &mark).await.unwrap(),
@@ -124,7 +167,7 @@ async fn a_row_held_back_is_left_out_until_it_is_written_again() {
         run(&mut c, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
         let (first, _) = r.unsent_since(&mut c, &mark).await.unwrap().unwrap();
         assert!(first >= before, "{steps}: {first} {before}");
-        collect(&r, &mut c, steps).await;
+        sync(&r, &mut c, steps).await;
         assert_eq!(
             r.unsent_since(&mut c, &mark).await.unwrap(),
             None,
@@ -133,7 +176,7 @@ async fn a_row_held_back_is_left_out_until_it_is_written_again() {
 
         run(&mut c, "UPDATE books SET title = 'Romola' WHERE id = 1").await;
         assert!(r.unsent_since(&mut c, &mark).await.unwrap().is_some());
-        collect(&r, &mut c, steps).await;
+        sync(&r, &mut c, steps).await;
         assert_eq!(r.uncollected_rows(&mut c, 10).await.unwrap(), 1);
         assert_eq!(
             r.unsent_since(&mut c, &mark).await.unwrap(),
@@ -161,6 +204,7 @@ async fn a_row_held_among_rows_of_one_number_is_left_out_after_a_step() {
     std::thread::sleep(Duration::from_millis(5));
     run(&mut c, "INSERT INTO books (title) VALUES ('Romola')").await;
     assert!(r.collect_step(&mut c, 1).await.unwrap().more);
+    delivered(&r, &mut c).await;
     assert_eq!(r.uncollected_rows(&mut c, 10).await.unwrap(), 2);
     let (first, last) = r.unsent_since(&mut c, &mark).await.unwrap().unwrap();
     assert_eq!(first, last);
@@ -182,6 +226,9 @@ async fn rows_a_first_install_found_are_not_writes() {
         node: [0; 16],
         written: 0,
     };
+    // The step adopted a found row: its change waits to be delivered, with the oldest clock.
+    assert_eq!(r.unsent_since(&mut c, &any).await.unwrap(), Some((0, 0)));
+    delivered(&r, &mut c).await;
     assert_eq!(r.unsent_since(&mut c, &any).await.unwrap(), None);
     run(
         &mut c,
@@ -230,6 +277,9 @@ async fn a_mark_kept_across_a_restart_answers_the_same_and_an_uninstall_starts_a
     let fresh = r.mark(&mut c).await.unwrap();
     assert_ne!(fresh.node, mark.node);
     assert_eq!(mark.partial_cmp(&fresh), None);
+    // The install adopted the rows it found, with the oldest clock.
+    assert_eq!(r.unsent_since(&mut c, &mark).await.unwrap(), Some((0, 0)));
+    delivered(&r, &mut c).await;
     assert_eq!(r.unsent_since(&mut c, &mark).await.unwrap(), None);
     run(&mut c, "INSERT INTO books (title) VALUES ('Felix Holt')").await;
     assert!(r.unsent_since(&mut c, &mark).await.unwrap().is_some());
@@ -251,7 +301,7 @@ async fn writes_after_an_install_that_mends_the_count_are_counted() {
         )
         .await;
     }
-    r.collect(&mut c).await.unwrap();
+    sync(&r, &mut c, false).await;
     run(&mut c, "DELETE FROM fongo_meta WHERE key = 'written'").await;
     r.install(&mut c).await.unwrap();
     assert_eq!(r.unsent_since(&mut c, &mark).await.unwrap(), None);
@@ -270,6 +320,82 @@ async fn writes_after_an_install_that_mends_the_count_are_counted() {
             .unwrap()
             .is_some()
     );
+}
+
+/// A mark the application kept past the count of a database that lost it, mended by an install
+/// or not, is taken for none: the writes since count.
+#[tokio::test]
+async fn a_kept_mark_past_a_lost_count_counts_the_writes_since() {
+    for mended in [false, true] {
+        let mut c = memory().await;
+        let r = replica();
+        r.install(&mut c).await.unwrap();
+        for title in ["Middlemarch", "Romola", "Felix Holt"] {
+            run(
+                &mut c,
+                &format!("INSERT INTO books (title) VALUES ('{title}')"),
+            )
+            .await;
+        }
+        sync(&r, &mut c, false).await;
+        let kept = r.mark(&mut c).await.unwrap();
+        run(&mut c, "DELETE FROM fongo_meta WHERE key = 'written'").await;
+        if mended {
+            r.install(&mut c).await.unwrap();
+        }
+        assert_eq!(r.unsent_since(&mut c, &kept).await.unwrap(), None);
+        let before = wall();
+        run(
+            &mut c,
+            "INSERT INTO books (title) VALUES ('Daniel Deronda')",
+        )
+        .await;
+        let now = r.mark(&mut c).await.unwrap();
+        assert!(now.written < kept.written, "{mended}: {now:?} {kept:?}");
+        let (first, last) = r
+            .unsent_since(&mut c, &kept)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{mended}: the write since is not counted"));
+        assert!(before <= first && first == last, "{mended}");
+    }
+}
+
+/// A database put back from a copy older than a mark the application kept counts the writes
+/// made after it was put back.
+#[tokio::test]
+async fn a_kept_mark_past_a_database_put_back_from_an_older_copy_counts_the_writes_since() {
+    let dir = scratch("put-back");
+    let (path, copy) = (dir.join("a.db"), dir.join("copy.db"));
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let r = replica();
+    let mut c = options.connect().await.unwrap();
+    run(&mut c, SCHEMA).await;
+    r.install(&mut c).await.unwrap();
+    run(&mut c, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+    sync(&r, &mut c, false).await;
+    run(&mut c, &format!("VACUUM INTO '{}'", copy.display())).await;
+    for title in ["Romola", "Felix Holt", "Adam Bede"] {
+        run(
+            &mut c,
+            &format!("INSERT INTO books (title) VALUES ('{title}')"),
+        )
+        .await;
+    }
+    sync(&r, &mut c, false).await;
+    let kept = r.mark(&mut c).await.unwrap();
+    c.close().await.unwrap();
+
+    std::fs::copy(&copy, &path).unwrap();
+    let mut c = options.connect().await.unwrap();
+    assert_eq!(r.mark(&mut c).await.unwrap().node, kept.node);
+    assert_eq!(r.unsent_since(&mut c, &kept).await.unwrap(), None);
+    let before = wall();
+    run(&mut c, "INSERT INTO books (title) VALUES ('Silas Marner')").await;
+    let (first, last) = r.unsent_since(&mut c, &kept).await.unwrap().unwrap();
+    assert!(before <= first && first == last);
 }
 
 #[cfg(feature = "testing")]

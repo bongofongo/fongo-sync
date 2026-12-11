@@ -10,7 +10,7 @@ use crate::collect::Place;
 use crate::db::{Db, as_gid};
 use crate::error::{Error, Result};
 use crate::replica::{Replica, meta_get, with_db};
-use crate::store::{EXAMINED, WRITTEN, state};
+use crate::store::{EXAMINED, WRITTEN, as_clock, state};
 
 /// A point in a database's count of local writes, from [`Replica::mark`], to ask later which
 /// writes came after it ([`Replica::unsent_since`]).
@@ -20,6 +20,10 @@ use crate::store::{EXAMINED, WRITTEN, state};
 /// which only grows. Both survive restarts, so an application may store the two and build the
 /// mark again from them. Of two marks of one node, the later has the greater `written`; a mark
 /// of another node, as after an uninstall and a fresh install, compares with none.
+///
+/// A database put back from a copy older than a mark, or that lost its count, counts from lower
+/// down: a mark past its count is taken for none, as a mark of another node is. Once its count
+/// has grown past the mark again, the writes in between cannot be told from those before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Mark {
     pub node: [u8; 16],
@@ -40,10 +44,11 @@ pub(crate) fn written(db: &Db) -> Result<i64> {
     })
 }
 
-/// The number of the last write through which collects have looked at every mark.
-fn examined(db: &Db) -> Result<i64> {
+/// The number of the last write through which collects have looked at every mark; 0 where it
+/// is past `written`, as after the count was lost.
+fn examined(db: &Db, written: i64) -> Result<i64> {
     Ok(match meta_get(db, EXAMINED)? {
-        Some(Value::Int(n)) => n,
+        Some(Value::Int(n)) if n <= written => n,
         _ => 0,
     })
 }
@@ -96,17 +101,22 @@ impl Replica {
         .await
     }
 
-    /// When the clock read at the first and at the last of the local writes counted after
-    /// `since` that no collect has taken, in milliseconds since the Unix epoch, as the capture
-    /// triggers stamp them; `None` when there are none. A sync's collect takes them.
+    /// When the clock read at the first and at the last of what is yet to be delivered, in
+    /// milliseconds since the Unix epoch; `None` when nothing is. That is the local writes
+    /// counted after `since` that no collect has taken, as the capture triggers stamp them, and
+    /// every change in the outbox ([`Replica::outbox`]) not yet acknowledged
+    /// ([`Replica::acknowledge`]), whenever it was written, as its clock reads: no earlier than
+    /// the write it took, and 0 for a row a first install found, which takes the oldest clock. A
+    /// sync takes them all: its collect, then the acknowledgement of what it sent.
     ///
     /// A row a collect held back is left out until the application writes it again, whatever
     /// the mark: a row that cannot be sent as written ([`crate::Unsendable`]) or whose change is
     /// too large to send ([`crate::TooLarge`]), a row waiting behind one of those or on a row it
     /// names, a row held beside its twin, and a found row a first install could not adopt yet.
-    /// Writing the row again counts as a new write. Rows a first install found are not writes,
-    /// and a mark of another node (an uninstall since it was taken) counts every write since
-    /// the install. A read that writes nothing.
+    /// Writing the row again counts as a new write. Rows a first install found are not writes
+    /// until a collect takes them, and a mark of another node (an uninstall since it was taken),
+    /// or past the count ([`Mark`]), counts every write since the install. A read that writes
+    /// nothing.
     pub async fn unsent_since(
         &self,
         conn: &mut SqliteConnection,
@@ -115,15 +125,26 @@ impl Replica {
         with_db(conn, |db| {
             db.reading(|db| {
                 state(db)?.current()?;
-                let after = after(db, since)?.max(examined(db)?);
+                let written = written(db)?;
+                let after = after(db, since)?.max(examined(db, written)?);
                 let rows = db.query(
                     "SELECT min(at), max(at) FROM fongo_dirty WHERE seq > ?1",
                     &[Value::Int(after)],
                 )?;
-                match rows.first().map(|r| (&r[0], &r[1])) {
-                    Some((Value::Int(first), Value::Int(last))) => Ok(Some((*first, *last))),
-                    _ => Ok(None),
+                let mut unsent = match rows.first().map(|r| (&r[0], &r[1])) {
+                    Some((Value::Int(first), Value::Int(last))) => Some((*first, *last)),
+                    _ => None,
+                };
+                let rows = db.query("SELECT min(clock), max(clock) FROM fongo_outbox", &[])?;
+                if let Some([first @ Value::Text(_), last @ Value::Text(_)]) =
+                    rows.first().map(|r| [&r[0], &r[1]])
+                {
+                    let wall = |clock| as_clock(clock).map(|c| c.wall_ms as i64);
+                    let (first, last) = (wall(first)?, wall(last)?);
+                    unsent =
+                        Some(unsent.map_or((first, last), |(f, l)| (f.min(first), l.max(last))));
                 }
+                Ok(unsent)
             })
         })
         .await
@@ -162,9 +183,14 @@ fn node(db: &Db) -> Result<[u8; 16]> {
     }
 }
 
-/// The number writes counted after `since` are past: its own on this node, 0 on another, and
-/// never below 0, so that rows a first install found are not counted.
+/// The number writes counted after `since` are past: its own on this node, and 0 on another or
+/// where it is past the count; never below 0, so that rows a first install found are not
+/// counted.
 fn after(db: &Db, since: &Mark) -> Result<i64> {
     let on_node = since.node == node(db)?;
-    Ok(if on_node { since.written.max(0) } else { 0 })
+    Ok(if on_node && since.written <= written(db)? {
+        since.written.max(0)
+    } else {
+        0
+    })
 }
