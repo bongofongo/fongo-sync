@@ -1191,7 +1191,7 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
         "uploads: library BLOB NOT NULL PK1, hash BLOB NOT NULL PK2, size INTEGER NOT NULL PK3, \
          queued_at INTEGER NOT NULL, retry_at INTEGER NOT NULL DEFAULT 0, \
          tries INTEGER NOT NULL DEFAULT 0, refusal INTEGER, added INTEGER NOT NULL DEFAULT 0, \
-         lease_owner BLOB, lease_until INTEGER NOT NULL DEFAULT 0",
+         lease_owner BLOB, lease_until INTEGER NOT NULL DEFAULT 0, heal INTEGER NOT NULL DEFAULT 0",
         "downloads: library BLOB NOT NULL PK1, hash BLOB NOT NULL PK2, \
          size INTEGER NOT NULL PK3, queued_at INTEGER NOT NULL, \
          retry_at INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, refusal INTEGER, \
@@ -1237,4 +1237,35 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
             "fongo_client_uploads_due"
         ]
     );
+}
+
+/// Tables of layout 6 are upgraded in place to layout 7: the uploads gain `heal`, the contents the
+/// state refers to are made, and the state is marked to walk its references into them alone, as
+/// layout 6 queued every file already; a full walk still pending stays one.
+#[tokio::test]
+async fn tables_of_layout_six_are_upgraded_in_place_and_walk_only_into_the_contents() {
+    let server = Server::new();
+    let [mut a, _b] = pair(&server).await;
+    a.sync(&server).await.unwrap();
+    let pinned = columns_of(&mut a, &["uploads", "named"]).await;
+    for pending in ["0", "1"] {
+        for sql in [
+            "DROP TABLE fongo_client_named",
+            "ALTER TABLE fongo_client_uploads DROP COLUMN heal",
+            "UPDATE fongo_client_meta SET layout = 6",
+        ] {
+            a.run(sql).await;
+        }
+        a.run(&format!("UPDATE fongo_client_state SET rescan = {pending}"))
+            .await;
+        a.sync(&server).await.unwrap();
+        assert_eq!(layout_of(&mut a).await, ["7"]);
+        assert_eq!(columns_of(&mut a, &["uploads", "named"]).await, pinned);
+        let walk = if pending == "0" { "2" } else { "1" };
+        assert_eq!(
+            a.lines("SELECT CAST(rescan AS TEXT) FROM fongo_client_state")
+                .await,
+            [walk]
+        );
+    }
 }

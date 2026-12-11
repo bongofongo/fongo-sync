@@ -274,13 +274,14 @@ fn fetch_digest(replica: &Replica) -> Vec<u8> {
 }
 
 /// Walks the state's references into the queues and the contents the state refers to while the
-/// tables say to: after an upgrade from a layout that kept no queues or no such contents, and
-/// whenever the registry's fetch modes differ from those of the last walk. A file the store holds
-/// is queued for upload; one it lacks, for download where it is fetched automatically; one the
-/// store fails on, to both where it is fetched automatically, and to upload otherwise, so that the
-/// walk goes on. A walk cut short begins again. The listing is not a snapshot, so a file referred
-/// to throughout can be missed in a narrow race; it is then moved only once an operation reports
-/// it or a claim finds it missing.
+/// tables say to: after an upgrade from a layout that kept no queues, and whenever the registry's
+/// fetch modes differ from those of the last walk. A file the store holds is queued for upload;
+/// one it lacks, for download where it is fetched automatically; one the store fails on, to both
+/// where it is fetched automatically, and to upload otherwise, so that the walk goes on. After an
+/// upgrade from a layout that kept queues and not those contents, the references are walked into
+/// the contents alone, without opening a file. A walk cut short begins again. The listing is not a
+/// snapshot, so a file referred to throughout can be missed in a narrow race; it is then moved
+/// only once an operation reports it or a claim finds it missing.
 pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
@@ -296,7 +297,7 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         .bind(&library.0[..])
         .execute(&mut *tx)
         .await?;
-        let rescan: bool =
+        let rescan: i64 =
             sqlx::query_scalar("SELECT rescan FROM fongo_client_state WHERE library = ?")
                 .bind(&library.0[..])
                 .fetch_one(&mut *tx)
@@ -304,9 +305,10 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         Ok(rescan)
     })
     .await?;
-    if !walk {
+    if walk == 0 {
         return Ok(());
     }
+    let queues = walk == 1;
     let mut from = None;
     loop {
         let page = run
@@ -315,7 +317,11 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             .await?;
         let files: Vec<FileRef> = page.files.iter().map(|r| r.file).collect();
         let hashes: Vec<ContentHash> = files.iter().map(|f| f.hash).collect();
-        let modes = run.replica.fetch_of(conn, &hashes).await?;
+        let modes = if queues {
+            run.replica.fetch_of(conn, &hashes).await?
+        } else {
+            Vec::new()
+        };
         let (mut up, mut down) = (Vec::new(), Vec::new());
         for (file, mode) in files.iter().zip(modes) {
             let automatic = mode == Some(Fetch::Automatic);
@@ -372,10 +378,12 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// Before it takes the queue, it makes sure the server holds each content the state refers to
 /// that the store holds, whoever named it, so that a file another device named and could not
 /// upload, such as one it named without its bytes or one of a device removed before it uploaded,
-/// is not lost while this device holds it. It asks the server about such a content in the next
-/// run after it is named anew and again a day after it last asked, in lists of at most
-/// [`Capabilities::max_query_ids`], and queues those the server lacks; a file queued already keeps
-/// its wait and its refusal.
+/// is not lost while this device holds it. It asks the server about each content the state refers
+/// to in the next run after it is named anew and again a day after it last asked, in lists of at
+/// most [`Capabilities::max_query_ids`], whatever the store holds, and queues those the server
+/// lacks that the store holds; a file queued already keeps its wait and its refusal. An upload
+/// queued only so is forgotten once the store no longer holds its file or the state no longer
+/// refers to it, as it was not this device that named it.
 ///
 /// One run at a time works on a file, across connections and processes: a run that finds another
 /// holding it leaves it alone. A store failure, or an answer this build does not expect, about
@@ -465,6 +473,14 @@ pub async fn upload<T: Transport, S: FileStore>(
                     report.done += 1;
                     uploaded(&run, conn, row).await?;
                 }
+                // Queued for a content this device held when it looked; the next look queues it
+                // again where it holds it then.
+                Outcome::Park(Some(FileRefusal::NotHeld), _) if row.heal => {
+                    write(conn, async |tx: &mut SqliteConnection| {
+                        queue::forget(tx, library, row, token).await
+                    })
+                    .await?;
+                }
                 Outcome::Park(refusal, until) => {
                     report.parked += 1;
                     write(conn, async |tx: &mut SqliteConnection| {
@@ -494,12 +510,15 @@ pub async fn upload<T: Transport, S: FileStore>(
 /// Makes sure the server holds what this device holds of the contents its state refers to,
 /// whoever named them. Takes up to [`NAMED_LISTS`] lists of the contents not looked at for a day
 /// that no upload row covers, those never looked at first; forgets those the state no longer
-/// refers to; asks the server about those the store holds, and queues for upload those it lacks.
-/// A content the store cannot serve now waits for the next run; one the store fails on, a day.
+/// refers to; asks the server about the rest, and queues for upload, as only this look does, those
+/// it lacks that the store holds or cannot answer for now or at all, unless the state stopped
+/// referring to them meanwhile.
 ///
-/// So the server is asked about each content this device holds once a day, and about one named
-/// anew in the next run: on an idle library, a store lookup a day for each content it refers to
-/// and a query a day for each list of those held, and nothing else.
+/// What it asks the server follows the state alone, never what the store holds, so the server
+/// learns nothing of what this device holds or lets go of from it. So the server is asked about
+/// each content the state refers to once a day, and about one named anew in the next run: on an
+/// idle library, a query a day for each list of those contents, and a store lookup only for a
+/// content the server lacks.
 async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
@@ -529,27 +548,26 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     }
     let hashes: Vec<ContentHash> = named.iter().map(|(f, _)| f.hash).collect();
     let referred = run.replica.refers(conn, &hashes).await?;
-    let (mut gone, mut looked, mut held) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut gone, mut looked) = (Vec::new(), Vec::new());
     for (&(file, checked_at), referred) in named.iter().zip(referred) {
-        if !referred {
+        if referred {
+            looked.push((file, checked_at));
+        } else {
             gone.push(file);
+        }
+    }
+    let ids: Vec<BlobId> = looked.iter().map(|(f, _)| run.id(f)).collect();
+    let complete = run.complete(&ids).await?;
+    let mut missing = Vec::new();
+    for ((file, _), id) in looked.iter().zip(&ids) {
+        if complete.contains(id) {
             continue;
         }
-        match store.open(&file).await {
-            Ok(Some(_)) => held.push((file, checked_at)),
-            Err(error) if error.is_not_now() => continue,
-            Ok(None) | Err(_) => {}
+        // One the store cannot answer for is left to the upload, which asks again.
+        if !matches!(store.open(file).await, Ok(None)) {
+            missing.push(*file);
         }
-        looked.push((file, checked_at));
     }
-    let ids: Vec<BlobId> = held.iter().map(|(f, _)| run.id(f)).collect();
-    let complete = run.complete(&ids).await?;
-    let missing: Vec<FileRef> = held
-        .iter()
-        .zip(&ids)
-        .filter(|(_, id)| !complete.contains(id))
-        .map(|((f, _), _)| *f)
-        .collect();
     let (replica, now) = (run.replica, run.now());
     write(conn, async |tx: &mut SqliteConnection| {
         let hashes: Vec<ContentHash> = gone.iter().map(|f| f.hash).collect();
@@ -565,7 +583,14 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
                 .await?;
             }
         }
-        queue::add_uploads_absent(tx, library, &missing, now).await?;
+        let hashes: Vec<ContentHash> = missing.iter().map(|f| f.hash).collect();
+        let referred = replica.refers(tx, &hashes).await?;
+        let missing: Vec<FileRef> = missing
+            .iter()
+            .zip(referred)
+            .filter_map(|(file, referred)| referred.then_some(*file))
+            .collect();
+        queue::add_heals(tx, library, &missing, now).await?;
         // Left due where an operation named it anew since the read, unless it was never looked at.
         for (file, checked_at) in &looked {
             sqlx::query(

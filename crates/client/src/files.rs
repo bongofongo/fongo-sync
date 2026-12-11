@@ -225,8 +225,9 @@ pub(crate) async fn add_named(
 }
 
 /// Takes what an operation reports about the files: the contents the state stopped referring to,
-/// as candidates to retire and no longer named; the files a field fetched automatically names
-/// anew, to download; and every content named anew, to look at.
+/// as candidates to retire, no longer named, and no longer to upload where only the look at the
+/// contents named queued them; the files a field fetched automatically names anew, to download;
+/// and every content named anew, to look at.
 pub(crate) async fn take(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -235,11 +236,16 @@ pub(crate) async fn take(
 ) -> Result<(), Error> {
     add_candidates(conn, library, &changes.dropped, now).await?;
     for hash in &changes.dropped {
-        sqlx::query("DELETE FROM fongo_client_named WHERE library = ? AND hash = ?")
-            .bind(&library.0[..])
-            .bind(&hash.0[..])
-            .execute(&mut *conn)
-            .await?;
+        for sql in [
+            "DELETE FROM fongo_client_named WHERE library = ? AND hash = ?",
+            "DELETE FROM fongo_client_uploads WHERE library = ? AND hash = ? AND heal = 1",
+        ] {
+            sqlx::query(sql)
+                .bind(&library.0[..])
+                .bind(&hash.0[..])
+                .execute(&mut *conn)
+                .await?;
+        }
     }
     let automatic = &changes.automatic;
     queue::add(conn, Queue::Downloads, library, automatic, now, false).await?;

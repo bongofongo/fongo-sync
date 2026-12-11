@@ -114,7 +114,8 @@ pub(crate) fn at(now: u64) -> i64 {
 }
 
 /// Queues `files` in `queue`, in the caller's transaction; `requested` marks a download asked for,
-/// and never unmarks one.
+/// and never unmarks one. An upload queued so is kept until the server holds its file, whoever
+/// queued it before.
 pub(crate) async fn add(
     conn: &mut SqliteConnection,
     queue: Queue,
@@ -126,7 +127,8 @@ pub(crate) async fn add(
     let sql = match queue {
         Queue::Uploads => {
             "INSERT INTO fongo_client_uploads (library, hash, size, queued_at) VALUES (?, ?, ?, ?)
-             ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0"
+             ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0,
+                heal = 0"
         }
         Queue::Downloads => {
             "INSERT INTO fongo_client_downloads (library, hash, size, queued_at, requested)
@@ -149,9 +151,10 @@ pub(crate) async fn add(
     Ok(())
 }
 
-/// Queues for upload those of `files` not queued already, in the caller's transaction: a row
-/// queued already keeps its wait and its refusal.
-pub(crate) async fn add_uploads_absent(
+/// Queues for upload, as only the look at the contents the state refers to does, those of `files`
+/// not queued already, in the caller's transaction: a row queued already keeps its wait, its
+/// refusal and its mark.
+pub(crate) async fn add_heals(
     conn: &mut SqliteConnection,
     library: LibraryId,
     files: &[FileRef],
@@ -159,8 +162,8 @@ pub(crate) async fn add_uploads_absent(
 ) -> Result<(), Error> {
     for file in files {
         sqlx::query(
-            "INSERT OR IGNORE INTO fongo_client_uploads (library, hash, size, queued_at)
-             VALUES (?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO fongo_client_uploads (library, hash, size, queued_at, heal)
+             VALUES (?, ?, ?, ?, 1)",
         )
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
@@ -182,6 +185,8 @@ pub(crate) struct Queued {
     pub(crate) refusal: Option<FileRefusal>,
     pub(crate) chunks_done: u64,
     pub(crate) requested: bool,
+    /// An upload only the look at the contents the state refers to queued.
+    pub(crate) heal: bool,
 }
 
 pub(crate) fn file_of(hash: Vec<u8>, size: i64) -> Result<FileRef, Error> {
@@ -212,12 +217,13 @@ fn row_of(queue: Queue, r: &sqlx::sqlite::SqliteRow) -> Result<Queued, Error> {
             0
         },
         requested: downloads && r.try_get::<bool, _>(7)?,
+        heal: !downloads && r.try_get::<bool, _>(6)?,
     })
 }
 
 fn columns(queue: Queue) -> &'static str {
     match queue {
-        Queue::Uploads => "hash, size, queued_at, tries, added, refusal",
+        Queue::Uploads => "hash, size, queued_at, tries, added, refusal, heal",
         Queue::Downloads => "hash, size, queued_at, tries, added, refusal, chunks_done, requested",
     }
 }
@@ -322,6 +328,33 @@ pub(crate) async fn done(
     for sql in [
         "DELETE FROM fongo_client_uploads
           WHERE library = ?1 AND hash = ?2 AND size = ?3 AND added = ?4",
+        "UPDATE fongo_client_uploads SET lease_owner = NULL
+          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND lease_owner IS ?5",
+    ] {
+        sqlx::query(sql)
+            .bind(&library.0[..])
+            .bind(&row.file.hash.0[..])
+            .bind(size_of(&row.file)?)
+            .bind(row.added)
+            .bind(&token[..])
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Deletes the upload of `row.file`, which only the look at the contents the state refers to
+/// queued, while it is still so and was queued no more times than when it was read, and otherwise
+/// lets go of `token`'s hold on it.
+pub(crate) async fn forget(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    row: &Queued,
+    token: &[u8; 16],
+) -> Result<(), Error> {
+    for sql in [
+        "DELETE FROM fongo_client_uploads
+          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND added = ?4 AND heal = 1",
         "UPDATE fongo_client_uploads SET lease_owner = NULL
           WHERE library = ?1 AND hash = ?2 AND size = ?3 AND lease_owner IS ?5",
     ] {

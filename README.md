@@ -692,11 +692,14 @@ change of fetch modes, and by the look each `upload` takes first at the contents
 refers to. That look makes sure the server holds every such content the store holds, whoever
 named it, so that a file another device named and could not upload, because it named it without
 its bytes or was removed first, is not lost while this device holds it: the client asks the
-server about each held content the run after an operation names it anew and then once a day, in
-lists of at most `max_query_ids`, and queues for upload those the server lacks, leaving a file
-queued already to its own wait and refusal. On an idle library that costs a store lookup a day
-for each content the state refers to and a query a day for each list of those held. An
-application using it implements `FileStore` over its own storage and:
+server about each content the state refers to the run after an operation names it anew and then
+once a day, in lists of at most `max_query_ids`, and queues for upload those the server lacks
+that the store holds, leaving a file queued already to its own wait and refusal, and forgetting
+one queued so once the store no longer holds it or the state no longer refers to it. What it
+asks follows the state, which every device shares, and never what the store holds, so the server
+learns nothing of what a device holds or lets go of from it. On an idle library that costs a
+query a day for each list of the contents the state refers to, and a store lookup only for one
+the server lacks. An application using it implements `FileStore` over its own storage and:
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);
