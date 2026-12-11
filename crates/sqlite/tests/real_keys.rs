@@ -615,10 +615,10 @@ async fn writes_another_program_marked_under_fifteen_digits_are_collected_as_wri
     }
 }
 
-/// The count of writes lost from the kernel's records, the capture triggers count again from
-/// the start, below the last write whose mark was read. Another program, linking a SQLite writing
-/// fifteen digits, then writes the tables, and its triggers mark the rows under those digits. The
-/// next collect reads those marks and sends every write.
+/// The count of writes put back to the start in the kernel's records, the capture triggers count
+/// again from there, below the last write whose mark was read. Another program, linking a SQLite
+/// writing fifteen digits, then writes the tables, and its triggers mark the rows under those
+/// digits. The next collect reads those marks and sends every write.
 #[tokio::test]
 async fn writes_marked_under_fifteen_digits_after_the_count_of_writes_was_lost_are_collected() {
     let world = World::new(31);
@@ -638,7 +638,7 @@ async fn writes_marked_under_fifteen_digits_after_the_count_of_writes_was_lost_a
     settle(&mut u, &mut v).await;
     run(
         &mut u.conn,
-        "DELETE FROM fongo_meta WHERE key = 'written';
+        "UPDATE fongo_meta SET value = 0 WHERE key = 'written';
          UPDATE p SET label = label || '~'; DELETE FROM p WHERE label = 'a~'",
     )
     .await;

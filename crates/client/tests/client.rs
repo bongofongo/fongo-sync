@@ -2048,6 +2048,68 @@ async fn a_row_that_cannot_be_sent_as_written_is_reported_by_every_sync() {
     assert_eq!(b.lines(titles).await, ["Felix Holt", "Middlemarch"]);
 }
 
+/// A mark taken before a row the sync then holds back, kept as its node and number, leaves that
+/// row out, before a restart and after it; a new write counts.
+#[tokio::test]
+async fn unsent_since_leaves_a_held_row_out_across_a_restart() {
+    let server = Server::new();
+    let dir = scratch("unsent");
+    let path = dir.join("a.db");
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Peer::new_at(&path, made.clone()).await;
+    a.sync(&server).await.unwrap();
+    let mark = a.replica.mark(&mut a.conn).await.unwrap();
+    let kept = (mark.node, mark.written);
+    a.run("INSERT INTO books (title) VALUES (CAST(x'ff41' AS TEXT)), ('Middlemarch')")
+        .await;
+    assert!(
+        a.replica
+            .unsent_since(&mut a.conn, &mark)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.applied.unsendable.len(), 1, "{report:#?}");
+    assert_eq!(
+        a.replica.unsent_since(&mut a.conn, &mark).await.unwrap(),
+        None
+    );
+    drop(a);
+
+    let mut a = Peer::open(&path, made).await;
+    let mark = fongo_sync_client::sqlite::Mark {
+        node: kept.0,
+        written: kept.1,
+    };
+    assert_eq!(
+        a.replica.unsent_since(&mut a.conn, &mark).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        a.replica.uncollected_rows(&mut a.conn, 10).await.unwrap(),
+        1
+    );
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    a.run("INSERT INTO books (title) VALUES ('Felix Holt')")
+        .await;
+    let (first, last) = a
+        .replica
+        .unsent_since(&mut a.conn, &mark)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(before <= first && first == last, "{before} {first} {last}");
+    a.sync(&server).await.unwrap();
+    assert_eq!(
+        a.replica.unsent_since(&mut a.conn, &mark).await.unwrap(),
+        None
+    );
+}
+
 #[tokio::test]
 async fn a_row_with_a_change_too_large_to_send_is_not_held_elsewhere() {
     let server = Server::new();

@@ -325,7 +325,7 @@ enum Layout {
     Current,
 }
 
-async fn exists(conn: &mut SqliteConnection, table: &str) -> Result<bool, Error> {
+pub(crate) async fn exists(conn: &mut SqliteConnection, table: &str) -> Result<bool, Error> {
     Ok(
         sqlx::query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
             .bind(table)

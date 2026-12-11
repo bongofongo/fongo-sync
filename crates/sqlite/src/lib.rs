@@ -24,6 +24,8 @@
 //! transaction or savepoint it works in (indexed reads of the kernel's meta table and one pass
 //! over the schema), whether the kernel's tables are there, of which layout, and whether capture
 //! is suspended; what it refuses, it refuses before changing anything.
+//! [`Replica::installed_state`] reads the same and refuses nothing: the rules below are those of
+//! every other call.
 //!
 //! - Tables of a later layout than this build's are refused by every call
 //!   ([`Error::NewerLayout`]).
@@ -159,6 +161,7 @@ mod error;
 mod files;
 mod image;
 mod key_text;
+mod marks;
 mod reconcile;
 mod registry;
 mod rekey;
@@ -170,8 +173,10 @@ pub use error::{Error, Refusal, Result};
 pub use files::{FileChanges, FilePage, FilesFrom, PurgeFrom, Purged, Referred, Settling};
 pub use fongo_sync_core as core;
 pub use fongo_sync_protocol::{ContentHash, FileRef};
+pub use marks::Mark;
 pub use registry::{Collection, Fetch, Field, Key, Kind, LocalDefault, Registry};
 pub use replica::{
-    Applied, COLLECT_ROWS, Collected, Conflict, Declared, Held, HeldReason, Inspection, Made,
-    Outbox, Replica, Resume, SharedNode, TooLarge, Touched, Unsendable, Unsent, installed,
+    Applied, COLLECT_ROWS, Collected, Conflict, Declared, Held, HeldReason, Inspection, Installed,
+    Made, Outbox, Replica, Resume, SharedNode, Suspension, TooLarge, Touched, Unsendable, Unsent,
+    installed,
 };

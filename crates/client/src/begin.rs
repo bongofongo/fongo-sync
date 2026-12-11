@@ -21,8 +21,9 @@ const TAKE_THE_LOCK: &str = "UPDATE fongo_client_meta SET layout = layout WHERE 
 ///
 /// Inside a transaction the connection already has open, as where an application calls the
 /// client inside one of its own, this is only a savepoint of it, and its first write cannot wait
-/// for the lock once that transaction has read: to wait, the application begins its transaction
-/// `BEGIN IMMEDIATE`.
+/// for the lock: the statement before it, which makes the client's meta table where it is
+/// missing, has already read the schema in that transaction. To wait, the application begins its
+/// transaction `BEGIN IMMEDIATE`.
 pub(crate) async fn writing(conn: &mut SqliteConnection) -> Result<Transaction<'_, Sqlite>, Error> {
     sqlx::query(META).execute(&mut *conn).await?;
     let mut tx = conn.begin().await?;

@@ -28,7 +28,8 @@ use crate::image;
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::rekey;
 use crate::store::{
-    Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock, read, state,
+    EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock,
+    read, state,
 };
 use crate::tables::{self, NOW, every_row, read_row};
 
@@ -792,6 +793,79 @@ pub async fn installed(conn: &mut SqliteConnection) -> Result<bool> {
         })
     })
     .await
+}
+
+/// What the kernel's tables in a database are, of whatever layout, as
+/// [`Replica::installed_state`] reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Installed {
+    /// There are none: `install` installs.
+    Absent,
+    /// Of the layout this build uses, with capture running.
+    Current,
+    /// Of the layout this build uses or of an earlier one, with capture stopped: every call that
+    /// would collect, merge or put the triggers back refuses with [`Error::Suspended`] until
+    /// [`Replica::resume`], which upgrades an earlier layout as it resumes.
+    Suspended(Suspension),
+    /// Of an earlier layout that `install`, `install_step`, `resume` and `suspend` upgrade in
+    /// place, with capture running.
+    Older(i64),
+    /// Of a later layout than this build knows: every call refuses them.
+    Newer(i64),
+    /// Of a layout this build neither uses nor upgrades, or recording none: `uninstall` removes
+    /// them.
+    Unknown(Option<i64>),
+    /// Some of them are missing, the record of their layout perhaps among them: `uninstall`
+    /// removes the rest.
+    Partial,
+}
+
+/// Why capture is stopped, as [`Installed::Suspended`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Suspension {
+    /// A suspend is recorded: [`Replica::suspend`] stopped it, as around an application's own
+    /// migrations.
+    Recorded,
+    /// None is recorded, but these collections of the registry lack a capture trigger on their
+    /// tables: the application rebuilt a table, or renamed it away, without suspending first, or
+    /// a build that recorded no suspension dropped them.
+    CaptureLost(Vec<String>),
+}
+
+impl Replica {
+    /// What the kernel's tables are, refusing no layout, and whether capture is suspended as
+    /// [`Replica::suspended`] finds it: [`installed`] for an application that needs a plain
+    /// answer before it installs, upgrades or resumes. A read that writes nothing.
+    pub async fn installed_state(&self, conn: &mut SqliteConnection) -> Result<Installed> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                let kernel = read(db)?;
+                let running = matches!(kernel.state, State::Current { .. } | State::Older(_));
+                let lost = if running {
+                    self.lost(&kernel)
+                } else {
+                    BTreeSet::new()
+                };
+                Ok(match kernel.state {
+                    _ if running && kernel.flagged => Installed::Suspended(Suspension::Recorded),
+                    _ if !lost.is_empty() => Installed::Suspended(Suspension::CaptureLost(
+                        lost.into_iter()
+                            .map(|idx| self.collection(idx).name.clone())
+                            .collect(),
+                    )),
+                    State::Absent => Installed::Absent,
+                    State::Current { .. } => Installed::Current,
+                    State::Older(found) => Installed::Older(found),
+                    State::Newer(found) => Installed::Newer(found),
+                    State::Unknown(found) => Installed::Unknown(found),
+                    State::Partial => Installed::Partial,
+                })
+            })
+        })
+        .await
+    }
 }
 
 /// A local row: what the kernel last knew of it.
@@ -4062,14 +4136,18 @@ fn number_marks(db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// Puts the count of writes past every mark: the greater of itself and the highest number a mark
-/// holds, a count that is missing or not an integer taken as 0. Writes from now on are numbered
-/// past every row marked, whatever became of the count.
+/// Puts the count of writes past every mark and past [`EXAMINED`]: the greatest of itself, the
+/// highest number a mark holds and the last write collects looked through, a count that is
+/// missing or not an integer taken as 0. Writes from now on are numbered past every row marked,
+/// whatever became of the count, and none reads as looked at by a collect.
 fn count_past_marks(db: &Db) -> Result<()> {
     db.exec(
         &format!(
             "INSERT INTO fongo_meta (key, value)
-             SELECT '{WRITTEN}', max(0, COALESCE(max(seq), 0)) FROM fongo_dirty WHERE true
+             SELECT '{WRITTEN}', max(0, COALESCE(max(seq), 0),
+                    COALESCE((SELECT value FROM fongo_meta
+                              WHERE key = '{EXAMINED}' AND typeof(value) = 'integer'), 0))
+             FROM fongo_dirty WHERE true
              ON CONFLICT (key) DO UPDATE SET value = CASE
                 WHEN typeof(value) = 'integer' AND value >= excluded.value THEN value
                 ELSE excluded.value END"

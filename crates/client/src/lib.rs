@@ -215,7 +215,7 @@ pub use library::{
 };
 pub use moving::move_to_library;
 pub use notify::{ChannelClosed, channel_closed, message_worth_syncing, worth_syncing};
-pub use queue::{FileRefusal, FileStatus, file_status};
+pub use queue::{FileRefusal, FileStatus, file_status, queued_uploads};
 pub use standing::{Feature, Standing};
 pub use state::{cursor, step_past};
 pub use status::{library_status, present_entitlement};

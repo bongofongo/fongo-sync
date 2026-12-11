@@ -29,14 +29,32 @@ const QUIET: &str = "WHEN COALESCE((SELECT value FROM fongo_meta WHERE key = 'ap
 /// trigger laid for those.
 pub(crate) const LEAVES: &str = "<> 1 AND ";
 
-/// Counts one write in [`crate::store::WRITTEN`], the first making the count.
-const COUNT_WRITE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 1)
-     ON CONFLICT (key) DO UPDATE SET value = value + 1";
+/// Counts `$n` writes in [`crate::store::WRITTEN`]. A count that is missing or not an integer
+/// starts again past every number a mark holds and past [`crate::store::EXAMINED`], as an install
+/// puts it back: started again from 1, it would number writes as ones a collect looked at.
+macro_rules! count {
+    ($n:literal) => {
+        concat!(
+            "INSERT INTO fongo_meta (key, value) VALUES ('written', ",
+            $n,
+            " + max(0,
+                COALESCE((SELECT value FROM fongo_meta
+                          WHERE key = 'marks_examined' AND typeof(value) = 'integer'), 0),
+                COALESCE((SELECT max(seq) FROM fongo_dirty), 0)))
+             ON CONFLICT (key) DO UPDATE SET value = CASE
+                WHEN typeof(value) = 'integer' THEN value + ",
+            $n,
+            " ELSE excluded.value END"
+        )
+    };
+}
+
+/// Counts one write.
+const COUNT_WRITE: &str = count!(1);
 
 /// Counts one update as two writes, the first leaving the row's key and the second arriving at
 /// it, which is the same key unless the row moved.
-const COUNT_UPDATE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 2)
-     ON CONFLICT (key) DO UPDATE SET value = value + 2";
+const COUNT_UPDATE: &str = count!(2);
 
 /// The number of the write last counted.
 const THIS_WRITE: &str = "(SELECT value FROM fongo_meta WHERE key = 'written')";

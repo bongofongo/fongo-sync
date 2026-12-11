@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Calls only tests need, such as `Replica::date_writes`.
+testing = ["fongo-sync-sqlite/testing"]
+
 [dependencies]
 fongo-sync-protocol = { path = "../protocol", features = ["rand"] }
 fongo-sync-sqlite = { path = "../sqlite" }
