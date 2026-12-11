@@ -37,7 +37,10 @@ pub enum Kind {
     File,
 }
 
+/// A field of a collection, as [`Collection`]'s builders declare it. Made outside this crate with
+/// [`Field::new`], so that a field added here does not break the code that makes one.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Field {
     pub name: String,
     pub kind: Kind,
@@ -50,6 +53,24 @@ pub struct Field {
     /// The field of the same collection whose value dates each write to this one, in place of the
     /// clock's reading. See [`Collection::field_stamped`].
     pub stamp: Option<String>,
+}
+
+impl Field {
+    /// A field `name` of `kind`, merged by clock, reporting no conflicts, fetched as it appears
+    /// where it names files, and dated by the clock. The builders of [`Collection`] declare every
+    /// field an application needs; this is for one they do not make, whose public fields are then
+    /// set and which is pushed to [`Collection::fields`]. [`Registry::new`] refuses what it does
+    /// not support.
+    pub fn new(name: &str, kind: Kind) -> Field {
+        Field {
+            name: name.into(),
+            kind,
+            strategy: Strategy::Lww,
+            reports_conflicts: false,
+            fetch: Fetch::Automatic,
+            stamp: None,
+        }
+    }
 }
 
 /// When a device fetches a file a field names, as [`Replica::fetch_of`](crate::Replica::fetch_of)

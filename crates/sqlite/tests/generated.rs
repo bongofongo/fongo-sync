@@ -882,16 +882,15 @@ async fn a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_re
 #[ignore = "known fault: a collect in steps writes a greatest-value reference back to a deleted row's id, now another row"]
 async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
     let mut c = fongo_sync_sqlite::Collection::minted("t", "t", "id");
-    c.fields.push(fongo_sync_sqlite::Field {
-        name: "r".into(),
-        kind: fongo_sync_sqlite::Kind::Ref {
+    let mut r = fongo_sync_sqlite::Field::new(
+        "r",
+        fongo_sync_sqlite::Kind::Ref {
             collection: "t".into(),
             owned: false,
         },
-        strategy: fongo_sync_sqlite::core::Strategy::Max,
-        reports_conflicts: false,
-        fetch: Default::default(),
-    });
+    );
+    r.strategy = fongo_sync_sqlite::core::Strategy::Max;
+    c.fields.push(r);
     let registry = fongo_sync_sqlite::Registry::new(vec![c]).unwrap();
     let schema =
         ["CREATE TABLE t (id INTEGER PRIMARY KEY, r INTEGER REFERENCES t(id) ON DELETE SET NULL)"];

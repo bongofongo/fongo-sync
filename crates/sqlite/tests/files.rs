@@ -177,13 +177,10 @@ fn a_file_field_is_a_plain_field_merged_by_clock_outside_keys_and_sets() {
     );
     for (strategy, reports) in [(Strategy::Max, false), (Strategy::Lww, true)] {
         let mut c = books();
-        c.fields.push(Field {
-            name: "cover".into(),
-            kind: Kind::File,
-            strategy,
-            reports_conflicts: reports,
-            fetch: Default::default(),
-        });
+        let mut cover = Field::new("cover", Kind::File);
+        cover.strategy = strategy;
+        cover.reports_conflicts = reports;
+        c.fields.push(cover);
         assert!(Registry::new(vec![c]).is_err(), "{strategy:?} {reports}");
     }
     let schema = Registry::new(vec![books().file("cover")])
