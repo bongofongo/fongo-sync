@@ -1,7 +1,8 @@
-//! Every pragma the kernel reads as a table, in this crate and in the client, is named in `main`
-//! and asked of `main`: a temporary object of a pragma's name takes the place of the bare name,
-//! and a pragma asked of no schema lists a temporary table of the name it is given.
-//! `pragma_table_list` takes no schema; its one reader keeps the rows of `main`.
+//! Every pragma read as a table in the sources of the workspace's crates is named in `main` and
+//! asked of `main`, as each runs on an application's database: a temporary object of a pragma's
+//! name takes the place of the bare name, and a pragma asked of no schema lists a temporary table
+//! of the name it is given. `pragma_table_list` takes no schema; its one reader keeps the rows of
+//! `main`.
 
 use std::path::{Path, PathBuf};
 
@@ -18,10 +19,22 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn every_pragma_read_as_a_table_is_named_in_main_and_asked_of_main() {
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest = std::fs::read_to_string(workspace.join("Cargo.toml")).unwrap();
+    let members = manifest
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("members = ["))
+        .expect("the workspace's members on one line");
     let mut files = Vec::new();
-    sources(&crate_dir.join("src"), &mut files);
-    sources(&crate_dir.join("../client/src"), &mut files);
+    let mut crates = 0;
+    for member in members.trim_end_matches(']').split(',') {
+        let member = member.trim().trim_matches('"');
+        if !member.is_empty() {
+            crates += 1;
+            sources(&workspace.join(member).join("src"), &mut files);
+        }
+    }
+    assert!(crates >= 7, "the scan read {crates} crates");
     let mut found = Vec::new();
     let mut seen = 0;
     for path in files {

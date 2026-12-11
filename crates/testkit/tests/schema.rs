@@ -225,7 +225,6 @@ async fn a_key_naming_no_parent_columns_is_declared_by_the_column_at_the_keys_pl
 
 /// Temporary objects named as the pragmas the check reads change nothing it reports.
 #[tokio::test]
-#[ignore = "reproduction: a pragma called by its bare name finds the temporary object, which is no function, and the check fails"]
 async fn temporary_objects_named_as_sqlite_s_pragmas_change_nothing_reported() {
     let registry = Registry::new(vec![books(), shelves()]).unwrap();
     for name in ["pragma_foreign_key_list", "pragma_table_info"] {
