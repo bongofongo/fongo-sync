@@ -266,6 +266,47 @@ fn an_alias_chain_longer_than_the_region_limit_is_undetermined_from_every_end() 
     );
 }
 
+/// Two groups of bits: an alias chain longer than the region limit, all on one thing, and two
+/// members on things of their own, the later name on the first. One batch deletes the chain's
+/// thing and the first member's: the second member takes the later name, though which groups the
+/// chain's members are in is undetermined.
+#[test]
+#[ignore = "reproduction: one group undetermined drops the moves of every group in the batch"]
+fn a_group_undetermined_takes_nothing_from_another_dying_in_the_same_batch() {
+    let schema = things();
+    let mut changes = vec![
+        change("things", wide(500), "name", Value::Int(500), 1),
+        change("things", wide(600), "name", Value::Int(600), 1),
+        change("things", wide(601), "name", Value::Int(601), 1),
+        change("bits", wide(100), "thing", Value::Ref(wide(600)), 1),
+        change("bits", wide(101), "thing", Value::Ref(wide(601)), 1),
+        change("bits", wide(101), ALIAS, Value::Ref(wide(100)), 2),
+        change("bits", wide(101), "name", Value::Int(1), 3),
+        change("bits", wide(100), "name", Value::Int(2), 4),
+    ];
+    for i in 0..50u32 {
+        changes.push(change("bits", wide(i), "thing", Value::Ref(wide(500)), 1));
+        if i > 0 {
+            changes.push(change("bits", wide(i), ALIAS, Value::Ref(wide(i - 1)), 2));
+        }
+    }
+    let before = store(&schema, &changes);
+    let batch = [
+        change("things", wide(500), DELETED, Value::Int(1), 5),
+        change("things", wide(600), DELETED, Value::Int(1), 5),
+    ];
+    let tight = Evaluator::new(&schema).unwrap().with_limits(Limits {
+        region: 20,
+        key_combinations: 1,
+        ..Limits::default()
+    });
+    assert_eq!(tight.target(&before, "bits", wide(0)), Err(Undetermined));
+    assert_eq!(
+        tight.rehomed(&before, &batch).unwrap_or_default().moved,
+        [change("bits", wide(101), "name", Value::Int(2), 4)]
+    );
+}
+
 #[test]
 fn a_natural_entity_with_too_many_candidate_keys_is_undetermined_and_so_is_what_it_owns() {
     let schema = Schema::new(vec![
