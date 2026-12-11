@@ -168,6 +168,31 @@ pub struct Outbox {
     /// that only looks like a reference names in a field not recorded as plain. Each id claimed
     /// counts toward the server's limit on ids per request.
     pub files: Vec<fongo_sync_protocol::FileRef>,
+    /// For each count of changes from the front, from 0 through all of `changes`, whether a cut
+    /// there ends a write to a set of fields that change together midway.
+    splits: Vec<bool>,
+    /// How many changes after `changes` the write such a cut at their end ends midway goes on
+    /// for.
+    finishing: usize,
+}
+
+impl Outbox {
+    /// The most changes from the front, at most `n`, that end no write to a set of fields that
+    /// change together midway, as [`Replica::continues`] tells: 0 when the first such write is
+    /// longer than `n`. An envelope of so many carries each set write it carries whole.
+    pub fn whole(&self, n: usize) -> usize {
+        let n = n.min(self.changes.len());
+        (1..=n)
+            .rev()
+            .find(|&at| !self.splits.get(at).copied().unwrap_or(false))
+            .unwrap_or(0)
+    }
+
+    /// How many changes after `changes` a set write they end inside goes on for: 0 when they end
+    /// none. An outbox read with that many more ends with the write whole.
+    pub fn finishing(&self) -> usize {
+        self.finishing
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -188,8 +213,13 @@ pub struct Applied {
     /// Fields flagged to report conflicts that were edited here and elsewhere concurrently. Every
     /// collect remembers the base of each local edit to such a field, and every apply compares
     /// the changes it receives with every base remembered until [`Replica::release_bases`]
-    /// forgets it, whether or not the edit has been sent.
+    /// forgets it, whether or not the edit has been sent. A field of a set that changes together
+    /// is reported here only where its set is not reported in `set_conflicts`.
     pub conflicts: Vec<Conflict>,
+    /// Sets of fields that change together, one of which reports conflicts, written here and
+    /// elsewhere concurrently: each reported once, with every field of the set, where a field of
+    /// it would be reported in `conflicts`; see [`SetConflict`].
+    pub set_conflicts: Vec<SetConflict>,
     /// The entities counted in `waiting`, by collection and id.
     pub held: Vec<Held>,
     /// Nodes this apply found evidence that two databases write as, by node. Nothing is held
@@ -292,7 +322,9 @@ pub enum HeldReason {
 
 /// A local edit not yet sent and a remote edit to the same field, neither made after seeing the
 /// other. The field's strategy has already chosen between them; the application may combine the
-/// two, for instance by a three-way merge of text, and write the result as a new edit.
+/// two, for instance by a three-way merge of text, and write the result as a new edit. A field of
+/// a set that changes together is reported with the rest of its set, once, as a
+/// [`SetConflict`], where the apply holds the remote write to the set whole.
 ///
 /// The remote edit is the latest by clock of those made elsewhere that an apply brings, later
 /// than the value the local edit replaced and than any reported before for that edit, whatever
@@ -318,6 +350,46 @@ pub struct Conflict {
     pub remote: Value,
     /// Whether the field now holds the remote edit rather than the local one.
     pub remote_won: bool,
+}
+
+/// A local write to a set of fields that change together ([`Collection::together`]) and a
+/// remote write to the same set, neither made after seeing the other: the [`Conflict`]s its
+/// fields would report, reported once for the set, with every field of it. The newer write has
+/// already won the set as a whole; the application may combine the two and write the result as
+/// a new edit.
+///
+/// It is reported where a field of the set that reports conflicts would report one, and the
+/// apply holds the remote write to the set whole, every field of it at one clock: what the
+/// latest of the remote changes so paired with the set's fields wrote. Its fields are then not
+/// reported in [`Applied::conflicts`]. They are reported there each on its own, as for a field
+/// of no set, where the apply holds only part of that write, as where a replica of an earlier
+/// version cut the write between two envelopes and they came to two applies, or a replica whose
+/// registry draws the set narrower wrote it, or where the local write was collected by an
+/// earlier version, which remembered nothing for a field of a set that reports no conflicts.
+/// What [`Conflict`] says of a remote value equal to the base holds here too.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SetConflict {
+    pub collection: String,
+    pub gid: Gid,
+    /// The key of the entity's local row, when it has one.
+    pub key: Option<String>,
+    /// Every field of the set, in the order the registry declares them, those that report no
+    /// conflicts with the rest.
+    pub fields: Vec<SetField>,
+    /// Whether the set now holds the remote write rather than the local one.
+    pub remote_won: bool,
+}
+
+/// One field of a [`SetConflict`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SetField {
+    pub field: String,
+    /// The value both writes were made against, unless the field had none.
+    pub base: Option<Value>,
+    pub local: Value,
+    pub remote: Value,
 }
 
 /// Which replica made an entity, as [`Replica::made`] answers.
@@ -410,6 +482,50 @@ fn storable(change: &Change, limit: usize) -> bool {
         _ => 0,
     };
     long.max(change.field.len()).max(change.collection.len()) < limit
+}
+
+/// The local edit remembered for a field: what it replaced, if anything, its value and its
+/// clock.
+fn base_of(
+    db: &Db,
+    collection: &str,
+    gid: Gid,
+    field: &str,
+) -> Result<Option<(Option<Value>, Value, Hlc)>> {
+    let rows = db.query(
+        "SELECT base, base_is_ref, local, local_is_ref, local_clock, base_clock
+         FROM fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+        &[
+            Value::Text(collection.to_string()),
+            Value::Ref(gid),
+            Value::Text(field.to_string()),
+        ],
+    )?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    let base = match &r[5] {
+        Value::Null => None,
+        _ => Some(loaded(&r[0], &r[1])?),
+    };
+    Ok(Some((base, loaded(&r[2], &r[3])?, as_clock(&r[4])?)))
+}
+
+/// A change as the outbox stores it: collection, gid, field, value, whether it is a reference,
+/// and clock.
+fn outboxed(r: &[Value]) -> Result<Change> {
+    Ok(Change {
+        collection: as_text(&r[0])?.to_string(),
+        gid: as_gid(&r[1])?,
+        field: as_text(&r[2])?.to_string(),
+        value: loaded(&r[3], &r[4])?,
+        clock: as_clock(&r[5])?,
+    })
+}
+
+/// Whether two changes are of one entity at one clock: of one write, where they write a set.
+fn one_write(a: &Change, b: &Change) -> bool {
+    a.clock == b.clock && a.gid == b.gid && a.collection == b.collection
 }
 
 pub(crate) fn same(a: &Value, b: &Value) -> bool {
@@ -1371,6 +1487,75 @@ impl Replica {
 
     pub fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    /// Whether the changes `before` end inside one write to a set of fields that change
+    /// together ([`Collection::together`]) that `after` goes on with: the last of `before` and
+    /// the first of `after` are of one entity at one clock, and each side of the cut, among its
+    /// changes to that entity at that clock, writes a field of one set. A write to a set records
+    /// every field of it at one clock, and no stamped field is in a set, so such a write is one
+    /// entity's changes at one clock. For a collection this registry lacks, whose sets this
+    /// replica cannot tell, any two changes of one entity at one clock are taken for one write.
+    ///
+    /// `fongo-sync-client` seals no envelope that ends where this answers yes, unless one write
+    /// alone is longer than the server accepts, and holds what it receives together a while
+    /// longer where it does.
+    pub fn continues(&self, before: &[Change], after: &[Change]) -> bool {
+        let (Some(last), Some(first)) = (before.last(), after.first()) else {
+            return false;
+        };
+        if !one_write(last, first) {
+            return false;
+        }
+        let Some(c) = self
+            .registry
+            .index(&last.collection)
+            .map(|i| self.collection(i))
+        else {
+            return true;
+        };
+        let behind: BTreeSet<usize> = before
+            .iter()
+            .rev()
+            .take_while(|ch| one_write(ch, last))
+            .filter_map(|ch| c.together_of(&ch.field))
+            .collect();
+        !behind.is_empty()
+            && after
+                .iter()
+                .take_while(|ch| one_write(ch, first))
+                .filter_map(|ch| c.together_of(&ch.field))
+                .any(|s| behind.contains(&s))
+    }
+
+    /// Whether `changes` end inside a write to a set of fields that change together as this
+    /// registry draws it: their last changes of one entity at one clock write some field of a
+    /// set but not every field of it. False for a collection this registry lacks.
+    pub fn ends_inside_set(&self, changes: &[Change]) -> bool {
+        let Some(last) = changes.last() else {
+            return false;
+        };
+        let Some(c) = self
+            .registry
+            .index(&last.collection)
+            .map(|i| self.collection(i))
+        else {
+            return false;
+        };
+        let run: Vec<&Change> = changes
+            .iter()
+            .rev()
+            .take_while(|ch| one_write(ch, last))
+            .collect();
+        let sets: BTreeSet<usize> = run
+            .iter()
+            .filter_map(|ch| c.together_of(&ch.field))
+            .collect();
+        sets.into_iter().any(|s| {
+            c.together[s]
+                .iter()
+                .any(|f| !run.iter().any(|ch| ch.field == *f))
+        })
     }
 
     pub(crate) fn evaluator(&self) -> Evaluator<'_> {
@@ -3071,6 +3256,9 @@ impl Replica {
         .await
     }
 
+    /// The first `limit` changes in the outbox, oldest first. [`Outbox::whole`] tells where they
+    /// can be cut without ending a write to a set of fields that change together midway, and
+    /// [`Outbox::finishing`] how many more end such a write the last of them is inside.
     pub async fn outbox(&self, conn: &mut SqliteConnection, limit: u32) -> Result<Outbox> {
         with_db(conn, |db| {
             db.reading(|db| {
@@ -3084,19 +3272,64 @@ impl Replica {
                 let plain = recorded_plain(db)?;
                 for r in rows {
                     outbox.through = as_int(&r[0])?;
-                    outbox.changes.push(Change {
-                        collection: as_text(&r[1])?.to_string(),
-                        gid: as_gid(&r[2])?,
-                        field: as_text(&r[3])?.to_string(),
-                        value: loaded(&r[4], &r[5])?,
-                        clock: as_clock(&r[6])?,
-                    });
+                    outbox.changes.push(outboxed(&r[1..])?);
                 }
                 outbox.files = files_set(&plain, &outbox.changes);
+                let changes = &outbox.changes;
+                outbox.splits = (0..changes.len())
+                    .map(|at| self.continues(&changes[..at], &changes[at..]))
+                    .collect();
+                outbox.finishing = self.finishing(db, changes, outbox.through)?;
+                outbox.splits.push(outbox.finishing > 0);
                 Ok(outbox)
             })
         })
         .await
+    }
+
+    /// How many changes the outbox holds after `changes`, which end at its sequence `through`,
+    /// that the set write they end inside goes on for.
+    fn finishing(&self, db: &Db, changes: &[Change], through: i64) -> Result<usize> {
+        const READ: usize = 64;
+        let Some(last) = changes.last() else {
+            return Ok(0);
+        };
+        let mut run: Vec<Change> = changes
+            .iter()
+            .rev()
+            .take_while(|ch| one_write(ch, last))
+            .cloned()
+            .collect();
+        run.reverse();
+        let known = self
+            .registry
+            .index(&last.collection)
+            .map(|i| self.collection(i));
+        if known.is_some_and(|c| !run.iter().any(|ch| c.together_of(&ch.field).is_some())) {
+            return Ok(0);
+        }
+        let end = run.len();
+        let (mut cut, mut after) = (end, through);
+        loop {
+            let rows = db.query(
+                "SELECT seq, collection, gid, field, value, is_ref, clock
+                 FROM fongo_outbox WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+                &[Value::Int(after), Value::Int(READ as i64)],
+            )?;
+            for r in &rows {
+                after = as_int(&r[0])?;
+                run.push(outboxed(&r[1..])?);
+            }
+            while cut < run.len() {
+                if !self.continues(&run[..cut], &run[cut..]) {
+                    return Ok(cut - end);
+                }
+                cut += 1;
+            }
+            if rows.len() < READ {
+                return Ok(cut - end);
+            }
+        }
     }
 
     /// Puts in the outbox again every change this replica keeps: the winning entry of every
@@ -3209,7 +3442,7 @@ impl Replica {
         let mut cx = Ctx::begin(db)?;
         self.watch_files(&mut cx)?;
         self.step(&mut cx, changes, BTreeSet::new(), None)?;
-        let conflicts = self.conflicts(&mut cx, changes)?;
+        let (conflicts, set_conflicts) = self.conflicts(&mut cx, changes)?;
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         let held = self.held(db)?;
@@ -3229,6 +3462,7 @@ impl Replica {
             unsendable: cx.unsendable(),
             touched: self.touched_rows(cx.touched),
             conflicts,
+            set_conflicts,
             held,
             shared,
             files,
@@ -3508,8 +3742,8 @@ impl Replica {
             .collect()
     }
 
-    /// Remembers what this collect's edits to fields that report conflicts replaced, until
-    /// released. A later edit before then keeps the first base, since the other side has seen
+    /// Remembers what this collect's edits to fields that report conflicts, and to the other
+    /// fields of their sets, replaced, until released. A later edit before then keeps the first base, since the other side has seen
     /// neither.
     pub(crate) fn remember_bases(&self, cx: &mut Ctx) -> Result<()> {
         if cx.bases.is_empty() {
@@ -3556,8 +3790,15 @@ impl Replica {
     }
 
     /// Pairs each remembered local edit with the latest incoming change to the same field of the
-    /// same group that is later than the value the edit replaced, and was made elsewhere.
-    fn conflicts(&self, cx: &mut Ctx, changes: &[Change]) -> Result<Vec<Conflict>> {
+    /// same group that is later than the value the edit replaced, and was made elsewhere. Where
+    /// the fields so paired are of one set that changes together, and the latest of their
+    /// changes is of a write to the set that this apply holds whole, with an edit remembered for
+    /// every field of the set, the set is reported once, with every field of that write.
+    fn conflicts(
+        &self,
+        cx: &mut Ctx,
+        changes: &[Change],
+    ) -> Result<(Vec<Conflict>, Vec<SetConflict>)> {
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
@@ -3616,33 +3857,89 @@ impl Replica {
                 }
             }
         }
-        let mut conflicts = Vec::new();
-        for ((collection, member, field), remote) in latest {
-            let at = [
-                Value::Text(collection.clone()),
-                Value::Ref(member),
-                Value::Text(field.clone()),
-            ];
-            db.exec(
-                "UPDATE fongo_bases SET reported = ?4 WHERE collection = ?1 AND gid = ?2 AND field = ?3",
-                &[at[0].clone(), at[1].clone(), at[2].clone(), Value::Text(remote.clock.encode())],
-            )?;
-            let rows = db.query(
-                "SELECT base, base_is_ref, local, local_is_ref, local_clock, base_clock
-                 FROM fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
-                &at,
-            )?;
-            let Some(r) = rows.first() else {
+        let mut sets: BTreeMap<(String, Gid, usize), &Change> = BTreeMap::new();
+        for ((collection, member, field), remote) in &latest {
+            let Some(c) = self.registry.index(collection).map(|i| self.collection(i)) else {
                 continue;
             };
-            let canonical = session
-                .target(&collection, remote.gid)
-                .map_or(remote.gid, |t| t.canonical);
-            let key = rows_of(db, &collection, canonical)?
-                .into_iter()
-                .find(|(_, doomed)| !doomed)
-                .map(|(k, _)| k);
-            let local = loaded(&r[2], &r[3])?;
+            if let Some(s) = c.together_of(field) {
+                let set = (collection.clone(), *member, s);
+                if sets.get(&set).is_none_or(|held| held.clock < remote.clock) {
+                    sets.insert(set, *remote);
+                }
+            }
+        }
+        let mut set_conflicts = Vec::new();
+        for ((collection, member, s), write) in sets {
+            let Some(c) = self.registry.index(&collection).map(|i| self.collection(i)) else {
+                continue;
+            };
+            let fields = &c.together[s];
+            let mut whole = Vec::new();
+            for field in fields {
+                let remote = changes.iter().find(|ch| {
+                    one_write(ch, write) && ch.field == *field && ch.clock.node != cx.node
+                });
+                let edit = base_of(db, &collection, member, field)?;
+                if let (Some(remote), Some(edit)) = (remote, edit) {
+                    whole.push((field, remote, edit));
+                }
+            }
+            if whole.len() < fields.len() {
+                continue;
+            }
+            for field in fields {
+                latest.remove(&(collection.clone(), member, field.clone()));
+                db.exec(
+                    "UPDATE fongo_bases SET reported = ?4
+                     WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                    &[
+                        Value::Text(collection.clone()),
+                        Value::Ref(member),
+                        Value::Text(field.clone()),
+                        Value::Text(write.clock.encode()),
+                    ],
+                )?;
+            }
+            let (canonical, key) = self.reported_as(db, &mut session, &collection, write.gid)?;
+            let (_, first, (_, local, local_clock)) = &whole[0];
+            let remote_won = wins(
+                Strategy::Lww,
+                Some((local, local_clock)),
+                &first.value,
+                &first.clock,
+            );
+            set_conflicts.push(SetConflict {
+                collection,
+                gid: canonical,
+                key,
+                fields: whole
+                    .into_iter()
+                    .map(|(field, remote, (base, local, _))| SetField {
+                        field: field.clone(),
+                        base,
+                        local,
+                        remote: remote.value.clone(),
+                    })
+                    .collect(),
+                remote_won,
+            });
+        }
+        let mut conflicts = Vec::new();
+        for ((collection, member, field), remote) in latest {
+            db.exec(
+                "UPDATE fongo_bases SET reported = ?4 WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                &[
+                    Value::Text(collection.clone()),
+                    Value::Ref(member),
+                    Value::Text(field.clone()),
+                    Value::Text(remote.clock.encode()),
+                ],
+            )?;
+            let Some((base, local, local_clock)) = base_of(db, &collection, member, &field)? else {
+                continue;
+            };
+            let (canonical, key) = self.reported_as(db, &mut session, &collection, remote.gid)?;
             let strategy = self
                 .schema
                 .collection(&collection)
@@ -3652,13 +3949,10 @@ impl Replica {
                 collection,
                 gid: canonical,
                 key,
-                base: match &r[5] {
-                    Value::Null => None,
-                    _ => Some(loaded(&r[0], &r[1])?),
-                },
+                base,
                 remote_won: wins(
                     strategy,
-                    Some((&local, &as_clock(&r[4])?)),
+                    Some((&local, &local_clock)),
                     &remote.value,
                     &remote.clock,
                 ),
@@ -3668,7 +3962,24 @@ impl Replica {
             });
         }
         db.check()?;
-        Ok(conflicts)
+        Ok((conflicts, set_conflicts))
+    }
+
+    /// The id and the key of the row a conflict on `gid` is reported under: its group's
+    /// canonical id, and the row holding the group, if one does.
+    fn reported_as<S: fongo_sync_core::source::Source>(
+        &self,
+        db: &Db,
+        session: &mut fongo_sync_core::eval::Session<'_, S>,
+        collection: &str,
+        gid: Gid,
+    ) -> Result<(Gid, Option<String>)> {
+        let canonical = session.target(collection, gid).map_or(gid, |t| t.canonical);
+        let key = rows_of(db, collection, canonical)?
+            .into_iter()
+            .find(|(_, doomed)| !doomed)
+            .map(|(k, _)| k);
+        Ok((canonical, key))
     }
 
     /// Forgets the bases of local edits sent through outbox sequence `through`. An application

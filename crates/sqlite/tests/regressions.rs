@@ -3145,6 +3145,14 @@ async fn a_completion_is_reported_with_the_base_and_the_edit_kept() {
     peers[0].push(&mut hub).await;
     let applied = peers[1].pull(&hub).await;
     assert_eq!(told(&applied), [conflict("n0", "mine", "n0", false)]);
+    // The set is reported once, with `status` beside `note`.
+    assert!(applied.conflicts.is_empty(), "{:?}", applied.conflicts);
+    let fields: Vec<&str> = applied.set_conflicts[0]
+        .fields
+        .iter()
+        .map(|f| f.field.as_str())
+        .collect();
+    assert_eq!(fields, ["status", "note"]);
     assert_eq!(peers[1].lines("SELECT note FROM books").await, ["mine"]);
     later();
     peers[0].run("UPDATE books SET note = 'theirs'").await;
@@ -3163,7 +3171,8 @@ fn conflict(base: &str, local: &str, remote: &str, won: bool) -> (String, String
     (base.into(), local.into(), remote.into(), won)
 }
 
-/// Base, local and remote text of each conflict reported, and whether the remote edit won.
+/// Base, local and remote text of each conflict reported, and of `note` where it is reported with
+/// the rest of its set, and whether the remote edit won.
 fn told(applied: &fongo_sync_sqlite::Applied) -> Vec<(String, String, String, bool)> {
     fn text(v: &Value) -> String {
         match v {
@@ -3171,15 +3180,24 @@ fn told(applied: &fongo_sync_sqlite::Applied) -> Vec<(String, String, String, bo
             _ => panic!("{v:?}"),
         }
     }
-    applied
+    let alone = applied
         .conflicts
         .iter()
-        .map(|c| {
+        .map(|c| (&c.field, &c.base, &c.local, &c.remote, c.remote_won));
+    let in_sets = applied.set_conflicts.iter().flat_map(|s| {
+        s.fields
+            .iter()
+            .filter(|f| f.field == "note")
+            .map(|f| (&f.field, &f.base, &f.local, &f.remote, s.remote_won))
+    });
+    alone
+        .chain(in_sets)
+        .map(|(_, base, local, remote, won)| {
             (
-                c.base.as_ref().map_or("-".into(), text),
-                text(&c.local),
-                text(&c.remote),
-                c.remote_won,
+                base.as_ref().map_or("-".into(), text),
+                text(local),
+                text(remote),
+                won,
             )
         })
         .collect()

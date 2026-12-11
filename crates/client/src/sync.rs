@@ -12,7 +12,9 @@ use fongo_sync_protocol::{
     encode_batch, open, random_nonce, seal,
 };
 use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Value};
-use fongo_sync_sqlite::{Applied, COLLECT_ROWS, Collected, Conflict, Replica, Touched};
+use fongo_sync_sqlite::{
+    Applied, COLLECT_ROWS, Collected, Conflict, Outbox, Replica, SetConflict, SetField, Touched,
+};
 use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 
 use crate::begin::writing;
@@ -60,8 +62,12 @@ const SMALLEST_BATCH: usize = 3 + 1 + 16 + 1 + 1 + 8 + 4 + 16;
 pub struct Pace {
     /// Most changes one apply transaction is given. Received envelopes are held until the next
     /// would take the count past this, and what is held is then applied and the cursor stored past
-    /// it; an envelope is never split, so one holding more than this is applied alone. 0 counts as
-    /// 1, one envelope per apply. Default 4,000. An apply takes longer the larger the library: on
+    /// it; an envelope is never split, so one holding more than this is applied alone. Where what
+    /// is held ends inside a write to a set of fields that change together that the next envelope
+    /// goes on with, as a sender of an earlier version cuts one, or any sender one longer than
+    /// the server accepts, the next is held too while fewer than twice this many changes are
+    /// held, so that the write is applied, and its conflict reported, whole. 0 counts as 1, one
+    /// envelope per apply. Default 4,000. An apply takes longer the larger the library: on
     /// a fast laptop, the kernel's work for 4,000 changes took about 50 ms in a new library and
     /// about 180 ms in one of 200,000 changes, before an application's own [`Apply::apply`] work
     /// and on slower devices more.
@@ -80,7 +86,9 @@ pub struct Pace {
     /// start from `..Pace::default()`.
     pub collect: usize,
     /// Most changes this device seals into one envelope, so a receiver's single apply of it stays
-    /// short; the server's maximum envelope size can make envelopes smaller still. 0 counts as 1.
+    /// short; the server's maximum envelope size can make envelopes smaller still. No envelope
+    /// ends a write to a set of fields that change together midway: one this count would cut is
+    /// carried whole, past it, and one the size would cut goes to the next envelope. 0 counts as 1.
     /// Default 1,000. It also bounds how long a sync holds the write lock to read and seal an
     /// envelope and record it as being sent: on the order of a millisecond for 50 changes and
     /// several milliseconds for 1,000.
@@ -272,7 +280,9 @@ pub struct SyncReport {
     pub sent: usize,
     /// What applying them did, merged over every apply in the sync with [`merge_applied`]:
     /// changes accepted, rows touched, conflicts, one for each local edit with the latest remote
-    /// change it met, and entities still waiting. A conflict's `gid` and `key` are as the sync
+    /// change it met, a set conflict for each such edit to a set of fields that change together
+    /// whose remote write an apply held whole, and entities still waiting. A conflict's, or a
+    /// set conflict's, `gid` and `key` are as the sync
     /// leaves them, looked up once it is done: `gid` is the id of the entity's group, and `key`
     /// that of the row holding the entity or any entity merged with it, `None` if no row does. A
     /// later apply of the same sync may have merged the entity into a group, removed its row, or
@@ -354,7 +364,10 @@ pub struct SyncReport {
 /// forgetting them fail, or another sync on this database return them at the same time, they are
 /// reported twice. [`sync_with`] keeps them the same way only when its [`Apply`] says so with
 /// [`Apply::keeps_conflicts`]; otherwise it keeps none of its own, as its [`Apply`] is given each
-/// apply's conflicts in that apply's transaction, but reports and forgets those kept before.
+/// apply's conflicts in that apply's transaction, but reports and forgets those kept before. A
+/// set conflict is kept as the conflicts of its fields that report conflicts, each on its own:
+/// the sync that keeps it reports it whole, and a later sync, after this one failed, reports
+/// those conflicts, from one apply, without the set's fields that report none.
 ///
 /// Conflicts are reported on one side only. Of two concurrent edits, only the device whose
 /// envelope lands later in the log is told; the device whose envelope landed first has released
@@ -917,6 +930,7 @@ async fn run<T: Transport, A: Apply>(
         held,
         conflicts: Vec::new(),
         keeps_conflicts,
+        of_sets: HashSet::new(),
         now: started,
     };
     // Every collect on this database, this sync's and the application's, holds back whole a row
@@ -990,6 +1004,7 @@ async fn run<T: Transport, A: Apply>(
 
     if settles && report.blocked.is_none() && report.newer.is_none() && !report.more {
         let (mut tx, began) = steps.begin(conn).await?;
+        let mut of_sets = Vec::new();
         let settled = async {
             begin_watch(&mut tx).await?;
             let settled = steps.apply.caught_up(&mut tx, replica).await?;
@@ -997,7 +1012,9 @@ async fn run<T: Transport, A: Apply>(
             if let Some(settled) = &settled {
                 files::take(&mut tx, library, &settled.files, started).await?;
                 if steps.keeps_conflicts {
-                    conflicts::keep(&mut tx, library, &settled.conflicts).await?;
+                    let (found, sets) = (&settled.conflicts, &settled.set_conflicts);
+                    let registry = replica.registry();
+                    of_sets = conflicts::keep(&mut tx, library, found, sets, registry).await?;
                 }
             }
             Ok(settled)
@@ -1009,6 +1026,7 @@ async fn run<T: Transport, A: Apply>(
         };
         tx.commit().await?;
         steps.committed(began);
+        steps.of_sets.extend(of_sets);
         if let Some(settled) = settled {
             if !steps.keeps_conflicts {
                 steps.conflicts.push(settled.conflicts.clone());
@@ -1147,7 +1165,7 @@ async fn run<T: Transport, A: Apply>(
     }
     // Those an earlier sync kept and did not return come first; then, where this sync keeps none,
     // its own.
-    let (kept, through) = conflicts::pending(conn, library).await?;
+    let (kept, through) = conflicts::pending(conn, library, &steps.of_sets).await?;
     let mut conflicts = Vec::new();
     for mut applied in kept.into_iter().chain(std::mem::take(&mut steps.conflicts)) {
         for conflict in &mut applied {
@@ -1161,7 +1179,19 @@ async fn run<T: Transport, A: Apply>(
         }
         merge_conflicts(&mut conflicts, applied);
     }
+    let mut set_conflicts = std::mem::take(&mut report.applied.set_conflicts);
+    for conflict in &mut set_conflicts {
+        if let Ok((gid, key)) = replica
+            .group_of(conn, &conflict.collection, conflict.gid)
+            .await
+        {
+            conflict.gid = gid;
+            conflict.key = key;
+        }
+    }
+    drop_reported_in_sets(&mut conflicts, &set_conflicts);
     report.applied.conflicts = conflicts;
+    report.applied.set_conflicts = set_conflicts;
     if let Some(through) = through {
         // Should this fail, the conflicts stay kept, and the next sync reports them again.
         let (mut tx, began) = match steps.begin(conn).await {
@@ -1244,7 +1274,12 @@ impl Sealing<'_> {
         if state::sending(conn, self.library).await? {
             return Ok(Claim::Elsewhere);
         }
-        let full = self.replica.outbox(conn, self.seal_at_most).await?;
+        let mut full = self.replica.outbox(conn, self.seal_at_most).await?;
+        if full.finishing() > 0 {
+            let more = u32::try_from(full.finishing()).unwrap_or(u32::MAX);
+            let limit = self.seal_at_most.saturating_add(more);
+            full = self.replica.outbox(conn, limit).await?;
+        }
         let Some(first) = full.changes.first() else {
             return Ok(Claim::Empty);
         };
@@ -1254,44 +1289,42 @@ impl Sealing<'_> {
             let cut = files::claim_cut(self.credentials, &full.changes, &full.files, max_ids);
             n = n.min(cut);
         }
-        let (outbox, envelope) = loop {
-            if n == 0 {
-                let max = max.unwrap_or(u64::MAX);
-                let internal = first.field == DELETED || first.field == ALIAS;
-                if internal || max < envelope_len(SMALLEST_BATCH) as u64 {
-                    return Err(Error::MaxBatchTooSmall { max });
-                }
-                let key = self
-                    .replica
-                    .key_for_gid(conn, &first.collection, first.gid)
-                    .await?;
-                return Err(Error::ChangeTooLarge {
-                    collection: first.collection.clone(),
-                    field: first.field.clone(),
-                    gid: first.gid,
-                    key,
-                    bytes: envelope_len(encode_batch(std::slice::from_ref(first)).len()),
-                    max,
-                });
+        let n = shrink(&full, n, |n| {
+            let batch = encode_batch(&full.changes[..n]).len();
+            max.is_none_or(|max| envelope_len(batch) as u64 <= max)
+        });
+        if n == 0 {
+            let max = max.unwrap_or(u64::MAX);
+            let internal = first.field == DELETED || first.field == ALIAS;
+            if internal || max < envelope_len(SMALLEST_BATCH) as u64 {
+                return Err(Error::MaxBatchTooSmall { max });
             }
-            let outbox = if n < full.changes.len() {
-                self.replica.outbox(conn, n as u32).await?
-            } else {
-                full.clone()
-            };
-            let nonce = random_nonce().map_err(|_| Error::Randomness)?;
-            let envelope = seal(
-                &outbox.changes,
-                self.credentials.library(),
-                self.credentials.epoch(),
-                self.credentials.device(),
-                nonce,
-            );
-            if max.is_none_or(|max| envelope.len() as u64 <= max) {
-                break (outbox, envelope);
-            }
-            n -= 1;
+            let key = self
+                .replica
+                .key_for_gid(conn, &first.collection, first.gid)
+                .await?;
+            return Err(Error::ChangeTooLarge {
+                collection: first.collection.clone(),
+                field: first.field.clone(),
+                gid: first.gid,
+                key,
+                bytes: envelope_len(encode_batch(std::slice::from_ref(first)).len()),
+                max,
+            });
+        }
+        let outbox = if n < full.changes.len() {
+            self.replica.outbox(conn, n as u32).await?
+        } else {
+            full.clone()
         };
+        let nonce = random_nonce().map_err(|_| Error::Randomness)?;
+        let envelope = seal(
+            &outbox.changes,
+            self.credentials.library(),
+            self.credentials.epoch(),
+            self.credentials.device(),
+            nonce,
+        );
         let claims = files::ids_of(self.credentials, &outbox.files);
         if !self.blobs {
             files::add_unclaimed(conn, self.library, &claims).await?;
@@ -1336,6 +1369,9 @@ pub(crate) struct Steps<'a, A> {
     /// Each apply's conflicts are kept in its transaction until a sync returns them: [`sync`]
     /// keeps them, and [`sync_with`] does when [`Apply::keeps_conflicts`] says so.
     keeps_conflicts: bool,
+    /// The ids of the kept conflicts that stand for fields of this sync's own set conflicts,
+    /// which it reports whole, from memory, rather than as they were kept.
+    of_sets: HashSet<i64>,
     /// The unix time in seconds when the sync began.
     now: u64,
 }
@@ -1594,6 +1630,7 @@ impl Pull {
             }
             Err(error) => return Err(abandon(tx, error).await),
         }
+        let mut of_sets = Vec::new();
         let written = async {
             let applied = if collect || !self.held.is_empty() {
                 begin_watch(&mut tx).await?;
@@ -1609,7 +1646,9 @@ impl Pull {
             if let Some(applied) = &applied {
                 files::take(&mut tx, library, &applied.files, steps.now).await?;
                 if steps.keeps_conflicts {
-                    conflicts::keep(&mut tx, library, &applied.conflicts).await?;
+                    let (found, sets) = (&applied.conflicts, &applied.set_conflicts);
+                    let registry = replica.registry();
+                    of_sets = conflicts::keep(&mut tx, library, found, sets, registry).await?;
                 }
             }
             state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
@@ -1638,6 +1677,7 @@ impl Pull {
         };
         tx.commit().await?;
         steps.committed(began);
+        steps.of_sets.extend(of_sets);
         self.landed = None;
         self.moved.clear();
         if self.skipped.is_some_and(|seq| seq <= self.read) {
@@ -1763,6 +1803,8 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             if let Opened::Changes(_, changes) = &opened
                 && !pull.held.is_empty()
                 && pull.held.len() + changes.len() > steps.pace.apply
+                && !(pull.held.len() < held_at_most(steps.pace)
+                    && steps.replica.continues(&pull.held, changes))
             {
                 pull.commit(conn, steps, library, report, false).await?;
             }
@@ -1853,7 +1895,11 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             }
             return Ok(());
         }
-        if pull.held.is_empty() || pull.held.len() >= steps.pace.apply {
+        if pull.held.is_empty()
+            || (pull.held.len() >= steps.pace.apply
+                && !(pull.held.len() < held_at_most(steps.pace)
+                    && steps.replica.ends_inside_set(&pull.held)))
+        {
             pull.commit(conn, steps, library, report, false).await?;
         }
     }
@@ -2328,6 +2374,31 @@ async fn confirm<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     }
 }
 
+/// Most changes held to be applied together while what is held ends inside a write to a set of
+/// fields that change together that the next envelope goes on with: a sender of an earlier
+/// version, or one whose set write alone is longer than the server accepts, cuts it between
+/// envelopes.
+fn held_at_most(pace: Pace) -> usize {
+    pace.apply.max(1).saturating_mul(2)
+}
+
+/// The most changes from the front of `full`, at most `n`, that `fits` takes, where no write to a
+/// set of fields that change together is ended midway, unless the first such write alone is
+/// longer than `fits` takes: that one is cut. Collecting holds back a set write too long, so only
+/// one collected before the server's limit fell, recorded again by an install, or resent can be
+/// cut. 0 when not even the first change fits.
+fn shrink(full: &Outbox, n: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    let whole = |n: usize| match full.whole(n) {
+        0 => n,
+        whole => whole,
+    };
+    let mut n = whole(n);
+    while n > 0 && !fits(n) {
+        n = whole(n - 1);
+    }
+    n
+}
+
 /// How many of `changes`, from the front, seal into an envelope of at most `max` bytes.
 fn fitting(changes: &[Change], max: Option<u64>) -> usize {
     let Some(max) = max else {
@@ -2369,6 +2440,11 @@ fn varint_len(mut n: usize) -> usize {
 ///   and one apply of everything would have reported only that. Each conflict in `from` replaces
 ///   at most one earlier one. A different local edit of the same field, such as one written
 ///   between two applies, is a different conflict, and both are kept.
+/// - `set_conflicts` are appended likewise, after dropping each earlier one that `from` reports
+///   again: the same local write to the set, the same base and local value of every field. A
+///   field of a set conflict in `from` also replaces at most one earlier conflict of `conflicts`
+///   on the same local edit, as a failed sync leaves the fields of its set conflicts that report
+///   conflicts kept each on its own; a conflict in `from` replaces no earlier set conflict.
 /// - `waiting`, `held`, `too_large` and `unsendable` are taken from `from`: each apply reports
 ///   every entity still held, and every row its collect held back whole, so the later report
 ///   replaces the earlier.
@@ -2385,6 +2461,9 @@ pub fn merge_applied(into: &mut Applied, from: Applied) {
     into.held = from.held;
     into.too_large = from.too_large;
     into.unsendable = from.unsendable;
+    merge_set_conflicts(&mut into.set_conflicts, &from.set_conflicts);
+    drop_reported_in_sets(&mut into.conflicts, &from.set_conflicts);
+    into.set_conflicts.extend(from.set_conflicts);
     merge_conflicts(&mut into.conflicts, from.conflicts);
     for shared in from.shared {
         match into.shared.iter_mut().find(|s| s.node == shared.node) {
@@ -2413,6 +2492,56 @@ pub fn merge_applied(into: &mut Applied, from: Applied) {
 }
 
 /// Appends `from` to `into` as [`merge_applied`] merges conflicts.
+/// Drops each set conflict of `into` that `from` reports again: the same local write to the
+/// set, that is the same collection, entity, and base and local value of every field.
+fn merge_set_conflicts(into: &mut Vec<SetConflict>, from: &[SetConflict]) {
+    let mut again: Vec<&SetConflict> = from.iter().collect();
+    into.retain(|c| {
+        let same = |s: &&SetConflict| {
+            s.collection == c.collection
+                && s.gid == c.gid
+                && s.fields.len() == c.fields.len()
+                && s.fields
+                    .iter()
+                    .zip(&c.fields)
+                    .all(|(a, b)| a.field == b.field && a.base == b.base && a.local == b.local)
+        };
+        match again.iter().position(same) {
+            Some(at) => {
+                again.swap_remove(at);
+                false
+            }
+            None => true,
+        }
+    });
+}
+
+/// Drops each conflict of `conflicts` whose local edit a set conflict of `sets` reports again,
+/// with the rest of its set: the same collection, entity and field, base and local value. Each
+/// field of a set conflict replaces at most one conflict.
+fn drop_reported_in_sets(conflicts: &mut Vec<Conflict>, sets: &[SetConflict]) {
+    let mut again: Vec<(&SetConflict, &SetField)> = sets
+        .iter()
+        .flat_map(|s| s.fields.iter().map(move |f| (s, f)))
+        .collect();
+    conflicts.retain(|c| {
+        let same = |&(s, f): &(&SetConflict, &SetField)| {
+            s.collection == c.collection
+                && s.gid == c.gid
+                && f.field == c.field
+                && f.base == c.base
+                && f.local == c.local
+        };
+        match again.iter().position(same) {
+            Some(at) => {
+                again.swap_remove(at);
+                false
+            }
+            None => true,
+        }
+    });
+}
+
 fn merge_conflicts(into: &mut Vec<Conflict>, from: Vec<Conflict>) {
     type Edits<'a> = Vec<(&'a Option<Value>, &'a Value)>;
     let mut again: HashMap<(String, Gid, String), Edits> = HashMap::new();
@@ -2455,6 +2584,86 @@ mod tests {
             value: Value::Text(text.into()),
             clock: Hlc::zero(Gid([2; 16])),
         }
+    }
+
+    /// An outbox of replica over a table whose `note` sits between the two fields of a set, after
+    /// `writes`, each collected on its own; what the first `sent` collected is acknowledged.
+    async fn outbox_after(writes: &[&str], sent: usize) -> Outbox {
+        use fongo_sync_sqlite::{Collection, Registry};
+        let registry = Registry::new(vec![
+            Collection::minted("items", "items", "id")
+                .field("title")
+                .field("value")
+                .field("note")
+                .field("source")
+                .together(&["value", "source"]),
+        ])
+        .unwrap();
+        let replica = Replica::new(registry);
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let table = "CREATE TABLE items (
+            id INTEGER PRIMARY KEY, title TEXT, value TEXT, note TEXT, source TEXT)";
+        sqlx::query(table).execute(&mut conn).await.unwrap();
+        replica.install(&mut conn).await.unwrap();
+        for (n, write) in writes.iter().enumerate() {
+            sqlx::query(write).execute(&mut conn).await.unwrap();
+            replica.collect(&mut conn).await.unwrap();
+            if n + 1 == sent {
+                let outbox = replica.outbox(&mut conn, u32::MAX).await.unwrap();
+                replica
+                    .acknowledge(&mut conn, outbox.through)
+                    .await
+                    .unwrap();
+            }
+        }
+        replica.outbox(&mut conn, u32::MAX).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_cut_steps_back_over_a_set_write_and_cuts_one_only_where_nothing_shorter_fits() {
+        let full = outbox_after(
+            &[
+                "INSERT INTO items (title, value, note, source) VALUES ('Middlemarch', 'v', 'n', 's')",
+                "INSERT INTO items (title, value, note, source) VALUES ('Persuasion', 'w', 'm', 't')",
+            ],
+            0,
+        )
+        .await;
+        let changes = &full.changes;
+        let value = changes.iter().rposition(|c| c.field == "value").unwrap();
+        let source = changes.iter().rposition(|c| c.field == "source").unwrap();
+        assert_eq!(changes[value + 1].field, "note", "{changes:?}");
+        assert_eq!(source, value + 2, "{changes:?}");
+        // An envelope that takes the second row's `value` but not its `source` is refused: the
+        // cut steps back past both, trying no cut between them.
+        let mut tried = Vec::new();
+        let n = shrink(&full, changes.len(), |n| {
+            tried.push(n);
+            n <= value + 2
+        });
+        assert_eq!(n, value);
+        assert!(
+            !tried.contains(&(value + 1)) && !tried.contains(&(value + 2)),
+            "{tried:?}"
+        );
+        assert_eq!(shrink(&full, changes.len(), |_| true), changes.len());
+        assert_eq!(shrink(&full, value + 2, |_| true), value);
+
+        // A set write that is the front of the outbox and fits no envelope whole is cut.
+        let full = outbox_after(
+            &[
+                "INSERT INTO items (title) VALUES ('Middlemarch')",
+                "UPDATE items SET value = 'v', note = 'n', source = 's'",
+            ],
+            1,
+        )
+        .await;
+        let fields: Vec<&str> = full.changes.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, ["value", "note", "source"]);
+        assert_eq!(shrink(&full, 3, |n| n <= 2), 2);
+        assert_eq!(shrink(&full, 3, |n| n <= 1), 1);
+        assert_eq!(shrink(&full, 3, |_| false), 0);
+        assert_eq!(shrink(&full, 2, |_| true), 2);
     }
 
     #[test]

@@ -283,6 +283,25 @@ with it, and that write beats an edit to them made concurrently on another devic
 fields out of a set with fields a person edits: sync them as plain fields, or keep them out of
 the registry and derive them on each device.
 
+A write to a set travels whole. `fongo-sync-client` seals no envelope that ends one midway,
+carrying it a few changes past `Pace::seal` where it must; collecting holds back, and reports in
+`too_large`, a row whose set write seals to an envelope longer than the server accepts though each
+of its fields fits alone, naming the set's field with the longest value; and a receiving sync
+holds envelopes together a while longer where one ends inside a set write that the next goes on
+with, as a device of an earlier version cuts them, up to twice `Pace::apply`. Where a field of a
+set reports conflicts, a local write to the set and a remote one are reported once, in
+`Applied::set_conflicts` (`SetConflict`), with the base, local and remote value of every field of
+the set, those that report no conflicts included, and which write won the set.
+
+An application upgrading to this version must read `Applied::set_conflicts`: a field of such a
+set is no longer reported in `Applied::conflicts` when its set is reported. It is reported there,
+on its own as before, only where an apply holds part of the remote write (cut by a device of an
+earlier version and applied apart, or written by a device whose registry draws the set
+narrower), where the local edit was collected by an earlier version, which remembered nothing for
+the set's fields that report no conflicts, or, through the client, after a sync that failed past
+its pull: the next sync reports what that one kept of a set conflict field by field, without the
+fields that report no conflicts.
+
 Adding a field to an existing set, merging two sets, or grouping fields written apart changes
 what the set means. On upgrade each device records such a set again where its writes so far hold
 only part of it, at the clock just past the set's latest write the device holds, with the values

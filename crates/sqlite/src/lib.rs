@@ -181,6 +181,6 @@ pub use marks::Mark;
 pub use registry::{Collection, Fetch, Field, Key, Kind, LocalDefault, Registry};
 pub use replica::{
     Applied, COLLECT_ROWS, Collected, Conflict, Declared, Held, HeldReason, Inspection, Installed,
-    Made, Outbox, Replica, Resume, SharedNode, Suspension, TooLarge, Touched, Unsendable, Unsent,
-    installed,
+    Made, Outbox, Replica, Resume, SetConflict, SetField, SharedNode, Suspension, TooLarge,
+    Touched, Unsendable, Unsent, installed,
 };

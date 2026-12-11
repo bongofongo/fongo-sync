@@ -638,11 +638,7 @@ impl Replica {
                         t.live.clone()
                     };
                     for ch in &recorded {
-                        let reports = c
-                            .fields
-                            .iter()
-                            .any(|f| f.name == ch.field && f.reports_conflicts);
-                        if reports {
+                        if c.remembers_edits(&ch.field) {
                             cx.bases.push(Base {
                                 collection: name.clone(),
                                 gid: base_holder(db, &name, &ch.field, t)?,
@@ -1173,7 +1169,8 @@ impl Replica {
         self.too_large_of(&c.name, &item.key, &found, max)
     }
 
-    /// The first of `found` that seals, alone, to an envelope longer than `max`.
+    /// The first of `found` that seals, alone, to an envelope longer than `max`, or failing
+    /// that the first set write in it that does.
     fn too_large_of(
         &self,
         collection: &str,
@@ -1182,7 +1179,7 @@ impl Replica {
         max: Option<u64>,
     ) -> Option<TooLarge> {
         let max = max?;
-        found.iter().find_map(|edit| {
+        let alone = found.iter().find_map(|edit| {
             let FieldEdit::Set(field, value) = edit else {
                 return None;
             };
@@ -1209,6 +1206,65 @@ impl Replica {
                 collection: collection.into(),
                 key: key.into(),
                 field: field.clone(),
+                bytes,
+                max,
+            })
+        });
+        alone.or_else(|| self.set_too_large(collection, key, found, max))
+    }
+
+    /// The first set of fields that change together, in the registry's order, that `found`
+    /// writes to an envelope longer than `max`, though each of its changes fits alone: the row
+    /// is held back whole as for a change too large, so that each set write is sent whole in
+    /// one envelope. It names the field of the set with the longest value, the first such in
+    /// the registry's order, and the length the set's write seals to.
+    fn set_too_large(
+        &self,
+        collection: &str,
+        key: &str,
+        found: &[FieldEdit],
+        max: u64,
+    ) -> Option<TooLarge> {
+        let c = self.collection(self.registry.index(collection)?);
+        let long = |value: &Value| match value {
+            Value::Text(t) => t.len(),
+            Value::Blob(b) => b.len(),
+            _ => 0,
+        };
+        c.together.iter().find_map(|set| {
+            let edits: Vec<(&String, &Value)> = found
+                .iter()
+                .filter_map(|edit| match edit {
+                    FieldEdit::Set(field, value) if set.contains(field) => Some((field, value)),
+                    _ => None,
+                })
+                .collect();
+            // Each change takes less than 80 bytes besides its names and value, and the rest of
+            // an envelope less than 300.
+            let bound: usize = edits
+                .iter()
+                .map(|(field, value)| long(value) + collection.len() + field.len() + 80)
+                .sum();
+            if (bound + 300) as u64 <= max {
+                return None;
+            }
+            let written: Vec<Change> = edits
+                .iter()
+                .map(|&(field, value)| Change {
+                    collection: collection.into(),
+                    gid: Gid([0; 16]),
+                    field: field.clone(),
+                    value: value.clone(),
+                    clock: Hlc::zero(Gid([0; 16])),
+                })
+                .collect();
+            let longest = written.iter().rev().max_by_key(|ch| long(&ch.value))?;
+            let bytes =
+                fongo_sync_protocol::sealed_len(fongo_sync_protocol::encode_batch(&written).len());
+            (bytes as u64 > max).then(|| TooLarge {
+                collection: collection.into(),
+                key: key.into(),
+                field: longest.field.clone(),
                 bytes,
                 max,
             })
