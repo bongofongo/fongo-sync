@@ -298,6 +298,7 @@ enum Call {
     InstalledState,
     Mark,
     UnsentSince,
+    Undelivered,
     #[cfg(feature = "testing")]
     DateWrites,
 }
@@ -333,6 +334,7 @@ const CALLS: &[Call] = &[
     Call::InstalledState,
     Call::Mark,
     Call::UnsentSince,
+    Call::Undelivered,
     #[cfg(feature = "testing")]
     Call::DateWrites,
 ];
@@ -419,6 +421,7 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .unsent_since(conn, &MARK)
             .await
             .map(|_| String::new()),
+        Call::Undelivered => replica.undelivered(conn).await.map(|_| String::new()),
         #[cfg(feature = "testing")]
         Call::DateWrites => replica
             .date_writes(conn, &MARK, 1)
@@ -562,6 +565,7 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             | HeldFiles
             | Mark
             | UnsentSince
+            | Undelivered
     );
     if call == InstalledState {
         let found = match state {

@@ -25,11 +25,11 @@ use crate::db::{Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored}
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
-use crate::marks;
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::rekey;
 use crate::store::{
-    Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock, read, state,
+    EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock,
+    read, state,
 };
 use crate::tables::{self, NOW, every_row, read_row};
 
@@ -4074,21 +4074,24 @@ fn number_marks(db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// Puts the count of writes past every mark: the greater of itself and the highest number a mark
-/// holds, a count that is missing or not an integer taken as 0. Writes from now on are numbered
-/// past every row marked, whatever became of the count, and none reads as looked at by a collect.
+/// Puts the count of writes past every mark and past [`EXAMINED`]: the greatest of itself, the
+/// highest number a mark holds and the last write collects looked through, a count that is
+/// missing or not an integer taken as 0. Writes from now on are numbered past every row marked,
+/// whatever became of the count, and none reads as looked at by a collect.
 fn count_past_marks(db: &Db) -> Result<()> {
     db.exec(
         &format!(
             "INSERT INTO fongo_meta (key, value)
-             SELECT '{WRITTEN}', max(0, COALESCE(max(seq), 0)) FROM fongo_dirty WHERE true
+             SELECT '{WRITTEN}', max(0, COALESCE(max(seq), 0),
+                    COALESCE((SELECT value FROM fongo_meta
+                              WHERE key = '{EXAMINED}' AND typeof(value) = 'integer'), 0))
+             FROM fongo_dirty WHERE true
              ON CONFLICT (key) DO UPDATE SET value = CASE
                 WHEN typeof(value) = 'integer' AND value >= excluded.value THEN value
                 ELSE excluded.value END"
         ),
         &[],
     )?;
-    marks::examined_within_count(db)?;
     Ok(())
 }
 

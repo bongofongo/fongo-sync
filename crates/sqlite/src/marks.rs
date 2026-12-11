@@ -21,9 +21,12 @@ use crate::store::{EXAMINED, WRITTEN, as_clock, state};
 /// mark again from them. Of two marks of one node, the later has the greater `written`; a mark
 /// of another node, as after an uninstall and a fresh install, compares with none.
 ///
-/// A database put back from a copy older than a mark, or that lost its count, counts from lower
-/// down: a mark past its count is taken for none, as a mark of another node is. Once its count
-/// has grown past the mark again, the writes in between cannot be told from those before it.
+/// A database put back from a copy older than a mark counts from lower down, and so may one that
+/// lost its count, which counts on past the rows still marked and the writes collects looked at: a
+/// mark past the count is taken for none, as a mark of another node is. That holds only until the
+/// count reaches the mark again. When it does, [`Replica::unsent_since`] answers a false `None`,
+/// though a collect would take the writes made since the copy, and after that it leaves those
+/// writes out, counting only the ones past the mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Mark {
     pub node: [u8; 16],
@@ -71,19 +74,6 @@ pub(crate) fn examining(db: &Db, through: Option<&Place>) -> Result<()> {
     Ok(())
 }
 
-/// Lowers the record of the writes collects looked at to the count of writes where it is past
-/// it, so that no write counted from now on reads as looked at: for an install, after it puts
-/// the count past every mark.
-pub(crate) fn examined_within_count(db: &Db) -> Result<()> {
-    db.exec(
-        "UPDATE fongo_meta SET value = (SELECT value FROM fongo_meta WHERE key = ?2)
-          WHERE key = ?1 AND typeof(value) = 'integer'
-            AND value > (SELECT value FROM fongo_meta WHERE key = ?2)",
-        &[Value::Text(EXAMINED.into()), Value::Text(WRITTEN.into())],
-    )?;
-    Ok(())
-}
-
 impl Replica {
     /// A [`Mark`] of every local write counted so far, such as an application takes as a sync
     /// starts. A read that writes nothing; it refuses tables of another layout as every call
@@ -101,13 +91,10 @@ impl Replica {
         .await
     }
 
-    /// When the clock read at the first and at the last of what is yet to be delivered, in
-    /// milliseconds since the Unix epoch; `None` when nothing is. That is the local writes
-    /// counted after `since` that no collect has taken, as the capture triggers stamp them, and
-    /// every change in the outbox ([`Replica::outbox`]) not yet acknowledged
-    /// ([`Replica::acknowledge`]), whenever it was written, as its clock reads: no earlier than
-    /// the write it took, and 0 for a row a first install found, which takes the oldest clock. A
-    /// sync takes them all: its collect, then the acknowledgement of what it sent.
+    /// When the capture triggers stamped the first and the last of the local writes counted after
+    /// `since` that no collect has taken, in milliseconds since the Unix epoch; `None` when there
+    /// are none. What a collect took and no acknowledgement has cleared yet is
+    /// [`Replica::undelivered`].
     ///
     /// A row a collect held back is left out until the application writes it again, whatever
     /// the mark: a row that cannot be sent as written ([`crate::Unsendable`]) or whose change is
@@ -131,20 +118,36 @@ impl Replica {
                     "SELECT min(at), max(at) FROM fongo_dirty WHERE seq > ?1",
                     &[Value::Int(after)],
                 )?;
-                let mut unsent = match rows.first().map(|r| (&r[0], &r[1])) {
+                Ok(match rows.first().map(|r| (&r[0], &r[1])) {
                     Some((Value::Int(first), Value::Int(last))) => Some((*first, *last)),
                     _ => None,
-                };
+                })
+            })
+        })
+        .await
+    }
+
+    /// When the clock read at the first and at the last change in the outbox
+    /// ([`Replica::outbox`]) not yet acknowledged ([`Replica::acknowledge`]), in milliseconds
+    /// since the Unix epoch; `None` when every change is. A change's clock is no earlier than the
+    /// write it took, and 0 for a row a first install found, which takes the oldest clock.
+    ///
+    /// A sync that succeeds may leave changes here, as while the log is still being hashed, and
+    /// sends them in the syncs after it. So these count toward a sync being due only after a sync
+    /// failed, under its back-off: counted after one that succeeded, they would make a sync due at
+    /// once, again and again. A read that writes nothing.
+    pub async fn undelivered(&self, conn: &mut SqliteConnection) -> Result<Option<(i64, i64)>> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                state(db)?.current()?;
                 let rows = db.query("SELECT min(clock), max(clock) FROM fongo_outbox", &[])?;
-                if let Some([first @ Value::Text(_), last @ Value::Text(_)]) =
+                let Some([first @ Value::Text(_), last @ Value::Text(_)]) =
                     rows.first().map(|r| [&r[0], &r[1]])
-                {
-                    let wall = |clock| as_clock(clock).map(|c| c.wall_ms as i64);
-                    let (first, last) = (wall(first)?, wall(last)?);
-                    unsent =
-                        Some(unsent.map_or((first, last), |(f, l)| (f.min(first), l.max(last))));
-                }
-                Ok(unsent)
+                else {
+                    return Ok(None);
+                };
+                let wall = |clock| as_clock(clock).map(|c| c.wall_ms as i64);
+                Ok(Some((wall(first)?, wall(last)?)))
             })
         })
         .await

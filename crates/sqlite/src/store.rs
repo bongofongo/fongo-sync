@@ -74,7 +74,8 @@ use crate::tables::{KERNEL_VARIABLES, LEAVES};
 /// rows marked with one time sharing one number, found rows (time 0) taking 0 and any marked before
 /// that time less, so the upgrade changes nothing about how they are collected; [`WRITTEN`] starts
 /// past the greatest number, and the install puts back every capture trigger, now numbering writes.
-/// Every install also puts [`WRITTEN`] back past every mark if it was lost or is not an integer.
+/// Every install also puts [`WRITTEN`] back past every mark and past [`EXAMINED`] if it was lost
+/// or is not an integer.
 /// Every upgrade also records, for each collection the tables hold anything of, that the keys a
 /// build of the earlier layout kept, under a SQLite writing reals otherwise than the kernel, are
 /// still to be moved, which the first install, resume, collect or apply under a SQLite writing
@@ -210,13 +211,14 @@ pub(crate) const UPGRADES: &[i64] = &[3, 4, 5, 6];
 /// The `fongo_meta` key that counts the writes the capture triggers mark: each one adds one and
 /// stamps the row it marks with the count, in the transaction of the write; an update adds two,
 /// and where it moves a row to another key, marks the key it left with the first. Nothing lowers it,
-/// so of two marks the later write's has the greater number, whatever the wall clock read.
+/// so of two marks the later write's has the greater number, whatever the wall clock read. Lost,
+/// or not an integer, the next write counts on past every mark and past [`EXAMINED`].
 pub(crate) const WRITTEN: &str = "written";
 
 /// The `fongo_meta` key holding the number of the last write through which collects have looked
 /// at every mark: a row still marked with that number or a lower one was held back by the collect
-/// that looked at it. Each collect raises it, nothing else lowers it but an install that finds it
-/// past [`WRITTEN`]; missing, or not an integer, it reads as 0.
+/// that looked at it. Each collect raises it and nothing lowers it: a count of writes lost goes on
+/// past it. Missing, or not an integer, it reads as 0.
 pub(crate) const EXAMINED: &str = "marks_examined";
 
 /// What makes a kernel value one that may be a file reference: the condition of the indexes of

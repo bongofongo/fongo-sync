@@ -66,6 +66,7 @@ async fn every_read(state: &str, path: &Path, library: LibraryId) {
     };
     alike!(state, conn, replica.mark(&mut conn));
     alike!(state, conn, replica.unsent_since(&mut conn, &mark));
+    alike!(state, conn, replica.undelivered(&mut conn));
     alike!(state, conn, replica.recorded_max_envelope(&mut conn));
     alike!(state, conn, replica.suspended(&mut conn));
     alike!(state, conn, replica.uncollected_rows(&mut conn, 100));

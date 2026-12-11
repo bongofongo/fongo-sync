@@ -63,14 +63,20 @@ can come after rows written later.
 
 An application that times its syncs by its writes takes a `Mark` with `Replica::mark`, as a sync
 starts: the database's node and the number of the last write counted, which it may store and
-compare across restarts. `Replica::unsent_since(conn, &mark)` then gives when the clock read at
-the first and the last of what is yet to be delivered: the writes counted after the mark that no
-collect has taken, and every change in the outbox not yet acknowledged, as after a send that
-failed, by its clock. A row a collect held back, such as one that cannot be sent as written or
-one waiting on another, is left out until the application writes it again, whatever the mark, so
-a row that waits does not keep a sync due. A mark past the count, as after the database was put
-back from an older copy, counts every write since the install. With the `testing` feature, `Replica::date_writes` stamps the writes counted after a
-mark with a time a test chooses, since the triggers stamp the wall clock in SQL.
+compare across restarts. `Replica::unsent_since(conn, &mark)` then gives when the triggers stamped
+the first and the last of the writes counted after the mark that no collect has taken. A row a
+collect held back, such as one that cannot be sent as written or one waiting on another, is left
+out until the application writes it again, whatever the mark, so a row that waits does not keep a
+sync due. A mark past the count, as after the database was put back from an older copy, counts
+every write since the install, but only until the count reaches the mark again: then the first
+answer is a false `None`, and the writes made since the copy are left out after it. A count lost
+otherwise goes on past every row still marked and every write a collect looked at.
+`Replica::undelivered(conn)` gives the clocks of the first and
+the last change in the outbox not yet acknowledged, as after a send that failed. Count those
+toward a sync being due only after a sync failed, under its back-off: a sync that succeeds can
+leave changes in the outbox while the log is still being hashed, and counting them then would make
+every tick due. With the `testing` feature, `Replica::date_writes` stamps the writes counted after
+a mark with a time a test chooses, since the triggers stamp the wall clock in SQL.
 
 A registry only grows: a field is never left out of one. A field the application no longer uses,
 whose column it drops or renames, is retired with `Registry::retire`: neither captured nor shown,
