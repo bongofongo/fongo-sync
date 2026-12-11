@@ -126,16 +126,19 @@ the single update trigger of earlier builds, an update off the key costs 8 to 13
 names key columns without changing them (`SET k = k, n = n + 1`, a write of every column,
 `SET rowid = rowid`) costs 5% more on a natural collection and 10% more on a minted one; a
 minted key moved costs 8% more; and an install costs 43% more at each open, for 40
-collections, and 28% more the first time. An
-application that uses `REPLACE`, or an insert or update `OR REPLACE`, on a synced table with a
-unique index must write with `PRAGMA recursive_triggers` on: with it off SQLite runs no trigger
-for a row such a statement removes because another row takes its value, so the removal is never
-collected and the row stays on the other devices. With it on the removal is sent as a delete. A row
-`REPLACE` writes at its own key is an edit of the record there, and only its changed fields are
-sent, where SQLite runs no delete trigger for the row it replaces, as with the pragma off. That
-rule is permanent: later versions keep it. With the pragma on, this version collects such a
-replace as the removal of the row and a new record at its key, as it collects a `DELETE` and an
-`INSERT`.
+collections, and 28% more the first time.
+
+An application edits a row with an upsert (`INSERT … ON CONFLICT DO UPDATE`) or an `UPDATE`, not
+with `REPLACE`. The rule for `REPLACE` is stated for `PRAGMA recursive_triggers` off, SQLite's
+default: a row `REPLACE` writes at its own key is an edit of the record there, and only its
+changed fields are sent, since SQLite runs no delete trigger for the row it replaces. That rule
+is permanent: later versions keep it. With the pragma on, `REPLACE` at a row's own key is a
+delete and a create: the record there is removed and a new one made at its key, as for a
+`DELETE` and an `INSERT`. An application that uses `REPLACE`, or an insert or update
+`OR REPLACE`, on a synced table with a unique index all the same must write with the pragma on:
+with it off SQLite runs no trigger for a row such a statement removes because another row takes
+its value, so the removal is never collected and the row stays on the other devices. With it on
+the removal is sent as a delete.
 
 A natural key holds no blob. A blob written to a natural key column fails the statement that
 writes it, with SQLite's `JSON cannot hold BLOB values`, as the key the capture triggers record is
