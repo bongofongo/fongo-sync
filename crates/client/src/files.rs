@@ -37,8 +37,9 @@ use fongo_sync_protocol::api::{
 use fongo_sync_protocol::{BlobId, ContentHash, FileRef, LibraryId, open};
 use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{FileChanges, Replica};
-use sqlx::{Connection, Row, SqliteConnection};
+use sqlx::{Row, SqliteConnection};
 
+use crate::begin::{reading, writing};
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::queue::{self, Queue};
@@ -227,7 +228,9 @@ pub(crate) async fn add_unclaimed(
 /// only once another operation reports it, or on [`crate::fetch`].
 ///
 /// It may run inside the caller's transaction, ideally the one of the operation it reports on.
-/// `now` is the current unix time in seconds.
+/// The caller then begins it `BEGIN IMMEDIATE`, so that while another connection writes this
+/// waits for the write lock: inside a deferred one that has read, its first write fails at once
+/// with `SQLITE_BUSY`. `now` is the current unix time in seconds.
 pub async fn note_files(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -237,7 +240,7 @@ pub async fn note_files(
     if changes.dropped.is_empty() && changes.automatic.is_empty() {
         return Ok(());
     }
-    let mut tx = conn.begin().await?;
+    let mut tx = writing(conn).await?;
     state::ensure(&mut tx, library).await?;
     add_candidates(&mut tx, library, &changes.dropped, now).await?;
     let automatic = &changes.automatic;
@@ -374,7 +377,7 @@ async fn snapshot(
     due: usize,
     now: u64,
 ) -> Result<Snapshot, Error> {
-    let mut tx = conn.begin().await?;
+    let mut tx = reading(conn).await?;
     let read = async {
         let row = sqlx::query(
             "SELECT min(s.cursor, coalesce(s.anchor_seq, s.cursor)),
@@ -570,7 +573,7 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         // An id is recorded before its plain append is sent, so while an envelope is recorded as
         // being sent its append may not have landed yet, and a claim now would be recorded below
         // it. The rows and that record are read in one transaction.
-        let mut tx = conn.begin().await?;
+        let mut tx = reading(conn).await?;
         let read = async {
             let sending: bool = sqlx::query_scalar(
                 "SELECT sending_envelope IS NOT NULL FROM fongo_client_state WHERE library = ?",

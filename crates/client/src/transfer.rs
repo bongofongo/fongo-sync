@@ -19,8 +19,9 @@ use fongo_sync_protocol::{
 };
 use fongo_sync_sqlite::{Fetch, Replica};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, SqliteConnection};
+use sqlx::SqliteConnection;
 
+use crate::begin::writing;
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::files::{self, id_limit};
@@ -137,14 +138,12 @@ pub(crate) fn store_error(error: crate::store::StoreError) -> Error {
     Error::Store(error)
 }
 
-/// Runs `f` in a transaction of its own, which takes the write lock as it begins.
+/// Runs `f` in a transaction of its own, which takes the write lock first ([`writing`]).
 pub(crate) async fn write<F, R>(conn: &mut SqliteConnection, f: F) -> Result<R, Error>
 where
     F: AsyncFnOnce(&mut SqliteConnection) -> Result<R, Error>,
 {
-    // A transaction that reads and then writes fails at once where another connection wrote
-    // since its read began; one that takes the lock first waits for it in the busy handler.
-    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = writing(conn).await?;
     let out = f(&mut tx).await?;
     tx.commit().await?;
     Ok(out)
