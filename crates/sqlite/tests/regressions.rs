@@ -907,6 +907,75 @@ async fn a_title_outlives_its_book_dying_before_its_group_has_a_live_member() {
     }
 }
 
+/// Two replicas each put a book of one isbn on a shelf of their own, which a third took alone;
+/// the second replica takes the first's book, and its retitling, and makes the books one. The
+/// third deletes the first's shelf, and the second moves the title onto its own book. The first
+/// retitles its book again, then takes all that but the second's shelf, which it is given only
+/// later, on its own: until then the second's book is not live there either, so the first sees its
+/// group with no live member as its book dies. Its later title is shown everywhere.
+#[tokio::test]
+#[ignore = "reproduction: a write held only by members that died with no member live moves nowhere once the group has one"]
+async fn a_title_written_again_outlives_its_book_where_the_twin_s_shelf_arrives_late() {
+    let mut hub = Vec::new();
+    let mut peers = make(3, SHELVED, shelved).await;
+    peers[0]
+        .run("INSERT INTO shelves (name) VALUES ('mine')")
+        .await;
+    peers[0].push(&mut hub).await;
+    peers[1]
+        .run("INSERT INTO shelves (name) VALUES ('theirs')")
+        .await;
+    peers[1].push(&mut hub).await;
+    peers[2].pull(&hub).await;
+    let start = hub.len();
+    later();
+    peers[1]
+        .run(
+            "INSERT INTO books (shelf_id, title, isbn)
+             SELECT id, 'two', 'i' FROM shelves WHERE name = 'theirs'",
+        )
+        .await;
+    peers[1].push(&mut hub).await;
+    later();
+    peers[0]
+        .run(
+            "INSERT INTO books (shelf_id, title, isbn)
+             SELECT id, 'one', 'i' FROM shelves WHERE name = 'mine'",
+        )
+        .await;
+    peers[0].push(&mut hub).await;
+    later();
+    peers[0].run("UPDATE books SET title = 'three'").await;
+    peers[0].push(&mut hub).await;
+    peers[1].pull(&hub).await;
+    later();
+    peers[2]
+        .run("DELETE FROM shelves WHERE name = 'mine'")
+        .await;
+    peers[2].push(&mut hub).await;
+    peers[1].pull(&hub).await;
+    let moved = peers[1].push(&mut hub).await;
+    assert!(
+        moved
+            .iter()
+            .any(|c| c.field == "title" && c.value == Value::Text("three".into())),
+        "{moved:#?}"
+    );
+    later();
+    peers[0].run("UPDATE books SET title = 'five'").await;
+    peers[0].push(&mut hub).await;
+    let late: Vec<Change> = hub[start..].to_vec();
+    peers[0].apply(&late).await;
+    let shelves: Vec<Change> = hub[..start].to_vec();
+    peers[0].apply(&shelves).await;
+    peers[0].cursor = hub.len();
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title FROM books").await,
+        ["five"]
+    );
+}
+
 /// `bundle` with every gid it names replaced by one below every gid made at random, keeping the
 /// order of the gids it names.
 fn below_all(bundle: &[Change]) -> Vec<Change> {
