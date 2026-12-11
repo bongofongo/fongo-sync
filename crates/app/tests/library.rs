@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use fongo_sync_app::{
-    BoxError, Config, Hooks, Library, Migrations, OpenError, Opened, Pacer, Problem,
+    BoxError, Config, Hooks, Library, Migrations, OpenError, Opened, Pacer, Problem, Refused,
 };
 use fongo_sync_client::sqlite::core::Value;
 use fongo_sync_client::sqlite::{Collected, Collection, Registry, Replica};
@@ -1371,5 +1371,322 @@ async fn an_open_beside_a_writer_that_never_stops_sends_nothing_the_migrations_r
             .filter(|t| **t != text("Felix Holt"))
             .take(3)
             .collect::<Vec<_>>()
+    );
+}
+
+/// Sets every publisher, rewrites every title, runs `statements`, then makes the table that ends
+/// it and sets every publisher again with the statement it set them with first. It passes the
+/// first error on, as a migration must, or with `go_on` goes on past every error.
+struct Misbehaves {
+    statements: &'static [&'static str],
+    go_on: bool,
+}
+
+impl Migrations for Misbehaves {
+    async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+        Ok(!exists(conn, "table", "shelves").await)
+    }
+
+    async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        const SET: &str = "UPDATE books SET publisher = ?1";
+        sqlx::query(SET)
+            .bind("Blackwood")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE books SET title = upper(title)")
+            .execute(&mut *conn)
+            .await?;
+        let mut first = None;
+        for sql in self.statements {
+            if let Err(e) = sqlx::query(sql).execute(&mut *conn).await {
+                first.get_or_insert(e);
+            }
+            if !self.go_on
+                && let Some(e) = first.take()
+            {
+                return Err(e.into());
+            }
+        }
+        for done in [
+            sqlx::query("CREATE TABLE shelves (id INTEGER PRIMARY KEY)")
+                .execute(&mut *conn)
+                .await,
+            sqlx::query(SET).bind("Chapman").execute(&mut *conn).await,
+        ] {
+            if !self.go_on {
+                done?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The open refuses its migrations what would end its transaction, settings SQLite does not
+/// change inside one, and every write once it has ended, as where a migration went on past an
+/// error that rolled it back: it fails and keeps nothing, sends nothing, and leaves capture as it
+/// was.
+#[tokio::test]
+async fn migrations_cannot_end_the_opens_transaction_or_go_on_past_its_end() {
+    let pragma = |name: &str| Refused::Pragma { name: name.into() };
+    let cases: [(&[&str], bool, Option<Refused>); 11] = [
+        (
+            &["INSERT OR ROLLBACK INTO books (id, title) VALUES (1, 'Romola')"],
+            true,
+            Some(Refused::TransactionEnded),
+        ),
+        (
+            &["INSERT OR ROLLBACK INTO books (id, title) VALUES (1, 'Romola')"],
+            false,
+            None,
+        ),
+        (
+            &["INSERT INTO guarded VALUES (1)"],
+            true,
+            Some(Refused::TransactionEnded),
+        ),
+        (&["ROLLBACK"], true, Some(Refused::TransactionStatement)),
+        (&["COMMIT"], false, Some(Refused::TransactionStatement)),
+        (&["COMMIT"], true, Some(Refused::TransactionStatement)),
+        (&["BEGIN"], false, Some(Refused::TransactionStatement)),
+        (
+            &["PRAGMA foreign_keys = OFF"],
+            true,
+            Some(Refused::ForeignKeys),
+        ),
+        (
+            &["PRAGMA journal_mode = WAL"],
+            false,
+            Some(pragma("journal_mode")),
+        ),
+        (
+            &["PRAGMA main.synchronous = 0"],
+            true,
+            Some(pragma("synchronous")),
+        ),
+        (&["VACUUM"], false, Some(Refused::Vacuum)),
+    ];
+    for (statements, go_on, refused) in cases {
+        let case = format!("{statements:?}, going on {go_on}");
+        let (path, mut conn, replica) = collected_middlemarch("fenced").await;
+        exec(
+            &mut conn,
+            "CREATE TABLE guarded (id INTEGER);
+             CREATE TRIGGER guard BEFORE INSERT ON guarded
+             BEGIN SELECT RAISE(ROLLBACK, 'refused'); END",
+        )
+        .await;
+        let migrations = Misbehaves { statements, go_on };
+        let failed = match open(&path, registry(vec![books()]), (), &migrations).await {
+            Err(OpenError::Migrations(e)) => e,
+            other => panic!("{case}: {other:?}"),
+        };
+        assert_eq!(
+            failed.downcast_ref::<Refused>(),
+            refused.as_ref(),
+            "{case}: {failed}"
+        );
+        assert_eq!(titles(&mut conn).await, ["Middlemarch"], "{case}");
+        let publishers: Vec<Option<String>> = sqlx::query_scalar("SELECT publisher FROM books")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(publishers, [None], "{case}");
+        assert!(!exists(&mut conn, "table", "shelves").await, "{case}");
+        assert!(!replica.suspended(&mut conn).await.unwrap(), "{case}");
+        assert!(capture_installed(&mut conn).await, "{case}");
+        replica.collect(&mut conn).await.unwrap();
+        assert_eq!(
+            sent(&mut conn, &replica, "books", "title").await,
+            [text("Middlemarch")],
+            "{case}"
+        );
+        let publishers = sent(&mut conn, &replica, "books", "publisher").await;
+        assert!(
+            publishers.iter().all(|p| *p == Value::Null),
+            "{case}: {publishers:?}"
+        );
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(journal, "delete", "{case}");
+    }
+}
+
+/// A statement a migration prepared inside the open's transaction and runs again after it
+/// ended keeps nothing, though SQLite, the schema unchanged, does not prepare it again.
+#[tokio::test]
+async fn a_statement_prepared_before_the_transaction_ended_keeps_nothing_after() {
+    let (path, mut conn) = database("prepared", None).await;
+    exec(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+    )
+    .await;
+    let migrations = Misbehaves {
+        statements: &["INSERT OR ROLLBACK INTO books (id, title) VALUES (1, 'Romola')"],
+        go_on: true,
+    };
+    let failed = match open(&path, registry(vec![books()]), (), &migrations).await {
+        Err(OpenError::Migrations(e)) => e,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        failed.downcast_ref::<Refused>(),
+        Some(&Refused::TransactionEnded)
+    );
+    let publishers: Vec<Option<String>> = sqlx::query_scalar("SELECT publisher FROM books")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(publishers, [None]);
+    assert_eq!(titles(&mut conn).await, ["Middlemarch"]);
+    assert!(!exists(&mut conn, "table", "shelves").await);
+}
+
+/// The fence lets through what a migration may do in a transaction: savepoints, the schema
+/// version, reading a setting, and deferring foreign keys.
+#[tokio::test]
+async fn migrations_keep_what_a_transaction_allows() {
+    let (path, mut conn, _) = collected_middlemarch("allowed").await;
+    let migrations = Misbehaves {
+        statements: &[
+            "SAVEPOINT inner",
+            "PRAGMA user_version = 3",
+            "PRAGMA foreign_keys",
+            "PRAGMA defer_foreign_keys = ON",
+            "RELEASE inner",
+        ],
+        go_on: false,
+    };
+    let opened = open(&path, registry(vec![books()]), (), &migrations)
+        .await
+        .unwrap();
+    assert!(
+        opened.migrated && opened.problem.is_none(),
+        "{:?}",
+        opened.problem
+    );
+    assert_eq!(titles(&mut conn).await, ["MIDDLEMARCH"]);
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(version, 3);
+}
+
+/// A row that broke a foreign key before the migrations, in a table they never touch, fails no
+/// open with foreign keys off; a row they break still fails it.
+#[tokio::test]
+async fn only_a_foreign_key_the_migrations_break_fails_the_open() {
+    for orphan in [false, true] {
+        let (path, mut conn) = database("old-orphan", Some(registry(vec![books()]))).await;
+        for sql in [
+            "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE bylines (book INTEGER, author INTEGER REFERENCES authors (id) ON DELETE CASCADE)",
+            "CREATE TABLE loans (book INTEGER REFERENCES books (id))",
+            "INSERT INTO books (title) VALUES ('Middlemarch')",
+            "INSERT INTO authors (name) VALUES ('George Eliot')",
+            "INSERT INTO bylines VALUES (1, 1)",
+            "PRAGMA foreign_keys = OFF",
+            "INSERT INTO loans VALUES (99)",
+            "PRAGMA foreign_keys = ON",
+        ] {
+            exec(&mut conn, sql).await;
+        }
+        let migrations = RebuildAuthors {
+            keys_off: true,
+            orphan,
+        };
+        let opened = open(&path, registry(vec![books()]), (), &migrations).await;
+        if orphan {
+            assert!(
+                matches!(opened, Err(OpenError::Migrations(_))),
+                "{opened:?}"
+            );
+            assert!(!exists(&mut conn, "table", "shelves").await);
+        } else {
+            assert!(opened.unwrap().migrated);
+            assert!(exists(&mut conn, "table", "shelves").await);
+        }
+    }
+}
+
+/// Writes rows to `books` in the transactions of the first steps that collect before the
+/// migrations, as a writer busy while they run would, and counts the rows collected inside the
+/// migrations' transaction, once their pending is asked there.
+#[derive(Clone, Default)]
+struct BusyMeanwhile {
+    asked: Arc<AtomicUsize>,
+    steps: Arc<AtomicUsize>,
+    in_lock: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+impl Hooks for BusyMeanwhile {
+    async fn after(
+        &self,
+        conn: &mut SqliteConnection,
+        collected: &Collected,
+    ) -> Result<(), BoxError> {
+        if self.asked.load(Ordering::SeqCst) >= 2 {
+            self.in_lock.lock().unwrap().push(collected.rows);
+        } else if self.steps.fetch_add(1, Ordering::SeqCst) < 10 {
+            sqlx::query(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5)
+                 INSERT INTO books (title) SELECT 'Felix Holt' FROM n",
+            )
+            .execute(conn)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+impl Migrations for BusyMeanwhile {
+    async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(!exists(conn, "table", "shelves").await)
+    }
+
+    async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        Upper::default().run(conn).await
+    }
+}
+
+/// Rows written while the steps before the migrations collect are collected by further steps
+/// while there are fewer of them after each pass, so the migrations' transaction collects no more
+/// than a step's worth inside the lock.
+#[tokio::test]
+async fn rows_written_during_the_steps_are_collected_before_the_lock_while_they_dwindle() {
+    let (path, mut conn) = database("dwindle", Some(registry(vec![books()]))).await;
+    exec(
+        &mut conn,
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+         INSERT INTO books (title) SELECT 'Middlemarch' FROM n",
+    )
+    .await;
+    let busy = BusyMeanwhile::default();
+    let mut config = Config::new(options(&path), registry(vec![books()]));
+    config.collect_rows = 10;
+    let opened = Library::open(config, busy.clone(), &busy).await.unwrap();
+    assert!(opened.migrated);
+    assert!(
+        opened.collect_before.is_none(),
+        "{:?}",
+        opened.collect_before
+    );
+    assert!(busy.steps.load(Ordering::SeqCst) > 10);
+    let in_lock = busy.in_lock.lock().unwrap().clone();
+    assert!(
+        in_lock.first().is_some_and(|rows| *rows <= 10),
+        "{in_lock:?}"
+    );
+    let replica = opened.library.replica();
+    replica.collect(&mut conn).await.unwrap();
+    let sent = sent(&mut conn, replica, "books", "title").await;
+    assert_eq!(sent.len(), 150);
+    assert!(
+        sent.iter()
+            .all(|t| *t != text("MIDDLEMARCH") && *t != text("FELIX HOLT"))
     );
 }

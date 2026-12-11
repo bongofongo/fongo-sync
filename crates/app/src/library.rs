@@ -8,6 +8,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection, Sqlite, Transaction};
 
 use crate::Pacer;
+use crate::fence::{self, Refused};
 
 /// An error of the application's, from its [`Hooks`] or [`Migrations`].
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -15,6 +16,10 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Rows the install at open collects: it is there to install, and leaves collecting to
 /// [`Library::settle`] and to syncs, which pace their steps.
 pub const OPEN_STEP_ROWS: usize = 1;
+
+/// Passes of steps the open takes at most before the migrations' transaction, each collecting as
+/// many rows as waited when it began.
+const PASSES: usize = 8;
 
 /// What a [`Library`] is opened with.
 #[derive(Debug, Clone)]
@@ -94,24 +99,38 @@ pub trait Migrations: Send + Sync {
     /// at all: where a migration fails, the process ends or the open's future is dropped, the
     /// database is as it was before the open.
     ///
-    /// A transaction begun on `conn` with sqlx (`conn.begin()`), as sqlx's migrator begins one
-    /// for each migration, is a savepoint of the open's; `run` must not run `BEGIN`, `COMMIT` or
-    /// `ROLLBACK` itself. A statement SQLite refuses inside a transaction, such as `VACUUM` or a
-    /// change of `journal_mode`, changes no row and so needs no suspended capture: run it before
-    /// the open. For a migration that needs foreign keys off, see
-    /// [`Migrations::foreign_keys_off`].
+    /// `run` must pass every error on. Where it goes on past one that ended the transaction, such
+    /// as a statement's `OR ROLLBACK`, a trigger's `RAISE(ROLLBACK)` or a full disk, every write
+    /// after it is refused and the open fails with [`Refused::TransactionEnded`].
     ///
-    /// Other connections wait for the lock on their busy timeout as long as the migrations take,
-    /// and a rewrite of 100,000 rows can take seconds: give the application's other connections a
-    /// busy timeout longer than its longest migration.
+    /// A transaction begun on `conn` with sqlx (`conn.begin()`), as sqlx's migrator begins one
+    /// for each migration, is a savepoint of the open's. The open refuses, failing with
+    /// [`Refused`]: `BEGIN`, `COMMIT` and `ROLLBACK` run by `run` itself; `VACUUM`, and setting
+    /// `journal_mode`, `synchronous`, `page_size` or `auto_vacuum`, which SQLite does not do inside
+    /// a transaction, or does only for a `VACUUM`: they change no row and so need no suspended
+    /// capture, so run them before the open; and setting `foreign_keys`, which does nothing inside
+    /// a transaction: see [`Migrations::foreign_keys_off`].
+    ///
+    /// Every wait for the lock is on a busy timeout, and the waits add up. The open waits on its
+    /// own (from [`Config::database`]) at each step before the migrations, again as its
+    /// transaction begins, and, in rollback-journal mode, again as it commits, until every reader
+    /// has finished, since a commit there needs the database to itself; readers that start
+    /// meanwhile wait for it. In WAL mode the commit waits for no reader, and readers go on
+    /// reading the database as it was before the open, but every other writer waits out the
+    /// migrations, on its own busy timeout. A rewrite of 100,000 rows can take seconds: give the
+    /// application's other connections a busy timeout longer than its longest migration.
     fn run(&self, conn: &mut SqliteConnection)
     -> impl Future<Output = Result<(), BoxError>> + Send;
 
     /// Whether the migrations run with foreign keys off, as one that rebuilds a table other
     /// tables reference must, so that dropping the old table deletes no row of theirs. SQLite
     /// turns them off only outside a transaction, so the open does it before its transaction
-    /// begins, checks every foreign key before it commits (`PRAGMA foreign_key_check`), keeping
-    /// nothing where a row breaks one, and turns them back on after. False by default.
+    /// begins and turns them back on after. It checks every foreign key (`PRAGMA
+    /// foreign_key_check`) before the migrations and again before it commits, keeping nothing
+    /// where they leave more rows breaking one than broke one before: a row that broke one
+    /// already, in whatever table, fails no open. Rows are counted, not named, since a rebuilt or
+    /// renamed table names its rows anew: migrations that mend one such row and break another
+    /// pass. False by default.
     fn foreign_keys_off(&self) -> bool {
         false
     }
@@ -318,11 +337,11 @@ async fn set_foreign_keys(conn: &mut SqliteConnection, on: bool) -> Result<(), s
     sqlx::query(sql).execute(conn).await.map(drop)
 }
 
-async fn a_foreign_key_broken(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
-    sqlx::query("PRAGMA foreign_key_check")
-        .fetch_optional(conn)
+/// The rows that break a foreign key.
+async fn broken_keys(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM pragma_foreign_key_check")
+        .fetch_one(conn)
         .await
-        .map(|row| row.is_some())
 }
 
 /// The kernel's work for one step.
@@ -412,9 +431,11 @@ impl<H: Hooks> Library<H> {
     }
 
     /// Before the migrations' transaction, each step in a transaction of its own: capture
-    /// suspended otherwise resumes, and the rows waiting are collected, as many as wait once it
-    /// can count them, so that a writer that never stops cannot keep it going. The transaction
-    /// that holds the lock collects the rest. A resume that fails here is tried again there.
+    /// suspended otherwise resumes, and the rows waiting are collected in passes. A pass takes as
+    /// many rows as waited when it began, so that a writer that never stops cannot keep it going;
+    /// another follows while the last left fewer rows waiting than it began with, up to
+    /// [`PASSES`], until no more than a step's worth wait. The transaction that holds the lock
+    /// collects the rest. A resume that fails here is tried again there.
     async fn collect_before(&self, conn: &mut SqliteConnection, opened: &mut Opened<H>) {
         if self.replica.suspended(conn).await.unwrap_or(false)
             && self.step(conn, Step::Next).await.is_err()
@@ -422,18 +443,38 @@ impl<H: Hooks> Library<H> {
             return;
         }
         let mut left = self.uncollected(conn).await.unwrap_or(0);
-        while left > 0 {
+        for _ in 0..PASSES {
+            let began = left;
+            if began == 0 || !self.collect_pass(conn, opened, began).await {
+                return;
+            }
+            left = self.uncollected(conn).await.unwrap_or(0);
+            if left <= self.collect_rows || left >= began {
+                return;
+            }
+        }
+    }
+
+    /// Steps collecting `rows` rows: whether more may wait after them.
+    async fn collect_pass(
+        &self,
+        conn: &mut SqliteConnection,
+        opened: &mut Opened<H>,
+        mut rows: usize,
+    ) -> bool {
+        while rows > 0 {
             match self.step(conn, Step::Collect).await {
                 Ok(Some(collected)) if collected.more => {
-                    left = left.saturating_sub(collected.rows.max(1));
+                    rows = rows.saturating_sub(collected.rows.max(1));
                 }
-                Ok(_) => break,
+                Ok(_) => return false,
                 Err(problem) => {
                     opened.collect_before = Some(problem);
-                    break;
+                    return false;
                 }
             }
         }
+        true
     }
 
     /// Runs the migrations in one transaction, with foreign keys off around it where they ask,
@@ -508,12 +549,23 @@ impl<H: Hooks> Library<H> {
                 .await
                 .map_err(OpenError::CannotPause)?;
         }
-        migrations.run(tx).await.map_err(OpenError::Migrations)?;
-        if migrations.foreign_keys_off()
-            && a_foreign_key_broken(tx)
-                .await
-                .map_err(OpenError::Database)?
-        {
+        let keys_off = migrations.foreign_keys_off();
+        let broken = if keys_off {
+            broken_keys(tx).await.map_err(OpenError::Database)?
+        } else {
+            0
+        };
+        let fence = fence::raise(tx).await.map_err(OpenError::Database)?;
+        let ran = migrations.run(tx).await;
+        let refused = fence.lift(tx).await.map_err(OpenError::Database)?;
+        match (ran, refused) {
+            (Err(error), None | Some(Refused::TransactionEnded)) => {
+                return Err(OpenError::Migrations(fence::vacuum_or(error)));
+            }
+            (_, Some(refused)) => return Err(OpenError::Migrations(Box::new(refused))),
+            (Ok(()), None) => {}
+        }
+        if keys_off && broken_keys(tx).await.map_err(OpenError::Database)? > broken {
             return Err(OpenError::Migrations(
                 "the migrations left a row that breaks a foreign key".into(),
             ));

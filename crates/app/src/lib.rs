@@ -13,9 +13,11 @@
 //!
 //! This crate uses tokio's timer.
 
+mod fence;
 mod library;
 mod pacer;
 
+pub use fence::Refused;
 pub use library::{
     BoxError, Config, Hooks, Library, Migrations, OPEN_STEP_ROWS, OpenError, Opened, Problem,
     Settled,
