@@ -467,7 +467,8 @@ async fn a_held_write_a_change_from_elsewhere_repeats_is_kept() {
 /// moved as any row is, collected whole or in steps of one: no collect writes the entity back.
 #[tokio::test]
 async fn a_row_held_for_its_size_given_an_entity_then_deleted_or_moved_is_sent_so() {
-    let schema = ["CREATE TABLE w (a REAL NOT NULL, b TEXT NOT NULL, v TEXT, PRIMARY KEY (a, b))"];
+    let schema =
+        ["CREATE TABLE w (a INTEGER NOT NULL, b TEXT NOT NULL, v TEXT, PRIMARY KEY (a, b))"];
     let registry = || {
         Registry::new(vec![
             Collection::natural("w", "w", &["a", "b"])
@@ -479,7 +480,7 @@ async fn a_row_held_for_its_size_given_an_entity_then_deleted_or_moved_is_sent_s
     };
     let writes: [(&str, &[&str]); 2] = [
         ("DELETE FROM w", &[]),
-        ("UPDATE w SET b = 'y', v = 'mine'", &["0.5 y mine"]),
+        ("UPDATE w SET b = 'y', v = 'mine'", &["5 y mine"]),
     ];
     for (write, end) in writes {
         for steps in [false, true] {
@@ -496,12 +497,12 @@ async fn a_row_held_for_its_size_given_an_entity_then_deleted_or_moved_is_sent_s
             }
             let mut hub = Vec::new();
             peers[0]
-                .run("INSERT INTO w VALUES (0.5, 'x', 'theirs')")
+                .run("INSERT INTO w VALUES (5, 'x', 'theirs')")
                 .await;
             peers[0].push(&mut hub).await;
             later();
             peers[1]
-                .run(&format!("INSERT INTO w VALUES (0.5, 'x', '{}')", long()))
+                .run(&format!("INSERT INTO w VALUES (5, 'x', '{}')", long()))
                 .await;
             assert!(peers[1].push(&mut hub).await.is_empty(), "{case}");
             peers[1].pull(&hub).await;
