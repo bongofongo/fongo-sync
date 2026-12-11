@@ -621,7 +621,6 @@ fn a_body_sent_in_chunks_or_after_100_continue_is_read() {
 /// server refuses the id, and the device list the repeat reads answers `library_deleted`, which
 /// the repeat reports.
 #[tokio::test]
-#[ignore = "reproduction: a create repeated after its library was deleted reports library_exists"]
 async fn a_create_repeated_after_its_library_was_deleted_reports_it_deleted() {
     let server = TestServer::new();
     let made = Credentials::for_new_library().unwrap();

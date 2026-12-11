@@ -37,7 +37,8 @@ pub enum Standing {
     /// slow timer: once the subscription is renewed the library is served as before.
     LibraryLapsed,
     /// [`ErrorCode::LibraryDeleted`]: the server deleted its copy of the library, as a hosted
-    /// service may after a subscription lapses. What this device holds stays. Stop syncing and
+    /// service may after a subscription lapses, and never creates its id again, so a create with
+    /// its credentials gets this too. What this device holds stays. Stop syncing and
     /// tell the user that the server no longer holds the library. To carry on in a new library
     /// with what the devices hold, each moves there with
     /// [`move_to_library`](crate::move_to_library).
