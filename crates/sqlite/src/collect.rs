@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fongo_sync_core::eval::Target;
 use fongo_sync_core::model::{FieldKind, Identity, Row};
 use fongo_sync_core::plan::{self, FieldEdit, NewEntity};
-use fongo_sync_core::source::Overlay;
+use fongo_sync_core::source::{Overlay, Source};
 use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 
 use crate::db::{Db, as_blob, as_gid, as_int, as_text};
@@ -34,7 +34,7 @@ use crate::registry::{Key, Kind};
 use crate::replica::{
     Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
 };
-use crate::store::Facts;
+use crate::store::Remembered;
 use crate::tables::{self, local_of, minted_key, read_row};
 
 /// Where a marked row stands in the order rows are collected in: the number of its last write,
@@ -389,7 +389,7 @@ impl Replica {
         // An entity whose target cannot be determined waits, and so does every row naming a row
         // made for it, before anything records a reference to that row's fresh gid.
         let ev = self.evaluator();
-        let facts = Facts { db };
+        let facts = Remembered::new(db);
         let mut session = ev.session(&facts);
         for item in items.iter_mut() {
             if !item.waits
@@ -608,7 +608,11 @@ impl Replica {
                 let new = match item.new {
                     Some(gid) => Some(NewEntity {
                         gid,
-                        known: facts.claims_of(gid)?.iter().any(|k| k.collection == name),
+                        known: facts
+                            .facts
+                            .claims_of(gid)?
+                            .iter()
+                            .any(|k| k.collection == name),
                     }),
                     None => None,
                 };
@@ -642,7 +646,12 @@ impl Replica {
                                 collection: name.clone(),
                                 gid: base_holder(db, &name, &ch.field, t)?,
                                 key: item.key.clone(),
-                                base: facts.register(&self.schema, &name, &members, &ch.field)?,
+                                base: facts.facts.register(
+                                    &self.schema,
+                                    &name,
+                                    &members,
+                                    &ch.field,
+                                )?,
                                 change: ch.clone(),
                             });
                         }
@@ -670,6 +679,7 @@ impl Replica {
             earlier,
         );
         let (moved, read) = self.rehomed(&facts, &changes);
+        drop(facts);
         if through.is_some() && !moved.is_empty() {
             decided.extend(read);
         }
@@ -918,11 +928,12 @@ impl Replica {
         if changes.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let facts = Facts { db: cx.db };
+        let facts = Remembered::new(cx.db);
         let ev = self.evaluator();
         let written = grouped(&mut ev.session(&facts), &changes, 0);
         let bases = cx.bases.len();
         self.write_to_the_living(cx, &facts, &mut changes, written, bases, false, true);
+        drop(facts);
         self.merge(cx, &changes, true)
     }
 
@@ -956,7 +967,7 @@ impl Replica {
     /// make one live or move one into another group.
     pub(crate) fn rehomed(
         &self,
-        facts: &Facts<'_>,
+        facts: &impl Source,
         changes: &[Change],
     ) -> (Vec<Change>, Vec<(String, Gid)>) {
         if !changes.iter().any(|ch| self.kills(ch) || self.revives(ch)) {
@@ -989,7 +1000,7 @@ impl Replica {
     fn write_to_the_living(
         &self,
         cx: &mut Ctx,
-        facts: &Facts<'_>,
+        facts: &Remembered<'_>,
         changes: &mut [Change],
         written: Vec<(std::ops::Range<usize>, String, Gid)>,
         bases: usize,

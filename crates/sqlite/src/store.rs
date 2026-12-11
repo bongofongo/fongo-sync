@@ -1,8 +1,9 @@
 //! The facts `fongo_sync_core::source` describes, kept in the kernel's tables and read back
 //! through the indexed questions of [`Source`].
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fongo_sync_core::model::Schema;
 use fongo_sync_core::source::{Alias, Body, Claim, Entry, Fact, Slot, Source, keep};
@@ -867,6 +868,149 @@ impl Source for Facts<'_> {
     }
 }
 
+/// A value as a key, equal only to the same value bit for bit.
+#[derive(PartialEq, Eq, Hash)]
+enum Bits {
+    Null,
+    Int(i64),
+    Real(u64),
+    Text(String),
+    Blob(Vec<u8>),
+    Ref(Gid),
+}
+
+impl From<&Value> for Bits {
+    fn from(value: &Value) -> Bits {
+        match value {
+            Value::Null => Bits::Null,
+            Value::Int(n) => Bits::Int(*n),
+            Value::Real(r) => Bits::Real(r.to_bits()),
+            Value::Text(t) => Bits::Text(t.clone()),
+            Value::Blob(b) => Bits::Blob(b.clone()),
+            Value::Ref(g) => Bits::Ref(*g),
+        }
+    }
+}
+
+type HoldingKey = (String, Vec<(String, Bits)>);
+type HoldersKey = (usize, String, Vec<(String, Vec<Bits>)>);
+
+/// The facts while nothing writes them: each question is read from the tables once and answered
+/// again from memory, so the passes an operation makes over one step's facts read each once. A
+/// write while one is held would leave its answers stale; a debug build fails at the next question
+/// or at the drop after one.
+pub(crate) struct Remembered<'a> {
+    pub facts: Facts<'a>,
+    written: u64,
+    claims: RefCell<HashMap<Gid, Vec<Claim>>>,
+    entries: RefCell<HashMap<(String, Gid), Vec<Entry>>>,
+    aliases: RefCell<HashMap<Gid, Vec<Alias>>>,
+    holding: RefCell<HashMap<HoldingKey, Vec<Gid>>>,
+    holders: RefCell<HashMap<HoldersKey, (usize, Vec<Gid>)>>,
+}
+
+impl<'a> Remembered<'a> {
+    pub(crate) fn new(db: &'a Db) -> Remembered<'a> {
+        Remembered {
+            facts: Facts { db },
+            written: db.facts_written(),
+            claims: RefCell::default(),
+            entries: RefCell::default(),
+            aliases: RefCell::default(),
+            holding: RefCell::default(),
+            holders: RefCell::default(),
+        }
+    }
+
+    fn unchanged(&self) {
+        debug_assert_eq!(
+            self.facts.db.facts_written(),
+            self.written,
+            "a write landed on the facts while they were remembered"
+        );
+    }
+}
+
+impl Drop for Remembered<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.unchanged();
+        }
+    }
+}
+
+impl Source for Remembered<'_> {
+    fn claims(&self, gid: Gid) -> Vec<Claim> {
+        self.unchanged();
+        let mut memory = self.claims.borrow_mut();
+        memory
+            .entry(gid)
+            .or_insert_with(|| self.facts.claims(gid))
+            .clone()
+    }
+
+    fn entries(&self, collection: &str, gid: Gid) -> Vec<Entry> {
+        self.unchanged();
+        let mut memory = self.entries.borrow_mut();
+        memory
+            .entry((collection.to_string(), gid))
+            .or_insert_with(|| self.facts.entries(collection, gid))
+            .clone()
+    }
+
+    fn aliases(&self, gid: Gid) -> Vec<Alias> {
+        self.unchanged();
+        let mut memory = self.aliases.borrow_mut();
+        memory
+            .entry(gid)
+            .or_insert_with(|| self.facts.aliases(gid))
+            .clone()
+    }
+
+    fn holding(&self, collection: &str, fields: &[(&str, &Value)]) -> Vec<Gid> {
+        self.unchanged();
+        let key = (
+            collection.to_string(),
+            fields
+                .iter()
+                .map(|&(f, v)| (f.to_string(), Bits::from(v)))
+                .collect(),
+        );
+        let mut memory = self.holding.borrow_mut();
+        memory
+            .entry(key)
+            .or_insert_with(|| self.facts.holding(collection, fields))
+            .clone()
+    }
+
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>) {
+        self.unchanged();
+        let key = (
+            std::ptr::from_ref(schema) as usize,
+            collection.to_string(),
+            fields
+                .iter()
+                .map(|&(f, vs)| (f.to_string(), vs.iter().map(Bits::from).collect()))
+                .collect(),
+        );
+        let mut memory = self.holders.borrow_mut();
+        memory
+            .entry(key)
+            .or_insert_with(|| self.facts.holders(schema, collection, fields))
+            .clone()
+    }
+
+    fn gids(&self) -> Vec<Gid> {
+        self.unchanged();
+        self.facts.gids()
+    }
+}
+
 /// `texts` as a JSON array of strings.
 fn json_texts<'a>(texts: impl Iterator<Item = &'a str>) -> String {
     let mut out = String::from("[");
@@ -1143,6 +1287,60 @@ mod tests {
         db.check().unwrap();
     }
 
+    /// Every answer `source` gives to the questions the evaluator asks about `gids` and `fields`.
+    fn answers(
+        source: &impl Source,
+        schema: &Schema,
+        gids: &[Gid],
+        fields: &[(&str, Vec<Value>)],
+    ) -> Vec<String> {
+        let lists: Vec<(&str, &[Value])> = fields.iter().map(|(f, v)| (*f, v.as_slice())).collect();
+        let pairs: Vec<(&str, &Value)> = fields.iter().map(|(f, v)| (*f, &v[0])).collect();
+        let mut out = vec![format!("{:?}", source.gids())];
+        for &g in gids {
+            out.push(format!("{:?}", source.claims(g)));
+            out.push(format!("{:?}", source.aliases(g)));
+            for c in ["a", "b", "n"] {
+                out.push(format!("{:?}", source.entries(c, g)));
+            }
+        }
+        for c in ["a", "b", "n"] {
+            out.push(format!("{:?}", source.holding(c, &pairs)));
+            out.push(format!("{:?}", source.holders(schema, c, &lists)));
+        }
+        out
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a write landed on the facts while they were remembered")]
+    fn a_write_to_the_facts_while_they_are_remembered_fails_a_debug_build() {
+        let schema = schema();
+        let db = open();
+        let remembered = Remembered::new(&db);
+        let g = Gid([10; 16]);
+        assert!(remembered.claims(g).is_empty());
+        let fact = admit(&schema, &at(g, "p", Value::Int(1))).unwrap();
+        Facts { db: &db }.keep(&fact).unwrap();
+        let _ = remembered.claims(g);
+    }
+
+    #[test]
+    fn a_write_beside_the_facts_leaves_them_remembered() {
+        let db = open();
+        let remembered = Remembered::new(&db);
+        let g = Gid([10; 16]);
+        assert!(remembered.claims(g).is_empty());
+        db.exec(
+            "INSERT INTO fongo_meta (key, value) VALUES ('beside', 1)",
+            &[],
+        )
+        .unwrap();
+        assert!(remembered.claims(g).is_empty());
+        drop(remembered);
+        db.check().unwrap();
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 1024,
@@ -1154,6 +1352,40 @@ mod tests {
             },
             ..ProptestConfig::default()
         })]
+
+        /// Remembered facts answer every question as the facts do, and a question asked again
+        /// starts no statement.
+        #[test]
+        fn remembered_facts_answer_as_the_facts_and_read_each_question_once(
+            raw in proptest::collection::vec(any::<(u8, u8, u8, u8, u8, u8)>(), 0..120),
+            asked in proptest::collection::vec((0..4u8, any::<u8>(), 1..4u8), 1..4),
+        ) {
+            let schema = schema();
+            let (db, started) = open_counting();
+            let facts = Facts { db: &db };
+            for c in raw.into_iter().map(change) {
+                if let Some(fact) = admit(&schema, &c) {
+                    facts.keep(&fact).unwrap();
+                }
+            }
+            let gids: Vec<Gid> = (0..4).map(|g| Gid([10 + g; 16])).collect();
+            let fields: Vec<(&str, Vec<Value>)> = asked
+                .iter()
+                .map(|&(f, v, n)| {
+                    let values = (0..n).map(|k| value(v.wrapping_add(k * 2))).collect();
+                    (["p", "r", "o", DELETED][usize::from(f)], values)
+                })
+                .collect();
+            let remembered = Remembered::new(&db);
+            let first = answers(&remembered, &schema, &gids, &fields);
+            prop_assert_eq!(&first, &answers(&facts, &schema, &gids, &fields));
+            let before = started.load(AtomicOrdering::Relaxed);
+            let again = answers(&remembered, &schema, &gids, &fields);
+            prop_assert_eq!(&again, &first);
+            prop_assert_eq!(started.load(AtomicOrdering::Relaxed) - before, 1, "only gids() is read again");
+            drop(remembered);
+            db.check().unwrap();
+        }
 
         /// The adapter's `holders` names every gid the in-memory store names for the field the
         /// adapter chose, and nothing more once filtered as the definition says, choosing the

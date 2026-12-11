@@ -22,6 +22,9 @@ pub(crate) struct Db {
     failed: RefCell<Option<Error>>,
     /// How many texts read so far were not UTF-8, and so were read altered.
     altered: Cell<u64>,
+    /// In a debug build, the rows changed by statements that may write the facts, and the
+    /// rollbacks, which may undo such writes; see [`Db::facts_written`].
+    facts_written: Cell<u64>,
 }
 
 impl Db {
@@ -33,6 +36,7 @@ impl Db {
             statements: RefCell::new(HashMap::new()),
             failed: RefCell::new(None),
             altered: Cell::new(0),
+            facts_written: Cell::new(0),
         }
     }
 
@@ -175,6 +179,9 @@ impl Db {
                 }
             }
         });
+        if cfg!(debug_assertions) {
+            self.note_facts_written(sql, s);
+        }
         // SAFETY: resetting a statement that failed returns its error again, already read.
         unsafe {
             ffi::sqlite3_reset(s);
@@ -359,7 +366,37 @@ impl Db {
             ffi::sqlite3_step(stmt.as_ptr());
             ffi::sqlite3_reset(stmt.as_ptr());
         }
+        if cfg!(debug_assertions) {
+            self.note_facts_written(sql, stmt.as_ptr());
+        }
         Ok(())
+    }
+
+    /// Counts what `sql`, just run as `stmt`, may have changed of the facts: the rows it changed
+    /// if it writes and names a table of them, and one for a rollback.
+    fn note_facts_written(&self, sql: &str, stmt: *mut ffi::sqlite3_stmt) {
+        let words = sql.trim_start();
+        let rollback = words.len() >= 8 && words[..8].eq_ignore_ascii_case("ROLLBACK");
+        // SAFETY: the statement is prepared; reading whether it writes changes nothing.
+        let writes = unsafe { ffi::sqlite3_stmt_readonly(stmt) } == 0;
+        let names = ["fongo_claims", "fongo_shadow", "fongo_alias"]
+            .iter()
+            .any(|t| sql.contains(t));
+        if rollback {
+            self.facts_written.set(self.facts_written.get() + 1);
+        } else if writes && names {
+            // SAFETY: the handle is open and used by this thread only.
+            let changed = unsafe { ffi::sqlite3_changes64(self.raw.as_ptr()) };
+            self.facts_written
+                .set(self.facts_written.get() + u64::try_from(changed).unwrap_or(0));
+        }
+    }
+
+    /// In a debug build, how many rows the statements that may write the facts have changed and
+    /// how many rollbacks ran, since this opened: a read between two equal counts saw the facts
+    /// unchanged. Always 0 in a release build.
+    pub(crate) fn facts_written(&self) -> u64 {
+        self.facts_written.get()
     }
 }
 
