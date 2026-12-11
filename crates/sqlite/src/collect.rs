@@ -953,8 +953,7 @@ impl Replica {
     /// The writes that keep each group showing what its members killed by their owners held,
     /// each sent with its clock to every member live after `changes`, and the entities whose facts
     /// decided where; see [`fongo_sync_core::Rehomed`]. Nothing where no change can kill a member,
-    /// make one live or move one into another group, or where the answer needs more work than the
-    /// evaluator's limits allow.
+    /// make one live or move one into another group.
     pub(crate) fn rehomed(
         &self,
         facts: &Facts<'_>,
@@ -963,7 +962,7 @@ impl Replica {
         if !changes.iter().any(|ch| self.kills(ch) || self.revives(ch)) {
             return (Vec::new(), Vec::new());
         }
-        let rehomed = self.evaluator().rehomed(facts, changes).unwrap_or_default();
+        let rehomed = self.evaluator().rehomed(facts, changes);
         (rehomed.moved, rehomed.read)
     }
 

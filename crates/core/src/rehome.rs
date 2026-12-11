@@ -38,19 +38,18 @@ impl Evaluator<'_> {
     /// most one write a field to each member live after, so at most the fields times those
     /// members, however many members died; the members dead are read once each.
     ///
-    /// `Undetermined` if [`Evaluator::affected`] is, or a target it needs.
-    pub fn rehomed<S: Source>(
-        &self,
-        before: &S,
-        batch: &[Change],
-    ) -> Result<Rehomed, Undetermined> {
+    /// A member whose answer needs more work than the evaluator's limits allow lends nothing, and
+    /// a group whose answer does takes nothing; the other groups' moves stand. Where
+    /// [`Evaluator::affected`] needs more, every entity is looked at.
+    pub fn rehomed<S: Source>(&self, before: &S, batch: &[Change]) -> Rehomed {
         let schema = self.schema();
-        let groups = self.affected(before, batch)?;
         let after = Overlay::new(schema, before, batch);
+        let groups = self
+            .affected(before, batch)
+            .unwrap_or_else(|Undetermined| self.everything(&after));
         let mut was = self.session(before);
         let mut will = self.session(&after);
-        let mut moved: Vec<Change> = Vec::new();
-        let mut sent = BTreeSet::new();
+        let mut moves = Moves::default();
         let mut looked = BTreeSet::new();
         let mut revived = BTreeSet::new();
         for (collection, gid) in &groups {
@@ -62,62 +61,104 @@ impl Evaluator<'_> {
                 continue;
             };
             let coll = &schema.collections[home];
-            let old = was.shared(collection, *gid)?;
-            if !old.live.is_empty() && looked.insert((collection.clone(), old.canonical)) {
+            if let Ok(old) = was.shared(collection, *gid)
+                && !old.live.is_empty()
+                && looked.insert((collection.clone(), old.canonical))
+            {
                 // The dying members, by the group each is in after the batch.
                 let mut dying: BTreeMap<Gid, (Rc<Target>, Vec<Gid>)> = BTreeMap::new();
                 for &m in &old.live {
-                    if will.member_live(m)? || deleted(&mut will, m)? {
-                        continue;
+                    if let Ok(Some(new)) = dies_into(&mut will, collection, m) {
+                        dying
+                            .entry(new.canonical)
+                            .or_insert_with(|| (new.clone(), Vec::new()))
+                            .1
+                            .push(m);
                     }
-                    let new = will.shared(collection, m)?;
-                    if new.live.is_empty() {
-                        continue;
-                    }
-                    dying
-                        .entry(new.canonical)
-                        .or_insert_with(|| (new.clone(), Vec::new()))
-                        .1
-                        .push(m);
                 }
-                let shown = if dying.is_empty() {
-                    Vec::new()
-                } else {
-                    was.shown(home, &old.live)?
-                };
-                for (new, dead) in dying.values() {
-                    let now = will.shown(home, &new.live)?;
-                    let out = lent(coll, &shown, &now, dead, &mut was)?;
-                    send(coll, out, new, &mut will, &mut sent, &mut moved)?;
+                if !dying.is_empty()
+                    && let Ok(shown) = was.shown(home, &old.live)
+                {
+                    for (new, dead) in dying.values() {
+                        moves.whole(|moves| {
+                            let now = will.shown(home, &new.live)?;
+                            let out = lent(coll, &shown, &now, dead, &mut was)?;
+                            send(coll, out, new, &mut will, moves)
+                        });
+                    }
                 }
             }
-            let new = will.shared(collection, *gid)?;
+            let Ok(new) = will.shared(collection, *gid) else {
+                continue;
+            };
             if new.live.is_empty() || !revived.insert((collection.clone(), new.canonical)) {
                 continue;
             }
             let mut lending = Vec::new();
             for &m in &new.members {
-                if will.member_live(m)?
-                    || deleted(&mut will, m)?
-                    || !was.shared(collection, m)?.live.is_empty()
-                {
-                    continue;
+                if matches!(lends(&mut was, &mut will, collection, m), Ok(true)) {
+                    lending.push(m);
                 }
-                lending.push(m);
             }
             if lending.is_empty() {
                 continue;
             }
-            let shown = will.shown(home, &lending)?;
-            let now = will.shown(home, &new.live)?;
-            let out = lent(coll, &shown, &now, &lending, &mut will)?;
-            send(coll, out, &new, &mut will, &mut sent, &mut moved)?;
+            moves.whole(|moves| {
+                let shown = will.shown(home, &lending)?;
+                let now = will.shown(home, &new.live)?;
+                let out = lent(coll, &shown, &now, &lending, &mut will)?;
+                send(coll, out, &new, &mut will, moves)
+            });
         }
-        Ok(Rehomed {
-            moved,
+        Rehomed {
+            moved: moves.moved,
             read: will.consulted(),
-        })
+        }
     }
+}
+
+/// The writes moved, each to a member once.
+#[derive(Default)]
+struct Moves {
+    sent: BTreeSet<(Gid, String, Hlc)>,
+    moved: Vec<Change>,
+}
+
+impl Moves {
+    /// Keeps the moves `find` adds only if it answers.
+    fn whole(&mut self, find: impl FnOnce(&mut Self) -> Result<(), Undetermined>) {
+        let mark = self.moved.len();
+        if find(self).is_err() {
+            for ch in self.moved.drain(mark..) {
+                self.sent.remove(&(ch.gid, ch.field, ch.clock));
+            }
+        }
+    }
+}
+
+/// The group `m`, live before the batch, is in after it, where `m` dies in it with its owner,
+/// not deleted itself, and the group keeps a live member.
+fn dies_into<S: Source>(
+    will: &mut Session<'_, S>,
+    collection: &str,
+    m: Gid,
+) -> Result<Option<Rc<Target>>, Undetermined> {
+    if will.member_live(m)? || deleted(will, m)? {
+        return Ok(None);
+    }
+    let new = will.shared(collection, m)?;
+    Ok((!new.live.is_empty()).then_some(new))
+}
+
+/// Whether `m`, of a group live after the batch, lends to it: dead after, not deleted itself,
+/// and in no live group before.
+fn lends<S: Source, T: Source>(
+    was: &mut Session<'_, S>,
+    will: &mut Session<'_, T>,
+    collection: &str,
+    m: Gid,
+) -> Result<bool, Undetermined> {
+    Ok(!will.member_live(m)? && !deleted(will, m)? && was.shared(collection, m)?.live.is_empty())
 }
 
 /// Whether `m` holds `$deleted` = 1.
@@ -206,8 +247,7 @@ fn send<S: Source>(
     out: Vec<(String, Value, Hlc)>,
     new: &Target,
     will: &mut Session<'_, S>,
-    sent: &mut BTreeSet<(Gid, String, Hlc)>,
-    moved: &mut Vec<Change>,
+    moves: &mut Moves,
 ) -> Result<(), Undetermined> {
     for (field, value, clock) in out {
         let set = coll.together.iter().find(|s| s.contains(&field));
@@ -232,8 +272,8 @@ fn send<S: Source>(
                     _ => false,
                 },
             };
-            if !passed && sent.insert((to, field.clone(), clock)) {
-                moved.push(Change {
+            if !passed && moves.sent.insert((to, field.clone(), clock)) {
+                moves.moved.push(Change {
                     collection: new.collection.clone(),
                     gid: to,
                     field: field.clone(),

@@ -271,7 +271,6 @@ fn an_alias_chain_longer_than_the_region_limit_is_undetermined_from_every_end() 
 /// thing and the first member's: the second member takes the later name, though which groups the
 /// chain's members are in is undetermined.
 #[test]
-#[ignore = "reproduction: one group undetermined drops the moves of every group in the batch"]
 fn a_group_undetermined_takes_nothing_from_another_dying_in_the_same_batch() {
     let schema = things();
     let mut changes = vec![
@@ -302,7 +301,7 @@ fn a_group_undetermined_takes_nothing_from_another_dying_in_the_same_batch() {
     });
     assert_eq!(tight.target(&before, "bits", wide(0)), Err(Undetermined));
     assert_eq!(
-        tight.rehomed(&before, &batch).unwrap_or_default().moved,
+        tight.rehomed(&before, &batch).moved,
         [change("bits", wide(101), "name", Value::Int(2), 4)]
     );
 }
