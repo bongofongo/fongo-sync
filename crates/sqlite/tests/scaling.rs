@@ -1,9 +1,12 @@
 //! How the rows SQLite visits grow with the rows a replica works on. Each test does one kind of
 //! work over `N` books, each with a note and a tag, and over ten times as many, counting the
-//! statements run and the steps SQLite's virtual machine takes, which grow with the rows visited.
+//! statements run, the steps SQLite's virtual machine takes, which grow with the rows visited, the
+//! rows scanned in full, and the pages read, which show what a single step reads, as `count(*)`
+//! does.
 //! Ten times the rows may cost at most a little more than ten times as much: work that grows with
 //! the square of the rows costs a hundred times as much, and fails. Idle work may cost no more at
-//! all. Counts, unlike times, answer the same on a loaded machine.
+//! all. Counts, unlike times, answer the same on a loaded machine. `make speed` runs these with
+//! the speed ratchet in `crates/client/tests/speed.rs`.
 
 mod support;
 
@@ -118,18 +121,24 @@ async fn apply_in_parts(replica: &Replica, conn: &mut SqliteConnection, changes:
     }
 }
 
-/// Requires `large`, the cost of ten times the rows of `small`, to be at most twelve and a half
-/// times it, and says where the work went when it is not.
+/// Requires `large`, the cost of ten times the rows of `small`, to be at most eleven times it in
+/// statements and steps, twelve and a half in rows scanned and sixteen in pages, and says where
+/// the work went when it is not. Work grows here by 9.8 to 10.1 times in statements and steps, and
+/// by up to 10.9 in rows scanned, a step's few scans of small tables weighing less in the larger;
+/// pages grow by up to 14, since a lookup reads a page for each level of an index, and one ten
+/// times as large may be a level deeper. A term of n log n rows passes as long as it is less than
+/// about a quarter of the work; the speed ratchet, at its fixed size, holds the whole of it.
 fn linear(what: &str, small: &Tally, large: &Tally) {
     let (s, l) = (small.total(), large.total());
     eprintln!("{what}: {s}; ten times the rows, {l}");
-    for (name, a, b) in [
-        ("statements", s.statements, l.statements),
-        ("steps", s.steps, l.steps),
-        ("rows scanned", s.scanned, l.scanned),
+    for (name, a, b, most) in [
+        ("statements", s.statements, l.statements, 11 * s.statements),
+        ("steps", s.steps, l.steps, 11 * s.steps),
+        ("rows scanned", s.scanned, l.scanned, s.scanned * 25 / 2),
+        ("pages", s.pages, l.pages, 16 * s.pages),
     ] {
         assert!(
-            b <= a * 25 / 2 + 100,
+            b <= most + 100,
             "{what}: {name} grew from {a} to {b} over ten times the rows. The busiest at {N}:\n{}\
              and at ten times as many:\n{}",
             small.busiest(8),
@@ -162,11 +171,60 @@ async fn collect_and_apply(books: u32) -> [Tally; 2] {
 }
 
 #[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
 async fn collecting_in_steps_and_applying_in_parts_cost_in_proportion_to_the_rows() {
     let [collect, apply] = collect_and_apply(N).await;
     let [collect_10, apply_10] = collect_and_apply(N * 10).await;
     linear("collect in steps", &collect, &collect_10);
     linear("apply in parts", &apply, &apply_10);
+}
+
+/// Changes a page of sending takes.
+const PAGE: u32 = 500;
+
+/// What sending the changes of `books` books written since the last send cost, the outbox read a
+/// page at a time and each page acknowledged, as a client sends; and how many changes went.
+async fn sent(books: u32) -> (Tally, u64) {
+    let replica = Replica::new(registry(true));
+    let mut conn = database().await;
+    replica.install(&mut conn).await.unwrap();
+    write_books(&mut conn, 1, books).await;
+    collect_in_steps(&replica, &mut conn).await;
+    drain(&replica, &mut conn).await;
+    write_books(&mut conn, books + 1, books).await;
+    collect_in_steps(&replica, &mut conn).await;
+    let visits = Visits::watch(&mut conn).await;
+    let mut changes = 0;
+    loop {
+        let outbox = replica.outbox(&mut conn, PAGE).await.unwrap();
+        if outbox.changes.is_empty() {
+            break;
+        }
+        changes += outbox.changes.len() as u64;
+        replica
+            .acknowledge(&mut conn, outbox.through)
+            .await
+            .unwrap();
+    }
+    (visits.take(), changes)
+}
+
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn sending_costs_in_proportion_to_the_changes_and_a_few_statements_a_page() {
+    let (small, changes) = sent(N).await;
+    let (large, changes_10) = sent(N * 10).await;
+    linear("send in pages", &small, &large);
+    for (tally, changes) in [(small, changes), (large, changes_10)] {
+        let c = tally.total();
+        let pages = changes.div_ceil(u64::from(PAGE)) + 1;
+        assert!(
+            c.statements <= 30 * pages && c.scanned <= changes + 100,
+            "sending {changes} changes in pages of {PAGE}: {c}, where a page takes a few \
+             statements and each change is stepped through once:\n{}",
+            tally.busiest(8)
+        );
+    }
 }
 
 /// What installing `replica` in steps cost: a first step, then steps of collecting until none is
@@ -203,6 +261,7 @@ async fn declared(books: u32) -> Tally {
 }
 
 #[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
 async fn an_identity_declared_over_rows_held_costs_in_proportion_to_them() {
     let small = declared(N).await;
     let large = declared(N * 10).await;
@@ -226,6 +285,7 @@ async fn first_install(books: u32) -> Tally {
 }
 
 #[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
 async fn a_first_install_in_steps_costs_in_proportion_to_the_rows() {
     let small = first_install(N).await;
     let large = first_install(N * 10).await;
@@ -248,6 +308,7 @@ async fn captured(books: u32) -> Tally {
 }
 
 #[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
 async fn captured_writes_cost_in_proportion_to_the_rows() {
     let small = captured(N).await;
     let large = captured(N * 10).await;
@@ -271,6 +332,7 @@ async fn idle(books: u32) -> Tally {
 }
 
 #[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
 async fn idle_work_costs_the_same_however_many_rows_a_library_holds() {
     let small = idle(N).await;
     let large = idle(N * 10).await;

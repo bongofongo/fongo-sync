@@ -1,7 +1,8 @@
 //! Counts what SQLite does on a connection, statement by statement: the statements it runs, the
-//! steps of its virtual machine they take, and the rows they step through in full scans of a
-//! table. A row a statement visits costs steps, so steps grow with the rows visited; and unlike
-//! times, they answer the same on a loaded machine.
+//! steps of its virtual machine they take, the rows they step through in full scans of a table,
+//! and the pages of the database they read. A row a statement visits costs steps, so steps grow
+//! with the rows visited; but one step can read a whole table, as `count(*)` does, and only the
+//! pages show that. Unlike times, all of them answer the same on a loaded machine.
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_int, c_uint, c_void};
@@ -10,13 +11,14 @@ use std::sync::{Arc, Mutex};
 use libsqlite3_sys as ffi;
 use sqlx::{Connection, SqliteConnection};
 
-/// What statements cost: how many ran, the virtual machine steps they took, and the rows they
-/// stepped through in full scans.
+/// What statements cost: how many ran, the virtual machine steps they took, the rows they
+/// stepped through in full scans, and the pages they read, found in SQLite's cache or not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cost {
     pub statements: u64,
     pub steps: u64,
     pub scanned: u64,
+    pub pages: u64,
 }
 
 impl std::ops::AddAssign for Cost {
@@ -24,6 +26,7 @@ impl std::ops::AddAssign for Cost {
         self.statements += other.statements;
         self.steps += other.steps;
         self.scanned += other.scanned;
+        self.pages += other.pages;
     }
 }
 
@@ -31,8 +34,8 @@ impl std::fmt::Display for Cost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} statements, {} steps, {} rows scanned",
-            self.statements, self.steps, self.scanned
+            "{} statements, {} steps, {} rows scanned, {} pages",
+            self.statements, self.steps, self.scanned, self.pages
         )
     }
 }
@@ -61,8 +64,8 @@ impl Tally {
                 let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 let text: String = text.chars().take(160).collect();
                 format!(
-                    "{:>8} runs {:>10} steps {:>9} scanned  {text}\n",
-                    c.statements, c.steps, c.scanned
+                    "{:>8} runs {:>10} steps {:>9} scanned {:>10} pages  {text}\n",
+                    c.statements, c.steps, c.scanned, c.pages
                 )
             })
             .collect()
@@ -72,6 +75,29 @@ impl Tally {
 pub struct Visits {
     db: *mut ffi::sqlite3,
     state: Arc<Mutex<Tally>>,
+}
+
+/// Where [`Visits::take`] counts the pages read since the last statement finished: those a
+/// statement still running read.
+const UNFINISHED: &str = "(pages read by statements not finished)";
+
+/// The pages `db` read since this was last asked, found in its cache or not, starting again.
+///
+/// # Safety
+///
+/// `db` is open.
+unsafe fn pages(db: *mut ffi::sqlite3) -> u64 {
+    let mut total = 0;
+    for op in [
+        ffi::SQLITE_DBSTATUS_CACHE_HIT,
+        ffi::SQLITE_DBSTATUS_CACHE_MISS,
+    ] {
+        let (mut now, mut most) = (0, 0);
+        // SAFETY: the caller's.
+        unsafe { ffi::sqlite3_db_status(db, op, &mut now, &mut most, 1) };
+        total += u64::try_from(now).unwrap_or(0);
+    }
+    total
 }
 
 /// What each statement prepared on `db` has counted since it was last read, read and started
@@ -96,6 +122,7 @@ unsafe fn unread(db: *mut ffi::sqlite3) -> Vec<(String, Cost)> {
                         statements: 0,
                         steps: u64::try_from(steps).unwrap_or(0),
                         scanned: u64::try_from(scanned).unwrap_or(0),
+                        pages: 0,
                     },
                 ));
             }
@@ -118,10 +145,12 @@ unsafe extern "C" fn profiled(
     // statement that just finished a run, whose counters and text live as long as it does.
     let state = unsafe { &*ctx.cast::<Mutex<Tally>>() };
     let stmt = stmt.cast::<ffi::sqlite3_stmt>();
-    let (steps, scanned, text) = unsafe {
+    // The pages since the last statement finished are this one's: statements run one at a time.
+    let (steps, scanned, pages, text) = unsafe {
         (
             ffi::sqlite3_stmt_status(stmt, ffi::SQLITE_STMTSTATUS_VM_STEP, 1),
             ffi::sqlite3_stmt_status(stmt, ffi::SQLITE_STMTSTATUS_FULLSCAN_STEP, 1),
+            pages(ffi::sqlite3_db_handle(stmt)),
             ffi::sqlite3_sql(stmt),
         )
     };
@@ -137,6 +166,7 @@ unsafe extern "C" fn profiled(
         statements: 1,
         steps: u64::try_from(steps).unwrap_or(0),
         scanned: u64::try_from(scanned).unwrap_or(0),
+        pages,
     };
     0
 }
@@ -158,6 +188,8 @@ impl Visits {
         assert_eq!(status, ffi::SQLITE_OK);
         // SAFETY: the handle is locked.
         drop(unsafe { unread(db) });
+        // SAFETY: the handle is locked.
+        unsafe { pages(db) };
         Visits { db, state }
     }
 
@@ -168,6 +200,11 @@ impl Visits {
         // SAFETY: the caller keeps the connection open and running nothing.
         for (text, cost) in unsafe { unread(self.db) } {
             *tally.0.entry(text).or_default() += cost;
+        }
+        // SAFETY: as above.
+        let pages = unsafe { pages(self.db) };
+        if pages > 0 {
+            tally.0.entry(UNFINISHED.into()).or_default().pages += pages;
         }
         std::mem::take(&mut *tally)
     }
