@@ -868,6 +868,9 @@ pub(crate) struct Ctx<'d> {
     pub beside: Vec<Unsendable>,
     /// Rows collecting left waiting behind a row it held back whole, by collection and key.
     pub behind: Vec<(String, String)>,
+    /// Whether `sqlite_sequence` was there when first asked. An application's `AUTOINCREMENT`
+    /// table creates it along with itself, so the answer holds for the rest of the operation.
+    pub sequence: Option<bool>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -931,6 +934,7 @@ impl<'d> Ctx<'d> {
             unsendable: Vec::new(),
             beside: Vec::new(),
             behind: Vec::new(),
+            sequence: None,
         })
     }
 
