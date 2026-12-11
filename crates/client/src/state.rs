@@ -404,13 +404,16 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
             .await?;
     match moved {
         None => Ok(()),
-        Some(to) => Err(Error::MovedAway {
-            to: LibraryId(
-                to.try_into()
-                    .map_err(|_| corrupt("a library moved to is not 16 bytes"))?,
-            ),
-        }),
+        Some(to) => Err(moved_away(to)?),
     }
+}
+
+/// The refusal of a library the database moved from, naming the library `to` it moved to.
+fn moved_away(to: Vec<u8>) -> Result<Error, Error> {
+    let to = to
+        .try_into()
+        .map_err(|_| corrupt("a library moved to is not 16 bytes"))?;
+    Ok(Error::MovedAway { to: LibraryId(to) })
 }
 
 /// Adds each of `columns` that `table` lacks.
@@ -1347,7 +1350,8 @@ pub(crate) async fn resend_all(
 /// Moves this database's record from library `from` to `to`, in one transaction, records that it
 /// moved from `from`, and puts every change the replica keeps in its outbox again; see
 /// [`crate::move_to_library`]. Changes nothing where no record of `from` is kept, where it moved
-/// from `from` already, or where `from` is `to`.
+/// from `from` to `to` already, or where `from` is `to`; refuses a move from a library it left for
+/// another.
 pub(crate) async fn move_library(
     conn: &mut SqliteConnection,
     replica: &fongo_sync_sqlite::Replica,
@@ -1362,14 +1366,23 @@ pub(crate) async fn move_library(
     }
     let mut tx = writing(conn).await?;
     let (from, to) = (&from.0[..], &to.0[..]);
-    let kept = sqlx::query(
-        "SELECT 1 FROM fongo_client_state WHERE library = ?1
-           AND NOT EXISTS (SELECT 1 FROM fongo_client_moved WHERE library = ?1)",
-    )
-    .bind(from)
-    .fetch_optional(&mut *tx)
-    .await?
-    .is_some();
+    let moved: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT moved_to FROM fongo_client_moved WHERE library = ?")
+            .bind(from)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(moved) = moved {
+        tx.rollback().await?;
+        return match moved_away(moved)? {
+            Error::MovedAway { to: there } if there.0[..] == *to => Ok(0),
+            refused => Err(refused),
+        };
+    }
+    let kept = sqlx::query("SELECT 1 FROM fongo_client_state WHERE library = ?")
+        .bind(from)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
     if !kept {
         tx.rollback().await?;
         return Ok(0);

@@ -130,7 +130,9 @@ pub enum Error {
     TransactionEnded,
     /// The connection cannot be trusted: SQLite has a transaction open on it, or sqlx counts one
     /// that SQLite does not have. Either a sync found it so before reading or writing anything, or
-    /// a sync that failed left it so, and `source` is that failure. Finish a transaction the
+    /// a sync that failed left it so, and `source` is that failure; or [`crate::move_to_library`]
+    /// found sqlx counting a transaction SQLite does not have, and changed nothing. Finish a
+    /// transaction the
     /// application opened; otherwise close the connection, awaiting the close, before writing
     /// anything more, and open a fresh one. A pooled connection is detached and closed rather
     /// than given back.

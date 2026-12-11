@@ -1047,3 +1047,61 @@ async fn a_move_inside_the_applications_transaction_takes_effect_with_its_commit
     assert_eq!(b.rows().await, a.rows().await);
     assert_eq!(b.column("SELECT body FROM notes").await, ["not sent"]);
 }
+
+/// A move from a library the database already left for another is refused, naming that one,
+/// and changes nothing: the database never moved to the library asked for. The same move made
+/// again changes nothing and returns 0.
+#[tokio::test]
+async fn a_move_from_a_library_left_for_another_is_refused_naming_it() {
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Dev::new(made.clone()).await;
+    a.book("Middlemarch", 1).await;
+    a.sync(&server).await.unwrap();
+    let old = made.library_id();
+    let [left_for, other] = [
+        create_library(&server, now).await.unwrap().library_id(),
+        create_library(&server, now).await.unwrap().library_id(),
+    ];
+    assert!(
+        move_to_library(&mut a.conn, &a.replica, old, left_for)
+            .await
+            .unwrap()
+            > 0
+    );
+    let tables = a.tables().await;
+    moved_away(
+        move_to_library(&mut a.conn, &a.replica, old, other).await,
+        left_for,
+    );
+    assert_eq!(a.tables().await, tables);
+    assert_eq!(
+        move_to_library(&mut a.conn, &a.replica, old, left_for)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(a.tables().await, tables);
+}
+
+/// Where sqlx counts a transaction that SQLite has already ended, a move would commit on its own,
+/// out of the caller's reach, so it is refused and changes nothing.
+#[tokio::test]
+async fn a_move_on_a_connection_whose_transaction_sqlite_ended_is_refused() {
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Dev::new(made.clone()).await;
+    a.book("Middlemarch", 1).await;
+    a.sync(&server).await.unwrap();
+    let new = create_library(&server, now).await.unwrap().library_id();
+    let tables = a.tables().await;
+    let mut tx = a.conn.begin().await.unwrap();
+    sqlx::query("COMMIT").execute(&mut *tx).await.unwrap();
+    let refused = move_to_library(&mut tx, &a.replica, made.library_id(), new).await;
+    assert!(
+        matches!(refused, Err(Error::ConnectionUnsound { source: None })),
+        "{refused:?}"
+    );
+    drop(tx);
+    assert_eq!(a.tables().await, tables);
+}

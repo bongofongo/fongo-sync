@@ -2,10 +2,11 @@
 
 use fongo_sync_protocol::LibraryId;
 use fongo_sync_sqlite::Replica;
-use sqlx::SqliteConnection;
+use sqlx::{Connection, SqliteConnection};
 
 use crate::error::Error;
 use crate::state;
+use crate::sync::in_transaction;
 
 /// Moves this database from library `from` to library `to`, keeping the replica, its entity ids,
 /// its node and its clock, and sends everything it holds to `to`. Returns how many changes it put
@@ -36,7 +37,9 @@ use crate::state;
 /// that the move's own transaction is a savepoint of it, and `IMMEDIATE`, since a deferred one
 /// that has read fails at the move's first write if another connection wrote meanwhile. The move
 /// then takes effect with the caller's commit, and none of it with a rollback. Called with no
-/// transaction open, it commits its own.
+/// transaction open, it commits its own. Where sqlx counts a transaction on `conn` that SQLite
+/// has already ended, as after a `COMMIT` run as a statement, the move would commit on its own,
+/// out of the caller's reach: it fails with [`Error::ConnectionUnsound`] and changes nothing.
 ///
 /// In one transaction: every change the replica keeps, its own and those it merged from other
 /// devices, including changes to collections its registry lacks and which entities are one, is
@@ -76,10 +79,12 @@ use crate::state;
 /// `from` later lifts that; moving on from `to` to a third library makes the refusal name that
 /// one.
 ///
-/// Changes nothing and returns 0 where the database moved from `from` already, where the client
-/// keeps no record of `from`, as on a database that never synced it, and where `to` is `from`. In
-/// the second case nothing is recorded either, and syncs of `from` are not refused. A crash leaves
-/// the move whole or undone; while `from` is not refused, call this again.
+/// Changes nothing and returns 0 where the database moved from `from` to `to` already, where the
+/// client keeps no record of `from`, as on a database that never synced it, and where `to` is
+/// `from`. In the second case nothing is recorded either, and syncs of `from` are not refused.
+/// Where the database moved from `from` to another library, it fails with [`Error::MovedAway`]
+/// naming that one, and changes nothing: the database holds no record of `to` to switch to. A
+/// crash leaves the move whole or undone; while `from` is not refused, call this again.
 ///
 /// A sync of `from` running on another connection writes nothing more once the move commits, and
 /// fails with [`Error::MovedMeanwhile`]; one of `to` fails with [`Error::ResolvedMeanwhile`]. A
@@ -90,5 +95,10 @@ pub async fn move_to_library(
     from: LibraryId,
     to: LibraryId,
 ) -> Result<usize, Error> {
+    // A transaction sqlx counts and SQLite ended would make the move's commit its own, out of the
+    // caller's reach; the probe runs only then, as it fails inside a transaction SQLite has open.
+    if conn.is_in_transaction() && !in_transaction(conn).await {
+        return Err(Error::ConnectionUnsound { source: None });
+    }
     state::move_library(conn, replica, from, to).await
 }
