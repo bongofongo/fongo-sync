@@ -1237,6 +1237,55 @@ impl Replica {
         &self.registry.collections()[idx]
     }
 
+    /// Whether the registry dates writes to `change`'s field by a stamp
+    /// ([`Collection::field_stamped`]): its clock is then not a reading of any replica's clock.
+    pub(crate) fn stamped(&self, change: &Change) -> bool {
+        self.registry
+            .index(&change.collection)
+            .map(|idx| self.collection(idx))
+            .and_then(|c| c.fields.iter().find(|f| f.name == change.field))
+            .is_some_and(|f| f.stamp.is_some())
+    }
+
+    /// Dates each of `changes`, recorded from `row` of collection `c`, to a field `c` stamps by the
+    /// stamp the row holds, keeping the counter and node of its clock; one with no stamp in range
+    /// as adopted rows are, at its own clock where that is an adoption clock already.
+    pub(crate) fn date_by_stamps(
+        &self,
+        cx: &mut Ctx,
+        c: &Collection,
+        row: &Row,
+        changes: &mut [Change],
+    ) -> Result<()> {
+        let mut adopted = None;
+        for change in changes.iter_mut() {
+            let Some(stamp) = c
+                .fields
+                .iter()
+                .find(|f| f.name == change.field)
+                .and_then(|f| f.stamp.as_ref())
+            else {
+                continue;
+            };
+            let dated = match row.get(stamp) {
+                Some(Value::Int(ms)) => u64::try_from(*ms).ok().map(|wall_ms| Hlc {
+                    wall_ms,
+                    ..change.clock
+                }),
+                _ => None,
+            };
+            change.clock = match dated.filter(Hlc::encodable) {
+                Some(clock) => clock,
+                None if change.clock.wall_ms == 0 => change.clock,
+                None => match adopted {
+                    Some(clock) => clock,
+                    None => *adopted.insert(cx.adoption_clock()?),
+                },
+            };
+        }
+        Ok(())
+    }
+
     /// The (collection, field) pairs that refer to rows of collection `idx`.
     pub(crate) fn referring(&self, idx: usize) -> Vec<(usize, String)> {
         let name = &self.collection(idx).name;
@@ -1346,7 +1395,7 @@ impl Replica {
             if kept.changed {
                 cx.accepted += 1;
             }
-            if kept.tied || (kept.new && change.clock.node == cx.node) {
+            if (kept.tied || (kept.new && change.clock.node == cx.node)) && !self.stamped(change) {
                 cx.shared_at(change.clock);
             }
         }
@@ -1398,7 +1447,9 @@ impl Replica {
         }
         let limit = cx.db.length_limit();
         for change in incoming {
-            if change.clock.node == cx.node && !cx.had_issued(&change.clock)? {
+            // A stamp is the application's, not a reading of any replica's clock.
+            let stamped = self.stamped(change);
+            if !stamped && change.clock.node == cx.node && !cx.had_issued(&change.clock)? {
                 cx.shared_at(change.clock);
             }
             if self.registry.index(&change.collection).is_none()
@@ -1407,7 +1458,7 @@ impl Replica {
             {
                 self.keep_foreign(cx, change)?;
             }
-            if admit(&self.schema, change).is_some() {
+            if !stamped && admit(&self.schema, change).is_some() {
                 cx.clock.observe(&change.clock);
             }
         }
@@ -1895,7 +1946,7 @@ impl Replica {
             db.exec("DELETE FROM fongo_foreign WHERE collection = ?1", &at)?;
         }
         for change in &foreign {
-            if admit(&self.schema, change).is_some() {
+            if !self.stamped(change) && admit(&self.schema, change).is_some() {
                 cx.clock.observe(&change.clock);
             }
         }
@@ -2114,14 +2165,10 @@ impl Replica {
                 continue;
             };
             let clock = cx.adoption_clock()?;
-            changes.extend(plan::record(
-                &self.schema,
-                &c.name,
-                &found,
-                Some(&target),
-                None,
-                clock,
-            ));
+            let mut recorded =
+                plan::record(&self.schema, &c.name, &found, Some(&target), None, clock);
+            self.date_by_stamps(cx, c, &row, &mut recorded)?;
+            changes.extend(recorded);
             set.insert((c.name.clone(), gid));
         }
         for f in added {

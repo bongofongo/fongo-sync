@@ -598,7 +598,11 @@ impl Replica {
                     }),
                     None => None,
                 };
-                let recorded = plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
+                let mut recorded =
+                    plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
+                if let Some(row) = &after {
+                    self.date_by_stamps(cx, c, row, &mut recorded)?;
+                }
                 self.saw_collected(cx, &item.key, &recorded);
                 if let (Some(_), Some(t)) = (item.keeps, &old) {
                     let members = if t.live.is_empty() {

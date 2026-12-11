@@ -501,9 +501,10 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
 /// minted key is the table's `INTEGER PRIMARY KEY`. A natural key is held unique by the rowid,
 /// which is then one of its columns, or by a unique index over some of them, and none of its
 /// columns is declared `BLOB`, which the recorded key does not carry. Key and identity columns
-/// compare as `BINARY`, as the model compares them. A local dependent names a column that
-/// exists, and a local default given as SQL prepares. The connection binds to a statement as many
-/// variables as the kernel's own statements and a write of a row of each collection bind.
+/// compare as `BINARY`, as the model compares them. A stamp is a column declared with integer
+/// affinity. A local dependent names a column that exists, and a local default given as SQL
+/// prepares. The connection binds to a statement as many variables as the kernel's own statements
+/// and a write of a row of each collection bind.
 pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
     let bad = |message: String| Err(Error::Registry(message));
     let allowed = db.variable_limit();
@@ -607,6 +608,18 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
             if bare && !typed.iter().any(|t| kind.contains(t)) {
                 return bad(format!(
                     "identity column `{table}.{column}` is declared with no type, as a blob or as ANY in a STRICT table; it holds numbers equal in value as different values, which an identity cannot tell from one"
+                ));
+            }
+        }
+        for f in &c.fields {
+            let Some(stamp) = &f.stamp else {
+                continue;
+            };
+            let kind = declared(stamp).map_or(String::new(), |i| i.declared.to_uppercase());
+            if !kind.contains("INT") {
+                return bad(format!(
+                    "stamp column `{table}.{stamp}` of `{}.{}` is declared `{kind}`; a stamp is a column of integer affinity holding milliseconds",
+                    c.name, f.name
                 ));
             }
         }
