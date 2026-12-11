@@ -189,14 +189,17 @@ pub enum OpenError {
     /// been sent to every device as edits.
     #[error("the library could not be prepared for its update")]
     CannotPause(#[source] Problem),
-    /// The application's migrations failed. On a synced library, capture stays suspended for
-    /// them; the next open runs them again, if still waiting, and then resumes it with what they
-    /// wrote, also before failing, as this device's baseline.
+    /// The application's migrations failed. On a synced library, capture, suspended for them, was
+    /// resumed before the lock was released, with what they wrote before failing as this
+    /// device's baseline; where that resume failed at its second try too, it stays suspended for
+    /// them, as after [`OpenError::CannotResume`]. The next open runs them again, if still
+    /// waiting.
     #[error("the library could not be updated")]
     Migrations(#[source] BoxError),
     /// Capture, suspended for the migrations, could not be resumed after them, at a second try
     /// either. The library does not open: what the application wrote now would be taken for the
-    /// migrations' work, and never sent. The next open tries again.
+    /// migrations' work, and never sent. The next open, or a settle of a library opened before,
+    /// tries again; see [`Library::open`] on what other connections write meanwhile.
     #[error("the library could not be made ready to sync after its update")]
     CannotResume(#[source] Problem),
 }
@@ -306,6 +309,13 @@ async fn release_write_lock(conn: &mut SqliteConnection) -> Result<(), sqlx::Err
 /// kernel's tables.
 const BASELINE_DUE: &str = "app:baseline_due";
 
+/// The kernel's record of a suspend, which [`Replica::suspend`] writes and every resume removes.
+const SUSPEND_RECORDED: &str = "suspended";
+
+/// Whether capture, suspended for the migrations, resumes with a baseline: [`BASELINE_DUE`] is
+/// set and the suspend that set it still stands. A resume made without this crate leaves the key
+/// behind; capture suspended after that only by a registry that lost a collection's is not the
+/// migrations', and its writes are sent.
 async fn baseline_due(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     let meta: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_meta')",
@@ -315,8 +325,9 @@ async fn baseline_due(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> 
     if !meta {
         return Ok(false);
     }
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM fongo_meta WHERE key = ?)")
+    sqlx::query_scalar("SELECT count(*) = 2 FROM fongo_meta WHERE key IN (?, ?)")
         .bind(BASELINE_DUE)
+        .bind(SUSPEND_RECORDED)
         .fetch_one(conn)
         .await
 }
@@ -360,12 +371,14 @@ impl<H: Hooks> Library<H> {
     ///   collection's, first resumes sending what was written meanwhile ([`Resume::Send`]).
     ///   Kernel tables of an earlier layout are upgraded by the suspend, whole, while the lock is
     ///   held; nothing can be collected from them before.
-    /// - Where capture is suspended for migrations, after migrations that failed
-    ///   ([`OpenError::Migrations`]) or a crash, or where a migration waits, a resume that fails
-    ///   is tried again under the lock, and the open fails if it fails again
-    ///   ([`OpenError::CannotResume`]): the library never opens with capture suspended for
-    ///   migrations, when the application's writes would be taken for theirs. Capture suspended
-    ///   for migrations resumes with a baseline whoever resumes it, [`Library::settle`] too.
+    /// - Migrations that fail are followed, still under the lock, by the resume, with what they
+    ///   wrote before failing as the baseline, and the open fails ([`OpenError::Migrations`]).
+    /// - Where capture is still suspended for migrations, after an open that could not resume it
+    ///   or a crash, or where a migration waits, a resume that fails is tried again under the
+    ///   lock, and the open fails if it fails again ([`OpenError::CannotResume`]): the library
+    ///   never opens with capture suspended for migrations, when the application's writes would
+    ///   be taken for theirs. Capture suspended for migrations resumes with a baseline whoever
+    ///   resumes it, [`Library::settle`] too.
     /// - Otherwise, on a synced library, in one transaction: capture suspended otherwise resumes
     ///   sending what was written meanwhile; or else the registry is installed with a step of
     ///   [`OPEN_STEP_ROWS`], which also takes the first step of an upgrade of the kernel's
@@ -374,6 +387,15 @@ impl<H: Hooks> Library<H> {
     /// What stops sync but not the library, such as tables laid down by a newer kernel or a
     /// registry of an older application, is [`Opened::problem`]; the next open or sync tries
     /// again.
+    ///
+    /// Two cases release the lock with capture still suspended for the migrations: a resume that
+    /// failed at its second try too, and a process that ended between the suspend and the
+    /// resume. What another connection that already had the library open writes before the next
+    /// open or settle resumes capture is then taken for the migrations' work: a row it changed
+    /// is never sent, and a row it made is sent as it stands after any migration run again.
+    /// Nothing tells that writer as it writes, since capture has no triggers left to fail; only
+    /// [`Replica::suspended`] answers true meanwhile, and its syncs fail with the kernel's
+    /// `Suspended`.
     pub async fn open(
         config: Config,
         hooks: H,
@@ -445,9 +467,23 @@ impl<H: Hooks> Library<H> {
             self.pause_for_migrations(conn, opened)
                 .await
                 .map_err(OpenError::CannotPause)?;
-            migrations.run(conn).await.map_err(OpenError::Migrations)?;
+            if let Err(error) = migrations.run(conn).await {
+                // Before the lock goes: what other connections write next is theirs, not the
+                // migrations'.
+                let _ = self.resume_held(conn, opened).await;
+                return Err(OpenError::Migrations(error));
+            }
             opened.migrated = true;
         }
+        self.resume_held(conn, opened).await
+    }
+
+    /// The open's step under the lock, tried again where it fails with the baseline still due.
+    async fn resume_held(
+        &self,
+        conn: &mut SqliteConnection,
+        opened: &mut Opened<H>,
+    ) -> Result<(), OpenError> {
         self.open_step(conn, opened).await;
         if opened.problem.is_some() && baseline_due(conn).await.map_err(OpenError::Database)? {
             opened.problem = None;

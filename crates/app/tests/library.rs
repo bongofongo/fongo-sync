@@ -11,7 +11,7 @@ use fongo_sync_app::{
     BoxError, Config, Hooks, Library, Migrations, OpenError, Opened, Pacer, Problem,
 };
 use fongo_sync_client::sqlite::core::Value;
-use fongo_sync_client::sqlite::{Collected, Collection, Registry, Replica};
+use fongo_sync_client::sqlite::{Collected, Collection, Registry, Replica, Resume};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
 
@@ -269,10 +269,14 @@ async fn an_open_that_cannot_suspend_capture_migrates_nothing() {
 
 #[tokio::test]
 async fn capture_left_suspended_resumes_at_the_next_open_and_sends_what_was_written() {
-    let (path, mut conn) = database("suspended", Some(registry(vec![books()]))).await;
-    let replica = Replica::new(registry(vec![books()]));
+    let (path, mut conn, replica) = collected_middlemarch("suspended").await;
     replica.suspend(&mut conn).await.unwrap();
     exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+    exec(
+        &mut conn,
+        "UPDATE books SET publisher = 'Blackwood' WHERE id = 1",
+    )
+    .await;
 
     let opened = open(&path, registry(vec![books()]), (), &()).await.unwrap();
     assert!(opened.problem.is_none(), "{:?}", opened.problem);
@@ -281,7 +285,11 @@ async fn capture_left_suspended_resumes_at_the_next_open_and_sends_what_was_writ
     assert!(capture_installed(&mut conn).await);
     assert_eq!(
         sent(&mut conn, &replica, "books", "title").await,
-        [text("Romola")]
+        [text("Middlemarch"), text("Romola")]
+    );
+    assert_eq!(
+        sent(&mut conn, &replica, "books", "publisher").await,
+        [text("Blackwood")]
     );
 }
 
@@ -375,10 +383,11 @@ async fn a_resume_after_the_migrations_that_fails_is_tried_again() {
 
 /// A resume after the migrations that fails twice fails the open, leaving capture suspended for
 /// them: a settle of a library opened before, as by another process, and the next open both
-/// resume it with the migrations' work as the baseline.
+/// resume it with the migrations' work as the baseline, that open under the lock, trying again
+/// a resume that fails once.
 #[tokio::test]
 async fn a_resume_that_fails_again_fails_the_open_and_the_baseline_stays_due() {
-    for then in ["settle", "open"] {
+    for then in ["settle", "open", "open failing once"] {
         let (path, mut conn, replica) = collected_middlemarch("resume-fails").await;
         let before = open(&path, registry(vec![books()]), (), &()).await.unwrap();
         let refused = open(
@@ -399,11 +408,13 @@ async fn a_resume_that_fails_again_fails_the_open_and_the_baseline_stays_due() {
         if then == "settle" {
             before.library.settle().await.unwrap();
         } else {
-            let opened = open(&path, registry(vec![books()]), (), &Upper::default())
+            let fails = usize::from(then == "open failing once");
+            let hooks = FailAfterMigrations::times(fails);
+            let opened = open(&path, registry(vec![books()]), hooks, &Upper::default())
                 .await
                 .unwrap();
             assert!(!opened.migrated);
-            assert!(opened.problem.is_none(), "{:?}", opened.problem);
+            assert!(opened.problem.is_none(), "{then}: {:?}", opened.problem);
         }
         assert!(!replica.suspended(&mut conn).await.unwrap(), "{then}");
         assert_eq!(
@@ -437,17 +448,24 @@ impl Migrations for UpperThenFail {
     }
 }
 
-/// Migrations that fail part-way leave capture suspended for them: the next open resumes it with
-/// what they wrote as the baseline, whether they still wait or another build has none.
+/// Migrations that fail part-way are followed by the resume, with what they wrote as the
+/// baseline, before the lock goes: what another connection writes after the failed open is sent
+/// as written, whether the next open runs them again or another build has none.
 #[tokio::test]
-async fn migrations_that_fail_part_way_leave_the_baseline_due() {
+async fn migrations_that_fail_part_way_resume_capture_before_the_lock_goes() {
     for still_pending in [true, false] {
         let (path, mut conn, replica) = collected_middlemarch("fail-part-way").await;
         let refused = open(&path, registry(vec![books()]), (), &UpperThenFail)
             .await
             .unwrap_err();
         assert!(matches!(refused, OpenError::Migrations(_)), "{refused:?}");
-        assert!(replica.suspended(&mut conn).await.unwrap());
+        assert!(!replica.suspended(&mut conn).await.unwrap());
+        exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+        exec(
+            &mut conn,
+            "UPDATE books SET publisher = 'Blackwood' WHERE id = 1",
+        )
+        .await;
 
         let opened = if still_pending {
             open(&path, registry(vec![books()]), (), &Upper::default()).await
@@ -457,13 +475,109 @@ async fn migrations_that_fail_part_way_leave_the_baseline_due() {
         .unwrap();
         assert_eq!(opened.migrated, still_pending);
         assert!(opened.problem.is_none(), "{:?}", opened.problem);
+        opened.library.settle().await.unwrap();
         assert!(!replica.suspended(&mut conn).await.unwrap());
         assert_eq!(
             sent(&mut conn, &replica, "books", "title").await,
-            [text("Middlemarch")],
+            [text("Middlemarch"), text("Romola")],
+            "still pending: {still_pending}"
+        );
+        assert_eq!(
+            sent(&mut conn, &replica, "books", "publisher").await,
+            [text("Blackwood")],
             "still pending: {still_pending}"
         );
     }
+}
+
+/// A baseline is taken once: capture the application suspends itself after an open that ran the
+/// migrations resumes sending what was written meanwhile.
+#[tokio::test]
+async fn a_baseline_once_taken_is_not_taken_again() {
+    let (path, mut conn, replica) = collected_middlemarch("baseline-once").await;
+    let opened = open(&path, registry(vec![books()]), (), &Upper::default())
+        .await
+        .unwrap();
+    assert!(opened.migrated);
+    replica.suspend(&mut conn).await.unwrap();
+    exec(
+        &mut conn,
+        "UPDATE books SET publisher = 'Blackwood' WHERE id = 1",
+    )
+    .await;
+
+    opened.library.settle().await.unwrap();
+    assert!(!replica.suspended(&mut conn).await.unwrap());
+    assert_eq!(
+        sent(&mut conn, &replica, "books", "publisher").await,
+        [text("Blackwood")]
+    );
+}
+
+/// Capture left suspended for the migrations (a resume that failed twice), then resumed by the
+/// application without this crate, as a build without it would.
+async fn resumed_without_the_crate(name: &str, collections: fn() -> Vec<Collection>) -> PathBuf {
+    let (path, mut conn) = database(name, Some(registry(collections()))).await;
+    exec(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+    )
+    .await;
+    exec(&mut conn, "INSERT INTO notes (body) VALUES ('Prelude')").await;
+    let replica = Replica::new(registry(collections()));
+    replica.collect(&mut conn).await.unwrap();
+    let hooks = FailAfterMigrations::times(2);
+    let refused = open(&path, registry(collections()), hooks, &Upper::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, OpenError::CannotResume(_)), "{refused:?}");
+    replica.resume(&mut conn, Resume::Baseline).await.unwrap();
+    path
+}
+
+/// After capture suspended for the migrations was resumed without this crate, capture suspended
+/// otherwise sends what was written meanwhile: by the application itself after an open, or by an
+/// older registry that left a collection out.
+#[tokio::test]
+async fn a_resume_without_this_crate_leaves_no_baseline_due() {
+    let path = resumed_without_the_crate("resumed-then-suspended", || vec![books()]).await;
+    let opened = open(&path, registry(vec![books()]), (), &Upper::default())
+        .await
+        .unwrap();
+    assert!(!opened.migrated);
+    assert!(opened.problem.is_none(), "{:?}", opened.problem);
+    let replica = opened.library.replica();
+    let mut conn = options(&path).connect().await.unwrap();
+    replica.suspend(&mut conn).await.unwrap();
+    exec(
+        &mut conn,
+        "UPDATE books SET publisher = 'Blackwood' WHERE id = 1",
+    )
+    .await;
+    opened.library.settle().await.unwrap();
+    assert_eq!(
+        sent(&mut conn, replica, "books", "publisher").await,
+        [text("Blackwood")]
+    );
+
+    let both = || vec![books(), notes()];
+    let path = resumed_without_the_crate("resumed-then-lost", both).await;
+    let mut conn = options(&path).connect().await.unwrap();
+    Replica::new(registry(vec![books()]))
+        .install(&mut conn)
+        .await
+        .unwrap();
+    exec(&mut conn, "UPDATE notes SET body = 'Finale' WHERE id = 1").await;
+    let opened = open(&path, registry(both()), (), &Upper::default())
+        .await
+        .unwrap();
+    assert!(opened.problem.is_none(), "{:?}", opened.problem);
+    let replica = opened.library.replica();
+    assert!(!replica.suspended(&mut conn).await.unwrap());
+    assert_eq!(
+        sent(&mut conn, replica, "notes", "body").await,
+        [text("Prelude"), text("Finale")]
+    );
 }
 
 /// An update's registry adds a collection whose table already holds rows: the open records them
@@ -809,18 +923,27 @@ async fn no_other_connection_writes_while_the_migrations_run() {
 /// `settle` sending what was written meanwhile.
 #[tokio::test]
 async fn settle_resumes_capture_suspended_otherwise_and_sends_what_was_written() {
-    let (path, mut conn) = database("settle-resumes", Some(registry(vec![books()]))).await;
+    let (path, mut conn, _) = collected_middlemarch("settle-resumes").await;
     let opened = open(&path, registry(vec![books()]), (), &()).await.unwrap();
     let replica = opened.library.replica();
     replica.suspend(&mut conn).await.unwrap();
     exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+    exec(
+        &mut conn,
+        "UPDATE books SET publisher = 'Blackwood' WHERE id = 1",
+    )
+    .await;
 
     let settled = opened.library.settle().await.unwrap();
     assert!(settled.steps >= 1, "{settled:?}");
     assert!(!replica.suspended(&mut conn).await.unwrap());
     assert_eq!(
         sent(&mut conn, replica, "books", "title").await,
-        [text("Romola")]
+        [text("Middlemarch"), text("Romola")]
+    );
+    assert_eq!(
+        sent(&mut conn, replica, "books", "publisher").await,
+        [text("Blackwood")]
     );
 }
 
