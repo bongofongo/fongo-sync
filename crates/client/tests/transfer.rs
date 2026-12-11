@@ -2253,6 +2253,7 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
             .unwrap();
     }
     for sql in [
+        "DROP TABLE fongo_client_named",
         "DROP TABLE fongo_client_downloads",
         DOWNLOADS_OF_LAYOUT_FIVE[0],
         DOWNLOADS_OF_LAYOUT_FIVE[1],
@@ -2297,7 +2298,7 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
     }
 
     let report = b.download(&server).await.unwrap();
-    assert_eq!(layout_of(&mut b).await, 6);
+    assert_eq!(layout_of(&mut b).await, 7);
     assert_eq!(report.done, 1, "{report:?}");
     assert_eq!(b.store.get(&cover), Some(bytes(60, 700)));
     for (table, rows) in kept.iter().zip(&before) {
@@ -2451,4 +2452,212 @@ async fn a_row_set_aside_or_finished_after_the_queue_was_read_is_passed_over() {
             );
         }
     }
+}
+
+async fn trio(server: &Server) -> [Dev; 3] {
+    let made = create_library(server, now).await.unwrap();
+    let code = made.recovery_code();
+    let b = join_library(server, &code, now).await.unwrap();
+    let c = join_library(server, &code, now).await.unwrap();
+    [Dev::new(made).await, Dev::new(b).await, Dev::new(c).await]
+}
+
+fn queries(server: &Server) -> usize {
+    server.with(|s| {
+        s.requests
+            .iter()
+            .filter(|(m, t)| *m == Method::Post && t.ends_with("/blobs/query"))
+            .count()
+    })
+}
+
+/// A file the state names that the server lacks is uploaded by a device that holds it, whoever
+/// named it: here the device that named it did so without its bytes, or was removed before it
+/// uploaded, and the file is named in a field fetched automatically or in one fetched on demand.
+#[tokio::test]
+async fn a_device_holding_a_file_another_named_uploads_it_where_the_server_lacks_it() {
+    for field in ["cover", "text"] {
+        for removed in [false, true] {
+            let (server, [mut a, mut b]) = blob_server().await;
+            server.with(|s| s.caps.device_removal = true);
+            // The first run walks the state's references, which queues what the store holds.
+            b.download(&server).await.unwrap();
+            let data = bytes(62, 900);
+            let file = if removed {
+                a.write("Middlemarch", field, &data).await
+            } else {
+                a.book("Middlemarch", field, FileRef::of(&data)).await;
+                FileRef::of(&data)
+            };
+            b.store.put(&data);
+            a.sync(&server).await.unwrap();
+            b.sync(&server).await.unwrap();
+            if removed {
+                let device = a.credentials.device_id();
+                remove_device(&server, &b.credentials, device, || server.time())
+                    .await
+                    .unwrap();
+            } else {
+                a.upload(&server).await.unwrap();
+            }
+            assert!(!complete(&server, &b, &file), "{field} {removed}");
+            let report = b.upload(&server).await.unwrap();
+            assert_eq!(uploaded(&report), (1, 0, None), "{field} {removed}");
+            assert!(complete(&server, &b, &file), "{field} {removed}");
+            assert!(b.queue("fongo_client_uploads").await.is_empty());
+        }
+    }
+}
+
+/// Two devices that hold a file a third named without its bytes upload it at once, one cut
+/// anywhere in its upload: the other completes it, the first then finds it complete or completes
+/// it too, and the server holds the honest blob.
+#[tokio::test]
+async fn two_devices_uploading_the_same_named_file_at_once_end_with_the_honest_blob() {
+    let len = 2 * FILE_CHUNK_LEN + 3;
+    for cut in [Cut::Lose, Cut::Hang(false), Cut::Hang(true)] {
+        for n in 1.. {
+            let server = Server::new();
+            server.set_blobs(true);
+            let [mut a, mut b, mut c] = trio(&server).await;
+            b.download(&server).await.unwrap();
+            c.download(&server).await.unwrap();
+            let data = bytes(63, len);
+            let file = FileRef::of(&data);
+            a.book("Middlemarch", "text", file).await;
+            b.store.put(&data);
+            c.store.put(&data);
+            a.sync(&server).await.unwrap();
+            b.sync(&server).await.unwrap();
+            c.sync(&server).await.unwrap();
+            let store = b.store.clone();
+            if !cut_at(&server, &store, cut, n, b.upload(&server)).await {
+                break;
+            }
+            c.upload(&server).await.unwrap();
+            for _ in 0..2 {
+                server.advance(DAY);
+                b.upload(&server).await.unwrap();
+            }
+            assert!(complete(&server, &b, &file), "{cut:?} {n}");
+            let library = b.credentials.library_id();
+            let stored = server.blob(library, id_of(&b, &file)).unwrap();
+            assert_eq!(stored.chunks, honest(&b, &data).chunks, "{cut:?} {n}");
+            for dev in [&mut b, &mut c] {
+                assert!(
+                    dev.queue("fongo_client_uploads").await.is_empty(),
+                    "{cut:?} {n}"
+                );
+            }
+        }
+    }
+}
+
+/// A named file whose upload row waits under a refusal keeps that wait and refusal when it is
+/// named anew: one too large for the server is not tried again before its day is out.
+#[tokio::test]
+async fn a_named_file_parked_under_a_refusal_keeps_its_wait() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    b.download(&server).await.unwrap();
+    let data = bytes(64, 900);
+    let file = FileRef::of(&data);
+    a.book("Middlemarch", "text", file).await;
+    b.store.put(&data);
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    server.with(|s| s.caps.max_blob_bytes = Some(10));
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 1, None));
+    let parked = b.queue("fongo_client_uploads").await;
+    assert_eq!(
+        b.status(&[file]).await,
+        [FileStatus::ToUpload {
+            refused: Some(FileRefusal::TooLarge)
+        }]
+    );
+    // Named no more, and then anew.
+    sqlx::query("UPDATE books SET text = NULL")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    a.book("Romola", "text", file).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    server.advance(DAY / 2);
+    for _ in 0..3 {
+        assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 0, None));
+    }
+    assert_eq!(b.queue("fongo_client_uploads").await, parked);
+    server.with(|s| s.caps.max_blob_bytes = None);
+    server.advance(DAY);
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
+    assert!(complete(&server, &b, &file));
+}
+
+/// The server is asked about the contents a device holds in the run after they are named and
+/// then once a day, in lists as long as it takes, and about nothing more on an idle library; a
+/// file the server lost meanwhile is uploaded again at the next day's look.
+#[tokio::test]
+async fn held_contents_are_asked_about_once_a_day_and_one_lost_goes_up_again() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    b.download(&server).await.unwrap();
+    server.with(|s| s.caps.max_query_ids = Some(2));
+    let mut files = Vec::new();
+    for n in 0..5 {
+        let data = bytes(70 + n, 500);
+        files.push(a.write(&format!("Middlemarch {n}"), "text", &data).await);
+        b.store.put(&data);
+    }
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let before = queries(&server);
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 0, None));
+    assert_eq!(queries(&server) - before, 3);
+    for _ in 0..3 {
+        server.advance(DAY / 4);
+        let before = queries(&server);
+        b.upload(&server).await.unwrap();
+        assert_eq!(queries(&server), before);
+    }
+    let lost = id_of(&b, &files[2]);
+    let library = b.credentials.library_id();
+    server.with(|s| {
+        let files = &mut s.libraries.get_mut(&library).unwrap().files;
+        files.complete.remove(&lost);
+        files.uploads.remove(&lost);
+    });
+    server.advance(DAY / 4);
+    let before = queries(&server);
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
+    // Three lists of the contents held, and the file found missing asked about again by the run.
+    assert_eq!(queries(&server) - before, 4);
+    assert!(complete(&server, &b, &files[2]));
+}
+
+/// Tables of layout 6, which kept no record of the contents the state refers to, are upgraded in
+/// place by the next run, whose walk of the state's references records them: a file another device
+/// named without its bytes, whose bytes this one comes to hold after the walk, is then uploaded.
+#[tokio::test]
+async fn tables_of_layout_six_are_upgraded_and_their_walk_names_what_the_state_refers_to() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let data = bytes(65, 900);
+    let file = FileRef::of(&data);
+    a.book("Middlemarch", "text", file).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.download(&server).await.unwrap();
+    for sql in [
+        "DROP TABLE fongo_client_named",
+        "UPDATE fongo_client_meta SET layout = 6",
+    ] {
+        sqlx::query(sql).execute(&mut b.conn).await.unwrap();
+    }
+    b.download(&server).await.unwrap();
+    assert_eq!(layout_of(&mut b).await, 7);
+    assert_eq!(rows_of(&mut b, "fongo_client_named").await.len(), 1);
+    b.store.put(&data);
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
+    assert!(complete(&server, &b, &file));
 }

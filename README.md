@@ -528,8 +528,9 @@ behind its cursor, or a server withholding the newest envelopes, is not detected
 stay with the application; the client stores only its cursor, the digest of the envelope there
 and the fingerprint, the envelope it is sending, where its recent envelopes landed and where its
 pull stopped, a fault it found, the conflicts no sync has returned yet, and, for files, what is
-to upload and download, files appended without their claims, and contents to retire, in tables
-of its own, which record their own layout.
+to upload and download, files appended without their claims, contents to retire, and the
+contents its state refers to with when it last asked the server about each, in tables of its
+own, which record their own layout.
 A device makes its credentials and stores them before creating or joining a library, so that a
 create or join whose response is lost can be repeated with the same result; each registers the
 device's wrap key and a membership proof, which shows the library's other devices that whoever
@@ -686,8 +687,16 @@ few indexed lookups per file and a read of the rows held back, never a scan of t
 
 The client moves files' bytes through two durable queues, filled by the envelopes it seals, by
 the files each operation makes an automatic field name (`FileChanges::automatic`), by the files
-a claim finds missing, by `fetch`, and by a walk of the state's references after an upgrade or a
-change of fetch modes. An application using it implements `FileStore` over its own storage and:
+a claim finds missing, by `fetch`, by a walk of the state's references after an upgrade or a
+change of fetch modes, and by the look each `upload` takes first at the contents the state
+refers to. That look makes sure the server holds every such content the store holds, whoever
+named it, so that a file another device named and could not upload, because it named it without
+its bytes or was removed first, is not lost while this device holds it: the client asks the
+server about each held content the run after an operation names it anew and then once a day, in
+lists of at most `max_query_ids`, and queues for upload those the server lacks, leaving a file
+queued already to its own wait and refusal. On an idle library that costs a store lookup a day
+for each content the state refers to and a query a day for each list of those held. An
+application using it implements `FileStore` over its own storage and:
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);

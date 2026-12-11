@@ -149,6 +149,29 @@ pub(crate) async fn add(
     Ok(())
 }
 
+/// Queues for upload those of `files` not queued already, in the caller's transaction: a row
+/// queued already keeps its wait and its refusal.
+pub(crate) async fn add_uploads_absent(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    files: &[FileRef],
+    now: u64,
+) -> Result<(), Error> {
+    for file in files {
+        sqlx::query(
+            "INSERT OR IGNORE INTO fongo_client_uploads (library, hash, size, queued_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&library.0[..])
+        .bind(&file.hash.0[..])
+        .bind(size_of(file)?)
+        .bind(at(now))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// A queued row, as a run reads it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Queued {

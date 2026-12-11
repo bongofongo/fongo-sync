@@ -199,6 +199,54 @@ pub(crate) async fn add_candidates(
     Ok(())
 }
 
+/// Keeps `files` as contents the state refers to. With `again`, one kept already is looked at in
+/// the next upload run, as one named anew may have been deleted while nothing named it.
+pub(crate) async fn add_named(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    files: &[FileRef],
+    again: bool,
+) -> Result<(), Error> {
+    let sql = if again {
+        "INSERT INTO fongo_client_named (library, hash, size) VALUES (?, ?, ?)
+         ON CONFLICT (library, hash, size) DO UPDATE SET checked_at = 0"
+    } else {
+        "INSERT OR IGNORE INTO fongo_client_named (library, hash, size) VALUES (?, ?, ?)"
+    };
+    for file in files {
+        sqlx::query(sql)
+            .bind(&library.0[..])
+            .bind(&file.hash.0[..])
+            .bind(queue::size_of(file)?)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Takes what an operation reports about the files: the contents the state stopped referring to,
+/// as candidates to retire and no longer named; the files a field fetched automatically names
+/// anew, to download; and every content named anew, to look at.
+pub(crate) async fn take(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    changes: &FileChanges,
+    now: u64,
+) -> Result<(), Error> {
+    add_candidates(conn, library, &changes.dropped, now).await?;
+    for hash in &changes.dropped {
+        sqlx::query("DELETE FROM fongo_client_named WHERE library = ? AND hash = ?")
+            .bind(&library.0[..])
+            .bind(&hash.0[..])
+            .execute(&mut *conn)
+            .await?;
+    }
+    let automatic = &changes.automatic;
+    queue::add(conn, Queue::Downloads, library, automatic, now, false).await?;
+    add_named(conn, library, &changes.added, true).await?;
+    add_named(conn, library, automatic, true).await
+}
+
 /// Keeps `ids` to claim before the next settled report.
 pub(crate) async fn add_unclaimed(
     conn: &mut SqliteConnection,
@@ -220,11 +268,13 @@ pub(crate) async fn add_unclaimed(
 
 /// Takes from what an operation the application ran itself reports, such as
 /// [`Replica::collect_reported`], [`Replica::purge_step`] or [`Replica::declare_same`], the
-/// contents the state stopped referring to, as candidates to retire, and the files it made a
-/// field fetched automatically name ([`FileChanges::automatic`]), to download. A sync takes them
-/// from its own operations. A content left out of `dropped` is never retired by this device,
-/// which is never unsafe: the file stays on the server. One left out of `automatic` is downloaded
-/// only once another operation reports it, or on [`crate::fetch`].
+/// contents the state stopped referring to, as candidates to retire, the files it made a field
+/// fetched automatically name ([`FileChanges::automatic`]), to download, and every content it
+/// named anew ([`FileChanges::added`]), so that [`crate::upload`] makes sure the server holds it
+/// if this device does. A sync takes them from its own operations. A content left out of
+/// `dropped` is never retired by this device, which is never unsafe: the file stays on the
+/// server. One left out of `automatic` is downloaded only once another operation reports it, or
+/// on [`crate::fetch`]; one left out of `added` is looked at within a day of the last look.
 ///
 /// It may run inside the caller's transaction, ideally the one of the operation it reports on.
 /// `now` is the current unix time in seconds.
@@ -234,14 +284,12 @@ pub async fn note_files(
     changes: &FileChanges,
     now: u64,
 ) -> Result<(), Error> {
-    if changes.dropped.is_empty() && changes.automatic.is_empty() {
+    if changes.dropped.is_empty() && changes.automatic.is_empty() && changes.added.is_empty() {
         return Ok(());
     }
     let mut tx = conn.begin().await?;
     state::ensure(&mut tx, library).await?;
-    add_candidates(&mut tx, library, &changes.dropped, now).await?;
-    let automatic = &changes.automatic;
-    queue::add(&mut tx, Queue::Downloads, library, automatic, now, false).await?;
+    take(&mut tx, library, changes, now).await?;
     tx.commit().await?;
     Ok(())
 }
