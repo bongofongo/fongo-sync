@@ -420,10 +420,20 @@ struct Tally {
     stalled: usize,
     /// Devices removed.
     removed: usize,
+    /// Uploads set aside as too large, of contents their device holds and names, that an upload
+    /// run found not due while the device was due to ask the server about them.
+    refused_named: usize,
 }
 
 /// A queue row's hash, size, tries, when it is due, refusal and when it was added.
 type QueuedRow = (Vec<u8>, i64, i64, i64, Option<i64>, i64);
+
+/// Uploads set aside, each with its tries, when it is due, refusal and when it was added, and the
+/// fetch digest and walk flag of the state.
+type SetAside = (
+    Vec<(FileRef, (i64, i64, Option<i64>, i64))>,
+    Option<(Option<Vec<u8>>, bool)>,
+);
 
 struct World {
     server: Arc<Server>,
@@ -451,6 +461,11 @@ struct World {
     /// Contents only a removed device held, not complete on the server and still queued there to
     /// upload when it was removed: they went with it.
     held_by_removed: BTreeSet<ContentHash>,
+    /// Until when the server refuses every file as too large, if it does.
+    refused_until: Option<u64>,
+    /// The draws of the refusals, apart from the schedule's, so that the rest of a schedule is as
+    /// it was without them.
+    side: Rng,
     tally: Tally,
 }
 
@@ -514,6 +529,8 @@ impl World {
             streams,
             removed: Vec::new(),
             held_by_removed: BTreeSet::new(),
+            refused_until: None,
+            side: Rng::new(!seed),
             tally: Tally::default(),
         }
     }
@@ -633,6 +650,43 @@ impl World {
         if faults && rng.one_in(8) {
             device.store.away_at(Some(1 + rng.below(12) as usize));
         }
+        let set_aside = if up {
+            device.set_aside(server.time()).await
+        } else {
+            (Vec::new(), None)
+        };
+        let library = device.library();
+        let named: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_named'",
+        )
+        .fetch_optional(&mut device.conn)
+        .await
+        .unwrap();
+        for (file, _) in &set_aside.0 {
+            if named.is_none() || !device.store.holds(file) {
+                continue;
+            }
+            let status = file_status(&mut device.conn, library, &[*file])
+                .await
+                .unwrap()[0];
+            let due: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM fongo_client_named WHERE hash = ? AND size = ? AND checked_at <= ?",
+            )
+            .bind(&file.hash.0[..])
+            .bind(file.size as i64)
+            .bind(server.time().saturating_sub(DAY) as i64)
+            .fetch_optional(&mut device.conn)
+            .await
+            .unwrap();
+            if status
+                == (FileStatus::ToUpload {
+                    refused: Some(FileRefusal::TooLarge),
+                })
+                && due.is_some()
+            {
+                self.tally.refused_named += 1;
+            }
+        }
         let clock = || server.time();
         let max = 1 + rng.below(4) as usize;
         let result = if up {
@@ -693,6 +747,33 @@ impl World {
                 }),
                 "a file the store could not serve was set aside: {before:?} added {added}, then {after:?}"
             );
+        }
+        // A row set aside stays so until it is due, whatever names its file meanwhile, unless the
+        // run walked the state's references, which queue every file anew.
+        if let (rows, Some((digest, rescan))) = set_aside {
+            let digest_now: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT fetch_digest FROM fongo_client_state")
+                    .fetch_one(&mut device.conn)
+                    .await
+                    .unwrap();
+            if !rescan && digest_now == digest {
+                for (file, row) in rows {
+                    let after: Option<(i64, i64, Option<i64>, i64)> = sqlx::query_as(
+                        "SELECT tries, retry_at, refusal, added FROM fongo_client_uploads
+                          WHERE hash = ? AND size = ?",
+                    )
+                    .bind(&file.hash.0[..])
+                    .bind(file.size as i64)
+                    .fetch_optional(&mut device.conn)
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        after,
+                        Some(row),
+                        "device {d} took up an upload set aside as {row:?} before it was due"
+                    );
+                }
+            }
         }
         self.tally.transfers += 1;
         match result {
@@ -1058,8 +1139,29 @@ impl World {
         }
     }
 
+    /// Refuses every file as too large for a day or so, and runs an upload on device `d` under the
+    /// refusal, so that what it holds and queues is set aside with it while other devices go on
+    /// naming those files. Only the refusal's own draws decide how long it lasts.
+    async fn refuse(&mut self, d: usize) {
+        if self.refused_until.is_some() {
+            return;
+        }
+        let mut side = std::mem::replace(&mut self.side, Rng::new(0));
+        self.refused_until = Some(self.server.time() + DAY / 2 + side.below(DAY));
+        self.server.with(|s| s.caps.max_blob_bytes = Some(1));
+        self.transfer(&mut side, d, false, true).await;
+        self.side = side;
+    }
+
     async fn step(&mut self, rng: &mut Rng, faults: bool) {
         self.tally.steps += 1;
+        if self
+            .refused_until
+            .is_some_and(|until| self.server.time() >= until)
+        {
+            self.refused_until = None;
+            self.server.with(|s| s.caps.max_blob_bytes = None);
+        }
         let d = rng.below(self.devices.len() as u64) as usize;
         match rng.below(113) {
             0..25 => self.write(rng, d).await,
@@ -1191,6 +1293,7 @@ impl World {
                 .unwrap();
             }
             112 if self.devices.len() > 1 && rng.one_in(3) => self.remove(rng, d).await,
+            91..93 | 112 => self.refuse(d).await,
             _ => {}
         }
     }
@@ -1413,7 +1516,11 @@ impl World {
     async fn quiet(&mut self, rng: &mut Rng) {
         self.server.behave();
         self.server.set_blobs(true);
-        self.server.with(|s| s.max_records = None);
+        self.server.with(|s| {
+            s.max_records = None;
+            s.caps.max_blob_bytes = None;
+        });
+        self.refused_until = None;
         for device in &self.devices {
             device.wire.damage.store(false, Ordering::SeqCst);
             device.wire.race.lock().unwrap().take();
@@ -1606,6 +1713,7 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         total.evicted += tally.evicted;
         total.stalled += tally.stalled;
         total.removed += tally.removed;
+        total.refused_named += tally.refused_named;
     }
     println!("all: {total:?}");
     assert!(total.deleted > 0, "the schedules deleted nothing");
@@ -1614,6 +1722,10 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         "no store answered that it could not serve a file now"
     );
     assert!(total.removed > 0, "the schedules removed no device");
+    assert!(
+        total.refused_named > 0,
+        "no upload set aside as too large was found while its device was due to ask about it"
+    );
 }
 
 impl Device {
@@ -1660,6 +1772,48 @@ impl Device {
         (0..8)
             .filter(|&k| hashes.iter().any(|h| h[..] == content(k).hash.0[..]))
             .collect()
+    }
+
+    /// The device's uploads set aside until after `now`, with their tries, when they are due,
+    /// refusal and when they were added, and how the state's references were last walked; nothing
+    /// before its first sync.
+    async fn set_aside(&mut self, now: u64) -> SetAside {
+        let made: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_uploads'",
+        )
+        .fetch_optional(&mut self.conn)
+        .await
+        .unwrap();
+        if made.is_none() {
+            return (Vec::new(), None);
+        }
+        let walk: Option<(Option<Vec<u8>>, bool)> =
+            sqlx::query_as("SELECT fetch_digest, rescan FROM fongo_client_state")
+                .fetch_optional(&mut self.conn)
+                .await
+                .unwrap();
+        let Some(walk) = walk else {
+            return (Vec::new(), None);
+        };
+        let rows: Vec<QueuedRow> = sqlx::query_as(
+            "SELECT hash, size, tries, retry_at, refusal, added FROM fongo_client_uploads
+              WHERE retry_at > ?",
+        )
+        .bind(now as i64)
+        .fetch_all(&mut self.conn)
+        .await
+        .unwrap();
+        let rows = rows
+            .into_iter()
+            .map(|(hash, size, tries, retry_at, refusal, added)| {
+                let file = FileRef {
+                    hash: ContentHash(hash.try_into().unwrap()),
+                    size: size as u64,
+                };
+                (file, (tries, retry_at, refusal, added))
+            })
+            .collect();
+        (rows, Some(walk))
     }
 
     async fn run(&mut self, sql: &str, value: Option<FileRef>) {
