@@ -463,6 +463,41 @@ pub(crate) fn chunks_of(file: &FileRef) -> u64 {
         .map_or(0, |layout| BlobInfo::from(layout).chunks)
 }
 
+/// The contents still to be uploaded to `library` from this device, queued or parked after a
+/// failure or a refusal, each once, in order: bytes the client has yet to send, which the
+/// application keeps for as long as they are listed. A read in one transaction; empty where the
+/// client's tables do not exist yet, and refusing tables of a later layout
+/// ([`Error::NewerClientTables`]).
+pub async fn queued_uploads(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<Vec<ContentHash>, Error> {
+    let mut tx = reading(conn).await?;
+    let read = async {
+        state::check(&mut tx).await?;
+        if !state::exists(&mut tx, "fongo_client_uploads").await? {
+            return Ok(Vec::new());
+        }
+        let hashes: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT DISTINCT hash FROM fongo_client_uploads WHERE library = ? ORDER BY hash",
+        )
+        .bind(&library.0[..])
+        .fetch_all(&mut *tx)
+        .await?;
+        hashes
+            .into_iter()
+            .map(|hash| {
+                <[u8; 32]>::try_from(hash)
+                    .map(ContentHash)
+                    .map_err(|_| corrupt("a queued upload's hash is not 32 bytes"))
+            })
+            .collect()
+    }
+    .await;
+    tx.rollback().await?;
+    read
+}
+
 /// What the client's queues say of each of `files`, in their order. A read in one transaction; it
 /// sends nothing, and answers [`FileStatus::Idle`] for every file where the client's tables do not
 /// exist yet. A refusal of [`FileRefusal::NotOffered`] is given while the server did not offer

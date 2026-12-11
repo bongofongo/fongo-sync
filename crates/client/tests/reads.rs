@@ -10,8 +10,10 @@ use std::path::Path;
 
 use fongo_sync_client::protocol::{ContentHash, FileRef, LibraryId};
 use fongo_sync_client::sqlite::core::Gid;
-use fongo_sync_client::sqlite::{FileChanges, Replica, installed};
-use fongo_sync_client::{create_library, cursor, file_status, fingerprint, log_fault, note_files};
+use fongo_sync_client::sqlite::{FileChanges, Mark, Replica, installed, installed_state};
+use fongo_sync_client::{
+    create_library, cursor, file_status, fingerprint, log_fault, note_files, queued_uploads,
+};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
 use support::{Peer, Server, now, registry, scratch};
@@ -56,6 +58,14 @@ async fn every_read(state: &str, path: &Path, library: LibraryId) {
     alike!(state, conn, fingerprint(&mut conn, library));
     alike!(state, conn, file_status(&mut conn, library, &[file]));
     alike!(state, conn, installed(&mut conn));
+    alike!(state, conn, installed_state(&mut conn));
+    alike!(state, conn, queued_uploads(&mut conn, library));
+    let mark = Mark {
+        node: [0; 16],
+        written: 0,
+    };
+    alike!(state, conn, replica.mark(&mut conn));
+    alike!(state, conn, replica.unsent_since(&mut conn, &mark));
     alike!(state, conn, replica.recorded_max_envelope(&mut conn));
     alike!(state, conn, replica.suspended(&mut conn));
     alike!(state, conn, replica.uncollected_rows(&mut conn, 100));

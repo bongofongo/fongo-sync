@@ -15,8 +15,8 @@ use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
     StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
-    file_status, join_library, library_status, list_devices, may_drop, note_files, remove_device,
-    sync, upload,
+    file_status, join_library, library_status, list_devices, may_drop, note_files, queued_uploads,
+    remove_device, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -814,6 +814,34 @@ async fn refusals_for_the_library_stop_uploads_and_rows_still_sync() {
     server.with(|s| s.caps.max_blob_bytes = None);
     server.advance(86_400);
     assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
+}
+
+/// `queued_uploads` lists each content still to be sent from here, queued or parked after a
+/// refusal, until it is uploaded; nothing before the client's tables exist, and nothing of another
+/// library.
+#[tokio::test]
+async fn queued_uploads_lists_what_is_still_to_send_queued_or_parked() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let library = a.credentials.library_id();
+    let queued = async |a: &mut Dev| queued_uploads(&mut a.conn, library).await.unwrap();
+    assert!(queued(&mut a).await.is_empty());
+    let cover = a.write("Middlemarch", "cover", &bytes(1, 100)).await;
+    let text = a.write("Romola", "text", &bytes(2, 200)).await;
+    a.book("Felix Holt", "cover", cover).await;
+    a.sync(&server).await.unwrap();
+    let mut both = vec![cover.hash, text.hash];
+    both.sort();
+    assert_eq!(queued(&mut a).await, both);
+    let other = fongo_sync_client::protocol::LibraryId([9; 16]);
+    assert!(queued_uploads(&mut a.conn, other).await.unwrap().is_empty());
+
+    server.with(|s| s.caps.max_blob_bytes = Some(10));
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (0, 2, None));
+    assert_eq!(queued(&mut a).await, both);
+    server.with(|s| s.caps.max_blob_bytes = None);
+    server.advance(86_400);
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (2, 0, None));
+    assert!(queued(&mut a).await.is_empty());
 }
 
 fn rate_limited(error: &Error) -> bool {

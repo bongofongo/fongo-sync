@@ -27,6 +27,7 @@ use crate::db::{Db, as_blob, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
 use crate::key_text;
+use crate::marks;
 use crate::registry::Key;
 use crate::replica::{
     Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
@@ -232,6 +233,9 @@ impl Replica {
         minted: &mut Minted,
     ) -> Result<Edits> {
         let db = cx.db;
+        if records.is_empty() {
+            marks::examining(db, through)?;
+        }
         let marked = match through {
             _ if !records.is_empty() => Vec::new(),
             None => db.query(

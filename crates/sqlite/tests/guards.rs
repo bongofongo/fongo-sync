@@ -295,6 +295,11 @@ enum Call {
     HeldFiles,
     NothingPending,
     PurgeStep,
+    InstalledState,
+    Mark,
+    UnsentSince,
+    #[cfg(feature = "testing")]
+    DateWrites,
 }
 
 const CALLS: &[Call] = &[
@@ -325,6 +330,11 @@ const CALLS: &[Call] = &[
     Call::HeldFiles,
     Call::NothingPending,
     Call::PurgeStep,
+    Call::InstalledState,
+    Call::Mark,
+    Call::UnsentSince,
+    #[cfg(feature = "testing")]
+    Call::DateWrites,
 ];
 
 /// What a call returned: `Ok`, with the answer where it is a count or a flag, or the error.
@@ -400,8 +410,27 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .purge_step(conn, u64::MAX, None, 10)
             .await
             .map(|_| String::new()),
+        Call::InstalledState => fongo_sync_sqlite::installed_state(conn)
+            .await
+            .map(|v| format!("{v:?}")),
+        Call::Mark => replica.mark(conn).await.map(|_| String::new()),
+        Call::UnsentSince => replica
+            .unsent_since(conn, &MARK)
+            .await
+            .map(|_| String::new()),
+        #[cfg(feature = "testing")]
+        Call::DateWrites => replica
+            .date_writes(conn, &MARK, 1)
+            .await
+            .map(|_| String::new()),
     })
 }
+
+/// A mark of no node, before every write.
+const MARK: fongo_sync_sqlite::Mark = fongo_sync_sqlite::Mark {
+    node: [0; 16],
+    written: 0,
+};
 
 /// The state of the database a call meets.
 #[derive(Debug, Clone, Copy)]
@@ -530,7 +559,24 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             | Files
             | Refers
             | HeldFiles
+            | Mark
+            | UnsentSince
     );
+    if call == InstalledState {
+        let found = match state {
+            Laid::Installed | Laid::Suspended | Laid::TriggersLost | Laid::OddFlag => "Current",
+            Laid::Newer => "Newer(8)",
+            Laid::Older => "Older(3)",
+            Laid::OlderFour => "Older(4)",
+            Laid::OlderFive => "Older(5)",
+            Laid::OlderSix => "Older(6)",
+            Laid::Unknown => "Unknown(Some(2))",
+            Laid::Unrecorded => "Unknown(None)",
+            Laid::Absent | Laid::ClientOnly => "Absent",
+            Laid::NoMeta | Laid::NoDirty | Laid::NoIds => "Partial",
+        };
+        return (format!("Ok({found})"), true);
+    }
     match state {
         Laid::Installed => match call {
             Installed | Suspended => (format!("Ok({})", call == Installed), true),

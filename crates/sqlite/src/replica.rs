@@ -25,6 +25,7 @@ use crate::db::{Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored}
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
+use crate::marks;
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::rekey;
 use crate::store::{
@@ -790,6 +791,46 @@ pub async fn installed(conn: &mut SqliteConnection) -> Result<bool> {
         db.reading(|db| match state(db)? {
             State::Absent => Ok(false),
             other => other.current().map(|_| true),
+        })
+    })
+    .await
+}
+
+/// What the kernel's tables in a database are, of whatever layout, as [`installed_state`] reads
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Installed {
+    /// There are none: `install` installs.
+    Absent,
+    /// Of the layout this build uses.
+    Current,
+    /// Of an earlier layout that `install`, `install_step`, `resume` and `suspend` upgrade in
+    /// place.
+    Older(i64),
+    /// Of a later layout than this build knows: every call refuses them.
+    Newer(i64),
+    /// Of a layout this build neither uses nor upgrades, or recording none: `uninstall` removes
+    /// them.
+    Unknown(Option<i64>),
+    /// Some of them are missing, the record of their layout perhaps among them: `uninstall`
+    /// removes the rest.
+    Partial,
+}
+
+/// What the kernel's tables are, refusing no layout: [`installed`] for an application that needs
+/// a plain answer before it installs or upgrades. A read that writes nothing.
+pub async fn installed_state(conn: &mut SqliteConnection) -> Result<Installed> {
+    with_db(conn, |db| {
+        db.reading(|db| {
+            Ok(match state(db)? {
+                State::Absent => Installed::Absent,
+                State::Current { .. } => Installed::Current,
+                State::Older(found) => Installed::Older(found),
+                State::Newer(found) => Installed::Newer(found),
+                State::Unknown(found) => Installed::Unknown(found),
+                State::Partial => Installed::Partial,
+            })
         })
     })
     .await
@@ -4002,7 +4043,7 @@ fn number_marks(db: &Db) -> Result<()> {
 
 /// Puts the count of writes past every mark: the greater of itself and the highest number a mark
 /// holds, a count that is missing or not an integer taken as 0. Writes from now on are numbered
-/// past every row marked, whatever became of the count.
+/// past every row marked, whatever became of the count, and none reads as looked at by a collect.
 fn count_past_marks(db: &Db) -> Result<()> {
     db.exec(
         &format!(
@@ -4014,6 +4055,7 @@ fn count_past_marks(db: &Db) -> Result<()> {
         ),
         &[],
     )?;
+    marks::examined_within_count(db)?;
     Ok(())
 }
 

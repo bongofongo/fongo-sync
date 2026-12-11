@@ -213,6 +213,12 @@ pub(crate) const UPGRADES: &[i64] = &[3, 4, 5, 6];
 /// so of two marks the later write's has the greater number, whatever the wall clock read.
 pub(crate) const WRITTEN: &str = "written";
 
+/// The `fongo_meta` key holding the number of the last write through which collects have looked
+/// at every mark: a row still marked with that number or a lower one was held back by the collect
+/// that looked at it. Each collect raises it, nothing else lowers it but an install that finds it
+/// past [`WRITTEN`]; missing, or not an integer, it reads as 0.
+pub(crate) const EXAMINED: &str = "marks_examined";
+
 /// What makes a kernel value one that may be a file reference: the condition of the indexes of
 /// such values in [`TABLES`], word for word, or a query naming it cannot use them.
 pub(crate) const MAY_NAME_A_FILE: &str = "is_ref = 0 AND value >= x'01' AND value < x'02'";

@@ -36,7 +36,9 @@ install or suspend. Every call reads the layout first: this build refuses tables
 layout in every call, and layouts 3 to 6 in every call but `install`, `install_step`,
 `resume`, `suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that
 needs them fails with `Error::NotInstalled`, and with some of them missing every call but
-`uninstall` fails with `Error::Corrupt`.
+`uninstall` fails with `Error::Corrupt`. `installed_state` says which of these the tables are,
+refusing none, for an application that decides before it installs; `installed` answers only
+whether they are there at this build's layout.
 
 Within one collect, rows are dated in the order the application wrote them. The capture
 triggers number every write to a synced row, in the write's own transaction, and a collect,
@@ -57,6 +59,15 @@ place, even if it was written again while suspended. That rule is permanent: lat
 it. A row that cannot be collected yet, such as
 one naming a row that has no entity yet, waits, and is dated when it is collected at last, so it
 can come after rows written later.
+
+An application that times its syncs by its writes takes a `Mark` with `Replica::mark`, as a sync
+starts: the database's node and the number of the last write counted, which it may store and
+compare across restarts. `Replica::unsent_since(conn, &mark)` then gives when the clock read at
+the first and the last write counted after the mark that no collect has taken. A row a collect
+held back, such as one that cannot be sent as written or one waiting on another, is left out
+until the application writes it again, whatever the mark, so a row that waits does not keep a
+sync due. With the `testing` feature, `Replica::date_writes` stamps the writes counted after a
+mark with a time a test chooses, since the triggers stamp the wall clock in SQL.
 
 A registry only grows: a field is never left out of one. A field the application no longer uses,
 whose column it drops or renames, is retired with `Registry::retire`: neither captured nor shown,
@@ -707,7 +718,9 @@ change of fetch modes. An application using it implements `FileStore` over its o
    the server may delete meanwhile;
 5. keeps the store's promises for partial files, below, and may delete partial files that no
    queue row names, which a crash can leave, while no transfer runs;
-6. calls `note_files` for operations it runs itself.
+6. calls `note_files` for operations it runs itself;
+7. keeps, as well as every file a row names, every content `queued_uploads` lists: contents still
+   to be uploaded from this device, queued or parked after a failure or a refusal.
 
 A store that cannot serve a file now, as when the folder holding it is away, answers
 `StoreError::not_now` for it, from any operation: a transfer run lets go of that file and leaves
