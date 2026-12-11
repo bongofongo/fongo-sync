@@ -34,9 +34,9 @@ pub enum LeftOut {
     /// A table the registry names, a collection's or a local dependent's, that the database does
     /// not have.
     Missing { table: String },
-    /// A temporary table named as a table the registry names, which a statement that does not
-    /// name its schema reaches instead: what the application writes to it is neither captured
-    /// nor synced.
+    /// A temporary table or view named as a table the registry names, which a statement that
+    /// does not name its schema reaches instead: what the application writes there is neither
+    /// captured nor synced, and what it reads there is not the synced table's.
     Shadowed { table: String },
 }
 
@@ -44,8 +44,8 @@ pub enum LeftOut {
 /// a collection's table, except one declared as a local dependent of that collection (a key of
 /// several columns is declared by naming the column that holds the collection's key); every key
 /// naming a table that is not there; every table the registry names that is not there; and every
-/// temporary table hiding one it names. A report, not a refusal: a table may be meant to stay on
-/// its device, and declaring it a local dependent says so.
+/// temporary table or view hiding one it names. A report, not a refusal: a table may be meant to
+/// stay on its device, and declaring it a local dependent says so.
 ///
 /// Only the main schema's tables are read. Tables whose names start with `fongo_`, which are the
 /// kernel's, and SQLite's own are left out.
@@ -66,7 +66,7 @@ pub async fn left_out(
     .await?;
     let exists = |table: &str| tables.iter().any(|t| t.eq_ignore_ascii_case(table));
     let temporary: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM temp.sqlite_schema WHERE type = 'table'")
+        sqlx::query_scalar("SELECT name FROM temp.sqlite_schema WHERE type IN ('table', 'view')")
             .fetch_all(&mut *conn)
             .await?;
     let mut found = Vec::new();
@@ -93,8 +93,8 @@ pub async fn left_out(
         !lower.starts_with("sqlite_") && !lower.starts_with("fongo_")
     });
     for table in own {
-        let keys: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1, 'main')
+        let keys: Vec<(i64, i64, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, seq, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1, 'main')
               ORDER BY id, seq",
         )
         .bind(table)
@@ -104,8 +104,8 @@ pub async fn left_out(
         ids.dedup();
         for id in ids {
             let key: Vec<_> = keys.iter().filter(|k| k.0 == id).collect();
-            let columns: Vec<String> = key.iter().map(|k| k.2.clone()).collect();
-            let parent = &key[0].1;
+            let columns: Vec<String> = key.iter().map(|k| k.3.clone()).collect();
+            let parent = &key[0].2;
             if !exists(parent) {
                 found.push(LeftOut::Dangling {
                     table: table.clone(),
@@ -120,10 +120,25 @@ pub async fn left_out(
             let Some(collection) = synced(parent) else {
                 continue;
             };
+            // A key naming no parent columns names the parent's primary key, column by column.
+            let primary: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM pragma_table_info(?1, 'main') WHERE pk > 0 ORDER BY pk",
+            )
+            .bind(parent)
+            .fetch_all(&mut *conn)
+            .await?;
+            let refers = |k: &(i64, i64, String, String, Option<String>)| {
+                k.4.clone().or_else(|| {
+                    usize::try_from(k.1)
+                        .ok()
+                        .and_then(|seq| primary.get(seq).cloned())
+                })
+            };
             let declared = collection.local_dependents.iter().any(|(t, c)| {
                 t.eq_ignore_ascii_case(table)
                     && key.iter().any(|k| {
-                        k.2.eq_ignore_ascii_case(c) && holds_the_key(collection, k.3.as_deref())
+                        k.3.eq_ignore_ascii_case(c)
+                            && holds_the_key(collection, refers(k).as_deref())
                     })
             });
             if !declared {
@@ -139,11 +154,12 @@ pub async fn left_out(
     Ok(found)
 }
 
-/// Whether a key column referring to `parent` (the primary key where SQLite gives none) refers to
-/// the column that holds `collection`'s key.
+/// Whether a key column referring to the parent's column `parent` refers to the column that holds
+/// `collection`'s key; `None` where it refers to no column the parent has.
 fn holds_the_key(collection: &Collection, parent: Option<&str>) -> bool {
     match (&collection.key, parent) {
         (Key::Minted { column }, Some(parent)) => column.eq_ignore_ascii_case(parent),
+        (Key::Minted { .. }, None) => false,
         _ => true,
     }
 }

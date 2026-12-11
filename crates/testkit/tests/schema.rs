@@ -138,6 +138,7 @@ async fn a_table_the_registry_names_that_is_not_there_or_is_hidden_is_reported()
         &[
             "CREATE TEMP TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
             "CREATE TEMP TABLE loans (id INTEGER PRIMARY KEY)",
+            "CREATE TEMP VIEW shelves AS SELECT 1 AS id, 'kept' AS name",
         ],
     )
     .await;
@@ -156,6 +157,9 @@ async fn a_table_the_registry_names_that_is_not_there_or_is_hidden_is_reported()
             },
             LeftOut::Shadowed {
                 table: "books".into()
+            },
+            LeftOut::Shadowed {
+                table: "shelves".into()
             },
         ],
         "the temporary loans hides nothing the registry names, nor the keys of the main one"
@@ -189,4 +193,32 @@ async fn a_key_of_several_columns_is_declared_by_its_column_holding_the_key() {
     assert_eq!(left_out(&mut conn, &registry).await.unwrap(), []);
     let registry = Registry::new(vec![books().local_dependent("loans", "title")]).unwrap();
     assert_eq!(left_out(&mut conn, &registry).await.unwrap(), [both]);
+}
+
+/// A key of several columns naming no parent columns names the parent's primary key, column by
+/// column: it is declared by the column at the place of the collection's key.
+#[tokio::test]
+async fn a_key_naming_no_parent_columns_is_declared_by_the_column_at_the_keys_place() {
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    run(
+        &mut conn,
+        &[
+            "CREATE TABLE books (id INTEGER NOT NULL, title TEXT NOT NULL, \
+             PRIMARY KEY (title, id))",
+            "CREATE TABLE loans (id INTEGER PRIMARY KEY, book_title TEXT, book INTEGER, \
+             FOREIGN KEY (book_title, book) REFERENCES books)",
+        ],
+    )
+    .await;
+    let registry = Registry::new(vec![books().local_dependent("loans", "book")]).unwrap();
+    assert_eq!(left_out(&mut conn, &registry).await.unwrap(), []);
+    let registry = Registry::new(vec![books().local_dependent("loans", "book_title")]).unwrap();
+    assert_eq!(
+        left_out(&mut conn, &registry).await.unwrap(),
+        [LeftOut::Unsynced {
+            table: "loans".into(),
+            columns: vec!["book_title".into(), "book".into()],
+            collection: "books".into(),
+        }]
+    );
 }

@@ -235,8 +235,15 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, Unread> {
             )));
         }
     };
-    let length = match value("content-length") {
+    let mut lengths = headers
+        .iter()
+        .filter(|(n, _)| n == "content-length")
+        .map(|(_, v)| v.as_str());
+    let length = match lengths.next() {
         Some(_) if chunked => return Err(bad("both a length and chunks")),
+        Some(length) if lengths.any(|other| other != length) => {
+            return Err(bad("two lengths that differ"));
+        }
         Some(length) => length
             .parse()
             .map_err(|_| bad("the length is not a number"))?,
@@ -306,12 +313,16 @@ fn read_chunks(stream: &mut TcpStream, mut seen: Vec<u8>) -> Result<Vec<u8>, Unr
                 fill(stream, &mut seen, had + 1)?;
             }
         }
-        fill(stream, &mut seen, at + size + 2)?;
-        if &seen[at + size..at + size + 2] != b"\r\n" {
+        let end = at
+            .checked_add(size)
+            .and_then(|end| end.checked_add(2))
+            .ok_or_else(|| bad("a chunk's size is past any length"))?;
+        fill(stream, &mut seen, end)?;
+        if &seen[end - 2..end] != b"\r\n" {
             return Err(bad("a chunk is longer than its size"));
         }
-        body.extend_from_slice(&seen[at..at + size]);
-        at += size + 2;
+        body.extend_from_slice(&seen[at..end - 2]);
+        at = end;
     }
 }
 

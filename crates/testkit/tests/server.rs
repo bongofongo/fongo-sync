@@ -568,12 +568,19 @@ fn a_request_that_cannot_be_read_is_answered_400_and_a_panic_500() {
         &b"GET\r\n\r\n"[..],
         b"GET / HTTP/1.1\r\nno colon\r\n\r\n",
         b"POST / HTTP/1.1\r\ncontent-length: x\r\n\r\n",
+        b"POST / HTTP/1.1\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\nxy",
+        b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\nffffffffffffffff\r\n",
     ] {
         let answer = exchange(http.addr(), garbled);
         assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
     }
     let answer = exchange(http.addr(), b"GET /panic HTTP/1.1\r\n\r\n");
     assert!(answer.starts_with("HTTP/1.1 500 "), "{answer}");
+    let answer = exchange(
+        http.addr(),
+        b"POST / HTTP/1.1\r\ncontent-length: 2\r\ncontent-length: 2\r\n\r\nxy",
+    );
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
 }
 
 #[test]
