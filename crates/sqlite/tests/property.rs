@@ -4472,7 +4472,6 @@ fn a_series_made_at_an_id_merged_away_at_a_resume_and_taken_by_a_delivery_is_sen
 /// and after a later write from elsewhere replaced its write on the book it went to: no apply
 /// takes it for a second database writing as this one.
 #[test]
-#[ignore = "fails: an apply takes the replica's own write, moved back to it, for a second database writing as it"]
 fn a_write_moved_back_to_the_replica_that_made_it_is_no_sign_of_a_copy() {
     use Op::*;
     let script = vec![

@@ -3,7 +3,6 @@ use std::rc::Rc;
 
 use crate::change::{Change, DELETED, wins};
 use crate::eval::{Evaluator, Target, Undetermined};
-use crate::model::{FieldKind, Identity};
 use crate::source::{Overlay, Source};
 use crate::value::{Gid, Value};
 
@@ -77,18 +76,12 @@ impl Evaluator<'_> {
             if dying.is_empty() {
                 continue;
             }
-            let stays = |name: &str| {
-                coll.fields
-                    .iter()
-                    .any(|f| f.name == name && matches!(f.kind, FieldKind::Owner(_)))
-                    || matches!(&coll.identity, Identity::Natural(key) if key.iter().any(|k| k == name))
-            };
             let shown = was.shown(home, &old.live)?;
             for (new, dead) in dying.values() {
                 let now = will.shown(home, &new.live)?;
                 let mut out = Vec::new();
                 for ((f, value, clock), (_, now_value, now_clock)) in shown.iter().zip(&now) {
-                    if coll.together.iter().any(|s| s.contains(&f.name)) || stays(&f.name) {
+                    if coll.together.iter().any(|s| s.contains(&f.name)) || coll.stays(&f.name) {
                         continue;
                     }
                     let (Some(value), Some(clock)) = (value, clock) else {
@@ -133,7 +126,7 @@ impl Evaluator<'_> {
                         if held.iter().map(|(_, _, k)| *k).max() == Some(at_was) {
                             out.extend(
                                 held.into_iter()
-                                    .filter(|(name, _, k)| *k == at_was && !stays(name)),
+                                    .filter(|(name, _, k)| *k == at_was && !coll.stays(name)),
                             );
                             break;
                         }

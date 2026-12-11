@@ -20,6 +20,10 @@ const SCHEMA: &[&str] = &[
         note TEXT,
         PRIMARY KEY (book_id, tag))",
     "CREATE TABLE settings (key TEXT NOT NULL PRIMARY KEY, value TEXT)",
+    "CREATE TABLE notes (
+        id INTEGER PRIMARY KEY,
+        book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        body TEXT)",
 ];
 
 fn books_only() -> Registry {
@@ -47,6 +51,9 @@ fn registry_with(pages: Strategy) -> Registry {
         Collection::natural("settings", "settings", &["key"])
             .field("key")
             .field("value"),
+        Collection::minted("notes", "notes", "id")
+            .owner("book_id", "books")
+            .field("body"),
     ])
     .unwrap()
 }
@@ -289,6 +296,77 @@ async fn a_book_a_copy_makes_shows_its_original_the_copy() {
     assert_eq!(reported(&applied), [(mine, true)]);
     let applied = peers[1].pull(&hub).await;
     assert_eq!(reported(&applied), []);
+}
+
+/// A copy makes a book, a tag and a note after its original's clock has passed the copy's. Of the rows'
+/// changes, each to a field whose writes stay on their row gives the copy away alone. A change to
+/// a field whose writes may move to another member of a group does not, though it reaches the
+/// original before the row: an honest replica's moved write looks the same.
+#[tokio::test]
+async fn a_copys_new_row_is_found_by_each_field_that_stays_on_it_and_by_no_other() {
+    let world = World::new(43);
+    let mut hub = Vec::new();
+    let mut peers = two(&world, &mut hub).await;
+    let mine = node(&mut peers[0]).await;
+    let mut copy = peers[0].copy(&world, 2).await;
+    copy.run("INSERT INTO books (id, title, pages) VALUES (2, 'two', 20)")
+        .await;
+    copy.run("INSERT INTO tags (book_id, tag, note) VALUES (1, 'red', 'n')")
+        .await;
+    copy.run("INSERT INTO notes (book_id, body) VALUES (1, 'b')")
+        .await;
+    let made = copy.push(&mut hub).await;
+    world.later(1_000);
+    peers[0].run("UPDATE books SET pages = 30").await;
+    let edited = peers[0].push(&mut hub).await;
+    assert!(made.iter().all(|c| c.clock < edited[0].clock));
+    let cases = [
+        ("books", DELETED, true),
+        ("tags", DELETED, true),
+        ("tags", "book_id", true),
+        ("tags", "tag", true),
+        ("notes", DELETED, true),
+        ("notes", "book_id", true),
+        ("books", "title", false),
+        ("books", "pages", false),
+        ("tags", "note", false),
+        ("notes", "body", false),
+    ];
+    for (n, (collection, field, found)) in (3..).zip(cases) {
+        let one = made
+            .iter()
+            .filter(|c| c.collection == collection && c.field == field)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(one.len(), 1, "{collection}.{field}: {made:?}");
+        let mut original = peers[0].copy(&world, n).await;
+        let applied = original.apply(&one).await;
+        let expected = if found { vec![(mine, true)] } else { vec![] };
+        assert_eq!(reported(&applied), expected, "{collection}.{field}");
+    }
+    let applied = peers[0].pull(&hub).await;
+    assert_eq!(reported(&applied), [(mine, true)]);
+}
+
+/// A copy's write that its original's later write to the field passes leaves no trace.
+#[tokio::test]
+async fn a_copys_write_its_original_passes_goes_unnoticed() {
+    let world = World::new(47);
+    let mut hub = Vec::new();
+    let mut peers = two(&world, &mut hub).await;
+    let mut copy = peers[0].copy(&world, 2).await;
+    copy.run("UPDATE books SET title = 'copied'").await;
+    let copied = copy.push(&mut hub).await;
+    world.later(1_000);
+    peers[0].run("UPDATE books SET title = 'later'").await;
+    peers[0].push(&mut hub).await;
+    for (i, peer) in peers.iter_mut().enumerate() {
+        let applied = peer.pull(&hub).await;
+        assert_eq!(reported(&applied), [], "peer {i}");
+    }
+    assert!(copied.iter().any(|c| c.field == "title"));
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ROWS).await, ["book later 10"]);
 }
 
 #[tokio::test]

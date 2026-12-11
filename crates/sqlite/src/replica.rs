@@ -210,20 +210,31 @@ pub struct Applied {
 ///
 /// One apply finds it, and reports it once; nothing records it. It finds two kinds:
 /// - a change carrying this database's own node that this database did not make: one with a
-///   clock later than any this database had issued when the apply began, or one that gives the
-///   facts something they could not hold had this database made it (an entity's first claim, an
-///   alias, a field's first entry), where this database holds neither the same write to another
-///   entity nor a later write of its own to the field of the group;
+///   clock later than any this database had issued when the apply began, or one to a field whose
+///   writes stay on the entity they were written to (`$deleted`, an alias, an owner field or a
+///   natural key's field) that gives the facts something they could not hold had this database
+///   made it: the entity's first claim in its collection, an alias, the field's first entry;
 /// - two different values written to one field at exactly one clock, of any node.
 ///
-/// Both are sound but in one case: an honest database that alone holds its node, its clocks and
-/// its facts gives neither, whatever it applies again of its own, after a resume, a reinstall
-/// (which takes a new node) or an adoption of found rows, unless it applies a write of its own
-/// that another replica moved to another member of the write's group, as the members it went to
-/// died with their owners, where that member is unknown to it or holds no entry for the field,
-/// and writes made elsewhere have replaced the write on every member it holds. Neither is
-/// complete: a copy's write that loses to a later clock, or that the other copy's facts already
-/// pass, leaves no trace, so a copy can go unnoticed until both write one field at one clock.
+/// A field the registry dates by a stamp ([`Collection::field_stamped`]) gives neither: its clock
+/// is not a reading of a replica's clock.
+///
+/// Both are sound: an honest database that alone holds its node, its clocks and its facts gives
+/// neither, whatever it applies again of its own, after a resume, a reinstall (which takes a new
+/// node) or an adoption of found rows. A write to any other field can come back to the database
+/// that made it on an entity it never wrote: as members of a group die with their owners, a
+/// replica moves a write only they held to a member left live, with its value and its clock, and
+/// the database that made the write may by then hold it nowhere, or not yet know that the two
+/// are one record. Such a move never gives a tie: a database writes one field of two entities at
+/// one clock only in an edit of a group, which writes one value to every member, or in completing
+/// a set written together, which moves only to a member holding nothing of the set at or past
+/// that clock.
+///
+/// Neither is complete. A copy's write that loses to a later clock, or that the other copy's
+/// facts already pass, leaves no trace, and so does its write to a field whose writes may move,
+/// even to an entity the other copy has never held. A copy is still found when it makes an entity
+/// the other has never held, by the entity's `$deleted`, when it writes at a clock the other has
+/// not reached, and when both write one field at one clock.
 ///
 /// What an install finds while it replays the changes kept for a collection its registry lacked
 /// is not reported: an install returns no report.
@@ -1346,6 +1357,14 @@ impl Replica {
         &self.registry.collections()[idx]
     }
 
+    /// Whether no replica moves `change` off the entity it was written to
+    /// ([`fongo_sync_core::model::Collection::stays`]).
+    fn stays(&self, change: &Change) -> bool {
+        self.schema
+            .collection(&change.collection)
+            .is_some_and(|c| c.stays(&change.field))
+    }
+
     /// Whether the registry dates writes to `change`'s field by a stamp
     /// ([`Collection::field_stamped`]): its clock is then not a reading of any replica's clock.
     pub(crate) fn stamped(&self, change: &Change) -> bool {
@@ -1522,8 +1541,7 @@ impl Replica {
             if kept.changed {
                 cx.accepted += 1;
             }
-            if (kept.tied
-                || (kept.new && change.clock.node == cx.node && !self.holds_own(cx.db, change)?))
+            if (kept.tied || (kept.new && change.clock.node == cx.node && self.stays(change)))
                 && !self.stamped(change)
             {
                 cx.shared_at(change.clock);
@@ -1540,50 +1558,6 @@ impl Replica {
         };
         cx.db.check()?;
         Ok(Ok(set))
-    }
-
-    /// Whether this database holds the write `change` copies under another gid, or a later write
-    /// of its own to the same field of the same group: a write of its own another replica moved
-    /// to another member of the group as the member it went to died.
-    fn holds_own(&self, db: &Db, change: &Change) -> Result<bool> {
-        let (value, kind) = stored(&change.value);
-        let collection = Value::Text(change.collection.clone());
-        let field = Value::Text(change.field.clone());
-        if !db
-            .query(
-                "SELECT 1 FROM fongo_shadow
-                  WHERE collection = ?1 AND field = ?2 AND value IS ?3 AND is_ref = ?4
-                    AND clock = ?5 AND gid <> ?6 LIMIT 1",
-                &[
-                    collection.clone(),
-                    field.clone(),
-                    value,
-                    kind,
-                    Value::Text(change.clock.encode()),
-                    Value::Ref(change.gid),
-                ],
-            )?
-            .is_empty()
-        {
-            return Ok(true);
-        }
-        let ev = self.evaluator();
-        let facts = Facts { db };
-        let Ok(t) = ev.session(&facts).target(&change.collection, change.gid) else {
-            return Ok(false);
-        };
-        for m in t.members.into_iter().filter(|m| *m != change.gid) {
-            for r in db.query(
-                "SELECT clock FROM fongo_shadow WHERE collection = ?1 AND gid = ?2 AND field = ?3",
-                &[collection.clone(), Value::Ref(m), field.clone()],
-            )? {
-                let clock = as_clock(&r[0])?;
-                if clock.node == change.clock.node && clock >= change.clock {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
     }
 
     /// Collects local edits, merges `incoming`, and brings every row the core names to its
