@@ -919,34 +919,6 @@ async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
     }
 }
 
-/// Reals as natural keys: each row is found by its own key, and another replica shows the same
-/// rows. A trigger records a natural key as SQLite's JSON text of it, which keeps 15 significant
-/// digits, so `0.1 + 0.2` and `1.0 / 3` are recorded as keys that name no row, and those rows
-/// are held back and reported until they are rewritten.
-#[tokio::test]
-#[ignore = "open decision: a real natural key that 15 significant digits do not hold is held and reported, not sent; recording every digit would change the keys recorded"]
-async fn real_natural_keys_read_back_as_themselves() {
-    let schema = ["CREATE TABLE t (k REAL NOT NULL PRIMARY KEY, v TEXT)"];
-    let registry = || {
-        fongo_sync_sqlite::Registry::new(vec![
-            fongo_sync_sqlite::Collection::natural("t", "t", &["k"])
-                .field("k")
-                .field("v"),
-        ])
-        .unwrap()
-    };
-    let mut peers = steady(2, &schema, registry).await;
-    peers[0]
-        .run("INSERT INTO t VALUES (0.1 + 0.2, 'a'), (1.0 / 3, 'b'), (-0.0, 'c'), (1e308, 'd')")
-        .await;
-    let mut hub = Vec::new();
-    support::peer::settle(&mut peers, &mut hub).await;
-    peers[1].run("UPDATE t SET v = v || '!'").await;
-    support::peer::settle(&mut peers, &mut hub).await;
-    let rows = support::peer::same_everywhere(&mut peers, "SELECT v FROM t ORDER BY v").await;
-    assert_eq!(rows, ["a!", "b!", "c!", "d!"]);
-}
-
 fn merging() -> fongo_sync_sqlite::Registry {
     fongo_sync_sqlite::Registry::new(vec![
         fongo_sync_sqlite::Collection::minted("t", "t", "id")

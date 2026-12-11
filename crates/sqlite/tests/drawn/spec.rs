@@ -27,7 +27,8 @@ pub const UNIQUE_COLUMNS_REFUSING_NULL: bool = false;
 pub const NOT_NULL_REFERENCES_THAT_DO_NOT_OWN: bool = false;
 
 /// Natural keys go through JSON text: a blob cannot (`blob_natural_keys_arrive_on_another_replica`),
-/// and a real may not read back as itself (`real_natural_keys_read_back_as_themselves`).
+/// and a key holding a real is refused under a SQLite that writes reals otherwise than the kernel
+/// keys rows by, as the bundled one does (`real_keys.rs`).
 pub const NATURAL_KEYS_REAL_OR_BLOB: bool = false;
 
 /// A local id stored as text or a real is not the integer the kernel and the harness look up.

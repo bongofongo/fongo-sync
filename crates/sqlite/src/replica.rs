@@ -26,6 +26,7 @@ use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
 use crate::registry::{Collection, Key, Kind, Registry};
+use crate::rekey;
 use crate::store::{
     Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock, read, state,
 };
@@ -148,8 +149,7 @@ pub enum Unsent {
     KeyNotUtf8,
     /// The row is of a collection keyed by its fields, and its key holds a real that the key
     /// recorded for the row does not carry: one of more digits than the key recorded holds, so
-    /// that the key does not find the row, or one that is not finite, which no device that
-    /// received it could record.
+    /// that the key does not find the row.
     InexactKey,
 }
 
@@ -1385,6 +1385,7 @@ impl Replica {
         mut set: BTreeSet<(String, Gid)>,
         take: Option<usize>,
     ) -> Result<bool> {
+        rekey::remark(cx.db, self)?;
         cx.collected += self.adopt_as_recorded(cx)?;
         if adopt::recorded(cx.db)? {
             // Found rows are adopted before anything written since: a step adopts the next
@@ -1623,7 +1624,7 @@ impl Replica {
     /// possible writes, so they fill gaps in a library but never overwrite it. Refuses a
     /// registry whose tables lack a column it names, or whose natural key columns accept NULL,
     /// and kernel tables of a layout it cannot upgrade, which [`Replica::uninstall`] removes;
-    /// layouts 3, 4 and 5 are upgraded in place. Where there are no kernel tables, the client's own
+    /// layouts 3 to 6 are upgraded in place. Where there are no kernel tables, the client's own
     /// tables (named `fongo_client_...`) are removed first: they describe a state that is gone.
     /// Refuses with [`Error::Suspended`] while capture is
     /// suspended: only [`Replica::resume`] puts the triggers back then, having compared the
@@ -1714,6 +1715,7 @@ impl Replica {
             &[],
         )?;
         tables::columns(db, &self.registry)?;
+        rekey::remark(db, self)?;
         self.fill_pins(db, true)?;
         // Only the triggers this build lays refuse a blob in a natural key: under others, an
         // earlier build's, one may have been written. A resume looks at the tables it compares.
@@ -1946,6 +1948,9 @@ impl Replica {
         }
         for sql in TABLES {
             db.exec(sql, &[])?;
+        }
+        if matches!(state, State::Older(_)) {
+            rekey::upgraded(db)?;
         }
         count_past_marks(db)?;
         meta_set(db, "layout", Value::Int(LAYOUT))

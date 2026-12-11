@@ -301,7 +301,7 @@ async fn marks_of_an_older_layout_are_numbered_in_the_order_they_were_collected_
     assert_eq!(
         peer.int("SELECT value FROM fongo_meta WHERE key = 'layout'")
             .await,
-        6
+        7
     );
     let numbered = peer
         .lines("SELECT key || ':' || seq FROM fongo_dirty ORDER BY seq, collection, key")
@@ -406,7 +406,7 @@ async fn an_upgrade_from_layout_five_stopped_anywhere_changes_nothing() {
             continue;
         }
         let layout = "SELECT value FROM fongo_meta WHERE key = 'layout'";
-        assert_eq!(peer.int(layout).await, 6);
+        assert_eq!(peer.int(layout).await, 7);
         assert_eq!(peer.int("SELECT count(*) FROM fongo_dirty").await, 0);
         let written = "SELECT value FROM fongo_meta WHERE key = 'written'";
         let numbered = peer.int(written).await;

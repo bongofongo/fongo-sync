@@ -26,6 +26,7 @@ use fongo_sync_core::{Change, Gid, Hlc, Value};
 use crate::db::{Db, as_blob, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
+use crate::key_text;
 use crate::registry::Key;
 use crate::replica::{
     Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
@@ -993,7 +994,7 @@ impl Replica {
     ) -> Result<Item> {
         let c = self.collection(idx);
         let altered = db.altered();
-        let row = if tables::overread(db, c, &key)? {
+        let row = if !tables::is_key(c, &key) || tables::overread(db, c, &key)? {
             None
         } else {
             read_row(db, c, &key)?
@@ -1001,8 +1002,8 @@ impl Replica {
         let (unsendable, beside) = if db.altered() != altered {
             (Some(Unsent::NotUtf8), false)
         } else if tables::inexact(db, c, &key)? {
-            // A row the key finds is the key's own, sent as any row unless the key is endless.
-            if row.is_some() && !tables::endless(db, &key)? {
+            // A row the key finds is the key's own, sent as any row.
+            if row.is_some() {
                 (None, true)
             } else {
                 (Some(Unsent::InexactKey), false)
@@ -1149,27 +1150,34 @@ impl Replica {
         fields: &[String],
         key: &str,
     ) -> Result<Option<Gid>> {
-        let read: Vec<String> = (0..fields.len())
-            .map(|i| format!("json_extract(?1, '$[{i}]')"))
-            .collect();
-        let rows = db.query(
-            &format!("SELECT {}", read.join(", ")),
-            &[Value::Text(key.to_string())],
-        )?;
-        let Some(values) = rows.into_iter().next() else {
+        let Some(values) = key_text::read(key).filter(|v| v.len() == fields.len()) else {
             return Ok(None);
         };
-        let named = self.image_gids(db, c, &fields.iter().cloned().zip(values).collect())?;
-        let values: Vec<Value> = fields
-            .iter()
-            .map(|f| named.get(f).cloned().unwrap_or(Value::Null))
-            .collect();
-        let gid = Gid::derive(&c.name, &values);
+        let gid = self.key_gid(db, c, fields, &values)?;
         let held = db.query(
             "SELECT 1 FROM fongo_held WHERE collection = ?1 AND gid = ?2",
             &[Value::Text(c.name.clone()), Value::Ref(gid)],
         )?;
         Ok((!held.is_empty()).then_some(gid))
+    }
+
+    /// The gid a collect derives for a row of natural collection `c` at key `values`, of `fields`,
+    /// where the rows its references name are collected already: references in gid terms, through
+    /// the mapping as it is.
+    pub(crate) fn key_gid(
+        &self,
+        db: &Db,
+        c: &crate::registry::Collection,
+        fields: &[String],
+        values: &[Value],
+    ) -> Result<Gid> {
+        let key: Row = fields.iter().cloned().zip(values.iter().cloned()).collect();
+        let key = self.image_gids(db, c, &key)?;
+        let values: Vec<Value> = fields
+            .iter()
+            .map(|f| key.get(f).cloned().unwrap_or(Value::Null))
+            .collect();
+        Ok(Gid::derive(&c.name, &values))
     }
 
     /// A row in gid terms, through the mapping as it will be.

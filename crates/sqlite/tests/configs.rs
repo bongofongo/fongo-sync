@@ -208,21 +208,6 @@ async fn a_natural_key_column_declared_blob_is_refused_at_install() {
     .await;
 }
 
-#[tokio::test]
-#[ignore = "open decision: install accepts a natural key column declared REAL, which then records keys with 15 digits, so a row whose key needs more is held until rewritten"]
-async fn a_natural_key_column_declared_real_is_refused_at_install() {
-    refused(
-        &["CREATE TABLE points (x REAL NOT NULL PRIMARY KEY, label TEXT)"],
-        Registry::new(vec![
-            Collection::natural("points", "points", &["x"])
-                .field("x")
-                .field("label"),
-        ])
-        .unwrap(),
-    )
-    .await;
-}
-
 // The rowid changed through its own name.
 
 #[tokio::test]

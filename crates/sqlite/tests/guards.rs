@@ -416,6 +416,8 @@ enum Laid {
     OlderFour,
     /// Kernel tables of layout 5, laid down as the upgrade tests lay them.
     OlderFive,
+    /// Kernel tables of layout 6, which are this layout's.
+    OlderSix,
     /// Kernel tables of layout 2, which this build does not upgrade.
     Unknown,
     /// Kernel tables that record no layout.
@@ -482,8 +484,9 @@ async fn laid(state: Laid) -> (SqliteConnection, Replica) {
             replica.suspend(&mut c).await.unwrap();
             &["UPDATE books SET title = 'Romola!' WHERE id = 2"]
         }
-        Laid::Newer => &["UPDATE fongo_meta SET value = 7 WHERE key = 'layout'"],
+        Laid::Newer => &["UPDATE fongo_meta SET value = 8 WHERE key = 'layout'"],
         Laid::OlderFive => &[],
+        Laid::OlderSix => &["UPDATE fongo_meta SET value = 6 WHERE key = 'layout'"],
         Laid::Older => &[
             "DROP TABLE fongo_found",
             "DROP INDEX fongo_shadow_files",
@@ -549,22 +552,23 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Uninstall => ok(false),
             _ => ("Err(Corrupt(".into(), true),
         },
-        Laid::Newer => refused("NewerLayout { found: 7, known: 6 }"),
-        Laid::Older | Laid::OlderFour | Laid::OlderFive => match call {
+        Laid::Newer => refused("NewerLayout { found: 8, known: 7 }"),
+        Laid::Older | Laid::OlderFour | Laid::OlderFive | Laid::OlderSix => match call {
             // A suspend upgrades the layout, as an install does.
             Install | InstallStep | Resume | Uninstall | Suspend => ok(false),
             Suspended => ("Ok(false)".into(), true),
-            _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 6 }"),
-            _ if matches!(state, Laid::OlderFour) => refused("OlderLayout { found: 4, known: 6 }"),
-            _ => refused("OlderLayout { found: 5, known: 6 }"),
+            _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 7 }"),
+            _ if matches!(state, Laid::OlderFour) => refused("OlderLayout { found: 4, known: 7 }"),
+            _ if matches!(state, Laid::OlderFive) => refused("OlderLayout { found: 5, known: 7 }"),
+            _ => refused("OlderLayout { found: 6, known: 7 }"),
         },
         Laid::Unknown => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: Some(2), known: 6 }"),
+            _ => refused("UnknownLayout { found: Some(2), known: 7 }"),
         },
         Laid::Unrecorded => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: None, known: 6 }"),
+            _ => refused("UnknownLayout { found: None, known: 7 }"),
         },
         Laid::Absent | Laid::ClientOnly => match call {
             Install | InstallStep | Resume => ok(false),
@@ -589,6 +593,7 @@ async fn every_call_in_every_state() {
         Laid::Older,
         Laid::OlderFour,
         Laid::OlderFive,
+        Laid::OlderSix,
         Laid::Unknown,
         Laid::Unrecorded,
         Laid::Absent,
@@ -619,10 +624,15 @@ async fn every_call_in_every_state() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Layouts 3, 4 and 5 are upgraded by an install, and only then do the other calls work on them.
+/// Layouts 3 to 6 are upgraded by an install, and only then do the other calls work on them.
 #[tokio::test]
 async fn an_older_layout_works_once_installed() {
-    for state in [Laid::Older, Laid::OlderFour, Laid::OlderFive] {
+    for state in [
+        Laid::Older,
+        Laid::OlderFour,
+        Laid::OlderFive,
+        Laid::OlderSix,
+    ] {
         for &c in CALLS {
             let (mut conn, replica) = laid(state).await;
             replica.install(&mut conn).await.unwrap();
@@ -879,11 +889,11 @@ fn pinned(inspection: &fongo_sync_sqlite::Inspection, field: &str) -> bool {
 }
 
 /// Capture dropped without a suspend being recorded, as a build that recorded none left it, at
-/// this layout or at layouts 5, 4 and 3: an install is refused, and a resume compares the tables
-/// as after a suspend, sending or keeping what was written meanwhile as asked.
+/// this layout or at layouts 6, 5, 4 and 3: an install is refused, and a resume compares the
+/// tables as after a suspend, sending or keeping what was written meanwhile as asked.
 #[tokio::test]
 async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
-    for layout in [6, 5, 4, 3] {
+    for layout in [7, 6, 5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let world = World::new(10);
             let mut c = database(&world, 0).await;
@@ -894,6 +904,13 @@ async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
             sent(&replica, &mut c).await;
             drop_triggers(&mut c, "fongo%").await;
             run(&mut c, "UPDATE books SET title = 'Romola'").await;
+            if layout == 6 {
+                run(
+                    &mut c,
+                    "UPDATE fongo_meta SET value = 6 WHERE key = 'layout'",
+                )
+                .await;
+            }
             if layout < 6 {
                 support::unnumbered_marks(&mut c).await;
             }
@@ -1760,13 +1777,13 @@ const ADD_YEAR: &[&str] = &[
 ];
 
 /// An application update brings both a kernel of a later layout and a migration of its own, so
-/// the first call on its database, at layout 5, 4 or 3, is a suspend. It suspends, the migration
+/// the first call on its database, at layout 6, 5, 4 or 3, is a suspend. It suspends, the migration
 /// runs, and the resume keeps everything: a write captured before and not collected is sent,
 /// what came from elsewhere stays, a write made while suspended is sent or kept as asked, and
 /// capture works after.
 #[tokio::test]
 async fn an_older_layout_suspends_for_a_migration_and_resumes() {
-    for layout in [5, 4, 3] {
+    for layout in [6, 5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let at = format!("layout {layout}, {how:?}");
             let world = World::new(12);
@@ -1789,7 +1806,15 @@ async fn an_older_layout_suspends_for_a_migration_and_resumes() {
                 "UPDATE books SET title = 'Middlemarch, a study' WHERE id = 1",
             )
             .await;
-            support::unnumbered_marks(&mut c).await;
+            if layout == 6 {
+                run(
+                    &mut c,
+                    "UPDATE fongo_meta SET value = 6 WHERE key = 'layout'",
+                )
+                .await;
+            } else {
+                support::unnumbered_marks(&mut c).await;
+            }
             if layout < 5 {
                 run(&mut c, "DROP INDEX fongo_shadow_files").await;
                 run(&mut c, "DROP INDEX fongo_foreign_files").await;

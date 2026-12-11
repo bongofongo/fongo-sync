@@ -642,7 +642,7 @@ impl Replica {
                     .iter()
                     .map(|f| values.get(f).cloned().unwrap_or(Value::Null))
                     .collect();
-                match tables::natural_key(db, &key)? {
+                match tables::natural_key(db, c, &key)? {
                     Some(key) => (key, Value::Null),
                     None => return Ok(false),
                 }
@@ -767,12 +767,12 @@ impl Replica {
                 .iter()
                 .map(|f| image.get(f).cloned().unwrap_or(Value::Null))
                 .collect();
-            match tables::natural_key(db, &parts)? {
+            match tables::natural_key(db, c, &parts)? {
                 Some(key) => now = key,
                 None => return Ok(false),
             }
         }
-        let mut params = vec![tables::key_param(c, &key)?];
+        let mut params = tables::key_params(db, c, &key)?;
         let mut sets = Vec::new();
         for (f, v) in &values {
             params.push(v.clone());
@@ -865,7 +865,7 @@ impl Replica {
         );
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
-            match db.exec(&sql, &[tables::key_param(c, &key)?]) {
+            match db.exec(&sql, &tables::key_params(db, c, &key)?) {
                 Ok(_) => {}
                 Err(e) if refused(&e) => return Ok(false),
                 Err(e) => return Err(e),

@@ -27,10 +27,10 @@ a new row written again after the rows naming it is collected with all of them. 
 in a collection's tables when it is first installed in steps are recorded by that install and
 adopted by the steps after it, in batches, as a whole install at that moment would adopt them;
 what the application writes meanwhile is collected after them as its edits. The kernel's tables
-are of layout 6: a build of layout 3 or 4 refuses to install over them and one of layout 5
-refuses every call on them, and this one upgrades layouts 3, 4 and 5 in place at its next
+are of layout 7: a build of layout 3 or 4 refuses to install over them and one of layout 5 or 6
+refuses every call on them, and this one upgrades layouts 3, 4, 5 and 6 in place at its next
 install or suspend. Every call reads the layout first: this build refuses tables of a later
-layout in every call, and layouts 3, 4 and 5 in every call but `install`, `install_step`,
+layout in every call, and layouts 3 to 6 in every call but `install`, `install_step`,
 `resume`, `suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that
 needs them fails with `Error::NotInstalled`, and with some of them missing every call but
 `uninstall` fails with `Error::Corrupt`.
@@ -113,8 +113,9 @@ that hold them on two replicas each waits on the other); a local dependent namin
 table or column that does not exist; a local default whose SQL does not prepare; and a
 connection that binds to a statement (`SQLITE_LIMIT_VARIABLE_NUMBER`) fewer variables than the
 kernel's widest statement binds, 11, or than writing a row of a collection binds: one per field,
-one per local default given as a value, and one for the key. A connection that lowers the limit
-after the install holds the rows it cannot write, each reported in `Applied::held` with
+plus one per local default given as a value and one for a minted key, or, for a natural key, the
+more of those defaults and its columns. A connection that lowers the limit after the install
+holds the rows it cannot write, each reported in `Applied::held` with
 `HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
@@ -134,52 +135,90 @@ collected and the row stays on the other devices. With it on the removal is sent
 sent, where SQLite runs no delete trigger for the row it replaces, as with the pragma off. That
 rule is permanent: later versions keep it. With the pragma on, this version collects such a
 replace as the removal of the row and a new record at its key, as it collects a `DELETE` and an
-`INSERT`. A natural
-key holds integers and text. A blob written to a natural key column fails the statement that
-writes it, with SQLite's `JSON cannot hold BLOB values`, as the key the capture triggers record
-is JSON, which holds no blob; an install or resume that finds one already there refuses with
-`Error::Registry`, changing nothing. An install looks in a collection's key columns when it
-first takes in the collection's rows, and when the capture triggers on its table are not the ones
-it lays, as after a build that let blobs through; a resume looks in those of every collection it
-compares with its images. Neither looks otherwise. A real in a key is recorded as the SQLite linked writes it in JSON: the release this
-workspace bundles (3.46) writes 15 significant digits, and later ones write every digit. So a
-natural key column that holds reals ties every device, and every reopening of a database, to
-one SQLite release: a key recorded by one release is not the key another records for the same
-row. A change carries text as UTF-8. A row cannot be sent as written if it holds text that is not UTF-8, in a
-field or in its natural key, or if its natural key holds a real the key recorded for it does
-not carry: one of more digits than the key holds, so that the key does not find the row, or an
-infinity, which no device receiving it could record. Such a row is not sent altered: every
-collect holds it back whole and reports it (`Collected::unsendable`, `Applied::unsendable`, and
-`SyncReport::applied.unsendable` from the client, each with the bytes of the key recorded, as
-two keys that are not UTF-8 may read alike), as it holds a row too large to send, and sends and
-receives everything else. A row that the key recorded for a held row also finds, as the key 15
-digits record for 1/3 finds 0.333333333333333, is not held with it: it is sent, and takes changes
-from elsewhere, as any row. A real is compared with infinity only where a key holds a real, so
-text such as `Inf` beside a real in a key is sent. The row stays marked and is sent by the first collect after the
-application has rewritten the value; one the application removes is forgotten. Rows an install
-or a resume finds, and rows over which a registry newly declares a field, are held the same
-way. A row whose key moved to one that cannot be sent is removed at the old key, as any row
-whose key changes is, and held at the new one. A held row is read again by every collect, step
-and apply until it is mended, as a row too large to send is, and a step takes at least as many
-rows as it holds back ahead of them, so it may collect more than it was asked for. Looking for
-rows their keys do not find adds about a tenth to the collect of a collection whose key holds
-reals, and nothing measurable to any other. A database an earlier build collected may already
-have sent text altered: this build sends such a row again only when it is next written, and a
-resend sends what was recorded, altered. A row an earlier build left unsent for a real in its
-key is sent, or held, once it is next written or capture is resumed. A row of a natural collection whose key changes is
-removed at the old key and made at the new one. One that is back at the key it was last
-collected at by the next collect, by whatever way and edited or not, is the record it was, and
-only its edits are sent. One that reaches a key another row was collected at is sent as a new
-record there, as a row inserted there is, so it outlasts a removal of that key made elsewhere
-meanwhile; so is a row that comes back to its own key after resting at a key another row was
-collected at. What tells a row that came back from another row is a number the row's mark
-carries from the key it left, kept as a negative `gone` in `fongo_dirty`; the layout is still 6.
-A build from before reads such a mark as it reads one that carries nothing, and the triggers
-its install lays carry nothing, so under it a row moved into a key another row left is sent as
-edits of the record at that key, as that build always sent it, and nothing else differs. A
-resume forgets what the marks carry, since rows may have moved unseen while capture was off:
-a row that comes back to its key after one is sent as a new record. A collection can also
-declare:
+`INSERT`.
+
+A natural key holds no blob. A blob written to a natural key column fails the statement that
+writes it, with SQLite's `JSON cannot hold BLOB values`, as the key the capture triggers record is
+JSON, which holds no blob; an install or resume that finds one already there refuses with
+`Error::Registry`, changing nothing. An install looks in a collection's key columns when it first
+takes in the collection's rows, and when the capture triggers on its table are not the ones it
+lays, as after a build that let blobs through; a resume looks in those of every collection it
+compares with its images. Neither looks otherwise.
+
+A natural key is recorded as the JSON array of its values, in the text SQLite 3.54.1's
+`json_array` writes: a real as `printf("%!0.17g")`, seventeen significant digits, or the fewest of
+fifteen or sixteen that read back as the same real where the seventeenth falls on a rounding edge.
+The kernel writes that text itself, by integer arithmetic alone, so it is the same on every
+platform, and reads a key's values back itself, so a key finds its row exactly. The capture
+triggers write a key with the SQLite linked, since they run in the application's own writes, and a
+release that writes a real otherwise, as SQLite 3.46 does with fifteen digits, writes one text for
+every real within half a unit of the fifteenth digit, and one rounding without a wider float may
+write it a unit off: its marks would name another row, or none. So every device that syncs a
+natural key holding reals must link a SQLite that writes reals in JSON as SQLite 3.54.1 does, as
+releases from 3.53.2 do (3.53.1 and those before it write fifteen digits). The kernel reads, once
+in a process, how the SQLite linked writes a few hundred reals that tell the ways apart, and under
+one that writes them otherwise an install refuses a registry keying a collection by a column of
+`REAL` affinity (declared `REAL`, `FLOAT` or `DOUBLE`, say), and every call refuses where it meets
+a real in a natural key, all with `Error::RealKeys` and before changing anything; the bundled
+SQLite of this workspace is such a release, so its own tests of real keys check the refusal, and
+`make test-sqlite SQLITE_SRC=<dir>` runs them under another.
+
+A database kept under a release writing fifteen digits, by an earlier build or by the capture
+triggers while this one refused, holds records and marks under that text, and two rows it writes
+alike under one record; and that build may have taken the mark of one row for the mark of
+another, so that a new row or a removal went unsent. After this build upgrades the kernel's tables
+of an earlier layout, the first install, resume, collect or apply under a SQLite writing reals as
+3.54.1 does whose registry holds a collection moves each of its records to the row it stands for:
+the row whose key values its gid derives from (a reference among them read as the gid of the row
+it names, as a collect reads it), else the row holding the values of the record's image (that
+build may have collected another row into it), unless that build marked a removal at the record's
+text, which may be the removal of the row the gid stands for; a record standing for neither has
+lost its row. A text stands for the rows within a unit of its fifteenth digit. It sends, as made
+then, the removal of each record keyed by a real whose row is gone and whose key no mark names;
+and a row keyed by a real that no record, mark or found row then stands for is collected as a new
+row, dated as an install dates the rows it adopts, so what was written to it elsewhere wins over
+it. Such rows are collected together, in one step even through `install_step`: an upgrade over
+many of them holds SQLite's write lock for about 0.25 ms a row. That call, and every collect and
+apply for the marks made since the last, marks each row that a mark of fifteen digits or fewer may
+stand for, and sends a removal or move such a mark records for each record it may stand for whose
+row is gone: another program linking such a SQLite may write the tables between two collects. No
+row is removed but one the application removed, and no edit goes to another row. That call reads
+every record and found row keyed by a real, and every row, of a collection whose key may hold a
+real: one with a key column not of text affinity in a table that is not strict, or declared `REAL`
+or `ANY` in a strict one; no other call reads any of it. An earlier build refuses a database this
+build has installed, so none keeps it under fifteen digits after. What such a build did before
+stands: an edit it made to a row and sent as another row's, which the upgrade then sets back, is
+lost, and the row it was made on is collected as an install dates the rows it adopts. A row such a
+build took in from another device under the record of a row it writes alike, and that the
+application removed here before the upgrade, stays on the other devices, as this device holds no
+record of it as a row of its own.
+
+A change carries text as UTF-8. A row cannot be sent as written if it holds text that is not
+UTF-8, in a field or in its natural key. Such a row is not sent altered: every collect holds it
+back whole and reports it (`Collected::unsendable`, `Applied::unsendable`, and
+`SyncReport::applied.unsendable` from the client, each with the bytes of the key recorded, as two
+keys that are not UTF-8 may read alike), as it holds a row too large to send, and sends and
+receives everything else. A row whose key reads as a held row's key reads, with a replacement
+character for each byte that is not UTF-8, is not held with it: it is sent, and takes changes from
+elsewhere, as any row. The row stays marked and is sent by the first collect after the application
+has rewritten the value; one the application removes is forgotten. Rows an install or a resume
+finds, and rows over which a registry newly declares a field, are held the same way. A row whose
+key moved to one that cannot be sent is removed at the old key, as any row whose key changes is,
+and held at the new one. A held row is read again by every collect, step and apply until it is
+mended, as a row too large to send is, and a step takes at least as many rows as it holds back
+ahead of them, so it may collect more than it was asked for. A database an earlier build collected
+may already have sent text altered: this build sends such a row again only when it is next
+written, and a resend sends what was recorded, altered.
+
+A row of a natural collection whose key changes is removed at the old key and made at the new one.
+One that is back at the key it was last collected at by the next collect, by whatever way and
+edited or not, is the record it was, and only its edits are sent. One that reaches a key another
+row was collected at is sent as a new record there, as a row inserted there is, so it outlasts a
+removal of that key made elsewhere meanwhile; so is a row that comes back to its own key after
+resting at a key another row was collected at. What tells a row that came back from another row is
+a number the row's mark carries from the key it left, kept as a negative `gone` in `fongo_dirty`.
+A resume forgets what the marks carry, since rows may have moved unseen while capture was off: a
+row that comes back to its key after one is sent as a new record. A collection can also declare:
 
 - identities, such as an ISBN column. When two replicas create the same thing independently,
   the two entities become one on every replica: the kernel records that their ids are aliases,
