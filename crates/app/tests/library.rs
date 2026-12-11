@@ -1703,6 +1703,52 @@ async fn only_a_foreign_key_the_migrations_break_fails_the_open() {
     }
 }
 
+/// Migrations that rebuild a referenced table, leave its references broken, and make a temporary
+/// view of SQLite's foreign key check's name that holds no rows.
+struct HidingTheCheck;
+
+impl Migrations for HidingTheCheck {
+    async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+        Ok(!exists(conn, "table", "shelves").await)
+    }
+
+    async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        sqlx::query("CREATE TEMP VIEW pragma_foreign_key_check AS SELECT 1 WHERE 0")
+            .execute(&mut *conn)
+            .await?;
+        let rebuild = RebuildAuthors {
+            keys_off: true,
+            orphan: true,
+        };
+        rebuild.run(conn).await
+    }
+
+    fn foreign_keys_off(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+#[ignore = "fails: the open counts the broken keys through the temporary view, and keeps the migrations"]
+async fn a_temporary_view_named_as_the_foreign_key_check_hides_no_broken_key() {
+    let (path, mut conn) = database("hidden-check", Some(registry(vec![books()]))).await;
+    for sql in [
+        "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE bylines (book INTEGER, author INTEGER REFERENCES authors (id) ON DELETE CASCADE)",
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+        "INSERT INTO authors (name) VALUES ('George Eliot')",
+        "INSERT INTO bylines VALUES (1, 1)",
+    ] {
+        exec(&mut conn, sql).await;
+    }
+    let opened = open(&path, registry(vec![books()]), (), &HidingTheCheck).await;
+    assert!(
+        matches!(opened, Err(OpenError::Migrations(_))),
+        "{opened:?}"
+    );
+    assert!(!exists(&mut conn, "table", "shelves").await);
+}
+
 /// Writes rows to `books` in the transactions of the first steps that collect before the
 /// migrations, as a writer busy while they run would, and counts the rows collected inside the
 /// migrations' transaction, once their pending is asked there.
