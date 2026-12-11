@@ -8,8 +8,8 @@
 //! whether the device ever skipped an envelope, the last position it reported settled at, whether
 //! the server last offered files, the contents it may retire, the files it is to upload, with
 //! whether only the look at the contents the state refers to queued each, and to download, whether
-//! the state's references are to be walked into those queues or only into the contents and the
-//! fetch modes they were last walked under, and the contents the state refers to with when the
+//! the state's references are to be walked into the download queue or only into the contents and
+//! the fetch modes they were last walked under, and the contents the state refers to with when the
 //! server was last asked whether it holds each. And the conflicts applies, and
 //! [`crate::Apply::caught_up`] where a sync keeps them, found that no sync has returned yet. No
 //! secret is stored here.
@@ -18,8 +18,9 @@
 //! place, in one transaction. A device whose tables are upgraded from before layout 4 counts as
 //! having skipped an envelope, since an earlier layout kept no record of it: it never retires a
 //! file again until it joins afresh. One upgraded from before layout 6 is marked (`rescan` 1) to
-//! have the state's references walked into the file queues and the contents it refers to by the
-//! next transfer, since no layout before 6 queued downloads, and none before 5 queued uploads; one
+//! have the state's references walked into the download queue and the contents it refers to by
+//! the next transfer, whose look at those contents queues the uploads, since no layout before 6
+//! queued downloads, and none before 5 queued uploads; one
 //! upgraded from layout 6 (`rescan` 2) to have them walked into the contents alone, which no
 //! earlier layout kept, without opening a file or queueing one, since its queues are whole. Layout
 //! 6 adds the token of the partial file a download is assembled in, and whether it is being
@@ -481,7 +482,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
         if exists(&mut tx, "fongo_client_state").await? {
             add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FIVE).await?;
             // No earlier layout kept the contents the state refers to: the state's references
-            // are walked into them, and into the queues where an earlier layout kept no queue.
+            // are walked into them, and into the download queue where an earlier layout kept none.
             let sql = if matches!(found, Layout::Six) {
                 "UPDATE fongo_client_state SET rescan = 2 WHERE rescan = 0"
             } else {

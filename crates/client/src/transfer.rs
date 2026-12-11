@@ -273,15 +273,16 @@ fn fetch_digest(replica: &Replica) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
-/// Walks the state's references into the queues and the contents the state refers to while the
-/// tables say to: after an upgrade from a layout that kept no queues, and whenever the registry's
-/// fetch modes differ from those of the last walk. A file the store holds is queued for upload;
-/// one it lacks, for download where it is fetched automatically; one the store fails on, to both
-/// where it is fetched automatically, and to upload otherwise, so that the walk goes on. After an
-/// upgrade from a layout that kept queues and not those contents, the references are walked into
-/// the contents alone, without opening a file. A walk cut short begins again. The listing is not a
-/// snapshot, so a file referred to throughout can be missed in a narrow race; it is then moved
-/// only once an operation reports it or a claim finds it missing.
+/// Walks the state's references into the contents the state refers to and the download queue
+/// while the tables say to: after an upgrade from a layout that kept no queues, and whenever the
+/// registry's fetch modes differ from those of the last walk. A file fetched automatically that
+/// the store lacks, or fails on, is queued for download. Uploads are left to the look at the
+/// contents the state refers to, which asks the server about a content before this device sends
+/// it, so that a walk sends nothing the look did not ask about, however much the store holds.
+/// After an upgrade from a layout that kept queues and not those contents, the references are
+/// walked into the contents alone, without opening a file. A walk cut short begins again. The
+/// listing is not a snapshot, so a file referred to throughout can be missed in a narrow race; it
+/// is then moved only once an operation reports it or a claim finds it missing.
 pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
@@ -322,27 +323,17 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         } else {
             Vec::new()
         };
-        let (mut up, mut down) = (Vec::new(), Vec::new());
+        let mut down = Vec::new();
         for (file, mode) in files.iter().zip(modes) {
-            let automatic = mode == Some(Fetch::Automatic);
-            match store.open(file).await {
-                Ok(Some(_)) => up.push(*file),
-                Ok(None) if automatic => down.push(*file),
-                Ok(None) => {}
-                // Whether it is held is not known: each queue's run asks again, and sets the file
-                // aside while the store fails on it.
-                Err(_) => {
-                    up.push(*file);
-                    if automatic {
-                        down.push(*file);
-                    }
-                }
+            // One the store fails on may be lacking: the download's run asks again, and sets the
+            // file aside while the store fails on it.
+            if mode == Some(Fetch::Automatic) && !matches!(store.open(file).await, Ok(Some(_))) {
+                down.push(*file);
             }
         }
         let now = run.now();
         write(conn, async |tx: &mut SqliteConnection| {
             files::add_named(tx, library, &files, false).await?;
-            queue::add(tx, Queue::Uploads, library, &up, now, false).await?;
             queue::add(tx, Queue::Downloads, library, &down, now, false).await
         })
         .await?;
@@ -386,16 +377,18 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// store no longer holds its file or the state no longer refers to it, as it was not this device
 /// that named it.
 ///
-/// Those lists are all it asks the server about which contents it holds, so that what it asks
-/// never depends on what the store holds or what waits in the queue. A file due whose content the
-/// look asked about goes by that answer; any other is tried without asking, as the look drops the
-/// upload of each content it finds the server holds, its store lookup and its size checked first,
-/// so that a file it does not hold, or holds and cannot send, sends nothing. The server learns that
-/// this device holds a file only when it starts to send it, which it does for a file the server
-/// lacked when the look last asked about it, and, without asking, for one the look did not ask
-/// about in this run, which the server may hold complete already: one asked about less than a day
-/// before, one due beyond this run's lists, as after a walk of the state's references, or one the
-/// state no longer refers to that this device queued as it sealed it.
+/// Those lists are all it asks the server about which contents it holds, so that what it asks never
+/// depends on what the store holds or what waits in the queue. A file due whose content the look
+/// asked about goes by that answer. One only the look queued whose content is due to be asked about
+/// again waits for the run whose look asks about it, as the lists take the contents asked about
+/// longest ago first. Any other is tried without asking, as the look drops the upload of each
+/// content it finds the server holds, its store lookup and its size checked first, so that a file
+/// it does not hold, or holds and cannot send, sends nothing. The server learns that this device
+/// holds a file only when it starts to send it, which it does for a file the server lacked when the
+/// look last asked about it, and, without asking, for one the server may hold complete already: one
+/// the look asked about less than a day before, one this device queued as it sealed it or as a
+/// claim found it missing, whose claim already named it to the server, or one queued under an
+/// earlier layout.
 ///
 /// One run at a time works on a file, across connections and processes: a run that finds another
 /// holding it leaves it alone. A store failure, or an answer this build does not expect, about
@@ -448,8 +441,13 @@ pub async fn upload<T: Transport, S: FileStore>(
                 break 'run;
             }
             // Asked about only within the look's lists: one it did not ask about is tried without
-            // asking, the store and the size checked before anything is sent.
+            // asking, the store and the size checked before anything is sent, unless only the look
+            // queued it and its content is due to be asked about again, as one beyond this run's
+            // lists is: it waits for the run whose look asks about it.
             let answer = asked.get(&run.id(&row.file)).copied();
+            if answer.is_none() && row.heal && due_to_look(&run, conn, &row.file).await? {
+                continue;
+            }
             match queue::lease(conn, library, &row.file, token, run.now()).await? {
                 Leased::Mine => taken += 1,
                 Leased::Held => {
@@ -646,6 +644,25 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         .map(|id| (id, complete.contains(&id)))
         .collect();
     Ok((answers, done))
+}
+
+/// Whether the look at the contents the state refers to is due to ask the server about `file`.
+async fn due_to_look<T: Transport, N: Fn() -> u64 + Sync>(
+    run: &Run<'_, T, N>,
+    conn: &mut SqliteConnection,
+    file: &FileRef,
+) -> Result<bool, Error> {
+    let due: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM fongo_client_named
+          WHERE library = ? AND hash = ? AND size = ? AND checked_at <= ?",
+    )
+    .bind(&run.library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(queue::size_of(file)?)
+    .bind(queue::at(run.now().saturating_sub(DAY)))
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(due.is_some())
 }
 
 /// Forgets an upload that is done, and keeps the content as a candidate to retire if nothing refers
