@@ -343,6 +343,28 @@ pub(crate) async fn done(
     Ok(())
 }
 
+/// Deletes the upload of `file`, whose content the server holds complete, unless a run holds it.
+/// Returns whether it did.
+pub(crate) async fn complete(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    file: &FileRef,
+    now: u64,
+) -> Result<bool, Error> {
+    let done = sqlx::query(
+        "DELETE FROM fongo_client_uploads
+          WHERE library = ? AND hash = ? AND size = ? AND (lease_owner IS NULL OR lease_until <= ?)",
+    )
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .bind(at(now))
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(done == 1)
+}
+
 /// Deletes the upload of `row.file`, which only the look at the contents the state refers to
 /// queued, while it is still so and was queued no more times than when it was read, and otherwise
 /// lets go of `token`'s hold on it.

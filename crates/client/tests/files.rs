@@ -923,8 +923,11 @@ impl World {
             );
         }
         // A row set aside stays so until it is due, whatever names its file meanwhile, unless the
-        // run walked the state's references, which queue every file anew.
+        // run walked the state's references, which queue every file anew, or the server holds its
+        // file, which the look at the contents named finds.
         if let (rows, Some((digest, rescan))) = set_aside {
+            let files = server.files(self.keys.id);
+            let key = self.keys.file_name_key();
             let digest_now: Option<Vec<u8>> =
                 sqlx::query_scalar("SELECT fetch_digest FROM fongo_client_state")
                     .fetch_one(&mut device.conn)
@@ -941,6 +944,9 @@ impl World {
                     .fetch_optional(&mut device.conn)
                     .await
                     .unwrap();
+                    if after.is_none() && files.is_complete(&key.blob_id(&file.hash)) {
+                        continue;
+                    }
                     assert_eq!(
                         after,
                         Some(row),
@@ -1338,12 +1344,15 @@ impl World {
 
     /// Refuses every file as too large for a day or so, and runs an upload on device `d` under the
     /// refusal, so that what it holds and queues is set aside with it while other devices go on
-    /// naming those files. Only the refusal's own draws decide how long it lasts.
+    /// naming those files. It comes some hours on, so that what the device asked the server about
+    /// earlier may be set aside past the time it is due to ask again. Only the refusal's own draws
+    /// decide when it comes and how long it lasts.
     async fn refuse(&mut self, d: usize) {
         if self.refused_until.is_some() {
             return;
         }
         let mut side = std::mem::replace(&mut self.side, Rng::new(0));
+        self.server.advance(1 + side.below(DAY / 2));
         self.refused_until = Some(self.server.time() + DAY / 2 + side.below(DAY));
         self.server.with(|s| s.caps.max_blob_bytes = Some(1));
         self.transfer(&mut side, d, false, true).await;

@@ -695,11 +695,16 @@ its bytes or was removed first, is not lost while this device holds it: the clie
 server about each content the state refers to the run after an operation names it anew and then
 once a day, in lists of at most `max_query_ids`, and queues for upload those the server lacks
 that the store holds, leaving a file queued already to its own wait and refusal, and forgetting
-one queued so once the store no longer holds it or the state no longer refers to it. What it
-asks follows the state, which every device shares, and never what the store holds, so the server
-learns nothing of what a device holds or lets go of from it. On an idle library that costs a
-query a day for each list of the contents the state refers to, and a store lookup only for one
-the server lacks. An application using it implements `FileStore` over its own storage and:
+one queued so once the store no longer holds it or the state no longer refers to it. Those lists
+are the only questions an upload asks about which contents the server holds: a queued file whose
+content the look asked about goes by that answer, and any other is tried without asking, as the
+look drops the upload of each content it finds the server holds, its store lookup and size
+checked before anything is sent. What it asks follows the state, which every device shares, and
+never what the store holds or what is queued, so the server learns nothing of what a device
+holds or lets go of from it, nor of a file it holds and cannot send. On an idle library that
+costs a query a day for each list of the contents the state refers to, and a store lookup only
+for one the server lacks. An application using it implements `FileStore` over its own storage
+and:
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);
