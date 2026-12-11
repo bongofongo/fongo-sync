@@ -33,6 +33,16 @@ use fongo_sync_sqlite::{Collected, Collection, Error, Key, Kind, Made, Registry,
 use sqlx::sqlite::LockedSqliteHandle;
 use sqlx::{Connection, SqliteConnection};
 
+/// How long proptest shrinks a failure before reporting it: two minutes unless
+/// `PROPTEST_MAX_SHRINK_TIME` asks otherwise, so a failure reports inside the test runner's limit
+/// however long one run of the test takes.
+pub fn shrink_time() -> u32 {
+    match proptest::test_runner::Config::default().max_shrink_time {
+        0 => 120_000,
+        set => set,
+    }
+}
+
 /// The connection's SQLite handle, taken as the adapter takes it: after a ping, without which a
 /// run of these can leave sqlx unlock commands to answer later and in time deadlock the connection.
 pub async fn lock(conn: &mut SqliteConnection) -> LockedSqliteHandle<'_> {

@@ -27,7 +27,8 @@ pub use rehome::Rehomed;
 pub use value::{Gid, Value};
 
 /// Settings for this crate's property tests: proptest's own, with the cases drawn from one fixed
-/// seed unless `PROPTEST_RNG_SEED` names another, and no failures kept in files between runs.
+/// seed unless `PROPTEST_RNG_SEED` names another, no failures kept in files between runs, and a
+/// failure shrunk for two minutes at most unless `PROPTEST_MAX_SHRINK_TIME` asks otherwise.
 #[cfg(test)]
 fn proptest_config() -> proptest::test_runner::Config {
     let config = proptest::test_runner::Config::default();
@@ -38,6 +39,10 @@ fn proptest_config() -> proptest::test_runner::Config {
     proptest::test_runner::Config {
         rng_seed,
         failure_persistence: None,
+        max_shrink_time: match config.max_shrink_time {
+            0 => 120_000,
+            set => set,
+        },
         ..config
     }
 }

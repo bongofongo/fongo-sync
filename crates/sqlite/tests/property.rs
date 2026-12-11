@@ -2843,6 +2843,7 @@ proptest! {
         cases: cases(),
         rng_seed: rng_seed(),
         failure_persistence: None,
+        max_shrink_time: support::shrink_time(),
         ..ProptestConfig::default()
     })]
     #[test]
@@ -2865,6 +2866,7 @@ proptest! {
         cases: dying_cases(),
         rng_seed: rng_seed(),
         failure_persistence: None,
+        max_shrink_time: support::shrink_time(),
         ..ProptestConfig::default()
     })]
     /// The same, with every replica collecting a row at a time, the writes of two of them drawn
@@ -2890,6 +2892,7 @@ proptest! {
         cases: sharing_cases(),
         rng_seed: rng_seed(),
         failure_persistence: None,
+        max_shrink_time: support::shrink_time(),
         ..ProptestConfig::default()
     })]
     /// The same, with databases copied over others, backed up and restored, so that two
@@ -2913,6 +2916,7 @@ proptest! {
         cases: resend_cases(),
         rng_seed: rng_seed(),
         failure_persistence: None,
+        max_shrink_time: support::shrink_time(),
         ..ProptestConfig::default()
     })]
     /// A replica that holds an entity with two aliases and whatever a script leaves it resends

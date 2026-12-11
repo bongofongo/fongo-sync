@@ -837,16 +837,22 @@ impl fongo_sync_core::source::Source for Counting<'_> {
 
 /// Settings for every property test here: `cases` cases drawn from one fixed seed unless
 /// `PROPTEST_RNG_SEED` names another, so a run of the suite is repeatable and `make deep` still
-/// explores; no failures are kept in files between runs.
+/// explores; no failures are kept in files between runs; a failure is shrunk for two minutes at
+/// most unless `PROPTEST_MAX_SHRINK_TIME` asks otherwise.
 pub fn config(cases: u32) -> ProptestConfig {
+    let config = ProptestConfig::default();
     let rng_seed = match std::env::var("PROPTEST_RNG_SEED") {
-        Ok(_) => ProptestConfig::default().rng_seed,
+        Ok(_) => config.rng_seed,
         Err(_) => proptest::test_runner::RngSeed::Fixed(29),
     };
     ProptestConfig {
         cases,
         rng_seed,
         failure_persistence: None,
-        ..ProptestConfig::default()
+        max_shrink_time: match config.max_shrink_time {
+            0 => 120_000,
+            set => set,
+        },
+        ..config
     }
 }

@@ -1111,6 +1111,10 @@ mod tests {
             cases: 1024,
             rng_seed: proptest::test_runner::RngSeed::Fixed(29),
             failure_persistence: None,
+            max_shrink_time: match ProptestConfig::default().max_shrink_time {
+                0 => 120_000,
+                set => set,
+            },
             ..ProptestConfig::default()
         })]
 
