@@ -30,9 +30,10 @@ use crate::sync::check_connection;
 /// of `from` is dropped, with its position in the log, the envelope being sent, where its appends
 /// landed, the files it was to claim and to retire, and its upload queue; its download queue moves
 /// to `to`, each file from its start, as do the conflicts no sync has returned yet, which the next
-/// sync of `to` returns; and a record of `to` is made, its position 0, where a sync of `to` had
-/// not made one already. The first sync of `to` so reads its whole log, and its applying changes
-/// that the replica already holds changes nothing.
+/// sync of `to` returns; a record of `to` is made, its position 0, where a sync of `to` had not
+/// made one already; and the database records that it moved from `from` to `to`. The first sync of
+/// `to` so reads its whole log, and its applying changes that the replica already holds changes
+/// nothing.
 ///
 /// What carries over is the database's own: the node and clock, so each edit after the move is
 /// dated after every edit this replica made or received before it; the ids; the changes not yet
@@ -55,16 +56,20 @@ use crate::sync::check_connection;
 /// [`fongo_sync_protocol::api::ErrorCode::LibraryFull`], losing nothing, as with
 /// [`crate::resend_all`].
 ///
-/// Changes nothing and returns 0 where the client keeps no record of `from`, as after a move that
-/// committed or on a database that never synced `from`, and where `to` is `from`. A crash leaves
-/// the transaction whole or undone; while the record of `from` is kept, call this again.
+/// From then on every sync, upload, download and fetch of `from` on this database, and
+/// [`crate::may_drop`] and [`crate::note_files`] for it, fail with [`Error::MovedAway`] before they
+/// reach the server or write anything, so what the outbox holds goes to `to` alone. Moving back to
+/// `from` later lifts that; moving on from `to` to a third library makes the refusal name that
+/// one.
+///
+/// Changes nothing and returns 0 where the database moved from `from` already, where the client
+/// keeps no record of `from`, as on a database that never synced it, and where `to` is `from`. In
+/// the second case nothing is recorded either, and syncs of `from` are not refused. A crash leaves
+/// the transaction whole or undone; while `from` is not refused, call this again.
 ///
 /// A sync of `from` running on another connection writes nothing more once this commits, and fails
 /// with [`Error::MovedMeanwhile`]; one of `to` fails with [`Error::ResolvedMeanwhile`]. A request
-/// such a sync had given to the transport may still reach the server. Nothing records that the
-/// database left `from`: a later sync of `from`, on a server that still serves it, would make a
-/// new record of it and send what the outbox holds there, out of `to`'s reach, and a transfer of
-/// `from` would queue files for it again. Once this returns, the application syncs `from` no more.
+/// such a sync had given to the transport may still reach the server.
 pub async fn move_to_library(
     conn: &mut SqliteConnection,
     replica: &Replica,

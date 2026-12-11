@@ -1,7 +1,8 @@
 //! The client's own tables: layouts 1, which recorded no layout, 2 and 3 are upgraded in place; a
 //! build of layout 1 fails on later tables, and one of layout 2 refuses them by their recorded
-//! layout; this build refuses a later layout; and a device whose tables were upgraded counts as
-//! having skipped an envelope.
+//! layout; this build refuses a later layout; a device whose tables were upgraded from before
+//! layout 4 counts as having skipped an envelope, and one upgraded from layout 6 walks nothing
+//! again.
 
 #[allow(dead_code)]
 mod support;
@@ -99,7 +100,7 @@ async fn tables_of_layout_one_are_upgraded_in_place_and_a_build_of_it_then_fails
     assert_eq!(
         a.lines("SELECT CAST(layout AS TEXT) FROM fongo_client_meta")
             .await,
-        ["6"]
+        ["7"]
     );
     // The recorded envelope was found in the log, not sent again.
     assert_eq!(server.log(id).len(), 3);
@@ -124,13 +125,13 @@ async fn tables_of_a_later_layout_are_refused_before_reaching_the_server() {
     let server = Server::new();
     let [mut a, _b] = pair(&server).await;
     a.sync(&server).await.unwrap();
-    a.run("UPDATE fongo_client_meta SET layout = 7").await;
+    a.run("UPDATE fongo_client_meta SET layout = 8").await;
     let asked = server.count(Method::Get, CAPABILITIES_PATH);
     let refused = a.sync(&server).await;
     assert!(
         matches!(
             refused,
-            Err(Error::NewerClientTables { found: 7, known: 6 })
+            Err(Error::NewerClientTables { found: 8, known: 7 })
         ),
         "{refused:?}"
     );
@@ -182,6 +183,7 @@ async fn as_layout_two(peer: &mut Peer) {
         "DROP TABLE fongo_client_uploads".to_string(),
         "DROP TABLE fongo_client_downloads".to_string(),
         "DROP TABLE fongo_client_conflicts".to_string(),
+        "DROP TABLE fongo_client_moved".to_string(),
     ]
     .into_iter()
     .chain(LAYOUT_TWO.map(String::from))
@@ -205,6 +207,7 @@ async fn as_layout_four(peer: &mut Peer) {
         "DROP TABLE fongo_client_uploads",
         "DROP TABLE fongo_client_downloads",
         "DROP TABLE fongo_client_conflicts",
+        "DROP TABLE fongo_client_moved",
         "UPDATE fongo_client_meta SET layout = 4",
     ] {
         peer.run(sql).await;
@@ -245,7 +248,7 @@ async fn tables_of_layout_three_are_upgraded_in_place_and_count_as_having_skippe
     as_layout_three(&mut a).await;
     assert_eq!(layout_of(&mut a).await, ["3"]);
     let report = a.sync(&server).await.unwrap();
-    assert_eq!(layout_of(&mut a).await, ["6"]);
+    assert_eq!(layout_of(&mut a).await, ["7"]);
     assert_eq!(skipped_of(&mut a).await, ["0"]);
     assert!(report.files.skipped, "{report:?}");
     // The device that never upgraded did not skip.
@@ -297,7 +300,7 @@ async fn tables_of_layout_two_are_upgraded_in_place_and_hash_the_log_read_so_far
     assert_eq!(columns.join(", "), STATE_TWO);
 
     a.sync(&server).await.unwrap();
-    assert_eq!(layout_of(&mut a).await, ["6"]);
+    assert_eq!(layout_of(&mut a).await, ["7"]);
     // The recorded envelope was found in the log, not sent again.
     assert_eq!(server.log(id).len(), 4);
     assert_eq!(a.cursor().await, 4);
@@ -306,7 +309,7 @@ async fn tables_of_layout_two_are_upgraded_in_place_and_hash_the_log_read_so_far
     assert_eq!(ours.seq, 4);
     assert_eq!(ours, fingerprint(&mut b.conn, id).await.unwrap());
     // A build of layout 2 reads the recorded layout first and refuses any but its own.
-    assert_eq!(layout_of(&mut a).await, ["6"]);
+    assert_eq!(layout_of(&mut a).await, ["7"]);
     assert_converged(&mut [a, b]).await;
 }
 
@@ -373,7 +376,7 @@ fn connections_upgrading_at_once_all_succeed() {
             });
             runtime().block_on(async {
                 let mut a = Peer::open(&path, made).await;
-                assert_eq!(layout_of(&mut a).await, ["6"]);
+                assert_eq!(layout_of(&mut a).await, ["7"]);
             });
         }
     }
@@ -413,7 +416,7 @@ async fn a_build_of_layout_two_refuses_upgraded_tables() {
     as_layout_two(&mut a).await;
     assert_eq!(as_layout_two_reads_it(&mut a.conn).await, Ok(()));
     a.sync(&server).await.unwrap();
-    assert_eq!(as_layout_two_reads_it(&mut a.conn).await, Err((6, 2)));
+    assert_eq!(as_layout_two_reads_it(&mut a.conn).await, Err((7, 2)));
 }
 
 fn chain(library: [u8; 16], log: &[Vec<u8>]) -> [u8; 32] {
@@ -1114,7 +1117,7 @@ async fn tables_written_by_layout_three_keep_every_row_through_the_upgrade() {
     fongo_sync_client::note_files(&mut a.conn, id, &dropped, now())
         .await
         .unwrap();
-    assert_eq!(layout_of(&mut a).await, ["6"]);
+    assert_eq!(layout_of(&mut a).await, ["7"]);
     assert_eq!(rows_of_layout_three(&mut a).await, before);
     assert_eq!(skipped_of(&mut a).await, ["0"]);
     assert_eq!(
@@ -1151,7 +1154,7 @@ async fn a_fault_stored_by_layout_three_is_kept_through_the_upgrade() {
         a.sync(&server).await,
         Err(Error::LogFault(LogFault::Rewritten { seq: 1 }))
     ));
-    assert_eq!(layout_of(&mut a).await, ["6"]);
+    assert_eq!(layout_of(&mut a).await, ["7"]);
     assert_eq!(skipped_of(&mut a).await, ["0"]);
 }
 
@@ -1172,7 +1175,7 @@ async fn columns_of(peer: &mut Peer, tables: &[&str]) -> Vec<String> {
     out
 }
 
-/// Tables of layout 4 are upgraded in place to layout 6: the state gains `rescan`, set, and
+/// Tables of layout 4 are upgraded in place to layout 7: the state gains `rescan`, set, and
 /// `fetch_digest`, and the file queues and the conflicts no sync has returned are made, as pinned
 /// here. A fresh install starts with nothing to walk.
 #[tokio::test]
@@ -1212,7 +1215,7 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
     as_layout_four(&mut a).await;
     assert_eq!(layout_of(&mut a).await, ["4"]);
     a.sync(&server).await.unwrap();
-    assert_eq!(layout_of(&mut a).await, ["6"]);
+    assert_eq!(layout_of(&mut a).await, ["7"]);
     assert_eq!(columns_of(&mut a, &tables).await, pinned);
     assert_eq!(
         a.lines("SELECT CAST(rescan AS TEXT) FROM fongo_client_state")
@@ -1228,5 +1231,35 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
     assert_eq!(
         indexes,
         ["fongo_client_downloads_due", "fongo_client_uploads_due"]
+    );
+}
+
+/// Tables of layout 6 are upgraded in place to layout 7, which adds the record of the libraries
+/// the database moved from, as pinned here: the state's references, walked under layout 6, are not
+/// walked again.
+#[tokio::test]
+async fn tables_of_layout_six_are_upgraded_in_place_and_walk_nothing_again() {
+    let server = Server::new();
+    let [mut a, _b] = pair(&server).await;
+    a.sync(&server).await.unwrap();
+    let pinned = ["moved: library BLOB NOT NULL PK1, moved_to BLOB NOT NULL"];
+    assert_eq!(columns_of(&mut a, &["moved"]).await, pinned);
+    a.run("DROP TABLE fongo_client_moved").await;
+    a.run("UPDATE fongo_client_meta SET layout = 6").await;
+    let state = a
+        .lines("SELECT quote(cursor) || ' ' || quote(skipped) FROM fongo_client_state")
+        .await;
+    a.sync(&server).await.unwrap();
+    assert_eq!(layout_of(&mut a).await, ["7"]);
+    assert_eq!(columns_of(&mut a, &["moved"]).await, pinned);
+    assert_eq!(
+        a.lines("SELECT quote(cursor) || ' ' || quote(skipped) FROM fongo_client_state")
+            .await,
+        state
+    );
+    assert_eq!(
+        a.lines("SELECT CAST(rescan AS TEXT) FROM fongo_client_state")
+            .await,
+        ["0"]
     );
 }

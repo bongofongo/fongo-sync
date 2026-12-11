@@ -16,11 +16,12 @@
 //! passes in on each call. This crate never writes them to disk or to the database, and never
 //! logs them. What it does keep in the database, in its own tables, all named `fongo_client_...`,
 //! is the position in the server's log with the digest of the envelope there and the log's
-//! [`Fingerprint`], an envelope waiting to be sent, which is already encrypted, where the
-//! envelopes it appended landed in the log and digests of them, where its pull stopped at an
-//! envelope it cannot read, a [`LogFault`] found in the log, the conflicts no sync has returned
-//! yet, what it must claim and may retire of files, its queues of files to upload and download,
-//! and the layout of those tables. A build refuses tables of a later layout with [`Error::NewerClientTables`].
+//! [`Fingerprint`], an envelope waiting to be sent, which is already encrypted, where the envelopes
+//! it appended landed in the log and digests of them, where its pull stopped at an envelope it
+//! cannot read, a [`LogFault`] found in the log, the conflicts no sync has returned yet, what it
+//! must claim and may retire of files, its queues of files to upload and download, the libraries it
+//! moved from, and the layout of those tables. A build refuses tables of a later layout with
+//! [`Error::NewerClientTables`].
 //!
 //! # Files
 //!
@@ -142,7 +143,7 @@
 //!
 //! A device moves to another library, as when the server deleted this one, with
 //! [`move_to_library`]: it keeps its replica and entity ids and sends everything it holds there, so
-//! that rows the devices shared arrive once.
+//! that rows the devices shared arrive once, and it syncs the old library no more.
 //!
 //! # Devices and removal
 //!

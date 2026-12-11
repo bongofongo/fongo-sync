@@ -2257,6 +2257,7 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
         DOWNLOADS_OF_LAYOUT_FIVE[0],
         DOWNLOADS_OF_LAYOUT_FIVE[1],
         "UPDATE fongo_client_state SET rescan = 0, fetch_digest = NULL",
+        "DROP TABLE fongo_client_moved",
         "UPDATE fongo_client_meta SET layout = 5",
     ] {
         sqlx::query(sql).execute(&mut b.conn).await.unwrap();
@@ -2297,7 +2298,7 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
     }
 
     let report = b.download(&server).await.unwrap();
-    assert_eq!(layout_of(&mut b).await, 6);
+    assert_eq!(layout_of(&mut b).await, 7);
     assert_eq!(report.done, 1, "{report:?}");
     assert_eq!(b.store.get(&cover), Some(bytes(60, 700)));
     for (table, rows) in kept.iter().zip(&before) {

@@ -1,16 +1,18 @@
 //! Moving devices from one library to another with `move_to_library`, against the in-memory
 //! server: every row arrives once, edits not yet sent included, every file is reachable from the
-//! new library, and a move that fails part way leaves the database as it was.
+//! new library, a move that fails part way leaves the database as it was, and the old library is
+//! refused from then on.
 
 #[allow(dead_code)]
 mod support;
 
 use fongo_sync_client::protocol::{FileRef, LibraryId};
 use fongo_sync_client::sqlite::core::{Gid, Hlc, Value};
-use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
+use fongo_sync_client::sqlite::{Collection, Fetch, FileChanges, Registry, Replica};
 use fongo_sync_client::{
     Apply, Credentials, Error, FileStatus, SyncReport, TransferReport, create_library, cursor,
-    download, fetch, file_status, join_library, move_to_library, sync, sync_with, upload,
+    download, fetch, file_status, join_library, may_drop, move_to_library, note_files, sync,
+    sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -295,6 +297,7 @@ impl Dev {
             "fongo_client_uploads",
             "fongo_client_downloads",
             "fongo_client_conflicts",
+            "fongo_client_moved",
         ] {
             let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
                 .bind(table)
@@ -532,7 +535,9 @@ async fn a_row_in_every_table(dev: &mut Dev) {
 
 /// A move that fails at any of its writes leaves every client table and the outbox as they were;
 /// one that succeeds keeps nothing of the old library but its downloads, from their start, and its
-/// conflicts, and records the new one from position 0, to be walked into the queues.
+/// conflicts, records the new one from position 0, to be walked into the queues, and records that
+/// the database moved from the old one to it, as from a library it had left for the old one, and
+/// no longer from the new one, to which it moves back.
 #[tokio::test]
 async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
     let server = Server::new();
@@ -545,6 +550,16 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
     a_row_in_every_table(&mut a).await;
     let old = a.library();
     let new = create_library(&server, now).await.unwrap().library_id();
+    let third = create_library(&server, now).await.unwrap().library_id();
+    // The database moved from `new` to `old` before, and from `third` to `old`.
+    for left in [new, third] {
+        sqlx::query("INSERT INTO fongo_client_moved (library, moved_to) VALUES (?, ?)")
+            .bind(&left.0[..])
+            .bind(&old.0[..])
+            .execute(&mut a.conn)
+            .await
+            .unwrap();
+    }
     let before = a.tables().await;
     for (table, write) in [
         ("fongo_outbox", "INSERT"),
@@ -557,6 +572,9 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
         ("fongo_client_retiring", "DELETE"),
         ("fongo_client_uploads", "DELETE"),
         ("fongo_client_downloads", "DELETE"),
+        ("fongo_client_moved", "DELETE"),
+        ("fongo_client_moved", "UPDATE"),
+        ("fongo_client_moved", "INSERT"),
         ("fongo_client_state", "INSERT"),
         ("fongo_client_state", "UPDATE"),
     ] {
@@ -583,9 +601,24 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
         a.column("SELECT 'row' FROM fongo_outbox").await.len(),
         outbox + moved
     );
+    let third = hex(&third.0).to_uppercase();
     let (old, new) = (hex(&old.0).to_uppercase(), hex(&new.0).to_uppercase());
     let tables = a.tables().await;
-    assert!(!tables.iter().any(|row| row.contains(&old)), "{tables:#?}");
+    assert!(
+        !tables
+            .iter()
+            .any(|row| row.contains(&old) && !row.starts_with("fongo_client_moved")),
+        "{tables:#?}"
+    );
+    assert_eq!(
+        a.column("SELECT hex(library) || ' ' || hex(moved_to) FROM fongo_client_moved")
+            .await,
+        {
+            let mut moved = [format!("{old} {new}"), format!("{third} {new}")];
+            moved.sort();
+            moved
+        }
+    );
     assert_eq!(
         a.column(
             "SELECT hex(library) || ' ' || cursor || ' ' || rescan || ' ' || skipped
@@ -867,4 +900,104 @@ async fn a_file_asked_for_in_the_old_library_is_fetched_from_the_new_one() {
     b.sync(&server).await.unwrap();
     b.download(&server).await.unwrap();
     assert!(b.store.holds(&text));
+}
+
+/// Asserts that `refused` is the refusal of a library the database moved from, naming `to`.
+fn moved_away<T: std::fmt::Debug>(refused: Result<T, Error>, to: LibraryId) {
+    assert!(
+        matches!(refused, Err(Error::MovedAway { to: named }) if named == to),
+        "{refused:?}"
+    );
+}
+
+/// Once moved, every sync, transfer and fetch of the old library, and every report of its files,
+/// is refused before it asks the server anything or writes anything, and what the outbox holds,
+/// an edit never sent included, goes to the new library.
+#[tokio::test]
+async fn a_library_moved_from_is_refused_and_the_outbox_goes_to_the_new_one() {
+    let server = Server::new();
+    server.set_blobs(true);
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Dev::new(made.clone()).await;
+    let (cover, _) = a.book("Middlemarch", 1).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    a.run("UPDATE notes SET body = 'not sent'").await;
+    let new = create_library(&server, now).await.unwrap();
+    assert!(a.move_to(new.clone()).await > 0);
+
+    a.credentials = made.clone();
+    let old = a.library();
+    let tables = a.tables().await;
+    let (logged, asked) = (server.log(old).len(), server.with(|s| s.requests.len()));
+    moved_away(a.sync(&server).await, new.library_id());
+    moved_away(a.upload(&server).await, new.library_id());
+    moved_away(a.download(&server).await, new.library_id());
+    moved_away(a.fetch(&server, cover).await, new.library_id());
+    let dropped = may_drop(
+        &mut a.conn,
+        &a.replica,
+        &server,
+        &a.credentials,
+        || server.time(),
+        &[cover.hash],
+    )
+    .await;
+    moved_away(dropped, new.library_id());
+    let mut changes = FileChanges::default();
+    changes.automatic.push(cover);
+    changes.dropped.push(cover.hash);
+    moved_away(
+        note_files(&mut a.conn, old, &changes, now()).await,
+        new.library_id(),
+    );
+    assert_eq!(a.tables().await, tables);
+    assert_eq!(cursor(&mut a.conn, old).await.unwrap(), 0);
+    assert_eq!(server.log(old).len(), logged);
+    assert_eq!(server.with(|s| s.requests.len()), asked);
+
+    a.credentials = new.clone();
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.sent > 0, "{report:?}");
+    assert_eq!(server.log(old).len(), logged);
+    let joined = join_library(&server, &new.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut b = Dev::new(joined).await;
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.rows().await, a.rows().await);
+    assert_eq!(b.column("SELECT body FROM notes").await, ["not sent"]);
+}
+
+/// Moved on from the library it moved to, the database is refused both earlier libraries, naming
+/// the last; moved back to the first, it syncs that one again and is refused the others, naming
+/// the first.
+#[tokio::test]
+async fn moving_on_names_the_last_library_and_moving_back_syncs_the_first_again() {
+    let server = Server::new();
+    let one = create_library(&server, now).await.unwrap();
+    let two = create_library(&server, now).await.unwrap();
+    let three = create_library(&server, now).await.unwrap();
+    let mut a = Dev::new(one.clone()).await;
+    a.book("Middlemarch", 1).await;
+    a.sync(&server).await.unwrap();
+    a.move_to(two.clone()).await;
+    a.move_to(three.clone()).await;
+    for left in [&one, &two] {
+        a.credentials = left.clone();
+        moved_away(a.sync(&server).await, three.library_id());
+    }
+    a.credentials = three.clone();
+    a.move_to(one.clone()).await;
+    a.sync(&server).await.unwrap();
+    for left in [&two, &three] {
+        a.credentials = left.clone();
+        moved_away(a.sync(&server).await, one.library_id());
+    }
+    let joined = join_library(&server, &one.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut b = Dev::new(joined).await;
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.rows().await, a.rows().await);
 }
