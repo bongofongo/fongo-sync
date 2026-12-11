@@ -248,7 +248,7 @@ pub(crate) fn refuse_real(db: &Db, c: &Collection, key: &str) -> Result<()> {
 /// Every row of a table. A real in a natural key is refused as [`refuse_real`] refuses it.
 pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Rows> {
     let key = key_json(c, "");
-    let mut columns = vec![format!("CAST({key} AS BLOB)"), inexact_sql(c)];
+    let mut columns = vec![format!("CAST({key} AS BLOB)")];
     columns.extend(c.fields.iter().map(|f| quoted(&f.name)));
     let sql = format!(
         "SELECT {} FROM {}",
@@ -265,11 +265,11 @@ pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Rows> {
         };
         refuse_real(db, c, &String::from_utf8_lossy(raw))?;
         match std::str::from_utf8(raw) {
-            Ok(key) if !altered && values[1] == Value::Int(0) => {
+            Ok(key) if !altered => {
                 let row = c
                     .fields
                     .iter()
-                    .zip(&values[2..])
+                    .zip(&values[1..])
                     .map(|(f, v)| (f.name.clone(), v.clone()))
                     .collect();
                 out.rows.push((key.to_string(), row));
@@ -278,34 +278,6 @@ pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Rows> {
         }
     }
     Ok(out)
-}
-
-/// A condition over a row of `c`'s table, for `key` an expression that is a key recorded for
-/// it: the key holds a real and does not find the row, the real having more digits than the
-/// key holds. Such a row cannot be sent as written.
-fn unfound(c: &Collection, key: &str) -> String {
-    let Key::Natural { fields } = &c.key else {
-        return "0".into();
-    };
-    let real: Vec<String> = fields
-        .iter()
-        .map(|f| format!("typeof({}) = 'real'", quoted(f)))
-        .collect();
-    let found: Vec<String> = fields
-        .iter()
-        .enumerate()
-        .map(|(i, f)| format!("{} = json_extract({key}, '$[{i}]')", quoted(f)))
-        .collect();
-    format!(
-        "(({}) AND NOT ({}))",
-        real.join(" OR "),
-        found.join(" AND ")
-    )
-}
-
-/// An expression over a row of `c`'s table: 1 where the row cannot be sent for its key.
-fn inexact_sql(c: &Collection) -> String {
-    format!("COALESCE({}, 0)", unfound(c, &key_json(c, "")))
 }
 
 /// Whether `key` reads as a real that is not finite and finds a row whose key is written
@@ -334,62 +306,6 @@ pub(crate) fn overread(db: &Db, c: &Collection, key: &str) -> Result<bool> {
         &params,
     )?;
     Ok(!found.is_empty())
-}
-
-/// Whether the table holds a row that `key` is recorded for and that cannot be sent for its
-/// key.
-pub(crate) fn inexact(db: &Db, c: &Collection, key: &str) -> Result<bool> {
-    let Key::Natural { fields } = &c.key else {
-        return Ok(false);
-    };
-    if !holds_real(key) {
-        return Ok(false);
-    }
-    let text = Value::Text(key.into());
-    let parts = db.query(
-        "SELECT type = 'real', atom FROM json_each(?1) ORDER BY key",
-        std::slice::from_ref(&text),
-    )?;
-    let real = |part: &Vec<Value>| part[0] == Value::Int(1);
-    if parts.len() != fields.len() || !parts.iter().any(real) {
-        return Ok(false);
-    }
-    // The row is looked for through the key's index: each real of it lies within far more
-    // than the digits a recorded key drops of what the key reads as, and one the key reads as
-    // endless is past every real of 15 digits. Which of those rows it is, the condition says.
-    let mut params = vec![text];
-    let mut near = Vec::new();
-    for (i, (f, part)) in fields.iter().zip(&parts).enumerate() {
-        let (Value::Int(1), Value::Real(v)) = (&part[0], &part[1]) else {
-            near.push(format!("{} = json_extract(?1, '$[{i}]')", quoted(f)));
-            continue;
-        };
-        let (low, high) = if v.is_infinite() {
-            let edge = 1e308_f64.copysign(*v);
-            (edge.min(*v), edge.max(*v))
-        } else {
-            let span = (v.abs() * 1e-9).max(1e-300);
-            (v - span, v + span)
-        };
-        params.extend([Value::Real(low), Value::Real(high)]);
-        near.push(format!(
-            "{} BETWEEN ?{} AND ?{}",
-            quoted(f),
-            params.len() - 1,
-            params.len()
-        ));
-    }
-    let held = db.query(
-        &format!(
-            "SELECT 1 FROM {} WHERE {} AND {} = ?1 AND {} LIMIT 1",
-            main_table(&c.table),
-            near.join(" AND "),
-            key_json(c, ""),
-            unfound(c, "?1")
-        ),
-        &params,
-    )?;
-    Ok(!held.is_empty())
 }
 
 /// Whether a key, as JSON, holds a number written as a real.

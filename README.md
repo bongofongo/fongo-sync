@@ -162,12 +162,13 @@ every real within half a unit of the fifteenth digit, and one rounding without a
 write it a unit off: its marks would name another row, or none. So every device that syncs a
 natural key holding reals must link a SQLite that writes reals in JSON as SQLite 3.54.1 does, as
 releases from 3.53.2 do (3.53.1 and those before it write fifteen digits). The kernel reads, once
-in a process, how the SQLite linked writes a few hundred reals that tell the ways apart, and under
-one that writes them otherwise an install refuses a registry keying a collection by a column of
-`REAL` affinity (declared `REAL`, `FLOAT` or `DOUBLE`, say), and every call refuses where it meets
-a real in a natural key, all with `Error::RealKeys` and before changing anything; the bundled
-SQLite of this workspace is such a release, so its own tests of real keys check the refusal, and
-`make test-sqlite SQLITE_SRC=<dir>` runs them under another.
+in a process, how the SQLite linked writes a few hundred reals that tell the ways apart and
+whether it reads each back as itself, as the kernel reads a key that is not UTF-8 through it.
+Under one that does either otherwise an install refuses a registry keying a collection by a
+column of `REAL` affinity (declared `REAL`, `FLOAT` or `DOUBLE`, say), and every call refuses
+where it meets a real in a natural key, all with `Error::RealKeys` and before changing anything;
+the bundled SQLite of this workspace is such a release, so its own tests of real keys check the
+refusal, and `make test-sqlite SQLITE_SRC=<dir>` runs them under another.
 
 A database kept under a release writing fifteen digits, by an earlier build or by the capture
 triggers while this one refused, holds records and marks under that text, and two rows it writes

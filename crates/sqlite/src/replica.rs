@@ -130,8 +130,7 @@ pub struct TooLarge {
 pub struct Unsendable {
     pub collection: String,
     /// The key recorded for the row, as [`Touched::key`] writes keys. Where the key itself is
-    /// not UTF-8 this shows a replacement character for each byte that is not, and where it is
-    /// [`Unsent::InexactKey`] it is not the key the row holds.
+    /// not UTF-8 this shows a replacement character for each byte that is not.
     pub key: String,
     /// The bytes of the key recorded: those of `key`, unless the key is not UTF-8. Two rows
     /// held are two rows where these differ, though `key` reads the same.
@@ -147,10 +146,6 @@ pub enum Unsent {
     NotUtf8,
     /// The row is of a collection keyed by its fields, and its key holds text that is not UTF-8.
     KeyNotUtf8,
-    /// The row is of a collection keyed by its fields, and its key holds a real that the key
-    /// recorded for the row does not carry: one of more digits than the key recorded holds, so
-    /// that the key does not find the row.
-    InexactKey,
 }
 
 /// Local changes waiting to be sent, oldest first.
@@ -879,9 +874,6 @@ pub(crate) struct Ctx<'d> {
     pub too_large: Vec<TooLarge>,
     /// Rows collecting held back whole because they cannot be sent as written.
     pub unsendable: Vec<Unsendable>,
-    /// Rows that cannot be sent for their key, held beside the row their key finds, which is
-    /// collected as any row is.
-    pub beside: Vec<Unsendable>,
     /// Rows collecting left waiting behind a row it held back whole, by collection and key.
     pub behind: Vec<(String, String)>,
 }
@@ -905,7 +897,6 @@ struct Saved {
     bases: usize,
     too_large: usize,
     unsendable: usize,
-    beside: usize,
     behind: usize,
 }
 
@@ -945,7 +936,6 @@ impl<'d> Ctx<'d> {
             files: None,
             too_large: Vec::new(),
             unsendable: Vec::new(),
-            beside: Vec::new(),
             behind: Vec::new(),
         })
     }
@@ -969,7 +959,7 @@ impl<'d> Ctx<'d> {
     /// the bytes of the key.
     pub(crate) fn unsendable(&self) -> Vec<Unsendable> {
         let mut out: Vec<Unsendable> = Vec::new();
-        for u in self.unsendable.iter().chain(&self.beside) {
+        for u in &self.unsendable {
             if !out
                 .iter()
                 .any(|o| o.collection == u.collection && o.key_bytes == u.key_bytes)
@@ -1021,7 +1011,6 @@ impl<'d> Ctx<'d> {
             bases: self.bases.len(),
             too_large: self.too_large.len(),
             unsendable: self.unsendable.len(),
-            beside: self.beside.len(),
             behind: self.behind.len(),
         }
     }
@@ -1035,7 +1024,6 @@ impl<'d> Ctx<'d> {
         self.bases.truncate(saved.bases);
         self.too_large.truncate(saved.too_large);
         self.unsendable.truncate(saved.unsendable);
-        self.beside.truncate(saved.beside);
         self.behind.truncate(saved.behind);
         self.watch = None;
     }

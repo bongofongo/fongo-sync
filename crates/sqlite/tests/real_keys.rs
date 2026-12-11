@@ -1309,6 +1309,37 @@ async fn rows_keyed_by_endless_reals_are_sent_and_edited_as_any_other() {
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
+/// Rows keyed by endless reals, each removed and made again at its key within one collect, are
+/// sent as made again and held under their keys on both devices.
+#[tokio::test]
+async fn rows_keyed_by_endless_reals_removed_and_made_again_in_one_collect_are_sent() {
+    let world = World::new(40);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(
+        &mut u.conn,
+        "INSERT INTO p VALUES (9e999, 'inf'), (-9e999, 'minf'), (0.5, 'half')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    run(
+        &mut u.conn,
+        "DELETE FROM p WHERE x > 1; INSERT INTO p VALUES (9e999, 'inf-again');
+         DELETE FROM p WHERE x < 0; INSERT INTO p VALUES (-9e999, 'minf-again')",
+    )
+    .await;
+    settle(&mut u, &mut v).await;
+    assert_eq!(
+        v.rows().await,
+        ["minf-again[-9.0e+999]", "half[0.5]", "inf-again[9.0e+999]"]
+    );
+    assert_eq!(u.rows().await, v.rows().await);
+    assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
 /// SQLite's work on a connection, in units of 64 virtual machine instructions.
 async fn count_work(conn: &mut SqliteConnection) -> Arc<AtomicU64> {
     let work = Arc::new(AtomicU64::new(0));
