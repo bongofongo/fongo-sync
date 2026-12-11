@@ -32,6 +32,8 @@ const SPANNED: usize = 4096;
 /// kernel's tables were upgraded from an earlier layout and the keys a build of that layout kept
 /// are still to be moved ([`remark`]).
 const UNMOVED: &str = "keys_unmoved:";
+/// Just past every key that starts with [`UNMOVED`], so a range over the key's index finds them.
+const UNMOVED_END: &str = "keys_unmoved;";
 
 /// Records, with the upgrade of the kernel's tables from an earlier layout, that the keys a build
 /// of that layout kept are still to be moved, for each collection the tables hold anything of:
@@ -82,8 +84,8 @@ pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<()> {
     let (read, written) = (marks_read(db)?, written(db)?);
     let mut unmoved = BTreeSet::new();
     for r in db.query(
-        "SELECT substr(key, length(?1) + 1) FROM fongo_meta WHERE key GLOB ?1 || '*'",
-        &[Value::Text(UNMOVED.into())],
+        "SELECT substr(key, length(?1) + 1) FROM fongo_meta WHERE key >= ?1 AND key < ?2",
+        &[Value::Text(UNMOVED.into()), Value::Text(UNMOVED_END.into())],
     )? {
         unmoved.insert(as_text(&r[0])?.to_string());
     }
