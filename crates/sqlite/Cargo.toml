@@ -13,8 +13,7 @@ testing = []
 [dependencies]
 fongo-sync-core.workspace = true
 fongo-sync-protocol = { path = "../protocol" }
-# Matches the version sqlx links: the kernel works on the connection's own handle.
-libsqlite3-sys = "=0.30.1"
+libsqlite3-sys.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 

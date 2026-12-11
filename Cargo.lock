@@ -488,6 +488,9 @@ name = "fongo-sync-app"
 version = "0.1.0"
 dependencies = [
  "fongo-sync-client",
+ "libsqlite3-sys",
+ "sqlx",
+ "thiserror",
  "tokio",
 ]
 

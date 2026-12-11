@@ -410,6 +410,7 @@ pub(crate) fn meta_get(db: &Db, key: &str) -> Result<Option<Value>> {
 }
 
 pub(crate) fn meta_set(db: &Db, key: &str, value: Value) -> Result<()> {
+    debug_assert!(!key.starts_with("app:"), "{key} is left to the application");
     db.exec(
         "INSERT INTO fongo_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",

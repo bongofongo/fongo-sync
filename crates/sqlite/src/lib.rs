@@ -82,6 +82,10 @@
 //! refuse a trigger of the application's named as a capture trigger they would make
 //! ([`Error::Reserved`]).
 //!
+//! Keys of `fongo_meta` that begin `app:` are left to the application and the crates built on
+//! the kernel: the kernel writes none, and removes them only with the table, which `uninstall`
+//! drops.
+//!
 //! # Files
 //!
 //! A field declared with [`Collection::file`] names a file with an encoded [`FileRef`]; merging
