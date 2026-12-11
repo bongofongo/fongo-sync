@@ -14,6 +14,7 @@
 //! The polling code, the grant and the token are never shown, logged or returned in an error.
 
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use fongo_sync_client::protocol::LibraryId;
@@ -189,8 +190,13 @@ impl<T: Transport> HostedSite<T> {
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-            .and_then(|(_, value)| value.trim().parse::<u64>().ok())
-            .map(|seconds| seconds.min(3600));
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+            .map(|seconds| {
+                seconds
+                    .parse::<u64>()
+                    .map_or(3600, |seconds| seconds.min(3600))
+            });
         Ok(Reply {
             status: response.status,
             retry_after,
@@ -214,7 +220,7 @@ impl<T: Transport> HostedSite<T> {
         .expect("a link's start serialises");
         let reply = self.post(&self.api.start, Some(body), None).await?;
         if reply.status != 200 {
-            return Err(reply.refusal());
+            return Err(reply.refusal(false));
         }
         let answer: Answer = reply.json()?;
         let device_code = Zeroizing::new(answer.device_code);
@@ -275,7 +281,7 @@ impl<T: Transport> HostedSite<T> {
             (400, Some("expired_token")) => Polled::Expired,
             (400, Some("invalid_grant")) => Polled::Lost,
             (429, _) => Polled::Busy(reply.retry_after.unwrap_or(60)),
-            _ => return Err(reply.refusal()),
+            _ => return Err(reply.refusal(false)),
         })
     }
 
@@ -292,7 +298,7 @@ impl<T: Transport> HostedSite<T> {
         }
         let reply = self.post(&self.api.entitlement, None, Some(grant)).await?;
         if reply.status != 200 {
-            return Err(reply.refusal());
+            return Err(reply.refusal(true));
         }
         let answer: Answer = reply.json()?;
         let token = Zeroizing::new(answer.token);
@@ -333,8 +339,9 @@ impl Reply {
         })
     }
 
-    /// What a refusal the step does not handle itself means.
-    fn refusal(&self) -> MembershipError {
+    /// What a refusal the step does not handle itself means; `presents_grant` for the one step
+    /// that presents the grant, where 401 says it is revoked.
+    fn refusal(&self, presents_grant: bool) -> MembershipError {
         match (self.status, self.code().as_deref()) {
             (429, _) => MembershipError::SiteBusy {
                 retry_after: self.retry_after.unwrap_or(60),
@@ -342,7 +349,7 @@ impl Reply {
             (503, Some("busy")) => MembershipError::SiteBusy {
                 retry_after: self.retry_after.unwrap_or(1),
             },
-            (401, _) => MembershipError::LinkRevoked,
+            (401, _) if presents_grant => MembershipError::LinkRevoked,
             (500.., _) => MembershipError::SiteUnavailable,
             (status, code) => MembershipError::SiteRefused {
                 code: code.map_or_else(|| format!("status {status}"), str::to_owned),
@@ -518,6 +525,42 @@ impl PendingLink {
     }
 }
 
+/// The abandons waiting for the link a poll holds, and the wake that ends the poll's wait for its
+/// next turn.
+#[derive(Debug, Default)]
+pub(crate) struct Abandoning {
+    waiting: AtomicUsize,
+    wake: tokio::sync::Notify,
+}
+
+/// One abandon counted as waiting, until it holds the link or is dropped.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Abandoning {
+    fn begin(&self) -> Waiting<'_> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.wake.notify_waiters();
+        Waiting(&self.waiting)
+    }
+
+    /// Waits until `deadline`; false where an abandon came first.
+    async fn wait_until(&self, deadline: Instant) -> bool {
+        let woken = self.wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        tokio::time::timeout_at(deadline, woken).await.is_err()
+    }
+}
+
 /// What a status shows of a link being confirmed, kept apart so that a status never waits on a
 /// poll.
 #[derive(Debug, Clone)]
@@ -544,7 +587,8 @@ impl<H: Hooks> Library<H> {
     /// accepting its earlier link; one that syncs with another server is
     /// [`MembershipError::AlreadySyncs`]. [`MembershipError::LinkUnderWay`] while a code waits
     /// for the user or a confirmed link's grant is held and sync is not on yet: poll it, or
-    /// abandon it ([`Library::abandon_link`]).
+    /// abandon it ([`Library::abandon_link`]). Waits for a poll in progress, which may wait as
+    /// long as the site asks between polls, an hour at most.
     pub async fn start_link<T: Transport, S: CredentialStore>(
         &self,
         site: &HostedSite<T>,
@@ -761,8 +805,13 @@ impl<H: Hooks> Library<H> {
             return Err(MembershipError::OtherSite);
         }
         if pending.granted.is_none() {
-            if Instant::now() < pending.expires {
-                tokio::time::sleep_until(pending.next.min(pending.expires)).await;
+            if Instant::now() < pending.expires
+                && !self
+                    .abandoning
+                    .wait_until(pending.next.min(pending.expires))
+                    .await
+            {
+                return Ok(LinkPolled::Pending);
             }
             if Instant::now() >= pending.expires {
                 *link = None;
@@ -845,7 +894,8 @@ impl<H: Hooks> Library<H> {
 
     /// Whether the site gave a grant that could not be stored yet, as while the keychain was
     /// locked: it lives in memory only and the site never gives it again, so keep calling
-    /// [`Library::poll_link`], which stores it, rather than give up or exit.
+    /// [`Library::poll_link`], which stores it, rather than give up or exit. Waits for a poll in
+    /// progress, which may wait as long as the site asks between polls, an hour at most.
     pub async fn grant_waiting(&self) -> bool {
         self.link
             .lock()
@@ -924,12 +974,17 @@ impl<H: Hooks> Library<H> {
     /// the library kept; a link that works is kept. A remake under way through the site comes to
     /// nothing: its new library's credentials go, with their grant, unless a create went out with
     /// them ([`Identity::create_sent`]), when they stay, without the link, since the library may
-    /// exist, for the same library the next time. Takes the turn and the sync lock.
+    /// exist, for the same library the next time. Credentials the server registered are left as
+    /// they are, link and grant included: the library is made, and the move to it is finished
+    /// ([`Library::finish_move`]) or made again. Takes the turn and the sync lock, and wakes a
+    /// poll waiting for its next turn, which answers [`LinkPolled::Pending`] without asking.
     pub async fn abandon_link<S: CredentialStore>(
         &self,
         store: &S,
     ) -> Result<LinkAbandoned, MembershipError> {
+        let waiting = self.abandoning.begin();
         let mut link = self.link.lock().await;
+        drop(waiting);
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
@@ -1000,11 +1055,14 @@ impl<H: Hooks> Library<H> {
         else {
             return Ok(None);
         };
+        if next.registration != Registration::Pending {
+            return Ok(None);
+        }
         let library = next.credentials.library_id();
         let pending = pending.filter(|p| p.moving_from.is_some() && p.library == library);
         let at = next.link.take().expect("filtered on a link");
         let confirmed = at.grant.is_some() || pending.is_some_and(|p| p.granted.is_some());
-        if next.create_sent || next.registration != Registration::Pending {
+        if next.create_sent {
             keep_next(store, &next).await?;
         } else {
             drop_next(store).await?;

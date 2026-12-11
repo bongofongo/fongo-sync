@@ -1244,6 +1244,75 @@ async fn a_remake_where_the_server_requires_an_entitlement_takes_a_token() {
     assert_eq!(b.notes().await, ["Dorothea reads Casaubon"]);
 }
 
+/// Credentials whose first create the server refused for want of an entitlement go, so a follow
+/// goes ahead. Once a create may have gone out with them, the refusal keeps them, since the
+/// library it made may exist, and making it anew with a token finishes it.
+#[tokio::test]
+async fn credentials_whose_first_create_wanted_an_entitlement_give_way_to_a_follow() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "unentitled").await;
+    delete(&server, &a).await;
+    let code = b.remake(&server).await;
+    server.require_entitlement("for any library");
+    let seen = a.on().await;
+    let with = |entitlement| {
+        a.remake_as(
+            &server,
+            Remake {
+                seen,
+                entitlement,
+                force: false,
+            },
+        )
+    };
+    let libraries = server.libraries().len();
+    let got = with(None).await;
+    assert!(
+        matches!(got, Err(MembershipError::EntitlementNeeded)),
+        "{got:?}"
+    );
+    assert!(a.store.load_next().await.unwrap().is_none());
+    let got = with(Some("not one")).await;
+    assert!(
+        matches!(got, Err(MembershipError::EntitlementRefused(_))),
+        "{got:?}"
+    );
+    assert!(a.store.load_next().await.unwrap().is_none());
+
+    server.drop_at(Endpoint::Create, 1);
+    let got = with(Some("not one")).await;
+    assert!(matches!(got, Err(MembershipError::Client(_))), "{got:?}");
+    let marked = a.next().await;
+    assert!(marked.create_sent);
+    let got = with(Some("not one")).await;
+    assert!(
+        matches!(got, Err(MembershipError::EntitlementRefused(_))),
+        "{got:?}"
+    );
+    let kept = a.next().await;
+    assert!(kept.create_sent);
+    assert_eq!(
+        kept.credentials.library_id(),
+        marked.credentials.library_id()
+    );
+    let got = a.followed(&server, &code).await;
+    assert!(
+        matches!(got, Err(MembershipError::RemakeUnfinished)),
+        "{got:?}"
+    );
+    assert_eq!(server.libraries().len(), libraries);
+
+    with(Some("for any library")).await.unwrap();
+    assert_eq!(a.on().await, marked.credentials.library_id());
+    assert_eq!(server.libraries().len(), libraries + 1);
+    a.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(d.on().await, b.on().await);
+        assert_eq!(d.notes().await, ["Dorothea reads Casaubon"]);
+    }
+}
+
 /// A remake is refused while the server still serves the library this device syncs with, or
 /// cannot be asked, unless forced; it asks only once it knows the library it asks of is the one
 /// the caller saw.

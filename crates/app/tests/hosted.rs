@@ -11,12 +11,14 @@ use fongo_sync_app::{
     BoxError, Config, CredentialStore, Grant, HostedSite, IDENTITY_FILE, Identity, IdentityFile,
     Keychain, KeychainError, Library, Link, LinkPolled, LinkSeen, LinkStage, LinkStarted,
     MembershipError, MemoryKeychain, NEXT_IDENTITY_FILE, Peeked, Purpose, Registration, Remake,
-    SiteApi,
+    SiteApi, SyncError,
 };
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::protocol::api::{ErrorBody, ErrorCode, LibraryStatus};
 use fongo_sync_client::sqlite::{Collection, Registry};
-use fongo_sync_client::{Credentials, Method, Request, Response, Transport, TransportError};
+use fongo_sync_client::{
+    Credentials, Method, Request, Response, Standing, Transport, TransportError,
+};
 use fongo_sync_testkit::{Endpoint, TestServer};
 use serde_json::json;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -153,7 +155,7 @@ struct SiteState {
     started: Vec<(LibraryId, String)>,
     codes: Vec<Code>,
     grants: Vec<Grantee>,
-    refusals: Vec<(Step, u16, Option<&'static str>, Option<u64>)>,
+    refusals: Vec<(Step, u16, Option<&'static str>, Option<u128>)>,
     slow_downs: usize,
     lose: Option<Step>,
     /// The next answer of this step is for another library, or another site.
@@ -213,7 +215,7 @@ impl Site {
         step: Step,
         status: u16,
         code: Option<&'static str>,
-        retry_after: Option<u64>,
+        retry_after: Option<u128>,
     ) {
         self.with(|s| s.refusals.push((step, status, code, retry_after)));
     }
@@ -377,7 +379,7 @@ fn ok(body: serde_json::Value) -> Response {
     }
 }
 
-fn refusal(status: u16, code: Option<&str>, retry_after: Option<u64>) -> Response {
+fn refusal(status: u16, code: Option<&str>, retry_after: Option<u128>) -> Response {
     let mut headers = vec![("content-type".into(), "application/json".into())];
     if let Some(seconds) = retry_after {
         headers.push(("Retry-After".into(), seconds.to_string()));
@@ -491,15 +493,21 @@ impl Keychain for Keys {
     }
 }
 
-/// An [`IdentityFile`] whose writes can be made to fail.
+/// An [`IdentityFile`] whose writes, or switch to the identity a move stored, can be made to
+/// fail.
 struct Store {
     file: IdentityFile,
     fail: AtomicBool,
+    stop_switch: AtomicBool,
 }
 
 impl Store {
     fn fail(&self, fail: bool) {
         self.fail.store(fail, Ordering::SeqCst);
+    }
+
+    fn stop_switch(&self, stop: bool) {
+        self.stop_switch.store(stop, Ordering::SeqCst);
     }
 
     fn failing(&self) -> Result<(), BoxError> {
@@ -538,6 +546,9 @@ impl CredentialStore for Store {
     }
 
     async fn switch_to_next(&self) -> Result<(), BoxError> {
+        if self.stop_switch.load(Ordering::SeqCst) {
+            return Err("stopped before the switch".into());
+        }
         self.file.switch_to_next().await
     }
 
@@ -576,6 +587,7 @@ fn store_in(dir: &Path, keys: Option<&Arc<Keys>>) -> Store {
             None => file,
         },
         fail: AtomicBool::new(false),
+        stop_switch: AtomicBool::new(false),
     }
 }
 
@@ -1119,6 +1131,7 @@ async fn the_sites_refusals_say_what_to_do() {
     for (status, code, retry_after, expected) in [
         (429, Some("slow_down"), Some(30), busy(30)),
         (429, None, Some(99_999), busy(3600)),
+        (429, None, Some(99_999_999_999_999_999_999_999), busy(3600)),
         (429, None, None, busy(60)),
         (503, Some("busy"), None, busy(1)),
         (
@@ -1128,6 +1141,8 @@ async fn the_sites_refusals_say_what_to_do() {
             refused("invalid_request"),
         ),
         (403, None, None, refused("status 403")),
+        (401, None, None, refused("status 401")),
+        (401, Some("invalid_client"), None, refused("invalid_client")),
         (400, Some("Not A Code"), None, refused("status 400")),
         (
             503,
@@ -1147,6 +1162,17 @@ async fn the_sites_refusals_say_what_to_do() {
     }
 
     d.start(&h).await.unwrap();
+    h.site.refuse(Step::Poll, 401, Some("invalid_client"), None);
+    let got = d.poll(&h).await;
+    assert!(
+        matches!(&got, Err(MembershipError::SiteRefused { code }) if code == "invalid_client"),
+        "{got:?}"
+    );
+    assert!(
+        matches!(d.stage().await, Some(LinkStage::Waiting { .. })),
+        "{:?}",
+        d.stage().await
+    );
     h.site.refuse(Step::Poll, 500, None, None);
     let got = d.poll(&h).await;
     assert!(
@@ -1942,4 +1968,186 @@ async fn a_linked_library_is_not_made_anew_without_a_token() {
     assert_eq!(h.server.libraries().len(), 2);
     converge(&[&d, &e], &h).await;
     assert_eq!(d.titles().await, ["Middlemarch", "Romola"]);
+}
+
+/// A remake whose first create the server refused for want of an entitlement, with a token that
+/// is not one or with none where the library is not linked, leaves no credentials behind: the
+/// device follows the library another made through the site.
+#[tokio::test]
+async fn a_remake_refused_for_its_entitlement_gives_way_to_a_follow() {
+    for (linked_d, token) in [(true, Some("not-a-token")), (false, None)] {
+        let h = Hosting::new();
+        let d = device("unentitled-d").await;
+        let made = if linked_d {
+            d.linked(&h).await
+        } else {
+            d.create_with_token(&h).await.unwrap()
+        };
+        let e = device_with("unentitled-e", "Romola", true).await;
+        e.join(&h, &made.credentials.recovery_code()).await.unwrap();
+        e.linked(&h).await;
+        converge(&[&d, &e], &h).await;
+        let old = d.on().await;
+        h.server.delete(old);
+        let asked = Remake {
+            seen: old,
+            entitlement: token,
+            force: false,
+        };
+        let got = d
+            .library
+            .remake(&*h.server, &*h.server, SERVER, &d.store, asked, || h.time())
+            .await;
+        assert!(
+            matches!(
+                got,
+                Err(MembershipError::EntitlementNeeded | MembershipError::EntitlementRefused(_))
+            ),
+            "{got:?}"
+        );
+        assert!(!d.next_file().exists());
+        assert_eq!(h.server.libraries().len(), 1);
+
+        e.remake_link(&h, old).await.unwrap();
+        h.site.approve();
+        let remade = linked(e.settle(&h).await);
+        d.follow(&h, old, &remade.credentials.recovery_code()).await;
+        assert_eq!(d.on().await, e.on().await);
+        converge(&[&d, &e], &h).await;
+        assert_eq!(d.titles().await, ["Middlemarch", "Romola"]);
+    }
+}
+
+/// A move that committed and stopped before its switch, from a library the server deleted, is
+/// finished by the next sync of the stored identity, which syncs the library moved to. Without a
+/// move to finish, the server's refusal is the sync's.
+#[tokio::test]
+async fn a_sync_of_the_stored_identity_finishes_a_move_stopped_before_its_switch() {
+    let h = Hosting::new();
+    let d = device("stopped-switch").await;
+    d.linked(&h).await;
+    let old = d.on().await;
+    h.server.delete(old);
+    let got = d
+        .library
+        .sync_stored(&*h.server, &d.store, || h.time(), &mut ())
+        .await;
+    assert!(
+        matches!(&got, Err(SyncError::Client(e)) if e.standing() == Some(Standing::LibraryDeleted)),
+        "{got:?}"
+    );
+
+    d.remake_link(&h, old).await.unwrap();
+    h.site.approve();
+    d.store.stop_switch(true);
+    let got = d.settle(&h).await;
+    assert!(matches!(got, Err(MembershipError::Store(_))), "{got:?}");
+    d.store.stop_switch(false);
+    let new = d
+        .store
+        .load_next()
+        .await
+        .unwrap()
+        .unwrap()
+        .credentials
+        .library_id();
+    let d = d.reopen().await;
+    let credentials = d.identity().await.credentials;
+    let got = d
+        .library
+        .sync(&*h.server, &credentials, || h.time(), &mut ())
+        .await;
+    assert!(got.is_err(), "{got:?}");
+    let synced = d
+        .library
+        .sync_stored(&*h.server, &d.store, || h.time(), &mut ())
+        .await
+        .unwrap();
+    assert_eq!(synced.moved_to, Some(new));
+    assert!(!synced.rounds.is_empty());
+    assert_eq!(d.on().await, new);
+    assert!(!d.next_file().exists());
+    assert_eq!(d.stage().await, Some(LinkStage::Linked));
+
+    let e = device_with("stopped-switch-e", "Romola", true).await;
+    e.join(&h, &d.identity().await.credentials.recovery_code())
+        .await
+        .unwrap();
+    converge(&[&d, &e], &h).await;
+    assert_eq!(e.titles().await, ["Middlemarch", "Romola"]);
+    let again = d
+        .library
+        .sync_stored(&*h.server, &d.store, || h.time(), &mut ())
+        .await
+        .unwrap();
+    assert_eq!(again.moved_to, None);
+}
+
+/// Abandoning a link once a remake with a token committed its move leaves the credentials it
+/// registered as they are: the move finished, the library moved to shows its link unfinished,
+/// and links again.
+#[tokio::test]
+async fn abandoning_after_a_remake_committed_leaves_the_link_to_the_library_moved_to() {
+    let h = Hosting::new();
+    let d = device("abandon-committed").await;
+    d.linked(&h).await;
+    let old = d.on().await;
+    h.server.delete(old);
+    d.store.stop_switch(true);
+    let asked = Remake {
+        seen: old,
+        entitlement: Some(TOKEN),
+        force: false,
+    };
+    let got = d
+        .library
+        .remake(&*h.server, &*h.server, SERVER, &d.store, asked, || h.time())
+        .await;
+    assert!(matches!(got, Err(MembershipError::Store(_))), "{got:?}");
+    d.store.stop_switch(false);
+    let stored = d.store.load_next().await.unwrap().unwrap();
+    let new = stored.credentials.library_id();
+
+    d.library.abandon_link(&d.store).await.unwrap();
+    let kept = d.store.load_next().await.unwrap().unwrap();
+    assert_eq!(kept.credentials.library_id(), new);
+    assert_eq!(kept.registration, stored.registration);
+    assert_eq!(kept.link.map(|link| link.site), Some(SITE.to_owned()));
+    d.library.finish_move(&d.store, new).await.unwrap();
+    assert_eq!(d.on().await, new);
+    assert_eq!(d.stage().await, Some(LinkStage::Unfinished));
+    d.linked(&h).await;
+    assert_eq!(d.on().await, new);
+    assert_eq!(d.stage().await, Some(LinkStage::Linked));
+}
+
+/// Abandoning a link ends a poll's wait for its next turn, however long the site asked it to
+/// wait: the poll answers pending without asking the site, and the link is gone.
+#[tokio::test]
+async fn abandoning_ends_the_wait_of_a_poll_under_way() {
+    let h = Arc::new(Hosting::paced(Duration::from_secs(1)));
+    let d = Arc::new(device("abandon-wait").await);
+    d.start(&h).await.unwrap();
+    h.site.refuse(Step::Poll, 429, None, Some(3600));
+    assert!(matches!(d.poll(&h).await, Ok(LinkPolled::Pending)));
+    let polls = h.site.count(Step::Poll);
+    let waiting = tokio::spawn({
+        let (d, h) = (d.clone(), h.clone());
+        async move { d.poll(&h).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let abandoned = tokio::time::timeout(Duration::from_secs(10), d.library.abandon_link(&d.store))
+        .await
+        .expect("the abandon ended the poll's wait")
+        .unwrap();
+    assert!(!abandoned.was_confirmed);
+    let polled = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(polled, Ok(LinkPolled::Pending)), "{polled:?}");
+    assert_eq!(h.site.count(Step::Poll), polls);
+    assert_eq!(d.stage().await, None);
+    let got = d.poll(&h).await;
+    assert!(matches!(got, Err(MembershipError::NotLinked)), "{got:?}");
 }

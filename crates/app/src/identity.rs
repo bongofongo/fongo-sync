@@ -20,7 +20,10 @@
 //! is written, and read back, before the file that names it, so a stop between the two leaves
 //! the file as it was, which still reads. Where the keychain refuses the secrets, is not there or
 //! does not answer in time, they are kept in the file, behind those permissions alone, and
-//! [`IdentityFile::secrets_in_file`] says so.
+//! [`IdentityFile::secrets_in_file`] says so. An item written before keeps what it held, such as
+//! a grant since replaced in the file, until the secrets go back into the keychain
+//! ([`IdentityFile::move_to_keychain`], or a later store the keychain takes); it is not read
+//! while the file holds them.
 //!
 //! The identity of a library a move goes to ([`CredentialStore::store_next`]) is kept in a file of
 //! the same format beside it, [`NEXT_IDENTITY_FILE`], until the move switches to it, which renames

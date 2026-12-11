@@ -10,7 +10,7 @@ use sqlx::{ConnectOptions, Connection, Sqlite, Transaction};
 
 use crate::Pacer;
 use crate::fence::{self, Refused};
-use crate::hosted::{PendingLink, Shown};
+use crate::hosted::{Abandoning, PendingLink, Shown};
 use crate::notices::{self, Unseen};
 use crate::round::Rounds;
 
@@ -308,6 +308,7 @@ pub struct Library<H: Hooks = ()> {
     /// The link to a hosted site under way, and what a status shows of it.
     pub(crate) link: Arc<tokio::sync::Mutex<Option<PendingLink>>>,
     pub(crate) shown: Arc<std::sync::Mutex<Option<Shown>>>,
+    pub(crate) abandoning: Arc<Abandoning>,
 }
 
 impl<H: Hooks> Clone for Library<H> {
@@ -324,6 +325,7 @@ impl<H: Hooks> Clone for Library<H> {
             turn: self.turn.clone(),
             link: self.link.clone(),
             shown: self.shown.clone(),
+            abandoning: self.abandoning.clone(),
         }
     }
 }
@@ -439,6 +441,7 @@ impl<H: Hooks> Library<H> {
             turn: Arc::default(),
             link: Arc::default(),
             shown: Arc::default(),
+            abandoning: Arc::default(),
         };
         let mut conn = library.connect().await.map_err(OpenError::Database)?;
         let opened = library.open_on(&mut conn, migrations).await;

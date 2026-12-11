@@ -62,6 +62,10 @@ pub struct Synced {
     pub rounds: Vec<Round>,
     /// Tries that found the database locked by another connection and were made again.
     pub busy_retries: u32,
+    /// The library a move that stopped before its switch went to, where [`Library::sync_stored`]
+    /// finished it: the device now syncs with it, and the rounds are its. Start the schedule anew
+    /// ([`crate::Scheduler::anew`]).
+    pub moved_to: Option<fongo_sync_client::protocol::LibraryId>,
 }
 
 impl Synced {
@@ -108,6 +112,10 @@ pub enum SyncError {
     Database(#[source] sqlx::Error),
     #[error(transparent)]
     Kernel(#[from] KernelError),
+    /// [`Library::sync_stored`] could not read the device's identity, or could not finish the
+    /// move it found stopped before its switch.
+    #[error("the device's identity could not be read, or its move finished")]
+    Identity(#[source] Box<crate::MembershipError>),
 }
 
 impl SyncFailure for SyncError {
