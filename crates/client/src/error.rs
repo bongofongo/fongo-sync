@@ -97,10 +97,16 @@ pub enum Error {
     /// until the application resolves it. See [`crate::LogFault`].
     #[error("{0}")]
     LogFault(crate::LogFault),
-    /// A fault was resolved, on another connection, while this sync ran: it wrote nothing after
-    /// that. Sync again.
+    /// A fault was resolved, or the database moved into this library with
+    /// [`crate::move_to_library`], on another connection, while this sync ran: it wrote nothing
+    /// after that. Sync again.
     #[error("a fault was resolved while this sync ran; sync again")]
     ResolvedMeanwhile,
+    /// The database moved out of this library with [`crate::move_to_library`], on another
+    /// connection, while this sync ran: it wrote nothing after that. Sync the library it moved to
+    /// instead, and never this one again on this database.
+    #[error("the database moved to another library while this sync ran")]
+    MovedMeanwhile,
     /// [`crate::resend_all`] was called with no fault stored. Nothing changed.
     #[error("no fault in the server's log is stored to resolve")]
     NoLogFault,

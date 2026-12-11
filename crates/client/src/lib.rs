@@ -140,6 +140,10 @@
 //! [`present_entitlement`] read the status and hand the server a renewed token, where the server
 //! offers them.
 //!
+//! A device moves to another library, as when the server deleted this one, with
+//! [`move_to_library`]: it keeps its replica and entity ids and sends everything it holds there, so
+//! that rows the devices shared arrive once.
+//!
 //! # Devices and removal
 //!
 //! [`list_devices`] lists the library's devices, and [`remove_device`] removes one, this device
@@ -181,6 +185,7 @@ mod error;
 mod fault;
 mod files;
 mod library;
+mod moving;
 mod notify;
 mod queue;
 mod rpc;
@@ -207,6 +212,7 @@ pub use library::{
     DeviceOffer, Registered, WrapListing, add_device, create_library, create_library_with,
     create_library_with_entitlement, join_library, join_library_with,
 };
+pub use moving::move_to_library;
 pub use notify::{ChannelClosed, channel_closed, message_worth_syncing, worth_syncing};
 pub use queue::{FileRefusal, FileStatus, file_status};
 pub use standing::{Feature, Standing};

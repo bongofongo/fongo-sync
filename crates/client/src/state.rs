@@ -752,8 +752,9 @@ pub(crate) async fn record_chain(
     Ok(())
 }
 
-/// Fails with the stored fault, or with [`Error::ResolvedMeanwhile`] when a fault was resolved
-/// since the sync loaded `resets`.
+/// Fails with the stored fault, with [`Error::ResolvedMeanwhile`] when a fault was resolved or the
+/// database moved into the library since the sync loaded `resets`, or with
+/// [`Error::MovedMeanwhile`] when it moved out of it.
 pub(crate) async fn check_turn(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -764,8 +765,9 @@ pub(crate) async fn check_turn(
          WHERE library = ?",
     )
     .bind(&library.0[..])
-    .fetch_one(&mut *conn)
-    .await?;
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(Error::MovedMeanwhile)?;
     if let Some(fault) = fault_of(row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)? {
         return Err(Error::LogFault(fault));
     }
@@ -1299,6 +1301,84 @@ pub(crate) async fn resend_all(
             .execute(&mut *tx)
             .await?;
     }
+    let sent = replica.resend(&mut tx).await?;
+    tx.commit().await?;
+    Ok(sent)
+}
+
+/// Moves this database's record from library `from` to `to`, in one transaction, and puts every
+/// change the replica keeps in its outbox again; see [`crate::move_to_library`]. Changes nothing
+/// where no record of `from` is kept, or `from` is `to`.
+pub(crate) async fn move_library(
+    conn: &mut SqliteConnection,
+    replica: &fongo_sync_sqlite::Replica,
+    from: LibraryId,
+    to: LibraryId,
+) -> Result<usize, Error> {
+    match layout(conn).await? {
+        _ if from == to => return Ok(0),
+        Layout::None => return Ok(0),
+        Layout::Current => {}
+        _ => prepare(conn).await?,
+    }
+    let mut tx = writing(conn).await?;
+    let (from, to) = (&from.0[..], &to.0[..]);
+    let kept = sqlx::query("SELECT 1 FROM fongo_client_state WHERE library = ?")
+        .bind(from)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+    if !kept {
+        tx.rollback().await?;
+        return Ok(0);
+    }
+    sqlx::query("UPDATE fongo_client_conflicts SET library = ?1 WHERE library = ?2")
+        .bind(to)
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+    // Blobs are named by the library's key, so each download starts over under `to`.
+    sqlx::query(
+        "INSERT INTO fongo_client_downloads (library, hash, size, queued_at, requested)
+         SELECT ?1, hash, size, queued_at, requested FROM fongo_client_downloads WHERE library = ?2
+         ON CONFLICT (library, hash, size)
+         DO UPDATE SET requested = max(requested, excluded.requested)",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+    for table in [
+        "fongo_client_state",
+        "fongo_client_appended",
+        "fongo_client_passed",
+        "fongo_client_unclaimed",
+        "fongo_client_retiring",
+        "fongo_client_uploads",
+        "fongo_client_downloads",
+    ] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE library = ?"))
+            .bind(from)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // The state now holds changes from outside `to`'s log, so it is never judged by that log.
+    sqlx::query("DELETE FROM fongo_client_retiring WHERE library = ?")
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT OR IGNORE INTO fongo_client_state (library) VALUES (?)")
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE fongo_client_state SET
+            rescan = 1, skipped = coalesce(skipped, 0), resets = resets + 1
+         WHERE library = ?",
+    )
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
     let sent = replica.resend(&mut tx).await?;
     tx.commit().await?;
     Ok(sent)

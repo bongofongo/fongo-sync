@@ -968,7 +968,10 @@ async fn run<T: Transport, A: Apply>(
     let collect = !pull.applied;
     let committed = if matches!(
         pulled,
-        Err(Error::ConnectionUnsound { .. } | Error::LogFault(_) | Error::ResolvedMeanwhile)
+        Err(Error::ConnectionUnsound { .. }
+            | Error::LogFault(_)
+            | Error::ResolvedMeanwhile
+            | Error::MovedMeanwhile)
     ) {
         Ok(())
     } else {

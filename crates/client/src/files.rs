@@ -391,8 +391,9 @@ async fn snapshot(
         )
         .bind(resets)
         .bind(&library.0[..])
-        .fetch_one(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::MovedMeanwhile)?;
         let version: i64 = sqlx::query_scalar("PRAGMA data_version")
             .fetch_one(&mut *tx)
             .await?;
@@ -492,8 +493,9 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     let seen: Option<i64> =
         sqlx::query_scalar("SELECT blobs_seen FROM fongo_client_state WHERE library = ?")
             .bind(&library.0[..])
-            .fetch_one(&mut *conn)
-            .await?;
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(Error::MovedMeanwhile)?;
     let offered = i64::from(caps.blobs);
     // A server never seen offering files needs no record that it does not.
     if seen != Some(offered) && (caps.blobs || seen.is_some()) {
@@ -534,7 +536,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
 
 /// Whether the database is as the snapshot read it, as far as a request about to go depends on
 /// it: with `any`, no other connection has committed since; otherwise no fault was stored or
-/// resolved since.
+/// resolved, and the database did not move out of the library, since.
 async fn unchanged(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -548,14 +550,14 @@ async fn unchanged(
             .await?;
         return Ok(version == snap.version);
     }
-    let fault: bool = sqlx::query_scalar(
+    let fault: Option<bool> = sqlx::query_scalar(
         "SELECT fault_kind IS NOT NULL OR resets != ? FROM fongo_client_state WHERE library = ?",
     )
     .bind(resets)
     .bind(&library.0[..])
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(!fault)
+    Ok(fault == Some(false))
 }
 
 /// Claims every id appended without its claim, forgetting each list once claimed. Returns
@@ -579,8 +581,9 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                 "SELECT sending_envelope IS NOT NULL FROM fongo_client_state WHERE library = ?",
             )
             .bind(&library.0[..])
-            .fetch_one(&mut *tx)
-            .await?;
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::MovedMeanwhile)?;
             let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
                 "SELECT id, added FROM fongo_client_unclaimed WHERE library = ? ORDER BY id LIMIT ?",
             )
