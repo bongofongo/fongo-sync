@@ -13,6 +13,7 @@ use fongo_sync_sqlite::{
     Replica,
 };
 use sqlx::SqliteConnection;
+use support::Counted;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -210,7 +211,14 @@ async fn a_local_write_of_something_else_is_sent_as_data_and_reported() {
         run(&mut a, &format!("UPDATE books SET cover = {bad}")).await;
         let files = match n {
             0 => replica.collect_reported(&mut a).await.unwrap().files,
-            1 => replica.collect_step(&mut a, 10).await.unwrap().files,
+            1 => {
+                replica
+                    .collect_step(&mut a, 10)
+                    .await
+                    .counted()
+                    .unwrap()
+                    .files
+            }
             _ => replica.apply(&mut a, &[]).await.unwrap().files,
         };
         assert_eq!(files.not_references, reported, "{bad}");
@@ -298,7 +306,7 @@ async fn the_set_follows_each_fields_winner_whatever_the_rows_liveness() {
         file(1),
     )
     .await;
-    let collected = replica.collect_step(&mut a, 100).await.unwrap();
+    let collected = replica.collect_step(&mut a, 100).await.counted().unwrap();
     assert_eq!(collected.files, changes(&[file(1)], &[]));
     let outbox = replica.outbox(&mut a, u32::MAX).await.unwrap();
     assert_eq!(outbox.files, vec![file(1)]);
@@ -316,7 +324,7 @@ async fn the_set_follows_each_fields_winner_whatever_the_rows_liveness() {
 
     // One book takes another cover: the first is still named by the other book.
     with_file(&mut a, "UPDATE books SET cover = ?1 WHERE id = 1", file(2)).await;
-    let collected = replica.collect_step(&mut a, 100).await.unwrap();
+    let collected = replica.collect_step(&mut a, 100).await.counted().unwrap();
     assert_eq!(collected.files, changes(&[file(2)], &[]));
     let second = sent(&replica, &mut a).await;
     let applied = replica.apply(&mut b, &second).await.unwrap();
@@ -324,7 +332,7 @@ async fn the_set_follows_each_fields_winner_whatever_the_rows_liveness() {
 
     // The other takes it too: the first is named by nothing.
     with_file(&mut a, "UPDATE books SET cover = ?1 WHERE id = 2", file(2)).await;
-    let collected = replica.collect_step(&mut a, 100).await.unwrap();
+    let collected = replica.collect_step(&mut a, 100).await.counted().unwrap();
     assert_eq!(collected.files, changes(&[], &[file(1)]));
     let third = sent(&replica, &mut a).await;
     let applied = replica.apply(&mut b, &third).await.unwrap();
@@ -338,7 +346,7 @@ async fn the_set_follows_each_fields_winner_whatever_the_rows_liveness() {
 
     // Deleted, both books still refer to their file.
     run(&mut a, "DELETE FROM books").await;
-    let collected = replica.collect_step(&mut a, 100).await.unwrap();
+    let collected = replica.collect_step(&mut a, 100).await.counted().unwrap();
     assert_eq!(collected.files, FileChanges::default());
     let fourth = sent(&replica, &mut a).await;
     let applied = replica.apply(&mut b, &fourth).await.unwrap();
@@ -1010,7 +1018,7 @@ async fn rows_found_under_an_older_registry_are_checked_and_reported_under_the_c
         let mut added = newer.install_step(&mut c, 1).await.unwrap().files.added;
         let mut more = true;
         while more {
-            let step = newer.collect_step(&mut c, 1).await.unwrap();
+            let step = newer.collect_step(&mut c, 1).await.counted().unwrap();
             added.extend(step.files.added);
             more = step.more;
         }
@@ -1200,7 +1208,7 @@ async fn nothing_pending_holds_only_when_the_state_is_what_was_merged() {
     // A first install in steps that has not adopted every row it found.
     assert!(replica.install_step(&mut a, 1).await.unwrap().more);
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
-    while replica.collect_step(&mut a, 1).await.unwrap().more {}
+    support::collect_in_steps(&replica, &mut a, 1).await;
     // Changes waiting in the outbox.
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
     sent(&replica, &mut a).await;
@@ -1253,7 +1261,7 @@ async fn found_rows_are_adopted_whatever_their_file_fields_hold() {
         run(&mut c, "UPDATE books SET cover = X'0102' WHERE id = 5").await;
         if stepped {
             assert!(replica.install_step(&mut c, 1).await.unwrap().more);
-            while replica.collect_step(&mut c, 1).await.unwrap().more {}
+            support::collect_in_steps(&replica, &mut c, 1).await;
         } else {
             replica.install(&mut c).await.unwrap();
         }
@@ -1741,7 +1749,7 @@ async fn a_field_never_becomes_or_stops_being_one_that_names_files() {
     run(&mut c, "INSERT INTO books (title) VALUES ('Romola')").await;
     assert!(plain.install_step(&mut c, 1).await.unwrap().more);
     every(&marked, &mut c, true).await;
-    while plain.collect_step(&mut c, 1).await.unwrap().more {}
+    support::collect_in_steps(&plain, &mut c, 1).await;
     let out = sent(&plain, &mut c).await;
     assert!(out.iter().any(|c| c.field == "cover"), "{out:?}");
 
@@ -2086,7 +2094,7 @@ async fn no_operation_fails_for_what_a_file_column_holds() {
             &format!("UPDATE books SET cover = {v} WHERE id = 1"),
         )
         .await;
-        replica.collect_step(&mut a, 1).await.unwrap();
+        replica.collect_step(&mut a, 1).await.counted().unwrap();
         run(
             &mut a,
             &format!("UPDATE books SET cover = {v} WHERE id = 2"),
@@ -2279,7 +2287,7 @@ async fn every_operation_refuses_a_registry_the_database_recorded_otherwise() {
         let before = dump(&mut c).await;
         refused(other.collect(&mut c).await, names_files);
         refused(other.collect_reported(&mut c).await, names_files);
-        refused(other.collect_step(&mut c, 10).await, names_files);
+        refused(other.collect_step(&mut c, 10).await.counted(), names_files);
         refused(other.apply(&mut c, &[]).await, names_files);
         refused(other.resend(&mut c).await, names_files);
         refused(

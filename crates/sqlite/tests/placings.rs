@@ -18,6 +18,7 @@ use fongo_sync_sqlite::{Collection, LocalDefault, Registry, Replica};
 use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
+use support::Counted;
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
@@ -693,7 +694,7 @@ async fn stepped(
     let c = if case.mode == 1 {
         full.install_step(a, rows).await.unwrap()
     } else {
-        full.collect_step(a, rows).await.unwrap()
+        full.collect_step(a, rows).await.counted().unwrap()
     };
     let mut more = c.more;
     if case.mode == 2 {
@@ -704,7 +705,7 @@ async fn stepped(
     while more {
         n += 1;
         assert!(n < 100_000);
-        more = full.collect_step(a, rows).await.unwrap().more;
+        more = full.collect_step(a, rows).await.counted().unwrap().more;
     }
 }
 

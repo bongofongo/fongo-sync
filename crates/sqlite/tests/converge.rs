@@ -1520,6 +1520,45 @@ async fn a_column_kept_by_each_replica_is_filled_when_the_kernel_inserts() {
 }
 
 #[tokio::test]
+async fn merged_reads_a_set_whose_latest_write_partly_arrived_as_the_row_does() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title, status) VALUES ('Middlemarch', 'reading')")
+        .await;
+    peers[0].push(&mut hub).await;
+    peers[1].pull(&hub).await;
+    peers[0]
+        .run("UPDATE books SET status = 'done', finished = 5")
+        .await;
+    let start = hub.len();
+    peers[0].push(&mut hub).await;
+    let finished: Vec<Change> = hub[start..]
+        .iter()
+        .filter(|c| c.field == "finished")
+        .cloned()
+        .collect();
+    assert_eq!(finished.len(), 1);
+    peers[1].apply(&finished).await;
+    let book = peers[0].gid("books", 1).await;
+    let replica = peers[1].replica.clone();
+    let merged = replica
+        .merged(&mut peers[1].conn, "books", book)
+        .await
+        .unwrap();
+    assert_eq!(
+        (&merged["status"], &merged["finished"]),
+        (&Value::Null, &Value::Int(5))
+    );
+    assert_eq!(
+        peers[1]
+            .lines("SELECT coalesce(status, 'null') || ' ' || finished FROM books")
+            .await,
+        ["null 5"]
+    );
+}
+
+#[tokio::test]
 async fn the_application_resolves_what_the_kernel_reports_waiting() {
     let mut hub = Vec::new();
     let mut peers = [Peer::new().await, Peer::new().await];

@@ -118,27 +118,201 @@ pub(crate) fn read_row(db: &Db, c: &Collection, key: &str) -> Result<Option<Row>
     }))
 }
 
-/// Every row of a table: its key and its synced fields.
-pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Vec<(String, Row)>> {
-    let mut columns = vec![key_json(c, "")];
+/// The rows of a table, apart from those that cannot be sent as they are written.
+pub(crate) struct Rows {
+    /// Each row's key and its synced fields.
+    pub rows: Vec<(String, Row)>,
+    /// The keys, as the bytes a mark holds, of the rows that cannot be sent as written; see
+    /// [`crate::Unsendable`].
+    pub unsendable: Vec<Vec<u8>>,
+}
+
+/// Every row of a table.
+pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Rows> {
+    let key = key_json(c, "");
+    let mut columns = vec![format!("CAST({key} AS BLOB)"), inexact_sql(c)];
     columns.extend(c.fields.iter().map(|f| quoted(&f.name)));
     let sql = format!(
         "SELECT {} FROM {}",
         columns.join(", "),
         main_table(&c.table)
     );
-    let mut out = Vec::new();
-    for values in db.query(&sql, &[])? {
-        let key = as_text(&values[0])?.to_string();
-        let row = c
-            .fields
-            .iter()
-            .zip(&values[1..])
-            .map(|(f, v)| (f.name.clone(), v.clone()))
-            .collect();
-        out.push((key, row));
+    let mut out = Rows {
+        rows: Vec::new(),
+        unsendable: Vec::new(),
+    };
+    for (values, altered) in db.query_noting(&sql, &[])? {
+        let Value::Blob(raw) = &values[0] else {
+            return Err(Error::Corrupt("a key is not text".into()));
+        };
+        match std::str::from_utf8(raw) {
+            Ok(key) if !altered && values[1] == Value::Int(0) => {
+                let row = c
+                    .fields
+                    .iter()
+                    .zip(&values[2..])
+                    .map(|(f, v)| (f.name.clone(), v.clone()))
+                    .collect();
+                out.rows.push((key.to_string(), row));
+            }
+            _ => out.unsendable.push(raw.clone()),
+        }
     }
     Ok(out)
+}
+
+/// A condition over a row of `c`'s table, for `key` an expression that is a key recorded for
+/// it: the key holds a real and does not find the row, the real having more digits than the
+/// key holds, or could not be made again where the row is received, the real not being finite.
+/// Such a row cannot be sent as written.
+fn unfound(c: &Collection, key: &str) -> String {
+    let Key::Natural { fields } = &c.key else {
+        return "0".into();
+    };
+    let real: Vec<String> = fields
+        .iter()
+        .map(|f| format!("typeof({}) = 'real'", quoted(f)))
+        .collect();
+    let found: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| format!("{} = json_extract({key}, '$[{i}]')", quoted(f)))
+        .collect();
+    let endless: Vec<String> = fields
+        .iter()
+        .map(|f| {
+            format!(
+                "(typeof({0}) = 'real' AND {0} IN (9e999, -9e999))",
+                quoted(f)
+            )
+        })
+        .collect();
+    format!(
+        "(({}) AND (NOT ({}) OR {}))",
+        real.join(" OR "),
+        found.join(" AND "),
+        endless.join(" OR ")
+    )
+}
+
+/// An expression over a row of `c`'s table: 1 where the row cannot be sent for its key.
+fn inexact_sql(c: &Collection) -> String {
+    format!("COALESCE({}, 0)", unfound(c, &key_json(c, "")))
+}
+
+/// Whether `key` reads as a real that is not finite and finds a row whose key is written
+/// otherwise: 15 digits of a real near the largest, which read as infinity, written for that real
+/// and not for the row at infinity they find.
+pub(crate) fn overread(db: &Db, c: &Collection, key: &str) -> Result<bool> {
+    if !matches!(c.key, Key::Natural { .. }) || !holds_real(key) {
+        return Ok(false);
+    }
+    let found = db.query(
+        &format!(
+            "SELECT 1 FROM {} WHERE {} AND {} <> ?1
+               AND EXISTS (SELECT 1 FROM json_each(?1)
+                            WHERE type = 'real' AND atom IN (9e999, -9e999))",
+            main_table(&c.table),
+            where_key(c),
+            key_json(c, "")
+        ),
+        &[key_param(c, key)?],
+    )?;
+    Ok(!found.is_empty())
+}
+
+/// Whether `key` holds a real that is not finite.
+pub(crate) fn endless(db: &Db, key: &str) -> Result<bool> {
+    let found = db.query(
+        "SELECT 1 FROM json_each(?1) WHERE type = 'real' AND atom IN (9e999, -9e999) LIMIT 1",
+        &[Value::Text(key.into())],
+    )?;
+    Ok(!found.is_empty())
+}
+
+/// Whether the table holds a row that `key` is recorded for and that cannot be sent for its
+/// key.
+pub(crate) fn inexact(db: &Db, c: &Collection, key: &str) -> Result<bool> {
+    let Key::Natural { fields } = &c.key else {
+        return Ok(false);
+    };
+    if !holds_real(key) {
+        return Ok(false);
+    }
+    let text = Value::Text(key.into());
+    let parts = db.query(
+        "SELECT type = 'real', atom FROM json_each(?1) ORDER BY key",
+        std::slice::from_ref(&text),
+    )?;
+    let real = |part: &Vec<Value>| part[0] == Value::Int(1);
+    if parts.len() != fields.len() || !parts.iter().any(real) {
+        return Ok(false);
+    }
+    // The row is looked for through the key's index: each real of it lies within far more
+    // than the digits a recorded key drops of what the key reads as, and one the key reads as
+    // endless is past every real of 15 digits. Which of those rows it is, the condition says.
+    let mut params = vec![text];
+    let mut near = Vec::new();
+    for (i, (f, part)) in fields.iter().zip(&parts).enumerate() {
+        let (Value::Int(1), Value::Real(v)) = (&part[0], &part[1]) else {
+            near.push(format!("{} = json_extract(?1, '$[{i}]')", quoted(f)));
+            continue;
+        };
+        let (low, high) = if v.is_infinite() {
+            let edge = 1e308_f64.copysign(*v);
+            (edge.min(*v), edge.max(*v))
+        } else {
+            let span = (v.abs() * 1e-9).max(1e-300);
+            (v - span, v + span)
+        };
+        params.extend([Value::Real(low), Value::Real(high)]);
+        near.push(format!(
+            "{} BETWEEN ?{} AND ?{}",
+            quoted(f),
+            params.len() - 1,
+            params.len()
+        ));
+    }
+    let held = db.query(
+        &format!(
+            "SELECT 1 FROM {} WHERE {} AND {} = ?1 AND {} LIMIT 1",
+            main_table(&c.table),
+            near.join(" AND "),
+            key_json(c, ""),
+            unfound(c, "?1")
+        ),
+        &params,
+    )?;
+    Ok(!held.is_empty())
+}
+
+/// Whether a key, as JSON, holds a number written as a real.
+fn holds_real(key: &str) -> bool {
+    let (mut text, mut escaped) = (false, false);
+    for b in key.bytes() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if text => escaped = true,
+            b'"' => text = !text,
+            b'.' | b'e' | b'E' if !text => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the table holds a row whose key, as a mark holds it, is `raw`, which is not UTF-8.
+pub(crate) fn holds_raw(db: &Db, c: &Collection, raw: &[u8]) -> Result<bool> {
+    let held = db.query(
+        &format!(
+            "SELECT 1 FROM {} WHERE {} AND {} = CAST(?1 AS TEXT) LIMIT 1",
+            main_table(&c.table),
+            where_key(c).replace("?1", "CAST(?1 AS TEXT)"),
+            key_json(c, "")
+        ),
+        &[Value::Blob(raw.to_vec())],
+    )?;
+    Ok(!held.is_empty())
 }
 
 /// The keys of the rows of `c` whose `column` holds `local`.

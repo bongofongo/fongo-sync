@@ -78,9 +78,22 @@ async fn now(conn: &mut SqliteConnection, replica: &Replica) -> Rows {
     let mut out = Rows::new();
     for c in replica.registry().collections() {
         let keys: Vec<String> = key_columns(c).iter().map(|k| quoted(k)).collect();
-        let mut columns = vec![format!("json_array({})", keys.join(", "))];
+        let key = format!("json_array({})", keys.join(", "));
+        let found: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{k} IS json_extract({key}, '$[{i}]')"))
+            .collect();
+        let mut columns = vec![key.clone()];
         columns.extend(c.fields.iter().map(|f| quoted(&f.name)));
-        let sql = format!("SELECT {} FROM {}", columns.join(", "), quoted(&c.table));
+        // A row its key does not find is no row of that key: it is held, and another row may
+        // be the key's.
+        let sql = format!(
+            "SELECT {} FROM {} WHERE {}",
+            columns.join(", "),
+            quoted(&c.table),
+            found.join(" AND ")
+        );
         for row in rows(conn, &sql, &[]).await {
             out.insert(
                 (c.name.clone(), text(&row[0])),
@@ -133,6 +146,13 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
             format!("json_array({})", parts.join(", "))
         };
         let (new, old) = (key("NEW"), key("OLD"));
+        // A row its key does not find is no row of that key, as `now` reads rows.
+        let found: Vec<String> = key_columns(c)
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("NEW.{} IS json_extract({new}, '$[{i}]')", quoted(k)))
+            .collect();
+        let found = found.join(" AND ");
         let made = format!("INSERT INTO witness_made VALUES ('{}', {new});", c.name);
         let set: String = c
             .fields
@@ -153,18 +173,20 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
         };
         for sql in [
             format!(
-                "CREATE TRIGGER IF NOT EXISTS witness_{}_as AFTER UPDATE ON {} BEGIN {set} END",
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_as AFTER UPDATE ON {} WHEN {found}
+                 BEGIN {set} END",
                 c.name,
                 quoted(&c.table)
             ),
             format!(
-                "CREATE TRIGGER IF NOT EXISTS witness_{}_ai AFTER INSERT ON {} BEGIN {made} END",
-                c.name,
-                quoted(&c.table)
-            ),
-            format!(
-                "CREATE TRIGGER IF NOT EXISTS witness_{}_au AFTER UPDATE ON {} WHEN {old} <> {new}
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_ai AFTER INSERT ON {} WHEN {found}
                  BEGIN {made} END",
+                c.name,
+                quoted(&c.table)
+            ),
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS witness_{}_au AFTER UPDATE ON {}
+                 WHEN {old} <> {new} AND {found} BEGIN {made} END",
                 c.name,
                 quoted(&c.table)
             ),
@@ -191,6 +213,17 @@ impl Writes {
         }
         self.found = current.clone();
         let registry = replica.registry();
+        // A natural row the application makes again at a key it deleted is that entity live
+        // again: its deletion is no longer owed.
+        let natural = |c: &str| {
+            registry
+                .collections()
+                .iter()
+                .any(|x| x.name == c && matches!(x.key, Key::Natural { .. }))
+        };
+        self.removed.retain(|at, _| {
+            !(natural(&at.0) && current.contains_key(at) && !self.after.contains_key(at))
+        });
         let remade: BTreeSet<(String, String)> =
             rows(conn, "SELECT collection, key FROM witness_made", &[])
                 .await
@@ -403,10 +436,17 @@ impl Writes {
             }
         }
         // What is owed of a row still to collect is its change since it was last collected,
-        // which the next kernel step's look at the tables works out again.
-        let of_kept = |c: &str, k: &str| kept.contains(&(c.to_string(), k.to_string()));
-        self.owed.retain(|(c, k, _), _| !of_kept(c, k));
-        self.named.retain(|(c, k, _), _| !of_kept(c, k));
+        // which the next kernel step's look at the tables works out again, field by field
+        // against the row kept; a field the row kept already holds, as a whole step records a
+        // row it left uncollected, is not worked out again and stays owed.
+        let again = |c: &String, k: &String, f: &String| {
+            let at = (c.clone(), k.clone());
+            kept.contains(&at)
+                && self.after.get(&at).and_then(|row| row.get(f))
+                    != current.get(&at).and_then(|row| row.get(f))
+        };
+        self.owed.retain(|(c, k, f), _| !again(c, k, f));
+        self.named.retain(|(c, k, f), _| !again(c, k, f));
         self.after = next;
         for (collection, key) in current.keys() {
             self.remember(conn, replica, collection, key).await;
@@ -437,7 +477,8 @@ impl Writes {
     ) {
         let at = (collection.to_string(), key.to_string());
         // Before the first install there is nothing to look up.
-        if let Ok(Some(gid)) = replica.gid_for_key(conn, collection, key).await {
+        let mapped = replica.gid_for_key(conn, collection, key).await;
+        if let Ok(Some(gid)) = mapped {
             self.latest.insert(at.clone(), gid);
             self.gids.entry(at.clone()).or_default().insert(gid);
         }
@@ -476,10 +517,12 @@ impl Writes {
             };
             values.push(value);
         }
-        self.gids
-            .entry(at)
-            .or_default()
-            .insert(Gid::derive(collection, &values));
+        let derived = Gid::derive(collection, &values);
+        // A row no collect has mapped, such as one held, stands for the entity its key derives.
+        if matches!(mapped, Ok(None)) {
+            self.latest.insert(at.clone(), derived);
+        }
+        self.gids.entry(at).or_default().insert(derived);
     }
 
     /// Changes the kernel made at the application's asking that no row of the application's
@@ -891,6 +934,8 @@ impl Writes {
         // the row was not an entity of its own. That the group is merely not live is not enough,
         // since an owner yet to arrive revives it.
         let leftover: BTreeSet<(String, String)> = inspection.leftover.into_iter().collect();
+        let uncollected: BTreeSet<(String, String)> =
+            inspection.uncollected.iter().cloned().collect();
         let mut all = seen.to_vec();
         all.extend(sent.iter().cloned());
         let after = model::merge(&replica.registry().model_schema(), &all);
@@ -899,8 +944,18 @@ impl Writes {
                 continue;
             };
             let target = canonical(&at.0, *gid);
+            // The row back at the deleted key stands for the group only once the deletion went
+            // out or while the key waits to be collected: otherwise a collect undid the delete.
+            let deletion_sent = sent.iter().any(|ch| {
+                ch.collection == at.0
+                    && ch.field == DELETED
+                    && ch.value == Value::Int(1)
+                    && canonical(&ch.collection, ch.gid) == target
+            });
+            let back = self.after.contains_key(at);
             let still = self.after.keys().any(|other| {
                 other.0 == at.0
+                    && (other != at || deletion_sent || uncollected.contains(at))
                     && self
                         .latest
                         .get(other)
@@ -916,15 +971,22 @@ impl Writes {
                 })
                 .collect();
             if !still && !leftover.contains(at) && !alive.is_empty() {
-                wrong.push(format!(
-                    "the application deleted {} row {} and members {alive:?} of its entity live on",
-                    at.0, at.1
-                ));
+                wrong.push(if back {
+                    format!(
+                        "the application deleted {} row {}, nothing sent the deletion, and a step \
+                         wrote the row back for members {alive:?} of its entity",
+                        at.0, at.1
+                    )
+                } else {
+                    format!(
+                        "the application deleted {} row {} and members {alive:?} of its entity \
+                         live on",
+                        at.0, at.1
+                    )
+                });
             }
         }
         // Every value the application wrote is carried by a change sent to its entity.
-        let uncollected: BTreeSet<(String, String)> =
-            inspection.uncollected.iter().cloned().collect();
         let registry = replica.registry();
         let named = std::mem::take(&mut self.named);
         for ((c, key, field), value) in std::mem::take(&mut self.owed) {

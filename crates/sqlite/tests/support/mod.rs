@@ -23,11 +23,12 @@ pub mod statements;
 pub mod world;
 pub mod writes;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use fongo_sync_sqlite::core::model::{self, Merge, Row, View};
 use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value, wins};
-use fongo_sync_sqlite::{Collection, Key, Kind, Made, Registry, Replica};
+use fongo_sync_sqlite::{Collected, Collection, Error, Key, Kind, Made, Registry, Replica};
 use sqlx::sqlite::LockedSqliteHandle;
 use sqlx::{Connection, SqliteConnection};
 
@@ -207,9 +208,12 @@ fn gid_of(value: &Value) -> Gid {
     }
 }
 
+/// A text; one that is not UTF-8, which is read as a blob, with a replacement character for
+/// each byte that is not.
 pub(crate) fn text(value: &Value) -> String {
     match value {
         Value::Text(t) => t.clone(),
+        Value::Blob(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         other => panic!("not text: {other:?}"),
     }
 }
@@ -358,6 +362,77 @@ pub async fn read(conn: &mut SqliteConnection, replica: &Replica) -> Kernel {
         }
     }
     kernel
+}
+
+/// More steps in a row that each leave more to collect than any test takes: a stepped collect
+/// that takes this many does not end.
+pub const MOST_STEPS: usize = 100_000;
+
+thread_local! {
+    static STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts the steps of stepped collects on this thread that leave more, back to none at one that
+/// does not, and fails at [`MOST_STEPS`] in a row.
+pub trait Counted {
+    fn counted(self) -> Self;
+}
+
+impl Counted for Result<Collected, Error> {
+    fn counted(self) -> Self {
+        let more = self.as_ref().is_ok_and(|step| step.more);
+        let steps = STEPS.with(|n| {
+            n.set(if more { n.get() + 1 } else { 0 });
+            n.get()
+        });
+        assert!(
+            steps < MOST_STEPS,
+            "stepped collects do not end: {steps} steps in a row"
+        );
+        self
+    }
+}
+
+/// The most steps a stepped collect of what `conn` holds now may take, where nothing is written
+/// between them: each step that leaves more takes at least one marked or found row for good.
+pub async fn most_steps(conn: &mut SqliteConnection) -> usize {
+    let mut rows = 0;
+    for table in ["fongo_dirty", "fongo_found"] {
+        let there: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        )
+        .bind(table)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        if there == 1 {
+            let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            rows += usize::try_from(n).unwrap();
+        }
+    }
+    rows + 1
+}
+
+/// Collects in steps of `rows` until none is left, and asserts that the steps end within
+/// [`most_steps`]; how many it took.
+pub async fn collect_in_steps(
+    replica: &Replica,
+    conn: &mut SqliteConnection,
+    rows: usize,
+) -> usize {
+    let most = most_steps(conn).await;
+    let mut steps = 1;
+    while replica.collect_step(conn, rows).await.unwrap().more {
+        steps += 1;
+        assert!(
+            steps <= most,
+            "steps of {rows} rows do not end: {steps} steps"
+        );
+    }
+    steps
 }
 
 /// The changes a replica has taken in: `taken`, which the caller keeps as it applies and sends,
@@ -626,6 +701,7 @@ pub async fn midway_answering(
     let kernel = read(conn, replica).await;
     let mut wrong = bookkeeping(registry, &merge, &kernel, &seen);
     wrong.extend(tables(conn, replica, &kernel).await);
+    wrong.extend(gids_differ(conn, replica).await);
     let pinned = pinned(&kernel);
     wrong.extend(rows_differ(
         &expected,
@@ -638,10 +714,61 @@ pub async fn midway_answering(
     ));
     let (differ, answered) = origins_differ(conn, replica, &merge, &kernel).await;
     wrong.extend(differ);
+    wrong.extend(merged_differ(conn, replica, &merge, &expected).await);
     if !wrong.is_empty() {
         wrong.push(context(&merge, &kernel));
     }
     verdict(wrong, "the replica departs from the model").map(|()| (seen, answered))
+}
+
+/// Where [`Replica::merged`] of a live group, asked by each member, differs from the model's
+/// row, which shows a reference as the canonical gid of its group and as `Null` while that
+/// group has no row. A natural key's fields are left out: the row shows the key its entity
+/// derives from, `merged` the field's latest value.
+async fn merged_differ(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    merge: &Merge,
+    expected: &View,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (gid, entity) in &merge.entities {
+        let Some(row) = expected.row(&entity.collection, entity.canonical) else {
+            continue;
+        };
+        let merged = replica
+            .merged(conn, &entity.collection, *gid)
+            .await
+            .unwrap();
+        let keyed: Vec<&String> = match replica
+            .registry()
+            .collections()
+            .iter()
+            .find(|c| c.name == entity.collection)
+            .map(|c| &c.key)
+        {
+            Some(Key::Natural { fields }) => fields.iter().collect(),
+            _ => Vec::new(),
+        };
+        for (field, value) in row.iter().filter(|(f, _)| !keyed.contains(f)) {
+            let shown = match merged.get(field).unwrap_or(&Value::Null) {
+                Value::Ref(r) => match merge.entities.get(r) {
+                    Some(e) if expected.row(&e.collection, e.canonical).is_some() => {
+                        Value::Ref(e.canonical)
+                    }
+                    _ => Value::Null,
+                },
+                v => v.clone(),
+            };
+            if shown.total_cmp(value) != std::cmp::Ordering::Equal {
+                wrong.push(format!(
+                    "{} {gid:?} (group {:?}) {field}: merged shows {shown:?}, the model's row {value:?}",
+                    entity.collection, entity.canonical
+                ));
+            }
+        }
+    }
+    wrong
 }
 
 /// `view` without the values of `fields`, by collection, canonical gid and field.
@@ -655,6 +782,38 @@ pub fn without(view: &mut View, fields: &BTreeSet<(String, Gid, String)>) {
             row.remove(field);
         }
     }
+}
+
+/// Where [`Replica::gids_of`] of every row of a minted collection, last first, an id no row
+/// holds and one id again, differs from [`Replica::gid_of`] of each.
+async fn gids_differ(conn: &mut SqliteConnection, replica: &Replica) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for c in replica.registry().collections() {
+        let Key::Minted { column } = &c.key else {
+            continue;
+        };
+        let mut ids: Vec<i64> = sqlx::query_scalar(&format!(
+            "SELECT {} FROM {} ORDER BY 1 DESC",
+            quoted(column),
+            quoted(&c.table)
+        ))
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        ids.push(ids.first().map_or(1, |top| top.wrapping_add(1)));
+        ids.push(ids[0]);
+        let batch = replica.gids_of(conn, &c.name, &ids).await.unwrap();
+        for (id, gid) in ids.iter().zip(batch) {
+            let one = replica.gid_of(conn, &c.name, *id).await.unwrap();
+            if gid != one {
+                wrong.push(format!(
+                    "{} row {id}: gids_of answers {gid:?}, gid_of {one:?}",
+                    c.name
+                ));
+            }
+        }
+    }
+    wrong
 }
 
 /// The groups and what waits, to read a failure by.

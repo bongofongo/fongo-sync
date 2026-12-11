@@ -67,7 +67,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use common::{Counting, Rng, random_changes, random_schema};
 use fongo_sync_core::eval::Evaluator;
 use fongo_sync_core::model::{self, ALIAS, Collection, FieldKind, Identity, Row, Schema};
-use fongo_sync_core::plan::{Columns, Planned, RowAction, order};
+use fongo_sync_core::plan::{Columns, Planned, RowAction, clashes, order};
 use fongo_sync_core::source::{Body, Source, Store, admit};
 use fongo_sync_core::{Change, DELETED, Gid, Hlc, Strategy as Merge, Value, work};
 use proptest::prelude::*;
@@ -1593,4 +1593,284 @@ fn affected_and_targets_read_no_entries_of_a_derived_gid_kept_elsewhere() {
         }
         (schema, base, vec![change("k", e, "v", Value::Int(1), 3, 0)])
     });
+}
+
+/// `o` and `d` minted; `i` owned by `o`, identity keyed by its owner and a name; `j` identity
+/// keyed by a name alone.
+fn named_items() -> Schema {
+    Schema::new(vec![
+        Collection::minted("o").plain("p", Merge::Lww),
+        Collection::minted("d").plain("p", Merge::Lww),
+        Collection::minted("i")
+            .owner("up", "o")
+            .plain("name", Merge::Lww)
+            .identity_key(&["up", "name"]),
+        Collection::minted("j")
+            .plain("name", Merge::Lww)
+            .identity_key(&["name"]),
+    ])
+}
+
+/// The owner `wide(1)` and the item `wide(2)` it owns named 0, or the `j` named 0 at `wide(2)`.
+fn named_base(owned: bool) -> Vec<Change> {
+    if owned {
+        vec![
+            change("o", wide(1), "p", Value::Int(0), 1, 0),
+            change("i", wide(2), "up", Value::Ref(wide(1)), 1, 0),
+            change("i", wide(2), "name", Value::Int(0), 1, 0),
+        ]
+    } else {
+        vec![change("j", wide(2), "name", Value::Int(0), 1, 0)]
+    }
+}
+
+/// The work `clashes` does for the target of `wide(2)` in `collection`, once that target is
+/// decided, and the canonical gids it finds.
+fn clash_work(schema: &Schema, changes: &[Change], collection: &str) -> (usize, BTreeSet<Gid>) {
+    let ev = Evaluator::new(schema).unwrap();
+    let kept = store(schema, changes);
+    let counting = Counting::new(&kept);
+    let mut session = ev.session(&counting);
+    let t = session.target(collection, wide(2)).unwrap();
+    assert!(t.row.is_some(), "the item is live");
+    work::take();
+    let asked = counting.work.get();
+    let found = clashes(&mut session, &t).unwrap();
+    (counting.work.get() - asked + work::take(), found)
+}
+
+/// Checks that `clashes` of `wide(2)` finds nothing in `shape(n)` and that its work does not grow.
+fn clashes_flat(collection: &str, shape: impl Fn(u32) -> Vec<Change>) {
+    let works: Vec<usize> = [1, 100, 1_000, 5_000]
+        .into_iter()
+        .map(|n| {
+            let (work, found) = clash_work(&named_items(), &shape(n), collection);
+            assert!(found.is_empty(), "{found:?}");
+            work
+        })
+        .collect();
+    assert!(works.iter().all(|&w| w > 0 && w == works[0]), "{works:?}");
+}
+
+/// Checks that the work of `clashes` of `wide(2)` in `shape(n)` is within the bound for an extent
+/// of `n`, and that it finds `found(n)` groups.
+fn clashes_within(
+    collection: &str,
+    shape: impl Fn(u32) -> Vec<Change>,
+    found: impl Fn(u32) -> usize,
+) {
+    for n in [1, 100, 1_000, 5_000] {
+        let (work, clashing) = clash_work(&named_items(), &shape(n), collection);
+        assert_eq!(clashing.len(), found(n), "n {n}");
+        let extent = f64::from(n);
+        let bound = FIXED + SLOPE * extent * log2(extent);
+        if std::env::var_os("FONGO_WORK_RATIOS").is_some() {
+            eprintln!("clashes: n {n} work {work} bound {bound:.0}");
+        }
+        assert!(work as f64 <= bound, "n {n}: work {work}, bound {bound:.0}");
+    }
+}
+
+/// Siblings under the item's owner hold its owner but other names, so none can clash with it,
+/// and `clashes` reads none of them: `n` siblings, each named `1 + i`.
+#[test]
+fn clashes_read_nothing_of_siblings_whose_other_key_fields_differ() {
+    clashes_flat("i", |n| {
+        let mut base = named_base(true);
+        for k in 0..n {
+            let y = wide(100 + k);
+            base.push(change("i", y, "up", Value::Ref(wide(1)), 1, k));
+            base.push(change("i", y, "name", Value::Int(i64::from(k) + 1), 1, k));
+        }
+        base
+    });
+}
+
+/// Items named 0 under other owners hold the item's name but not its owner, and `clashes` reads
+/// none of them: `n` such items, each under an owner of its own.
+#[test]
+fn clashes_read_nothing_of_holders_of_a_name_under_other_owners() {
+    clashes_flat("i", |n| {
+        let mut base = named_base(true);
+        for k in 0..n {
+            let (y, up) = (wide(100 + k), wide(100_000 + k));
+            base.push(change("o", up, "p", Value::Int(0), 1, k));
+            base.push(change("i", y, "up", Value::Ref(up), 1, k));
+            base.push(change("i", y, "name", Value::Int(0), 1, k));
+        }
+        base
+    });
+}
+
+/// Deleted items show no row, so none can clash, and `clashes` reads none of them: `n` deleted
+/// items named 0.
+#[test]
+fn clashes_read_nothing_of_deleted_holders() {
+    clashes_flat("j", |n| {
+        let mut base = named_base(false);
+        for k in 0..n {
+            let y = wide(100 + k);
+            base.push(change("j", y, "name", Value::Int(0), 1, k));
+            base.push(change("j", y, DELETED, Value::Int(1), 2, k));
+        }
+        base
+    });
+}
+
+/// Gids kept in `d` that write a name in `j` show no row there, so none can clash, and `clashes`
+/// reads none of them: `n` such gids named 0.
+#[test]
+fn clashes_read_nothing_of_holders_kept_elsewhere() {
+    clashes_flat("j", |n| {
+        let mut base = named_base(false);
+        for k in 0..n {
+            let y = wide(100 + k);
+            base.push(change("d", y, "p", Value::Int(0), 0, k));
+            base.push(change("j", y, "name", Value::Int(0), 1, k));
+        }
+        base
+    });
+}
+
+/// A holder may name any member of the owner's group, but fewer gids hold the item's name, so
+/// nothing more of the group is read than the item's own row read: the owner merged with `n`
+/// others, none of them owning anything else.
+#[test]
+fn clashes_read_nothing_more_of_a_merged_owner_group_than_the_row_did() {
+    clashes_flat("i", |n| {
+        let mut base = named_base(true);
+        for k in 0..n {
+            let (z, prev) = (wide(100 + k), if k == 0 { wide(1) } else { wide(99 + k) });
+            base.push(change("o", z, "p", Value::Int(0), 1, k));
+            base.push(change("o", z, ALIAS, Value::Ref(prev), 1, k));
+        }
+        base
+    });
+}
+
+/// A source that also names `extra` among the holders of any field, as `Source::holders`
+/// allows, counting its answers.
+struct Loose<'a> {
+    inner: Counting<'a>,
+    extra: Vec<Gid>,
+}
+
+impl Source for Loose<'_> {
+    fn claims(&self, gid: Gid) -> Vec<fongo_sync_core::source::Claim> {
+        self.inner.claims(gid)
+    }
+
+    fn entries(&self, collection: &str, gid: Gid) -> Vec<fongo_sync_core::source::Entry> {
+        self.inner.entries(collection, gid)
+    }
+
+    fn aliases(&self, gid: Gid) -> Vec<fongo_sync_core::source::Alias> {
+        self.inner.aliases(gid)
+    }
+
+    fn holding(&self, collection: &str, fields: &[(&str, &Value)]) -> Vec<Gid> {
+        self.inner.holding(collection, fields)
+    }
+
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>) {
+        let (i, mut gids) = self.inner.holders(schema, collection, fields);
+        gids.extend(&self.extra);
+        (i, gids)
+    }
+
+    fn gids(&self) -> Vec<Gid> {
+        self.inner.gids()
+    }
+}
+
+/// A source may name gids that do not qualify, and `clashes` decides the group of none of them:
+/// one live in `j` holding another name, merged with `n` others; one kept in `d` with `n`
+/// entries there; and one deleted in `j` holding the item's name, merged with `n` live gids
+/// holding another.
+#[test]
+fn clashes_decide_no_group_of_a_gid_named_though_it_does_not_qualify() {
+    let schema = named_items();
+    let (other, elsewhere, deleted) = (wide(3), wide(4), wide(5));
+    let works: Vec<usize> = [1, 100, 1_000, 5_000]
+        .into_iter()
+        .map(|n| {
+            let mut base = named_base(false);
+            base.push(change("j", other, "name", Value::Int(1), 1, 0));
+            base.push(change("d", elsewhere, "p", Value::Int(0), 0, 0));
+            base.push(change("j", elsewhere, "name", Value::Int(0), 1, 0));
+            base.push(change("j", deleted, "name", Value::Int(0), 1, 0));
+            base.push(change("j", deleted, DELETED, Value::Int(1), 2, 0));
+            for k in 0..n {
+                let (y, z) = (wide(100 + k), wide(100_000 + k));
+                base.push(change("j", y, "name", Value::Int(1), 1, k));
+                base.push(change("j", y, ALIAS, Value::Ref(other), 1, k));
+                base.push(change(
+                    "d",
+                    elsewhere,
+                    &format!("f{k}"),
+                    Value::Int(0),
+                    1,
+                    k,
+                ));
+                base.push(change("j", z, "name", Value::Int(2), 3, k));
+                base.push(change("j", z, ALIAS, Value::Ref(deleted), 1, k));
+            }
+            let ev = Evaluator::new(&schema).unwrap();
+            let kept = store(&schema, &base);
+            let loose = Loose {
+                inner: Counting::new(&kept),
+                extra: vec![other, elsewhere, deleted],
+            };
+            let mut session = ev.session(&loose);
+            let t = session.target("j", wide(2)).unwrap();
+            work::take();
+            let asked = loose.inner.work.get();
+            let found = clashes(&mut session, &t).unwrap();
+            assert!(found.is_empty(), "{found:?}");
+            loose.inner.work.get() - asked + work::take()
+        })
+        .collect();
+    assert!(works.iter().all(|&w| w > 0 && w == works[0]), "{works:?}");
+}
+
+/// Live items holding the item's key do clash, and each is decided: `n` items named 0.
+#[test]
+fn clashes_decide_every_live_group_sharing_the_key_within_n_log_n_of_them() {
+    clashes_within(
+        "j",
+        |n| {
+            let mut base = named_base(false);
+            for k in 0..n {
+                base.push(change("j", wide(100 + k), "name", Value::Int(0), 1, k));
+            }
+            base
+        },
+        |n| n as usize,
+    );
+}
+
+/// A gid that passes the cheap checks is asked where it is kept once, by the check, and not
+/// again when its group is decided: `n` items named 0, every one a candidate.
+#[test]
+fn clashes_ask_each_candidate_for_its_claims_once() {
+    for n in [100, 1_000] {
+        let mut base = named_base(false);
+        for k in 0..n {
+            base.push(change("j", wide(100 + k), "name", Value::Int(0), 1, k));
+        }
+        let schema = named_items();
+        let ev = Evaluator::new(&schema).unwrap();
+        let kept = store(&schema, &base);
+        let counting = Counting::new(&kept);
+        let mut session = ev.session(&counting);
+        let t = session.target("j", wide(2)).unwrap();
+        counting.claims.set(0);
+        assert_eq!(clashes(&mut session, &t).unwrap().len(), n as usize);
+        assert_eq!(counting.claims.get(), n as usize);
+    }
 }

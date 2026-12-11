@@ -7,6 +7,7 @@
 //! whether it is reached depends only on the facts in the source: never on the order of
 //! evaluation or on what an earlier question in the same session happened to compute.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -143,6 +144,7 @@ impl<'s> Evaluator<'s> {
             member_live: BTreeMap::new(),
             group_live: BTreeMap::new(),
             targets: BTreeMap::new(),
+            homes: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -208,6 +210,7 @@ pub struct Session<'a, S> {
     member_live: BTreeMap<Gid, Answer<bool>>,
     group_live: BTreeMap<Gid, Answer<bool>>,
     targets: BTreeMap<Gid, Answer<Rc<Target>>>,
+    homes: RefCell<BTreeMap<Gid, Option<usize>>>,
 }
 
 impl<'a, S: Source> Session<'a, S> {
@@ -463,10 +466,14 @@ impl<'a, S: Source> Session<'a, S> {
         answer
     }
 
-    /// The collection `gid` is kept in, from its claims alone.
-    fn kept_in(&self, gid: Gid) -> Option<usize> {
+    /// The collection `gid` is kept in, from its claims alone, asked once.
+    pub(crate) fn kept_in(&self, gid: Gid) -> Option<usize> {
+        if let Some(home) = self.homes.borrow().get(&gid) {
+            return *home;
+        }
         let schema = self.schema;
-        self.source
+        let home = self
+            .source
             .claims(gid)
             .into_iter()
             .filter_map(|c| {
@@ -477,7 +484,9 @@ impl<'a, S: Source> Session<'a, S> {
                 Some((c.first, c.collection, i))
             })
             .min()
-            .map(|(_, _, i)| i)
+            .map(|(_, _, i)| i);
+        self.homes.borrow_mut().insert(gid, home);
+        home
     }
 
     fn fetch(&self, gid: Gid) -> Answer<Info> {
@@ -578,6 +587,36 @@ impl<'a, S: Source> Session<'a, S> {
                 .registers
                 .get(field)
                 .is_some_and(|(v, _)| v.total_cmp(value) == std::cmp::Ordering::Equal))
+    }
+
+    /// The value `gid` keeps in `field`, in its row or as its key, if it is kept in
+    /// `collection`.
+    pub(crate) fn kept_value(
+        &mut self,
+        gid: Gid,
+        collection: &str,
+        field: &str,
+    ) -> Answer<Option<Value>> {
+        let schema = self.schema;
+        let info = self.info(gid)?;
+        if info
+            .home
+            .is_none_or(|h| schema.collections[h].name != collection)
+        {
+            return Ok(None);
+        }
+        Ok(info.registers.get(field).map(|(v, _)| v.clone()))
+    }
+
+    /// Every gid of the group `gid` belongs to in `collection`, ascending; none if it does not
+    /// belong to it.
+    pub(crate) fn members(&mut self, collection: &str, gid: Gid) -> Answer<Vec<Gid>> {
+        let schema = self.schema;
+        let home = self.info(gid)?.home;
+        if home.is_none_or(|h| schema.collections[h].name != collection) {
+            return Ok(Vec::new());
+        }
+        Ok(self.group(gid)?.members.clone())
     }
 
     fn group(&mut self, gid: Gid) -> Answer<Rc<Group>> {
