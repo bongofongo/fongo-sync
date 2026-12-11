@@ -350,22 +350,23 @@ it: another field of its collection, merged by greatest value, holding milliseco
 epoch. Each write to the field, and each value of it an install adopts, takes the stamp its row
 holds as its clock's wall time, with the counter and node of the reading it would otherwise have
 taken; it then merges by clock as any field does, so the latest stamp wins, then the greater
-counter, node and value. A stamp more than a day past the reading of the collecting replica's clock
-for the write, or for a row an install adopts the reading its clock gives then, counts as a day past
-that reading, both where it dates the write and in the stamp field, which is sent with that value
-and written back to the row with it: a stamp written wrong, as one in microseconds, holds the field
-for a day at most. That bounds the stamps an application writes against the clock of the replica
-that collects them, not how far a device's clock may run ahead: a device whose clock is ahead bounds
-them against its own reading, and its writes are dated as its clock reads. A stamp that is NULL, not
-an integer or negative dates the write as an adopted row is, before every stamped write, and is
-collected as NULL, so it holds no greater value in the stamp field either. On such a field a later
-write on one device no longer comes after an earlier one: a write stamped before the value its
-replica holds loses at once, and the kernel writes the winner back into the row, though the write is
-sent; two writes one device stamps alike, as when the application changes the field and leaves its
-stamp, can share a clock, and the greater value wins. So a row deleted and made again at its key
-with a stamp before the one its value held, or with none, shows that value again as soon as it is
-collected: the deletion ended the row, not the value, and a value the application means to replace
-it with takes a later stamp.
+counter, node and value. A stamp more than a day past the wall time of the device that collects the
+write, or that adopts the row at an install, counts as a day past that time, both where it dates the
+write and in the stamp field, which is sent with that value and written back to the row with it: a
+stamp written wrong, as one in microseconds, holds the field for a day at most. The bound is the
+device's wall time, not its clock's reading, which a change dated ahead moves on, so a kept stamp
+that another replica takes for a reading never carries the bound further. It bounds the stamps an
+application writes against the time on the device that collects them, not how far a device's clock
+may run ahead: a device whose clock is ahead bounds them against its own time, and its writes are
+dated as its clock reads. A stamp that is NULL, not an integer or negative dates the write as an
+adopted row is, before every stamped write, and is collected as NULL, so it holds no greater value
+in the stamp field either. On such a field a later write on one device no longer comes after an
+earlier one: a write stamped before the value its replica holds loses at once, and the kernel writes
+the winner back into the row, though the write is sent; two writes one device stamps alike, as when
+the application changes the field and leaves its stamp, can share a clock, and the greater value
+wins. So a row deleted and made again at its key with a stamp before the one its value held, or with
+none, shows that value again as soon as it is collected: the deletion ended the row, not the value,
+and a value the application means to replace it with takes a later stamp.
 
 A stamp is not a reading of any replica's clock: collecting or applying one moves no clock, and
 neither is taken as a sign that two databases write as one node. A replica whose registry declares

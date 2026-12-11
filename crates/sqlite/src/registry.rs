@@ -169,16 +169,18 @@ impl Collection {
     /// by clock as any field does: the latest stamp wins, then the greater counter, then the
     /// greater node, then the greater value.
     ///
-    /// A stamp more than a day past the clock's reading for the write, or for a row adopted the
-    /// reading the clock gives as it adopts it, is taken as a day past that reading: the write is
-    /// dated so, and a write to `stamp` is collected, sent and written back to the row with that
-    /// value. So a stamp written wrong, as one in microseconds, holds the field for a day at most;
-    /// a day leaves room for devices whose clocks disagree by hours and for stamps written in local
-    /// time. That bounds the stamps the application writes against the clock of the replica that
-    /// collects them, not the clock itself: a device whose clock runs ahead bounds them against its
-    /// own reading. A stamp that is NULL, not an integer, or negative is none: the write is dated
-    /// as adopted rows are, before every stamped write, and a write to `stamp` is collected as
-    /// NULL, so the row shows the greatest stamp the replica holds.
+    /// A stamp more than a day past the device's wall time as the write is collected, or as the row
+    /// is adopted, is taken as a day past that time: the write is dated so, and a write to `stamp`
+    /// is collected, sent and written back to the row with that value. So a stamp written wrong, as
+    /// one in microseconds, holds the field for a day at most; a day leaves room for devices whose
+    /// clocks disagree by hours and for stamps written in local time. The bound is the wall time
+    /// and not the clock's reading, which a change dated ahead moves on, so a kept stamp another
+    /// replica takes for a reading never carries it further. It bounds the stamps the application
+    /// writes against the time on the device that collects them, not the clock itself: a device
+    /// whose clock runs ahead bounds them against its own time. A stamp that is NULL, not an
+    /// integer, or negative is none: the write is dated as adopted rows are, before every stamped
+    /// write, and a write to `stamp` is collected as NULL, so the row shows the greatest stamp the
+    /// replica holds.
     ///
     /// So on such a field a later write on one device no longer comes after an earlier one: a write
     /// stamped earlier than the value the replica holds loses to it at once, and the kernel writes

@@ -442,21 +442,21 @@ fn now_ms(db: &Db) -> Result<u64> {
         .unwrap_or(0))
 }
 
-/// How far past the collecting replica's reading a stamp the application writes is kept: a day,
+/// How far past the collecting device's wall time a stamp the application writes is kept: a day,
 /// which leaves room for devices whose clocks disagree by hours, and for a stamp written in local
 /// time, while a stamp written wrong wins for no more than a day of real time.
 pub(crate) const STAMP_AHEAD_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The stamp a stamp field holding `value` keeps, written at a reading of `reading`: an integer
-/// from 0 to [`STAMP_AHEAD_MS`] past the reading as it is, one further ahead as that bound; NULL,
-/// a negative or other number, text or a blob keeps none.
-pub(crate) fn kept_stamp(value: Option<&Value>, reading: u64) -> Option<u64> {
+/// The stamp a stamp field holding `value` keeps, collected at wall time `wall`: an integer from 0
+/// to [`STAMP_AHEAD_MS`] past `wall` as it is, one further ahead as that bound; NULL, a negative
+/// or other number, text or a blob keeps none.
+pub(crate) fn kept_stamp(value: Option<&Value>, wall: u64) -> Option<u64> {
     let Some(&Value::Int(ms)) = value else {
         return None;
     };
     let ms = u64::try_from(ms)
         .ok()?
-        .min(reading.saturating_add(STAMP_AHEAD_MS));
+        .min(wall.saturating_add(STAMP_AHEAD_MS));
     let clock = Hlc {
         wall_ms: ms,
         ..Hlc::zero(Gid([0; 16]))
@@ -1273,8 +1273,10 @@ impl Replica {
     /// stamp the row holds, keeping the counter and node of its clock; one with no stamp kept as
     /// adopted rows are, at its own clock where that is an adoption clock already. A change to a
     /// stamp itself takes the stamp kept of it, so that what the stamp holds and what it dates
-    /// agree on every replica. A stamp is kept against the reading of the change's clock, or for an
-    /// adopted row the reading this replica's clock gives now; see [`kept_stamp`].
+    /// agree on every replica. A stamp is kept against the device's wall time for the operation,
+    /// not the clock's reading, which a change dated ahead moves on: a replica that takes a kept
+    /// stamp for a reading would otherwise carry the bound a day further with each write it
+    /// relays. Only where the wall time reads 0 is the reading taken; see [`kept_stamp`].
     pub(crate) fn date_by_stamps(
         &self,
         cx: &mut Ctx,
@@ -1285,18 +1287,19 @@ impl Replica {
         if c.fields.iter().all(|f| f.stamp.is_none()) {
             return Ok(());
         }
-        let now = cx.clock.last().wall_ms.max(cx.wall);
+        let last = cx.clock.last().wall_ms;
         let mut adopted = None;
         for change in changes.iter_mut() {
-            let reading = match change.clock.wall_ms {
-                0 => now,
-                wall => wall,
+            let wall = match (cx.wall, change.clock.wall_ms) {
+                (0, 0) => last,
+                (0, reading) => reading,
+                (wall, _) => wall,
             };
             if c.fields
                 .iter()
                 .any(|f| f.stamp.as_deref() == Some(change.field.as_str()))
             {
-                change.value = kept_stamp(Some(&change.value), reading)
+                change.value = kept_stamp(Some(&change.value), wall)
                     .and_then(|ms| i64::try_from(ms).ok())
                     .map_or(Value::Null, Value::Int);
             }
@@ -1308,7 +1311,7 @@ impl Replica {
             else {
                 continue;
             };
-            change.clock = match kept_stamp(row.get(stamp), reading) {
+            change.clock = match kept_stamp(row.get(stamp), wall) {
                 Some(wall_ms) => Hlc {
                     wall_ms,
                     ..change.clock

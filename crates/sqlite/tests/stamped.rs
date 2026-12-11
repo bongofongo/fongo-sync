@@ -7,6 +7,7 @@ mod support;
 use fongo_sync_sqlite::core::{Change, Strategy as Merge, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use support::peer::{Peer, later, same_everywhere, settle};
+use support::world::World;
 
 const SCHEMA: &[&str] = &["CREATE TABLE choices (
         provider TEXT NOT NULL PRIMARY KEY,
@@ -196,11 +197,11 @@ async fn a_write_with_no_stamp_loses_to_every_stamped_write_and_keeps_no_stamp()
     assert_eq!(same_everywhere(&mut peers, ROWS).await, rows);
 }
 
-/// A stamp more than a day past the reading of the collecting replica's clock is kept as a day
+/// A stamp more than a day past the wall time of the device that collects it is kept as a day
 /// past it, both where it dates the write and in the stamp itself, so it does not hold the field
 /// for longer than a day: a write collected later with a stamp as far ahead wins over it.
 #[tokio::test]
-async fn a_stamp_far_ahead_is_kept_a_day_past_the_reading_that_collects_it() {
+async fn a_stamp_far_ahead_is_kept_a_day_past_the_time_it_is_collected() {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     let now = || {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -251,10 +252,10 @@ async fn a_stamp_far_ahead_is_kept_a_day_past_the_reading_that_collects_it() {
     }
 }
 
-/// A row an install adopts keeps its stamp against the reading of the clock at the install: one
+/// A row an install adopts keeps its stamp against the wall time of the install: one
 /// within a day of it as it is, one further ahead as a day past it.
 #[tokio::test]
-async fn a_stamp_found_at_install_is_kept_against_the_reading_there() {
+async fn a_stamp_found_at_install_is_kept_against_the_time_of_the_install() {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     let now = || {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -384,7 +385,7 @@ async fn a_stamp_far_ahead_moves_no_clock() {
         let applied = peer.pull(&hub).await;
         assert!(applied.shared.is_empty(), "{applied:?}");
     }
-    // Kept a day past the reading that collected it, the stamp is still past any reading since.
+    // Kept a day past the time it was collected, the stamp is still past any reading since.
     let stamp = to("enabled", &hub)[0].clock.wall_ms;
     for peer in &mut peers {
         peer.run("UPDATE choices SET note = hex(randomblob(4))")
@@ -601,4 +602,51 @@ async fn rows_found_before_the_registry_changed_are_dated_by_their_stamps() {
         same_everywhere(&mut peers, ROWS).await,
         ["crossref 1 5000", "pubmed 1 5000", "zotero 1 5000"]
     );
+}
+
+/// A stamp far ahead is kept a day past the wall time of the device that collects it, not past its
+/// clock's reading: a replica that declares the field without stamping it takes each kept stamp
+/// for a reading and dates its own next write by it, and the collecting replica observes that
+/// write, but the stamps it keeps after it are no further ahead.
+#[tokio::test]
+async fn far_stamps_relayed_by_a_replica_that_does_not_stamp_them_stay_a_day_ahead() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    for relay in [unstamped(), registry()] {
+        let world = World::new(7);
+        let mut peers = [
+            Peer::in_world(&world, 0, SCHEMA, registry()).await,
+            Peer::in_world(&world, 1, SCHEMA, relay).await,
+        ];
+        let mut hub = Vec::new();
+        for round in 0..6 {
+            world.later(1000);
+            peers[0]
+                .run(&format!(
+                    "INSERT INTO choices (provider, enabled, at)
+                     VALUES ('crossref', {round}, 4000000000000)
+                     ON CONFLICT (provider)
+                     DO UPDATE SET enabled = excluded.enabled, at = excluded.at"
+                ))
+                .await;
+            let wall = peers[0]
+                .int("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)")
+                .await;
+            let wall = u64::try_from(wall).unwrap();
+            let sent = peers[0].push(&mut hub).await;
+            let enabled = to("enabled", &sent);
+            assert_eq!(enabled.len(), 1, "{sent:?}");
+            let ahead = enabled[0].clock.wall_ms - wall;
+            assert!(
+                (DAY..DAY + 1000).contains(&ahead),
+                "round {round}: {ahead} ms ahead"
+            );
+            peers[1].pull(&hub).await;
+            world.later(1000);
+            peers[1]
+                .run(&format!("UPDATE choices SET note = 'r{round}'"))
+                .await;
+            peers[1].push(&mut hub).await;
+            peers[0].pull(&hub).await;
+        }
+    }
 }

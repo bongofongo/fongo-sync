@@ -18,7 +18,7 @@
 //!
 //! The upgrade also dates writes to a setting's value by a stamp the application writes beside it,
 //! a field both registries merge by greatest value: some stamps lie before every clock's reading
-//! and some years after, kept a day past the reading that collects them, and some are NULL or not
+//! and some years after, kept a day past the time they are collected, and some are NULL or not
 //! integers, so a write can lose at once to one made before it.
 
 mod support;

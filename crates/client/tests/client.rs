@@ -1009,7 +1009,7 @@ async fn a_sync_reports_a_change_stamped_ahead_of_this_clock() {
 }
 
 /// A write the application stamped far ahead of the clock, to a field dated by its stamp, is dated
-/// a day past the reading of the clock that collected it, and reported as a change stamped ahead
+/// a day past the time the device that collected it read, and reported as a change stamped ahead
 /// is, with the device that sent it; applying it leaves this device's clock where it was, so its
 /// own next edit is dated by its clock.
 #[tokio::test]
