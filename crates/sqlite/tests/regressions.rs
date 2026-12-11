@@ -1040,6 +1040,64 @@ async fn a_title_moves_to_a_twin_arriving_after_its_books_died_only_if_made_one_
     }
 }
 
+/// A replica retitles its book while it knows of no twin, and is never heard from again. Two
+/// replicas take the book and a twin made elsewhere and make them one; a replica that took the
+/// book's shelf alone deletes it, so the book dies with its owner, and then takes both books.
+/// The title reaches only the dead book: after its death (`apart`), or with it where the death is
+/// news. It is the latest write to the group, which shows it only if a write reaching a member
+/// already dead moves on.
+#[tokio::test]
+#[ignore = "reproduction: a write reaching a member already dead stays there; not built"]
+async fn a_title_reaching_its_book_once_dead_is_shown_by_the_twin() {
+    for apart in [true, false] {
+        let mut hub = Vec::new();
+        let mut peers = make(4, SHELVED, shelved).await;
+        peers[0]
+            .run("INSERT INTO shelves (name) VALUES ('mine')")
+            .await;
+        peers[0].push(&mut hub).await;
+        peers[3].pull(&hub).await;
+        later();
+        peers[0]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+            .await;
+        peers[0].push(&mut hub).await;
+        later();
+        peers[1]
+            .run("INSERT INTO shelves (name) VALUES ('theirs')")
+            .await;
+        peers[1]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+            .await;
+        peers[1].push(&mut hub).await;
+        for peer in &mut peers[1..3] {
+            peer.pull(&hub).await;
+            peer.push(&mut hub).await;
+        }
+        later();
+        peers[3]
+            .run("DELETE FROM shelves WHERE name = 'mine'")
+            .await;
+        peers[3].push(&mut hub).await;
+        peers[3].pull(&hub).await;
+        if apart {
+            peers[1].pull(&hub).await;
+            peers[2].pull(&hub).await;
+        }
+        later();
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        let mut left: Vec<Peer> = peers.drain(1..).collect();
+        settle(&mut left, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut left, "SELECT title FROM books").await,
+            ["three"],
+            "the title arriving {}",
+            if apart { "after the death" } else { "with it" }
+        );
+    }
+}
+
 /// `bundle` with every gid it names replaced by one below every gid made at random, keeping the
 /// order of the gids it names.
 fn below_all(bundle: &[Change]) -> Vec<Change> {
