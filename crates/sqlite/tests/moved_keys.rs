@@ -9,7 +9,7 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use fongo_sync_sqlite::core::Change;
+use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collection, Registry, Resume};
 use support::Counted;
 use support::peer::{Peer, same_everywhere, settle};
@@ -447,4 +447,32 @@ async fn rows_moved_while_capture_is_off_converge() {
 #[tokio::test]
 async fn rows_moved_agree_with_the_model_after_every_step() {
     sweep(0, false, true, 40_001).await;
+}
+
+/// A row written where it stands, never moved, keeps its record under every schema: an edit
+/// sends only the field it changed, and a write that changes nothing sends nothing, rather than
+/// the row taken for one removed and made again.
+#[tokio::test]
+async fn a_row_written_where_it_stands_sends_only_what_changed() {
+    for schema in SCHEMAS {
+        let mut p = Peer::new(&[schema], reg()).await;
+        let mut hub = Vec::new();
+        p.run("INSERT INTO t (k, n, note) VALUES (1, 1, 'first'), (2, 1, 'second')")
+            .await;
+        p.push(&mut hub).await;
+        let gid = p
+            .lines("SELECT hex(gid) FROM fongo_ids WHERE key = '[1]'")
+            .await;
+        p.run("UPDATE t SET n = 2 WHERE k = 1").await;
+        p.run("UPDATE t SET note = note WHERE k = 2").await;
+        let sent = p.push(&mut hub).await;
+        let sent: Vec<(&str, &Value)> = sent.iter().map(|c| (c.field.as_str(), &c.value)).collect();
+        assert_eq!(sent, [("n", &Value::Int(2))], "{schema}");
+        assert_eq!(
+            p.lines("SELECT hex(gid) FROM fongo_ids WHERE key = '[1]'")
+                .await,
+            gid,
+            "{schema}"
+        );
+    }
 }

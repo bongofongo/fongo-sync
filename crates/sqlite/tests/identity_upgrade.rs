@@ -11,7 +11,7 @@
 mod support;
 
 use fongo_sync_sqlite::core::Change;
-use fongo_sync_sqlite::{Collection, Registry};
+use fongo_sync_sqlite::{Collection, Made, Registry};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use support::peer::{Peer, same_everywhere, settle};
@@ -367,4 +367,95 @@ async fn an_identity_declared_over_hundreds_of_rows_recording_no_shape_joins_the
 #[tokio::test]
 async fn an_identity_declared_over_hundreds_of_rows_recording_no_shape_joins_them_in_large_steps() {
     upgraded_over(150, 64, true).await;
+}
+
+/// A series the upgrade joins to another, whose row a table outside the registry holds so that
+/// it cannot be removed, stands on with its own id in its mapping. Asked with others, in any
+/// order, its id names the group, as asked alone: the checks here name references through
+/// `gids_of`.
+#[tokio::test]
+async fn a_series_left_standing_by_the_upgrade_names_its_group_among_others() {
+    let shelved: Vec<&str> = SCHEMA
+        .iter()
+        .copied()
+        .chain(["CREATE TABLE shelf (series_id INTEGER NOT NULL REFERENCES series(id))"])
+        .collect();
+    let mut peer = Peer::new(&shelved, registry(false)).await;
+    peer.run(
+        "INSERT INTO series (code, name) VALUES ('c1', 'one'), ('c1', 'two'), ('c2', 'alone')",
+    )
+    .await;
+    peer.push(&mut Vec::new()).await;
+    peer.run("INSERT INTO shelf VALUES (1), (2)").await;
+    peer.upgrade(registry(true)).await;
+    let mut alone = Vec::new();
+    for id in 1..=3 {
+        alone.push(Some(peer.gid("series", id).await));
+    }
+    assert_eq!(alone[0], alone[1]);
+    assert_ne!(alone[0], alone[2]);
+    let mapped = peer
+        .int("SELECT count(DISTINCT gid) FROM fongo_ids WHERE collection = 'series'")
+        .await;
+    assert_eq!(mapped, 3, "each row still holds an id of its own");
+    for order in [
+        [1, 2, 3],
+        [1, 3, 2],
+        [2, 1, 3],
+        [2, 3, 1],
+        [3, 1, 2],
+        [3, 2, 1],
+    ] {
+        let together = peer
+            .replica
+            .gids_of(&mut peer.conn, "series", &order)
+            .await
+            .unwrap();
+        let one_by_one: Vec<_> = order.iter().map(|&id| alone[id as usize - 1]).collect();
+        assert_eq!(together, one_by_one, "{order:?}");
+    }
+}
+
+async fn made(peer: &mut Peer, gid: fongo_sync_sqlite::core::Gid) -> Option<Made> {
+    peer.replica
+        .made(&mut peer.conn, "series", gid)
+        .await
+        .unwrap()
+}
+
+/// A series found when its collection was first installed was made by no replica. Once the
+/// upgrade joins a series made since on another replica to it, the group's earliest making is
+/// that adoption, so every replica says no replica made either.
+#[tokio::test]
+async fn a_series_the_upgrade_joins_to_one_found_at_install_was_made_by_no_replica() {
+    let mut first = Peer::bare(SCHEMA, registry(false)).await;
+    first
+        .run("INSERT INTO series (code, name) VALUES ('c1', 'found')")
+        .await;
+    first.install().await;
+    let mut peers = vec![first, Peer::new(SCHEMA, registry(false)).await];
+    peers[1]
+        .run("INSERT INTO series (code, name) VALUES ('c1', 'made')")
+        .await;
+    let mut hub = Vec::new();
+    settle(&mut peers, &mut hub).await;
+    let found = peers[0].gid("series", 1).await;
+    let id = peers[1]
+        .int("SELECT id FROM series WHERE name = 'made'")
+        .await;
+    let since = peers[1].gid("series", id).await;
+    for peer in peers.iter_mut() {
+        assert_eq!(made(peer, found).await, Some(Made::Adopted));
+    }
+    assert_eq!(made(&mut peers[0], since).await, Some(Made::Elsewhere));
+    assert_eq!(made(&mut peers[1], since).await, Some(Made::Here));
+    for peer in peers.iter_mut() {
+        peer.upgrade(registry(true)).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    for peer in peers.iter_mut() {
+        for gid in [found, since] {
+            assert_eq!(made(peer, gid).await, Some(Made::Adopted));
+        }
+    }
 }
