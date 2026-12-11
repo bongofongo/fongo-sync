@@ -18,8 +18,8 @@
 //!
 //! The upgrade also dates writes to a setting's value by a stamp the application writes beside it,
 //! a field both registries merge by greatest value: some stamps lie before every clock's reading
-//! and some after, and some are NULL or not integers, so a write can lose at once to one made
-//! before it.
+//! and some years after, kept a day past the reading that collects them, and some are NULL or not
+//! integers, so a write can lose at once to one made before it.
 
 mod support;
 
@@ -158,9 +158,9 @@ fn registry(upgraded: bool) -> Registry {
     Registry::new(collections).unwrap()
 }
 
-/// The stamp a setting's value `v` is written with at key `k`: before every clock's reading, after
-/// them, or NULL or not an integer, each value of a key with a stamp of its own, so one replica
-/// never writes two values of a key at one clock.
+/// The stamp a setting's value `v` is written with at key `k`: before every clock's reading, years
+/// after them, or NULL or not an integer, each value of a key with a stamp of its own, so one
+/// replica never writes two values of a key at one clock.
 fn stamp_sql(k: u8, v: u8) -> &'static str {
     match (k, v) {
         (0, 0) => "NULL",

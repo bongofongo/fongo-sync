@@ -1104,6 +1104,18 @@ impl Writes {
             // into another's row, was never seen with that entity; `gids` names only the
             // entities of earlier rows at its key. Its write is carried by that entity.
             let unseen = self.made.contains(&at) && !self.after.contains_key(&at);
+            // A stamp is sent as the kernel keeps it: none for a value that is not a stamp, and
+            // one too far ahead brought back to its bound.
+            let stamp = collection
+                .fields
+                .iter()
+                .any(|f| f.stamp.as_deref() == Some(field.as_str()));
+            let kept = |sent: &Value| match (sent, &value) {
+                (Value::Null, Value::Int(ms)) => *ms < 0,
+                (Value::Null, written) => *written != Value::Null,
+                (Value::Int(kept), Value::Int(ms)) => 0 <= *kept && kept < ms,
+                _ => false,
+            };
             let carried = sent.iter().find(|ch| {
                 ch.collection == c
                     && ch.field == field
@@ -1113,7 +1125,9 @@ impl Writes {
                         (Value::Ref(a), Value::Int(_), Some(Kind::Ref { collection: t, .. })) => {
                             names.is_empty() || names.contains(&canonical(t, *a))
                         }
-                        (a, b, _) => a.total_cmp(b) == std::cmp::Ordering::Equal,
+                        (a, b, _) => {
+                            a.total_cmp(b) == std::cmp::Ordering::Equal || stamp && kept(a)
+                        }
                     }
             });
             match carried {

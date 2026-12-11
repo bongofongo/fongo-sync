@@ -442,6 +442,28 @@ fn now_ms(db: &Db) -> Result<u64> {
         .unwrap_or(0))
 }
 
+/// How far past the collecting replica's reading a stamp the application writes is kept: a day,
+/// which leaves room for devices whose clocks disagree by hours, and for a stamp written in local
+/// time, while a stamp written wrong wins for no more than a day of real time.
+pub(crate) const STAMP_AHEAD_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The stamp a stamp field holding `value` keeps, written at a reading of `reading`: an integer
+/// from 0 to [`STAMP_AHEAD_MS`] past the reading as it is, one further ahead as that bound; NULL,
+/// a negative or other number, text or a blob keeps none.
+pub(crate) fn kept_stamp(value: Option<&Value>, reading: u64) -> Option<u64> {
+    let Some(&Value::Int(ms)) = value else {
+        return None;
+    };
+    let ms = u64::try_from(ms)
+        .ok()?
+        .min(reading.saturating_add(STAMP_AHEAD_MS));
+    let clock = Hlc {
+        wall_ms: ms,
+        ..Hlc::zero(Gid([0; 16]))
+    };
+    clock.encodable().then_some(ms)
+}
+
 /// Drops the marks of `collection` that a trigger left, which may stand for writes to another
 /// table; those of found rows waiting to be adopted, numbered 0, are the kernel's own and stay.
 fn set_aside(db: &Db, collection: &str) -> Result<()> {
@@ -1248,8 +1270,11 @@ impl Replica {
     }
 
     /// Dates each of `changes`, recorded from `row` of collection `c`, to a field `c` stamps by the
-    /// stamp the row holds, keeping the counter and node of its clock; one with no stamp in range
-    /// as adopted rows are, at its own clock where that is an adoption clock already.
+    /// stamp the row holds, keeping the counter and node of its clock; one with no stamp kept as
+    /// adopted rows are, at its own clock where that is an adoption clock already. A change to a
+    /// stamp itself takes the stamp kept of it, so that what the stamp holds and what it dates
+    /// agree on every replica. A stamp is kept against the reading of the change's clock, or for an
+    /// adopted row the reading this replica's clock gives now; see [`kept_stamp`].
     pub(crate) fn date_by_stamps(
         &self,
         cx: &mut Ctx,
@@ -1257,8 +1282,24 @@ impl Replica {
         row: &Row,
         changes: &mut [Change],
     ) -> Result<()> {
+        if c.fields.iter().all(|f| f.stamp.is_none()) {
+            return Ok(());
+        }
+        let now = cx.clock.last().wall_ms.max(cx.wall);
         let mut adopted = None;
         for change in changes.iter_mut() {
+            let reading = match change.clock.wall_ms {
+                0 => now,
+                wall => wall,
+            };
+            if c.fields
+                .iter()
+                .any(|f| f.stamp.as_deref() == Some(change.field.as_str()))
+            {
+                change.value = kept_stamp(Some(&change.value), reading)
+                    .and_then(|ms| i64::try_from(ms).ok())
+                    .map_or(Value::Null, Value::Int);
+            }
             let Some(stamp) = c
                 .fields
                 .iter()
@@ -1267,15 +1308,11 @@ impl Replica {
             else {
                 continue;
             };
-            let dated = match row.get(stamp) {
-                Some(Value::Int(ms)) => u64::try_from(*ms).ok().map(|wall_ms| Hlc {
+            change.clock = match kept_stamp(row.get(stamp), reading) {
+                Some(wall_ms) => Hlc {
                     wall_ms,
                     ..change.clock
-                }),
-                _ => None,
-            };
-            change.clock = match dated.filter(Hlc::encodable) {
-                Some(clock) => clock,
+                },
                 None if change.clock.wall_ms == 0 => change.clock,
                 None => match adopted {
                     Some(clock) => clock,

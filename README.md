@@ -350,22 +350,37 @@ it: another field of its collection, merged by greatest value, holding milliseco
 epoch. Each write to the field, and each value of it an install adopts, takes the stamp its row
 holds as its clock's wall time, with the counter and node of the reading it would otherwise have
 taken; it then merges by clock as any field does, so the latest stamp wins, then the greater
-counter, node and value. A stamp that is NULL, not an integer, negative or past the clock's range
-dates the write as an adopted row is, before every stamped write. On such a field a later write on
-one device no longer comes after an earlier one: a write stamped before the value its replica holds
-loses at once, and the kernel writes the winner back into the row, though the write is sent; two
-writes one device stamps alike, as when the application changes the field and leaves its stamp, can
-share a clock, and the greater value wins. A stamp is not a reading of any replica's clock:
-collecting or applying one moves no clock, and neither is taken as a sign that two databases write
-as one node, though a replica that does not know the field is stamped, of an earlier build or with a
-registry lacking the collection, can report two writes stamped alike as one, and takes a stamp as a
-reading: its clock moves up to the latest stamp it receives, as to any change a clock dated ahead.
-`SyncReport::ahead` reports a write stamped far ahead as it reports a change a clock dated ahead.
-How a field is dated is neither recorded nor sent: a registry may stamp a field it declared before,
-or stop, and nothing else changes. A replica keeps the writes to a field its registry does not
-declare, of a collection it does, by clock: once a later registry declares a stamp field there, the
-replica holds the latest of the stamps it received before, not the greatest, until a greater one is
-written. A stamp field declared with its collection has no such gap.
+counter, node and value. A stamp more than a day past the reading of the collecting replica's clock
+for the write, or for a row an install adopts the reading its clock gives then, counts as a day past
+that reading, both where it dates the write and in the stamp field, which is sent with that value
+and written back to the row with it: a stamp written wrong, as one in microseconds, holds the field
+for a day at most. That bounds the stamps an application writes against the clock of the replica
+that collects them, not how far a device's clock may run ahead: a device whose clock is ahead bounds
+them against its own reading, and its writes are dated as its clock reads. A stamp that is NULL, not
+an integer or negative dates the write as an adopted row is, before every stamped write, and is
+collected as NULL, so it holds no greater value in the stamp field either. On such a field a later
+write on one device no longer comes after an earlier one: a write stamped before the value its
+replica holds loses at once, and the kernel writes the winner back into the row, though the write is
+sent; two writes one device stamps alike, as when the application changes the field and leaves its
+stamp, can share a clock, and the greater value wins. So a row deleted and made again at its key
+with a stamp before the one its value held, or with none, shows that value again as soon as it is
+collected: the deletion ended the row, not the value, and a value the application means to replace
+it with takes a later stamp.
+
+A stamp is not a reading of any replica's clock: collecting or applying one moves no clock, and
+neither is taken as a sign that two databases write as one node. A replica whose registry declares
+the field without stamping it, of an earlier build or not, takes a stamp as a reading: its clock
+moves up to the latest stamp it receives, as to any change a clock dated ahead, and so does a
+replica whose registry lacked the collection once it upgrades to such a registry, as it replays the
+changes it kept. Such a replica collects the stamp field as written, without the bound of a day. A
+replica whose registry lacks the collection moves its clock for none of them, though it, like one
+that declares the field without stamping it, can report two writes stamped alike as one node.
+`SyncReport::ahead` reports a write stamped ahead as it reports a change a clock dated ahead. How a
+field is dated is neither recorded nor sent: a registry may stamp a field it declared before, or
+stop, and nothing else changes. A replica keeps the writes to a field its registry does not declare,
+of a collection it does, by clock: once a later registry declares a stamp field there, the replica
+holds the latest of the stamps it received before, not the greatest, until a greater one is written.
+A stamp field declared with its collection has no such gap.
 
 A replica keeps the changes to a collection its registry lacks for a later registry that has it,
 one value for each field and clock: the greater of two, but never one the later registry would
