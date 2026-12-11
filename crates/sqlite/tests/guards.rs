@@ -1966,15 +1966,13 @@ async fn pins_of_an_older_layout_are_shown_across_a_suspended_migration() {
     }
 }
 
-/// Two connections to one new file in `journal` mode, holding the application's tables.
-async fn two_connections(name: &str, journal: &str) -> (SqliteConnection, SqliteConnection) {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("guards-schema-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{name}-{journal}.db"));
-    let _ = std::fs::remove_file(&path);
+/// Two connections to a new file `path` in `journal` mode, holding the application's tables.
+async fn two_connections(
+    path: &std::path::Path,
+    journal: &str,
+) -> (SqliteConnection, SqliteConnection) {
     let options = SqliteConnectOptions::new()
-        .filename(&path)
+        .filename(path)
         .create_if_missing(true)
         .foreign_keys(true)
         .busy_timeout(std::time::Duration::from_secs(5));
@@ -1991,8 +1989,12 @@ async fn two_connections(name: &str, journal: &str) -> (SqliteConnection, Sqlite
 /// sees what another connection made or dropped since its last call.
 #[tokio::test]
 async fn kernel_tables_another_connection_makes_or_drops_are_seen_at_the_next_call() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("guards-schema-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     for journal in ["delete", "wal"] {
-        let (mut a, mut b) = two_connections("made-or-dropped", journal).await;
+        let path = dir.join(format!("{journal}.db"));
+        let (mut a, mut b) = two_connections(&path, journal).await;
         let replica = Replica::new(registry());
         assert!(
             !fongo_sync_sqlite::installed(&mut a).await.unwrap(),
@@ -2036,6 +2038,7 @@ async fn kernel_tables_another_connection_makes_or_drops_are_seen_at_the_next_ca
         replica.collect(&mut a).await.unwrap();
         assert!(sends(&sent(&replica, &mut a).await, "Romola"), "{journal}");
     }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A kernel table dropped in an application's transaction is missing to calls made inside it,
