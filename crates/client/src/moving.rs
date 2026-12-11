@@ -6,7 +6,6 @@ use sqlx::SqliteConnection;
 
 use crate::error::Error;
 use crate::state;
-use crate::sync::check_connection;
 
 /// Moves this database from library `from` to library `to`, keeping the replica, its entity ids,
 /// its node and its clock, and sends everything it holds to `to`. Returns how many changes it put
@@ -20,9 +19,24 @@ use crate::sync::check_connection;
 ///
 /// 1. stop every sync, transfer and fetch of `from` on this database;
 /// 2. create the new library ([`crate::create_library_with`]), or join it once another device has
-///    ([`crate::join_library_with`]), with its own credentials, stored first;
-/// 3. call this;
+///    ([`crate::join_library_with`]), and keep its credentials where the application keeps
+///    secrets, syncing nothing with them yet;
+/// 3. call this, then switch the database to the new credentials, ideally in one transaction with
+///    this call;
 /// 4. sync, upload and download with the new credentials, as on any device.
+///
+/// The move comes before the switch: a sync of `to` sends what the outbox holds, not what `from`
+/// took already, so were `to` synced and the move never made, the rows this replica sent to `from`
+/// would never reach `to`. Where the application stops between the move and the switch, the
+/// database refuses `from` with [`Error::MovedAway`], which names `to`, and the application
+/// finishes the switch from that.
+///
+/// It may run inside a transaction the caller has open on `conn`, so that the switch commits with
+/// the move. The caller begins it through sqlx, as with `conn.begin_with("BEGIN IMMEDIATE")`, so
+/// that the move's own transaction is a savepoint of it, and `IMMEDIATE`, since a deferred one
+/// that has read fails at the move's first write if another connection wrote meanwhile. The move
+/// then takes effect with the caller's commit, and none of it with a rollback. Called with no
+/// transaction open, it commits its own.
 ///
 /// In one transaction: every change the replica keeps, its own and those it merged from other
 /// devices, including changes to collections its registry lacks and which entities are one, is
@@ -65,17 +79,16 @@ use crate::sync::check_connection;
 /// Changes nothing and returns 0 where the database moved from `from` already, where the client
 /// keeps no record of `from`, as on a database that never synced it, and where `to` is `from`. In
 /// the second case nothing is recorded either, and syncs of `from` are not refused. A crash leaves
-/// the transaction whole or undone; while `from` is not refused, call this again.
+/// the move whole or undone; while `from` is not refused, call this again.
 ///
-/// A sync of `from` running on another connection writes nothing more once this commits, and fails
-/// with [`Error::MovedMeanwhile`]; one of `to` fails with [`Error::ResolvedMeanwhile`]. A request
-/// such a sync had given to the transport may still reach the server.
+/// A sync of `from` running on another connection writes nothing more once the move commits, and
+/// fails with [`Error::MovedMeanwhile`]; one of `to` fails with [`Error::ResolvedMeanwhile`]. A
+/// request such a sync had given to the transport may still reach the server.
 pub async fn move_to_library(
     conn: &mut SqliteConnection,
     replica: &Replica,
     from: LibraryId,
     to: LibraryId,
 ) -> Result<usize, Error> {
-    check_connection(conn).await?;
     state::move_library(conn, replica, from, to).await
 }
