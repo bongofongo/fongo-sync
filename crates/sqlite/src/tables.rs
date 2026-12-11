@@ -11,6 +11,7 @@ use crate::db::{Db, as_int, as_text, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::key_text;
 use crate::registry::{Collection, Key, LocalDefault, Registry};
+use crate::store::TABLE_LIST;
 
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
 /// removed or another row arrived at; a removal outranks a move. A negative value is not one of
@@ -596,7 +597,9 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         let strict = !c.identity.is_empty()
             && !db
                 .query(
-                    "SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND name = ?1 AND strict",
+                    &format!(
+                        "SELECT 1 FROM {TABLE_LIST} WHERE schema = 'main' AND name = ?1 AND strict"
+                    ),
                     &[Value::Text(table.clone())],
                 )?
                 .is_empty();
@@ -692,7 +695,7 @@ pub(crate) fn may_hold_real(db: &Db, c: &Collection) -> Result<bool> {
     let info = table_info(db, &c.table)?;
     let strict = !db
         .query(
-            "SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND name = ?1 AND strict",
+            &format!("SELECT 1 FROM {TABLE_LIST} WHERE schema = 'main' AND name = ?1 AND strict"),
             &[Value::Text(c.table.clone())],
         )?
         .is_empty();

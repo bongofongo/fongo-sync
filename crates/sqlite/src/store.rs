@@ -418,8 +418,12 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
     })
 }
 
+/// SQLite's list of tables, named so that no object of its name stands in for it: a temporary one
+/// is not in `main`, and a table of its name in `main` fails the statement, as it is called.
+pub(crate) const TABLE_LIST: &str = "main.pragma_table_list(NULL)";
+
 /// [`State`] in one statement: indexed reads of `fongo_meta`, and which of the kernel's tables
-/// the connection's schema holds, which `pragma_table_list` reads without the pass over
+/// the connection's schema holds, which [`TABLE_LIST`] reads without the pass over
 /// `sqlite_master` that [`read`] makes for the triggers.
 pub(crate) fn state(db: &Db) -> Result<State> {
     let names: Vec<String> = kernel_tables().map(|t| format!("'{t}'")).collect();
@@ -427,13 +431,13 @@ pub(crate) fn state(db: &Db) -> Result<State> {
         &format!(
             "SELECT 'meta', key, value FROM fongo_meta WHERE key IN ('layout', '{SUSPENDED}')
              UNION ALL
-             SELECT 'table', name, NULL FROM pragma_table_list
+             SELECT 'table', name, NULL FROM {TABLE_LIST}
               WHERE schema = 'main' AND type <> 'view' AND name IN ({})",
             names.join(", ")
         ),
         &[],
     );
-    // Without `fongo_meta`, `read` tells a partial kernel from none.
+    // Without `fongo_meta`, or with a table named as the list, `read` answers.
     let Ok(rows) = rows else {
         return Ok(read(db)?.state);
     };
