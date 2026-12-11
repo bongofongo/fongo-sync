@@ -1614,8 +1614,10 @@ impl Replica {
             let saved = cx.save();
             // As a collect made just after the prefix's last write: rows written later that it
             // leaves are stamped after anything it records, as they would be after that collect.
+            // A row marked with no time of writing, as found rows are, leaves the wall time as
+            // it is: stamps are kept against it.
             let last = written_at(db, &place)?.map_or(wall, |at| u64::try_from(at).unwrap_or(0));
-            cx.wall = wall.min(last);
+            cx.wall = if last == 0 { wall } else { wall.min(last) };
             db.exec("SAVEPOINT fongo_step", &[])?;
             let need = match self.collect_edits(cx, Some(&place), &mut minted)? {
                 Edits::Beyond(past) => Some(past),

@@ -650,3 +650,80 @@ async fn far_stamps_relayed_by_a_replica_that_does_not_stamp_them_stay_a_day_ahe
         }
     }
 }
+
+/// A step that collects rows marked with no time of writing, as an upgrade marks the rows it finds
+/// of a collection that already holds entities from elsewhere, keeps their stamps against the
+/// device's wall time, not against its clock, which a change dated ahead moved on: the upgrade in
+/// steps keeps the stamp a whole one does.
+#[tokio::test]
+async fn rows_marked_with_no_time_keep_their_stamps_against_the_wall_in_steps() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let others = || Collection::natural("others", "others", &["k"]).field("k");
+    let prefs = || {
+        Collection::minted("prefs", "prefs", "id")
+            .field("provider")
+            .identity(&["provider"])
+            .field_stamped("enabled", "at")
+            .field_with("at", Merge::Max)
+    };
+    let both = || Registry::new(vec![others(), prefs()]).unwrap();
+    let schema = [
+        "CREATE TABLE others (k TEXT NOT NULL PRIMARY KEY)",
+        "CREATE TABLE prefs (id INTEGER PRIMARY KEY, provider TEXT, enabled INTEGER, at INTEGER)",
+    ];
+    let rows = "SELECT provider || ' ' || quote(enabled) FROM prefs ORDER BY provider";
+    let mut kept = Vec::new();
+    for steps in [false, true] {
+        let (here, ahead) = (World::new(8), World::new(9));
+        ahead.later(3 * DAY);
+        let only_others = Registry::new(vec![others()]).unwrap();
+        let mut peers = [
+            Peer::in_world(&here, 0, &schema, only_others).await,
+            Peer::in_world(&ahead, 0, &schema, both()).await,
+        ];
+        let mut hub = Vec::new();
+        peers[0]
+            .run(
+                "INSERT INTO prefs (provider, enabled, at) VALUES
+                    ('pubmed', 1, 9000000000000000), ('arxiv', 1, 9000000000000000)",
+            )
+            .await;
+        peers[1].run("INSERT INTO others VALUES ('x')").await;
+        peers[1]
+            .run("INSERT INTO prefs (provider, enabled, at) VALUES ('crossref', 1, 1000)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        // Written before the upgrade and marked after the rows it finds, so a step can end at
+        // them.
+        peers[0].run("INSERT INTO others VALUES ('y')").await;
+        let wall = peers[0]
+            .int("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)")
+            .await;
+        let wall = u64::try_from(wall).unwrap();
+        if steps {
+            peers[0].upgrade_in_steps(both(), 1).await;
+        } else {
+            peers[0].upgrade(both()).await;
+        }
+        let sent = peers[0].push(&mut hub).await;
+        let at: Vec<u64> = to("at", &sent)
+            .iter()
+            .filter_map(|c| match c.value {
+                Value::Int(ms) => u64::try_from(ms).ok(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(at.len(), 2, "steps {steps}: {sent:?}");
+        for at in at {
+            let ahead = at - wall;
+            assert!(
+                (DAY..DAY + 1000).contains(&ahead),
+                "steps {steps}: kept {ahead} ms past the wall"
+            );
+            kept.push(ahead / 1000);
+        }
+        settle(&mut peers, &mut hub).await;
+        same_everywhere(&mut peers, rows).await;
+    }
+    assert!(kept.iter().all(|k| *k == kept[0]), "{kept:?}");
+}
