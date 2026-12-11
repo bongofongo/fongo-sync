@@ -668,13 +668,11 @@ async fn retitled_before_its_twins_arrive(solo: bool) {
 }
 
 #[tokio::test]
-#[ignore = "reproduction: the title dies with the one book it went to"]
 async fn a_title_written_before_its_books_twins_arrived_outlives_the_book() {
     retitled_before_its_twins_arrive(true).await;
 }
 
 #[tokio::test]
-#[ignore = "reproduction: the title dies with the books it went to"]
 async fn a_title_outlives_every_book_it_went_to_once_a_twin_arrives() {
     retitled_before_its_twins_arrive(false).await;
 }

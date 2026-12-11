@@ -602,7 +602,7 @@ impl Replica {
         }
         db.check()?;
         drop(session);
-        let decided = self.write_to_the_living(
+        let mut decided = self.write_to_the_living(
             cx,
             &facts,
             &mut changes,
@@ -611,6 +611,11 @@ impl Replica {
             through.is_some(),
             earlier,
         );
+        let (moved, read) = self.rehomed(&facts, &changes);
+        if through.is_some() && !moved.is_empty() {
+            decided.extend(read);
+        }
+        changes.extend(moved);
         if let Some(place) = through
             && let Some(past) = self.parting_beyond(db, &decided, place)?
         {
@@ -856,6 +861,32 @@ impl Replica {
         self.merge(cx, &changes, true)
     }
 
+    /// Whether a change can leave members dead: a deletion, or a write to an owner field.
+    pub(crate) fn kills(&self, change: &Change) -> bool {
+        change.field == DELETED && change.value == Value::Int(1)
+            || self.schema.collection(&change.collection).is_some_and(|c| {
+                c.fields
+                    .iter()
+                    .any(|f| f.name == change.field && matches!(f.kind, FieldKind::Owner(_)))
+            })
+    }
+
+    /// The writes that keep each group showing what it showed before `changes`, where members of
+    /// it die with their owners, each sent with its clock to the smallest member left live, and
+    /// the entities whose facts decided where; see [`fongo_sync_core::Rehomed`]. Nothing where no
+    /// change can kill, or where the answer needs more work than the evaluator's limits allow.
+    pub(crate) fn rehomed(
+        &self,
+        facts: &Facts<'_>,
+        changes: &[Change],
+    ) -> (Vec<Change>, Vec<(String, Gid)>) {
+        if !changes.iter().any(|ch| self.kills(ch)) {
+            return (Vec::new(), Vec::new());
+        }
+        let rehomed = self.evaluator().rehomed(facts, changes).unwrap_or_default();
+        (rehomed.moved, rehomed.read)
+    }
+
     /// Moves the writes of `written` that went to the members of a group, where this step's own
     /// changes leave every one of those members dead, to the smallest member they leave live, so
     /// that the group shows them: a deletion or a move the step records, before or after the
@@ -882,10 +913,7 @@ impl Replica {
                     .any(|f| f.name == field && matches!(f.kind, FieldKind::Owner(_)))
             })
         };
-        let kills = |ch: &Change| {
-            ch.field == DELETED && ch.value == Value::Int(1) || owner(&ch.collection, &ch.field)
-        };
-        if written.is_empty() || !bounded && !earlier && !changes.iter().any(kills) {
+        if written.is_empty() || !bounded && !earlier && !changes.iter().any(|ch| self.kills(ch)) {
             return BTreeSet::new();
         }
         let ev = self.evaluator();

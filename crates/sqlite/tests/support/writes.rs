@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fongo_sync_sqlite::core::model;
-use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Value};
+use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 use fongo_sync_sqlite::{Key, Kind, Replica};
 use sqlx::SqliteConnection;
 
@@ -23,6 +23,8 @@ use super::{key_columns, quoted, rows, text};
 
 /// Rows by collection and key, each field by name, so rows read under two registries compare.
 type Rows = BTreeMap<(String, String), BTreeMap<String, Value>>;
+/// Changes by collection, field and clock.
+type ByClock<'a> = BTreeMap<(&'a str, &'a str, Hlc), Vec<&'a Change>>;
 
 /// What [`Writes::suspending`] read.
 #[derive(Clone)]
@@ -813,6 +815,7 @@ impl Writes {
                     .push(k.as_str());
             }
         }
+        let mut copies: Option<ByClock<'_>> = None;
         for change in sent {
             // An adoption, by an install or by a later step adopting what one recorded, takes the
             // adoption clock, which no write of the application's does.
@@ -878,6 +881,32 @@ impl Writes {
             {
                 *left -= 1;
                 wrote = true;
+            }
+            // A write a member held as it died, moved with its clock to a live member of its
+            // group.
+            if !wrote {
+                let copies = copies.get_or_insert_with(|| {
+                    let mut by: BTreeMap<(&str, &str, Hlc), Vec<&Change>> = BTreeMap::new();
+                    for w in seen.iter().chain(sent) {
+                        by.entry((&w.collection, &w.field, w.clock))
+                            .or_default()
+                            .push(w);
+                    }
+                    by
+                });
+                wrote = copies
+                    .get(&(
+                        change.collection.as_str(),
+                        change.field.as_str(),
+                        change.clock,
+                    ))
+                    .into_iter()
+                    .flatten()
+                    .any(|w| {
+                        w.gid != change.gid
+                            && w.value == change.value
+                            && canonical(&w.collection, w.gid) == target
+                    });
             }
             if !wrote {
                 wrong.push(format!(

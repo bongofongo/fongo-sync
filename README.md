@@ -144,6 +144,11 @@ declare:
   the two entities become one on every replica: the kernel records that their ids are aliases,
   keeps one row, points every reference at it, and merges the live members' fields as each field
   merges, by clock or by greatest value.
+  An edit of such a record goes to every live member, so that it stays shown while any of them
+  lives: it costs one change per live member for each field it sets, and a group shrinks only as
+  its members die. A replica that sees members die with their owners, such as books on a shelf
+  deleted, sends each write the row showed that only they held, with its clock, to the smallest
+  member left live; a member deleted lends nothing.
   An identity's own fields merge by clock: a registry with one that merges by greatest value is
   refused when it is made, since a value a row gave up would come back as its record's greatest
   and join the row to whichever row took the value next.

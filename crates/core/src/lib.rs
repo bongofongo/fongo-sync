@@ -12,6 +12,7 @@ mod clock;
 pub mod eval;
 pub mod model;
 pub mod plan;
+mod rehome;
 pub mod source;
 mod total;
 mod value;
@@ -22,6 +23,7 @@ mod work;
 
 pub use change::{ALIAS, Change, DELETED, State, Strategy, wins};
 pub use clock::{Clock, Hlc};
+pub use rehome::Rehomed;
 pub use value::{Gid, Value};
 
 /// Settings for this crate's property tests: proptest's own, with the cases drawn from one fixed

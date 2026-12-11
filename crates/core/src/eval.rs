@@ -194,7 +194,7 @@ struct Group {
 type Answer<T> = Result<T, Undetermined>;
 
 /// A field, the value a row shows for it, and the clock of the write behind that value.
-type Shown<'a> = (&'a Field, Option<Value>, Option<Hlc>);
+pub(crate) type Shown<'a> = (&'a Field, Option<Value>, Option<Hlc>);
 
 /// Questions about one source, sharing a cache. Every cached answer is exact, so the cache changes
 /// how much work a question takes but never its answer.
@@ -308,7 +308,7 @@ impl<'a, S: Source> Session<'a, S> {
     /// are read, and the clock of the write behind it: the strategy winner among the live
     /// members, or for a `together` set the latest write to the set, whose fields it did not
     /// write show NULL. A field no live member has written has neither.
-    fn shown(&mut self, home: usize, live: &[Gid]) -> Answer<Vec<Shown<'a>>> {
+    pub(crate) fn shown(&mut self, home: usize, live: &[Gid]) -> Answer<Vec<Shown<'a>>> {
         let schema = self.schema;
         let coll = &schema.collections[home];
         let infos: Vec<Rc<Info>> = live.iter().map(|&m| self.info(m)).collect::<Answer<_>>()?;
@@ -429,7 +429,7 @@ impl<'a, S: Source> Session<'a, S> {
         answer
     }
 
-    fn member_live(&mut self, m: Gid) -> Answer<bool> {
+    pub(crate) fn member_live(&mut self, m: Gid) -> Answer<bool> {
         if let Some(a) = self.member_live.get(&m) {
             return *a;
         }
@@ -464,6 +464,11 @@ impl<'a, S: Source> Session<'a, S> {
             }
         }
         answer
+    }
+
+    /// The entry `gid` holds for `field`, if any.
+    pub(crate) fn register(&mut self, gid: Gid, field: &str) -> Answer<Option<(Value, Hlc)>> {
+        Ok(self.info(gid)?.registers.get(field).cloned())
     }
 
     fn info(&mut self, gid: Gid) -> Answer<Rc<Info>> {
