@@ -2083,3 +2083,29 @@ async fn a_kernel_table_dropped_in_a_transaction_rolled_back_is_there_again() {
     replica.collect(&mut c).await.unwrap();
     assert!(sends(&sent(&replica, &mut c).await, "Romola"));
 }
+
+/// A temporary view named as SQLite's list of tables hides nothing from the kernel: it reads the
+/// list of the database's own schema, so it finds its tables, and every call works.
+#[tokio::test]
+#[ignore = "reproduction: the kernel reads the view, finds none of its tables and calls the store damaged"]
+async fn a_temporary_view_named_as_the_list_of_tables_hides_none_of_the_kernel_s() {
+    let world = World::new(64);
+    let mut conn = database(&world, 0).await;
+    let replica = Replica::new(registry());
+    replica.install(&mut conn).await.unwrap();
+    run(
+        &mut conn,
+        "CREATE TEMP VIEW pragma_table_list AS
+           SELECT 'main' AS schema, 'books' AS name, 'table' AS type, 0 AS strict",
+    )
+    .await;
+    assert!(fongo_sync_sqlite::installed(&mut conn).await.unwrap());
+    run(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+    )
+    .await;
+    replica.collect(&mut conn).await.unwrap();
+    replica.install(&mut conn).await.unwrap();
+    assert!(sends(&sent(&replica, &mut conn).await, "Middlemarch"));
+}
