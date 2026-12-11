@@ -67,6 +67,9 @@ pub trait FileStore: Send + Sync {
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Drops the partial file `token` names for `file`, if any. It never touches a stored file.
+    /// Where it fails, or answers [`StoreError::not_now`], for a partial file no queue row names
+    /// any more, what became of the file stands and the partial file is left behind, as a crash
+    /// can leave one.
     fn discard(
         &self,
         file: &FileRef,
@@ -127,33 +130,66 @@ impl fmt::Debug for PartialToken {
     }
 }
 
-/// A failure of the application's store, carried as [`crate::Error::Store`].
-pub struct StoreError(Box<dyn std::error::Error + Send + Sync>);
+/// A failure of the application's store, carried as [`crate::Error::Store`]; or, made with
+/// [`StoreError::not_now`], the store's answer that it cannot serve a file now.
+pub struct StoreError {
+    error: Box<dyn std::error::Error + Send + Sync>,
+    not_now: bool,
+}
 
 impl StoreError {
     pub fn new(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
-        StoreError(error.into())
+        StoreError {
+            error: error.into(),
+            not_now: false,
+        }
+    }
+
+    /// The store cannot serve this file now, as when the folder that holds it is away, from any
+    /// of its operations or those of a reader or partial file it gave. A transfer run leaves the
+    /// file's queue row due as it was, with no try counted and no refusal, lets go of its hold
+    /// on it, keeping a download's progress and partial file, and goes on with the next file,
+    /// which it takes in its place: such a file does not count against the run's `max_files`.
+    /// A later run asks again. The one exception is [`FileStore::discard`] of a partial file no
+    /// queue row names any more: what became of the file is decided by then, and stands.
+    ///
+    /// Such a file still costs every run that passes it two short write transactions, taking
+    /// and letting go of its hold, and an upload's run its place in a query to the server: the
+    /// run asks about the files it passes over in lists of up to 100.
+    pub fn not_now(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
+        StoreError {
+            error: error.into(),
+            not_now: true,
+        }
+    }
+
+    /// Whether this is [`StoreError::not_now`]'s answer.
+    pub fn is_not_now(&self) -> bool {
+        self.not_now
     }
 
     pub fn into_inner(self) -> Box<dyn std::error::Error + Send + Sync> {
-        self.0
+        self.error
     }
 }
 
 impl fmt::Debug for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StoreError").field(&self.0).finish()
+        f.debug_struct("StoreError")
+            .field("error", &self.error)
+            .field("not_now", &self.not_now)
+            .finish()
     }
 }
 
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.error.fmt(f)
     }
 }
 
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.0)
+        Some(&*self.error)
     }
 }

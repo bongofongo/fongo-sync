@@ -52,6 +52,10 @@
 //!    while no transfer runs;
 //! 6. calls [`note_files`] for the operations it runs itself.
 //!
+//! A store that cannot serve a file now, as when the folder holding it is away, answers
+//! [`StoreError::not_now`] for it: a transfer run leaves that file due as it was, with its
+//! progress, sets nothing aside and starts no backoff, and takes the next file in its place.
+//!
 //! Whether a file is fetched as it appears or only on request is a property of its field in the
 //! registry ([`fongo_sync_sqlite::Fetch`]). A file fetched on demand and never asked for has no
 //! queue row and nothing in the store, but is uploaded, claimed and counted as referred to like
@@ -70,6 +74,12 @@
 //! hash, a key, or which row names it. Each chunk request is signed with a timestamp, so a link
 //! too slow to carry a 4 MiB chunk within the server's allowed clock skew fails every chunk with
 //! [`Error::ClockSkew`].
+//!
+//! Each sync reports how far this device's clock is from the server's
+//! ([`SyncReport::clock_offset`]) and the change it received stamped furthest ahead of this
+//! device's clock ([`SyncReport::ahead`]); [`clock_offset`] reads the first without a sync.
+//! Nothing is held back or refused for either: an edit stamped ahead wins over later edits made
+//! elsewhere until real time catches up, so the application warns the user.
 //!
 //! Transfers run on a connection of their own beside [`sync`]; dropping the future cancels one
 //! safely at any point, at the cost of the chunk in flight. A run that ends with an error lets
@@ -161,6 +171,7 @@
 //! author had seen, so of two concurrent edits only the device whose envelope lands later in the
 //! log is told of the conflict; the other takes the winning value without a report.
 
+mod clock;
 mod conflicts;
 mod credentials;
 mod devices;
@@ -180,6 +191,7 @@ mod sync;
 mod transfer;
 mod transport;
 
+pub use clock::{Ahead, clock_offset};
 pub use credentials::{
     CREDENTIALS_FORMAT, CREDENTIALS_FORMAT_WITHOUT_WRAP, Credentials, CredentialsError,
 };

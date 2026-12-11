@@ -8,19 +8,21 @@ use fongo_sync_client::protocol::api::{
     BlobDigest, BlobInfo, BlobState, CompleteBlob, ErrorBody, ErrorCode, HaveChunk,
 };
 use fongo_sync_client::protocol::{
-    BlobId, FILE_CHUNK_LEN, FileRef, SEALED_CHUNK_LEN, random_request_nonce, sign_request,
+    BlobId, ContentHash, DeviceId, FILE_CHUNK_LEN, FileRef, SEALED_CHUNK_LEN, random_request_nonce,
+    sign_request,
 };
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
     StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
-    file_status, join_library, may_drop, note_files, sync, upload,
+    file_status, join_library, library_status, list_devices, may_drop, note_files, remove_device,
+    sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
 use std::sync::{Arc, Mutex as StdMutex};
 use support::blobs::DAY;
-use support::store::MemStore;
+use support::store::{MemStore, Refusal, Step};
 use support::{Server, now, sealed};
 
 const SCHEMA: &str =
@@ -90,6 +92,10 @@ impl Dev {
     }
 
     async fn upload(&mut self, server: &Server) -> Result<TransferReport, Error> {
+        self.upload_up_to(server, 100).await
+    }
+
+    async fn upload_up_to(&mut self, server: &Server, max: usize) -> Result<TransferReport, Error> {
         upload(
             &mut self.conn,
             &self.replica,
@@ -97,7 +103,7 @@ impl Dev {
             &self.credentials,
             &self.store,
             || server.time(),
-            100,
+            max,
         )
         .await
     }
@@ -110,6 +116,14 @@ impl Dev {
     }
 
     async fn download(&mut self, server: &Server) -> Result<TransferReport, Error> {
+        self.download_up_to(server, 100).await
+    }
+
+    async fn download_up_to(
+        &mut self,
+        server: &Server,
+        max: usize,
+    ) -> Result<TransferReport, Error> {
         download(
             &mut self.conn,
             &self.replica,
@@ -117,9 +131,40 @@ impl Dev {
             &self.credentials,
             &self.store,
             || server.time(),
-            100,
+            max,
         )
         .await
+    }
+
+    /// The files of `table`'s rows in the order a run takes them, each with its tries, when it is
+    /// due, its refusal, its progress and whether a run holds it.
+    async fn queue(&mut self, table: &str) -> Vec<QueueRow> {
+        let (order, progress) = match table {
+            "fongo_client_uploads" => ("queued_at, hash, size", "0"),
+            _ => ("requested DESC, size, queued_at, hash", "chunks_done"),
+        };
+        let rows: Vec<RawRow> = sqlx::query_as(&format!(
+            "SELECT hash, size, tries, retry_at, refusal, {progress}, lease_owner IS NOT NULL
+               FROM {table} ORDER BY {order}"
+        ))
+        .fetch_all(&mut self.conn)
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(
+                |(hash, size, tries, retry_at, refusal, progress, held)| QueueRow {
+                    file: FileRef {
+                        hash: ContentHash(hash.try_into().unwrap()),
+                        size: size as u64,
+                    },
+                    tries,
+                    retry_at,
+                    refusal,
+                    progress,
+                    held,
+                },
+            )
+            .collect()
     }
 
     async fn fetch(&mut self, server: &Server, file: FileRef) -> Result<FileStatus, Error> {
@@ -163,6 +208,19 @@ impl Dev {
         let library = self.credentials.library_id();
         file_status(&mut self.conn, library, files).await.unwrap()
     }
+}
+
+type RawRow = (Vec<u8>, i64, i64, i64, Option<i64>, i64, bool);
+
+/// A row of a transfer queue, as [`Dev::queue`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct QueueRow {
+    file: FileRef,
+    tries: i64,
+    retry_at: i64,
+    refusal: Option<i64>,
+    progress: i64,
+    held: bool,
 }
 
 async fn pair(server: &Server) -> [Dev; 2] {
@@ -956,6 +1014,54 @@ async fn automatic_files_download_as_they_appear_and_on_demand_ones_when_asked()
     assert_eq!(a.status(&[cover]).await, [FileStatus::Idle]);
 }
 
+/// A server that adds fields a later version of the protocol may to every object of every JSON
+/// answer, error bodies included, is understood throughout: creating and joining, syncing,
+/// uploading, downloading and fetching, the device list and the library's status.
+#[tokio::test]
+async fn answers_with_fields_from_a_later_version_are_understood() {
+    let server = Server::new();
+    server.set_blobs(true);
+    server.with(|s| s.widen = true);
+    let [mut a, mut b] = pair(&server).await;
+    let (small, large) = (bytes(30, 2000), bytes(31, FILE_CHUNK_LEN + 5));
+    let cover = a.write("Middlemarch", "cover", &small).await;
+    let text = a.write("Middlemarch", "text", &large).await;
+    a.sync(&server).await.unwrap();
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (2, 0, None));
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(b.fetch(&server, text).await.unwrap(), FileStatus::Idle);
+    assert_eq!(b.accepted(), [(cover, true), (text, true)]);
+    assert_eq!(b.may_drop(&server, &[cover]).await, [false]);
+    let devices = list_devices(&server, &a.credentials, now).await.unwrap();
+    assert_eq!(devices.live().count(), 2);
+    assert!(
+        library_status(&server, &a.credentials, now)
+            .await
+            .unwrap()
+            .entitled
+    );
+    // A refusal's body is widened too, and still read by its code.
+    server.with(|s| s.caps.device_removal = true);
+    let recovery = DeviceId::of(
+        &a.credentials
+            .library()
+            .recovery_signing_key()
+            .verifying_key(),
+    );
+    let refused = remove_device(&server, &a.credentials, recovery, now).await;
+    assert!(
+        matches!(
+            refused,
+            Err(Error::Server {
+                code: ErrorCode::Forbidden,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
 /// A file asked for before it is on the server waits as not on the server, with the request
 /// kept; once uploaded, a later download run fetches it, whatever its mode.
 #[tokio::test]
@@ -1453,6 +1559,281 @@ async fn a_file_another_run_holds_is_left_to_it_until_its_hold_runs_out() {
     assert!(complete(&server, &a, &file));
 }
 
+/// Files the store cannot serve now are left due as they were, with no try counted, and the run
+/// takes the next in their place; once the store can serve them, the next run sends them.
+#[tokio::test]
+async fn files_the_store_cannot_serve_now_wait_as_they_were_and_the_run_takes_the_next() {
+    let (server, [mut a, _b]) = blob_server().await;
+    for (n, title) in [(17, "Middlemarch"), (18, "Romola"), (19, "Adam Bede")] {
+        a.write(title, "cover", &bytes(n, 400)).await;
+    }
+    a.sync(&server).await.unwrap();
+    // The first run's walk of the state's references opens each file: walk it first.
+    a.download(&server).await.unwrap();
+    let queued = a.queue("fongo_client_uploads").await;
+    let order: Vec<FileRef> = queued.iter().map(|row| row.file).collect();
+    for file in &order[..2] {
+        a.store.set_away(file, true);
+    }
+    let report = a.upload_up_to(&server, 1).await.unwrap();
+    assert_eq!(
+        (report.done, report.parked, report.away, report.waiting),
+        (1, 0, 2, 2),
+        "{report:?}"
+    );
+    assert!(complete(&server, &a, &order[2]));
+    assert_eq!(a.queue("fongo_client_uploads").await, queued[..2]);
+    assert_eq!(
+        a.status(&order[..2]).await,
+        [FileStatus::ToUpload { refused: None }; 2]
+    );
+    for file in &order[..2] {
+        a.store.set_away(file, false);
+    }
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!((report.done, report.away, report.waiting), (2, 0, 0));
+    assert!(order.iter().all(|file| complete(&server, &a, file)));
+}
+
+/// A download the store cannot go on with now, at any of its operations, keeps its progress
+/// and is due again at once, with no try counted; the next run finishes it.
+#[tokio::test]
+async fn a_download_the_store_cannot_go_on_with_now_keeps_its_progress_and_is_due() {
+    let content = bytes(20, 2 * FILE_CHUNK_LEN + 10);
+    // Every one of the first operations, then ever further apart, through reading the file back.
+    let mut kept = false;
+    for n in (1..=8).chain((4..).map(|k| 1 << k)) {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let file = a.write("Middlemarch", "cover", &content).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        b.upload(&server).await.unwrap();
+        b.store.away_at(Some(n));
+        let report = b.download(&server).await.unwrap();
+        let reached = b.store.with(|s| s.ops >= s.away_at.unwrap());
+        b.store.away_at(None);
+        if !reached {
+            assert_eq!(report.done, 1);
+            assert!(kept, "no run stopped with progress made");
+            return;
+        }
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (0, 0, 1),
+            "at {n}: {report:?}"
+        );
+        let rows = b.queue("fongo_client_downloads").await;
+        assert_eq!(rows.len(), 1, "at {n}");
+        let row = rows[0];
+        assert_eq!(
+            (row.tries, row.refusal, row.held),
+            (0, None, false),
+            "at {n}: {row:?}"
+        );
+        assert!(row.retry_at <= server.time() as i64, "at {n}: {row:?}");
+        kept |= row.progress > 0;
+        let durable = (row.progress as usize * FILE_CHUNK_LEN).min(content.len());
+        assert!(
+            row.progress == 0
+                || b.store
+                    .partials_of(&file)
+                    .iter()
+                    .any(|(_, len)| *len >= durable),
+            "at {n}: {row:?}"
+        );
+        let report = b.download(&server).await.unwrap();
+        assert_eq!((report.done, report.away), (1, 0), "at {n}");
+        assert_eq!(b.store.get(&file).as_deref(), Some(&content[..]), "at {n}");
+        assert!(b.accepted().iter().all(|(_, right)| *right), "at {n}");
+    }
+}
+
+/// An upload run asks the server about the files the store cannot serve now in lists as long
+/// as it takes, not one query for each: with the one file it may take behind 39 away, a run of
+/// one file asks once about the first row, as a run that finds none away does, and then about
+/// the rest in lists of up to 100.
+#[tokio::test]
+async fn files_the_store_cannot_serve_now_are_asked_about_in_whole_lists() {
+    for (limit, queries) in [(None, 2), (Some(10), 5)] {
+        let (server, [mut a, _b]) = blob_server().await;
+        server.with(|s| s.caps.max_query_ids = limit);
+        for n in 0..40 {
+            let content = bytes(100 + n, 300 + usize::from(n));
+            a.write(&format!("Middlemarch {n}"), "cover", &content)
+                .await;
+        }
+        a.sync(&server).await.unwrap();
+        // The first run's walk of the state's references opens each file: walk it first.
+        a.download(&server).await.unwrap();
+        let queued = a.queue("fongo_client_uploads").await;
+        for row in &queued[..39] {
+            a.store.set_away(&row.file, true);
+        }
+        let asked = || {
+            server.with(|s| {
+                s.requests
+                    .iter()
+                    .filter(|(m, t)| *m == Method::Post && t.ends_with("/blobs/query"))
+                    .count()
+            })
+        };
+        let before = asked();
+        let report = a.upload_up_to(&server, 1).await.unwrap();
+        assert_eq!(
+            (report.done, report.away, report.waiting),
+            (1, 39, 39),
+            "{limit:?}: {report:?}"
+        );
+        assert!(complete(&server, &a, &queued[39].file));
+        assert_eq!(asked() - before, queries, "{limit:?}");
+    }
+}
+
+/// A file the store cannot serve now, asked for by `fetch`, stays asked for and due, with no
+/// refusal: the next run downloads it.
+#[tokio::test]
+async fn a_fetch_the_store_cannot_serve_now_stays_asked_for() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let file = a.write("Middlemarch", "cover", &bytes(21, 400)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.upload(&server).await.unwrap();
+    b.store.set_away(&file, true);
+    let status = b.fetch(&server, file).await.unwrap();
+    assert_eq!(status, to_download(true, None));
+    b.store.set_away(&file, false);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(b.store.holds(&file));
+}
+
+/// A download whose outcome is recorded stays done whatever the store answers when asked to
+/// discard the partial file nothing names any more: a file found held, one no longer wanted
+/// before its download, and one dropped while its download was in flight.
+#[tokio::test]
+async fn a_download_done_stays_done_whatever_the_discard_of_its_partial_file_answers() {
+    for refusal in [Refusal::NotNow, Refusal::Failed] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let content = bytes(42, 3000);
+        let held = a.write("Middlemarch", "cover", &content).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        b.store.put(&content);
+        b.store.with(|s| s.refuse_discard = Some(refusal));
+        let report = b.download(&server).await.unwrap();
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (1, 0, 0),
+            "held, {refusal:?}: {report:?}"
+        );
+        assert_eq!(b.queue("fongo_client_downloads").await, []);
+        assert!(b.store.holds(&held));
+
+        let unwanted = a.write("Romola", "cover", &bytes(43, 3000)).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        sqlx::query("UPDATE books SET cover = NULL")
+            .execute(&mut b.conn)
+            .await
+            .unwrap();
+        b.replica.collect(&mut b.conn).await.unwrap();
+        let report = b.download(&server).await.unwrap();
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (1, 0, 0),
+            "unwanted, {refusal:?}: {report:?}"
+        );
+        assert_eq!(b.status(&[unwanted]).await, [FileStatus::Idle]);
+        assert!(b.accepted().is_empty());
+
+        let (server, [mut a, joined]) = blob_server().await;
+        let path = support::scratch("discard-refused-in-flight").join("b.db");
+        let path = path.to_str().unwrap().to_string();
+        let mut b = Dev::at(&path, joined.credentials).await;
+        let mut other = SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await
+            .unwrap();
+        let dropped = a.write("Adam Bede", "cover", &bytes(44, 3000)).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        b.store.with(|s| s.refuse_discard = Some(refusal));
+        let hold = server.hold_if(
+            |r| r.method == Method::Get && r.target.ends_with("/chunks/0"),
+            true,
+        );
+        let replica = Replica::new(registry(Fetch::Automatic));
+        let (report, ()) = tokio::join!(b.download(&server), async {
+            hold.reached().await;
+            sqlx::query("UPDATE books SET cover = NULL")
+                .execute(&mut other)
+                .await
+                .unwrap();
+            replica.collect(&mut other).await.unwrap();
+            hold.release();
+        });
+        let report = report.unwrap();
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (1, 0, 0),
+            "dropped in flight, {refusal:?}: {report:?}"
+        );
+        assert_eq!(b.status(&[dropped]).await, [FileStatus::Idle]);
+        assert!(b.accepted().is_empty());
+    }
+}
+
+/// A download whose bytes fail the final check counts its try and waits out its backoff
+/// whatever the store answers when asked to discard the partial file it wrote: no run downloads
+/// it again meanwhile, and no partial file is left beyond that one.
+#[tokio::test]
+async fn a_damaged_download_backs_off_whatever_the_discard_of_its_partial_file_answers() {
+    for refusal in [Refusal::NotNow, Refusal::Failed] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let cover = a.write("Middlemarch", "cover", &bytes(45, 5000)).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        b.store.with(|s| {
+            s.write_wrong = true;
+            s.refuse_discard = Some(refusal);
+        });
+        let report = b.download(&server).await.unwrap();
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (0, 1, 0),
+            "{refusal:?}: {report:?}"
+        );
+        assert_eq!(
+            b.status(&[cover]).await,
+            [to_download(false, Some(FileRefusal::Damaged))],
+            "{refusal:?}"
+        );
+        let row = b.queue("fongo_client_downloads").await[0];
+        assert_eq!(
+            (row.tries, row.progress, row.held),
+            (1, 0, false),
+            "{refusal:?}"
+        );
+        assert!(row.retry_at > server.time() as i64, "{refusal:?}: {row:?}");
+        for _ in 0..3 {
+            let report = b.download(&server).await.unwrap();
+            assert_eq!(
+                (report.done, report.parked, report.away, report.bytes),
+                (0, 0, 0, 0),
+                "{refusal:?}: backing off"
+            );
+        }
+        assert_eq!(b.store.partials_of(&cover).len(), 1, "{refusal:?}");
+        assert!(b.accepted().is_empty());
+    }
+}
+
 /// A store failure on one file sets that file aside and the run goes on with the next.
 #[tokio::test]
 async fn a_store_failure_on_one_file_parks_it_and_the_run_goes_on() {
@@ -1930,4 +2311,144 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
     );
     assert_eq!(b.upload(&server).await.unwrap().done, 1);
     assert!(complete(&server, &b, &own));
+}
+
+/// A run that takes over a row another run left first discards that run's partial file, which the
+/// row no longer names: a store that refuses the discard, now or at all, leaves it behind, and the
+/// file is downloaded all the same.
+#[tokio::test]
+async fn a_stale_partial_file_the_store_will_not_discard_holds_up_nothing() {
+    for refusal in [Refusal::NotNow, Refusal::Failed] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let cover = a
+            .write("Middlemarch", "cover", &bytes(46, 2 * FILE_CHUNK_LEN + 9))
+            .await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        // A run dropped while it waits for the second chunk leaves its row naming its partial
+        // file, one chunk done, held until its lease runs out.
+        let hold = server.hold_if(
+            |r| r.method == Method::Get && r.target.ends_with("/chunks/1"),
+            false,
+        );
+        tokio::select! {
+            _ = b.download(&server) => panic!("the run was to be dropped"),
+            () = hold.reached() => {}
+        }
+        server.behave();
+        server.advance(601);
+        b.store.with(|s| s.refuse_discard = Some(refusal));
+        let report = b.download(&server).await.unwrap();
+        assert_eq!(
+            (report.done, report.parked, report.away),
+            (1, 0, 0),
+            "{refusal:?}"
+        );
+        assert!(b.store.holds(&cover), "{refusal:?}");
+        assert_eq!(b.store.partials_of(&cover).len(), 1, "{refusal:?}");
+    }
+}
+
+/// A run reads the queue ahead of where it works, passing over rows whose files the store cannot
+/// serve now. A row it read that another run or connection then set aside or finished is not
+/// taken and does not count, so the run takes the next due row instead; one another run holds is
+/// not taken, and counts.
+#[tokio::test]
+async fn a_row_set_aside_or_finished_after_the_queue_was_read_is_passed_over() {
+    for up in [true, false] {
+        for change in ["none", "park", "delete", "held"] {
+            let server = Server::new();
+            server.set_blobs(true);
+            let made = create_library(&server, now).await.unwrap();
+            let path = support::scratch(&format!("read-ahead-{up}-{change}")).join("a.db");
+            let path = path.to_str().unwrap();
+            let mut a = Dev::at(path, made).await;
+            a.download(&server).await.unwrap();
+            let table = if up {
+                "fongo_client_uploads"
+            } else {
+                "fongo_client_downloads"
+            };
+            let insert = if up {
+                "INSERT INTO fongo_client_uploads (library, hash, size, queued_at)
+                 VALUES (?, ?, ?, ?)"
+            } else {
+                "INSERT INTO fongo_client_downloads (library, hash, size, queued_at, requested)
+                 VALUES (?, ?, ?, ?, 0)"
+            };
+            let library = a.credentials.library_id().0;
+            let file = |i: u8| FileRef {
+                hash: ContentHash([10 + i; 32]),
+                size: 5,
+            };
+            for i in 0..6u8 {
+                sqlx::query(insert)
+                    .bind(&library[..])
+                    .bind(&file(i).hash.0[..])
+                    .bind(5i64)
+                    .bind(10 * i64::from(i))
+                    .execute(&mut a.conn)
+                    .await
+                    .unwrap();
+            }
+            a.store.set_away(&file(0), true);
+            a.store.set_away(&file(1), true);
+            let store = a.store.clone();
+            store.with(|s| {
+                s.opened.clear();
+                s.stop_at_open = Some(2);
+            });
+            let gate = store.gate(Step::Open);
+            let mut other = SqliteConnectOptions::new()
+                .filename(path)
+                .connect()
+                .await
+                .unwrap();
+            let at = server.time() as i64;
+            let meanwhile = async {
+                gate.reached().await;
+                let sql = match change {
+                    "park" => format!(
+                        "UPDATE {table} SET tries = tries + 1, retry_at = {} WHERE hash = ?",
+                        at + 100_000
+                    ),
+                    "delete" => format!("DELETE FROM {table} WHERE hash = ?"),
+                    "held" => format!(
+                        "UPDATE {table} SET lease_owner = x'09090909090909090909090909090909',
+                                lease_until = {} WHERE hash = ?",
+                        at + 600
+                    ),
+                    _ => "SELECT ?".to_owned(),
+                };
+                sqlx::query(&sql)
+                    .bind(&file(2).hash.0[..])
+                    .execute(&mut other)
+                    .await
+                    .unwrap();
+                gate.release();
+            };
+            let run = async {
+                let clock = || server.time();
+                let (conn, replica, credentials) = (&mut a.conn, &a.replica, &a.credentials);
+                if up {
+                    upload(conn, replica, &server, credentials, &store, clock, 1).await
+                } else {
+                    download(conn, replica, &server, credentials, &store, clock, 1).await
+                }
+            };
+            let ((), report) = tokio::join!(meanwhile, run);
+            report.unwrap();
+            let expected = match change {
+                "none" => vec![file(0), file(1), file(2)],
+                "park" | "delete" => vec![file(0), file(1), file(3)],
+                _ => vec![file(0), file(1)],
+            };
+            assert_eq!(
+                store.with(|s| s.opened.clone()),
+                expected,
+                "up {up}, {change}"
+            );
+        }
+    }
 }

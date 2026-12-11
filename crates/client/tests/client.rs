@@ -3,10 +3,11 @@ mod support;
 
 use std::future::Future;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fongo_sync_client::protocol::api::{
-    BatchPage, ErrorBody, ErrorCode, Notification, ReadBatches, Route, StoredBatch, batches_path,
-    devices_path,
+    BatchPage, CAPABILITIES_PATH, ErrorBody, ErrorCode, Notification, ReadBatches, Route,
+    StoredBatch, batches_path, devices_path,
 };
 use fongo_sync_client::protocol::{
     DeviceId, LibraryId, LibraryKeys, SigningKey, generate_signing_key, random_nonce, seal,
@@ -14,14 +15,14 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Conflict, Held, Replica};
 use fongo_sync_client::{
-    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, SyncReport,
-    Transport, TransportError, add_device, create_library, join_library, max_envelope, sync,
-    sync_with, worth_syncing,
+    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, Standing,
+    SyncReport, Transport, TransportError, add_device, clock_offset, create_library, join_library,
+    max_envelope, sync, sync_with, worth_syncing,
 };
 use sqlx::SqliteConnection;
 use support::{
-    Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, registry, scratch,
-    settle,
+    NOW, Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, registry,
+    scratch, settle,
 };
 
 /// A library made on one device and joined from its recovery code on another.
@@ -321,6 +322,26 @@ async fn the_recovery_keys_envelope_is_refused_and_an_unlisted_signer_blocks_the
         a.settings().await,
         ["after=x", "before=x", "mine=x", "stranger=stranger"]
     );
+    b.sync(&server).await.unwrap();
+    assert_converged(&mut [a, b]).await;
+}
+
+/// Only the relay vouches for the device list, so a signer's being the recovery key is read from
+/// the library's secret, never from the list: a relay that marks a device as a recovery key in
+/// some lists and not in others cannot make devices disagree about its envelopes.
+#[tokio::test]
+async fn a_device_the_relay_marks_as_a_recovery_key_is_still_applied() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    a.sync(&server).await.unwrap();
+    let key = a.credentials.device().verifying_key();
+    server.with(|s| s.marked_recovery = vec![key]);
+    let report = b.sync(&server).await.unwrap();
+    server.with(|s| s.marked_recovery.clear());
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert_eq!(b.settings().await, ["theme=dark"]);
+    a.sync(&server).await.unwrap();
     b.sync(&server).await.unwrap();
     assert_converged(&mut [a, b]).await;
 }
@@ -751,6 +772,78 @@ async fn garbage_and_refusals_from_the_server_are_typed_errors() {
     settle(&mut [a, b], &server).await;
 }
 
+/// An error body a later version of the protocol writes is a refusal, never a malformed answer:
+/// read by its code where this client knows it, otherwise by its fallback where it knows that,
+/// otherwise as a refusal it does not know, whatever other fields the body holds.
+#[tokio::test]
+async fn an_error_body_from_a_later_version_is_read_by_its_fallback() {
+    let server = Server::new();
+    let [mut a, b] = pair(&server).await;
+    a.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    let cases: [(&str, u16, ErrorCode, Option<Standing>); 9] = [
+        (
+            r#"{"code":"not_entitled","message":null}"#,
+            402,
+            ErrorCode::NotEntitled,
+            Some(Standing::NotEntitled),
+        ),
+        (
+            r#"{"code":"library_lapsed","message":3,"fallback":7}"#,
+            402,
+            ErrorCode::LibraryLapsed,
+            Some(Standing::LibraryLapsed),
+        ),
+        (
+            r#"{"code":7,"message":"m","fallback":"library_not_found"}"#,
+            404,
+            ErrorCode::LibraryNotFound,
+            Some(Standing::NoSuchLibrary),
+        ),
+        (r#"{"message":null}"#, 500, ErrorCode::Unknown, None),
+        (
+            r#"{"code":"library_frozen","message":"m","fallback":"not_entitled","detail":{"until":3}}"#,
+            451,
+            ErrorCode::NotEntitled,
+            Some(Standing::NotEntitled),
+        ),
+        (
+            r#"{"code":"library_frozen","message":"m","detail":{"until":3}}"#,
+            451,
+            ErrorCode::Unknown,
+            None,
+        ),
+        (
+            r#"{"code":"library_frozen","fallback":"library_thawing"}"#,
+            451,
+            ErrorCode::Unknown,
+            None,
+        ),
+        (
+            r#"{"code":"library_lapsed","message":"m","fallback":"not_entitled"}"#,
+            402,
+            ErrorCode::LibraryLapsed,
+            Some(Standing::LibraryLapsed),
+        ),
+        (
+            r#"{"code":"library_deleted","message":"m","fallback":"library_not_found","since":7}"#,
+            410,
+            ErrorCode::LibraryDeleted,
+            Some(Standing::LibraryDeleted),
+        ),
+    ];
+    for (body, status, code, standing) in cases {
+        server.respond(move |r| answer_if(r.method == Method::Post, status, body.as_bytes()));
+        let error = a.sync(&server).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Server { status: s, code: c } if s == status && c == code),
+            "{body}: {error:?}"
+        );
+        assert_eq!(error.standing(), standing, "{body}");
+        server.behave();
+    }
+    settle(&mut [a, b], &server).await;
+}
+
 /// A server over a temporary limit fails the sync with an error that reads as temporary and as no
 /// standing; nothing is lost, as the outbox stays and the next sync sends it. Any refusal of a read
 /// or an append already failed the sync; this pins how the error reads.
@@ -802,10 +895,117 @@ async fn a_server_speaking_a_newer_protocol_or_a_wrong_clock_is_named() {
     ));
     server.with(|s| s.caps.protocol_version -= 1);
 
+    // A server that also serves later versions serves this client; one that serves only later
+    // ones, or none this client speaks and an older one, does not.
+    server.with(|s| (s.caps.protocol_version, s.caps.protocol_versions) = (3, vec![1, 2, 3]));
+    a.sync(&server).await.unwrap();
+    server.with(|s| s.caps.protocol_versions = vec![2, 3]);
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::NewerProtocol {
+            server: 3,
+            client: 1
+        })
+    ));
+    server.with(|s| s.caps.protocol_versions = vec![0, 3]);
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::MalformedResponse(_))
+    ));
+    server.with(|s| (s.caps.protocol_version, s.caps.protocol_versions) = (1, vec![2]));
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::MalformedResponse(_))
+    ));
+    server.with(|s| (s.caps.protocol_version, s.caps.protocol_versions) = (1, Vec::new()));
+    // A list written as `null`, as some encoders write an empty one, names the newest alone.
+    server.respond(|r| {
+        let caps = r#"{"protocol_version":1,"protocol_versions":null,"blobs":true,"notifications":false,"skew_secs":300}"#;
+        answer_if(r.target == CAPABILITIES_PATH, 200, caps.as_bytes())
+    });
+    a.sync(&server).await.unwrap();
+    server.behave();
+
     server.with(|s| s.now += 3600);
     assert!(matches!(a.sync(&server).await, Err(Error::ClockSkew)));
     server.with(|s| s.now -= 3600);
     a.sync(&server).await.unwrap();
+}
+
+/// Each sync reports this device's clock less the server's, read from the `Date` header of its
+/// first answer, and `clock_offset` reads it without a sync, as where the clock is too far off for
+/// any signed request to pass; an answer without the header reports none.
+#[tokio::test]
+async fn a_sync_reports_how_far_this_clock_is_from_the_servers() {
+    let server = Server::new();
+    let [mut a, _] = pair(&server).await;
+    assert_eq!(a.sync(&server).await.unwrap().clock_offset, Some(0));
+    server.advance(120);
+    assert_eq!(a.sync(&server).await.unwrap().clock_offset, Some(-120));
+    server.advance(3600);
+    assert!(matches!(a.sync(&server).await, Err(Error::ClockSkew)));
+    assert_eq!(clock_offset(&server, now).await.unwrap(), Some(-3720));
+    assert_eq!(
+        clock_offset(&server, || NOW + 3720 + 5).await.unwrap(),
+        Some(5)
+    );
+    // A date header that does not read, here for its weekday, is passed over for one that does.
+    let caps = server.with(|s| serde_json::to_vec(&s.caps).unwrap());
+    server.respond(move |r| {
+        (r.target == CAPABILITIES_PATH).then(|| Response {
+            status: 200,
+            headers: vec![
+                ("date".into(), "Mon, 06 Nov 1994 08:49:37 GMT".into()),
+                ("Date".into(), support::http_date(NOW + 3713)),
+            ],
+            body: caps.clone(),
+        })
+    });
+    assert_eq!(clock_offset(&server, now).await.unwrap(), Some(-3713));
+    server.behave();
+    server.with(|s| s.dates = false);
+    assert_eq!(clock_offset(&server, now).await.unwrap(), None);
+    server.with(|s| s.now = NOW);
+    assert_eq!(a.sync(&server).await.unwrap().clock_offset, None);
+}
+
+/// A sync reports the change it received stamped furthest ahead of this device's clock, with the
+/// device that sent it; a change stamped behind this device's clock reports none.
+#[tokio::test]
+async fn a_sync_reports_a_change_stamped_ahead_of_this_clock() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let real = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // The replica stamps a's edit by real time; b reads it on a clock an hour behind.
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    a.sync(&server).await.unwrap();
+    let behind = real - 3600;
+    server.with(|s| s.now = behind);
+    let report = sync(&mut b.conn, &b.replica, &server, &b.credentials, || behind)
+        .await
+        .unwrap();
+    let ahead = report.ahead.expect("a change ahead");
+    assert_eq!(ahead.device, a.credentials.device_id());
+    assert!(
+        (3_600_000..3_600_000 + 300_000).contains(&ahead.by_ms),
+        "{ahead:?}"
+    );
+    assert_eq!(report.clock_offset, Some(0));
+
+    a.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    server.with(|s| s.now = NOW);
+    a.sync(&server).await.unwrap();
+    let later = real + 600;
+    server.with(|s| s.now = later);
+    let report = sync(&mut b.conn, &b.replica, &server, &b.credentials, || later)
+        .await
+        .unwrap();
+    assert!(report.received > 0);
+    assert_eq!(report.ahead, None);
+    assert_eq!(b.settings().await, ["font=serif", "theme=dark"]);
 }
 
 #[tokio::test]
@@ -1587,6 +1787,7 @@ async fn a_row_this_database_refuses_is_reported_held_until_a_sync_can_write_it(
             collection: "books".into(),
             gid: book.unwrap(),
             key: None,
+            reason: None,
         }]
     );
     assert!(b.dump().await.is_empty());
@@ -2189,4 +2390,72 @@ async fn an_upgrade_declaring_a_field_over_a_long_value_stops_the_sync_and_loses
         b.lines("SELECT COALESCE(body, '-') FROM notes").await,
         ["-"]
     );
+}
+
+/// A change stamped one millisecond short of the last the clock's text form holds, with its
+/// counter full, is applied and reported; every device that receives it stamps its later edits in
+/// that last millisecond, so a report then names such a device. A device whose clock has issued
+/// every reading there stamps each further edit with its last one: it goes on writing and
+/// syncing, and the replicas converge, the greater value winning between its own edits.
+#[tokio::test]
+async fn a_change_at_the_end_of_the_clock_is_reported_and_devices_go_on_writing() {
+    const LAST_MS: u64 = 0xFFFF_FFFF_FFFF;
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let keys = a.credentials.library().clone();
+    let mut far = setting("far", LAST_MS - 1);
+    for change in &mut far {
+        change.clock.counter = u32::MAX;
+    }
+    server.inject(keys.id, sealed_by(&far, &keys, a.credentials.device()));
+    let t = server.with(|s| s.now);
+    let report = sync(&mut b.conn, &b.replica, &server, &b.credentials, || t)
+        .await
+        .unwrap();
+    let ahead = report.ahead.map(|x| (x.device, x.by_ms));
+    assert_eq!(
+        ahead,
+        Some((a.credentials.device_id(), LAST_MS - 1 - t * 1000))
+    );
+    b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    sync(&mut b.conn, &b.replica, &server, &b.credentials, || t)
+        .await
+        .unwrap();
+    let report = sync(&mut a.conn, &a.replica, &server, &a.credentials, || t)
+        .await
+        .unwrap();
+    let ahead = report.ahead.map(|x| (x.device, x.by_ms));
+    assert_eq!(ahead, Some((b.credentials.device_id(), LAST_MS - t * 1000)));
+
+    // b's clock has issued every reading of the last millisecond.
+    b.run(
+        "UPDATE fongo_meta SET value = 'ffffffffffffffffffff' || substr(value, 21)
+          WHERE key = 'clock'",
+    )
+    .await;
+    for value in ["light", "amber"] {
+        b.run(&format!(
+            "UPDATE settings SET value = '{value}' WHERE key = 'theme'"
+        ))
+        .await;
+        let report = sync(&mut b.conn, &b.replica, &server, &b.credentials, || t)
+            .await
+            .unwrap();
+        assert_eq!(report.sent, 1, "{value}");
+    }
+    for _ in 0..2 {
+        for peer in [&mut a, &mut b] {
+            sync(
+                &mut peer.conn,
+                &peer.replica,
+                &server,
+                &peer.credentials,
+                || t,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    assert_eq!(b.settings().await, ["far=far", "theme=light"]);
+    assert_converged(&mut [a, b]).await;
 }

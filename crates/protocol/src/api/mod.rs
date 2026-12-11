@@ -3,7 +3,32 @@
 //! [`RequestAuth`](crate::RequestAuth) headers.
 //!
 //! Any 2xx status is success; a client does not depend on which one a server sends. Every error
-//! answer is an [`ErrorBody`], and a client acts on its [`ErrorCode`] alone.
+//! answer is an [`ErrorBody`], and a client acts on its [`ErrorCode`] alone, or, where it does not
+//! know that code, on the body's fallback ([`ErrorBody::acted_on`]).
+//!
+//! # Versions and later additions
+//!
+//! A server names the protocol versions it serves in [`Capabilities`]: `protocol_version` is the
+//! newest, and `protocol_versions`, when present, lists every one, the newest among them, as in
+//! `{"protocol_version": 2, "protocol_versions": [1, 2], ...}`. Absent, `null` or empty, the
+//! list is `protocol_version` alone. A client goes on where its own version is served. Otherwise
+//! it fails with a newer protocol where `protocol_version` and every listed version are above its
+//! own, and in any other case takes the answer as malformed, as for
+//! `{"protocol_version": 2, "protocol_versions": [0, 2]}` or
+//! `{"protocol_version": 1, "protocol_versions": [2]}`. A request names no version, and is one of
+//! version 1.
+//!
+//! Later versions add to these messages without breaking the clients from this revision on. A
+//! client ignores any field of a JSON answer it does not know, reads a list in an answer written
+//! as `null` as empty, and reads a code it does not know as [`ErrorCode::Unknown`]. A code added after this revision comes with a fallback that clients
+//! made before the code know, as in
+//! `{"code": "library_lapsed", "message": "...", "fallback": "not_entitled"}`. The two codes this
+//! revision adds carry one too, though every client that reads a fallback knows them:
+//! [`ErrorCode::LibraryLapsed`] falls back to [`ErrorCode::NotEntitled`] and
+//! [`ErrorCode::LibraryDeleted`] to [`ErrorCode::LibraryNotFound`] ([`ErrorCode::fallback`]). A
+//! client reads each field of an error body on its own, so that one it cannot read loses none of
+//! the others. An answer whose code and fallback a client does not know, or that it cannot read
+//! at all, is a refusal it does not know, never a malformed answer.
 //!
 //! [`Capabilities::blobs`] says whether [`BATCHES_CLAIMING_PATH`], the blob routes
 //! ([`BLOB_PATH`] to [`BLOBS_RETIRE_PATH`]), [`SETTLED_PATH`], [`STATUS_PATH`] and
@@ -524,7 +549,17 @@ pub fn notifications_path(library: LibraryId) -> String {
 /// What a server offers. Absent quotas are unlimited or undisclosed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
+    /// The newest protocol version the server serves.
     pub protocol_version: u32,
+    /// Every protocol version the server serves, `protocol_version` among them; absent, `null`
+    /// or empty when it serves that one alone. A request names no version, and is one of
+    /// version 1.
+    #[serde(
+        default,
+        deserialize_with = "null_as_empty",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub protocol_versions: Vec<u32>,
     /// Whether [`BATCHES_CLAIMING_PATH`], the blob routes ([`BLOB_PATH`] to
     /// [`BLOBS_RETIRE_PATH`]), [`SETTLED_PATH`], [`STATUS_PATH`] and [`ENTITLEMENT_PATH`] are
     /// served. While it is false the server deletes no blob; see
@@ -571,6 +606,25 @@ pub struct Capabilities {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// A list in an answer, read as empty where it is `null`, as some encoders write an empty one.
+pub(crate) fn null_as_empty<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+
+impl Capabilities {
+    /// Whether the server serves protocol `version`: [`Capabilities::protocol_versions`] lists
+    /// it or, where that is absent, it is [`Capabilities::protocol_version`].
+    pub fn serves(&self, version: u32) -> bool {
+        if self.protocol_versions.is_empty() {
+            self.protocol_version == version
+        } else {
+            self.protocol_versions.contains(&version)
+        }
+    }
 }
 
 /// Registers a library with its first device and its recovery key. The server must refuse an id
@@ -972,6 +1026,7 @@ impl TryFrom<RawDeviceRecord> for DeviceRecord {
 /// Every key a library knows, in the order they were added.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Devices {
+    #[serde(deserialize_with = "null_as_empty")]
     pub devices: Vec<DeviceRecord>,
 }
 
@@ -1281,6 +1336,7 @@ mod tests {
     fn json_shapes_are_plain() {
         let caps = Capabilities {
             protocol_version: 1,
+            protocol_versions: Vec::new(),
             blobs: false,
             notifications: true,
             skew_secs: 300,

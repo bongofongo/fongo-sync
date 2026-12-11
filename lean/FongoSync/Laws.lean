@@ -84,7 +84,8 @@ theorem apply_twice (s : Strategy) (h : Option (Entry V)) (e : Entry V) :
     apply s (apply s h e) e = apply s h e :=
   FongoSync.apply_twice s h e
 
-/-- Under `Lww`, of two changes at one clock the one with the greater value wins. -/
+/-- Under `Lww`, of two changes at one clock the one with the greater value wins. A permanent
+rule: later versions keep it. -/
 theorem lww_tie (held e : Entry V) (h : held.clock = e.clock) :
     apply .lww (some held) e = some (if compare held.value e.value = .lt then e else held) :=
   apply_lww_tie held e h
@@ -143,7 +144,8 @@ theorem state_set (σ : String → String → Strategy) (cs₁ cs₂ : List (Cha
 
 end Register
 
-/-- Two different `Lww` values at one clock: the greater wins, whichever arrives first. -/
+/-- Two different `Lww` values at one clock: the greater wins, whichever arrives first, in this
+version and every later one. -/
 theorem equal_clocks_take_the_greater_value :
     let σ : String → String → Strategy := fun _ _ => .lww
     let a : Change Value := ⟨"things", 0, "title", .int 1, ⟨1, 0, 1⟩⟩

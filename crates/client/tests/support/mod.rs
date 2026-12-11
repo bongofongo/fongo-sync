@@ -6,6 +6,7 @@
 //! its whole record with the one the request makes.
 
 pub mod blobs;
+pub mod seeded;
 pub mod store;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -102,6 +103,8 @@ pub struct State {
     pub stale_devices: bool,
     /// Keys every device list leaves out.
     pub hidden: Vec<VerifyingKey>,
+    /// Keys every device list marks as a recovery key, as a dishonest relay may.
+    pub marked_recovery: Vec<VerifyingKey>,
     /// Stores this as every registered device's membership proof in place of the one sent, as a
     /// server that drops or mangles the field would.
     pub stored_proof: Option<Option<ListedMemberProof>>,
@@ -119,6 +122,11 @@ pub struct State {
     pub allowance: Option<u64>,
     /// Rewrites each chunk served, given its blob and index.
     tamper_chunk: Option<TamperChunk>,
+    /// Adds to every object of every JSON answer a field no version names, as a later version
+    /// of the protocol may.
+    pub widen: bool,
+    /// Whether every answer carries a `Date` header, from [`State::now`].
+    pub dates: bool,
     /// Rewrites the answer to each begin that does not refuse.
     lie_have: Option<LieHave>,
     /// Answers each `GET` of a blob, `complete` and `whole` with this shape, where it gives one.
@@ -177,6 +185,58 @@ fn error(code: ErrorCode) -> Response {
     }
 }
 
+/// `response` with a field no version names added to every object of its body, where the body is
+/// JSON.
+fn widened(mut response: Response) -> Response {
+    fn widen(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.values_mut().for_each(widen);
+                fields.insert("from_a_later_version".into(), serde_json::json!({"n": [1]}));
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(widen),
+            _ => {}
+        }
+    }
+    let json = response
+        .headers
+        .iter()
+        .any(|(n, v)| n == "content-type" && v == "application/json");
+    if let (true, Ok(mut body)) = (
+        json,
+        serde_json::from_slice::<serde_json::Value>(&response.body),
+    ) {
+        widen(&mut body);
+        response.body = serde_json::to_vec(&body).unwrap();
+    }
+    response
+}
+
+/// Unix time `secs` as an HTTP date, `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn http_date(secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb",
+    ];
+    let (days, of_day) = (secs / 86_400, secs % 86_400);
+    // A proleptic Gregorian date from days since 1970-01-01, counting years from March.
+    let z = days + 719_468;
+    let (era, of_cycle) = (z / 146_097, z % 146_097);
+    let of_era = (of_cycle - of_cycle / 1460 + of_cycle / 36_524 - of_cycle / 146_096) / 365;
+    let of_year = of_cycle - (365 * of_era + of_era / 4 - of_era / 100);
+    let m = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * m + 2) / 5 + 1;
+    let year = era * 400 + of_era + u64::from(m >= 10);
+    format!(
+        "{}, {day:02} {} {year} {:02}:{:02}:{:02} GMT",
+        DAYS[(days % 7) as usize],
+        MONTHS[m as usize],
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60
+    )
+}
+
 fn json<T: serde::Serialize>(status: u16, value: &T) -> Response {
     Response {
         status,
@@ -200,6 +260,7 @@ impl Server {
             state: Mutex::new(State {
                 caps: Capabilities {
                     protocol_version: PROTOCOL_VERSION,
+                    protocol_versions: Vec::new(),
                     blobs: false,
                     notifications: true,
                     skew_secs: 300,
@@ -233,6 +294,7 @@ impl Server {
                 respond: None,
                 stale_devices: false,
                 hidden: Vec::new(),
+                marked_recovery: Vec::new(),
                 stored_proof: None,
                 stored_wrap: None,
                 hold: None,
@@ -240,6 +302,8 @@ impl Server {
                 entitled: true,
                 allowance: None,
                 tamper_chunk: None,
+                widen: false,
+                dates: true,
                 lie_have: None,
                 lie_info: None,
                 store_wrong: None,
@@ -647,6 +711,14 @@ impl Server {
             }
             None => state.handle(&request).unwrap_or_else(error),
         };
+        let mut response = if state.widen {
+            widened(response)
+        } else {
+            response
+        };
+        if state.dates {
+            response.headers.push(("date".into(), http_date(state.now)));
+        }
         state.answered.push(response.body.len());
         if state.hang_at == Some((n, true)) {
             state.hang();
@@ -1211,6 +1283,9 @@ impl State {
                     devices.pop();
                 }
                 devices.retain(|d| !self.hidden.contains(&d.public_key));
+                for d in &mut devices {
+                    d.recovery |= self.marked_recovery.contains(&d.public_key);
+                }
                 Ok(json(200, &Devices { devices }))
             }
             (Route::Devices(id), Method::Post) => {
@@ -1669,10 +1744,13 @@ pub fn is_read(request: &Request) -> bool {
     request.method == Method::Get && request.target.contains("/batches")
 }
 
-/// A directory of its own for one test's files.
+/// A directory of its own for one call's files, even where tests running at once in one process
+/// give the same name.
 pub fn scratch(name: &str) -> std::path::PathBuf {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("client-{name}-{}", std::process::id()));
+        .join(format!("client-{name}-{}-{call}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

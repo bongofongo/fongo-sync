@@ -50,7 +50,8 @@ last of the 2^48 a clock holds: a making dated at exactly 0 reads as such an ado
 (`Made::Adopted`), and a write dated in the last millisecond cannot be followed, so a deletion
 made after it elsewhere loses to it. Writes made while capture is suspended are dated after
 every write captured before the suspend, in no known order among themselves; a row captured before the suspend keeps its
-place, even if it was written again while suspended. A row that cannot be collected yet, such as
+place, even if it was written again while suspended. That rule is permanent: later versions keep
+it. A row that cannot be collected yet, such as
 one naming a row that has no entity yet, waits, and is dated when it is collected at last, so it
 can come after rows written later.
 
@@ -109,7 +110,12 @@ identity column declared with no type, as a blob, or as `ANY` in a `STRICT` tabl
 `1` and `1.0` as two values where a unique index holds them one (an `INTEGER` or `NUMERIC`
 column keeps one such pair, -9223372036854775808 and the real of that value, so of two rows
 that hold them on two replicas each waits on the other); a local dependent naming a
-table or column that does not exist; and a local default whose SQL does not prepare. The
+table or column that does not exist; a local default whose SQL does not prepare; and a
+connection that binds to a statement (`SQLITE_LIMIT_VARIABLE_NUMBER`) fewer variables than the
+kernel's widest statement binds, 11, or than writing a row of a collection binds: one per field,
+one per local default given as a value, and one for the key. A connection that lowers the limit
+after the install holds the rows it cannot write, each reported in `Applied::held` with
+`HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again. Of a
@@ -123,10 +129,19 @@ collections, and 28% more the first time. An
 application that uses `REPLACE`, or an insert or update `OR REPLACE`, on a synced table with a
 unique index must write with `PRAGMA recursive_triggers` on: with it off SQLite runs no trigger
 for a row such a statement removes because another row takes its value, so the removal is never
-collected and the row stays on the other devices. With it on the removal is sent as a delete. A natural
+collected and the row stays on the other devices. With it on the removal is sent as a delete. A row
+`REPLACE` writes at its own key is an edit of the record there, and only its changed fields are
+sent, where SQLite runs no delete trigger for the row it replaces, as with the pragma off. That
+rule is permanent: later versions keep it. With the pragma on, this version collects such a
+replace as the removal of the row and a new record at its key, as it collects a `DELETE` and an
+`INSERT`. A natural
 key holds integers and text. A blob written to a natural key column fails the statement that
 writes it, with SQLite's `JSON cannot hold BLOB values`, as the key the capture triggers record
-is JSON. A real in a key is recorded as the SQLite linked writes it in JSON: the release this
+is JSON, which holds no blob; an install or resume that finds one already there refuses with
+`Error::Registry`, changing nothing. An install looks in a collection's key columns when it
+first takes in the collection's rows, and when the capture triggers on its table are not the ones
+it lays, as after a build that let blobs through; a resume looks in those of every collection it
+compares with its images. Neither looks otherwise. A real in a key is recorded as the SQLite linked writes it in JSON: the release this
 workspace bundles (3.46) writes 15 significant digits, and later ones write every digit. So a
 natural key column that holds reals ties every device, and every reopening of a database, to
 one SQLite release: a key recorded by one release is not the key another records for the same
@@ -278,7 +293,8 @@ The merge rules are a function of the set of changes seen, with no condition on 
 are `model::view` and a replica whose registry had a collection when that collection's changes
 arrived. A field merged by clock takes the change with the later clock and, of two at exactly one
 clock, the greater value; a field merged by greatest value takes the greater value and, of two
-equal ones, the later clock. Values have one total order: NULL, then numbers, then text, blobs and
+equal ones, the later clock. That a tie at one clock goes to the greater value is permanent:
+later versions keep it. Values have one total order: NULL, then numbers, then text, blobs and
 references, each by bytes. Numbers compare exactly as numbers, an integer just below a real of
 equal value, and two values are equal only when identical, so the integer 1 and the real 1.0 stay
 different values.
@@ -376,11 +392,33 @@ anyone who holds the library secret. The storage adapter answers what a device n
 state to follow these rules (see [Files](#files)); the client uploads files and downloads them,
 those of automatic fields and any the application asks for.
 
+Later versions of the protocol add to it without breaking the clients from this revision on. A
+client ignores any field of a JSON answer it does not know, and reads a list written as `null`,
+as some encoders write an empty one, as empty. A server names the versions it serves
+in its capabilities: `protocol_version` is the newest, and `protocol_versions`, when present, lists
+every one, as in `{"protocol_version": 2, "protocol_versions": [1, 2], ...}`; absent, `null` or
+empty, it is `[protocol_version]`. A client goes on where its own version is served. Otherwise it
+fails with `Error::NewerProtocol` where `protocol_version` and every listed version are above its
+own, and in any other case with `Error::MalformedResponse`, as for
+`{"protocol_version": 2, "protocol_versions": [0, 2]}` or
+`{"protocol_version": 1, "protocol_versions": [2]}`. A request names no version, and is one of
+version 1. Every error answer is a body `{"code": "...", "message": "..."}`, and a code added
+after this revision comes with a `fallback` that the clients made before it know. The two codes
+this revision adds carry one too, though every client that reads `fallback` knows them:
+`{"code": "library_lapsed", "message": "...", "fallback": "not_entitled"}` (402: the library's
+subscription lapsed past the read-only stage, and the server serves nothing of it until it is
+renewed) and `{"code": "library_deleted", "message": "...", "fallback": "library_not_found"}`
+(410: the server deleted its copy). A client reads each field of the body on its own, so that a
+`message` or `fallback` it cannot read loses no `code`, and acts on `code` where it knows it,
+otherwise on `fallback` where it knows that; a body whose code and fallback it knows neither of,
+or that it cannot read, is a refusal it does not know, never a malformed answer.
+
 `fongo-sync-client` drives a `Replica` against such a server: `sync` reads what devices appended
 after its cursor, refuses envelopes it cannot trust, waits at one from a signer the device list
 does not hold yet, stops at one a later version of the protocol may have written and reports it,
 so that the application can ask for an update and nothing is skipped, applies the rest, then seals
-and appends the outbox. `step_past` lets an application give up one such envelope that no build
+and appends the outbox. It knows the library's recovery key, whose envelopes it refuses, from the
+library's secret, never from the device list's flag, which only the server vouches for. `step_past` lets an application give up one such envelope that no build
 will read, on the user's say. A sync refuses, before reading or writing anything, a database whose
 capture is suspended or whose kernel tables are missing or of another layout. Each sync also
 checks that the server still holds the log it read and wrote: it reads the envelope at its cursor
@@ -463,7 +501,7 @@ library id, and passes it to `create_library_with_entitlement`, which never stor
 a repeat after a lost response succeeds whatever the token, and the flag is cleared once it does,
 as a create made with stored credentials outside a pending creation could quietly make a deleted
 library again. `Error::standing` says what a refusal means for the device: removed, not a member,
-no such library, not entitled, full, over its file allowance or at the device limit, each with
+no such library, lapsed, deleted, not entitled, full, over its file allowance or at the device limit, each with
 what to tell the user and do. A library that is not entitled is read-only: its syncs still
 receive, and the device's own edits wait in its outbox until a renewed entitlement lets the next
 sync send them. Where the server offers files, `library_status` reads whether the library is
@@ -481,6 +519,28 @@ use the application on that device nor extract its stored secrets, so the applic
 rejoin only behind the recovery code or the device's own lock, never by itself, and warns before
 removing the last device, after which only the recovery code adds one. The protocol carries no
 device names; an application keeps them in its own synced data.
+Each device key is used by one database. A database restored from a backup, or copied to another
+machine, must join the library again as a new device before it syncs, with new credentials from
+the recovery code (`join_library`) or from another device (`Credentials::for_new_device` and
+`add_device`), and the key it was restored under is removed once no database uses it. Under that
+key the server takes it and the database it was taken from for one device, and the settled
+position one of them reports can stand for changes only the other holds, so a file only the other
+refers to can be deleted. The protocol carries no way to tell them apart. A sync that receives a
+change this database's node wrote and this database did not reports it in `applied.shared`, as a
+`SharedNode` that is `here`: the sign of such a copy, though not every copy shows it.
+Each sync reports how far this device's clock is from the server's, `SyncReport::clock_offset`,
+read from the `Date` header of the server's answer, and the change it received stamped furthest
+ahead of this device's clock, `SyncReport::ahead`, with the device that sent it; `clock_offset`
+reads the first without a sync, as where the clock is too far off for the server to take any
+signed request. Nothing is held back or refused for either: a device whose clock runs ahead
+stamps its edits ahead, and they win over later edits made elsewhere until real time catches up,
+so the application warns the user. A change stamped one millisecond short of the last the clock
+holds, with its counter full, carries every device that receives it into that last millisecond:
+there a device's edits no longer move past what it has received, so an edit can lose to one it
+followed, and a device whose clock has issued all 2^32 readings there stamps each further edit
+with the last, so that the greater value wins between its own edits. Writing and syncing go on,
+and the replicas converge. `SyncReport::ahead` reports the change and then the edits of the devices it carried along, each
+the furthest ahead by a millisecond, so it may name a device whose clock is right.
 `sync_with` takes an `Apply` that applies each batch in the client's transaction, so what an
 application derives from the rows an apply touched is committed with them and the cursor, and that
 is called once a pull has read the whole log, before the outbox is sent.
@@ -603,6 +663,19 @@ change of fetch modes. An application using it implements `FileStore` over its o
 5. keeps the store's promises for partial files, below, and may delete partial files that no
    queue row names, which a crash can leave, while no transfer runs;
 6. calls `note_files` for operations it runs itself.
+
+A store that cannot serve a file now, as when the folder holding it is away, answers
+`StoreError::not_now` for it, from any operation: a transfer run lets go of that file and leaves
+its queue row due as it was, keeping a download's progress, with no try counted, no refusal and
+no backoff, and takes the next file in its place, so such files do not count against the run's
+`max_files`. A later run asks again. A run reads the queue ahead of where it works and takes a
+row only while it is still due: one that another run or connection finished or set aside
+meanwhile does not count either, and the run takes the next in its place. A `discard` of a partial file no queue row names any more
+is the exception: what became of the file is decided by then and stands, whatever `discard`
+answers, and a partial file it does not drop is left behind, as a crash can leave one. Every run
+that passes a file away still pays two short write transactions for it, to take and let go of
+its hold, and an upload's run a place in a query to the server, which asks about the files it
+passes over in lists of up to 100.
 
 `may_drop` says yes only when no upload of the content is queued, no automatic field names it,
 nothing of the device's own that could name it is unsent, being sent or appended without its

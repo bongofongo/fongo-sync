@@ -13,17 +13,19 @@ pub enum Error {
     /// The transport had no response to give. Retry later.
     #[error("transport: {0}")]
     Transport(#[source] TransportError),
-    /// The server refused the request.
+    /// The server refused the request. `code` is the one this client acts on: the code the server
+    /// sent where this version knows it, otherwise the fallback the server sent with it where this
+    /// version knows that, otherwise [`ErrorCode::Unknown`].
     #[error("server refused the request ({status}): {}", code.message())]
     Server { status: u16, code: ErrorCode },
     /// The server refused the request's timestamp: this device's clock is too far from the
-    /// server's. The user has to fix the clock.
+    /// server's. The user has to fix the clock; [`crate::clock_offset`] says by how much.
     #[error("this device's clock is too far from the server's")]
     ClockSkew,
     /// The server answered with something the protocol does not allow. Nothing of it was applied.
     #[error("the server's response is malformed: {0}")]
     MalformedResponse(&'static str),
-    /// The server speaks a protocol version this client does not.
+    /// The server serves only protocol versions newer than this client's.
     #[error("the server speaks protocol version {server}; this client speaks {client}")]
     NewerProtocol { server: u32, client: u32 },
     /// One change is too large for any envelope the server accepts, so it can never be sent. A

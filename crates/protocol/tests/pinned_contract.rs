@@ -39,7 +39,8 @@ const LIBRARY: LibraryId = LibraryId([1; 16]);
 const MEMBER_PROOF: &str = "723678f618a4622771c815b2dbcb470f805b2e9d12fad868611edd6b7f9d20d7";
 
 /// Writes `value` as JSON, checks it against `expected`, and checks that `expected` reads back to
-/// `value` and is written again unchanged.
+/// `value` and is written again unchanged, and that it still reads back to `value` with a field a
+/// later version might add in every object: a reader ignores fields it does not know.
 fn pinned<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
     value: &T,
     expected: &str,
@@ -48,10 +49,122 @@ fn pinned<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
     let back: T = serde_json::from_str(expected).unwrap();
     assert_eq!(&back, value, "{expected}");
     assert_eq!(serde_json::to_string(&back).unwrap(), expected);
+    let mut later: serde_json::Value = serde_json::from_str(expected).unwrap();
+    if widened(&mut later) {
+        let back: T = serde_json::from_value(later.clone())
+            .unwrap_or_else(|e| panic!("{later} does not read: {e}"));
+        assert_eq!(&back, value, "{later}");
+    }
 }
 
-/// The codes and their statuses are pinned in `pinned.rs`; this adds the body's keys and the
-/// reading of a code this version does not know.
+/// Adds a field no version names, holding an object, to every object in `value`; whether there
+/// was one.
+fn widened(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for field in fields.values_mut() {
+                widened(field);
+            }
+            fields.insert("from_a_later_version".into(), serde_json::json!({"n": [1]}));
+            true
+        }
+        serde_json::Value::Array(items) => items.iter_mut().fold(false, |any, i| widened(i) | any),
+        _ => false,
+    }
+}
+
+/// A client reads an error body whose code, fallback or both are ones it does not know, with
+/// fields it does not know, as a refusal: by its code where it knows it, otherwise by its
+/// fallback where it knows that, otherwise as [`ErrorCode::Unknown`].
+#[test]
+fn an_error_body_from_a_later_version_reads_by_its_fallback() {
+    let read = |body: serde_json::Value| -> ErrorCode {
+        serde_json::from_value::<ErrorBody>(body.clone())
+            .unwrap_or_else(|e| panic!("{body} does not read: {e}"))
+            .acted_on()
+    };
+    let later = serde_json::json!({"retry": {"after": 3}});
+    for (body, acted_on) in [
+        (
+            serde_json::json!({"code": "library_frozen", "message": "m", "fallback": "not_entitled", "detail": later}),
+            ErrorCode::NotEntitled,
+        ),
+        (
+            serde_json::json!({"code": "library_frozen", "message": "m", "detail": later}),
+            ErrorCode::Unknown,
+        ),
+        (
+            serde_json::json!({"code": "library_frozen", "message": "m", "fallback": "library_thawing"}),
+            ErrorCode::Unknown,
+        ),
+        (
+            serde_json::json!({"code": "library_lapsed", "message": "m", "fallback": "not_entitled"}),
+            ErrorCode::LibraryLapsed,
+        ),
+        (
+            serde_json::json!({"code": "library_deleted", "fallback": "library_not_found"}),
+            ErrorCode::LibraryDeleted,
+        ),
+        (
+            serde_json::json!({"code": "not_found", "message": "m", "fallback": "library_thawing"}),
+            ErrorCode::NotFound,
+        ),
+    ] {
+        assert_eq!(read(body.clone()), acted_on, "{body}");
+    }
+}
+
+/// Each field of an error body is read on its own: one absent, `null` or of another type loses
+/// none of the others.
+#[test]
+fn an_error_body_field_that_does_not_read_loses_none_of_the_others() {
+    let read = |body: serde_json::Value| -> ErrorBody {
+        serde_json::from_value::<ErrorBody>(body.clone())
+            .unwrap_or_else(|e| panic!("{body} does not read: {e}"))
+    };
+    let body = |code, message: &str, fallback| ErrorBody {
+        code,
+        message: message.into(),
+        fallback,
+    };
+    for (json, read_as) in [
+        (
+            serde_json::json!({"code": "device_removed", "message": null}),
+            body(ErrorCode::DeviceRemoved, "", None),
+        ),
+        (
+            serde_json::json!({"code": "device_removed", "message": 7, "fallback": {"a": 1}}),
+            body(ErrorCode::DeviceRemoved, "", None),
+        ),
+        (
+            serde_json::json!({"code": "library_lapsed", "message": "m", "fallback": null}),
+            body(ErrorCode::LibraryLapsed, "m", None),
+        ),
+        (
+            serde_json::json!({"code": 402, "message": "m", "fallback": "not_entitled"}),
+            body(ErrorCode::Unknown, "m", Some(ErrorCode::NotEntitled)),
+        ),
+        (
+            serde_json::json!({"code": null, "fallback": "library_not_found"}),
+            body(ErrorCode::Unknown, "", Some(ErrorCode::LibraryNotFound)),
+        ),
+        (
+            serde_json::json!({"message": "m"}),
+            body(ErrorCode::Unknown, "m", None),
+        ),
+        (serde_json::json!({}), body(ErrorCode::Unknown, "", None)),
+    ] {
+        assert_eq!(read(json.clone()), read_as, "{json}");
+    }
+    assert_eq!(
+        read(serde_json::json!({"code": 402, "fallback": "not_entitled"})).acted_on(),
+        ErrorCode::NotEntitled
+    );
+}
+
+/// The codes and their statuses are pinned in `pinned.rs`; this adds the body's keys, the
+/// fallbacks sent with the codes added since the first, and the reading of a code this version
+/// does not know.
 #[test]
 fn every_error_body_is_a_code_and_a_message() {
     for &code in ErrorCode::ALL {
@@ -64,8 +177,23 @@ fn every_error_body_is_a_code_and_a_message() {
             .keys()
             .map(|k| k.as_str())
             .collect();
-        assert_eq!(keys, ["code", "message"]);
+        let fallback = match code {
+            ErrorCode::LibraryLapsed => Some("not_entitled"),
+            ErrorCode::LibraryDeleted => Some("library_not_found"),
+            _ => None,
+        };
+        match fallback {
+            Some(fallback) => {
+                assert_eq!(keys, ["code", "fallback", "message"]);
+                assert_eq!(body["fallback"], fallback);
+            }
+            None => assert_eq!(keys, ["code", "message"]),
+        }
     }
+    pinned(
+        &ErrorBody::new(ErrorCode::LibraryDeleted),
+        r#"{"code":"library_deleted","message":"the server deleted this library's copy","fallback":"library_not_found"}"#,
+    );
     assert_eq!(
         (ErrorCode::Unknown.as_str(), ErrorCode::Unknown.status()),
         ("unknown", 500)
@@ -74,6 +202,7 @@ fn every_error_body_is_a_code_and_a_message() {
         &ErrorBody {
             code: ErrorCode::BlobMismatch,
             message: "x".into(),
+            fallback: None,
         },
         r#"{"code":"blob_mismatch","message":"x"}"#,
     );
@@ -264,7 +393,8 @@ const WRAP_PROOF: &str = "924c4bdf5afe54d7c40d93340b62f477cffa57f44f8b9d38c553a6
 #[test]
 fn every_capability_field_is_named() {
     let caps = Capabilities {
-        protocol_version: 1,
+        protocol_version: 2,
+        protocol_versions: vec![1, 2],
         blobs: true,
         notifications: true,
         skew_secs: 300,
@@ -281,8 +411,45 @@ fn every_capability_field_is_named() {
     };
     pinned(
         &caps,
-        r#"{"protocol_version":1,"blobs":true,"notifications":true,"skew_secs":300,"max_batch_bytes":1,"max_library_bytes":2,"max_devices":3,"max_page_batches":4,"max_page_bytes":5,"max_blob_bytes":6,"max_query_ids":7,"blob_wait_days":8,"blob_incomplete_days":9,"device_removal":true}"#,
+        r#"{"protocol_version":2,"protocol_versions":[1,2],"blobs":true,"notifications":true,"skew_secs":300,"max_batch_bytes":1,"max_library_bytes":2,"max_devices":3,"max_page_batches":4,"max_page_bytes":5,"max_blob_bytes":6,"max_query_ids":7,"blob_wait_days":8,"blob_incomplete_days":9,"device_removal":true}"#,
     );
+}
+
+/// Every list in an answer a client reads, written as `null`, as some encoders write an empty
+/// one, reads as empty.
+#[test]
+fn a_list_in_an_answer_written_as_null_reads_as_empty() {
+    let devices: Devices = serde_json::from_str(r#"{"devices":null}"#).unwrap();
+    assert!(devices.devices.is_empty());
+    let missing: MissingBlobs = serde_json::from_str(r#"{"missing":null}"#).unwrap();
+    assert!(missing.missing.is_empty());
+    let complete: CompleteBlobs = serde_json::from_str(r#"{"complete":null}"#).unwrap();
+    assert!(complete.complete.is_empty());
+    let state: BlobState = serde_json::from_str(r#"{"complete":false,"have":null}"#).unwrap();
+    assert!(!state.complete && state.have.is_empty());
+    let caps: Capabilities = serde_json::from_str(
+        r#"{"protocol_version":1,"protocol_versions":null,"blobs":true,"notifications":false,"skew_secs":300}"#,
+    )
+    .unwrap();
+    assert!(caps.protocol_versions.is_empty());
+}
+
+/// A list of versions that is absent, `null` or empty names `protocol_version` alone.
+#[test]
+fn capabilities_without_a_list_of_versions_serve_their_newest_alone() {
+    for list in [
+        "",
+        r#","protocol_versions":null"#,
+        r#","protocol_versions":[]"#,
+    ] {
+        let json = format!(
+            r#"{{"protocol_version":2{list},"blobs":true,"notifications":false,"skew_secs":300}}"#
+        );
+        let caps: Capabilities =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json} does not read: {e}"));
+        assert!(caps.protocol_versions.is_empty(), "{json}");
+        assert!(caps.serves(2) && !caps.serves(1), "{json}");
+    }
 }
 
 #[test]

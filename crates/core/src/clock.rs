@@ -69,8 +69,17 @@ impl Clock {
         self.last
     }
 
-    /// A reading for an event that happened at `wall_ms`, which may be in the past. It is later
-    /// than every reading issued or observed before, and the text form holds it.
+    /// A reading for an event that happened at `wall_ms`, which may be in the past. The text form
+    /// holds it, and it is later than every reading issued or observed before, except at the very
+    /// end of the clock (below).
+    ///
+    /// [`Clock::observe`] never adopts a reading in the last millisecond the text form holds, so a
+    /// clock enters it only by its own tick: the first after observing a reading whose counter is
+    /// full one millisecond earlier. There a clock no longer moves past what it observes, so an
+    /// edit made after another device's can lose to it, and once it has issued all 2^32 readings
+    /// of that millisecond it issues the last one again, so that this node's next edit of a field
+    /// ties with its previous one and the merge keeps the greater value. It never fails, wraps or
+    /// issues a reading the text form cannot hold.
     pub fn tick(&mut self, wall_ms: u64) -> Hlc {
         let wall_ms = wall_ms.min(WALL_MAX);
         if wall_ms > self.last.wall_ms {
@@ -83,8 +92,7 @@ impl Clock {
             self.last.counter = 0;
         }
         // Past the last reading the text form holds, the clock issues that reading again rather
-        // than one others would read back as another. Since `observe` never adopts the last
-        // millisecond, reaching it takes billions of ticks after any reading observed.
+        // than one others would read back as another.
         self.last
     }
 
@@ -249,9 +257,27 @@ mod tests {
         let mut clock = Clock::resume(last);
         for wall_ms in [0, WALL_MAX, u64::MAX] {
             let next = clock.tick(wall_ms);
-            assert!(next.encodable());
+            assert_eq!(next, last);
             assert_eq!(Hlc::decode(&next.encode()), Some(next));
         }
+    }
+
+    #[test]
+    fn a_clock_in_the_last_millisecond_does_not_move_past_another_there() {
+        let mut clock = Clock::resume(Hlc {
+            wall_ms: WALL_MAX,
+            counter: 3,
+            node: node(1),
+        });
+        let other = Hlc {
+            wall_ms: WALL_MAX,
+            counter: 1000,
+            node: node(2),
+        };
+        clock.observe(&other);
+        let next = clock.tick(0);
+        assert_eq!((next.wall_ms, next.counter), (WALL_MAX, 4));
+        assert!(next < other);
     }
 
     #[test]

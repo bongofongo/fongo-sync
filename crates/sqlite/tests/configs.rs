@@ -1356,6 +1356,287 @@ async fn a_natural_key_that_includes_the_rowid_installs_and_syncs() {
     );
 }
 
+/// Lowers the number of variables `conn` binds to a statement to `variables`.
+async fn limit_variables(conn: &mut SqliteConnection, variables: c_int) {
+    let mut handle = support::lock(conn).await;
+    // SAFETY: the handle is open and locked.
+    unsafe {
+        ffi::sqlite3_limit(
+            handle.as_raw_handle().as_ptr(),
+            ffi::SQLITE_LIMIT_VARIABLE_NUMBER,
+            variables,
+        )
+    };
+}
+
+/// A registry whose widest row takes more variables to write than the connection binds to a
+/// statement is refused at install, rather than failing the first apply that writes such a row.
+/// One at the limit installs, and an apply writes and rewrites its rows, every field at once.
+#[tokio::test]
+async fn a_row_taking_more_variables_than_the_connection_binds_is_refused_at_install() {
+    for natural in [false, true] {
+        for fields in [11usize, 12] {
+            let names: Vec<String> = (0..fields).map(|i| format!("f{i}")).collect();
+            let columns: Vec<String> = names.iter().map(|n| format!("{n} TEXT NOT NULL")).collect();
+            let table = if natural {
+                format!(
+                    "CREATE TABLE items ({}, PRIMARY KEY (f0))",
+                    columns.join(", ")
+                )
+            } else {
+                format!(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, {})",
+                    columns.join(", ")
+                )
+            };
+            let registry = || {
+                let mut c = if natural {
+                    Collection::natural("items", "items", &["f0"])
+                } else {
+                    Collection::minted("items", "items", "id")
+                };
+                for n in &names {
+                    c = c.field(n);
+                }
+                Registry::new(vec![c]).unwrap()
+            };
+            let case = format!("natural {natural}, {fields} fields");
+            let world = World::new(53);
+            let mut from = world.connect(0).await;
+            let mut to = world.connect(1).await;
+            for conn in [&mut from, &mut to] {
+                sqlx::raw_sql(&table).execute(&mut *conn).await.unwrap();
+            }
+            limit_variables(&mut to, 12).await;
+            if fields == 12 {
+                refused_on(&mut to, registry()).await;
+                continue;
+            }
+            let replica = Replica::new(registry());
+            replica.install(&mut from).await.unwrap();
+            replica.install(&mut to).await.unwrap();
+            let values =
+                |v: &str| -> Vec<String> { names.iter().map(|n| format!("'{v}{n}'")).collect() };
+            let sets = |v: &str| -> Vec<String> {
+                names.iter().map(|n| format!("{n} = '{v}{n}'")).collect()
+            };
+            for sql in [
+                format!(
+                    "INSERT INTO items ({}) VALUES ({})",
+                    names.join(", "),
+                    values("a").join(", ")
+                ),
+                format!("UPDATE items SET {}", sets("b").join(", ")),
+            ] {
+                sqlx::raw_sql(&sql).execute(&mut from).await.unwrap();
+                replica.collect(&mut from).await.unwrap();
+                let outbox = replica.outbox(&mut from, u32::MAX).await.unwrap();
+                replica
+                    .acknowledge(&mut from, outbox.through)
+                    .await
+                    .unwrap();
+                let applied = replica.apply(&mut to, &outbox.changes).await;
+                assert!(applied.is_ok(), "{case}: {applied:?}");
+            }
+            let q = format!("SELECT {} FROM items", names.join(" || ' ' || "));
+            assert_eq!(
+                support::rows(&mut to, &q, &[]).await,
+                support::rows(&mut from, &q, &[]).await,
+                "{case}"
+            );
+            assert_eq!(support::rows(&mut to, &q, &[]).await.len(), 1, "{case}");
+        }
+    }
+}
+
+/// Keeps in `widest` the most variables any statement started on `conn` binds.
+async fn measure_variables(conn: &mut SqliteConnection, widest: &Arc<AtomicUsize>) {
+    unsafe extern "C" fn started(
+        _: std::ffi::c_uint,
+        ctx: *mut c_void,
+        stmt: *mut c_void,
+        _: *mut c_void,
+    ) -> c_int {
+        // SAFETY: `ctx` is the counter leaked for the life of the connection, and `stmt` the
+        // statement starting.
+        let widest = unsafe { &*ctx.cast::<AtomicUsize>() };
+        let bound = unsafe { ffi::sqlite3_bind_parameter_count(stmt.cast()) };
+        widest.fetch_max(usize::try_from(bound).unwrap_or(0), Ordering::Relaxed);
+        0
+    }
+    let mut handle = support::lock(conn).await;
+    let ctx = Arc::into_raw(widest.clone()) as *mut c_void;
+    // SAFETY: the handle is open and locked; the counter outlives the connection, being leaked.
+    let status = unsafe {
+        ffi::sqlite3_trace_v2(
+            handle.as_raw_handle().as_ptr(),
+            ffi::SQLITE_TRACE_STMT as std::ffi::c_uint,
+            Some(started),
+            ctx,
+        )
+    };
+    assert_eq!(status, ffi::SQLITE_OK);
+}
+
+/// [`library`], with a title that reports conflicts.
+fn reporting_library() -> Registry {
+    let mut collections = library().collections().to_vec();
+    collections[1] = Collection::minted("books", "books", "id")
+        .owner("shelf_id", "shelves")
+        .field_reporting_conflicts("title")
+        .field("status")
+        .field("archived")
+        .field("isbn")
+        .identity(&["isbn"]);
+    Registry::new(collections).unwrap()
+}
+
+/// Installs, edits concurrently, merges by identity, deletes, suspends and resumes, settling
+/// after each.
+async fn every_kind_of_work(peers: &mut [Peer]) {
+    let mut hub = Vec::new();
+    for peer in peers.iter_mut() {
+        peer.install().await;
+    }
+    peers[0]
+        .run("INSERT INTO shelves (id, name) VALUES (1, 'S'), (2, 'T')")
+        .await;
+    peers[0]
+        .run("INSERT INTO books (id, shelf_id, title, isbn) VALUES (1, 1, 'Middlemarch', 'x')")
+        .await;
+    peers[0]
+        .run("INSERT INTO notes (id, book_id, body) VALUES (1, 1, 'slow')")
+        .await;
+    settle(peers, &mut hub).await;
+    peers[0]
+        .run("UPDATE books SET title = 'Romola' WHERE id = 1")
+        .await;
+    peers[1]
+        .run("UPDATE books SET title = 'Felix Holt', status = 'read' WHERE id = 1")
+        .await;
+    settle(peers, &mut hub).await;
+    for (i, peer) in peers.iter_mut().enumerate() {
+        peer.run(&format!(
+            "INSERT INTO books (shelf_id, title, isbn) VALUES (2, 'copy {i}', 'y')"
+        ))
+        .await;
+    }
+    settle(peers, &mut hub).await;
+    peers[1].run("DELETE FROM shelves WHERE id = 2").await;
+    peers[1].run("DELETE FROM notes WHERE id = 1").await;
+    settle(peers, &mut hub).await;
+    peers[0].suspend().await;
+    peers[0]
+        .run("UPDATE books SET archived = 1 WHERE id = 1")
+        .await;
+    peers[0].resume(Resume::Send).await;
+    settle(peers, &mut hub).await;
+    same_everywhere(peers, LIBRARY_ROWS).await;
+}
+
+/// An install asks the connection to bind as many variables as the widest statement the kernel
+/// runs, here the record of a local edit's base for a field that reports conflicts: one fewer is
+/// refused, and at that many every kind of work goes through.
+#[tokio::test]
+async fn an_install_asks_for_as_many_variables_as_the_kernels_widest_statement() {
+    let widest = Arc::new(AtomicUsize::new(0));
+    let world = World::new(54);
+    let mut peers = peers_in(&world, 2, LIBRARY, reporting_library).await;
+    for peer in &mut peers {
+        measure_variables(&mut peer.conn, &widest).await;
+    }
+    every_kind_of_work(&mut peers).await;
+    let widest = widest.load(Ordering::Relaxed);
+    assert!(
+        widest > 6,
+        "no statement of the kernel's own was the widest: {widest}"
+    );
+
+    let mut conn = World::new(55).connect(0).await;
+    for sql in LIBRARY {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    limit_variables(&mut conn, (widest - 1) as c_int).await;
+    refused_on(&mut conn, reporting_library()).await;
+    limit_variables(&mut conn, widest as c_int).await;
+    Replica::new(reporting_library())
+        .install(&mut conn)
+        .await
+        .unwrap();
+
+    let world = World::new(54);
+    let mut peers = peers_in(&world, 2, LIBRARY, reporting_library).await;
+    for peer in &mut peers {
+        limit_variables(&mut peer.conn, widest as c_int).await;
+    }
+    every_kind_of_work(&mut peers).await;
+}
+
+/// A connection that binds fewer variables than a row of a collection takes to write, lowered
+/// after the install, holds the rows an apply would write there, each with the reason, until an
+/// apply on a connection that binds enough writes them.
+#[tokio::test]
+async fn a_row_held_for_a_limit_lowered_since_the_install_says_so() {
+    let names: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
+    let columns: Vec<String> = names.iter().map(|n| format!("{n} TEXT")).collect();
+    let table = format!(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, {})",
+        columns.join(", ")
+    );
+    let registry = || {
+        let mut c = Collection::minted("items", "items", "id");
+        for n in &names {
+            c = c.field(n);
+        }
+        Registry::new(vec![c]).unwrap()
+    };
+    let world = World::new(56);
+    let mut from = world.connect(0).await;
+    let mut to = world.connect(1).await;
+    let replica = Replica::new(registry());
+    for conn in [&mut from, &mut to] {
+        sqlx::raw_sql(&table).execute(&mut *conn).await.unwrap();
+        replica.install(&mut *conn).await.unwrap();
+    }
+    limit_variables(&mut to, 12).await;
+    let values: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+    sqlx::raw_sql(&format!(
+        "INSERT INTO items ({}) VALUES ({})",
+        names.join(", "),
+        values.join(", ")
+    ))
+    .execute(&mut from)
+    .await
+    .unwrap();
+    replica.collect(&mut from).await.unwrap();
+    let outbox = replica.outbox(&mut from, u32::MAX).await.unwrap();
+    let applied = replica.apply(&mut to, &outbox.changes).await.unwrap();
+    let reasons: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+    assert_eq!(
+        reasons,
+        [Some(fongo_sync_sqlite::HeldReason::VariableLimit {
+            needed: 13,
+            allowed: 12
+        })]
+    );
+    assert_eq!(
+        support::rows(&mut to, "SELECT f0 FROM items", &[])
+            .await
+            .len(),
+        0
+    );
+
+    limit_variables(&mut to, 13).await;
+    let applied = replica.apply(&mut to, &[]).await.unwrap();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
+    assert_eq!(
+        support::rows(&mut to, "SELECT f0 FROM items", &[])
+            .await
+            .len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn a_table_that_is_only_temporary_or_a_view_is_refused_at_install() {
     for schema in [
@@ -1561,31 +1842,175 @@ async fn text_that_is_not_utf8_is_sent_as_written_or_refused() {
     .await;
 }
 
-/// A blob written to a natural key column is refused where it is written: the key the triggers
-/// record is JSON, which holds none, so the application's own statement fails and changes
-/// nothing.
+/// Two natural keys, one of a column declared `TEXT` and one of a column with no type.
+fn keyed() -> Registry {
+    Registry::new(vec![
+        Collection::natural("tags", "tags", &["tag"])
+            .field("tag")
+            .field("n"),
+        Collection::natural("labels", "labels", &["label"])
+            .field("label")
+            .field("n"),
+    ])
+    .unwrap()
+}
+
+const KEYED: &[&str] = &[
+    "CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)",
+    "CREATE TABLE labels (label NOT NULL PRIMARY KEY, n INTEGER)",
+];
+
+/// Blobs that JSON reads as JSON, `x'00'` as `null` and `x'01'` as `true`, and blobs it refuses.
+const BLOBS: &[&str] = &["x'00'", "x'01'", "x'00ff'", "x''"];
+
+/// A blob written to a natural key column is refused where it is written, whatever it holds: a
+/// key is recorded as JSON, which holds no blob, so the application's own statement fails and
+/// changes nothing.
 #[tokio::test]
-async fn a_blob_written_to_a_text_natural_key_fails_the_write() {
+async fn a_blob_written_to_a_natural_key_fails_the_write() {
     let world = World::new(41);
-    let schema = &["CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER)"];
-    let mut peers = peers_in(&world, 2, schema, tags).await;
-    for write in [
-        "INSERT INTO tags (tag, n) VALUES (x'00ff', 1)",
-        "UPDATE tags SET tag = x'00ff'",
-    ] {
+    let mut peers = peers_in(&world, 2, KEYED, keyed).await;
+    for (table, column) in [("tags", "tag"), ("labels", "label")] {
         peers[0]
-            .run("INSERT OR IGNORE INTO tags (tag, n) VALUES ('a', 1)")
+            .run(&format!(
+                "INSERT INTO {table} ({column}, n) VALUES ('a', 1)"
+            ))
             .await;
-        let written = sqlx::query(write).execute(&mut peers[0].conn).await;
-        assert!(
-            matches!(&written, Err(e) if e.to_string().contains("JSON cannot hold BLOB")),
-            "{write}: {written:?}"
-        );
+        for blob in BLOBS {
+            for write in [
+                format!("INSERT INTO {table} ({column}, n) VALUES ({blob}, 2)"),
+                format!("UPDATE {table} SET {column} = {blob}"),
+            ] {
+                let written = sqlx::query(&write).execute(&mut peers[0].conn).await;
+                assert!(
+                    matches!(&written, Err(e) if e.to_string().contains("JSON cannot hold BLOB")),
+                    "{write}: {written:?}"
+                );
+            }
+        }
     }
     let mut hub = Vec::new();
     settle(&mut peers, &mut hub).await;
-    let read = "SELECT typeof(tag) || ' ' || tag || ' ' || n FROM tags";
-    assert_eq!(same_everywhere(&mut peers, read).await, ["text a 1"]);
+    for read in [
+        "SELECT typeof(tag) || ' ' || tag || ' ' || n FROM tags",
+        "SELECT typeof(label) || ' ' || label || ' ' || n FROM labels",
+    ] {
+        assert_eq!(same_everywhere(&mut peers, read).await, ["text a 1"]);
+    }
+}
+
+/// A blob a natural key column already holds, written before an install or while capture was
+/// suspended, is refused by the install or the resume, which changes nothing.
+#[tokio::test]
+async fn a_blob_already_in_a_natural_key_is_refused_by_an_install_or_a_resume() {
+    for (table, column) in [("tags", "tag"), ("labels", "label")] {
+        for blob in BLOBS {
+            let written = format!("INSERT INTO {table} ({column}, n) VALUES ('a', 1), ({blob}, 2)");
+            let mut schema = KEYED.to_vec();
+            schema.push(&written);
+            refused(&schema, keyed()).await;
+            for how in [Resume::Send, Resume::Baseline] {
+                let mut conn = World::new(43).connect(0).await;
+                for sql in KEYED {
+                    sqlx::query(sql).execute(&mut conn).await.unwrap();
+                }
+                let replica = Replica::new(keyed());
+                replica.install(&mut conn).await.unwrap();
+                replica.suspend(&mut conn).await.unwrap();
+                sqlx::query(&written).execute(&mut conn).await.unwrap();
+                let resumed = replica.resume(&mut conn, how).await;
+                assert!(
+                    matches!(resumed, Err(Error::Registry(_))),
+                    "{written}, {how:?}: {resumed:?}"
+                );
+                assert!(replica.suspended(&mut conn).await.unwrap());
+            }
+        }
+    }
+}
+
+/// Lays on `labels` capture triggers that let a blob into the key, as a build from before the
+/// refusal did.
+async fn unguarded(conn: &mut SqliteConnection) {
+    let triggers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'labels'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    let guard = "iif(typeof(NEW.\"label\") = 'blob', RAISE(ABORT, 'JSON cannot hold BLOB values'), NEW.\"label\")";
+    let mut changed = 0;
+    for (name, sql) in triggers {
+        let earlier = sql.replace(guard, "NEW.\"label\"");
+        if earlier != sql {
+            changed += 1;
+            sqlx::query(&format!("DROP TRIGGER \"{name}\""))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query(&earlier).execute(&mut *conn).await.unwrap();
+        }
+    }
+    assert!(changed > 0, "no trigger refuses a blob in the key");
+}
+
+/// The statements `conn` runs while installing `replica` that look for a blob in a key.
+async fn looks_for_blob_keys(conn: &mut SqliteConnection, replica: &Replica) -> Vec<String> {
+    let statements = support::statements::Statements::watch(conn).await;
+    let installed = replica.install(conn).await;
+    let looked = statements
+        .texts()
+        .into_iter()
+        .filter(|t| t.contains("= 'blob' LIMIT 1"))
+        .collect();
+    assert!(installed.is_ok(), "{installed:?}");
+    looked
+}
+
+/// An install over capture triggers that let a blob into a natural key, laid by a build from
+/// before the refusal, looks in the key columns and refuses a blob the application wrote under
+/// them, changing nothing; over the triggers it lays itself, it does not look.
+#[tokio::test]
+async fn an_install_over_triggers_that_let_a_blob_into_a_key_refuses_the_blob() {
+    let mut conn = World::new(44).connect(0).await;
+    for sql in KEYED {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    let replica = Replica::new(keyed());
+    replica.install(&mut conn).await.unwrap();
+    assert_eq!(
+        looks_for_blob_keys(&mut conn, &replica).await,
+        Vec::<String>::new()
+    );
+    unguarded(&mut conn).await;
+    assert_eq!(looks_for_blob_keys(&mut conn, &replica).await.len(), 1);
+
+    unguarded(&mut conn).await;
+    sqlx::query("INSERT INTO labels (label, n) VALUES (jsonb('[1,2]'), 1), ('plain', 2)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    replica.collect(&mut conn).await.unwrap();
+    let schema = "SELECT name || ' ' || COALESCE(sql, '') FROM sqlite_master ORDER BY name";
+    let before = support::rows(&mut conn, schema, &[]).await;
+    let installed = replica.install(&mut conn).await;
+    assert!(
+        matches!(&installed, Err(Error::Registry(m)) if m.contains("blob")),
+        "{installed:?}"
+    );
+    assert_eq!(support::rows(&mut conn, schema, &[]).await, before);
+    sqlx::query("DELETE FROM labels WHERE typeof(label) = 'blob'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    replica.install(&mut conn).await.unwrap();
+    let written = sqlx::query("INSERT INTO labels (label, n) VALUES (x'01', 3)")
+        .execute(&mut conn)
+        .await;
+    assert!(
+        matches!(&written, Err(e) if e.to_string().contains("JSON cannot hold BLOB")),
+        "{written:?}"
+    );
 }
 
 #[tokio::test]

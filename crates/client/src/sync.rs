@@ -15,6 +15,7 @@ use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Value};
 use fongo_sync_sqlite::{Applied, COLLECT_ROWS, Collected, Conflict, Replica, Touched};
 use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 
+use crate::clock::Ahead;
 use crate::conflicts;
 use crate::credentials::Credentials;
 use crate::error::Error;
@@ -318,6 +319,18 @@ pub struct SyncReport {
     pub held: Duration,
     /// What the sync did about files: claims, the settled report and retirements.
     pub files: FilesReport,
+    /// This device's clock less the server's, in seconds, read from the server's answer to the
+    /// sync's first request as [`clock_offset`](crate::clock_offset) reads it; `None` where that
+    /// answer had no `Date` header this client reads. An application warns the user where it is
+    /// more than a minute or so either way.
+    pub clock_offset: Option<i64>,
+    /// The change this sync received stamped furthest ahead of this device's clock, where one was
+    /// ahead by more than a second. Such a change wins over every edit made before real time
+    /// reaches its clock, and drags forward the clock of every device that merges it. Where this
+    /// device's own clock is behind, every change looks ahead by as much, which
+    /// [`SyncReport::clock_offset`] shows; an application warns the user where a change is ahead
+    /// by a minute or so more than that.
+    pub ahead: Option<Ahead>,
 }
 
 /// One round with the server: reads the envelopes after the stored cursor, applies what other
@@ -856,13 +869,14 @@ async fn run<T: Transport, A: Apply>(
     if let Some(fault) = saved.fault {
         return Err(Error::LogFault(fault));
     }
-    let caps = rpc.capabilities().await?;
+    let (caps, clock_offset) = rpc.capabilities_and_offset().await?;
     let started = now();
     let cursor = saved.cursor;
     let limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
     let mut keys = Keys::new(credentials);
     let mut report = SyncReport::default();
     report.files.offered = caps.blobs;
+    report.clock_offset = clock_offset;
 
     let mut own: HashMap<Digest32, Vec<u64>> = HashMap::new();
     for &(seq, digest) in &saved.appended {
@@ -1775,7 +1789,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                 }
                 opened => opened,
             };
-            if let Opened::Changes(changes) = &opened
+            if let Opened::Changes(_, changes) = &opened
                 && !pull.held.is_empty()
                 && pull.held.len() + changes.len() > steps.pace.apply
             {
@@ -1783,7 +1797,12 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             }
             let before = pull.held.len();
             match opened {
-                Opened::Changes(changes) => pull.held.extend(changes),
+                Opened::Changes(device, changes) => {
+                    if let Some(ahead) = Ahead::of(device, &changes, (rpc.now)()) {
+                        report.ahead = Some(report.ahead.map_or(ahead, |a| a.furthest(ahead)));
+                    }
+                    pull.held.extend(changes)
+                }
                 Opened::Refused(refused) => {
                     pull.skipped.get_or_insert(batch.seq);
                     report.refused_total += 1;
@@ -1996,16 +2015,20 @@ fn check_page(page: &BatchPage, after: u64, limit: u32) -> Result<(), Error> {
 }
 
 /// The keys envelopes may be signed with: this device's own, and the library's device list,
-/// fetched when first needed and again on meeting each device it lacks.
+/// fetched when first needed and again on meeting each device it lacks. The recovery key is known
+/// from the library's secret, never from the list's flag, which only the server vouches for: a
+/// server that marked a device as recovery in some lists and not in others would otherwise have
+/// devices disagree about its envelopes for good.
 struct Keys<'a> {
     credentials: &'a Credentials,
     recovery: DeviceId,
-    devices: Option<HashMap<DeviceId, (VerifyingKey, bool)>>,
+    devices: Option<HashMap<DeviceId, VerifyingKey>>,
     looked_for: HashSet<DeviceId>,
 }
 
 enum Opened {
-    Changes(Vec<Change>),
+    /// The changes, and the device that sent them.
+    Changes(DeviceId, Vec<Change>),
     Refused(Refused),
     /// Signed by a device the list lacks even fetched afresh.
     Unlisted(DeviceId),
@@ -2068,7 +2091,7 @@ impl<'a> Keys<'a> {
             Signer::Unlisted => return Ok(Opened::Unlisted(device)),
         };
         match open(&batch.envelope, self.credentials.library(), |_| Some(key)) {
-            Ok(opened) => Ok(Opened::Changes(opened.changes)),
+            Ok(opened) => Ok(Opened::Changes(device, opened.changes)),
             Err(error) => match later(&error, envelope.epoch, self.credentials.epoch()) {
                 Some(unknown) => newer(Some(device), unknown),
                 None => refuse(Some(device), refusal(error)),
@@ -2098,15 +2121,14 @@ impl<'a> Keys<'a> {
         }
         Ok(match self.devices.as_ref().and_then(|d| d.get(&device)) {
             None => Signer::Unlisted,
-            Some((_, true)) => Signer::Refused(Refusal::RecoveryKey),
-            Some((key, false)) => Signer::Key(*key),
+            Some(key) => Signer::Key(*key),
         })
     }
 
     async fn fetch<T: Transport, N: Fn() -> u64 + Sync>(
         &self,
         rpc: &Rpc<'_, T, N>,
-    ) -> Result<HashMap<DeviceId, (VerifyingKey, bool)>, Error> {
+    ) -> Result<HashMap<DeviceId, VerifyingKey>, Error> {
         let body = rpc
             .call(
                 Method::Get,
@@ -2119,7 +2141,7 @@ impl<'a> Keys<'a> {
         Ok(devices
             .devices
             .into_iter()
-            .map(|d| (DeviceId::of(&d.public_key), (d.public_key, d.recovery)))
+            .map(|d| (DeviceId::of(&d.public_key), d.public_key))
             .collect())
     }
 }

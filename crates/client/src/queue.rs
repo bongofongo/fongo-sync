@@ -153,6 +153,7 @@ pub(crate) async fn add(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Queued {
     pub(crate) file: FileRef,
+    pub(crate) queued_at: i64,
     pub(crate) tries: i64,
     pub(crate) added: i64,
     pub(crate) refusal: Option<FileRefusal>,
@@ -178,48 +179,74 @@ fn row_of(queue: Queue, r: &sqlx::sqlite::SqliteRow) -> Result<Queued, Error> {
     let downloads = queue == Queue::Downloads;
     Ok(Queued {
         file: file_of(r.try_get(0)?, r.try_get(1)?)?,
-        tries: r.try_get(2)?,
-        added: r.try_get(3)?,
-        refusal: FileRefusal::of_code(r.try_get(4)?)?,
+        queued_at: r.try_get(2)?,
+        tries: r.try_get(3)?,
+        added: r.try_get(4)?,
+        refusal: FileRefusal::of_code(r.try_get(5)?)?,
         chunks_done: if downloads {
-            count_of(r.try_get(5)?)?
+            count_of(r.try_get(6)?)?
         } else {
             0
         },
-        requested: downloads && r.try_get::<bool, _>(6)?,
+        requested: downloads && r.try_get::<bool, _>(7)?,
     })
 }
 
 fn columns(queue: Queue) -> &'static str {
     match queue {
-        Queue::Uploads => "hash, size, tries, added, refusal",
-        Queue::Downloads => "hash, size, tries, added, refusal, chunks_done, requested",
+        Queue::Uploads => "hash, size, queued_at, tries, added, refusal",
+        Queue::Downloads => "hash, size, queued_at, tries, added, refusal, chunks_done, requested",
     }
 }
 
-/// Up to `max` rows due at `now`: uploads oldest first; downloads asked for first, then smallest,
-/// then oldest.
+/// Up to `max` rows due at `now`, after `after` in the order they are taken: uploads oldest
+/// first; downloads asked for first, then smallest, then oldest.
 pub(crate) async fn due(
     conn: &mut SqliteConnection,
     queue: Queue,
     library: LibraryId,
     now: u64,
+    after: Option<&Queued>,
     max: usize,
 ) -> Result<Vec<Queued>, Error> {
-    let order = match queue {
-        Queue::Uploads => "queued_at, hash, size",
-        Queue::Downloads => "requested DESC, size, queued_at, hash",
+    let (order, past) = match queue {
+        Queue::Uploads => (
+            "queued_at, hash, size",
+            "(queued_at, hash, size) > (?, ?, ?)",
+        ),
+        Queue::Downloads => (
+            "requested DESC, size, queued_at, hash",
+            "(-requested, size, queued_at, hash) > (?, ?, ?, ?)",
+        ),
     };
-    let rows = sqlx::query(&format!(
-        "SELECT {} FROM {} WHERE library = ? AND retry_at <= ? ORDER BY {order} LIMIT ?",
+    let after_sql = if after.is_some() {
+        format!("AND {past}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT {} FROM {} WHERE library = ? AND retry_at <= ? {after_sql} ORDER BY {order} LIMIT ?",
         columns(queue),
         queue.table()
-    ))
-    .bind(&library.0[..])
-    .bind(at(now))
-    .bind(i64::try_from(max).unwrap_or(i64::MAX))
-    .fetch_all(&mut *conn)
-    .await?;
+    );
+    let mut q = sqlx::query(&sql).bind(&library.0[..]).bind(at(now));
+    if let Some(row) = after {
+        q = match queue {
+            Queue::Uploads => q
+                .bind(row.queued_at)
+                .bind(&row.file.hash.0[..])
+                .bind(size_of(&row.file)?),
+            Queue::Downloads => q
+                .bind(-i64::from(row.requested))
+                .bind(size_of(&row.file)?)
+                .bind(row.queued_at)
+                .bind(&row.file.hash.0[..]),
+        };
+    }
+    let rows = q
+        .bind(i64::try_from(max).unwrap_or(i64::MAX))
+        .fetch_all(&mut *conn)
+        .await?;
     rows.iter().map(|r| row_of(queue, r)).collect()
 }
 
@@ -290,19 +317,32 @@ pub(crate) async fn done(
 /// Seconds a run's hold on a file lasts unless renewed; a run that crashed holds it no longer.
 pub(crate) const LEASE_SECS: u64 = 600;
 
-/// Takes or renews `token`'s hold on `file`'s upload until `now` plus [`LEASE_SECS`], unless
-/// another run holds it; whether this run holds it now. Nothing happens to a row that is gone.
+/// What a run that asked for a row's hold found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Leased {
+    /// This run holds it now.
+    Mine,
+    /// Another run holds it.
+    Held,
+    /// The row is gone, or no longer due: another run or connection finished it or set it aside
+    /// after this run read the queue.
+    Gone,
+}
+
+/// Renews `token`'s hold on `file`'s upload until `now` plus [`LEASE_SECS`], or takes it where the
+/// row is due and no other run holds it. Nothing happens to a row that is gone.
 pub(crate) async fn lease(
     conn: &mut SqliteConnection,
     library: LibraryId,
     file: &FileRef,
     token: &[u8; 16],
     now: u64,
-) -> Result<bool, Error> {
+) -> Result<Leased, Error> {
     let taken = sqlx::query(
         "UPDATE fongo_client_uploads SET lease_owner = ?1, lease_until = ?2
           WHERE library = ?3 AND hash = ?4 AND size = ?5
-            AND (lease_owner IS NULL OR lease_owner = ?1 OR lease_until <= ?6)",
+            AND (lease_owner IS ?1
+                 OR ((lease_owner IS NULL OR lease_until <= ?6) AND retry_at <= ?6))",
     )
     .bind(&token[..])
     .bind(at(now.saturating_add(LEASE_SECS)))
@@ -313,7 +353,24 @@ pub(crate) async fn lease(
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    Ok(taken == 1)
+    if taken == 1 {
+        return Ok(Leased::Mine);
+    }
+    let due: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM fongo_client_uploads
+          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND retry_at <= ?4",
+    )
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .bind(at(now))
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(if due.is_some() {
+        Leased::Held
+    } else {
+        Leased::Gone
+    })
 }
 
 /// Lets go of `token`'s hold on `file`'s row in `queue`, if it has one.
