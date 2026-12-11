@@ -1154,6 +1154,64 @@ async fn credentials_no_create_went_out_with_give_way_to_a_follow() {
     }
 }
 
+/// A remake whose create the transport never sent, as when the server's port refused the
+/// connection, leaves its credentials unmarked, and they give way to a follow. Once a create
+/// with them may have gone out, they stay marked, a repeat that is never sent included.
+#[tokio::test]
+async fn credentials_whose_create_was_never_sent_give_way_to_a_follow() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "unsent").await;
+    delete(&server, &a).await;
+    let code = b.remake(&server).await;
+    let libraries = server.libraries().len();
+    server.unreachable_at(Endpoint::Create, 1);
+    let got = a.remade(&server).await;
+    assert!(
+        matches!(&got, Err(MembershipError::Client(ClientError::Transport(e))) if e.is_unsent()),
+        "{got:?}"
+    );
+    let stored = a.next().await;
+    assert!(!stored.create_sent);
+    assert_eq!(stored.registration, Registration::Pending);
+    a.follow(&server, &code).await;
+    assert_eq!(a.on().await, b.on().await);
+    assert!(a.store.load_next().await.unwrap().is_none());
+    assert_eq!(server.libraries().len(), libraries);
+
+    delete(&server, &a).await;
+    let code = b.remake(&server).await;
+    let libraries = server.libraries().len();
+    server.drop_at(Endpoint::Create, 1);
+    let got = a.remade(&server).await;
+    assert!(
+        matches!(&got, Err(MembershipError::Client(ClientError::Transport(e))) if !e.is_unsent()),
+        "{got:?}"
+    );
+    assert!(a.next().await.create_sent);
+    server.unreachable_at(Endpoint::Create, 1);
+    let got = a.remade(&server).await;
+    assert!(
+        matches!(&got, Err(MembershipError::Client(ClientError::Transport(e))) if e.is_unsent()),
+        "{got:?}"
+    );
+    assert!(a.next().await.create_sent);
+    let got = a.followed(&server, &code).await;
+    assert!(
+        matches!(got, Err(MembershipError::RemakeUnfinished)),
+        "{got:?}"
+    );
+    assert_eq!(server.libraries().len(), libraries);
+
+    a.remake(&server).await;
+    a.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(d.on().await, b.on().await);
+        assert_eq!(d.titles().await, ["Middlemarch"]);
+        assert_eq!(d.notes().await, ["Dorothea reads Casaubon"]);
+    }
+}
+
 /// A move finished while the keychain cannot be asked changes nothing, and is finished once it
 /// answers.
 #[tokio::test]

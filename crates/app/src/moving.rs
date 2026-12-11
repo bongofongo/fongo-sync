@@ -76,12 +76,12 @@ impl<H: Hooks> Library<H> {
     /// Credentials a remake stored stay while the library they made may exist, once a create went
     /// out with them ([`Identity::create_sent`]): a follow, or a remake on another server, is
     /// refused ([`MembershipError::RemakeUnfinished`]). Credentials stored for a create that never
-    /// went out, and those stored for a follow that a remake does not take up, go. Where the
-    /// server refuses for good (the new library deleted or not there, this device removed or
-    /// unknown to it, or a device list in the documented form without this device), the
-    /// credentials stored go, and calling again makes another library; a list in any other form
-    /// is an error, which keeps them. So do credentials whose first create the server refused for
-    /// want of an entitlement ([`MembershipError::EntitlementNeeded`],
+    /// went out, as when the transport could not connect, and those stored for a follow that a
+    /// remake does not take up, go. Where the server refuses for good (the new library deleted or
+    /// not there, this device removed or unknown to it, or a device list in the documented form
+    /// without this device), the credentials stored go, and calling again makes another library; a
+    /// list in any other form is an error, which keeps them. So do credentials whose first create
+    /// the server refused for want of an entitlement ([`MembershipError::EntitlementNeeded`],
     /// [`MembershipError::EntitlementRefused`]); once an earlier create went out with them, that
     /// refusal keeps them, since a repeat may meet the entitlement check before the server finds
     /// the library the earlier one made.
@@ -357,8 +357,13 @@ impl<H: Hooks> Library<H> {
             keep_next(store, &identity).await?;
         }
         let answer = ask_server(transport, &identity.credentials, ask, now).await;
-        identity.registration =
-            registered(store, transport, &identity, ask, marking, answer, now).await?;
+        // Only the mark this attempt set comes off: an earlier create with these credentials may
+        // have reached the server.
+        if marking && matches!(&answer, Err(ClientError::Transport(e)) if e.is_unsent()) {
+            identity.create_sent = false;
+            keep_next(store, &identity).await?;
+        }
+        identity.registration = registered(store, transport, &identity, ask, marking, answer, now).await?;
         keep_next(store, &identity).await?;
         let replica = Replica::clone(self.replica()).with_max_envelope(max);
         // A move that committed and stopped before its switch left `from` for a library whose

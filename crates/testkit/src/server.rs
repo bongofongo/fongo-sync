@@ -258,6 +258,7 @@ struct State {
     hold_on: Option<Endpoint>,
     lose_answer_at: Option<usize>,
     drop_at: Option<(Endpoint, usize)>,
+    unreachable_at: Option<(Endpoint, usize)>,
     reset_after: Option<(Endpoint, usize)>,
     refuse_appends: Option<ErrorCode>,
     refuse_adds: Option<ErrorCode>,
@@ -291,6 +292,7 @@ impl Default for State {
             hold_on: None,
             lose_answer_at: None,
             drop_at: None,
+            unreachable_at: None,
             reset_after: None,
             refuse_appends: None,
             refuse_adds: None,
@@ -669,6 +671,16 @@ impl TestServer {
         });
     }
 
+    /// The `n`-th request from now on to `endpoint`, counted from 1, never reaches the server,
+    /// and the transport knows it ([`TransportError::unsent`]), as when the connection is
+    /// refused.
+    pub fn unreachable_at(&self, endpoint: Endpoint, n: usize) {
+        self.with(|s| {
+            let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            s.unreachable_at = Some((endpoint, seen + n));
+        });
+    }
+
     /// The `n`-th request from now on to `endpoint`, counted from 1, is carried out, then the
     /// transport fails as on a connection reset, so the device does not learn that it was.
     pub fn reset_after(&self, endpoint: Endpoint, n: usize) {
@@ -742,6 +754,7 @@ impl TestServer {
             s.hold_on = None;
             s.lose_answer_at = None;
             s.drop_at = None;
+            s.unreachable_at = None;
             s.reset_after = None;
             s.refuse_appends = None;
             s.refuse_adds = None;
@@ -822,6 +835,9 @@ impl Transport for TestServer {
             let nth = s.endpoints.iter().filter(|e| **e == endpoint).count();
             if s.drop_at == Some((endpoint, nth)) {
                 return Some(Err(TransportError::new("connection reset")));
+            }
+            if s.unreachable_at == Some((endpoint, nth)) {
+                return Some(Err(TransportError::unsent("connection refused")));
             }
             if s.hang_at == Some(s.requests) {
                 return None;

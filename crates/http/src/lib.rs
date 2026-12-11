@@ -25,6 +25,8 @@
 //! - **No redirects.** A redirect would carry the signed headers to a target they were not signed
 //!   for, perhaps on another host, so a 3xx is handed to the client as the answer.
 //! - **No retries.** The client decides what a failed request means, and its next sync tries again.
+//!   A request that never left, because no connection was made for it, fails
+//!   [unsent](fongo_sync_client::TransportError::unsent) ([`unsent`]).
 //! - **Bounded answers.** A read of the log may be large; a file chunk is at most
 //!   [`SEALED_CHUNK_LEN`]; anything else is small JSON. An answer over its bound fails with
 //!   [`Failure::TooLarge`], whatever its `Content-Length` said, rather than exhaust memory.
@@ -208,6 +210,15 @@ impl Failure {
     }
 }
 
+/// Whether `e` came before any byte of the request was written: the request could not be built,
+/// or no connection was made for it (the name did not resolve, the port refused, the TLS
+/// handshake or a proxy's tunnel failed, or connecting timed out). A request is handed to a
+/// connection only once it is made, so a failure after that may follow a partial write and is
+/// never counted here, nor is the whole request's timeout, which may fire after the write.
+pub fn unsent(e: &reqwest::Error) -> bool {
+    e.is_builder() || e.is_connect()
+}
+
 /// The body, refused once it passes `limit` bytes whatever its `Content-Length` said.
 pub async fn read_limited(
     mut response: reqwest::Response,
@@ -276,7 +287,11 @@ impl Transport for HttpTransport {
         let response = builder.send().await.map_err(|e| {
             let failure = Failure::of(&e);
             tracing::debug!(endpoint, %failure, "sync request got no response");
-            TransportError::new(failure)
+            if unsent(&e) {
+                TransportError::unsent(failure)
+            } else {
+                TransportError::new(failure)
+            }
         })?;
         let status = response.status().as_u16();
         let headers = response

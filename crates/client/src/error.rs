@@ -10,7 +10,9 @@ use crate::transport::TransportError;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// The transport had no response to give. Retry later.
+    /// The transport had no response to give. Retry later. Whether the server acted on the
+    /// request is unknown, unless [`TransportError::is_unsent`]; only the calls that say so in
+    /// their documentation report it.
     #[error("transport: {0}")]
     Transport(#[source] TransportError),
     /// The server refused the request. `code` is the one this client acts on: the code the server
@@ -168,6 +170,15 @@ impl Error {
                     ..
                 }
         )
+    }
+
+    /// The same error, but a transport failure no longer says its request was unsent: for a call
+    /// whose earlier request reached the server.
+    pub(crate) fn maybe_sent(self) -> Error {
+        match self {
+            Error::Transport(e) => Error::Transport(e.maybe_sent()),
+            other => other,
+        }
     }
 }
 

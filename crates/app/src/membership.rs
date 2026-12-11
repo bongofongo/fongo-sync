@@ -52,9 +52,10 @@ pub struct Identity {
     pub registration: Registration,
     /// A create went out with these credentials, or may have: the library they name may exist.
     /// A move stores its credentials, then marks them so, and stores them again, just before it
-    /// asks the server to create the library; credentials a move stored for a create keep it
-    /// from going elsewhere while so marked ([`MembershipError::RemakeUnfinished`]), and are
-    /// dropped while not.
+    /// asks the server to create the library, and unmarks them only where it marked them and the
+    /// transport says that create never left ([`fongo_sync_client::TransportError::is_unsent`]).
+    /// Credentials a move stored for a create keep it from going elsewhere while so marked
+    /// ([`MembershipError::RemakeUnfinished`]), and are dropped while not.
     pub create_sent: bool,
     /// The library's link to a subscription on a hosted site, if any ([`Library::start_link`]).
     pub link: Option<Link>,
