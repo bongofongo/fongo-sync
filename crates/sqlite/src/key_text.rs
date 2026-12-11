@@ -62,10 +62,8 @@ pub(crate) fn read(text: &str) -> Option<Vec<Value>> {
     (r.at == r.bytes.len()).then_some(out)
 }
 
-/// Whether the SQLite linked writes a real in JSON as this module does, and reads each real so
-/// written back as itself, as a key not UTF-8 is read through it: read once from a fixed set of
-/// reals that tell apart every way of writing one that SQLite has had, with the smallest and
-/// largest reals, each side of a rounding edge and the endless reals.
+/// Whether the SQLite linked writes a real in JSON as this module does, read once from a fixed
+/// set of reals that tell apart every way of writing one that SQLite has had.
 pub(crate) fn alike(db: &Db) -> Result<bool> {
     static ALIKE: OnceLock<bool> = OnceLock::new();
     if let Some(alike) = ALIKE.get() {
@@ -73,30 +71,14 @@ pub(crate) fn alike(db: &Db) -> Result<bool> {
     }
     let mut alike = true;
     for chunk in probes().chunks(100) {
-        let values: Vec<Value> = chunk.iter().map(|r| Value::Real(*r)).collect();
-        let text = write(&values);
         let marks: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
-        let reads: Vec<String> = (0..chunk.len())
-            .map(|i| format!("json_extract(?{}, '$[{i}]')", chunk.len() + 1))
-            .collect();
-        let mut params = values.clone();
-        params.push(text.clone().map_or(Value::Null, Value::Text));
-        let rows = db.query(
-            &format!(
-                "SELECT json_array({}), {}",
-                marks.join(", "),
-                reads.join(", ")
-            ),
-            &params,
-        )?;
-        let same = rows.first().is_some_and(|row| {
-            text.is_some_and(|t| row[0] == Value::Text(t))
-                && row[1..]
-                    .iter()
-                    .zip(chunk)
-                    .all(|(read, r)| matches!(read, Value::Real(v) if v == r))
+        let values: Vec<Value> = chunk.iter().map(|r| Value::Real(*r)).collect();
+        let rows = db.query(&format!("SELECT json_array({})", marks.join(", ")), &values)?;
+        let written = rows.first().and_then(|r| match &r[0] {
+            Value::Text(t) => Some(t.clone()),
+            _ => None,
         });
-        if !same {
+        if written != write(&values) {
             alike = false;
             break;
         }

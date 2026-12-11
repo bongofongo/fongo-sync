@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fongo_sync_sqlite::core::{Change, Gid, Value};
-use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume};
+use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume, Unsent};
 use sqlx::SqliteConnection;
 use support::world::World;
 
@@ -70,7 +70,7 @@ fn refused_for(result: Result<impl std::fmt::Debug, Error>, collection: &str) {
             assert_eq!(c, collection);
             assert!(release.starts_with("3."), "{release}");
             assert!(
-                e.to_string().ends_with("link SQLite 3.53.2 or later"),
+                e.to_string().ends_with("link SQLite 3.54.1 or later"),
                 "{e}"
             );
         }
@@ -1338,6 +1338,57 @@ async fn rows_keyed_by_endless_reals_removed_and_made_again_in_one_collect_are_s
     );
     assert_eq!(u.rows().await, v.rows().await);
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
+}
+
+/// Rows keyed by a real beside text that is not UTF-8 are held and reported, whatever the real:
+/// a short decimal, a sum, the largest real and an endless one.
+#[tokio::test]
+async fn rows_keyed_by_a_real_beside_text_not_utf8_are_held_and_reported() {
+    let world = World::new(41);
+    let mut probe = world.connect(9).await;
+    if !alike(&mut probe).await {
+        return;
+    }
+    let mut conn = world.connect(0).await;
+    run(
+        &mut conn,
+        "CREATE TABLE z (x REAL NOT NULL, label TEXT NOT NULL, v TEXT, PRIMARY KEY (x, label))",
+    )
+    .await;
+    let replica = Replica::new(
+        Registry::new(vec![
+            Collection::natural("z", "z", &["x", "label"])
+                .field("x")
+                .field("label")
+                .field("v"),
+        ])
+        .unwrap(),
+    );
+    replica.install(&mut conn).await.unwrap();
+    let reals = [
+        "4.763874366e-50",
+        "0.1 + 0.2",
+        "1.7976931348623157e308",
+        "9e999",
+    ];
+    for (i, x) in reals.iter().enumerate() {
+        run(
+            &mut conn,
+            &format!("INSERT INTO z VALUES ({x}, CAST(x'ff6{i}' AS TEXT), 'v{i}')"),
+        )
+        .await;
+    }
+    for _ in 0..2 {
+        let collected = replica.collect_reported(&mut conn).await.unwrap();
+        let held: Vec<(&str, Unsent)> = collected
+            .unsendable
+            .iter()
+            .map(|u| (u.collection.as_str(), u.why))
+            .collect();
+        assert_eq!(held, [("z", Unsent::KeyNotUtf8); 4]);
+    }
+    let outbox = replica.outbox(&mut conn, u32::MAX).await.unwrap();
+    assert!(outbox.changes.is_empty(), "{:?}", outbox.changes);
 }
 
 /// SQLite's work on a connection, in units of 64 virtual machine instructions.

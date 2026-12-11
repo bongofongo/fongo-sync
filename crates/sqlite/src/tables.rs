@@ -323,19 +323,31 @@ fn holds_real(key: &str) -> bool {
     false
 }
 
-/// Whether the table holds a row whose key, as a mark holds it, is `raw`, which is not UTF-8:
-/// read by SQLite, which reads such text as it wrote it. A real in it is refused as
-/// [`refuse_real`] refuses it.
+/// Whether the table holds a row whose key, as a mark holds it, is `raw`, which is not UTF-8: the
+/// row whose key's text is `raw`, looked for through the key's index by its values, a real read
+/// here and the rest read by SQLite, which reads text and integers as it wrote them. A real in it
+/// is refused as [`refuse_real`] refuses it.
 pub(crate) fn holds_raw(db: &Db, c: &Collection, raw: &[u8]) -> Result<bool> {
     let Key::Natural { fields } = &c.key else {
         return Ok(false);
     };
-    refuse_real(db, c, &String::from_utf8_lossy(raw))?;
-    let found: Vec<String> = fields
-        .iter()
-        .enumerate()
-        .map(|(i, f)| format!("{} = json_extract(CAST(?1 AS TEXT), '$[{i}]')", quoted(f)))
-        .collect();
+    let lossy = String::from_utf8_lossy(raw);
+    refuse_real(db, c, &lossy)?;
+    let read = key_text::read(&lossy).filter(|v| v.len() == fields.len());
+    let mut params = vec![Value::Blob(raw.to_vec())];
+    let mut found = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
+        match read.as_ref().map(|v| &v[i]) {
+            Some(Value::Real(r)) => {
+                params.push(Value::Real(*r));
+                found.push(format!("{} = ?{}", quoted(f), params.len()));
+            }
+            _ => found.push(format!(
+                "{} = json_extract(CAST(?1 AS TEXT), '$[{i}]')",
+                quoted(f)
+            )),
+        }
+    }
     let held = db.query(
         &format!(
             "SELECT 1 FROM {} WHERE {} AND {} = CAST(?1 AS TEXT) LIMIT 1",
@@ -343,7 +355,7 @@ pub(crate) fn holds_raw(db: &Db, c: &Collection, raw: &[u8]) -> Result<bool> {
             found.join(" AND "),
             key_json(c, "")
         ),
-        &[Value::Blob(raw.to_vec())],
+        &params,
     )?;
     Ok(!held.is_empty())
 }
