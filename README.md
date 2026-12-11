@@ -518,10 +518,11 @@ this revision adds carry one too, though every client that reads `fallback` know
 `{"code": "library_lapsed", "message": "...", "fallback": "not_entitled"}` (402: the library's
 subscription lapsed past the read-only stage, and the server serves nothing of it until it is
 renewed) and `{"code": "library_deleted", "message": "...", "fallback": "library_not_found"}`
-(410: the server deleted its copy). A client reads each field of the body on its own, so that a
-`message` or `fallback` it cannot read loses no `code`, and acts on `code` where it knows it,
-otherwise on `fallback` where it knows that; a body whose code and fallback it knows neither of,
-or that it cannot read, is a refusal it does not know, never a malformed answer.
+(410: the server deleted its copy, answered on every route of the library; it never creates the
+id again, refusing a create with `library_exists`). A client reads each field of the body on its
+own, so that a `message` or `fallback` it cannot read loses no `code`, and acts on `code` where it
+knows it, otherwise on `fallback` where it knows that; a body whose code and fallback it knows
+neither of, or that it cannot read, is a refusal it does not know, never a malformed answer.
 
 `fongo-sync-client` drives a `Replica` against such a server: `sync` reads what devices appended
 after its cursor, refuses envelopes it cannot trust, waits at one from a signer the device list
