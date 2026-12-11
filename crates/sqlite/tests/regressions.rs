@@ -818,6 +818,95 @@ async fn a_title_moved_off_a_dying_book_outlives_a_twin_deleted_elsewhere() {
     );
 }
 
+/// A replica puts a book on its shelf and retitles it. A replica that took the shelf alone deletes
+/// it, so the book dies where it is the only member of its group. A twin of the book was made
+/// earlier elsewhere, and a replica that took both while they lived made them one; what it sends
+/// arrives only after the book died, and it is never heard from again. The others take the
+/// book's death and the joining in two applies, or only the twin's maker is left and takes the
+/// book, its title, its death and the joining in one. The title is shown, whichever book has the
+/// smaller gid: the twin lives, and the book's title is the latest.
+#[tokio::test]
+#[ignore = "reproduction: a write held only by members that died with no member live moves nowhere once the group has one"]
+async fn a_title_outlives_its_book_dying_before_its_group_has_a_live_member() {
+    for alone in [false, true] {
+        let mut smaller = BTreeSet::new();
+        for _ in 0..64 {
+            let mut hub = Vec::new();
+            let mut joined = Vec::new();
+            let mut peers = make(4, SHELVED, shelved).await;
+            peers[1]
+                .run("INSERT INTO shelves (name) VALUES ('theirs')")
+                .await;
+            peers[1]
+                .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+                .await;
+            let twin = book_made(&peers[1].push(&mut hub).await);
+            later();
+            peers[0]
+                .run("INSERT INTO shelves (name) VALUES ('mine')")
+                .await;
+            peers[0].push(&mut hub).await;
+            peers[2].pull(&hub).await;
+            later();
+            peers[0]
+                .run(
+                    "INSERT INTO books (shelf_id, title, isbn)
+                     SELECT id, 'one', 'i' FROM shelves WHERE name = 'mine'",
+                )
+                .await;
+            let mine = book_made(&peers[0].push(&mut hub).await);
+            peers[3].pull(&hub).await;
+            let alias = peers[3].push(&mut joined).await;
+            assert!(alias.iter().any(|c| c.field == ALIAS), "{alias:#?}");
+            later();
+            peers[0].run("UPDATE books SET title = 'three'").await;
+            peers[0].push(&mut hub).await;
+            later();
+            peers[2]
+                .run("DELETE FROM shelves WHERE name = 'mine'")
+                .await;
+            peers[2].push(&mut hub).await;
+            let mut left = if alone {
+                vec![peers.swap_remove(1)]
+            } else {
+                for peer in peers.iter_mut().take(3) {
+                    peer.pull(&hub).await;
+                }
+                peers.truncate(3);
+                peers
+            };
+            later();
+            hub.extend(joined);
+            settle(&mut left, &mut hub).await;
+            assert!(
+                !hub.iter()
+                    .any(|c| c.gid == mine && c.field == DELETED && c.value == Value::Int(1)),
+                "the book dies with its shelf, not deleted itself"
+            );
+            assert_eq!(
+                same_everywhere(&mut left, "SELECT title FROM books").await,
+                ["three"],
+                "{}, the dying book's gid the {} of the two",
+                if alone {
+                    "the twin's maker alone"
+                } else {
+                    "in two applies"
+                },
+                if mine < twin { "smaller" } else { "larger" }
+            );
+            smaller.insert(mine < twin);
+            if smaller.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(
+            smaller.len(),
+            2,
+            "the trials did not give both orders of the gids"
+        );
+    }
+}
+
 /// `bundle` with every gid it names replaced by one below every gid made at random, keeping the
 /// order of the gids it names.
 fn below_all(bundle: &[Change]) -> Vec<Change> {
