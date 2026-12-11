@@ -137,6 +137,7 @@ fn merged_group(n: u32) -> Vec<Change> {
 /// Collections `c0` to `c{depth - 1}`, two rows in each, each owned through `a` and `b` by both
 /// rows of the one above, so that a row at the bottom has 2^depth chains of owners up to the top;
 /// the work of asking for a row at the bottom.
+#[cfg(feature = "work-counters")]
 fn lattice_work(depth: u32) -> usize {
     let mut collections = vec![Collection::minted("c0").plain("name", Merge::Lww)];
     let mut changes = vec![
@@ -177,6 +178,10 @@ fn lattice_work(depth: u32) -> usize {
     counting.work.get() + queued()
 }
 
+/// Only with the `work-counters` feature: a walk that went down every chain would ask the source
+/// nothing more, every owner being one the evaluator already holds, so only the gids it queues
+/// show the difference.
+#[cfg(feature = "work-counters")]
 #[test]
 fn an_owner_lattice_is_walked_once_per_entity() {
     grows(
