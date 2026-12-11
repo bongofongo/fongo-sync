@@ -231,6 +231,8 @@ impl Files {
 
 struct State {
     libraries: HashMap<LibraryId, Library>,
+    /// Libraries deleted, whose ids are never created again.
+    deleted: HashSet<LibraryId>,
     /// Nonces of requests served, which a request may not use again.
     seen: HashSet<(DeviceId, [u8; 16])>,
     /// The server's clock in unix seconds, or the system's when `None`.
@@ -268,6 +270,7 @@ impl Default for State {
     fn default() -> State {
         State {
             libraries: HashMap::new(),
+            deleted: HashSet::new(),
             seen: HashSet::new(),
             clock: None,
             files: false,
@@ -408,6 +411,16 @@ impl TestServer {
             for library in s.libraries.values_mut() {
                 library.lapsed = true;
             }
+        });
+    }
+
+    /// Deletes `library`'s copy, as a hosted service may once its subscription lapses, and keeps
+    /// a record of its id: from now on every route of the library answers `library_deleted`
+    /// before the request is authenticated, and a create of the id answers `library_exists`.
+    pub fn delete_library(&self, library: LibraryId) {
+        self.with(|s| {
+            s.libraries.remove(&library);
+            s.deleted.insert(library);
         });
     }
 
@@ -828,6 +841,28 @@ fn ids_body(request: &Request) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+/// The library whose path a route is under, if any.
+fn library_of(route: &Route) -> Option<LibraryId> {
+    match *route {
+        Route::Capabilities | Route::Libraries => None,
+        Route::Devices(id)
+        | Route::Batches(id)
+        | Route::BatchesClaiming(id)
+        | Route::Notifications(id)
+        | Route::Blob(id, _)
+        | Route::BlobChunk(id, _, _)
+        | Route::BlobComplete(id, _)
+        | Route::BlobWhole(id, _)
+        | Route::BlobsQuery(id)
+        | Route::BlobsClaim(id)
+        | Route::BlobsRetire(id)
+        | Route::Settled(id)
+        | Route::Status(id)
+        | Route::Entitlement(id)
+        | Route::RemoveDevice(id) => Some(id),
+    }
+}
+
 /// Whether a route is served only while files are offered.
 fn file_route(route: &Route) -> bool {
     matches!(
@@ -900,6 +935,12 @@ impl State {
     }
 
     fn answer(&mut self, request: &Request, endpoint: Endpoint) -> Response {
+        if Route::parse(&request.target)
+            .and_then(|(route, _)| library_of(&route))
+            .is_some_and(|id| self.deleted.contains(&id))
+        {
+            return refusal(ErrorCode::LibraryDeleted);
+        }
         if let Some((status, code)) = &self.refuse_files
             && self.files
             && !matches!(endpoint, Endpoint::ClaimingAppend | Endpoint::Settled)
@@ -1065,7 +1106,7 @@ impl State {
         if create.device_key == create.recovery_key {
             return Err(ErrorCode::MalformedRequest);
         }
-        if self.libraries.contains_key(&create.library) {
+        if self.libraries.contains_key(&create.library) || self.deleted.contains(&create.library) {
             return Err(ErrorCode::LibraryExists);
         }
         if self.requires_entitlement

@@ -2,13 +2,17 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 use fongo_sync_client::protocol::api::{
-    BLOBS_QUERY_PATH, BLOBS_RETIRE_PATH, BlobIds, Capabilities, CreateLibrary, Devices, ErrorBody,
-    ErrorCode, LIBRARIES_PATH, RetireBlobs, devices_path,
+    BATCHES_CLAIMING_PATH, BATCHES_PATH, BLOB_CHUNK_PATH, BLOB_COMPLETE_PATH, BLOB_PATH,
+    BLOB_WHOLE_PATH, BLOBS_CLAIM_PATH, BLOBS_QUERY_PATH, BLOBS_RETIRE_PATH, BlobIds, Capabilities,
+    CreateLibrary, DEVICES_PATH, Devices, ENTITLEMENT_PATH, ErrorBody, ErrorCode, LIBRARIES_PATH,
+    NOTIFICATIONS_PATH, REMOVE_DEVICE_PATH, RetireBlobs, SETTLED_PATH, STATUS_PATH, devices_path,
 };
 use fongo_sync_client::protocol::{BlobId, LibraryId, SigningKey, sign_request};
 use fongo_sync_client::sqlite::core::Value;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
-use fongo_sync_client::{Credentials, Error, Method, Request, Response, Transport};
+use fongo_sync_client::{
+    Credentials, Error, Method, Request, Response, Standing, Transport, create_library_with,
+};
 use fongo_sync_testkit::http::{self, HttpResponse};
 use fongo_sync_testkit::{
     Device, Endpoint, TestServer, assert_converged, join, new_library, settle,
@@ -611,4 +615,121 @@ fn a_body_sent_in_chunks_or_after_100_continue_is_read() {
         b"POST / HTTP/1.1\r\ncontent-length: 1\r\nexpect: something-else\r\n\r\nx",
     );
     assert!(answer.starts_with("HTTP/1.1 417 "), "{answer}");
+}
+
+/// A create whose answer was lost, then the library deleted, then the create repeated: the
+/// server refuses the id, and the device list the repeat reads answers `library_deleted`, which
+/// the repeat reports.
+#[tokio::test]
+#[ignore = "reproduction: a create repeated after its library was deleted reports library_exists"]
+async fn a_create_repeated_after_its_library_was_deleted_reports_it_deleted() {
+    let server = TestServer::new();
+    let made = Credentials::for_new_library().unwrap();
+    server.reset_after(Endpoint::Create, 1);
+    let lost = create_library_with(&server, &made, || server.time()).await;
+    assert!(matches!(lost, Err(Error::Transport(_))), "{lost:?}");
+    assert_eq!(server.libraries(), [made.library_id()]);
+    server.delete_library(made.library_id());
+    let error = create_library_with(&server, &made, || server.time())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Server {
+                code: ErrorCode::LibraryDeleted,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.standing(), Some(Standing::LibraryDeleted));
+    assert!(server.libraries().is_empty());
+}
+
+/// Every route under a deleted library's path answers `library_deleted`, served or not, signed
+/// by a key it listed or not signed at all; a create of its id answers `library_exists`.
+#[tokio::test]
+async fn every_route_of_a_deleted_library_answers_library_deleted() {
+    let server = TestServer::new();
+    let made = new_library(&server).await.unwrap();
+    server.delete_library(made.library_id());
+    let blob = "0".repeat(64);
+    let mut nonce = 10;
+    for template in [
+        DEVICES_PATH,
+        BATCHES_PATH,
+        BATCHES_CLAIMING_PATH,
+        NOTIFICATIONS_PATH,
+        BLOB_PATH,
+        BLOB_CHUNK_PATH,
+        BLOB_COMPLETE_PATH,
+        BLOB_WHOLE_PATH,
+        BLOBS_QUERY_PATH,
+        BLOBS_CLAIM_PATH,
+        BLOBS_RETIRE_PATH,
+        SETTLED_PATH,
+        STATUS_PATH,
+        ENTITLEMENT_PATH,
+        REMOVE_DEVICE_PATH,
+    ] {
+        let template = template.replace("{id}", &blob).replace("{n}", "0");
+        for method in [Method::Get, Method::Post] {
+            nonce += 1;
+            let signed = signed_to(&server, &made, method, &template, Vec::new(), nonce);
+            let unsigned = Request {
+                headers: Vec::new(),
+                ..signed.clone()
+            };
+            for request in [signed, unsigned] {
+                let target = request.target.clone();
+                let answer = server.send(request).await.unwrap();
+                assert_eq!(
+                    (answer.status, code(&answer)),
+                    (410, ErrorCode::LibraryDeleted),
+                    "{method:?} {target}"
+                );
+            }
+        }
+    }
+
+    let device = made.device();
+    let recovery = made.library().recovery_signing_key().verifying_key();
+    let body =
+        serde_json::to_vec(&CreateLibrary::new(made.library_id(), device, recovery)).unwrap();
+    let auth = sign_request(
+        device,
+        "POST",
+        LIBRARIES_PATH,
+        &body,
+        server.time(),
+        [2; 16],
+    );
+    let create = server
+        .send(Request {
+            method: Method::Post,
+            target: LIBRARIES_PATH.to_owned(),
+            headers: auth.headers().into(),
+            body,
+        })
+        .await
+        .unwrap();
+    assert_eq!(code(&create), ErrorCode::LibraryExists);
+}
+
+/// Deleting one library leaves the others served, and a fresh id still creates.
+#[tokio::test]
+async fn a_fresh_id_still_creates_once_another_library_is_deleted() {
+    let server = TestServer::new();
+    let gone = new_library(&server).await.unwrap();
+    let kept = new_library(&server).await.unwrap();
+    server.delete_library(gone.library_id());
+    let fresh = new_library(&server).await.unwrap();
+    let mut listed = server.libraries();
+    listed.sort();
+    let mut expected = vec![kept.library_id(), fresh.library_id()];
+    expected.sort();
+    assert_eq!(listed, expected);
+    let answer = server.send(signed(&server, &kept, [3; 16])).await.unwrap();
+    assert_eq!(answer.status, 200);
 }
