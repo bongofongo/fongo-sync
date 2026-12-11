@@ -333,7 +333,7 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         }
         let now = run.now();
         write(conn, async |tx: &mut SqliteConnection| {
-            files::add_named(tx, library, &files, false).await?;
+            files::add_named(tx, library, &files, false, now).await?;
             queue::add(tx, Queue::Downloads, library, &down, now, false).await
         })
         .await?;
@@ -380,15 +380,14 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// Those lists are all it asks the server about which contents it holds, so that what it asks never
 /// depends on what the store holds or what waits in the queue. A file due whose content the look
 /// asked about goes by that answer. One only the look queued whose content is due to be asked about
-/// again waits for the run whose look asks about it, as the lists take the contents asked about
-/// longest ago first. Any other is tried without asking, as the look drops the upload of each
-/// content it finds the server holds, its store lookup and its size checked first, so that a file
-/// it does not hold, or holds and cannot send, sends nothing. The server learns that this device
-/// holds a file only when it starts to send it, which it does for a file the server lacked when the
-/// look last asked about it, and, without asking, for one the server may hold complete already: one
-/// the look asked about less than a day before, one this device queued as it sealed it or as a
-/// claim found it missing, whose claim already named it to the server, or one queued under an
-/// earlier layout.
+/// again waits for the run whose look asks about it, as the lists take contents in the order they
+/// came due. Any other is tried without asking, as the look drops the upload of each content it
+/// finds the server holds, its store lookup and its size checked first, so that a file it does not
+/// hold, or holds and cannot send, sends nothing. The server learns that this device holds a file
+/// only when it starts to send it, which it does for a file the server lacked when the look last
+/// asked about it, and, without asking, for one the server may hold complete already: one the look
+/// asked about less than a day before, one this device queued as it sealed it or as a claim found
+/// it missing, whose claim already named it to the server, or one queued under an earlier layout.
 ///
 /// One run at a time works on a file, across connections and processes: a run that finds another
 /// holding it leaves it alone. A store failure, or an answer this build does not expect, about
@@ -519,20 +518,22 @@ pub async fn upload<T: Transport, S: FileStore>(
     Ok(report)
 }
 
-/// Makes sure the server holds what this device holds of the contents its state refers to,
-/// whoever named them, and answers, for each content it asked about, whether the server holds it
-/// complete, and how many uploads it dropped as done. Takes up to [`NAMED_LISTS`] lists of the
-/// contents not looked at for a day, those never looked at first; forgets those the state no
-/// longer refers to; asks the server about the rest; queues for upload, as only this look does,
-/// those it lacks that no upload covers and that the store holds or cannot answer for now or at
-/// all, unless the state stopped referring to them meanwhile; and drops each upload, no other run
-/// holding it, of a content the server holds, as an upload done is dropped.
+/// Makes sure the server holds what this device holds of the contents its state refers to, whoever
+/// named them, and answers, for each content it asked about, whether the server holds it complete,
+/// and how many uploads it dropped as done. Takes up to [`NAMED_LISTS`] lists of the contents due,
+/// in the order they came due: one named anew comes due as it is named, and one asked about a day
+/// after it was asked. It forgets those the state no longer refers to; asks the server about the
+/// rest; queues for upload, as only this look does, those it lacks that no upload covers and that
+/// the store holds or cannot answer for now or at all, unless the state stopped referring to them
+/// meanwhile; and drops each upload, no other run holding it, of a content the server holds, as an
+/// upload done is dropped.
 ///
 /// What it asks the server follows the state alone, never what the store holds nor what is queued,
 /// so the server learns nothing of what this device holds or lets go of from it. So the server is
-/// asked about each content the state refers to once a day, and about one named anew in the next
-/// run: on an idle library, a query a day for each list of those contents, and a store lookup only
-/// for a content the server lacks that no upload covers.
+/// asked about each content the state refers to once a day, and about one named anew as soon as the
+/// lists reach it, however many others are named after it: on an idle library, a query a day for
+/// each list of those contents, and a store lookup only for a content the server lacks that no
+/// upload covers.
 async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
@@ -622,7 +623,9 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             .filter_map(|(hash, referred)| (!referred).then_some(*hash))
             .collect();
         files::add_candidates(tx, library, &gone, now).await?;
-        // Left due where an operation named it anew since the read, unless it was never looked at.
+        // Left due where an operation named it anew since the read, which moves its time, unless
+        // one dropped it and named it anew in the very second it was named before, or a day to
+        // the second after it was last asked about.
         for (file, checked_at, _) in &looked {
             sqlx::query(
                 "UPDATE fongo_client_named SET checked_at = ?

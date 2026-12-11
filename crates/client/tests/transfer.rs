@@ -2997,6 +2997,63 @@ async fn an_upload_only_the_look_queued_waits_for_the_run_that_asks_about_it() {
     assert!(b.queue("fongo_client_uploads").await.is_empty());
 }
 
+/// Contents come due in the order they were named or asked about, so a stream of contents named
+/// anew holds back none asked about before. With the server taking lists of two, eight contents
+/// another device names before each run, every six hours, fill each run's lists; still a content
+/// whose bytes arrived after its look goes up in the first run a day after that look, or in the
+/// next where the contents named just before that run sort ahead of it, and one whose store could
+/// not serve it for more than a day goes up in the first run after the store serves it again.
+#[tokio::test]
+async fn a_stream_of_contents_named_anew_holds_back_none_asked_about_before() {
+    for away in [false, true] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        b.download(&server).await.unwrap();
+        server.with(|s| s.caps.max_query_ids = Some(2));
+        let data = bytes(200, 300);
+        let target = FileRef::of(&data);
+        a.book("Middlemarch", "text", target).await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        if away {
+            b.store.put(&data);
+            b.store.set_away(&target, true);
+        }
+        let looked = server.time();
+        b.upload(&server).await.unwrap();
+        if !away {
+            b.store.put(&data);
+        }
+        let mut named = 0usize;
+        let mut up_after = None;
+        for _ in 0..12 {
+            server.advance(DAY / 4);
+            if away && server.time() >= looked + DAY + DAY / 4 {
+                b.store.set_away(&target, false);
+            }
+            for _ in 0..8 {
+                let file = FileRef::of(&bytes((named % 200) as u8, 1000 + named));
+                a.book(&format!("Romola {named}"), "text", file).await;
+                named += 1;
+            }
+            a.sync(&server).await.unwrap();
+            b.sync(&server).await.unwrap();
+            b.upload(&server).await.unwrap();
+            if up_after.is_none() && complete(&server, &b, &target) {
+                up_after = Some(server.time() - looked);
+            }
+        }
+        let up_after = up_after.unwrap_or_else(|| panic!("away {away}: never went up"));
+        if away {
+            assert_eq!(up_after, DAY + DAY / 4, "away");
+        } else {
+            assert!(
+                (DAY..=DAY + DAY / 4).contains(&up_after),
+                "up {up_after} s after its look"
+            );
+        }
+    }
+}
+
 /// Contents the server lacks that the store cannot serve now are queued, as the upload asks the
 /// store again, so however many there are they keep no other content from being looked at: a
 /// content held behind them goes up in the next run, and they go up once the store serves them.
@@ -3269,9 +3326,16 @@ async fn an_upload_only_the_look_queued_is_forgotten_once_the_store_or_the_state
 
 /// A content named anew while the look asks the server about it, as the state stopped referring
 /// to it and then referred to it again, is left due for the next run, which asks about it again,
-/// rather than taken as looked at for a day.
+/// rather than taken as looked at for a day: named by a field fetched on demand, and by one
+/// fetched automatically, which reports it both as named anew and as to fetch.
 #[tokio::test]
 async fn a_content_named_anew_while_the_look_asks_about_it_is_asked_about_in_the_next_run() {
+    for field in ["text", "cover"] {
+        named_anew_while_the_look_asks(field).await;
+    }
+}
+
+async fn named_anew_while_the_look_asks(field: &str) {
     let (server, [mut a, joined]) = blob_server().await;
     let path = support::scratch("named-anew-mid-look").join("b.db");
     let path = path.to_str().unwrap().to_string();
@@ -3282,7 +3346,7 @@ async fn a_content_named_anew_while_the_look_asks_about_it_is_asked_about_in_the
         .await
         .unwrap();
     b.download(&server).await.unwrap();
-    let file = a.write("Middlemarch", "text", &bytes(141, 900)).await;
+    let file = a.write("Middlemarch", field, &bytes(141, 900)).await;
     a.sync(&server).await.unwrap();
     a.upload(&server).await.unwrap();
     b.sync(&server).await.unwrap();
@@ -3304,7 +3368,7 @@ async fn a_content_named_anew_while_the_look_asks_about_it_is_asked_about_in_the
     let (report, ()) = tokio::join!(b.upload(&server), async {
         hold.reached().await;
         for value in [None, Some(file.encode())] {
-            sqlx::query("UPDATE books SET text = ?")
+            sqlx::query(&format!("UPDATE books SET {field} = ?"))
                 .bind(value)
                 .execute(&mut other)
                 .await
@@ -3321,8 +3385,12 @@ async fn a_content_named_anew_while_the_look_asks_about_it_is_asked_about_in_the
         .fetch_one(&mut b.conn)
         .await
         .unwrap();
-    assert_eq!(left, 0);
+    assert_eq!(
+        left,
+        (now - DAY) as i64,
+        "{field}: due from when it was named anew"
+    );
     let before = queries(&server);
     b.upload(&server).await.unwrap();
-    assert_eq!(queries(&server) - before, 1);
+    assert_eq!(queries(&server) - before, 1, "{field}");
 }

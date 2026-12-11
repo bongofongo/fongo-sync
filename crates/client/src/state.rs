@@ -161,7 +161,8 @@ const DOWNLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_downloads (
     PRIMARY KEY (library, hash, size)) WITHOUT ROWID";
 
 /// Contents the state refers to, by content and size, so that the server holds those this device
-/// holds whoever named them: when the server was last asked about each, 0 for never.
+/// holds whoever named them: when the server was last asked about each, or, for one named anew, a
+/// day before it was named, so that it is due from then.
 const NAMED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_named (
     library BLOB NOT NULL,
     hash BLOB NOT NULL,

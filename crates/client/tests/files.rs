@@ -662,9 +662,12 @@ impl World {
         if up && faults && self.side.one_in(3) {
             let shown = self.devices[d].shown().await;
             let due = self.devices[d].due_to_look(server.time()).await;
+            // Not one named at this very time and never asked about since, whose time naming it
+            // anew leaves as it was.
+            let named_now = server.time().saturating_sub(DAY) as i64;
             let aimed: Vec<FileRef> = shown
                 .iter()
-                .filter(|f| due.iter().any(|(g, at)| g == *f && *at > 0))
+                .filter(|f| due.iter().any(|(g, at)| g == *f && *at != named_now))
                 .copied()
                 .collect();
             let pick = if aimed.is_empty() { &shown } else { &aimed };
@@ -844,16 +847,18 @@ impl World {
             self.tally.looking_away += 1;
         }
         device.wire.rename.lock().await.take();
-        // A content named anew during the run, after its device had asked about it, is asked
-        // about again in the next run, as the server may have let it go while nothing named it.
+        // A content named anew during the run, unless it was named at this very time and never
+        // asked about since, is due to be asked about again, as the server may have let it go
+        // while nothing named it.
         let renamed = device.wire.renamed.lock().unwrap().take();
+        let due = server.time().saturating_sub(DAY) as i64;
         if let Some(file) = renamed
-            && looked_before.iter().any(|(f, at)| *f == file && *at > 0)
+            && looked_before.iter().any(|(f, at)| *f == file && *at != due)
         {
             self.tally.renamed += 1;
             let now = device.named().await;
             assert!(
-                now.contains(&(file, 0)),
+                now.iter().any(|(f, at)| *f == file && *at <= due),
                 "device {d} took a content named anew during an upload run as asked about: {now:?}"
             );
         }

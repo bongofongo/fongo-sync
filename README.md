@@ -698,24 +698,25 @@ that the store holds, leaving a file queued already to its own wait and refusal,
 one queued so once the store no longer holds it or the state no longer refers to it. Those lists
 are the only questions an upload asks about which contents the server holds. A queued file whose
 content the look asked about goes by that answer. One only the look queued whose content is due
-to be asked about again waits for the run whose look asks about it, the lists taking the
-contents asked about longest ago first: a walk of the state's references, after an upgrade or a
-change of fetch modes, leaves uploads to the look, so however many contents it finds, nothing is
-sent ahead of the look, which reaches them all in turn. Any other is tried without asking, as
-the look drops the upload of each content it finds the server holds, its store lookup and size
-checked before anything is sent. What it asks follows the state, which every device shares, and
-never what the store holds or what is queued, so the server learns nothing of what a device
-holds or lets go of from it, nor of a file it holds and cannot send. On an idle library the look
-costs a query a day for each list of the contents the state refers to, and a store lookup only
-for one the server lacks. The server learns that a device holds a file only when the device
-starts to send it, which it does for a file the server lacked when the look last asked about it,
-and, without asking, for one the server may hold complete already: one the look asked about less
-than a day before, which another device may have completed since; one this device queued as it
-sealed it or as a claim found it missing, whose claim already told the server that this device
-named it; or one queued under an earlier layout. `may_drop` asks the server about the contents
-named, and so shows it which contents this device holds and may let go of; retiring asks about
-contents nothing refers to, among them those this device uploaded. An application using it
-implements `FileStore` over its own storage and:
+to be asked about again waits for the run whose look asks about it, the lists taking contents in
+the order they came due, one named anew as it is named and one asked about a day after, so that
+no stream of contents named anew holds back one asked about before: a walk of the state's
+references, after an upgrade or a change of fetch modes, leaves uploads to the look, so however
+many contents it finds, nothing is sent ahead of the look, which reaches them all in turn. Any
+other is tried without asking, as the look drops the upload of each content it finds the server
+holds, its store lookup and size checked before anything is sent. What it asks follows the
+state, which every device shares, and never what the store holds or what is queued, so the
+server learns nothing of what a device holds or lets go of from it, nor of a file it holds and
+cannot send. On an idle library the look costs a query a day for each list of the contents the
+state refers to, and a store lookup only for one the server lacks. The server learns that a
+device holds a file only when the device starts to send it, which it does for a file the server
+lacked when the look last asked about it, and, without asking, for one the server may hold
+complete already: one the look asked about less than a day before, which another device may have
+completed since; one this device queued as it sealed it or as a claim found it missing, whose
+claim already told the server that this device named it; or one queued under an earlier layout.
+`may_drop` asks the server about the contents named, and so shows it which contents this device
+holds and may let go of; retiring asks about contents nothing refers to, among them those this
+device uploaded. An application using it implements `FileStore` over its own storage and:
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);
