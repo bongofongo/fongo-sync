@@ -26,9 +26,9 @@
 //!   for, perhaps on another host, so a 3xx is handed to the client as the answer.
 //! - **No retries.** The client decides what a failed request means, and its next sync tries again.
 //! - **Bounded answers.** A read of the log may be large; a file chunk is at most
-//!   [`SEALED_CHUNK_LEN`](fongo_sync_client::protocol::SEALED_CHUNK_LEN); anything else is small
-//!   JSON. An answer over its bound fails with [`Failure::TooLarge`], whatever its
-//!   `Content-Length` said, rather than exhaust memory. Answers are never decompressed.
+//!   [`SEALED_CHUNK_LEN`]; anything else is small JSON. An answer over its bound fails with
+//!   [`Failure::TooLarge`], whatever its `Content-Length` said, rather than exhaust memory.
+//!   Answers are never decompressed.
 //! - **Nothing of a request in an error or in this crate's log lines.** A target carries the
 //!   library's id and the log position being read, and the headers a signature, so neither
 //!   appears: errors say what failed ([`Failure`]) and this crate's `debug` lines name the
