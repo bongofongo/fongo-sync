@@ -41,8 +41,9 @@
 
 use fongo_sync_protocol::{BlobId, LibraryId};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, Row, SqliteConnection};
+use sqlx::{Row, SqliteConnection};
 
+use crate::begin::{reading, writing};
 use crate::error::Error;
 use crate::fault::LogFault;
 
@@ -399,15 +400,8 @@ async fn add_columns(
 /// Makes the client's tables of [`LAYOUT`], upgrading layouts 1 to 5 in place, in one
 /// transaction.
 async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
-    // Made on its own first, as an empty table records no layout: creating a table that exists
-    // writes nothing, so it cannot be what takes the write lock below.
-    sqlx::query(META).execute(&mut *conn).await?;
-    let mut tx = conn.begin().await?;
-    // A write even when it changes no row, so the transaction holds the write lock before it
-    // reads anything, and another connection upgrading at once waits for it in the busy handler.
-    sqlx::query("UPDATE fongo_client_meta SET layout = layout")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = writing(conn).await?;
+    sqlx::query(META).execute(&mut *tx).await?;
     let found = layout(&mut tx).await?;
     if let Layout::None | Layout::One = found {
         if has_column(&mut tx, "fongo_client_state", "through").await? {
@@ -789,7 +783,7 @@ pub(crate) async fn record_fault(
     resets: i64,
     fault: LogFault,
 ) -> Result<LogFault, Error> {
-    let mut tx = conn.begin().await?;
+    let mut tx = writing(conn).await?;
     let stored = record_fault_in(&mut tx, library, resets, fault).await?;
     tx.commit().await?;
     stored.ok_or(Error::ResolvedMeanwhile)
@@ -1180,7 +1174,7 @@ pub async fn step_past(
     if !matches!(layout(conn).await?, Layout::Current) {
         return Err(not_there);
     }
-    let mut tx = conn.begin().await?;
+    let mut tx = writing(conn).await?;
     let found = sqlx::query(
         "UPDATE fongo_client_state SET passing_seq = stopped_seq, passing_digest = stopped_digest
          WHERE library = ? AND stopped_seq = ? AND stopped_digest = ?
@@ -1210,7 +1204,7 @@ pub async fn step_past(
 /// and where the client's own tables are of a later layout than this build's.
 pub async fn cursor(conn: &mut SqliteConnection, library: LibraryId) -> Result<u64, Error> {
     // One transaction, so the checks and the read see one state of the database.
-    let mut tx = conn.begin().await?;
+    let mut tx = reading(conn).await?;
     let cursor = read_cursor(&mut tx, library).await;
     tx.rollback().await?;
     u64::try_from(cursor?.unwrap_or(0)).map_err(|_| corrupt("the cursor is negative"))
@@ -1221,7 +1215,7 @@ pub(crate) async fn read_fault(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<Option<LogFault>, Error> {
-    let mut tx = conn.begin().await?;
+    let mut tx = reading(conn).await?;
     let read = async {
         if !matches!(layout(&mut tx).await?, Layout::Current) {
             return Ok(None);
@@ -1248,7 +1242,7 @@ pub(crate) async fn read_chain(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<(u64, Digest32), Error> {
-    let mut tx = conn.begin().await?;
+    let mut tx = reading(conn).await?;
     let read = async {
         if !matches!(layout(&mut tx).await?, Layout::Current) {
             return Ok((0, chain_start(library)));
@@ -1276,7 +1270,7 @@ pub(crate) async fn resend_all(
     if !matches!(layout(conn).await?, Layout::Current) {
         return Err(Error::NoLogFault);
     }
-    let mut tx = conn.begin().await?;
+    let mut tx = writing(conn).await?;
     let reset = sqlx::query(
         "UPDATE fongo_client_state SET
             cursor = 0, anchor = NULL, anchor_seq = 0, chain_seq = 0, chain = NULL,

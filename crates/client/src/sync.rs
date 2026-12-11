@@ -15,6 +15,7 @@ use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Value};
 use fongo_sync_sqlite::{Applied, COLLECT_ROWS, Collected, Conflict, Replica, Touched};
 use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 
+use crate::begin::writing;
 use crate::clock::Ahead;
 use crate::conflicts;
 use crate::credentials::Credentials;
@@ -1366,11 +1367,8 @@ impl<A: Apply> Steps<'_, A> {
         result
     }
 
-    /// Takes a turn and begins a transaction whose first statement writes, so it waits for the
-    /// write lock at its start, in the busy handler, and never finds at a later write that another
-    /// connection wrote since it first read, which SQLite answers with an error instead of a wait.
-    /// sqlx's `begin_with("BEGIN IMMEDIATE")` would do the same, but a future dropped inside it
-    /// can leave the transaction open with nothing to end it.
+    /// Takes a turn and begins a transaction that takes the write lock as it begins
+    /// ([`writing`]).
     ///
     /// Fails, writing nothing, once a fault is stored or one was resolved since this sync began.
     pub(crate) async fn begin<'c>(
@@ -1379,11 +1377,7 @@ impl<A: Apply> Steps<'_, A> {
     ) -> Result<(Transaction<'c, Sqlite>, Instant), Error> {
         self.turn(conn).await?;
         let began = Instant::now();
-        let mut tx = conn.begin().await?;
-        sqlx::query("UPDATE fongo_client_state SET cursor = cursor WHERE library = ?")
-            .bind(&self.library.0[..])
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = writing(conn).await?;
         if let Err(error) = state::check_turn(&mut tx, self.library, self.resets).await {
             return Err(abandon(tx, error).await);
         }

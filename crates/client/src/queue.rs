@@ -7,8 +7,9 @@
 
 use fongo_sync_protocol::api::BlobInfo;
 use fongo_sync_protocol::{ContentHash, FileRef, LibraryId};
-use sqlx::{Connection, Row, SqliteConnection};
+use sqlx::{Row, SqliteConnection};
 
+use crate::begin::reading;
 use crate::error::Error;
 use crate::state::{self, corrupt};
 
@@ -471,7 +472,7 @@ pub async fn file_status(
     library: LibraryId,
     files: &[FileRef],
 ) -> Result<Vec<FileStatus>, Error> {
-    let mut tx = conn.begin().await?;
+    let mut tx = reading(conn).await?;
     let read = async {
         if !state::current(&mut tx).await? {
             return Ok(vec![FileStatus::Idle; files.len()]);

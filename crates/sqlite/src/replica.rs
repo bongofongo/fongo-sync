@@ -787,7 +787,7 @@ pub(crate) async fn with_db<T>(
 /// they are of another layout. A read that writes nothing.
 pub async fn installed(conn: &mut SqliteConnection) -> Result<bool> {
     with_db(conn, |db| {
-        db.atomically(|db| match state(db)? {
+        db.reading(|db| match state(db)? {
             State::Absent => Ok(false),
             other => other.current().map(|_| true),
         })
@@ -1210,7 +1210,7 @@ impl Replica {
     /// The limit [`Replica::record_max_envelope`] recorded, `None` if none is.
     pub async fn recorded_max_envelope(&self, conn: &mut SqliteConnection) -> Result<Option<u64>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 recorded_max_envelope(db)
             })
@@ -2371,7 +2371,7 @@ impl Replica {
     /// the kernel's tables are missing or of a layout this build cannot upgrade.
     pub async fn suspended(&self, conn: &mut SqliteConnection) -> Result<bool> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 let kernel = read(db)?;
                 if !matches!(kernel.state, State::Older(_)) {
                     kernel.state.current()?;
@@ -2807,7 +2807,7 @@ impl Replica {
         at_most: usize,
     ) -> Result<usize> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 if self.ready(db)? == State::Absent {
                     return Ok(0);
                 }
@@ -2829,7 +2829,7 @@ impl Replica {
 
     pub async fn outbox(&self, conn: &mut SqliteConnection, limit: u32) -> Result<Outbox> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 let rows = db.query(
                     "SELECT seq, collection, gid, field, value, is_ref, clock
@@ -3456,7 +3456,7 @@ impl Replica {
         gid: Gid,
     ) -> Result<BTreeMap<String, Value>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 let Some(c) = self.schema.collection(collection) else {
                     return Ok(BTreeMap::new());
@@ -3557,7 +3557,7 @@ impl Replica {
         gid: Gid,
     ) -> Result<Option<Made>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 let Some(origin) = self.origin_in(db, collection, gid)? else {
                     return Ok(None);
@@ -3616,7 +3616,7 @@ impl Replica {
         fields: &[&str],
     ) -> Result<Option<bool>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 if let Some(c) = self.registry.index(collection).map(|i| self.collection(i))
                     && let Some(f) = fields
@@ -3658,7 +3658,7 @@ impl Replica {
         key: &str,
     ) -> Result<Option<Gid>> {
         with_db(conn, |db| {
-            db.atomically(|db| self.gid_for_key_in(db, collection, key))
+            db.reading(|db| self.gid_for_key_in(db, collection, key))
         })
         .await
     }
@@ -3700,7 +3700,7 @@ impl Replica {
         gid: Gid,
     ) -> Result<(Gid, Option<String>)> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 if self.registry.index(collection).is_none() {
                     return Ok((gid, None));
@@ -3737,7 +3737,7 @@ impl Replica {
     ) -> Result<Option<Gid>> {
         let key = tables::minted_key(local_id);
         with_db(conn, |db| {
-            db.atomically(|db| self.gid_for_key_in(db, collection, &key))
+            db.reading(|db| self.gid_for_key_in(db, collection, &key))
         })
         .await
     }
@@ -3751,7 +3751,7 @@ impl Replica {
         local_ids: &[i64],
     ) -> Result<Vec<Option<Gid>>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 if self.registry.index(collection).is_none() {
                     return Ok(vec![None; local_ids.len()]);
@@ -3780,7 +3780,7 @@ impl Replica {
 
     /// Everything this replica holds that decides what its rows show; see [`Inspection`].
     pub async fn inspect(&self, conn: &mut SqliteConnection) -> Result<Inspection> {
-        with_db(conn, |db| db.atomically(|db| self.inspect_in(db))).await
+        with_db(conn, |db| db.reading(|db| self.inspect_in(db))).await
     }
 
     fn inspect_in(&self, db: &Db) -> Result<Inspection> {

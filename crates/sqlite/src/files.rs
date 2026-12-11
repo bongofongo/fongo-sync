@@ -592,7 +592,7 @@ impl Replica {
         limit: usize,
     ) -> Result<FilePage> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 self.files_in(db, from, limit.max(1))
             })
@@ -779,7 +779,7 @@ impl Replica {
         hashes: &[ContentHash],
     ) -> Result<Vec<bool>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 let asked: BTreeSet<ContentHash> = hashes.iter().copied().collect();
                 let mut shown = BTreeSet::new();
@@ -819,7 +819,7 @@ impl Replica {
         hashes: &[ContentHash],
     ) -> Result<Vec<Option<Fetch>>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 let asked: BTreeSet<ContentHash> = hashes.iter().copied().collect();
                 let mut shown = BTreeSet::new();
@@ -897,7 +897,7 @@ impl Replica {
     /// replica's own that may name a file. A read that writes nothing.
     pub async fn files_to_claim(&self, conn: &mut SqliteConnection) -> Result<Vec<FileRef>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 self.to_claim(db)
             })
@@ -941,7 +941,7 @@ impl Replica {
     /// envelopes landed; the device that sends them does. Read with [`Replica::files_to_claim`]
     /// through [`Replica::settling`]. A few indexed reads; a read that writes nothing.
     pub async fn nothing_pending(&self, conn: &mut SqliteConnection) -> Result<bool> {
-        with_db(conn, |db| db.atomically(|db| Ok(!self.pending(db)?))).await
+        with_db(conn, |db| db.reading(|db| Ok(!self.pending(db)?))).await
     }
 
     fn pending(&self, db: &Db) -> Result<bool> {
@@ -971,7 +971,7 @@ impl Replica {
     /// read that writes nothing.
     pub async fn settling(&self, conn: &mut SqliteConnection) -> Result<Settling> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 let pending = self.pending(db)?;
                 state(db)?.current()?;
                 Ok(Settling {

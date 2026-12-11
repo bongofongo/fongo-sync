@@ -311,8 +311,15 @@ impl Db {
         usize::try_from(limit).unwrap_or(0)
     }
 
+    /// Runs `work`, which only reads, inside a savepoint, so that it reads one state of the
+    /// database. Outside a transaction it begins one deferred, which takes no lock until its first
+    /// read; `work` must not write, and one that does runs in [`Db::atomically_writing`].
+    pub(crate) fn reading<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        self.atomically(work)
+    }
+
     /// Runs `work` inside a savepoint: everything it does is kept, or none of it is.
-    pub(crate) fn atomically<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+    fn atomically<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
         self.exec("SAVEPOINT fongo", &[])?;
         let outcome = work(self).and_then(|out| {
             self.check()?;
