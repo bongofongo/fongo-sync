@@ -34,7 +34,9 @@ pub enum Standing {
     /// [`Standing::NotEntitled`], and the server serves nothing of the library until it is
     /// renewed; it keeps its copy meanwhile. Tell the user that the library is unavailable on this
     /// server until the subscription is renewed. Keep everything on this device, and sync on a
-    /// slow timer: once the subscription is renewed the library is served as before.
+    /// slow timer: once the subscription is renewed the library is served as before. A create
+    /// refused so keeps its credentials pending and is called again after the renewal: the
+    /// library may be the one it made.
     LibraryLapsed,
     /// [`ErrorCode::LibraryDeleted`]: the server deleted its copy of the library, as a hosted
     /// service may after a subscription lapses, and never creates its id again, so a create with

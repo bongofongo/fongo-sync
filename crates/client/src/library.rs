@@ -29,9 +29,12 @@ use crate::transport::{Method, Transport};
 ///
 /// A server never creates a library id again once it deleted the library: the call then fails
 /// with [`ErrorCode::LibraryDeleted`], as when a create whose answer was lost is repeated after
-/// the deletion, or with [`ErrorCode::LibraryLapsed`] where the library's subscription lapsed.
-/// Either is read from the device list the call reads once the id is refused; see
-/// [`Standing`](crate::Standing).
+/// the deletion, read from the device list the call reads once the id is refused; see
+/// [`Standing`](crate::Standing). It fails with [`ErrorCode::LibraryLapsed`] where the library
+/// under this id exists and its subscription lapsed, which lasts only until it is renewed: the
+/// library may be this device's own, from a create whose answer was lost. Keep the credentials,
+/// with their creation still pending, and call again once the subscription is renewed; never
+/// drop pending credentials on this refusal.
 ///
 /// A server over a temporary limit, such as one on how often libraries are created, refuses with
 /// [`ErrorCode::RateLimited`], also when the call checks whether a lost create took effect
@@ -80,9 +83,11 @@ pub async fn create_library_with<T: Transport>(
 ///   existence first, the library these credentials created lists this key removed, which
 ///   [`join_library_with`] restores. Otherwise make new credentials and get a token for them;
 ///   with random ids this practically never happens.
-/// - [`ErrorCode::LibraryDeleted`] or [`ErrorCode::LibraryLapsed`]: the server deleted the
-///   library under this id, or its subscription lapsed, and will not create it again; see
-///   [`Standing`](crate::Standing).
+/// - [`ErrorCode::LibraryDeleted`]: the server deleted the library under this id and will not
+///   create it again; see [`Standing`](crate::Standing).
+/// - [`ErrorCode::LibraryLapsed`]: the library under this id exists and its subscription lapsed;
+///   it may be this device's own, from a create whose answer was lost. Keep the credentials, with
+///   their creation still pending, and call again once the subscription is renewed.
 /// - [`Error::Transport`]: whether the create took effect is unknown. Call again with the same
 ///   credentials.
 pub async fn create_library_with_entitlement<T: Transport>(
