@@ -2043,3 +2043,188 @@ async fn pins_of_an_older_layout_are_shown_across_a_suspended_migration() {
         }
     }
 }
+
+/// Two connections to a new file `path` in `journal` mode, holding the application's tables.
+async fn two_connections(
+    path: &std::path::Path,
+    journal: &str,
+) -> (SqliteConnection, SqliteConnection) {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let mut a = options.connect().await.unwrap();
+    run(&mut a, &format!("PRAGMA journal_mode = {journal}")).await;
+    for sql in SCHEMA {
+        run(&mut a, sql).await;
+    }
+    let b = options.connect().await.unwrap();
+    (a, b)
+}
+
+/// Every call reads which of the kernel's tables there are as of its own transaction, so it
+/// sees what another connection made or dropped since its last call.
+#[tokio::test]
+async fn kernel_tables_another_connection_makes_or_drops_are_seen_at_the_next_call() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("guards-schema-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for journal in ["delete", "wal"] {
+        let path = dir.join(format!("{journal}.db"));
+        let (mut a, mut b) = two_connections(&path, journal).await;
+        let replica = Replica::new(registry());
+        assert!(
+            !fongo_sync_sqlite::installed(&mut a).await.unwrap(),
+            "{journal}"
+        );
+        replica.install(&mut b).await.unwrap();
+        assert!(
+            fongo_sync_sqlite::installed(&mut a).await.unwrap(),
+            "{journal}"
+        );
+        run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+        replica.collect(&mut a).await.unwrap();
+
+        let made: Vec<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'fongo_found' AND sql IS NOT NULL
+              ORDER BY type = 'table' DESC",
+        )
+        .fetch_all(&mut b)
+        .await
+        .unwrap();
+        run(&mut b, "DROP TABLE fongo_found").await;
+        let gone = fongo_sync_sqlite::installed(&mut a).await;
+        assert!(
+            matches!(gone, Err(Error::Corrupt(_))),
+            "{journal}: {gone:?}"
+        );
+        let gone = replica.collect(&mut a).await;
+        assert!(
+            matches!(gone, Err(Error::Corrupt(_))),
+            "{journal}: {gone:?}"
+        );
+
+        for sql in &made {
+            run(&mut b, sql).await;
+        }
+        assert!(
+            fongo_sync_sqlite::installed(&mut a).await.unwrap(),
+            "{journal}"
+        );
+        run(&mut a, "UPDATE books SET title = 'Romola'").await;
+        replica.collect(&mut a).await.unwrap();
+        assert!(sends(&sent(&replica, &mut a).await, "Romola"), "{journal}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A kernel table dropped in an application's transaction is missing to calls made inside it,
+/// and there again once the transaction is rolled back.
+#[tokio::test]
+async fn a_kernel_table_dropped_in_a_transaction_rolled_back_is_there_again() {
+    let world = World::new(11);
+    let (mut c, replica) = installed(&world).await;
+    run(&mut c, "BEGIN").await;
+    run(&mut c, "DROP TABLE fongo_found").await;
+    let gone = fongo_sync_sqlite::installed(&mut c).await;
+    assert!(matches!(gone, Err(Error::Corrupt(_))), "{gone:?}");
+    let gone = replica.collect(&mut c).await;
+    assert!(matches!(gone, Err(Error::Corrupt(_))), "{gone:?}");
+    run(&mut c, "ROLLBACK").await;
+    assert!(fongo_sync_sqlite::installed(&mut c).await.unwrap());
+    replica.collect(&mut c).await.unwrap();
+    assert!(sends(&sent(&replica, &mut c).await, "Romola"));
+}
+
+/// A temporary view named as SQLite's list of tables hides nothing from the kernel: it reads the
+/// list of the database's own schema, so it finds its tables, and every call works.
+#[tokio::test]
+async fn a_temporary_view_named_as_the_list_of_tables_hides_none_of_the_kernel_s() {
+    let world = World::new(64);
+    let mut conn = database(&world, 0).await;
+    let replica = Replica::new(registry());
+    replica.install(&mut conn).await.unwrap();
+    run(
+        &mut conn,
+        "CREATE TEMP VIEW pragma_table_list AS
+           SELECT 'main' AS schema, 'books' AS name, 'table' AS type, 0 AS strict",
+    )
+    .await;
+    assert!(fongo_sync_sqlite::installed(&mut conn).await.unwrap());
+    run(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+    )
+    .await;
+    replica.collect(&mut conn).await.unwrap();
+    replica.install(&mut conn).await.unwrap();
+    assert!(sends(&sent(&replica, &mut conn).await, "Middlemarch"));
+}
+
+/// A table of the application's named as SQLite's list of tables is not read as that list: the
+/// kernel's state is read whole, and an install, which reads the list for a table's strictness,
+/// fails with SQLite's error rather than taking the table for the list.
+#[tokio::test]
+async fn a_table_named_as_the_list_of_tables_is_not_read_as_it() {
+    let world = World::new(65);
+    let mut conn = database(&world, 0).await;
+    let replica = Replica::new(registry());
+    replica.install(&mut conn).await.unwrap();
+    run(
+        &mut conn,
+        "CREATE TABLE pragma_table_list (schema TEXT, name TEXT, type TEXT, strict INTEGER)",
+    )
+    .await;
+    assert!(fongo_sync_sqlite::installed(&mut conn).await.unwrap());
+    run(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+    )
+    .await;
+    replica.collect(&mut conn).await.unwrap();
+    assert!(sends(&sent(&replica, &mut conn).await, "Middlemarch"));
+    match replica.install(&mut conn).await {
+        Err(Error::Sqlite { message, .. }) => assert!(message.contains("pragma_table_list")),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Temporary objects named as the tables SQLite's pragmas read break no call: the kernel reads
+/// each pragma in `main`.
+#[tokio::test]
+async fn temporary_objects_named_as_sqlite_s_pragmas_break_no_call() {
+    for (n, name) in [
+        "pragma_table_info",
+        "pragma_index_list",
+        "pragma_index_info",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for kind in ["VIEW", "TABLE"] {
+            let world = World::new(66 + n as u64);
+            let mut conn = database(&world, 0).await;
+            let replica = Replica::new(registry());
+            replica.install(&mut conn).await.unwrap();
+            let made = match kind {
+                "VIEW" => format!("CREATE TEMP VIEW {name} AS SELECT 'x' AS name"),
+                _ => format!("CREATE TEMP TABLE {name} (name TEXT)"),
+            };
+            run(&mut conn, &made).await;
+            assert!(
+                fongo_sync_sqlite::installed(&mut conn).await.unwrap(),
+                "{kind} {name}"
+            );
+            run(
+                &mut conn,
+                "INSERT INTO books (title) VALUES ('Middlemarch')",
+            )
+            .await;
+            replica.collect(&mut conn).await.unwrap();
+            let again = replica.install(&mut conn).await;
+            assert!(again.is_ok(), "{kind} {name}: {again:?}");
+            assert!(sends(&sent(&replica, &mut conn).await, "Middlemarch"));
+        }
+    }
+}

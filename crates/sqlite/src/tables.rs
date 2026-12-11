@@ -11,6 +11,7 @@ use crate::db::{Db, as_int, as_text, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::key_text;
 use crate::registry::{Collection, Key, LocalDefault, Registry};
+use crate::store::TABLE_LIST;
 
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
 /// removed or another row arrived at; a removal outranks a move. A negative value is not one of
@@ -146,19 +147,12 @@ pub(crate) fn no_blob_in_key(db: &Db, c: &Collection) -> Result<()> {
     Ok(())
 }
 
-/// Whether the capture triggers on `c`'s table are those this build lays for it.
-pub(crate) fn laid(db: &Db, c: &Collection) -> Result<bool> {
-    for sql in triggers(c) {
-        // By its text, which names it: a name the text quotes is stored unquoted.
-        let found = db.query(
-            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND sql = ?1",
-            &[Value::Text(sql)],
-        )?;
-        if found.is_empty() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+/// Whether the capture triggers on `c`'s table are those this build lays for it, given `texts`,
+/// the texts of the triggers in the database whose names start with `fongo`: a trigger whose text
+/// is one this build lays has its name.
+pub(crate) fn laid(texts: &BTreeSet<&str>, c: &Collection) -> bool {
+    // By its text, which names it: a name the text quotes is stored unquoted.
+    triggers(c).iter().all(|sql| texts.contains(sql.as_str()))
 }
 
 /// The condition that picks a row by its key, bound from `?1` on by [`key_params`].
@@ -567,7 +561,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         let declared = |column: &str| info.iter().find(|i| i.name == column);
         let primary: Vec<&ColumnInfo> = info.iter().filter(|i| i.primary).collect();
         let indexed = db.query(
-            "SELECT 1 FROM pragma_index_list(?1, 'main') WHERE origin = 'pk'",
+            "SELECT 1 FROM main.pragma_index_list(?1, 'main') WHERE origin = 'pk'",
             &[Value::Text(table.clone())],
         )?;
         let rowid = match primary[..] {
@@ -622,7 +616,9 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         let strict = !c.identity.is_empty()
             && !db
                 .query(
-                    "SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND name = ?1 AND strict",
+                    &format!(
+                        "SELECT 1 FROM {TABLE_LIST} WHERE schema = 'main' AND name = ?1 AND strict"
+                    ),
                     &[Value::Text(table.clone())],
                 )?
                 .is_empty();
@@ -730,7 +726,7 @@ pub(crate) fn may_hold_real(db: &Db, c: &Collection) -> Result<bool> {
     let info = table_info(db, &c.table)?;
     let strict = !db
         .query(
-            "SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND name = ?1 AND strict",
+            &format!("SELECT 1 FROM {TABLE_LIST} WHERE schema = 'main' AND name = ?1 AND strict"),
             &[Value::Text(c.table.clone())],
         )?
         .is_empty();
@@ -773,7 +769,7 @@ fn hidden(db: &Db, table: &str) -> Result<bool> {
 
 fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
     db.query(
-        "SELECT name, type, pk FROM pragma_table_info(?1, 'main')",
+        "SELECT name, type, pk FROM main.pragma_table_info(?1, 'main')",
         &[Value::Text(table.into())],
     )?
     .iter()
@@ -791,12 +787,12 @@ fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
 /// so that no two rows hold the same values in all of them.
 fn held_unique(db: &Db, table: &str, fields: &[String]) -> Result<bool> {
     let indexes = db.query(
-        "SELECT name FROM pragma_index_list(?1, 'main') WHERE \"unique\" = 1 AND partial = 0",
+        "SELECT name FROM main.pragma_index_list(?1, 'main') WHERE \"unique\" = 1 AND partial = 0",
         &[Value::Text(table.into())],
     )?;
     for index in indexes {
         let columns = db.query(
-            "SELECT name FROM pragma_index_info(?1, 'main')",
+            "SELECT name FROM main.pragma_index_info(?1, 'main')",
             &[index[0].clone()],
         )?;
         let within = |row: &Vec<Value>| matches!(&row[0], Value::Text(n) if fields.contains(n));
@@ -816,7 +812,9 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     for c in registry.collections() {
         let table = sql_text(&c.table);
         let info = db.query(
-            &format!("SELECT name, \"notnull\", pk, type FROM pragma_table_info({table}, 'main')"),
+            &format!(
+                "SELECT name, \"notnull\", pk, type FROM main.pragma_table_info({table}, 'main')"
+            ),
             &[],
         )?;
         if info.is_empty() {
@@ -875,7 +873,9 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
 /// and WITHOUT ROWID tables (always an index).
 fn has_primary_key_index(db: &Db, table: &str) -> Result<bool> {
     let rows = db.query(
-        &format!("SELECT count(*) FROM pragma_index_list({table}, 'main') WHERE origin = 'pk'"),
+        &format!(
+            "SELECT count(*) FROM main.pragma_index_list({table}, 'main') WHERE origin = 'pk'"
+        ),
         &[],
     )?;
     Ok(rows.first().map(|r| as_int(&r[0])).transpose()? != Some(0))

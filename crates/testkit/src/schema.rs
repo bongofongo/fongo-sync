@@ -94,7 +94,7 @@ pub async fn left_out(
     });
     for table in own {
         let keys: Vec<(i64, i64, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, seq, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1, 'main')
+            "SELECT id, seq, \"table\", \"from\", \"to\" FROM main.pragma_foreign_key_list(?1, 'main')
               ORDER BY id, seq",
         )
         .bind(table)
@@ -122,7 +122,7 @@ pub async fn left_out(
             };
             // A key naming no parent columns names the parent's primary key, column by column.
             let primary: Vec<String> = sqlx::query_scalar(
-                "SELECT name FROM pragma_table_info(?1, 'main') WHERE pk > 0 ORDER BY pk",
+                "SELECT name FROM main.pragma_table_info(?1, 'main') WHERE pk > 0 ORDER BY pk",
             )
             .bind(parent)
             .fetch_all(&mut *conn)

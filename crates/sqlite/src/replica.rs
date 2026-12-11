@@ -783,12 +783,28 @@ fn drop_kernel(db: &Db, kind: &str) -> Result<()> {
 }
 
 fn drop_made(db: &Db, kind: &str, made: impl Fn(&str, &str) -> bool) -> Result<()> {
-    let names = db.query(
+    drop_listed(db, kind, &named_fongo(db, kind)?, made)
+}
+
+/// The name and text of every object of type `kind` whose name starts with `fongo`.
+fn named_fongo(db: &Db, kind: &str) -> Result<Vec<(String, String)>> {
+    let rows = db.query(
         "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = ?1 AND name LIKE 'fongo%'",
         &[Value::Text(kind.into())],
     )?;
-    for row in names {
-        let name = as_text(&row[0])?;
+    rows.iter()
+        .map(|row| Ok((as_text(&row[0])?.to_string(), as_text(&row[1])?.to_string())))
+        .collect()
+}
+
+/// Drops those of `listed`, objects of type `kind` by name and text, that `made` picks.
+fn drop_listed(
+    db: &Db,
+    kind: &str,
+    listed: &[(String, String)],
+    made: impl Fn(&str, &str) -> bool,
+) -> Result<()> {
+    for (name, sql) in listed {
         if name == CLIENT_UNCLAIMED
             && !db
                 .query(&format!("SELECT 1 FROM {} LIMIT 1", quoted(name)), &[])?
@@ -796,7 +812,7 @@ fn drop_made(db: &Db, kind: &str, made: impl Fn(&str, &str) -> bool) -> Result<(
         {
             continue;
         }
-        if made(name, as_text(&row[1])?) {
+        if made(name, sql) {
             db.exec(&format!("DROP {kind} IF EXISTS {}", quoted(name)), &[])?;
         }
     }
@@ -996,6 +1012,9 @@ pub(crate) struct Ctx<'d> {
     /// its collect finds, so that each goes to a member live once that collect's deletions and
     /// moves are taken.
     pub recorded: Vec<Change>,
+    /// Whether `sqlite_sequence` was there when first asked. An application's `AUTOINCREMENT`
+    /// table creates it along with itself, so the answer holds for the rest of the operation.
+    pub sequence: Option<bool>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -1059,6 +1078,7 @@ impl<'d> Ctx<'d> {
             unsendable: Vec::new(),
             behind: Vec::new(),
             recorded: Vec::new(),
+            sequence: None,
         })
     }
 
@@ -1921,6 +1941,10 @@ impl Replica {
         self.fill_pins(db, true)?;
         // Only the triggers this build lays refuse a blob in a natural key: under others, an
         // earlier build's, one may have been written. A resume looks at the tables it compares.
+        // The triggers are read once, for this and to drop them: each read is a pass over the
+        // whole schema.
+        let triggers = named_fongo(db, "trigger")?;
+        let texts = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
         let mut unguarded = BTreeSet::new();
         for (idx, c) in self.registry.collections().iter().enumerate() {
             let compared = match &resuming {
@@ -1928,11 +1952,13 @@ impl Replica {
                 Some((_, Some(only))) => only.contains(&idx),
                 None => false,
             };
-            if matches!(c.key, Key::Natural { .. }) && !compared && !tables::laid(db, c)? {
+            if matches!(c.key, Key::Natural { .. }) && !compared && !tables::laid(&texts, c) {
                 unguarded.insert(idx);
             }
         }
-        drop_kernel(db, "trigger")?;
+        drop_listed(db, "trigger", &triggers, |name, sql| {
+            made_here("trigger", name, sql, true)
+        })?;
         for c in self.registry.collections() {
             for sql in tables::triggers(c) {
                 db.exec(&sql, &[])?;
@@ -2225,7 +2251,10 @@ impl Replica {
     /// Gives the pins of an older layout the column layout 5 added, and records that it is still
     /// to be filled from the rows.
     fn show_pins(&self, db: &Db) -> Result<()> {
-        let columns = db.query("SELECT name FROM pragma_table_info('fongo_pins')", &[])?;
+        let columns = db.query(
+            "SELECT name FROM main.pragma_table_info('fongo_pins', 'main')",
+            &[],
+        )?;
         if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("shown".into())) {
             return Ok(());
         }
@@ -2251,7 +2280,7 @@ impl Replica {
             pinned.fields.retain(|f| f.name == field);
             let mut present = BTreeSet::new();
             for c in db.query(
-                "SELECT name FROM pragma_table_info(?1, 'main')",
+                "SELECT name FROM main.pragma_table_info(?1, 'main')",
                 &[Value::Text(pinned.table.clone())],
             )? {
                 present.insert(as_text(&c[0])?.to_string());
@@ -4182,7 +4211,10 @@ pub(crate) fn key_fields(c: &Collection) -> &[String] {
 /// take 0 and marks before that time less; [`count_past_marks`] then numbers the writes from now
 /// on past them all.
 fn number_marks(db: &Db) -> Result<()> {
-    let columns = db.query("SELECT name FROM pragma_table_info('fongo_dirty')", &[])?;
+    let columns = db.query(
+        "SELECT name FROM main.pragma_table_info('fongo_dirty', 'main')",
+        &[],
+    )?;
     if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("seq".into())) {
         return Ok(());
     }

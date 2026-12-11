@@ -3,15 +3,17 @@
 //! over many owners and under one; sending to the server and joining from its log; an identity
 //! declared over rows already held; a write on its way to another device; many idle libraries
 //! opened and synced; and a file sealed and opened. Each counts the statements SQLite runs, the
-//! steps of its virtual machine, which grow with the rows it visits, and the rows it scans in
-//! full; and each is timed.
+//! steps of its virtual machine, which grow with the rows it visits, the rows it scans in full and
+//! the pages it reads; and each is timed.
 //!
 //! `make speed` holds the counts at 1,000 rows to `speed/baseline.json`. A count more than
 //! `ABOVE` per cent over its baseline fails; so does one more than `BELOW` per cent under it, until
 //! `make speed SPEED_RECORD=1` records the gain, so that the baseline follows every gain and a
 //! later loss shows. Counts answer the same on any machine and at any load; times do not, so they
-//! are printed and never checked. `make speed-bench` prints the table at 1,000 and 20,000 rows in
-//! a release build, with the machine and its load.
+//! are printed and never checked. The ids the kernel mints are random, and move a count by up to
+//! half a per cent from run to run, and the few hundred pages of the smallest scenario by up to one
+//! per cent: well inside `ABOVE`. `make speed-bench` prints the table at 1,000 and 20,000 rows in a
+//! release build, with the machine and its load.
 
 #[allow(dead_code)]
 mod support;
@@ -554,19 +556,20 @@ fn machine() -> String {
 
 fn print(tables: &[Table], started: &str) {
     println!(
-        "\n{:<44} {:>7} {:>10} {:>11} {:>13} {:>11}",
-        "scenario", "rows", "ms", "statements", "steps", "scanned"
+        "\n{:<44} {:>7} {:>10} {:>11} {:>13} {:>11} {:>11}",
+        "scenario", "rows", "ms", "statements", "steps", "scanned", "pages"
     );
     for table in tables {
         for l in &table.lines {
             println!(
-                "{:<44} {:>7} {:>10.1} {:>11} {:>13} {:>11}",
+                "{:<44} {:>7} {:>10.1} {:>11} {:>13} {:>11} {:>11}",
                 l.what,
                 l.rows,
                 l.took.as_secs_f64() * 1000.0,
                 l.cost.statements,
                 l.cost.steps,
-                l.cost.scanned
+                l.cost.scanned,
+                l.cost.pages
             );
         }
     }
@@ -602,11 +605,24 @@ fn baseline_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/speed/baseline.json")
 }
 
+/// Whether `SPEED_RECORD` asks to record the counts. A value it does not know fails, rather than
+/// checking the counts when recording them was meant.
+fn recording() -> bool {
+    match std::env::var("SPEED_RECORD").as_deref() {
+        Err(_) | Ok("" | "0" | "false" | "no") => false,
+        Ok("1" | "true" | "yes") => true,
+        Ok(other) => {
+            panic!("SPEED_RECORD={other:?}: 1 records the counts, 0 or nothing checks them")
+        }
+    }
+}
+
 /// The counts at [`BASELINE_ROWS`] rows stay within the baseline: `make speed`, part of
-/// `make check`.
+/// `make release-check`.
 #[tokio::test]
 #[ignore = "the speed ratchet: make speed"]
 async fn speed_counts_stay_within_the_baseline() {
+    let record = recording();
     let started = load();
     let table = scenarios(BASELINE_ROWS).await;
     let counted: BTreeMap<&str, Cost> = table
@@ -617,7 +633,7 @@ async fn speed_counts_stay_within_the_baseline() {
         .collect();
     print(std::slice::from_ref(&table), &started);
     let path = baseline_path();
-    if std::env::var_os("SPEED_RECORD").is_some_and(|v| v == "1") {
+    if record {
         let scenarios: serde_json::Map<String, serde_json::Value> = counted
             .iter()
             .map(|(what, c)| {
@@ -627,6 +643,7 @@ async fn speed_counts_stay_within_the_baseline() {
                         "statements": c.statements,
                         "steps": c.steps,
                         "scanned": c.scanned,
+                        "pages": c.pages,
                     }),
                 )
             })
@@ -658,8 +675,12 @@ async fn speed_counts_stay_within_the_baseline() {
             ("statements", now.statements),
             ("steps", now.steps),
             ("scanned", now.scanned),
+            ("pages", now.pages),
         ] {
-            let was = was[name].as_u64().unwrap();
+            let Some(was) = was[name].as_u64() else {
+                worse.push(format!("{what} {name}: not in the baseline"));
+                continue;
+            };
             let delta = format!("{what} {name}: {now}, baseline {was}");
             if now * 100 > was * (100 + ABOVE) + 100 {
                 worse.push(delta);
