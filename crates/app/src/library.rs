@@ -345,7 +345,7 @@ async fn set_foreign_keys(conn: &mut SqliteConnection, on: bool) -> Result<(), s
 
 /// The rows that break a foreign key.
 async fn broken_keys(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM pragma_foreign_key_check")
+    sqlx::query_scalar("SELECT count(*) FROM main.pragma_foreign_key_check(NULL, 'main')")
         .fetch_one(conn)
         .await
 }

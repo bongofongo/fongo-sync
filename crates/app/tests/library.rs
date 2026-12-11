@@ -1729,7 +1729,6 @@ impl Migrations for HidingTheCheck {
 }
 
 #[tokio::test]
-#[ignore = "fails: the open counts the broken keys through the temporary view, and keeps the migrations"]
 async fn a_temporary_view_named_as_the_foreign_key_check_hides_no_broken_key() {
     let (path, mut conn) = database("hidden-check", Some(registry(vec![books()]))).await;
     for sql in [
