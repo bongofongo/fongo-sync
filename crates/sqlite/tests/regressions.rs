@@ -270,23 +270,24 @@ enum Collecting {
     Suspended,
 }
 
+/// Collects one step of about `rows` rows, checking it; whether marked rows are left.
+async fn collect_a_step(p: &mut Peer, rows: usize) -> bool {
+    let seen = support::seen(&mut p.conn, &p.replica, &p.taken).await;
+    p.writes.before(&mut p.conn, &p.replica, &seen).await;
+    let step = p.replica.collect_step(&mut p.conn, rows).await.unwrap();
+    p.writes.touched(&step.touched);
+    if step.more {
+        p.writes.after_step(&mut p.conn, &p.replica).await;
+    } else {
+        p.writes.after(&mut p.conn, &p.replica).await;
+    }
+    p.midway().await;
+    step.more
+}
+
 /// Collects in steps of about `rows` rows until none are left, checking each step.
 async fn collect_in_steps(p: &mut Peer, rows: usize) {
-    loop {
-        let seen = support::seen(&mut p.conn, &p.replica, &p.taken).await;
-        p.writes.before(&mut p.conn, &p.replica, &seen).await;
-        let step = p.replica.collect_step(&mut p.conn, rows).await.unwrap();
-        p.writes.touched(&step.touched);
-        if step.more {
-            p.writes.after_step(&mut p.conn, &p.replica).await;
-        } else {
-            p.writes.after(&mut p.conn, &p.replica).await;
-        }
-        p.midway().await;
-        if !step.more {
-            return;
-        }
-    }
+    while collect_a_step(p, rows).await {}
 }
 
 /// A replica retitles a book whose row shows the book's twin from elsewhere, and in the same
@@ -534,6 +535,307 @@ async fn a_title_sent_before_its_book_dies_here_is_kept() {
 #[tokio::test]
 async fn a_title_written_as_another_replica_kills_its_book_is_kept() {
     retitled_before_its_member_dies(true).await;
+}
+
+const SHELVED: &[&str] = &[
+    "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE books (
+        id INTEGER PRIMARY KEY,
+        shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+        title TEXT,
+        isbn TEXT UNIQUE)",
+    "CREATE TABLE fillers (id INTEGER PRIMARY KEY, v TEXT)",
+];
+
+fn shelved() -> Registry {
+    Registry::new(vec![
+        Collection::minted("shelves", "shelves", "id").field("name"),
+        Collection::minted("books", "books", "id")
+            .owner("shelf_id", "shelves")
+            .field("title")
+            .field("isbn")
+            .identity(&["isbn"]),
+        Collection::minted("fillers", "fillers", "id").field("v"),
+    ])
+    .unwrap()
+}
+
+/// The gid of the book `sent` makes.
+fn book_made(sent: &[Change]) -> Gid {
+    sent.iter()
+        .find(|c| c.collection == "books" && c.field == DELETED)
+        .map(|c| c.gid)
+        .unwrap()
+}
+
+/// Makes, on each of `peers` in turn, a shelf and on it a book of one isbn, sending each; returns
+/// each book's gid and what each peer sent.
+async fn twins_on_shelves(
+    peers: &mut [Peer],
+    hub: &mut Vec<Change>,
+    made: &[(&str, &str)],
+) -> (Vec<Gid>, Vec<Vec<Change>>) {
+    let (mut gids, mut bundles) = (Vec::new(), Vec::new());
+    for (p, (shelf, title)) in made.iter().enumerate() {
+        peers[p]
+            .run(&format!("INSERT INTO shelves (name) VALUES ('{shelf}')"))
+            .await;
+        peers[p]
+            .run(&format!(
+                "INSERT INTO books (shelf_id, title, isbn) SELECT id, '{title}', 'i' FROM shelves"
+            ))
+            .await;
+        let sent = peers[p].push(hub).await;
+        gids.push(book_made(&sent));
+        bundles.push(sent);
+        later();
+    }
+    (gids, bundles)
+}
+
+/// A replica retitles its book; twins of it made on two other replicas reach it later, the
+/// second only once the title is collected. With `solo` the replica knows of neither twin when it
+/// writes, so the title goes to its own book alone; else it knows of the first, whose shelf is
+/// then deleted where it was made, before the title arrives there. The replica takes the twins
+/// and deletes the shelf its own book is on, so every book the title went to is dead. The title
+/// is shown everywhere, the replica collecting whole or a row at a time with the twins taken
+/// between its steps, whichever of the three books has the smallest gid.
+async fn retitled_before_its_twins_arrive(solo: bool) {
+    for steps in [false, true] {
+        let mut smallest = BTreeSet::new();
+        for _ in 0..64 {
+            let mut hub = Vec::new();
+            let mut peers = make(3, SHELVED, shelved).await;
+            let (made, bundles) = twins_on_shelves(
+                &mut peers,
+                &mut hub,
+                &[("mine", "one"), ("second", "two"), ("third", "four")],
+            )
+            .await;
+            let third = hub.split_off(hub.len() - bundles[2].len());
+            if !solo {
+                peers[0].pull(&hub).await;
+            }
+            later();
+            peers[0].run("UPDATE books SET title = 'three'").await;
+            if steps {
+                for i in 0..6 {
+                    peers[0]
+                        .run(&format!("INSERT INTO fillers (v) VALUES ('f{i}')"))
+                        .await;
+                }
+                assert!(collect_a_step(&mut peers[0], 1).await);
+            } else {
+                peers[0].push(&mut hub).await;
+            }
+            later();
+            if !solo {
+                peers[1]
+                    .run("DELETE FROM shelves WHERE name = 'second'")
+                    .await;
+                peers[1].push(&mut hub).await;
+                later();
+            }
+            hub.extend(third);
+            peers[0].pull(&hub).await;
+            later();
+            peers[0]
+                .run("DELETE FROM shelves WHERE name = 'mine'")
+                .await;
+            if steps {
+                collect_in_steps(&mut peers[0], 1).await;
+            }
+            peers[0].push(&mut hub).await;
+            settle(&mut peers, &mut hub).await;
+            let first = (0..3).min_by_key(|&i| made[i]).unwrap();
+            assert_eq!(
+                same_everywhere(&mut peers, "SELECT title FROM books").await,
+                ["three"],
+                "collected {}, the smallest gid book {first}'s",
+                if steps { "a row at a time" } else { "whole" }
+            );
+            smallest.insert(first);
+            if smallest.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(
+            smallest.len(),
+            3,
+            "the trials did not give each book the smallest gid"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "reproduction: the title dies with the one book it went to"]
+async fn a_title_written_before_its_books_twins_arrived_outlives_the_book() {
+    retitled_before_its_twins_arrive(true).await;
+}
+
+#[tokio::test]
+#[ignore = "reproduction: the title dies with the books it went to"]
+async fn a_title_outlives_every_book_it_went_to_once_a_twin_arrives() {
+    retitled_before_its_twins_arrive(false).await;
+}
+
+/// A replica retitles a book whose row shows the book's twin from elsewhere and sends the title,
+/// after another replica, which has not yet taken the title, deleted the shelf the replica's own
+/// book is on; the replica is never heard from again. The others show the title, whichever of
+/// the two books has the smaller gid: it went to the twin as well.
+#[tokio::test]
+async fn a_title_whose_writer_is_gone_outlives_its_book_dying_elsewhere() {
+    let mut smaller = BTreeSet::new();
+    for _ in 0..64 {
+        let mut hub = Vec::new();
+        let mut peers = make(3, SHELVED, shelved).await;
+        let (made, _) =
+            twins_on_shelves(&mut peers, &mut hub, &[("mine", "one"), ("theirs", "two")]).await;
+        peers[0].pull(&hub).await;
+        peers[2].pull(&hub).await;
+        later();
+        peers[2]
+            .run("DELETE FROM shelves WHERE name = 'mine'")
+            .await;
+        peers[2].push(&mut hub).await;
+        later();
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        let mut left: Vec<Peer> = peers.drain(1..).collect();
+        settle(&mut left, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut left, "SELECT title FROM books").await,
+            ["three"],
+            "the writer's own book's gid the {} of the two",
+            if made[0] < made[1] {
+                "smaller"
+            } else {
+                "larger"
+            }
+        );
+        smaller.insert(made[0] < made[1]);
+        if smaller.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        smaller.len(),
+        2,
+        "the trials did not give both orders of the gids"
+    );
+}
+
+/// `bundle` with every gid it names replaced by one below every gid made at random, keeping the
+/// order of the gids it names.
+fn below_all(bundle: &[Change]) -> Vec<Change> {
+    let gids: BTreeSet<Gid> = bundle.iter().map(|c| c.gid).collect();
+    let fresh: std::collections::BTreeMap<Gid, Gid> = gids
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let mut b = [0u8; 16];
+            b[15] = i as u8 + 1;
+            (*g, Gid(b))
+        })
+        .collect();
+    bundle
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            c.gid = fresh[&c.gid];
+            if let Value::Ref(r) = &c.value
+                && let Some(f) = fresh.get(r)
+            {
+                c.value = Value::Ref(*f);
+            }
+            c
+        })
+        .collect()
+}
+
+/// A replica edits a field that reports conflicts, of a book whose row shows the book's twin from
+/// elsewhere. A third twin, made before the edit on a third replica with a gid below the other
+/// two, joins the group, so its canonical gid moves to the newcomer: with `apart`, before an edit
+/// the twin's replica makes later arrives, and then with `again` the replica edits the field once
+/// more; else in the same apply as that edit. The newcomer's title, written after the value the
+/// replica's edit replaced, is a conflict of its own. Each apply reports one conflict, against
+/// the value the replica's first edit replaced, with its latest edit as the local value, under
+/// the newcomer's gid.
+async fn conflict_as_the_canonical_moves(apart: bool, again: bool) {
+    let schema = ["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT UNIQUE)"];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field_reporting_conflicts("title")
+                .field("isbn")
+                .identity(&["isbn"]),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(3, &schema, registry).await;
+    let mut made = Vec::new();
+    for (p, title) in ["one", "two", "four"].into_iter().enumerate() {
+        peers[p]
+            .run(&format!(
+                "INSERT INTO books (title, isbn) VALUES ('{title}', 'i')"
+            ))
+            .await;
+        made.push(peers[p].push(&mut hub).await);
+        later();
+    }
+    let third = below_all(&hub.split_off(hub.len() - made[2].len()));
+    peers[0].pull(&hub).await;
+    peers[1].pull(&hub).await;
+    later();
+    peers[0].run("UPDATE books SET title = 'three'").await;
+    peers[0].push(&mut hub).await;
+    let local = if apart {
+        hub.extend(third.iter().cloned());
+        let applied = peers[0].pull(&hub).await;
+        assert_eq!(told(&applied), [conflict("two", "three", "four", false)]);
+        if again {
+            later();
+            peers[0].run("UPDATE books SET title = 'five'").await;
+            peers[0].push(&mut hub).await;
+            "five"
+        } else {
+            "three"
+        }
+    } else {
+        "three"
+    };
+    later();
+    peers[1].run("UPDATE books SET title = 'other'").await;
+    peers[1].push(&mut hub).await;
+    if !apart {
+        hub.extend(third.iter().cloned());
+    }
+    let applied = peers[0].pull(&hub).await;
+    assert_eq!(
+        told(&applied),
+        [conflict("two", local, "other", true)],
+        "the newcomer {}",
+        if apart { "first" } else { "with the edit" }
+    );
+    assert_eq!(applied.conflicts[0].gid, third[0].gid);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title FROM books").await,
+        ["other"]
+    );
+}
+
+#[tokio::test]
+async fn a_conflict_is_reported_against_its_base_as_a_newcomer_takes_the_canonical_gid() {
+    conflict_as_the_canonical_moves(true, false).await;
+    conflict_as_the_canonical_moves(false, false).await;
+}
+
+#[tokio::test]
+#[ignore = "reproduction: the second edit keeps a second base, and both are reported"]
+async fn an_edit_after_a_newcomer_took_the_canonical_gid_keeps_the_first_base() {
+    conflict_as_the_canonical_moves(true, true).await;
 }
 
 /// A replica holds a book whose row shows the book's twin from elsewhere and deletes the shelf
