@@ -20,8 +20,8 @@ mod support;
 
 use std::collections::BTreeSet;
 
-use fongo_sync_sqlite::core::model::FieldKind;
-use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value, model};
+use fongo_sync_sqlite::core::model::{FieldKind, Identity};
+use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value, model, wins};
 use fongo_sync_sqlite::{
     COLLECT_ROWS, Collection, Error, LocalDefault, Made, Registry, Replica, Resume,
 };
@@ -216,6 +216,10 @@ struct Peer {
     /// What the replica held before the apply under way: the collect that begins it chose its
     /// writers from that, before the changes it merges.
     held_before: Option<Vec<Change>>,
+    /// Whether [`Peer::judge`] looks at each step.
+    judging: bool,
+    /// What the replica held at the last look of [`Peer::judge`], merged.
+    judged_at: Option<model::Merge>,
 }
 
 impl Peer {
@@ -272,6 +276,8 @@ impl Peer {
             purged: Vec::new(),
             judged: BTreeSet::new(),
             held_before: None,
+            judging: false,
+            judged_at: None,
         };
         peer.install().await.unwrap();
         let node = peer.replica.inspect(&mut peer.conn).await.unwrap().node;
@@ -305,6 +311,8 @@ impl Peer {
             purged: self.purged.clone(),
             judged: self.judged.clone(),
             held_before: None,
+            judging: self.judging,
+            judged_at: None,
         }
     }
 
@@ -369,6 +377,7 @@ impl Peer {
     /// Checks a replica that collected part of what was written against the model of what it
     /// holds.
     async fn collected(&mut self) -> Result<(), String> {
+        self.judge().await?;
         let seen = self.holding().await;
         support::midway(&mut self.conn, &self.replica, &seen).await?;
         self.files = self.files_now().await?;
@@ -556,9 +565,124 @@ impl Peer {
         Ok(())
     }
 
+    /// Since the last look, as the model merges what the replica held then and holds now: where a
+    /// member died with its owner, in a group that kept a live member, and a member that died held
+    /// the write the group showed to a field, the group shows that write or one that passes it. A
+    /// `together` set is judged by the latest write to it. Owner fields and natural keys are not
+    /// judged, nor a group a member became live in since: between the two looks, the replica may
+    /// have held the group with no live member.
+    async fn judge(&mut self) -> Result<(), String> {
+        if !self.judging {
+            return Ok(());
+        }
+        let schema = self.replica.registry().model_schema();
+        let now = model::merge(&schema, &self.holding().await);
+        let Some(was) = self.judged_at.replace(now.clone()) else {
+            return Ok(());
+        };
+        let live = |m: &model::Merge| {
+            let mut groups: std::collections::BTreeMap<(String, Gid), Vec<Gid>> =
+                std::collections::BTreeMap::new();
+            for (g, e) in m.entities.iter().filter(|(_, e)| e.live) {
+                groups
+                    .entry((e.collection.clone(), e.canonical))
+                    .or_default()
+                    .push(*g);
+            }
+            groups
+        };
+        let (live_was, live_now) = (live(&was), live(&now));
+        for ((collection, _), before) in &live_was {
+            let Some(c) = schema.collection(collection) else {
+                continue;
+            };
+            let mut dying: std::collections::BTreeMap<Gid, Vec<Gid>> =
+                std::collections::BTreeMap::new();
+            for d in before {
+                if let Some(n) = now.entities.get(d).filter(|n| {
+                    !n.live && !matches!(n.registers.get(DELETED), Some((Value::Int(1), _)))
+                }) {
+                    dying.entry(n.canonical).or_default().push(*d);
+                }
+            }
+            for (canonical, dead) in dying {
+                let Some(after) = live_now.get(&(collection.clone(), canonical)) else {
+                    continue;
+                };
+                if after
+                    .iter()
+                    .any(|m| !was.entities.get(m).is_some_and(|e| e.live))
+                {
+                    continue;
+                }
+                let entry = |m: &model::Merge, g: &Gid, f: &str| {
+                    m.entities.get(g).and_then(|e| e.registers.get(f)).cloned()
+                };
+                for f in &c.fields {
+                    let key = matches!(&c.identity, Identity::Natural(k) if k.contains(&f.name));
+                    if matches!(f.kind, FieldKind::Owner(_))
+                        || key
+                        || c.together.iter().any(|set| set.contains(&f.name))
+                    {
+                        continue;
+                    }
+                    let best = |m: &model::Merge, members: &[Gid]| {
+                        let mut best: Option<(Value, Hlc)> = None;
+                        for g in members {
+                            if let Some((v, k)) = entry(m, g, &f.name)
+                                && wins(f.strategy, best.as_ref().map(|(v, k)| (v, k)), &v, &k)
+                            {
+                                best = Some((v, k));
+                            }
+                        }
+                        best
+                    };
+                    let Some((v, k)) = best(&was, before) else {
+                        continue;
+                    };
+                    let held = dead
+                        .iter()
+                        .any(|d| entry(&was, d, &f.name).is_some_and(|(w, at)| at == k && w == v));
+                    let shown = best(&now, after);
+                    if held && wins(f.strategy, shown.as_ref().map(|(v, k)| (v, k)), &v, &k) {
+                        return Err(format!(
+                            "{collection} {:?}.{} = {v:?} at {k:?} died with its member, where its \
+                             group shows {shown:?}",
+                            dead, f.name
+                        ));
+                    }
+                }
+                for set in &c.together {
+                    let latest = |m: &model::Merge, members: &[Gid]| {
+                        members
+                            .iter()
+                            .flat_map(|g| set.iter().filter_map(|f| entry(m, g, f)))
+                            .map(|(_, k)| k)
+                            .max()
+                    };
+                    let Some(at) = latest(&was, before) else {
+                        continue;
+                    };
+                    let held = dead
+                        .iter()
+                        .any(|d| latest(&was, std::slice::from_ref(d)) == Some(at));
+                    if held && latest(&now, after).is_none_or(|k| k < at) {
+                        return Err(format!(
+                            "{collection} {dead:?}: the write to {set:?} at {at:?} died with its \
+                             member, where its group shows {:?}",
+                            latest(&now, after)
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the replica against the model, and records what it answers of who made each live
     /// group and wrote each field, with the changes and registry it answers from.
     async fn midway(&mut self) -> Result<(), String> {
+        self.judge().await?;
         self.living().await?;
         let (seen, answers) =
             support::midway_answering(&mut self.conn, &self.replica, &self.taken).await?;
@@ -572,6 +696,7 @@ impl Peer {
     async fn upgrade(&mut self) -> Result<(), String> {
         if !self.upgraded {
             self.upgraded = true;
+            self.judged_at = None;
             self.held_at_upgrade = Some(self.holding().await);
             self.replica = Replica::new(registry(true));
             self.install().await?;
@@ -1287,8 +1412,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveNoteDeleteShelf(a, b)),
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveNoteDeleteBook(a, b)),
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveMarkDeleteBook(a, b)),
-        4 => (n.clone(), 0u8..3, v.clone(), any::<bool>())
-            .prop_map(|(a, b, c, d)| Op::WrittenAsItDies(a, b, c, d, false)),
+        4 => (n.clone(), 0u8..3, v.clone(), any::<bool>(), 0u8..4)
+            .prop_map(|(a, b, c, d, e)| Op::WrittenAsItDies(a, b, c, d, e == 0)),
         2 => v.clone().prop_map(Op::AddAuthor),
         1 => n.clone().prop_map(Op::DeleteAuthor),
         2 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::SetFavourite(a, b)),
@@ -1918,6 +2043,41 @@ fn run_back(
     script: &[(usize, Op)],
     step: Option<Option<usize>>,
 ) -> Result<(), String> {
+    run_judging(schema, found, seed, every, back, script, step, false)
+}
+
+/// The dying property's run: [`run_back`] with every replica collecting a row at a time, and
+/// judged by [`Peer::judge`].
+fn run_dying(
+    found: bool,
+    seed: u64,
+    every: u64,
+    back: u64,
+    script: &[(usize, Op)],
+) -> Result<(), String> {
+    run_judging(
+        SCHEMA,
+        found,
+        seed,
+        every,
+        back,
+        script,
+        Some(Some(1)),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_judging(
+    schema: &[&str],
+    found: bool,
+    seed: u64,
+    every: u64,
+    back: u64,
+    script: &[(usize, Op)],
+    step: Option<Option<usize>>,
+    judging: bool,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -1927,7 +2087,9 @@ fn run_back(
         let mut peers = Vec::new();
         for n in 0..5 {
             let rows = if found { found_at_install(n) } else { &[] };
-            peers.push(Peer::new(&world, n, schema, rows, seed, step).await);
+            let mut peer = Peer::new(&world, n, schema, rows, seed, step).await;
+            peer.judging = judging;
+            peers.push(peer);
         }
         let mut backups: Vec<Option<Peer>> = (0..5).map(|_| None).collect();
         let mut databases = 5;
@@ -1975,7 +2137,7 @@ fn run_back(
     outcome.map_err(|e| {
         format!(
             "{e}\n\n{}",
-            reproduction(found, seed, every, back, script, step)
+            reproduction(found, seed, every, back, script, step, judging)
         )
     })
 }
@@ -2551,8 +2713,10 @@ fn reproduction(
     back: u64,
     script: &[(usize, Op)],
     step: Option<Option<usize>>,
+    judging: bool,
 ) -> String {
     let run = match (found, every, back, step) {
+        _ if judging => format!("run_dying({found}, {seed}, {every}, {back}, &script)"),
         (false, 0, 0, None) => format!("run({seed}, &script)"),
         (true, 0, 0, None) => format!("run_found({seed}, &script)"),
         (found, every, 0, step) => {
@@ -2646,7 +2810,7 @@ proptest! {
     })]
     /// The same, with every replica collecting a row at a time, the writes of two of them drawn
     /// from [`arb_op_dying`], so that a step that sends a write to a member a row past it leaves
-    /// dead is met.
+    /// dead is met, and every step judged by [`Peer::judge`].
     #[test]
     fn replicas_collecting_a_row_at_a_time_agree_as_members_die(
         seed in any::<u64>(),
@@ -2655,7 +2819,7 @@ proptest! {
         back in prop_oneof![Just(0u64), Just(1), Just(2), Just(40)],
         script in proptest::collection::vec((0usize..2, arb_op_dying()), 0..120)
     ) {
-        let outcome = run_back(SCHEMA, found, seed, every, back, &script, Some(Some(1)));
+        let outcome = run_dying(found, seed, every, back, &script);
         if let Err(error) = outcome {
             prop_assert!(false, "{}", error);
         }
