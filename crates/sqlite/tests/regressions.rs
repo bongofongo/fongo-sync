@@ -826,7 +826,6 @@ async fn a_title_moved_off_a_dying_book_outlives_a_twin_deleted_elsewhere() {
 /// book, its title, its death and the joining in one. The title is shown, whichever book has the
 /// smaller gid: the twin lives, and the book's title is the latest.
 #[tokio::test]
-#[ignore = "reproduction: a write held only by members that died with no member live moves nowhere once the group has one"]
 async fn a_title_outlives_its_book_dying_before_its_group_has_a_live_member() {
     for alone in [false, true] {
         let mut smaller = BTreeSet::new();
@@ -914,7 +913,6 @@ async fn a_title_outlives_its_book_dying_before_its_group_has_a_live_member() {
 /// later, on its own: until then the second's book is not live there either, so the first sees its
 /// group with no live member as its book dies. Its later title is shown everywhere.
 #[tokio::test]
-#[ignore = "reproduction: a write held only by members that died with no member live moves nowhere once the group has one"]
 async fn a_title_written_again_outlives_its_book_where_the_twin_s_shelf_arrives_late() {
     let mut hub = Vec::new();
     let mut peers = make(3, SHELVED, shelved).await;
