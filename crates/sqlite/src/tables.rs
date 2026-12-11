@@ -128,19 +128,12 @@ pub(crate) fn no_blob_in_key(db: &Db, c: &Collection) -> Result<()> {
     Ok(())
 }
 
-/// Whether the capture triggers on `c`'s table are those this build lays for it.
-pub(crate) fn laid(db: &Db, c: &Collection) -> Result<bool> {
-    for sql in triggers(c) {
-        // By its text, which names it: a name the text quotes is stored unquoted.
-        let found = db.query(
-            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND sql = ?1",
-            &[Value::Text(sql)],
-        )?;
-        if found.is_empty() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+/// Whether the capture triggers on `c`'s table are those this build lays for it, given `texts`,
+/// the texts of the triggers in the database whose names start with `fongo`: a trigger whose text
+/// is one this build lays has its name.
+pub(crate) fn laid(texts: &BTreeSet<&str>, c: &Collection) -> bool {
+    // By its text, which names it: a name the text quotes is stored unquoted.
+    triggers(c).iter().all(|sql| texts.contains(sql.as_str()))
 }
 
 /// The condition that picks a row by its key, bound from `?1` on by [`key_params`].

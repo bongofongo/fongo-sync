@@ -740,12 +740,28 @@ fn drop_kernel(db: &Db, kind: &str) -> Result<()> {
 }
 
 fn drop_made(db: &Db, kind: &str, made: impl Fn(&str, &str) -> bool) -> Result<()> {
-    let names = db.query(
+    drop_listed(db, kind, &named_fongo(db, kind)?, made)
+}
+
+/// The name and text of every object of type `kind` whose name starts with `fongo`.
+fn named_fongo(db: &Db, kind: &str) -> Result<Vec<(String, String)>> {
+    let rows = db.query(
         "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = ?1 AND name LIKE 'fongo%'",
         &[Value::Text(kind.into())],
     )?;
-    for row in names {
-        let name = as_text(&row[0])?;
+    rows.iter()
+        .map(|row| Ok((as_text(&row[0])?.to_string(), as_text(&row[1])?.to_string())))
+        .collect()
+}
+
+/// Drops those of `listed`, objects of type `kind` by name and text, that `made` picks.
+fn drop_listed(
+    db: &Db,
+    kind: &str,
+    listed: &[(String, String)],
+    made: impl Fn(&str, &str) -> bool,
+) -> Result<()> {
+    for (name, sql) in listed {
         if name == CLIENT_UNCLAIMED
             && !db
                 .query(&format!("SELECT 1 FROM {} LIMIT 1", quoted(name)), &[])?
@@ -753,7 +769,7 @@ fn drop_made(db: &Db, kind: &str, made: impl Fn(&str, &str) -> bool) -> Result<(
         {
             continue;
         }
-        if made(name, as_text(&row[1])?) {
+        if made(name, sql) {
             db.exec(&format!("DROP {kind} IF EXISTS {}", quoted(name)), &[])?;
         }
     }
@@ -1711,6 +1727,10 @@ impl Replica {
         self.fill_pins(db, true)?;
         // Only the triggers this build lays refuse a blob in a natural key: under others, an
         // earlier build's, one may have been written. A resume looks at the tables it compares.
+        // The triggers are read once, for this and to drop them: each read is a pass over the
+        // whole schema.
+        let triggers = named_fongo(db, "trigger")?;
+        let texts = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
         let mut unguarded = BTreeSet::new();
         for (idx, c) in self.registry.collections().iter().enumerate() {
             let compared = match &resuming {
@@ -1718,11 +1738,13 @@ impl Replica {
                 Some((_, Some(only))) => only.contains(&idx),
                 None => false,
             };
-            if matches!(c.key, Key::Natural { .. }) && !compared && !tables::laid(db, c)? {
+            if matches!(c.key, Key::Natural { .. }) && !compared && !tables::laid(&texts, c) {
                 unguarded.insert(idx);
             }
         }
-        drop_kernel(db, "trigger")?;
+        drop_listed(db, "trigger", &triggers, |name, sql| {
+            made_here("trigger", name, sql, true)
+        })?;
         for c in self.registry.collections() {
             for sql in tables::triggers(c) {
                 db.exec(&sql, &[])?;
