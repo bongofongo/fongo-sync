@@ -169,12 +169,18 @@ unsafe extern "C" fn authorize(
     }
 }
 
-/// Whether a migration's error is the fence's refusal of a statement, SQLite's "not authorized".
+/// Whether a migration's error is the fence's refusal of a statement: SQLite's "not authorized"
+/// for one prepared while the fence stood, or the commit hook's "constraint failed"
+/// (`SQLITE_CONSTRAINT_COMMITHOOK`) for one prepared before the transaction ended and run again
+/// after.
 pub(crate) fn denied(error: &crate::BoxError) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
     while let Some(e) = source {
         if let Some(e) = e.downcast_ref::<sqlx::Error>()
-            && e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23")
+            && matches!(
+                e.as_database_error().and_then(|d| d.code()).as_deref(),
+                Some("23" | "531")
+            )
         {
             return true;
         }
