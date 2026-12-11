@@ -134,6 +134,59 @@ fn merged_group(n: u32) -> Vec<Change> {
     changes
 }
 
+/// Collections `c0` to `c{depth - 1}`, two rows in each, each owned through `a` and `b` by both
+/// rows of the one above, so that a row at the bottom has 2^depth chains of owners up to the top;
+/// the work of asking for a row at the bottom.
+fn lattice_work(depth: u32) -> usize {
+    let mut collections = vec![Collection::minted("c0").plain("name", Merge::Lww)];
+    let mut changes = vec![
+        change("c0", wide(0), "name", Value::Int(0), 1, 0),
+        change("c0", wide(1), "name", Value::Int(1), 1, 0),
+    ];
+    for d in 1..depth {
+        let (name, up) = (format!("c{d}"), format!("c{}", d - 1));
+        collections.push(Collection::minted(&name).owner("a", &up).owner("b", &up));
+        for row in [2 * d, 2 * d + 1] {
+            changes.push(change(
+                &name,
+                wide(row),
+                "a",
+                Value::Ref(wide(2 * d - 2)),
+                1,
+                d,
+            ));
+            changes.push(change(
+                &name,
+                wide(row),
+                "b",
+                Value::Ref(wide(2 * d - 1)),
+                1,
+                d,
+            ));
+        }
+    }
+    let schema = Schema::new(collections);
+    let source = store(&schema, &changes);
+    let counting = Counting::new(&source);
+    queued();
+    let bottom = Evaluator::new(&schema)
+        .unwrap()
+        .target(&counting, &format!("c{}", depth - 1), wide(2 * depth - 2))
+        .unwrap();
+    assert!(bottom.row.is_some());
+    counting.work.get() + queued()
+}
+
+#[test]
+fn an_owner_lattice_is_walked_once_per_entity() {
+    grows(
+        "an owner lattice by depth",
+        lattice_work(4),
+        lattice_work(16),
+        6.0,
+    );
+}
+
 #[test]
 fn affected_grows_with_the_batch() {
     let schema = schema();
