@@ -19,15 +19,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fongo_sync_core::model::Row;
+use fongo_sync_core::eval::Target;
+use fongo_sync_core::model::{FieldKind, Row};
 use fongo_sync_core::plan::{self, FieldEdit, NewEntity};
-use fongo_sync_core::{Change, Gid, Hlc, Value};
+use fongo_sync_core::source::Overlay;
+use fongo_sync_core::{Change, DELETED, Gid, Hlc, Value};
 
 use crate::db::{Db, as_blob, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
 use crate::key_text;
-use crate::registry::Key;
+use crate::registry::{Key, Kind};
 use crate::replica::{
     Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
 };
@@ -246,7 +248,7 @@ impl Replica {
                 ],
             )?,
         };
-        if marked.is_empty() && records.is_empty() {
+        if marked.is_empty() && records.is_empty() && cx.recorded.is_empty() {
             return Ok(Edits::Recorded(BTreeSet::new(), 0));
         }
         let mut names = Names {
@@ -521,6 +523,14 @@ impl Replica {
         let mut changes: Vec<Change> = Vec::new();
         let mut touched = BTreeSet::new();
         let mut done = Vec::new();
+        // The writes each went to the member of a group of several chosen before this step.
+        let mut written: Vec<(std::ops::Range<usize>, String, Gid)> = Vec::new();
+        let bases = cx.bases.len();
+        let earlier = records.is_empty() && !cx.recorded.is_empty();
+        if earlier {
+            written.extend(grouped(&mut session, &cx.recorded, changes.len()));
+            changes.extend(cx.recorded.iter().cloned());
+        }
         for i in order {
             let item = &items[i];
             let placed = if cx.installing
@@ -599,6 +609,14 @@ impl Replica {
                     None => None,
                 };
                 let recorded = plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
+                if let Some(t) = &old
+                    && t.members.len() > 1
+                    && !found.contains(&FieldEdit::Created)
+                {
+                    let writer = t.live.first().copied().unwrap_or(t.canonical);
+                    let at = changes.len();
+                    written.push((at..at + recorded.len(), name.clone(), writer));
+                }
                 self.saw_collected(cx, &item.key, &recorded);
                 if let (Some(_), Some(t)) = (item.keeps, &old) {
                     let members = if t.live.is_empty() {
@@ -614,7 +632,7 @@ impl Replica {
                         if reports {
                             cx.bases.push(Base {
                                 collection: name.clone(),
-                                gid: t.canonical,
+                                gid: base_holder(db, &name, &ch.field, t)?,
                                 key: item.key.clone(),
                                 base: facts.register(&self.schema, &name, &members, &ch.field)?,
                                 change: ch.clone(),
@@ -634,6 +652,25 @@ impl Replica {
         }
         db.check()?;
         drop(session);
+        let mut decided = self.write_to_the_living(
+            cx,
+            &facts,
+            &mut changes,
+            written,
+            bases,
+            through.is_some(),
+            earlier,
+        );
+        let (moved, read) = self.rehomed(&facts, &changes);
+        if through.is_some() && !moved.is_empty() {
+            decided.extend(read);
+        }
+        changes.extend(moved);
+        if let Some(place) = through
+            && let Some(past) = self.parting_beyond(db, &decided, place)?
+        {
+            return Ok(Edits::Beyond(past));
+        }
         self.wait_behind(cx, &items, &index);
 
         for i in done {
@@ -737,6 +774,9 @@ impl Replica {
             Ok(set) => set,
             Err(past) => return Ok(Edits::Beyond(past)),
         };
+        if earlier {
+            cx.recorded.clear();
+        }
         set.extend(touched);
         self.remember_bases(cx)?;
         Ok(Edits::Recorded(set, collected))
@@ -861,6 +901,176 @@ impl Replica {
             }
         }
         Ok(())
+    }
+
+    /// Merges the writes an install recorded for rows it adopted fields or sets of that no
+    /// collect took, each moved to a member live as the facts stand now.
+    pub(crate) fn merge_recorded(&self, cx: &mut Ctx) -> Result<BTreeSet<(String, Gid)>> {
+        let mut changes = std::mem::take(&mut cx.recorded);
+        if changes.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let facts = Facts { db: cx.db };
+        let ev = self.evaluator();
+        let written = grouped(&mut ev.session(&facts), &changes, 0);
+        let bases = cx.bases.len();
+        self.write_to_the_living(cx, &facts, &mut changes, written, bases, false, true);
+        self.merge(cx, &changes, true)
+    }
+
+    /// Whether a change can leave members dead: a deletion, or a write to an owner field.
+    pub(crate) fn kills(&self, change: &Change) -> bool {
+        change.field == DELETED && change.value == Value::Int(1)
+            || self.schema.collection(&change.collection).is_some_and(|c| {
+                c.fields
+                    .iter()
+                    .any(|f| f.name == change.field && matches!(f.kind, FieldKind::Owner(_)))
+            })
+    }
+
+    /// The writes that keep each group showing what it showed before `changes`, where members of
+    /// it die with their owners, each sent with its clock to every member left live, and
+    /// the entities whose facts decided where; see [`fongo_sync_core::Rehomed`]. Nothing where no
+    /// change can kill, or where the answer needs more work than the evaluator's limits allow.
+    pub(crate) fn rehomed(
+        &self,
+        facts: &Facts<'_>,
+        changes: &[Change],
+    ) -> (Vec<Change>, Vec<(String, Gid)>) {
+        if !changes.iter().any(|ch| self.kills(ch)) {
+            return (Vec::new(), Vec::new());
+        }
+        let rehomed = self.evaluator().rehomed(facts, changes).unwrap_or_default();
+        (rehomed.moved, rehomed.read)
+    }
+
+    /// Moves the writes of `written` that went to the members of a group, where this step's own
+    /// changes leave every one of those members dead, to the smallest member they leave live, so
+    /// that the group shows them: a deletion or a move the step records, before or after the
+    /// writes, can kill the members live as things stood before it, and with `earlier`, so can
+    /// anything merged since some of the writes chose theirs. A write to an owner field goes to
+    /// every member and stays. In a bounded step, returns the entities whose facts decided where
+    /// the writes went: a row past the step standing for one may leave the member a write went
+    /// to dead once it is collected.
+    #[allow(clippy::too_many_arguments)]
+    fn write_to_the_living(
+        &self,
+        cx: &mut Ctx,
+        facts: &Facts<'_>,
+        changes: &mut [Change],
+        written: Vec<(std::ops::Range<usize>, String, Gid)>,
+        bases: usize,
+        bounded: bool,
+        earlier: bool,
+    ) -> BTreeSet<(String, Gid)> {
+        let owner = |collection: &str, field: &str| {
+            self.schema.collection(collection).is_some_and(|c| {
+                c.fields
+                    .iter()
+                    .any(|f| f.name == field && matches!(f.kind, FieldKind::Owner(_)))
+            })
+        };
+        if written.is_empty() || !bounded && !earlier && !changes.iter().any(|ch| self.kills(ch)) {
+            return BTreeSet::new();
+        }
+        let ev = self.evaluator();
+        let overlay = Overlay::new(&self.schema, facts, changes);
+        let mut after = ev.session(&overlay);
+        let mut moved = Vec::new();
+        for (range, collection, writer) in written {
+            let Ok(t) = after.target(&collection, writer) else {
+                continue;
+            };
+            let Some(&live) = t.live.first() else {
+                continue;
+            };
+            let went = changes[range.clone()]
+                .iter()
+                .filter(|ch| ch.field != DELETED && !owner(&ch.collection, &ch.field))
+                .any(|ch| t.live.contains(&ch.gid));
+            if went || t.live.contains(&writer) {
+                continue;
+            }
+            for k in range {
+                let ch = &changes[k];
+                if ch.gid == writer && ch.field != DELETED && !owner(&ch.collection, &ch.field) {
+                    moved.push((k, live));
+                }
+            }
+        }
+        let decided = if bounded {
+            after.consulted().into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
+        drop(after);
+        for (k, live) in moved {
+            for base in cx.bases[bases..].iter_mut() {
+                if base.change == changes[k] {
+                    base.change.gid = live;
+                }
+            }
+            changes[k].gid = live;
+        }
+        decided
+    }
+
+    /// The latest place past `place` of a marked row standing for one of `entities` that, once
+    /// collected, may leave a member of a group dead or move it into or out of a group: a row
+    /// removed, moved or gone, or one whose owner fields, or fields of an identity, differ from
+    /// its image. Other writes to such a row change no member's life.
+    fn parting_beyond(
+        &self,
+        db: &Db,
+        entities: &BTreeSet<(String, Gid)>,
+        place: &Place,
+    ) -> Result<Option<Place>> {
+        let mut beyond: Option<Place> = None;
+        for (collection, gid) in entities {
+            let Some(idx) = self.registry.index(collection) else {
+                continue;
+            };
+            let c = self.collection(idx);
+            for r in db.query(
+                "SELECT d.seq, d.key, d.gone FROM fongo_ids AS i INDEXED BY fongo_ids_gid
+                   JOIN fongo_dirty AS d ON d.collection = i.collection AND d.key = i.key
+                  WHERE i.collection = ?1 AND i.gid = ?2",
+                &[Value::Text(collection.clone()), Value::Ref(*gid)],
+            )? {
+                let found = (
+                    as_int(&r[0])?,
+                    collection.clone(),
+                    as_text(&r[1])?.to_string(),
+                );
+                if found <= *place || beyond.as_ref().is_some_and(|b| *b >= found) {
+                    continue;
+                }
+                let parts = as_int(&r[2])? != 0
+                    || match (
+                        read_row(db, c, &found.2)?,
+                        mapping(db, collection, &found.2)?,
+                    ) {
+                        (Some(row), Some(m)) => c
+                            .fields
+                            .iter()
+                            .filter(|f| {
+                                matches!(f.kind, Kind::Ref { owned: true, .. })
+                                    || c.identity.iter().any(|set| set.contains(&f.name))
+                            })
+                            .any(|f| {
+                                !same(
+                                    m.image.get(&f.name).unwrap_or(&Value::Null),
+                                    row.get(&f.name).unwrap_or(&Value::Null),
+                                )
+                            }),
+                        _ => true,
+                    };
+                if parts {
+                    beyond = Some(found);
+                }
+            }
+        }
+        Ok(beyond)
     }
 
     /// Notes in `cx` each row left waiting because it names, itself or through other waiting
@@ -1169,4 +1379,45 @@ impl Replica {
         let _ = key_fields(c);
         Ok(out)
     }
+}
+
+/// The gid the base of an edit of `field` of the group `t` is kept under: the member one is kept
+/// under already, which a member with a smaller gid joining since left behind, or else the
+/// group's canonical gid.
+fn base_holder(db: &Db, collection: &str, field: &str, t: &Target) -> Result<Gid> {
+    for &m in &t.members {
+        if !db
+            .query(
+                "SELECT 1 FROM fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                &[
+                    Value::Text(collection.to_string()),
+                    Value::Ref(m),
+                    Value::Text(field.to_string()),
+                ],
+            )?
+            .is_empty()
+        {
+            return Ok(m);
+        }
+    }
+    Ok(t.canonical)
+}
+
+/// The writes of `recorded`, placed from `at` among a step's changes, each to a member of a group
+/// of several as the facts `session` reads stand.
+fn grouped<S: fongo_sync_core::source::Source>(
+    session: &mut fongo_sync_core::eval::Session<'_, S>,
+    recorded: &[Change],
+    at: usize,
+) -> Vec<(std::ops::Range<usize>, String, Gid)> {
+    recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            session
+                .target(&c.collection, c.gid)
+                .is_ok_and(|t| t.members.len() > 1)
+        })
+        .map(|(i, c)| (at + i..at + i + 1, c.collection.clone(), c.gid))
+        .collect()
 }

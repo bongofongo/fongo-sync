@@ -20,7 +20,8 @@ mod support;
 
 use std::collections::BTreeSet;
 
-use fongo_sync_sqlite::core::{Change, Gid, Hlc, Value, model};
+use fongo_sync_sqlite::core::model::{FieldKind, Identity};
+use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value, model, wins};
 use fongo_sync_sqlite::{
     COLLECT_ROWS, Collection, Error, LocalDefault, Made, Registry, Replica, Resume,
 };
@@ -211,6 +212,15 @@ struct Peer {
     files: support::files::Reported,
     /// The changes its purges sent, which must never show.
     purged: Vec<Change>,
+    /// The clocks of the bundles sent whose writers [`Peer::living`] has judged.
+    judged: BTreeSet<Hlc>,
+    /// What the replica held before the apply under way: the collect that begins it chose its
+    /// writers from that, before the changes it merges.
+    held_before: Option<Vec<Change>>,
+    /// Whether [`Peer::judge`] looks at each step.
+    judging: bool,
+    /// What the replica held at the last look of [`Peer::judge`], merged.
+    judged_at: Option<model::Merge>,
 }
 
 impl Peer {
@@ -265,6 +275,10 @@ impl Peer {
             node: Gid([0; 16]),
             files: Default::default(),
             purged: Vec::new(),
+            judged: BTreeSet::new(),
+            held_before: None,
+            judging: false,
+            judged_at: None,
         };
         peer.install().await.unwrap();
         let node = peer.replica.inspect(&mut peer.conn).await.unwrap().node;
@@ -296,6 +310,10 @@ impl Peer {
             node: self.node,
             files: self.files.clone(),
             purged: self.purged.clone(),
+            judged: self.judged.clone(),
+            held_before: None,
+            judging: self.judging,
+            judged_at: None,
         }
     }
 
@@ -330,7 +348,7 @@ impl Peer {
                 .await;
         }
         while more {
-            self.between().await;
+            self.between().await?;
             self.before_step().await;
             let collected = self
                 .replica
@@ -361,6 +379,7 @@ impl Peer {
     /// Checks a replica that collected part of what was written against the model of what it
     /// holds.
     async fn collected(&mut self) -> Result<(), String> {
+        self.judge().await?;
         let seen = self.holding().await;
         support::midway(&mut self.conn, &self.replica, &seen).await?;
         self.files = self.files_now().await?;
@@ -429,11 +448,11 @@ impl Peer {
     }
 
     /// Between two steps of collecting, now and then, a write of the application's.
-    async fn between(&mut self) {
+    async fn between(&mut self) -> Result<(), String> {
         self.steps += 1;
         let pick = mix(self.seed, self.steps);
         if !pick.is_multiple_of(3) {
-            return;
+            return Ok(());
         }
         let n = (pick >> 8) % 7;
         let row = |table: &str| {
@@ -472,12 +491,201 @@ impl Peer {
                 row("notes")
             ),
         };
+        self.living().await?;
         self.run(&sql).await;
+        Ok(())
+    }
+
+    /// Every write in a bundle sent since the last look reached a member its group shows, as
+    /// the replica holds things once every step of the collect that made it is in, unless none
+    /// is: it went to that member, or went with its field, value and clock to members of the
+    /// group of which that member is one, as an edit goes to every live member. A write to an
+    /// owner field goes to every member, and one to an entity the bundle makes to it. What the
+    /// application writes between two steps is collected as by a later collect, so the writes
+    /// collected before it are judged before it.
+    async fn living(&mut self) -> Result<(), String> {
+        let before = self.held_before.take();
+        let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
+        let fresh: Vec<&Change> = outbox
+            .changes
+            .iter()
+            .filter(|ch| !self.judged.contains(&ch.clock))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let schema = self.replica.registry().model_schema();
+        let mut held = match before {
+            Some(held) => held,
+            None => self.holding().await,
+        };
+        held.extend(fresh.iter().map(|ch| (*ch).clone()));
+        let merge = model::merge(&schema, &held);
+        let owner = |ch: &Change| {
+            schema.collection(&ch.collection).is_some_and(|c| {
+                c.fields
+                    .iter()
+                    .any(|f| f.name == ch.field && matches!(f.kind, FieldKind::Owner(_)))
+            })
+        };
+        for ch in fresh
+            .iter()
+            .filter(|ch| ch.field != DELETED && ch.field != ALIAS)
+        {
+            let made = fresh.iter().any(|m| {
+                m.gid == ch.gid
+                    && m.clock == ch.clock
+                    && m.field == DELETED
+                    && m.value == Value::Int(0)
+            });
+            let Some(e) = merge.entities.get(&ch.gid) else {
+                continue;
+            };
+            let shown = merge
+                .entities
+                .values()
+                .any(|m| m.collection == e.collection && m.canonical == e.canonical && m.live);
+            let reached = fresh.iter().any(|w| {
+                w.collection == ch.collection
+                    && w.field == ch.field
+                    && w.clock == ch.clock
+                    && w.value == ch.value
+                    && merge
+                        .entities
+                        .get(&w.gid)
+                        .is_some_and(|m| m.live && m.canonical == e.canonical)
+            });
+            if !e.live && shown && !made && !reached && !owner(ch) {
+                return Err(format!(
+                    "{} {:?}.{} = {:?} at {:?} went to a member that is not live, where its \
+                     group has one that is",
+                    ch.collection, ch.gid, ch.field, ch.value, ch.clock
+                ));
+            }
+        }
+        self.judged.extend(fresh.iter().map(|ch| ch.clock));
+        Ok(())
+    }
+
+    /// Since the last look, as the model merges what the replica held then and holds now: where a
+    /// member died with its owner, in a group that kept a live member, and a member that died held
+    /// the write the group showed to a field, the group shows that write or one that passes it. A
+    /// `together` set is judged by the latest write to it. Owner fields and natural keys are not
+    /// judged, nor a group a member became live in since: between the two looks, the replica may
+    /// have held the group with no live member.
+    async fn judge(&mut self) -> Result<(), String> {
+        if !self.judging {
+            return Ok(());
+        }
+        let schema = self.replica.registry().model_schema();
+        let now = model::merge(&schema, &self.holding().await);
+        let Some(was) = self.judged_at.replace(now.clone()) else {
+            return Ok(());
+        };
+        let live = |m: &model::Merge| {
+            let mut groups: std::collections::BTreeMap<(String, Gid), Vec<Gid>> =
+                std::collections::BTreeMap::new();
+            for (g, e) in m.entities.iter().filter(|(_, e)| e.live) {
+                groups
+                    .entry((e.collection.clone(), e.canonical))
+                    .or_default()
+                    .push(*g);
+            }
+            groups
+        };
+        let (live_was, live_now) = (live(&was), live(&now));
+        for ((collection, _), before) in &live_was {
+            let Some(c) = schema.collection(collection) else {
+                continue;
+            };
+            let mut dying: std::collections::BTreeMap<Gid, Vec<Gid>> =
+                std::collections::BTreeMap::new();
+            for d in before {
+                if let Some(n) = now.entities.get(d).filter(|n| {
+                    !n.live && !matches!(n.registers.get(DELETED), Some((Value::Int(1), _)))
+                }) {
+                    dying.entry(n.canonical).or_default().push(*d);
+                }
+            }
+            for (canonical, dead) in dying {
+                let Some(after) = live_now.get(&(collection.clone(), canonical)) else {
+                    continue;
+                };
+                if after
+                    .iter()
+                    .any(|m| !was.entities.get(m).is_some_and(|e| e.live))
+                {
+                    continue;
+                }
+                let entry = |m: &model::Merge, g: &Gid, f: &str| {
+                    m.entities.get(g).and_then(|e| e.registers.get(f)).cloned()
+                };
+                for f in &c.fields {
+                    let key = matches!(&c.identity, Identity::Natural(k) if k.contains(&f.name));
+                    if matches!(f.kind, FieldKind::Owner(_))
+                        || key
+                        || c.together.iter().any(|set| set.contains(&f.name))
+                    {
+                        continue;
+                    }
+                    let best = |m: &model::Merge, members: &[Gid]| {
+                        let mut best: Option<(Value, Hlc)> = None;
+                        for g in members {
+                            if let Some((v, k)) = entry(m, g, &f.name)
+                                && wins(f.strategy, best.as_ref().map(|(v, k)| (v, k)), &v, &k)
+                            {
+                                best = Some((v, k));
+                            }
+                        }
+                        best
+                    };
+                    let Some((v, k)) = best(&was, before) else {
+                        continue;
+                    };
+                    let held = dead
+                        .iter()
+                        .any(|d| entry(&was, d, &f.name).is_some_and(|(w, at)| at == k && w == v));
+                    let shown = best(&now, after);
+                    if held && wins(f.strategy, shown.as_ref().map(|(v, k)| (v, k)), &v, &k) {
+                        return Err(format!(
+                            "{collection} {:?}.{} = {v:?} at {k:?} died with its member, where its \
+                             group shows {shown:?}",
+                            dead, f.name
+                        ));
+                    }
+                }
+                for set in &c.together {
+                    let latest = |m: &model::Merge, members: &[Gid]| {
+                        members
+                            .iter()
+                            .flat_map(|g| set.iter().filter_map(|f| entry(m, g, f)))
+                            .map(|(_, k)| k)
+                            .max()
+                    };
+                    let Some(at) = latest(&was, before) else {
+                        continue;
+                    };
+                    let held = dead
+                        .iter()
+                        .any(|d| latest(&was, std::slice::from_ref(d)) == Some(at));
+                    if held && latest(&now, after).is_none_or(|k| k < at) {
+                        return Err(format!(
+                            "{collection} {dead:?}: the write to {set:?} at {at:?} died with its \
+                             member, where its group shows {:?}",
+                            latest(&now, after)
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Checks the replica against the model, and records what it answers of who made each live
     /// group and wrote each field, with the changes and registry it answers from.
     async fn midway(&mut self) -> Result<(), String> {
+        self.judge().await?;
+        self.living().await?;
         let (seen, answers) =
             support::midway_answering(&mut self.conn, &self.replica, &self.taken).await?;
         let mut held: BTreeSet<String> = seen.iter().map(|c| format!("{c:?}")).collect();
@@ -490,6 +698,7 @@ impl Peer {
     async fn upgrade(&mut self) -> Result<(), String> {
         if !self.upgraded {
             self.upgraded = true;
+            self.judged_at = None;
             self.held_at_upgrade = Some(self.holding().await);
             self.replica = Replica::new(registry(true));
             self.install().await?;
@@ -537,6 +746,8 @@ impl Peer {
     }
 
     async fn apply(&mut self, batch: &[Change]) -> Result<(), String> {
+        self.living().await?;
+        self.held_before = Some(self.holding().await);
         let before = self.files_now().await?;
         let waiting = self
             .replica
@@ -568,6 +779,198 @@ impl Peer {
 
     /// Declares two rows of a minted collection one record. A refusal must leave everything as
     /// it was, what the application wrote since the last collect still to be collected.
+    /// Writes to a record that several entities make one and, before or after (`first`), leaves
+    /// dead the entity the write goes to as the replica holds things, its smallest live one,
+    /// where another stays live: `kind` 0 retitles a book and deletes the shelf that entity is
+    /// on, 1 writes a tag's note and deletes the shelf of the book that entity is on, and 2
+    /// writes a note and moves the book that entity is on to a shelf of its own, then deletes
+    /// that shelf. The record is the `n`th row, or the first after it, that offers this; where
+    /// none does, two rows that would are first declared one record, made here on two shelves
+    /// of their own where the replica holds no such two and `apart` asks for them.
+    async fn written_as_it_dies(
+        &mut self,
+        n: usize,
+        kind: u8,
+        v: u8,
+        first: bool,
+        apart: bool,
+    ) -> Result<(), String> {
+        if self.write_as_it_dies(n, kind, v, first).await? {
+            return Ok(());
+        }
+        let (collection, pairs) = match kind {
+            0 | 1 => (
+                "books",
+                "SELECT a.id, b.id FROM books a JOIN books b ON a.id < b.id AND a.shelf_id != b.shelf_id
+                  ORDER BY 1, 2",
+            ),
+            _ => (
+                "notes",
+                "SELECT a.id, b.id FROM notes a JOIN notes b ON a.id < b.id AND a.book_id != b.book_id
+                  ORDER BY 1, 2",
+            ),
+        };
+        let mut found: Vec<(i64, i64)> = sqlx::query_as(pairs)
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        if found.is_empty() && apart {
+            for side in ["a", "b"] {
+                self.run(&format!(
+                    "INSERT OR IGNORE INTO shelves (name) VALUES ('apart{side}')"
+                ))
+                .await;
+                self.run(&format!(
+                    "INSERT INTO books (shelf_id, title, seen)
+                     SELECT id, 'apart{v}', 0 FROM shelves WHERE name = 'apart{side}'"
+                ))
+                .await;
+                if kind == 2 {
+                    self.run(&format!(
+                        "INSERT INTO notes (book_id, body) SELECT max(id), 'apart{v}' FROM books"
+                    ))
+                    .await;
+                }
+            }
+            found = sqlx::query_as(pairs)
+                .fetch_all(&mut self.conn)
+                .await
+                .unwrap();
+        }
+        let pairs = found;
+        let Some(&(a, b)) = pairs.get(n % pairs.len().max(1)) else {
+            return Ok(());
+        };
+        if kind == 1 {
+            self.run(&format!(
+                "INSERT OR IGNORE INTO tags (book_id, tag) VALUES ({a}, 'tag{v}'), ({b}, 'tag{v}')"
+            ))
+            .await;
+        }
+        self.declare_rows(collection, a, b, true).await?;
+        self.write_as_it_dies(n, kind, v, first).await.map(drop)
+    }
+
+    /// [`Peer::written_as_it_dies`] on a record that offers it, if any; whether one did.
+    async fn write_as_it_dies(
+        &mut self,
+        n: usize,
+        kind: u8,
+        v: u8,
+        first: bool,
+    ) -> Result<bool, String> {
+        let (collection, owner, rows) = match kind {
+            0 => (
+                "books",
+                "shelf_id",
+                "SELECT json_array(id), id FROM books ORDER BY id",
+            ),
+            1 => (
+                "tags",
+                "book_id",
+                "SELECT json_array(book_id, tag), rowid FROM tags ORDER BY rowid",
+            ),
+            _ => (
+                "notes",
+                "book_id",
+                "SELECT json_array(id), id FROM notes ORDER BY id",
+            ),
+        };
+        let rows: Vec<(String, i64)> = sqlx::query_as(rows)
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        let schema = self.replica.registry().model_schema();
+        let merge = model::merge(&schema, &self.holding().await);
+        let names = |gid: Gid, field: &str| match merge.entities.get(&gid)?.registers.get(field) {
+            Some((Value::Ref(to), _)) => Some(*to),
+            _ => None,
+        };
+        for i in 0..rows.len() {
+            let (key, row) = &rows[(n + i) % rows.len()];
+            let Some(gid) = self
+                .replica
+                .gid_for_key(&mut self.conn, collection, key)
+                .await
+                .unwrap()
+            else {
+                continue;
+            };
+            let Some(canonical) = merge.entities.get(&gid).map(|e| e.canonical) else {
+                continue;
+            };
+            let live: Vec<Gid> = merge
+                .entities
+                .iter()
+                .filter(|(_, e)| e.collection == collection && e.canonical == canonical && e.live)
+                .map(|(g, _)| *g)
+                .collect();
+            let Some(on) = live
+                .first()
+                .and_then(|w| names(*w, owner))
+                .filter(|_| live.len() > 1)
+            else {
+                continue;
+            };
+            let (dies, holder) = match kind {
+                0 => (Some(on), "shelves"),
+                1 => (names(on, "shelf_id"), "shelves"),
+                _ => (Some(on), "books"),
+            };
+            let Some(dies) = dies else {
+                continue;
+            };
+            let Some(local) = self
+                .replica
+                .key_for_gid(&mut self.conn, holder, dies)
+                .await
+                .unwrap()
+                .and_then(|k| k.trim_matches(['[', ']']).parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let shown = match kind {
+                0 => format!("SELECT shelf_id FROM books WHERE id = {row}"),
+                1 => format!(
+                    "SELECT b.shelf_id FROM tags t JOIN books b ON b.id = t.book_id
+                      WHERE t.rowid = {row}"
+                ),
+                _ => format!("SELECT book_id FROM notes WHERE id = {row}"),
+            };
+            if self.one(&shown).await == Some(local) {
+                continue;
+            }
+            let write = match kind {
+                0 => format!("UPDATE books SET title = 'dying{v}' WHERE id = {row}"),
+                1 => format!("UPDATE tags SET note = 'dying{v}' WHERE rowid = {row}"),
+                _ => format!("UPDATE notes SET body = 'dying{v}' WHERE id = {row}"),
+            };
+            let mut writes = match kind {
+                0 | 1 => vec![format!("DELETE FROM shelves WHERE id = {local}")],
+                _ => {
+                    self.run(&format!(
+                        "INSERT OR IGNORE INTO shelves (name) VALUES ('aside{local}')"
+                    ))
+                    .await;
+                    vec![
+                        format!(
+                            "UPDATE books SET shelf_id =
+                               (SELECT id FROM shelves WHERE name = 'aside{local}')
+                              WHERE id = {local}"
+                        ),
+                        format!("DELETE FROM shelves WHERE name = 'aside{local}'"),
+                    ]
+                }
+            };
+            writes.insert(if first { 0 } else { 1 }, write);
+            for sql in &writes {
+                self.run(sql).await;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn declare(&mut self, which: usize, n: usize, m: usize) -> Result<(), String> {
         let collection = ["shelves", "authors", "books", "notes", "series"][which % 5];
         let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM {collection} ORDER BY 1"))
@@ -581,13 +984,25 @@ impl Peer {
         let others: Vec<i64> = ids.into_iter().filter(|id| *id != keep).collect();
         let fold = others[m % others.len()];
         // Every other draw clears the folded row's identity first, so that more of them merge.
+        self.declare_rows(collection, keep, fold, m % 2 == 1).await
+    }
+
+    /// Declares rows `keep` and `fold` of `collection` one record, first clearing the identity of
+    /// `fold` if `clear`, and checks that a refusal changes nothing.
+    async fn declare_rows(
+        &mut self,
+        collection: &str,
+        keep: i64,
+        fold: i64,
+        clear: bool,
+    ) -> Result<(), String> {
         let identity = match collection {
             "shelves" => Some("name"),
             "books" => Some("isbn"),
             "series" => Some("code"),
             _ => None,
         };
-        if let Some(column) = identity.filter(|_| m % 2 == 1) {
+        if let Some(column) = identity.filter(|_| clear) {
             self.run(&format!(
                 "UPDATE {collection} SET {column} = NULL WHERE id = {fold}"
             ))
@@ -698,7 +1113,7 @@ impl Peer {
                     break;
                 }
                 if !quiet {
-                    self.between().await;
+                    self.between().await?;
                 }
                 self.before_step().await;
             },
@@ -959,6 +1374,8 @@ enum Op {
     MoveNoteDeleteShelf(usize, usize),
     MoveNoteDeleteBook(usize, usize),
     MoveMarkDeleteBook(usize, usize),
+    /// See [`Peer::written_as_it_dies`].
+    WrittenAsItDies(usize, u8, u8, bool, bool),
     AddAuthor(u8),
     DeleteAuthor(usize),
     SetFavourite(usize, usize),
@@ -1028,6 +1445,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveNoteDeleteShelf(a, b)),
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveNoteDeleteBook(a, b)),
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveMarkDeleteBook(a, b)),
+        4 => (n.clone(), 0u8..3, v.clone(), any::<bool>(), 0u8..4)
+            .prop_map(|(a, b, c, d, e)| Op::WrittenAsItDies(a, b, c, d, e == 0)),
         2 => v.clone().prop_map(Op::AddAuthor),
         1 => n.clone().prop_map(Op::DeleteAuthor),
         2 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::SetFavourite(a, b)),
@@ -1059,6 +1478,29 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => Just(Op::Push),
         6 => (any::<u64>(), any::<bool>(), any::<bool>()).prop_map(|(a, b, c)| Op::Deliver(a, b, c)),
         4 => (0usize..5, any::<bool>()).prop_map(|(a, b)| Op::Log(a, b)),
+    ]
+}
+
+/// Writes made as their member dies, often, among the writes that make shelves, books, notes and
+/// tags and the exchanges that make members one.
+fn arb_op_dying() -> impl Strategy<Value = Op> {
+    let n = 0usize..6;
+    let v = 0u8..3;
+    prop_oneof![
+        3 => v.clone().prop_map(Op::AddShelf),
+        8 => (n.clone(), v.clone(), 0u8..4).prop_map(|(a, b, c)| Op::AddBook(a, b, c)),
+        3 => (n.clone(), 0u8..4).prop_map(|(a, b)| Op::SetIsbn(a, b)),
+        2 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::SetTitle(a, b)),
+        3 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::AddNote(a, b)),
+        2 => (n.clone(), 0u8..2).prop_map(|(a, b)| Op::AddTag(a, b)),
+        1 => n.clone().prop_map(Op::DeleteShelf),
+        1 => n.clone().prop_map(Op::DeleteBook),
+        12 => (n.clone(), 0u8..3, v.clone(), any::<bool>())
+            .prop_map(|(a, b, c, d)| Op::WrittenAsItDies(a, b, c, d, true)),
+        1 => Just(Op::Upgrade),
+        4 => Just(Op::Sync),
+        4 => Just(Op::Push),
+        4 => (any::<u64>(), any::<bool>(), any::<bool>()).prop_map(|(a, b, c)| Op::Deliver(a, b, c)),
     ]
 }
 
@@ -1134,6 +1576,9 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
         }
         Op::Push => return peer.push(hub).await,
         Op::Declare(which, n, m) => return peer.declare(which, n, m).await,
+        Op::WrittenAsItDies(n, kind, v, first, apart) => {
+            return peer.written_as_it_dies(n, kind, v, first, apart).await;
+        }
         Op::Deliver(seed, reverse, twice) => {
             return peer
                 .deliver(hub, |i| !mix(seed, i).is_multiple_of(3), reverse, twice)
@@ -1631,6 +2076,41 @@ fn run_back(
     script: &[(usize, Op)],
     step: Option<Option<usize>>,
 ) -> Result<(), String> {
+    run_judging(schema, found, seed, every, back, script, step, false)
+}
+
+/// The dying property's run: [`run_back`] with every replica collecting a row at a time, and
+/// judged by [`Peer::judge`].
+fn run_dying(
+    found: bool,
+    seed: u64,
+    every: u64,
+    back: u64,
+    script: &[(usize, Op)],
+) -> Result<(), String> {
+    run_judging(
+        SCHEMA,
+        found,
+        seed,
+        every,
+        back,
+        script,
+        Some(Some(1)),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_judging(
+    schema: &[&str],
+    found: bool,
+    seed: u64,
+    every: u64,
+    back: u64,
+    script: &[(usize, Op)],
+    step: Option<Option<usize>>,
+    judging: bool,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -1640,7 +2120,9 @@ fn run_back(
         let mut peers = Vec::new();
         for n in 0..5 {
             let rows = if found { found_at_install(n) } else { &[] };
-            peers.push(Peer::new(&world, n, schema, rows, seed, step).await);
+            let mut peer = Peer::new(&world, n, schema, rows, seed, step).await;
+            peer.judging = judging;
+            peers.push(peer);
         }
         let mut backups: Vec<Option<Peer>> = (0..5).map(|_| None).collect();
         let mut databases = 5;
@@ -1685,7 +2167,12 @@ fn run_back(
             .map_err(|e| format!("while exchanging everything: {e}"))?;
         check(&mut peers, copied).await
     });
-    outcome.map_err(|e| format!("{e}\n\n{}", reproduction(found, seed, every, back, script)))
+    outcome.map_err(|e| {
+        format!(
+            "{e}\n\n{}",
+            reproduction(found, seed, every, back, script, step, judging)
+        )
+    })
 }
 
 /// The registry of a version older than [`registry`]`(false)`: without the series and their
@@ -2252,13 +2739,24 @@ async fn copy(
 }
 
 /// A failing case as a test to paste below.
-fn reproduction(found: bool, seed: u64, every: u64, back: u64, script: &[(usize, Op)]) -> String {
-    let run = match (found, every, back) {
-        (false, 0, 0) => format!("run({seed}, &script)"),
-        (true, 0, 0) => format!("run_found({seed}, &script)"),
-        (found, every, 0) => format!("run_on(SCHEMA, {found}, {seed}, {every}, &script, None)"),
-        (found, every, back) => {
-            format!("run_back(SCHEMA, {found}, {seed}, {every}, {back}, &script, None)")
+fn reproduction(
+    found: bool,
+    seed: u64,
+    every: u64,
+    back: u64,
+    script: &[(usize, Op)],
+    step: Option<Option<usize>>,
+    judging: bool,
+) -> String {
+    let run = match (found, every, back, step) {
+        _ if judging => format!("run_dying({found}, {seed}, {every}, {back}, &script)"),
+        (false, 0, 0, None) => format!("run({seed}, &script)"),
+        (true, 0, 0, None) => format!("run_found({seed}, &script)"),
+        (found, every, 0, step) => {
+            format!("run_on(SCHEMA, {found}, {seed}, {every}, &script, {step:?})")
+        }
+        (found, every, back, step) => {
+            format!("run_back(SCHEMA, {found}, {seed}, {every}, {back}, &script, {step:?})")
         }
     };
     let steps: Vec<String> = script
@@ -2285,6 +2783,15 @@ fn resend_cases() -> u32 {
     match std::env::var("PROPTEST_CASES") {
         Ok(_) => cases(),
         Err(_) => 8,
+    }
+}
+
+/// Cases of the property collecting a row at a time: a quarter of [`cases`] by default;
+/// `PROPTEST_CASES` sets both.
+fn dying_cases() -> u32 {
+    match std::env::var("PROPTEST_CASES") {
+        Ok(_) => cases(),
+        Err(_) => cases() / 4,
     }
 }
 
@@ -2321,6 +2828,31 @@ proptest! {
         script in proptest::collection::vec((0usize..5, arb_op()), 0..300)
     ) {
         let outcome = run_back(SCHEMA, found, seed, every, back, &script, None);
+        if let Err(error) = outcome {
+            prop_assert!(false, "{}", error);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: dying_cases(),
+        rng_seed: rng_seed(),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+    /// The same, with every replica collecting a row at a time, the writes of two of them drawn
+    /// from [`arb_op_dying`], so that a step that sends a write to a member a row past it leaves
+    /// dead is met, and every step judged by [`Peer::judge`].
+    #[test]
+    fn replicas_collecting_a_row_at_a_time_agree_as_members_die(
+        seed in any::<u64>(),
+        found in any::<bool>(),
+        every in prop_oneof![Just(0u64), Just(1), Just(3), Just(8), Just(40)],
+        back in prop_oneof![Just(0u64), Just(1), Just(2), Just(40)],
+        script in proptest::collection::vec((0usize..2, arb_op_dying()), 0..120)
+    ) {
+        let outcome = run_dying(found, seed, every, back, &script);
         if let Err(error) = outcome {
             prop_assert!(false, "{}", error);
         }

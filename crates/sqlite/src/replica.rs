@@ -211,14 +211,18 @@ pub struct Applied {
 /// - a change carrying this database's own node that this database did not make: one with a
 ///   clock later than any this database had issued when the apply began, or one that gives the
 ///   facts something they could not hold had this database made it (an entity's first claim, an
-///   alias, a field's first entry);
+///   alias, a field's first entry), where this database holds neither the same write to another
+///   entity nor a later write of its own to the field of the group;
 /// - two different values written to one field at exactly one clock, of any node.
 ///
-/// Both are sound: an honest database that alone holds its node, its clocks and its facts gives
-/// neither, whatever it applies again of its own, after a resume, a reinstall (which takes a new
-/// node) or an adoption of found rows. Neither is complete: a copy's write that loses to a later
-/// clock, or that the other copy's facts already pass, leaves no trace, so a copy can go
-/// unnoticed until both write one field at one clock.
+/// Both are sound but in one case: an honest database that alone holds its node, its clocks and
+/// its facts gives neither, whatever it applies again of its own, after a resume, a reinstall
+/// (which takes a new node) or an adoption of found rows, unless it applies a write of its own
+/// that another replica moved to another member of the write's group, as the members it went to
+/// died with their owners, where that member is unknown to it or holds no entry for the field,
+/// and writes made elsewhere have replaced the write on every member it holds. Neither is
+/// complete: a copy's write that loses to a later clock, or that the other copy's facts already
+/// pass, leaves no trace, so a copy can go unnoticed until both write one field at one clock.
 ///
 /// What an install finds while it replays the changes kept for a collection its registry lacked
 /// is not reported: an install returns no report.
@@ -876,6 +880,10 @@ pub(crate) struct Ctx<'d> {
     pub unsendable: Vec<Unsendable>,
     /// Rows collecting left waiting behind a row it held back whole, by collection and key.
     pub behind: Vec<(String, String)>,
+    /// Writes an install recorded for rows it adopts fields or sets of, to be merged with what
+    /// its collect finds, so that each goes to a member live once that collect's deletions and
+    /// moves are taken.
+    pub recorded: Vec<Change>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -898,6 +906,7 @@ struct Saved {
     too_large: usize,
     unsendable: usize,
     behind: usize,
+    recorded: Vec<Change>,
 }
 
 pub(crate) struct Base {
@@ -937,6 +946,7 @@ impl<'d> Ctx<'d> {
             too_large: Vec::new(),
             unsendable: Vec::new(),
             behind: Vec::new(),
+            recorded: Vec::new(),
         })
     }
 
@@ -1012,6 +1022,7 @@ impl<'d> Ctx<'d> {
             too_large: self.too_large.len(),
             unsendable: self.unsendable.len(),
             behind: self.behind.len(),
+            recorded: self.recorded.clone(),
         }
     }
 
@@ -1025,6 +1036,7 @@ impl<'d> Ctx<'d> {
         self.too_large.truncate(saved.too_large);
         self.unsendable.truncate(saved.unsendable);
         self.behind.truncate(saved.behind);
+        self.recorded = saved.recorded;
         self.watch = None;
     }
 
@@ -1346,7 +1358,9 @@ impl Replica {
             if kept.changed {
                 cx.accepted += 1;
             }
-            if kept.tied || (kept.new && change.clock.node == cx.node) {
+            if kept.tied
+                || (kept.new && change.clock.node == cx.node && !self.holds_own(cx.db, change)?)
+            {
                 cx.shared_at(change.clock);
             }
         }
@@ -1361,6 +1375,50 @@ impl Replica {
         };
         cx.db.check()?;
         Ok(Ok(set))
+    }
+
+    /// Whether this database holds the write `change` copies under another gid, or a later write
+    /// of its own to the same field of the same group: a write of its own another replica moved
+    /// to another member of the group as the member it went to died.
+    fn holds_own(&self, db: &Db, change: &Change) -> Result<bool> {
+        let (value, kind) = stored(&change.value);
+        let collection = Value::Text(change.collection.clone());
+        let field = Value::Text(change.field.clone());
+        if !db
+            .query(
+                "SELECT 1 FROM fongo_shadow
+                  WHERE collection = ?1 AND field = ?2 AND value IS ?3 AND is_ref = ?4
+                    AND clock = ?5 AND gid <> ?6 LIMIT 1",
+                &[
+                    collection.clone(),
+                    field.clone(),
+                    value,
+                    kind,
+                    Value::Text(change.clock.encode()),
+                    Value::Ref(change.gid),
+                ],
+            )?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+        let ev = self.evaluator();
+        let facts = Facts { db };
+        let Ok(t) = ev.session(&facts).target(&change.collection, change.gid) else {
+            return Ok(false);
+        };
+        for m in t.members.into_iter().filter(|m| *m != change.gid) {
+            for r in db.query(
+                "SELECT clock FROM fongo_shadow WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                &[collection.clone(), Value::Ref(m), field.clone()],
+            )? {
+                let clock = as_clock(&r[0])?;
+                if clock.node == change.clock.node && clock >= change.clock {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Collects local edits, merges `incoming`, and brings every row the core names to its
@@ -1411,7 +1469,9 @@ impl Replica {
                 cx.clock.observe(&change.clock);
             }
         }
+        let (moved, _) = self.rehomed(&Facts { db: cx.db }, incoming);
         set.extend(self.merge(cx, incoming, false)?);
+        set.extend(self.merge(cx, &moved, true)?);
         self.settle(cx, set)?;
         Ok(false)
     }
@@ -1498,7 +1558,9 @@ impl Replica {
     /// they were. That holds when no row marked past the prefix is one collecting the prefix
     /// reads and could find changed (a row it names, or one naming a row it gives a new entity),
     /// one standing for an entity the prefix's changes affect, or one standing for a member of a
-    /// group the step evaluated, or that it looked at, in bringing rows up to date. A prefix that
+    /// group the step evaluated, or that it looked at, in bringing rows up to date, or one
+    /// standing for an entity whose facts decided which member of a group an edit the prefix
+    /// records goes to. A prefix that
     /// breaks this is undone and grown until it holds, at worst to every marked row; one always
     /// takes every row found at a first install. Returns whether rows are still marked past it.
     fn bounded(&self, cx: &mut Ctx, set: BTreeSet<(String, Gid)>, want: usize) -> Result<bool> {
@@ -1578,7 +1640,12 @@ impl Replica {
 
     /// The latest place past `place` of a marked row that `watch` names, or that stands for an
     /// entity it names.
-    fn marked_beyond(&self, db: &Db, watch: &Watch, place: &Place) -> Result<Option<Place>> {
+    pub(crate) fn marked_beyond(
+        &self,
+        db: &Db,
+        watch: &Watch,
+        place: &Place,
+    ) -> Result<Option<Place>> {
         let mut beyond: Option<Place> = None;
         let mut see = |found: Place| {
             if found > *place && beyond.as_ref().is_none_or(|b| *b < found) {
@@ -1872,7 +1939,7 @@ impl Replica {
                 }
             }
         }
-        set.extend(self.merge(&mut cx, &adopted, true)?);
+        cx.recorded = adopted;
         let mut foreign = Vec::new();
         for c in self.registry.collections() {
             let at = [Value::Text(c.name.clone())];
@@ -1914,6 +1981,11 @@ impl Replica {
         cx.installing = true;
         let more = self.step(&mut cx, &[], set, take)?;
         cx.installing = false;
+        // A step that adopted found rows collected nothing, so nothing took the recorded writes.
+        if !cx.recorded.is_empty() {
+            let set = self.merge_recorded(&mut cx)?;
+            self.settle(&mut cx, set)?;
+        }
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         Ok(Collected {
@@ -2729,7 +2801,9 @@ impl Replica {
     /// A step takes more than `rows` where rows it takes depend on later ones: a row naming
     /// one made since, made again, or removed, and written again later; rows naming a row the
     /// step makes again; what a removed owner owned, written later; rows found to be one; and a
-    /// row made again later at an id named by a row the step writes or removes. Most of these are
+    /// row made again later at an id named by a row the step writes or removes; and an edit to a
+    /// record several entities make one, with a later row deciding which of them is live, such as
+    /// the removal of what one of them belongs to. Most of these are
     /// found by reading the rows before anything is collected, so a chain of rows each needing a
     /// later one, such as rows each naming the next, is taken as one step as long as the chain.
     /// The rest are found only once the step's changes are merged; the step then gives up what it
