@@ -1008,6 +1008,77 @@ async fn a_sync_reports_a_change_stamped_ahead_of_this_clock() {
     assert_eq!(b.settings().await, ["font=serif", "theme=dark"]);
 }
 
+/// A write the application stamped far ahead of this device's clock, to a field dated by its stamp,
+/// is reported as a change stamped ahead is, with the device that sent it; applying it leaves this
+/// device's clock where it was, so its own next edit is dated by its clock.
+#[tokio::test]
+async fn a_sync_reports_a_write_stamped_far_ahead_and_keeps_its_clock() {
+    use fongo_sync_client::sqlite::core::Strategy;
+    use fongo_sync_client::sqlite::{Collection, Registry};
+    let stamped = || {
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("year"),
+            Collection::minted("notes", "notes", "id")
+                .owner("book_id", "books")
+                .field_reporting_conflicts("body"),
+            Collection::natural("settings", "settings", &["key"])
+                .field("key")
+                .field("value"),
+            Collection::natural("choices", "choices", &["provider"])
+                .field("provider")
+                .field_stamped("enabled", "at")
+                .field_with("at", Strategy::Max),
+        ])
+        .unwrap()
+    };
+    let table =
+        ["CREATE TABLE choices (provider TEXT NOT NULL PRIMARY KEY, enabled INTEGER, at INTEGER)"];
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut a = Peer::new_over(made, &table, Replica::new(stamped())).await;
+    let mut b = Peer::new_over(joined, &table, Replica::new(stamped())).await;
+    let real = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    server.with(|s| s.now = real);
+    let days = 30 * 86_400_000;
+    let far = real * 1000 + days;
+    a.run(&format!(
+        "INSERT INTO choices VALUES ('crossref', 1, {far})"
+    ))
+    .await;
+    sync(&mut a.conn, &a.replica, &server, &a.credentials, || real)
+        .await
+        .unwrap();
+    let report = sync(&mut b.conn, &b.replica, &server, &b.credentials, || real)
+        .await
+        .unwrap();
+    let ahead = report.ahead.expect("a write stamped ahead");
+    assert_eq!(ahead.device, a.credentials.device_id());
+    assert!(
+        (days - 300_000..days + 300_000).contains(&ahead.by_ms),
+        "{ahead:?}"
+    );
+    b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    b.replica.collect(&mut b.conn).await.unwrap();
+    let outbox = b.replica.outbox(&mut b.conn, 100).await.unwrap();
+    let theme: Vec<&Change> = outbox
+        .changes
+        .iter()
+        .filter(|c| c.collection == "settings")
+        .collect();
+    assert!(!theme.is_empty());
+    for change in theme {
+        assert!(change.clock.wall_ms < real * 1000 + 300_000, "{change:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_mistyped_recovery_code_is_refused_before_anything_is_sent() {
     let server = Server::new();

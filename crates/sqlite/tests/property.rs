@@ -15,13 +15,20 @@
 //! step the files a replica reports are checked against the protocol's definition computed from
 //! the changes it holds (`support::files`), under its registry and the upgraded one, and what each
 //! apply, collect and purge reports doing to them against what it did.
+//!
+//! The upgrade also dates writes to a setting's value by a stamp the application writes beside it,
+//! a field both registries merge by greatest value: some stamps lie before every clock's reading
+//! and some after, and some are NULL or not integers, so a write can lose at once to one made
+//! before it.
 
 mod support;
 
 use std::collections::BTreeSet;
 
 use fongo_sync_sqlite::core::model::{FieldKind, Identity};
-use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value, model, wins};
+use fongo_sync_sqlite::core::{
+    ALIAS, Change, DELETED, Gid, Hlc, Strategy as Merge, Value, model, wins,
+};
 use fongo_sync_sqlite::{
     COLLECT_ROWS, Collection, Error, LocalDefault, Made, Registry, Replica, Resume,
 };
@@ -71,7 +78,7 @@ const SCHEMA: &[&str] = &[
         tag TEXT NOT NULL,
         note TEXT,
         PRIMARY KEY (book_id, tag))",
-    "CREATE TABLE settings (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE settings (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL, at INTEGER)",
     "CREATE TABLE covers (
         book_id INTEGER NOT NULL UNIQUE REFERENCES books(id) ON DELETE CASCADE,
         path TEXT)",
@@ -83,8 +90,9 @@ const SCHEMA: &[&str] = &[
         title TEXT)",
 ];
 
-/// The registry before and after an upgrade that adds a field, widens a set with another, and
-/// adds a field naming files and a collection whose field names files.
+/// The registry before and after an upgrade that adds a field, widens a set with another, adds a
+/// field naming files and a collection whose field names files, and dates a setting's value by
+/// the stamp beside it.
 fn registry(upgraded: bool) -> Registry {
     let mut books = Collection::minted("books", "books", "id")
         .owner("shelf_id", "shelves")
@@ -103,8 +111,12 @@ fn registry(upgraded: bool) -> Registry {
     let mut notes = Collection::minted("notes", "notes", "id")
         .owner("book_id", "books")
         .field_reporting_conflicts("body");
+    let mut settings = Collection::natural("settings", "settings", &["key"]).field("key");
     let mut later = Vec::new();
     if upgraded {
+        settings = settings
+            .field_stamped("value", "at")
+            .field_with("at", Merge::Max);
         books = books
             .field("extra")
             .field("rating")
@@ -117,6 +129,7 @@ fn registry(upgraded: bool) -> Registry {
         );
     } else {
         books = books.together(&["status", "finished"]);
+        settings = settings.field("value").field_with("at", Merge::Max);
     }
     let mut collections = vec![
         Collection::minted("shelves", "shelves", "id")
@@ -135,9 +148,7 @@ fn registry(upgraded: bool) -> Registry {
             .owner("book_id", "books")
             .field("tag")
             .field("note"),
-        Collection::natural("settings", "settings", &["key"])
-            .field("key")
-            .field("value"),
+        settings,
         Collection::minted("series", "series", "id")
             .field("code")
             .field("name")
@@ -148,6 +159,20 @@ fn registry(upgraded: bool) -> Registry {
     ];
     collections.extend(later);
     Registry::new(collections).unwrap()
+}
+
+/// The stamp a setting's value `v` is written with at key `k`: before every clock's reading, after
+/// them, or NULL or not an integer, each value of a key with a stamp of its own, so one replica
+/// never writes two values of a key at one clock.
+fn stamp_sql(k: u8, v: u8) -> &'static str {
+    match (k, v) {
+        (0, 0) => "NULL",
+        (_, 0) => "'soon'",
+        (0, 1) => "1700000000001",
+        (_, 1) => "1700000000001.5",
+        (0, _) => "1800000000000",
+        _ => "1800000000001",
+    }
 }
 
 /// A file reference as an SQL literal: the `n`th file, or NULL for 3.
@@ -1773,8 +1798,9 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
             None => return Ok(()),
         },
         Op::SetSetting(k, v) => format!(
-            "INSERT INTO settings VALUES ('key{k}', 'value{v}')
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value"
+            "INSERT INTO settings VALUES ('key{k}', 'value{v}', {})
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value, at = excluded.at",
+            stamp_sql(k, v)
         ),
         Op::DeleteSetting(k) => format!("DELETE FROM settings WHERE key = 'key{k}'"),
         Op::AddCover(n) => match peer.pick("books", n).await {
@@ -2026,12 +2052,12 @@ fn found_at_install(n: u64) -> &'static [&'static str] {
     match n {
         0 | 1 => &[
             "INSERT INTO shelves (id, name) VALUES (1, 'shelf0')",
-            "INSERT INTO settings VALUES ('key0', 'value0')",
+            "INSERT INTO settings VALUES ('key0', 'value0', 1800000000000)",
             "INSERT INTO books (id, shelf_id, title, isbn, seen) VALUES (1, 1, 'title0', 'i0', 1)",
         ],
         2 => &[
             "INSERT INTO shelves (id, name) VALUES (1, 'shelf0')",
-            "INSERT INTO settings VALUES ('key0', 'value1')",
+            "INSERT INTO settings VALUES ('key0', 'value1', NULL)",
         ],
         3 => &[
             "INSERT INTO shelves (id, name) VALUES (1, 'shelf1')",

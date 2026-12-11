@@ -37,7 +37,10 @@ pub enum Kind {
     File,
 }
 
+/// A field of a collection, as [`Collection`]'s builders declare it. Made outside this crate with
+/// [`Field::new`], so that a field added here does not break the code that makes one.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Field {
     pub name: String,
     pub kind: Kind,
@@ -47,6 +50,27 @@ pub struct Field {
     /// For a field naming files, when a device that lacks a file it names fetches it; ignored
     /// for any other field. See [`Collection::file_fetched`].
     pub fetch: Fetch,
+    /// The field of the same collection whose value dates each write to this one, in place of the
+    /// clock's reading. See [`Collection::field_stamped`].
+    pub stamp: Option<String>,
+}
+
+impl Field {
+    /// A field `name` of `kind`, merged by clock, reporting no conflicts, fetched as it appears
+    /// where it names files, and dated by the clock. The builders of [`Collection`] declare every
+    /// field an application needs; this is for one they do not make, whose public fields are then
+    /// set and which is pushed to [`Collection::fields`]. [`Registry::new`] refuses what it does
+    /// not support.
+    pub fn new(name: &str, kind: Kind) -> Field {
+        Field {
+            name: name.into(),
+            kind,
+            strategy: Strategy::Lww,
+            reports_conflicts: false,
+            fetch: Fetch::Automatic,
+            stamp: None,
+        }
+    }
 }
 
 /// When a device fetches a file a field names, as [`Replica::fetch_of`](crate::Replica::fetch_of)
@@ -132,6 +156,45 @@ impl Collection {
             strategy,
             reports_conflicts: false,
             fetch: Fetch::Automatic,
+            stamp: None,
+        });
+        self
+    }
+
+    /// A field whose latest write is the one the application dated latest, in `stamp`: another
+    /// field of this collection, merged by greatest value, holding milliseconds since the Unix
+    /// epoch in a column declared with integer affinity. Each write to the field is dated by the
+    /// value `stamp` holds in the row as written, with the counter and node of the clock's reading
+    /// for it; so is a row adopted at install, with its adoption's counter. A write whose stamp is
+    /// NULL, not an integer, negative, or past the clock's range is dated as adopted rows are,
+    /// before every stamped write. The field then merges by clock as any field does: the latest
+    /// stamp wins, then the greater counter, then the greater node, then the greater value.
+    ///
+    /// So on such a field a later write on one device no longer comes after an earlier one: a
+    /// write stamped earlier than the value the replica holds loses to it at once, and the kernel
+    /// writes the winner back into the row; it is sent all the same. Two writes stamped alike by
+    /// one device, as when the application changes the field and leaves the stamp, can share a
+    /// clock, and the greater value wins. A stamp is not a reading of this replica's clock:
+    /// collecting one does not move the clock, applying one does not either, and neither counts
+    /// as evidence that another database writes as this one ([`crate::SharedNode`]). A replica
+    /// that does not know the field is stamped, of an earlier build or a registry without the
+    /// collection, can report such evidence for two writes stamped alike, and its clock moves up
+    /// to the latest stamp it receives, as to any change dated ahead. Writes to a stamp field
+    /// that a replica's registry does not yet declare, of a collection it does, are kept by
+    /// clock: once it declares the field, it holds the latest of those stamps, not the greatest,
+    /// until a greater one is written.
+    ///
+    /// The field is plain, not part of the key, an identity or a set of fields that change
+    /// together, and reports no conflicts. Stamping a field is how this replica dates its own
+    /// writes, and is not recorded: a registry may stamp a field it declared before, or stop.
+    pub fn field_stamped(mut self, name: &str, stamp: &str) -> Collection {
+        self.fields.push(Field {
+            name: name.into(),
+            kind: Kind::Plain,
+            strategy: Strategy::Lww,
+            reports_conflicts: false,
+            fetch: Fetch::Automatic,
+            stamp: Some(stamp.into()),
         });
         self
     }
@@ -146,6 +209,7 @@ impl Collection {
             strategy: Strategy::Lww,
             reports_conflicts: true,
             fetch: Fetch::Automatic,
+            stamp: None,
         });
         self
     }
@@ -256,6 +320,7 @@ impl Collection {
             strategy: Strategy::Lww,
             reports_conflicts: false,
             fetch,
+            stamp: None,
         });
         self
     }
@@ -280,6 +345,7 @@ impl Collection {
             strategy: Strategy::Lww,
             reports_conflicts: false,
             fetch: Fetch::Automatic,
+            stamp: None,
         });
         self
     }
@@ -427,6 +493,35 @@ impl Registry {
                 {
                     return bad(format!(
                         "`{}.{}` names files, so it is merged by clock, reports no conflicts, and is neither a key field nor in a set",
+                        c.name, f.name
+                    ));
+                }
+            }
+            for f in &c.fields {
+                let Some(stamp) = &f.stamp else {
+                    continue;
+                };
+                let by = c.fields.iter().find(|s| s.name == *stamp);
+                if !by.is_some_and(|s| {
+                    matches!(s.kind, Kind::Plain)
+                        && s.strategy == Strategy::Max
+                        && s.stamp.is_none()
+                        && !c.key_columns().contains(&s.name.as_str())
+                }) {
+                    return bad(format!(
+                        "`{}.{}` is stamped by `{stamp}`, which is not a plain field of `{}` merged by greatest value and outside its key: a stamp is an integer field of the same collection",
+                        c.name, f.name, c.name
+                    ));
+                }
+                if !matches!(f.kind, Kind::Plain)
+                    || f.strategy != Strategy::Lww
+                    || f.reports_conflicts
+                    || c.key_columns().contains(&f.name.as_str())
+                    || c.together_of(&f.name).is_some()
+                    || c.identity.iter().flatten().any(|i| *i == f.name)
+                {
+                    return bad(format!(
+                        "`{}.{}` is stamped, so it is a plain field merged by clock that reports no conflicts, outside the key, the identities and the sets",
                         c.name, f.name
                     ));
                 }
@@ -754,6 +849,7 @@ impl Registry {
                     },
                     reports_conflicts: *reports == "1",
                     fetch: Fetch::Automatic,
+                    stamp: None,
                 }),
                 ["I", set] => c.identity.push(list(set)),
                 ["T", set] => c.together.push(list(set)),
@@ -768,7 +864,22 @@ impl Registry {
                 c.local_defaults.clone_from(&now.local_defaults);
             }
         }
-        Registry::new(collections)
+        // How a field's writes are dated is not recorded: the current registry's stamps date what
+        // the recorded one adopts, where the recorded registry admits them.
+        let unstamped = collections.clone();
+        for c in &mut collections {
+            let Some(now) = current.collections.iter().find(|n| n.name == c.name) else {
+                continue;
+            };
+            for f in &mut c.fields {
+                f.stamp = now
+                    .fields
+                    .iter()
+                    .find(|n| n.name == f.name)
+                    .and_then(|n| n.stamp.clone());
+            }
+        }
+        Registry::new(collections).or_else(|_| Registry::new(unstamped))
     }
 }
 

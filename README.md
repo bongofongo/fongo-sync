@@ -371,6 +371,28 @@ references, each by bytes. Numbers compare exactly as numbers, an integer just b
 equal value, and two values are equal only when identical, so the integer 1 and the real 1.0 stay
 different values.
 
+A field declared with `Collection::field_stamped` is dated by a stamp the application writes beside
+it: another field of its collection, merged by greatest value, holding milliseconds since the Unix
+epoch. Each write to the field, and each value of it an install adopts, takes the stamp its row
+holds as its clock's wall time, with the counter and node of the reading it would otherwise have
+taken; it then merges by clock as any field does, so the latest stamp wins, then the greater
+counter, node and value. A stamp that is NULL, not an integer, negative or past the clock's range
+dates the write as an adopted row is, before every stamped write. On such a field a later write on
+one device no longer comes after an earlier one: a write stamped before the value its replica holds
+loses at once, and the kernel writes the winner back into the row, though the write is sent; two
+writes one device stamps alike, as when the application changes the field and leaves its stamp, can
+share a clock, and the greater value wins. A stamp is not a reading of any replica's clock:
+collecting or applying one moves no clock, and neither is taken as a sign that two databases write
+as one node, though a replica that does not know the field is stamped, of an earlier build or with a
+registry lacking the collection, can report two writes stamped alike as one, and takes a stamp as a
+reading: its clock moves up to the latest stamp it receives, as to any change a clock dated ahead.
+`SyncReport::ahead` reports a write stamped far ahead as it reports a change a clock dated ahead.
+How a field is dated is neither recorded nor sent: a registry may stamp a field it declared before,
+or stop, and nothing else changes. A replica keeps the writes to a field its registry does not
+declare, of a collection it does, by clock: once a later registry declares a stamp field there, the
+replica holds the latest of the stamps it received before, not the greatest, until a greater one is
+written. A stamp field declared with its collection has no such gap.
+
 A replica keeps the changes to a collection its registry lacks for a later registry that has it,
 one value for each field and clock: the greater of two, but never one the later registry would
 ignore in place of one it keeps. That is exact for every field merged by clock or by greatest

@@ -612,7 +612,11 @@ impl Replica {
                     }),
                     None => None,
                 };
-                let recorded = plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
+                let mut recorded =
+                    plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
+                if let Some(row) = &after {
+                    self.date_by_stamps(cx, c, row, &mut recorded)?;
+                }
                 if let Some(t) = &old
                     && t.members.len() > 1
                     && !found.contains(&FieldEdit::Created)
