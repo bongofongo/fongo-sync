@@ -34,9 +34,15 @@ impl Evaluator<'_> {
     /// together. Owner fields and a natural key's fields stay, and a member deleted lends nothing.
     ///
     /// A group shows only its live members' writes, so without these a write held only by
-    /// members whose owners die is lost to the group, though it is the latest. A revival moves at
-    /// most one write a field to each member live after, so at most the fields times those
-    /// members, however many members died; the members dead are read once each.
+    /// members whose owners die is lost to the group, though it is the latest.
+    ///
+    /// Cost: at most one write a field goes to each member live after, however many members died,
+    /// and those dead are read once each. Every replica holding the write sends it, unless a copy
+    /// already reached it with the death, so a group of `n` live members held by `h` replicas that
+    /// take the death apart may take `h × n` copies. None can be left out: a member live here may
+    /// be dead elsewhere, where a copy reaching it moves no further, and no replica can count on
+    /// another's copy, which may never come. With a handful of twins that is a few changes; with
+    /// hundreds of members, and every copy read against the whole group, it is minutes of work.
     ///
     /// A member whose answer needs more work than the evaluator's limits allow lends nothing, and
     /// a group whose answer does takes nothing; the other groups' moves stand. Where

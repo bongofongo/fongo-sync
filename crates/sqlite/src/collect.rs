@@ -974,6 +974,17 @@ impl Replica {
     /// every member and stays. In a bounded step, returns the entities whose facts decided where
     /// the writes went: a row past the step standing for one may leave the member a write went
     /// to dead once it is collected.
+    ///
+    /// One member takes them, where [`fongo_sync_core::Evaluator::rehomed`] sends a write to every
+    /// member live after, because without `earlier` no two members are live after that took none
+    /// of the writes. Each write went to every member live before the step, and what a step does
+    /// to a group's members either reaches the writer too (an owner write goes to every member),
+    /// leaves the writer live (a new row, a change of identity), or deletes the row and its writes
+    /// with it (a cascade). With `earlier` there may be several: [`Replica::merge_recorded`], or
+    /// the first step of an install, takes writes the install recorded before it merged the
+    /// changes brought to the database (`fongo_foreign`), and those may make any number of members
+    /// live. There the smallest takes the writes alone; should it die elsewhere before they
+    /// arrive, they arrive at a member already dead, as a late write may.
     #[allow(clippy::too_many_arguments)]
     fn write_to_the_living(
         &self,
