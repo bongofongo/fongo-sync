@@ -1,8 +1,8 @@
-.PHONY: check deep bench fmt-check lint deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff FORCE
+.PHONY: check deep bench speed speed-bench fmt-check lint deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff FORCE
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
-check: fmt-check lint deny test wasm lean lean-diff
+check: fmt-check lint deny test speed wasm lean lean-diff
 
 fmt-check:
 	cargo fmt --all --check
@@ -95,6 +95,17 @@ deep:
 # Timings over a large library, printed as a table.
 bench:
 	cargo test --release --locked -p fongo-sync-sqlite --test bench -- --ignored --nocapture
+
+# The counts of SQLite's work in fixed scenarios at 1,000 rows, held to
+# crates/client/tests/speed/baseline.json; `make speed SPEED_RECORD=1` records them.
+speed:
+	SPEED_RECORD=$(SPEED_RECORD) cargo test --locked -p fongo-sync-client --test speed -- \
+		--ignored --exact speed_counts_stay_within_the_baseline --nocapture
+
+# The same scenarios at 1,000 and 20,000 rows, optimised and timed, with the machine's load.
+speed-bench:
+	cargo test --release --locked -p fongo-sync-client --test speed -- \
+		--ignored --exact speed_table --nocapture
 
 # Builds the proofs in lean/ (toolchain in lean/lean-toolchain) and audits Laws.lean.
 lean:

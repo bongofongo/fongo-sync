@@ -20,6 +20,7 @@ pub mod files;
 pub mod library;
 pub mod peer;
 pub mod statements;
+pub mod visits;
 pub mod world;
 pub mod writes;
 
@@ -957,7 +958,7 @@ fn lists(fields: Vec<&str>) -> Vec<Vec<&str>> {
 pub type Origins = BTreeMap<(String, Gid), (Made, BTreeMap<String, Option<bool>>, Gid)>;
 
 /// What `Replica::made` and `Replica::written_here` answer of every live group, by canonical gid
-/// and by its largest live member.
+/// and by its largest live member, asked once where they are one.
 pub async fn answers(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -965,7 +966,11 @@ pub async fn answers(
 ) -> Origins {
     let mut out = Origins::new();
     for ((collection, canonical), (_, fields, largest)) in expected {
-        for gid in [*canonical, *largest] {
+        let mut gids = vec![*canonical];
+        if largest != canonical {
+            gids.push(*largest);
+        }
+        for gid in gids {
             let made = replica.made(conn, collection, gid).await.unwrap();
             let mut written = BTreeMap::new();
             for list in fields.keys() {

@@ -919,6 +919,13 @@ One chain, each link checked against the one above it:
    other layouts, and makes another connection write in the middle of every call that writes;
    `tests/bench.rs` requires a small batch, with a field naming files or without, and each
    question about files to run the same statements in a large library as in a small one.
+   `tests/scaling.rs` counts the steps SQLite takes, which grow with the rows it visits, and
+   requires collecting in steps, applying in parts, declaring an identity in steps and capturing
+   the application's writes to cost at most a little over ten times as much for ten times the
+   rows, and idle work no more in a library ten times as large. `make speed`, part of
+   `make check` though not of CI, runs fixed scenarios at 1,000 rows and holds their counts to
+   `crates/client/tests/speed/baseline.json`; `make speed-bench` times them at 1,000 and 20,000
+   rows.
    Where the core plans no write (rows that wait on each other through columns none of which
    accepts NULL), rows wait for the application: ignored tests in `crates/core/tests/plan.rs`,
    `tests/converge.rs` and `tests/property.rs` show it.

@@ -1,0 +1,286 @@
+//! How the rows SQLite visits grow with the rows a replica works on. Each test does one kind of
+//! work over `N` books, each with a note and a tag, and over ten times as many, counting the
+//! statements run and the steps SQLite's virtual machine takes, which grow with the rows visited.
+//! Ten times the rows may cost at most a little more than ten times as much: work that grows with
+//! the square of the rows costs a hundred times as much, and fails. Idle work may cost no more at
+//! all. Counts, unlike times, answer the same on a loaded machine.
+
+mod support;
+
+use std::str::FromStr;
+
+use fongo_sync_sqlite::core::Change;
+use fongo_sync_sqlite::{Collection, Registry, Replica};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions, SqliteConnection};
+use support::visits::{Tally, Visits};
+
+const N: u32 = 150;
+/// Rows a step of collecting or installing takes: small enough that both sizes take several.
+const STEP: usize = 100;
+/// Changes an apply takes.
+const PART: usize = 500;
+
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT, year INTEGER)",
+    "CREATE INDEX books_isbn ON books (isbn)",
+    "CREATE TABLE notes (
+        id INTEGER PRIMARY KEY,
+        book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        body TEXT)",
+    "CREATE INDEX notes_book ON notes (book_id)",
+    "CREATE TABLE tags (
+        book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        tag TEXT NOT NULL,
+        PRIMARY KEY (book_id, tag))",
+];
+
+/// Books, minted, with an identity; a note on a book, minted; a book's tag, keyed by its book.
+/// With `identity` false, books are declared without theirs.
+fn registry(identity: bool) -> Registry {
+    let books = Collection::minted("books", "books", "id")
+        .field("title")
+        .field("isbn")
+        .field("year");
+    Registry::new(vec![
+        if identity {
+            books.identity(&["isbn"])
+        } else {
+            books
+        },
+        Collection::minted("notes", "notes", "id")
+            .owner("book_id", "books")
+            .field("body"),
+        Collection::natural("tags", "tags", &["book_id", "tag"])
+            .owner("book_id", "books")
+            .field("tag"),
+    ])
+    .unwrap()
+}
+
+async fn database() -> SqliteConnection {
+    let mut conn = SqliteConnectOptions::from_str("sqlite::memory:")
+        .unwrap()
+        .foreign_keys(true)
+        .connect()
+        .await
+        .unwrap();
+    for sql in SCHEMA {
+        run(&mut conn, sql).await;
+    }
+    conn
+}
+
+async fn run(conn: &mut SqliteConnection, sql: &str) {
+    sqlx::query(sql).execute(conn).await.unwrap();
+}
+
+/// Writes `books` books, from the `from`th, each with an isbn of its own, a note and a tag.
+async fn write_books(conn: &mut SqliteConnection, from: u32, books: u32) {
+    run(
+        conn,
+        &format!(
+            "WITH RECURSIVE n(x) AS (SELECT {from} UNION ALL SELECT x + 1 FROM n
+                                     WHERE x < {from} + {books} - 1)
+             INSERT INTO books (id, title, isbn, year)
+             SELECT x, 'Middlemarch ' || x, 'isbn ' || x, 1800 + x % 200 FROM n"
+        ),
+    )
+    .await;
+    run(
+        conn,
+        &format!(
+            "INSERT INTO notes (book_id, body) SELECT id, 'a note on ' || title FROM books
+             WHERE id >= {from}"
+        ),
+    )
+    .await;
+    run(
+        conn,
+        &format!("INSERT INTO tags (book_id, tag) SELECT id, 'read' FROM books WHERE id >= {from}"),
+    )
+    .await;
+}
+
+async fn drain(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {
+    let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
+    replica.acknowledge(conn, outbox.through).await.unwrap();
+    outbox.changes
+}
+
+async fn collect_in_steps(replica: &Replica, conn: &mut SqliteConnection) {
+    while replica.collect_step(conn, STEP).await.unwrap().more {}
+}
+
+async fn apply_in_parts(replica: &Replica, conn: &mut SqliteConnection, changes: &[Change]) {
+    for part in changes.chunks(PART) {
+        replica.apply(conn, part).await.unwrap();
+    }
+}
+
+/// Requires `large`, the cost of ten times the rows of `small`, to be at most twelve and a half
+/// times it, and says where the work went when it is not.
+fn linear(what: &str, small: &Tally, large: &Tally) {
+    let (s, l) = (small.total(), large.total());
+    eprintln!("{what}: {s}; ten times the rows, {l}");
+    for (name, a, b) in [
+        ("statements", s.statements, l.statements),
+        ("steps", s.steps, l.steps),
+        ("rows scanned", s.scanned, l.scanned),
+    ] {
+        assert!(
+            b <= a * 25 / 2 + 100,
+            "{what}: {name} grew from {a} to {b} over ten times the rows. The busiest at {N}:\n{}\
+             and at ten times as many:\n{}",
+            small.busiest(8),
+            large.busiest(8)
+        );
+    }
+}
+
+/// What a replica's collect in steps of `books` books written since its last collect cost, and
+/// what a second replica's apply of their changes in parts cost; both replicas held `books` books
+/// already.
+async fn collect_and_apply(books: u32) -> [Tally; 2] {
+    let replica = Replica::new(registry(true));
+    let (mut a, mut b) = (database().await, database().await);
+    replica.install(&mut a).await.unwrap();
+    replica.install(&mut b).await.unwrap();
+    write_books(&mut a, 1, books).await;
+    collect_in_steps(&replica, &mut a).await;
+    let first = drain(&replica, &mut a).await;
+    apply_in_parts(&replica, &mut b, &first).await;
+    let (on_a, on_b) = (Visits::watch(&mut a).await, Visits::watch(&mut b).await);
+    write_books(&mut a, books + 1, books).await;
+    on_a.take();
+    collect_in_steps(&replica, &mut a).await;
+    let collected = on_a.take();
+    let changes = drain(&replica, &mut a).await;
+    on_b.take();
+    apply_in_parts(&replica, &mut b, &changes).await;
+    [collected, on_b.take()]
+}
+
+#[tokio::test]
+async fn collecting_in_steps_and_applying_in_parts_cost_in_proportion_to_the_rows() {
+    let [collect, apply] = collect_and_apply(N).await;
+    let [collect_10, apply_10] = collect_and_apply(N * 10).await;
+    linear("collect in steps", &collect, &collect_10);
+    linear("apply in parts", &apply, &apply_10);
+}
+
+/// What installing `replica` in steps cost: a first step, then steps of collecting until none is
+/// left.
+async fn installed_in_steps(replica: &Replica, conn: &mut SqliteConnection) -> Tally {
+    let visits = Visits::watch(conn).await;
+    let mut step = replica.install_step(conn, STEP).await.unwrap();
+    while step.more {
+        step = replica.collect_step(conn, STEP).await.unwrap();
+    }
+    visits.take()
+}
+
+async fn count_books(conn: &mut SqliteConnection) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM books")
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+/// What declaring an identity over `books` books already installed cost, where pairs of them
+/// share the isbn it names. The first step joins them whole.
+async fn declared(books: u32) -> Tally {
+    let mut conn = database().await;
+    let before = Replica::new(registry(false));
+    before.install(&mut conn).await.unwrap();
+    write_books(&mut conn, 1, books).await;
+    run(&mut conn, "UPDATE books SET isbn = 'isbn ' || (id / 2)").await;
+    collect_in_steps(&before, &mut conn).await;
+    drain(&before, &mut conn).await;
+    let tally = installed_in_steps(&Replica::new(registry(true)), &mut conn).await;
+    assert_eq!(count_books(&mut conn).await, i64::from(books / 2 + 1));
+    tally
+}
+
+#[tokio::test]
+async fn an_identity_declared_over_rows_held_costs_in_proportion_to_them() {
+    let small = declared(N).await;
+    let large = declared(N * 10).await;
+    linear("an identity declared over rows held", &small, &large);
+}
+
+/// What a first install in steps over `books` books the application wrote before it cost: later
+/// steps adopt the rows the first one found.
+async fn first_install(books: u32) -> Tally {
+    let mut conn = database().await;
+    write_books(&mut conn, 1, books).await;
+    let tally = installed_in_steps(&Replica::new(registry(true)), &mut conn).await;
+    let replica = Replica::new(registry(true));
+    let changes = drain(&replica, &mut conn).await;
+    assert!(
+        changes.len() >= 3 * books as usize,
+        "{} changes",
+        changes.len()
+    );
+    tally
+}
+
+#[tokio::test]
+async fn a_first_install_in_steps_costs_in_proportion_to_the_rows() {
+    let small = first_install(N).await;
+    let large = first_install(N * 10).await;
+    linear("a first install in steps", &small, &large);
+}
+
+/// What the application's own writes cost with the replica's capture on them: `books` books
+/// written, each with a note and a tag, then each retitled, then each deleted.
+async fn captured(books: u32) -> Tally {
+    let mut conn = database().await;
+    Replica::new(registry(true))
+        .install(&mut conn)
+        .await
+        .unwrap();
+    let visits = Visits::watch(&mut conn).await;
+    write_books(&mut conn, 1, books).await;
+    run(&mut conn, "UPDATE books SET title = title || '!'").await;
+    run(&mut conn, "DELETE FROM books").await;
+    visits.take()
+}
+
+#[tokio::test]
+async fn captured_writes_cost_in_proportion_to_the_rows() {
+    let small = captured(N).await;
+    let large = captured(N * 10).await;
+    linear("writes captured", &small, &large);
+}
+
+/// What a collect, an outbox and an apply cost with nothing to do, in a library of `books` books.
+async fn idle(books: u32) -> Tally {
+    let replica = Replica::new(registry(true));
+    let mut conn = database().await;
+    replica.install(&mut conn).await.unwrap();
+    write_books(&mut conn, 1, books).await;
+    collect_in_steps(&replica, &mut conn).await;
+    drain(&replica, &mut conn).await;
+    let visits = Visits::watch(&mut conn).await;
+    assert!(!replica.collect_step(&mut conn, STEP).await.unwrap().more);
+    assert!(drain(&replica, &mut conn).await.is_empty());
+    replica.apply(&mut conn, &[]).await.unwrap();
+    replica.install(&mut conn).await.unwrap();
+    visits.take()
+}
+
+#[tokio::test]
+async fn idle_work_costs_the_same_however_many_rows_a_library_holds() {
+    let small = idle(N).await;
+    let large = idle(N * 10).await;
+    let (s, l) = (small.total(), large.total());
+    eprintln!("idle: {s}; with ten times the rows, {l}");
+    assert!(
+        l.statements <= s.statements && l.steps <= s.steps + s.steps / 10 && l.scanned <= s.scanned,
+        "idle work grew with the rows a library holds, from {s} to {l}. The busiest at {N}:\n{}\
+         and at ten times as many:\n{}",
+        small.busiest(8),
+        large.busiest(8)
+    );
+}
