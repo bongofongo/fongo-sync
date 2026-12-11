@@ -11,8 +11,8 @@ use fongo_sync_app::{
     BoxError, Config, Hooks, Library, Migrations, OpenError, Opened, Pacer, Problem,
 };
 use fongo_sync_client::sqlite::core::Value;
-use fongo_sync_client::sqlite::{Collected, Collection, Registry, Replica, Resume};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use fongo_sync_client::sqlite::{Collected, Collection, Registry, Replica};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode};
 use sqlx::{ConnectOptions, Connection};
 
 mod support;
@@ -205,8 +205,8 @@ async fn migrations_run_with_capture_suspended_and_what_they_write_is_the_baseli
     );
 }
 
-/// The exclusive lock the migrations ran under is gone once the open returns, and the library
-/// holds no connection.
+/// The lock the migrations ran under is gone once the open returns, and the library holds no
+/// connection.
 #[tokio::test]
 async fn an_open_library_holds_no_lock() {
     let (path, conn) = database("unlocked", Some(registry(vec![books()]))).await;
@@ -359,77 +359,53 @@ async fn collected_middlemarch(name: &str) -> (PathBuf, SqliteConnection, Replic
     (path, conn, replica)
 }
 
-/// A resume after the migrations that fails once is tried again under the lock, still with what
-/// they wrote as the baseline.
+/// A resume after the migrations that fails keeps nothing of them: the schema, the titles and
+/// capture are as before the open, what is written next is captured, and the next open runs them
+/// again.
 #[tokio::test]
-async fn a_resume_after_the_migrations_that_fails_is_tried_again() {
-    let (path, mut conn, replica) = collected_middlemarch("resume-again").await;
-    let opened = open(
-        &path,
-        registry(vec![books()]),
-        FailAfterMigrations::times(1),
-        &Upper::default(),
+async fn a_resume_after_the_migrations_that_fails_keeps_nothing_of_them() {
+    let (path, mut conn, replica) = collected_middlemarch("resume-fails").await;
+    let migrations = Upper::default();
+    let hooks = FailAfterMigrations::times(1);
+    let refused = open(&path, registry(vec![books()]), hooks, &migrations)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, OpenError::CannotResume(Problem::Hook(_))),
+        "{refused:?}"
+    );
+    assert_eq!(migrations.ran.load(Ordering::Relaxed), 1);
+    assert!(!exists(&mut conn, "table", "shelves").await);
+    assert_eq!(titles(&mut conn).await, ["Middlemarch"]);
+    assert!(!replica.suspended(&mut conn).await.unwrap());
+    assert!(capture_installed(&mut conn).await);
+    exec(
+        &mut conn,
+        "UPDATE books SET publisher = 'Blackwood' WHERE id = 1",
     )
-    .await
-    .unwrap();
+    .await;
+
+    let opened = open(&path, registry(vec![books()]), (), &migrations)
+        .await
+        .unwrap();
     assert!(opened.migrated);
     assert!(opened.problem.is_none(), "{:?}", opened.problem);
-    assert!(!replica.suspended(&mut conn).await.unwrap());
+    assert_eq!(titles(&mut conn).await, ["MIDDLEMARCH"]);
     assert_eq!(
         sent(&mut conn, &replica, "books", "title").await,
         [text("Middlemarch")]
     );
+    assert_eq!(
+        sent(&mut conn, &replica, "books", "publisher").await,
+        [text("Blackwood")]
+    );
 }
 
-/// A resume after the migrations that fails twice fails the open, leaving capture suspended for
-/// them: a settle of a library opened before, as by another process, and the next open both
-/// resume it with the migrations' work as the baseline, that open under the lock, trying again
-/// a resume that fails once.
-#[tokio::test]
-async fn a_resume_that_fails_again_fails_the_open_and_the_baseline_stays_due() {
-    for then in ["settle", "open", "open failing once"] {
-        let (path, mut conn, replica) = collected_middlemarch("resume-fails").await;
-        let before = open(&path, registry(vec![books()]), (), &()).await.unwrap();
-        let refused = open(
-            &path,
-            registry(vec![books()]),
-            FailAfterMigrations::times(2),
-            &Upper::default(),
-        )
+async fn titles(conn: &mut SqliteConnection) -> Vec<String> {
+    sqlx::query_scalar("SELECT title FROM books ORDER BY id")
+        .fetch_all(conn)
         .await
-        .unwrap_err();
-        assert!(
-            matches!(refused, OpenError::CannotResume(Problem::Hook(_))),
-            "{refused:?}"
-        );
-        assert!(exists(&mut conn, "table", "shelves").await);
-        assert!(replica.suspended(&mut conn).await.unwrap());
-
-        if then == "settle" {
-            before.library.settle().await.unwrap();
-        } else {
-            let fails = usize::from(then == "open failing once");
-            let hooks = FailAfterMigrations::times(fails);
-            let opened = open(&path, registry(vec![books()]), hooks, &Upper::default())
-                .await
-                .unwrap();
-            assert!(!opened.migrated);
-            assert!(opened.problem.is_none(), "{then}: {:?}", opened.problem);
-        }
-        assert!(!replica.suspended(&mut conn).await.unwrap(), "{then}");
-        assert_eq!(
-            sent(&mut conn, &replica, "books", "title").await,
-            [text("Middlemarch")],
-            "{then}"
-        );
-        exec(&mut conn, "UPDATE books SET title = 'Middlemarch, a study'").await;
-        replica.collect(&mut conn).await.unwrap();
-        assert_eq!(
-            sent(&mut conn, &replica, "books", "title").await,
-            [text("Middlemarch"), text("Middlemarch, a study")],
-            "{then}"
-        );
-    }
+        .unwrap()
 }
 
 /// Rewrites every title, commits, then fails.
@@ -448,17 +424,18 @@ impl Migrations for UpperThenFail {
     }
 }
 
-/// Migrations that fail part-way are followed by the resume, with what they wrote as the
-/// baseline, before the lock goes: what another connection writes after the failed open is sent
-/// as written, whether the next open runs them again or another build has none.
+/// Migrations that fail part-way keep nothing: what they rewrote is as it was and capture runs,
+/// so what another connection writes after the failed open is sent as written, whether the next
+/// open runs them or another build has none.
 #[tokio::test]
-async fn migrations_that_fail_part_way_resume_capture_before_the_lock_goes() {
+async fn migrations_that_fail_part_way_keep_nothing() {
     for still_pending in [true, false] {
         let (path, mut conn, replica) = collected_middlemarch("fail-part-way").await;
         let refused = open(&path, registry(vec![books()]), (), &UpperThenFail)
             .await
             .unwrap_err();
         assert!(matches!(refused, OpenError::Migrations(_)), "{refused:?}");
+        assert_eq!(titles(&mut conn).await, ["Middlemarch"]);
         assert!(!replica.suspended(&mut conn).await.unwrap());
         exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
         exec(
@@ -511,72 +488,6 @@ async fn a_baseline_once_taken_is_not_taken_again() {
     assert_eq!(
         sent(&mut conn, &replica, "books", "publisher").await,
         [text("Blackwood")]
-    );
-}
-
-/// Capture left suspended for the migrations (a resume that failed twice), then resumed by the
-/// application without this crate, as a build without it would.
-async fn resumed_without_the_crate(name: &str, collections: fn() -> Vec<Collection>) -> PathBuf {
-    let (path, mut conn) = database(name, Some(registry(collections()))).await;
-    exec(
-        &mut conn,
-        "INSERT INTO books (title) VALUES ('Middlemarch')",
-    )
-    .await;
-    exec(&mut conn, "INSERT INTO notes (body) VALUES ('Prelude')").await;
-    let replica = Replica::new(registry(collections()));
-    replica.collect(&mut conn).await.unwrap();
-    let hooks = FailAfterMigrations::times(2);
-    let refused = open(&path, registry(collections()), hooks, &Upper::default())
-        .await
-        .unwrap_err();
-    assert!(matches!(refused, OpenError::CannotResume(_)), "{refused:?}");
-    replica.resume(&mut conn, Resume::Baseline).await.unwrap();
-    path
-}
-
-/// After capture suspended for the migrations was resumed without this crate, capture suspended
-/// otherwise sends what was written meanwhile: by the application itself after an open, or by an
-/// older registry that left a collection out.
-#[tokio::test]
-async fn a_resume_without_this_crate_leaves_no_baseline_due() {
-    let path = resumed_without_the_crate("resumed-then-suspended", || vec![books()]).await;
-    let opened = open(&path, registry(vec![books()]), (), &Upper::default())
-        .await
-        .unwrap();
-    assert!(!opened.migrated);
-    assert!(opened.problem.is_none(), "{:?}", opened.problem);
-    let replica = opened.library.replica();
-    let mut conn = options(&path).connect().await.unwrap();
-    replica.suspend(&mut conn).await.unwrap();
-    exec(
-        &mut conn,
-        "UPDATE books SET publisher = 'Blackwood' WHERE id = 1",
-    )
-    .await;
-    opened.library.settle().await.unwrap();
-    assert_eq!(
-        sent(&mut conn, replica, "books", "publisher").await,
-        [text("Blackwood")]
-    );
-
-    let both = || vec![books(), notes()];
-    let path = resumed_without_the_crate("resumed-then-lost", both).await;
-    let mut conn = options(&path).connect().await.unwrap();
-    Replica::new(registry(vec![books()]))
-        .install(&mut conn)
-        .await
-        .unwrap();
-    exec(&mut conn, "UPDATE notes SET body = 'Finale' WHERE id = 1").await;
-    let opened = open(&path, registry(both()), (), &Upper::default())
-        .await
-        .unwrap();
-    assert!(opened.problem.is_none(), "{:?}", opened.problem);
-    let replica = opened.library.replica();
-    assert!(!replica.suspended(&mut conn).await.unwrap());
-    assert_eq!(
-        sent(&mut conn, replica, "notes", "body").await,
-        [text("Prelude"), text("Finale")]
     );
 }
 
@@ -1111,4 +1022,354 @@ async fn settle_stops_at_what_waited_while_a_writer_keeps_writing() {
         );
         assert!(settled.rows >= 199, "{case}: {settled:?}");
     }
+}
+
+fn wal(path: &Path) -> SqliteConnectOptions {
+    options(path).journal_mode(SqliteJournalMode::Wal)
+}
+
+/// Other connections open on the database, idle or reading, do not keep an open from running the
+/// migrations: they hold no lock it waits for.
+#[tokio::test]
+async fn an_open_runs_the_migrations_beside_other_open_connections() {
+    for (journal, reading) in [("wal", false), ("wal", true), ("delete", false)] {
+        let (path, conn) = database("beside", Some(registry(vec![books()]))).await;
+        conn.close().await.unwrap();
+        let config = if journal == "wal" {
+            wal(&path)
+        } else {
+            options(&path)
+        };
+        let mut other = config.clone().connect().await.unwrap();
+        exec(
+            &mut other,
+            "INSERT INTO books (title) VALUES ('Middlemarch')",
+        )
+        .await;
+        if reading {
+            exec(&mut other, "BEGIN").await;
+            assert_eq!(titles(&mut other).await, ["Middlemarch"]);
+        }
+
+        let started = Instant::now();
+        let opened = Library::open(
+            Config::new(
+                config.busy_timeout(Duration::from_secs(5)),
+                registry(vec![books()]),
+            ),
+            (),
+            &Upper::default(),
+        )
+        .await
+        .unwrap();
+        assert!(opened.migrated, "{journal} {reading}");
+        assert!(opened.problem.is_none(), "{journal}: {:?}", opened.problem);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{journal} {reading}"
+        );
+        if reading {
+            assert_eq!(titles(&mut other).await, ["Middlemarch"]);
+            exec(&mut other, "COMMIT").await;
+        }
+        assert_eq!(titles(&mut other).await, ["MIDDLEMARCH"]);
+        exec(&mut other, "INSERT INTO books (title) VALUES ('Romola')").await;
+        let replica = opened.library.replica();
+        replica.collect(&mut other).await.unwrap();
+        assert_eq!(
+            sent(&mut other, replica, "books", "title").await,
+            [text("Middlemarch"), text("Romola")],
+            "{journal} {reading}"
+        );
+    }
+}
+
+/// Polls `call` `polls` times, a few milliseconds apart, and drops it if it has not finished:
+/// whether it finished.
+async fn poll_then_drop(call: impl std::future::Future, polls: usize) -> bool {
+    let mut call = std::pin::pin!(call);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..polls {
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    false
+}
+
+/// An open dropped wherever it waits, as by a timeout around it, leaves the library as it was
+/// before the open or as the open leaves it, never with capture suspended: what another
+/// connection writes after it is sent as written, and what the migrations rewrote never is.
+#[tokio::test]
+async fn an_open_dropped_part_way_leaves_the_library_as_before_or_opened() {
+    for journal in ["wal", "delete"] {
+        let mut finished = false;
+        for polls in 1..400 {
+            let (path, conn) = database("dropped", Some(registry(vec![books()]))).await;
+            conn.close().await.unwrap();
+            let config = if journal == "wal" {
+                wal(&path)
+            } else {
+                options(&path)
+            }
+            .busy_timeout(Duration::from_secs(10));
+            let replica = Replica::new(registry(vec![books()]));
+            let mut conn = config.clone().connect().await.unwrap();
+            exec(
+                &mut conn,
+                "INSERT INTO books (title) VALUES ('Middlemarch')",
+            )
+            .await;
+            replica.collect(&mut conn).await.unwrap();
+            exec(&mut conn, "UPDATE books SET publisher = 'Blackwood'").await;
+            conn.close().await.unwrap();
+
+            let mut library = Config::new(config.clone(), registry(vec![books()]));
+            library.collect_rows = 1;
+            let migrations = Upper::default();
+            finished = poll_then_drop(Library::open(library, (), &migrations), polls).await;
+
+            let mut conn = config.clone().connect().await.unwrap();
+            // The dropped open's connection ends what it began as it closes: wait for its lock.
+            exec(&mut conn, "BEGIN IMMEDIATE").await;
+            exec(&mut conn, "ROLLBACK").await;
+            let case = format!("{journal}, dropped after {polls} polls");
+            assert!(!replica.suspended(&mut conn).await.unwrap(), "{case}");
+            assert!(capture_installed(&mut conn).await, "{case}");
+            let migrated = exists(&mut conn, "table", "shelves").await;
+            let title = if migrated {
+                "MIDDLEMARCH"
+            } else {
+                "Middlemarch"
+            };
+            assert_eq!(titles(&mut conn).await, [title], "{case}");
+            exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+
+            let opened = Library::open(
+                Config::new(config, registry(vec![books()])),
+                (),
+                &Upper::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(opened.migrated, !migrated, "{case}");
+            opened.library.settle().await.unwrap();
+            assert_eq!(
+                sent(&mut conn, &replica, "books", "title").await,
+                [text("Middlemarch"), text("Romola")],
+                "{case}"
+            );
+            assert_eq!(
+                sent(&mut conn, &replica, "books", "publisher").await,
+                [text("Blackwood")],
+                "{case}"
+            );
+            if finished {
+                break;
+            }
+        }
+        assert!(finished, "{journal}: the open never finished");
+    }
+}
+
+/// Two migrations, each in a transaction of its own with its record, as sqlx's migrator runs them;
+/// the second fails where told.
+struct EachInItsOwn {
+    fail: bool,
+}
+
+impl Migrations for EachInItsOwn {
+    async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+        if !exists(conn, "table", "migrations").await {
+            return Ok(true);
+        }
+        let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM migrations")
+            .fetch_one(conn)
+            .await?;
+        Ok(applied < 2)
+    }
+
+    async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        sqlx::query("CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY)")
+            .execute(&mut *conn)
+            .await?;
+        let second = if self.fail {
+            "INSERT INTO no_such_table VALUES (1)"
+        } else {
+            "UPDATE books SET title = upper(title)"
+        };
+        for (version, sql) in [
+            (
+                1,
+                "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+            ),
+            (2, second),
+        ] {
+            let mut tx = conn.begin().await?;
+            sqlx::query(sql).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO migrations (version) VALUES (?)")
+                .bind(version)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Migrations that each begin and commit a transaction of their own, as sqlx's migrator does, run
+/// inside the open's: one that fails keeps nothing of those before it, nor of their records.
+#[tokio::test]
+async fn migrations_in_transactions_of_their_own_run_inside_the_opens() {
+    let (path, mut conn, replica) = collected_middlemarch("each-own").await;
+    let refused = open(
+        &path,
+        registry(vec![books()]),
+        (),
+        &EachInItsOwn { fail: true },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(refused, OpenError::Migrations(_)), "{refused:?}");
+    assert!(!exists(&mut conn, "table", "shelves").await);
+    assert!(!exists(&mut conn, "table", "migrations").await);
+    assert_eq!(titles(&mut conn).await, ["Middlemarch"]);
+    assert!(!replica.suspended(&mut conn).await.unwrap());
+
+    let opened = open(
+        &path,
+        registry(vec![books()]),
+        (),
+        &EachInItsOwn { fail: false },
+    )
+    .await
+    .unwrap();
+    assert!(opened.migrated);
+    let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM migrations")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(applied, 2);
+    assert_eq!(titles(&mut conn).await, ["MIDDLEMARCH"]);
+    assert_eq!(
+        sent(&mut conn, &replica, "books", "title").await,
+        [text("Middlemarch")]
+    );
+}
+
+/// Rebuilds `authors`, which `bylines` references with a cascading delete, as SQLite's own way of
+/// changing a table does; leaves a byline without its author where told.
+struct RebuildAuthors {
+    keys_off: bool,
+    orphan: bool,
+}
+
+impl Migrations for RebuildAuthors {
+    async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+        Ok(!exists(conn, "table", "shelves").await)
+    }
+
+    async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        let mut tx = conn.begin().await?;
+        for sql in [
+            "CREATE TABLE shelves (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE authors_new (id INTEGER PRIMARY KEY, name TEXT, born INTEGER)",
+            "INSERT INTO authors_new (id, name) SELECT id, name FROM authors",
+            "DROP TABLE authors",
+            "ALTER TABLE authors_new RENAME TO authors",
+        ] {
+            sqlx::query(sql).execute(&mut *tx).await?;
+        }
+        if self.orphan {
+            sqlx::query("DELETE FROM authors").execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    fn foreign_keys_off(&self) -> bool {
+        self.keys_off
+    }
+}
+
+/// Migrations that ask for foreign keys off rebuild a referenced table without deleting the rows
+/// that reference it, and keep nothing where they leave a row that breaks a foreign key.
+#[tokio::test]
+async fn migrations_with_foreign_keys_off_keep_what_references_a_rebuilt_table() {
+    for (keys_off, orphan) in [(true, false), (false, false), (true, true)] {
+        let (path, mut conn) = database("keys-off", Some(registry(vec![books()]))).await;
+        for sql in [
+            "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE bylines (book INTEGER, author INTEGER REFERENCES authors (id) ON DELETE CASCADE)",
+            "INSERT INTO books (title) VALUES ('Middlemarch')",
+            "INSERT INTO authors (name) VALUES ('George Eliot')",
+            "INSERT INTO bylines VALUES (1, 1)",
+        ] {
+            exec(&mut conn, sql).await;
+        }
+        let migrations = RebuildAuthors { keys_off, orphan };
+        let case = format!("keys off {keys_off}, orphan {orphan}");
+        let opened = open(&path, registry(vec![books()]), (), &migrations).await;
+        let bylines: i64 = sqlx::query_scalar("SELECT count(*) FROM bylines")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        if orphan {
+            assert!(matches!(opened, Err(OpenError::Migrations(_))), "{case}");
+            assert!(!exists(&mut conn, "table", "shelves").await, "{case}");
+            assert_eq!(bylines, 1, "{case}");
+        } else {
+            assert!(opened.unwrap().migrated, "{case}");
+            assert_eq!(bylines, i64::from(keys_off), "{case}");
+        }
+    }
+}
+
+/// An open beside a writer that never stops still ends, and what the writer wrote before the
+/// migrations is sent as written, never as they rewrote it: the steps before the migrations take
+/// what waited when they began, and the migrations' transaction the rest.
+#[tokio::test]
+async fn an_open_beside_a_writer_that_never_stops_sends_nothing_the_migrations_rewrote() {
+    let (path, conn) = database("steady", Some(registry(vec![books()]))).await;
+    conn.close().await.unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writing = writer(path.clone(), stop.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut config = Config::new(
+        options(&path).busy_timeout(Duration::from_secs(60)),
+        registry(vec![books()]),
+    );
+    // Steps slower than the writer, which writes twenty rows to a transaction.
+    config.collect_rows = 1;
+    let opened = tokio::time::timeout(
+        Duration::from_secs(120),
+        Library::open(config, (), &Upper::default()),
+    )
+    .await
+    .expect("the open ended")
+    .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    writing.await.unwrap();
+    assert!(opened.migrated);
+    assert!(opened.problem.is_none(), "{:?}", opened.problem);
+    let mut conn = options(&path).connect().await.unwrap();
+    let replica = opened.library.replica();
+    replica.collect(&mut conn).await.unwrap();
+    let sent = sent(&mut conn, replica, "books", "title").await;
+    let (written, rewritten): (i64, i64) =
+        sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE title = 'FELIX HOLT') FROM books")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert!(rewritten > 0);
+    assert_eq!(sent.len() as i64, written, "every row written is sent once");
+    assert!(
+        sent.iter().all(|title| *title == text("Felix Holt")),
+        "{:?}",
+        sent.iter()
+            .filter(|t| **t != text("Felix Holt"))
+            .take(3)
+            .collect::<Vec<_>>()
+    );
 }
