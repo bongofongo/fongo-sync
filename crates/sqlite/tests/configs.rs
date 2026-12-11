@@ -2753,6 +2753,69 @@ async fn a_reference_that_becomes_an_owner_is_refused() {
     change_refused(&mut peers[0], || notes(true)).await;
 }
 
+/// Plain to owner, owner to plain, minted to natural and natural to minted are each refused:
+/// what a replica moves off a dying member and what it counts as a sign of a shared node are
+/// read from these, so they read alike under every registry.
+#[tokio::test]
+async fn a_field_that_would_stay_on_its_row_under_one_registry_and_not_another_is_refused() {
+    fn shelved(owned: bool) -> Registry {
+        let books = Collection::minted("books", "books", "id").field("title");
+        let books = if owned {
+            books.owner("shelf", "shelves")
+        } else {
+            books.field("shelf")
+        };
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            books,
+        ])
+        .unwrap()
+    }
+    fn codes(natural: bool) -> Registry {
+        let codes = if natural {
+            Collection::natural("codes", "codes", &["code"])
+        } else {
+            Collection::minted("codes", "codes", "id")
+        };
+        Registry::new(vec![codes.field("code").field("name")]).unwrap()
+    }
+    fn declared_otherwise(e: &Error) -> bool {
+        matches!(e, Error::Registry(m) if m.starts_with("`books.shelf` was declared otherwise"))
+    }
+    fn keyed_otherwise(e: &Error) -> bool {
+        matches!(e, Error::Registry(m) if m.starts_with("the key of `codes`"))
+    }
+    let schema = &[
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            title TEXT,
+            shelf INTEGER REFERENCES shelves(id) ON DELETE CASCADE)",
+        "CREATE TABLE codes (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT)",
+    ];
+    let owner: [fn() -> Registry; 2] = [|| shelved(false), || shelved(true)];
+    let key: [fn() -> Registry; 2] = [|| codes(false), || codes(true)];
+    let cases = [
+        (owner[0], owner[1], declared_otherwise as fn(&Error) -> bool),
+        (owner[1], owner[0], declared_otherwise),
+        (key[0], key[1], keyed_otherwise),
+        (key[1], key[0], keyed_otherwise),
+    ];
+    for (seed, (was, now, is)) in (77..).zip(cases) {
+        let world = World::new(seed);
+        let mut peers = peers_in(&world, 1, schema, was).await;
+        for row in [
+            "INSERT INTO shelves (id, name) VALUES (1, 'S')",
+            "INSERT INTO books (title, shelf) VALUES ('A', 1)",
+            "INSERT INTO codes (code, name) VALUES ('c', 'n')",
+        ] {
+            peers[0].run(row).await;
+        }
+        peers[0].push(&mut Vec::new()).await;
+        change_refused_as(&mut peers[0], now, is).await;
+    }
+}
+
 #[tokio::test]
 async fn an_identity_added_later_joins_rows_that_already_share_it() {
     let schema = &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT)"];

@@ -228,7 +228,11 @@ pub struct Applied {
 /// are one record. Such a move never gives a tie: a database writes one field of two entities at
 /// one clock only in an edit of a group, which writes one value to every member, or in completing
 /// a set written together, which moves only to a member holding nothing of the set at or past
-/// that clock.
+/// that clock. Which fields stay reads alike under every registry, so what one replica moves no
+/// other counts: a field never changes its kind, nor a collection its key, from one registry to
+/// the next (an install refuses either where the database recorded the earlier registry, with
+/// [`Error::Registry`]), and a replica moves no field its registry does not declare and counts
+/// nothing of one.
 ///
 /// Neither is complete. A copy's write that loses to a later clock, or that the other copy's
 /// facts already pass, leaves no trace, and so does its write to a field whose writes may move,
