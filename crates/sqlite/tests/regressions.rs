@@ -819,70 +819,74 @@ async fn a_title_moved_off_a_dying_book_outlives_a_twin_deleted_elsewhere() {
 }
 
 /// A replica puts a book on its shelf; three twins of it are made on replicas of their own, and
-/// the replica then retitles its book, knowing none of them. The makers of the two twins with the
-/// smaller gids each delete their own, knowing no other book, then take the book and the other
-/// twins but not the other deletion. The book's replica takes the twins and deletes its shelf.
-/// Each replica that sees the book die holds live, as the smallest, a twin deleted elsewhere: the
-/// title is shown, as each sent it to every twin it held live, the largest among them.
+/// the replica then retitles its book, knowing none of them. The makers of two of the twins, the
+/// two with the smaller gids or the two with the larger, each delete their own, knowing no other
+/// book, then take the book and the other twins but not the other deletion. The book's replica
+/// takes the twins and deletes its shelf. Each replica that sees the book die holds live, as the
+/// smallest or as the largest, a twin deleted elsewhere: the title is shown, as each sent it to
+/// every twin it held live, so no choice of one of them by their order keeps it.
 #[tokio::test]
-async fn a_title_moved_off_a_dying_book_outlives_the_twin_each_mover_held_smallest() {
-    let mut hub = Vec::new();
-    let mut peers = make(4, SHELVED, shelved).await;
-    peers[0]
-        .run("INSERT INTO shelves (name) VALUES ('mine')")
-        .await;
-    peers[0]
-        .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
-        .await;
-    let mut book = peers[0].push(&mut hub).await;
-    later();
-    let mut twins = Vec::new();
-    for (p, shelf, title) in [
-        (1, "first", "two"),
-        (2, "second", "four"),
-        (3, "third", "five"),
-    ] {
-        peers[p]
-            .run(&format!("INSERT INTO shelves (name) VALUES ('{shelf}')"))
+async fn a_title_moved_off_a_dying_book_outlives_the_twin_each_mover_held_smallest_or_largest() {
+    for largest in [false, true] {
+        let mut hub = Vec::new();
+        let mut peers = make(4, SHELVED, shelved).await;
+        peers[0]
+            .run("INSERT INTO shelves (name) VALUES ('mine')")
             .await;
-        peers[p]
-            .run(&format!(
-                "INSERT INTO books (shelf_id, title, isbn) SELECT id, '{title}', 'i' FROM shelves"
-            ))
+        peers[0]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
             .await;
-        let sent = peers[p].push(&mut hub).await;
-        twins.push((book_made(&sent), p, sent));
+        let mut book = peers[0].push(&mut hub).await;
         later();
-    }
-    twins.sort_by_key(|(gid, _, _)| *gid);
-    let [(_, x, tx), (_, y, ty), (_, z, tz)]: [_; 3] = twins.try_into().unwrap();
-    peers[0].run("UPDATE books SET title = 'three'").await;
-    book.extend(peers[0].push(&mut hub).await);
-    later();
-    for p in [x, y] {
-        peers[p].run("DELETE FROM books").await;
-        peers[p].push(&mut hub).await;
-    }
-    peers[0]
-        .apply(&[tx.clone(), ty.clone(), tz.clone()].concat())
-        .await;
-    later();
-    peers[0]
-        .run("DELETE FROM shelves WHERE name = 'mine'")
-        .await;
-    let death = peers[0].push(&mut hub).await;
-    for (p, others) in [(x, [&ty, &tz]), (y, [&tx, &tz]), (z, [&tx, &ty])] {
-        peers[p]
-            .apply(&[others[0].clone(), others[1].clone(), book.clone()].concat())
+        let mut twins = Vec::new();
+        for (p, shelf, title) in [
+            (1, "first", "two"),
+            (2, "second", "four"),
+            (3, "third", "five"),
+        ] {
+            peers[p]
+                .run(&format!("INSERT INTO shelves (name) VALUES ('{shelf}')"))
+                .await;
+            peers[p]
+                .run(&format!(
+                    "INSERT INTO books (shelf_id, title, isbn) SELECT id, '{title}', 'i' FROM shelves"
+                ))
+                .await;
+            let sent = peers[p].push(&mut hub).await;
+            twins.push((book_made(&sent), p, sent));
+            later();
+        }
+        twins.sort_by_key(|(gid, _, _)| *gid);
+        let [(_, x, tx), (_, y, ty), (_, z, tz)]: [_; 3] = twins.try_into().unwrap();
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        book.extend(peers[0].push(&mut hub).await);
+        later();
+        for p in if largest { [y, z] } else { [x, y] } {
+            peers[p].run("DELETE FROM books").await;
+            peers[p].push(&mut hub).await;
+        }
+        peers[0]
+            .apply(&[tx.clone(), ty.clone(), tz.clone()].concat())
             .await;
-        peers[p].apply(&death).await;
-        peers[p].push(&mut hub).await;
+        later();
+        peers[0]
+            .run("DELETE FROM shelves WHERE name = 'mine'")
+            .await;
+        let death = peers[0].push(&mut hub).await;
+        for (p, others) in [(x, [&ty, &tz]), (y, [&tx, &tz]), (z, [&tx, &ty])] {
+            peers[p]
+                .apply(&[others[0].clone(), others[1].clone(), book.clone()].concat())
+                .await;
+            peers[p].apply(&death).await;
+            peers[p].push(&mut hub).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT title FROM books").await,
+            ["three"],
+            "largest {largest}"
+        );
     }
-    settle(&mut peers, &mut hub).await;
-    assert_eq!(
-        same_everywhere(&mut peers, "SELECT title FROM books").await,
-        ["three"]
-    );
 }
 
 /// A replica retitles its book before it takes a twin of it, then deletes the book's shelf: its
