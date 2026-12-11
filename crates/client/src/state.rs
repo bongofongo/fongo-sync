@@ -9,19 +9,23 @@
 //! the server last offered files, the contents it may retire, the files it is to upload and to
 //! download, whether the state's references are to be walked into those queues and the fetch
 //! modes they were last walked under. And the conflicts applies, and [`crate::Apply::caught_up`]
-//! where a sync keeps them, found that no sync has returned yet. No secret is stored here.
+//! where a sync keeps them, found that no sync has returned yet; and the libraries the database
+//! moved from, which it syncs no more. No secret is stored here.
 //!
-//! The tables are of layout 6, recorded in `fongo_client_meta`. Layouts 1 to 5 are upgraded in
+//! The tables are of layout 7, recorded in `fongo_client_meta`. Layouts 1 to 6 are upgraded in
 //! place, in one transaction. A device whose tables are upgraded from before layout 4 counts as
 //! having skipped an envelope, since an earlier layout kept no record of it: it never retires a
 //! file again until it joins afresh. One upgraded from before layout 6 is marked (`rescan`) to have
-//! the state's references walked into the file queues by the next transfer, since no earlier
-//! layout queued downloads, and layouts before 5 queued no uploads; layout 6 adds the token of the
-//! partial file a download is assembled in, and whether it is being accepted. Layout 1 kept no record of its layout: a sync of a
-//! layout-1 build on these tables asks the server for its capabilities, adds a row with cursor 0 for a library that
-//! has none, and then fails reading the column `through`, which layout 2 renamed, before it reads
-//! the log or writes anything else. A build of layout 2 reads the layout first, so every sync of it
-//! that begins after the upgrade refuses these tables with [`Error::NewerClientTables`].
+//! the state's references walked into the file queues by the next transfer, since no earlier layout
+//! queued downloads, and layouts before 5 queued no uploads; layout 6 adds the token of the partial
+//! file a download is assembled in, and whether it is being accepted; layout 7 adds the record of
+//! the libraries moved from, which builds of layouts 2 to 6 never read: each refuses these tables
+//! by their recorded layout, as below, so none syncs such a library. Layout 1 kept no record of its
+//! layout: a sync of a layout-1 build on these tables asks the server for its capabilities, adds a
+//! row with cursor 0 for a library that has none, and then fails reading the column `through`,
+//! which layout 2 renamed, before it reads the log or writes anything else. A build of layout 2
+//! reads the layout first, so every sync of it that begins after the upgrade refuses these tables
+//! with [`Error::NewerClientTables`].
 //!
 //! A sync of a layout-2 build already running when another connection upgrades the tables goes on
 //! with its own statements, which touch none of layout 3's columns. It can move the cursor alone,
@@ -48,7 +52,7 @@ use crate::error::Error;
 use crate::fault::LogFault;
 
 /// The layout of the client's tables this build reads and writes.
-pub(crate) const LAYOUT: i64 = 6;
+pub(crate) const LAYOUT: i64 = 7;
 
 pub(crate) const META: &str =
     "CREATE TABLE IF NOT EXISTS fongo_client_meta (layout INTEGER NOT NULL)";
@@ -172,6 +176,12 @@ pub(crate) const CONFLICTS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_conf
     local BLOB NOT NULL,
     remote BLOB NOT NULL,
     remote_won INTEGER NOT NULL)";
+
+/// Libraries this database moved from with [`crate::move_to_library`], each with the library it
+/// moved to from there, or on to since: a sync, transfer or fetch of one is refused.
+const MOVED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_moved (
+    library BLOB PRIMARY KEY,
+    moved_to BLOB NOT NULL) WITHOUT ROWID";
 
 /// What layout 2 adds to layout 1's `fongo_client_state`, after renaming two of its columns.
 const ADDED_IN_TWO: [(&str, &str); 5] = [
@@ -311,6 +321,7 @@ enum Layout {
     Three,
     Four,
     Five,
+    Six,
     Current,
 }
 
@@ -351,6 +362,7 @@ async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
         [3] => Ok(Layout::Three),
         [4] => Ok(Layout::Four),
         [5] => Ok(Layout::Five),
+        [6] => Ok(Layout::Six),
         [LAYOUT] => Ok(Layout::Current),
         [later] if later > LAYOUT => Err(Error::NewerClientTables {
             found: later,
@@ -370,16 +382,35 @@ pub(crate) async fn check(conn: &mut SqliteConnection) -> Result<(), Error> {
     layout(conn).await.map(|_| ())
 }
 
-/// Makes the client's tables of [`LAYOUT`] if they are of another, and a row for `library`.
+/// Makes the client's tables of [`LAYOUT`] if they are of another, and a row for `library`;
+/// refuses a library the database moved from, making no row for it.
 pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> Result<(), Error> {
     if !matches!(layout(conn).await?, Layout::Current) {
         prepare(conn).await?;
     }
-    sqlx::query("INSERT OR IGNORE INTO fongo_client_state (library) VALUES (?)")
-        .bind(&library.0[..])
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
+    // One statement, so that a move committing on another connection comes wholly before or after
+    // it, even outside a transaction: a row the move dropped is never made again.
+    sqlx::query(
+        "INSERT OR IGNORE INTO fongo_client_state (library)
+         SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM fongo_client_moved WHERE library = ?1)",
+    )
+    .bind(&library.0[..])
+    .execute(&mut *conn)
+    .await?;
+    let moved: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT moved_to FROM fongo_client_moved WHERE library = ?")
+            .bind(&library.0[..])
+            .fetch_optional(&mut *conn)
+            .await?;
+    match moved {
+        None => Ok(()),
+        Some(to) => Err(Error::MovedAway {
+            to: LibraryId(
+                to.try_into()
+                    .map_err(|_| corrupt("a library moved to is not 16 bytes"))?,
+            ),
+        }),
+    }
 }
 
 /// Adds each of `columns` that `table` lacks.
@@ -398,7 +429,7 @@ async fn add_columns(
     Ok(())
 }
 
-/// Makes the client's tables of [`LAYOUT`], upgrading layouts 1 to 5 in place, in one
+/// Makes the client's tables of [`LAYOUT`], upgrading layouts 1 to 6 in place, in one
 /// transaction.
 async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     let mut tx = writing(conn).await?;
@@ -423,7 +454,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     }
     if !matches!(
         found,
-        Layout::Three | Layout::Four | Layout::Five | Layout::Current
+        Layout::Three | Layout::Four | Layout::Five | Layout::Six | Layout::Current
     ) && exists(&mut tx, "fongo_client_state").await?
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_THREE).await?;
@@ -432,8 +463,10 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             .execute(&mut *tx)
             .await?;
     }
-    if !matches!(found, Layout::Four | Layout::Five | Layout::Current)
-        && exists(&mut tx, "fongo_client_state").await?
+    if !matches!(
+        found,
+        Layout::Four | Layout::Five | Layout::Six | Layout::Current
+    ) && exists(&mut tx, "fongo_client_state").await?
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FOUR).await?;
         // An earlier layout kept no record of envelopes skipped, so each may have been.
@@ -444,11 +477,13 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     if !matches!(found, Layout::Current) {
         if exists(&mut tx, "fongo_client_state").await? {
             add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FIVE).await?;
-            // No earlier layout queued downloads: the state's references are walked into the
-            // queues.
-            sqlx::query("UPDATE fongo_client_state SET rescan = 1")
-                .execute(&mut *tx)
-                .await?;
+            if !matches!(found, Layout::Six) {
+                // No earlier layout queued downloads: the state's references are walked into the
+                // queues.
+                sqlx::query("UPDATE fongo_client_state SET rescan = 1")
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         if exists(&mut tx, "fongo_client_downloads").await? {
             add_columns(&mut tx, "fongo_client_downloads", &ADDED_IN_SIX).await?;
@@ -464,6 +499,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             UPLOADS_DUE,
             DOWNLOADS_DUE,
             CONFLICTS,
+            MOVED,
         ] {
             sqlx::query(sql).execute(&mut *tx).await?;
         }
@@ -536,8 +572,10 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
          FROM fongo_client_state WHERE library = ?",
     )
     .bind(&library.0[..])
-    .fetch_one(&mut *conn)
-    .await?;
+    .fetch_optional(&mut *conn)
+    .await?
+    // Only a move committed on another connection since `ensure` drops the row.
+    .ok_or(Error::MovedMeanwhile)?;
     let cursor: i64 = row.try_get(0)?;
     let through: Option<i64> = row.try_get(1)?;
     let envelope: Option<Vec<u8>> = row.try_get(2)?;
@@ -752,8 +790,9 @@ pub(crate) async fn record_chain(
     Ok(())
 }
 
-/// Fails with the stored fault, or with [`Error::ResolvedMeanwhile`] when a fault was resolved
-/// since the sync loaded `resets`.
+/// Fails with the stored fault, with [`Error::ResolvedMeanwhile`] when a fault was resolved or the
+/// database moved into the library since the sync loaded `resets`, or with
+/// [`Error::MovedMeanwhile`] when it moved out of it.
 pub(crate) async fn check_turn(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -764,8 +803,9 @@ pub(crate) async fn check_turn(
          WHERE library = ?",
     )
     .bind(&library.0[..])
-    .fetch_one(&mut *conn)
-    .await?;
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(Error::MovedMeanwhile)?;
     if let Some(fault) = fault_of(row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)? {
         return Err(Error::LogFault(fault));
     }
@@ -1304,6 +1344,104 @@ pub(crate) async fn resend_all(
     Ok(sent)
 }
 
+/// Moves this database's record from library `from` to `to`, in one transaction, records that it
+/// moved from `from`, and puts every change the replica keeps in its outbox again; see
+/// [`crate::move_to_library`]. Changes nothing where no record of `from` is kept, where it moved
+/// from `from` already, or where `from` is `to`.
+pub(crate) async fn move_library(
+    conn: &mut SqliteConnection,
+    replica: &fongo_sync_sqlite::Replica,
+    from: LibraryId,
+    to: LibraryId,
+) -> Result<usize, Error> {
+    match layout(conn).await? {
+        _ if from == to => return Ok(0),
+        Layout::None => return Ok(0),
+        Layout::Current => {}
+        _ => prepare(conn).await?,
+    }
+    let mut tx = writing(conn).await?;
+    let (from, to) = (&from.0[..], &to.0[..]);
+    let kept = sqlx::query(
+        "SELECT 1 FROM fongo_client_state WHERE library = ?1
+           AND NOT EXISTS (SELECT 1 FROM fongo_client_moved WHERE library = ?1)",
+    )
+    .bind(from)
+    .fetch_optional(&mut *tx)
+    .await?
+    .is_some();
+    if !kept {
+        tx.rollback().await?;
+        return Ok(0);
+    }
+    sqlx::query("UPDATE fongo_client_conflicts SET library = ?1 WHERE library = ?2")
+        .bind(to)
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+    // Blobs are named by the library's key, so each download starts over under `to`.
+    sqlx::query(
+        "INSERT INTO fongo_client_downloads (library, hash, size, queued_at, requested)
+         SELECT ?1, hash, size, queued_at, requested FROM fongo_client_downloads WHERE library = ?2
+         ON CONFLICT (library, hash, size)
+         DO UPDATE SET requested = max(requested, excluded.requested)",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+    for table in [
+        "fongo_client_state",
+        "fongo_client_appended",
+        "fongo_client_passed",
+        "fongo_client_unclaimed",
+        "fongo_client_retiring",
+        "fongo_client_uploads",
+        "fongo_client_downloads",
+    ] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE library = ?"))
+            .bind(from)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // The state now holds changes from outside `to`'s log, so it is never judged by that log.
+    sqlx::query("DELETE FROM fongo_client_retiring WHERE library = ?")
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    // Moved back to a library it left, the database syncs it again; one it left for `from` it
+    // left for `to` now.
+    sqlx::query("DELETE FROM fongo_client_moved WHERE library = ?")
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    for sql in [
+        "UPDATE fongo_client_moved SET moved_to = ?1 WHERE moved_to = ?2",
+        "INSERT INTO fongo_client_moved (library, moved_to) VALUES (?2, ?1)",
+    ] {
+        sqlx::query(sql)
+            .bind(to)
+            .bind(from)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("INSERT OR IGNORE INTO fongo_client_state (library) VALUES (?)")
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE fongo_client_state SET
+            rescan = 1, skipped = coalesce(skipped, 0), resets = resets + 1
+         WHERE library = ?",
+    )
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    let sent = replica.resend(&mut tx).await?;
+    tx.commit().await?;
+    Ok(sent)
+}
+
 async fn read_cursor(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -1316,7 +1454,7 @@ async fn read_cursor(
         return Ok(None);
     }
     let sql = match layout(conn).await? {
-        Layout::Three | Layout::Four | Layout::Five | Layout::Current => {
+        Layout::Three | Layout::Four | Layout::Five | Layout::Six | Layout::Current => {
             "SELECT CASE WHEN anchor_seq < cursor AND chain_seq <= anchor_seq THEN anchor_seq
                          ELSE cursor END
              FROM fongo_client_state WHERE library = ?"

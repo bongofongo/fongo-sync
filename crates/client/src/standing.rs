@@ -38,7 +38,9 @@ pub enum Standing {
     LibraryLapsed,
     /// [`ErrorCode::LibraryDeleted`]: the server deleted its copy of the library, as a hosted
     /// service may after a subscription lapses. What this device holds stays. Stop syncing and
-    /// tell the user that the server no longer holds the library.
+    /// tell the user that the server no longer holds the library. To carry on in a new library
+    /// with what the devices hold, each moves there with
+    /// [`move_to_library`](crate::move_to_library).
     LibraryDeleted,
     /// [`ErrorCode::NotEntitled`]: the server wants a valid entitlement for this request. It
     /// comes in three situations:
