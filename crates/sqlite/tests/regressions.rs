@@ -818,6 +818,103 @@ async fn a_title_moved_off_a_dying_book_outlives_a_twin_deleted_elsewhere() {
     );
 }
 
+/// A replica puts a book on its shelf; three twins of it are made on replicas of their own, and
+/// the replica then retitles its book, knowing none of them. The makers of the two twins with the
+/// smaller gids each delete their own, knowing no other book, then take the book and the other
+/// twins but not the other deletion. The book's replica takes the twins and deletes its shelf.
+/// Each replica that sees the book die holds live, as the smallest, a twin deleted elsewhere: the
+/// title is shown, as each sent it to every twin it held live, the largest among them.
+#[tokio::test]
+async fn a_title_moved_off_a_dying_book_outlives_the_twin_each_mover_held_smallest() {
+    let mut hub = Vec::new();
+    let mut peers = make(4, SHELVED, shelved).await;
+    peers[0]
+        .run("INSERT INTO shelves (name) VALUES ('mine')")
+        .await;
+    peers[0]
+        .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+        .await;
+    let mut book = peers[0].push(&mut hub).await;
+    later();
+    let mut twins = Vec::new();
+    for (p, shelf, title) in [
+        (1, "first", "two"),
+        (2, "second", "four"),
+        (3, "third", "five"),
+    ] {
+        peers[p]
+            .run(&format!("INSERT INTO shelves (name) VALUES ('{shelf}')"))
+            .await;
+        peers[p]
+            .run(&format!(
+                "INSERT INTO books (shelf_id, title, isbn) SELECT id, '{title}', 'i' FROM shelves"
+            ))
+            .await;
+        let sent = peers[p].push(&mut hub).await;
+        twins.push((book_made(&sent), p, sent));
+        later();
+    }
+    twins.sort_by_key(|(gid, _, _)| *gid);
+    let [(_, x, tx), (_, y, ty), (_, z, tz)]: [_; 3] = twins.try_into().unwrap();
+    peers[0].run("UPDATE books SET title = 'three'").await;
+    book.extend(peers[0].push(&mut hub).await);
+    later();
+    for p in [x, y] {
+        peers[p].run("DELETE FROM books").await;
+        peers[p].push(&mut hub).await;
+    }
+    peers[0]
+        .apply(&[tx.clone(), ty.clone(), tz.clone()].concat())
+        .await;
+    later();
+    peers[0]
+        .run("DELETE FROM shelves WHERE name = 'mine'")
+        .await;
+    let death = peers[0].push(&mut hub).await;
+    for (p, others) in [(x, [&ty, &tz]), (y, [&tx, &tz]), (z, [&tx, &ty])] {
+        peers[p]
+            .apply(&[others[0].clone(), others[1].clone(), book.clone()].concat())
+            .await;
+        peers[p].apply(&death).await;
+        peers[p].push(&mut hub).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title FROM books").await,
+        ["three"]
+    );
+}
+
+/// A replica retitles its book before it takes a twin of it, then deletes the book's shelf: its
+/// collect moves the title to the twin, so the replica shows it at once and sends it.
+#[tokio::test]
+async fn a_collect_killing_a_book_moves_its_title_to_its_twin() {
+    let mut hub = Vec::new();
+    let mut peers = make(2, SHELVED, shelved).await;
+    let (made, _) =
+        twins_on_shelves(&mut peers, &mut hub, &[("mine", "one"), ("theirs", "two")]).await;
+    peers[0].run("UPDATE books SET title = 'three'").await;
+    peers[0].push(&mut hub).await;
+    peers[0].pull(&hub).await;
+    later();
+    peers[0]
+        .run("DELETE FROM shelves WHERE name = 'mine'")
+        .await;
+    let sent = peers[0].push(&mut hub).await;
+    assert_eq!(peers[0].lines("SELECT title FROM books").await, ["three"]);
+    assert!(
+        sent.iter().any(|c| c.gid == made[1]
+            && c.field == "title"
+            && c.value == Value::Text("three".into())),
+        "{sent:?}"
+    );
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title FROM books").await,
+        ["three"]
+    );
+}
+
 /// A replica puts a book on its shelf and retitles it. A replica that took the shelf alone deletes
 /// it, so the book dies where it is the only member of its group. A twin of the book was made
 /// earlier elsewhere, and a replica that took both while they lived made them one; what it sends
