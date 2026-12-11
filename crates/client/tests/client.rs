@@ -1008,9 +1008,10 @@ async fn a_sync_reports_a_change_stamped_ahead_of_this_clock() {
     assert_eq!(b.settings().await, ["font=serif", "theme=dark"]);
 }
 
-/// A write the application stamped far ahead of this device's clock, to a field dated by its stamp,
-/// is reported as a change stamped ahead is, with the device that sent it; applying it leaves this
-/// device's clock where it was, so its own next edit is dated by its clock.
+/// A write the application stamped far ahead of the clock, to a field dated by its stamp, is dated
+/// a day past the time the device that collected it read, and reported as a change stamped ahead
+/// is, with the device that sent it; applying it leaves this device's clock where it was, so its
+/// own next edit is dated by its clock.
 #[tokio::test]
 async fn a_sync_reports_a_write_stamped_far_ahead_and_keeps_its_clock() {
     use fongo_sync_client::sqlite::core::Strategy;
@@ -1047,8 +1048,8 @@ async fn a_sync_reports_a_write_stamped_far_ahead_and_keeps_its_clock() {
         .unwrap()
         .as_secs();
     server.with(|s| s.now = real);
-    let days = 30 * 86_400_000;
-    let far = real * 1000 + days;
+    let day = 86_400_000;
+    let far = real * 1000 + 30 * day;
     a.run(&format!(
         "INSERT INTO choices VALUES ('crossref', 1, {far})"
     ))
@@ -1062,7 +1063,7 @@ async fn a_sync_reports_a_write_stamped_far_ahead_and_keeps_its_clock() {
     let ahead = report.ahead.expect("a write stamped ahead");
     assert_eq!(ahead.device, a.credentials.device_id());
     assert!(
-        (days - 300_000..days + 300_000).contains(&ahead.by_ms),
+        (day - 300_000..day + 300_000).contains(&ahead.by_ms),
         "{ahead:?}"
     );
     b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
