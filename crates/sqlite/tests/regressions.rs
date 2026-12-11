@@ -831,7 +831,6 @@ async fn a_conflict_is_reported_against_its_base_as_a_newcomer_takes_the_canonic
 }
 
 #[tokio::test]
-#[ignore = "reproduction: the second edit keeps a second base, and both are reported"]
 async fn an_edit_after_a_newcomer_took_the_canonical_gid_keeps_the_first_base() {
     conflict_as_the_canonical_moves(true, true).await;
 }

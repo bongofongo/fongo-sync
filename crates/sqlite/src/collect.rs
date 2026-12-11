@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use fongo_sync_core::eval::Target;
 use fongo_sync_core::model::{FieldKind, Row};
 use fongo_sync_core::plan::{self, FieldEdit, NewEntity};
 use fongo_sync_core::source::Overlay;
@@ -582,7 +583,7 @@ impl Replica {
                         if reports {
                             cx.bases.push(Base {
                                 collection: name.clone(),
-                                gid: t.canonical,
+                                gid: base_holder(db, &name, &ch.field, t)?,
                                 key: item.key.clone(),
                                 base: facts.register(&self.schema, &name, &members, &ch.field)?,
                                 change: ch.clone(),
@@ -1270,6 +1271,28 @@ impl Replica {
         let _ = key_fields(c);
         Ok(out)
     }
+}
+
+/// The gid the base of an edit of `field` of the group `t` is kept under: the member one is kept
+/// under already, which a member with a smaller gid joining since left behind, or else the
+/// group's canonical gid.
+fn base_holder(db: &Db, collection: &str, field: &str, t: &Target) -> Result<Gid> {
+    for &m in &t.members {
+        if !db
+            .query(
+                "SELECT 1 FROM fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                &[
+                    Value::Text(collection.to_string()),
+                    Value::Ref(m),
+                    Value::Text(field.to_string()),
+                ],
+            )?
+            .is_empty()
+        {
+            return Ok(m);
+        }
+    }
+    Ok(t.canonical)
 }
 
 /// The writes of `recorded`, placed from `at` among a step's changes, each to a member of a group
