@@ -54,6 +54,10 @@ impl Config {
 /// takes, and must neither commit nor roll it back: what they write is committed with the
 /// kernel's work or not at all. A failure rolls the step back. By default they do nothing.
 ///
+/// While the migrations run, the open sets an authorizer of its own on its connection, which
+/// replaces any authorizer the connection had and is removed after them, leaving none: set an
+/// authorizer of the application's in [`Hooks::after`], or on a connection after the open.
+///
 /// Implement them with `async fn`; the futures must be `Send`.
 pub trait Hooks: Send + Sync + 'static {
     /// Before the kernel writes, such as to lay temporary triggers that record what it changes.
@@ -109,7 +113,9 @@ pub trait Migrations: Send + Sync {
     /// `journal_mode`, `synchronous`, `page_size` or `auto_vacuum`, which SQLite does not do inside
     /// a transaction, or does only for a `VACUUM`: they change no row and so need no suspended
     /// capture, so run them before the open; and setting `foreign_keys`, which does nothing inside
-    /// a transaction: see [`Migrations::foreign_keys_off`].
+    /// a transaction: see [`Migrations::foreign_keys_off`]. It refuses them with an authorizer
+    /// of its own, which replaces any authorizer on `conn` while `run` runs, and leaves none
+    /// after: see [`Hooks`].
     ///
     /// Every wait for the lock is on a busy timeout, and the waits add up. The open waits on its
     /// own (from [`Config::database`]) at each step before the migrations, again as its

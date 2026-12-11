@@ -1550,6 +1550,60 @@ async fn a_refusal_after_the_end_is_reported_as_the_end() {
     assert!(!exists(&mut conn, "table", "shelves").await);
 }
 
+/// Runs a write, goes on past the error of a statement that rolled the open's transaction back,
+/// then runs the same write again, which SQLite does not prepare again, and passes its error on.
+struct RanAgainAfterTheEnd;
+
+impl Migrations for RanAgainAfterTheEnd {
+    async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+        Ok(!exists(conn, "table", "shelves").await)
+    }
+
+    async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        let write = "INSERT INTO books (title) VALUES ('Daniel Deronda')";
+        sqlx::query(write).execute(&mut *conn).await?;
+        let _ = sqlx::query("INSERT OR ROLLBACK INTO books (id, title) VALUES (1, 'Romola')")
+            .execute(&mut *conn)
+            .await;
+        sqlx::query(write).execute(&mut *conn).await?;
+        Ok(())
+    }
+}
+
+/// A migration that passes on the refusal of a statement prepared before the open's transaction
+/// ended and run again after it fails the open with the end, not the refusal.
+#[tokio::test]
+async fn a_statement_run_again_after_the_end_is_reported_as_the_end() {
+    for synced in [false, true] {
+        let (path, mut conn) = if synced {
+            let (path, conn, _) = collected_middlemarch("ran-again-synced").await;
+            (path, conn)
+        } else {
+            let (path, mut conn) = database("ran-again", None).await;
+            exec(
+                &mut conn,
+                "INSERT INTO books (title) VALUES ('Middlemarch')",
+            )
+            .await;
+            (path, conn)
+        };
+        let failed = match open(&path, registry(vec![books()]), (), &RanAgainAfterTheEnd).await {
+            Err(OpenError::Migrations(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            failed.downcast_ref::<Refused>(),
+            Some(&Refused::TransactionEnded),
+            "synced {synced}: {failed}"
+        );
+        let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books ORDER BY id")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(titles, ["Middlemarch"], "synced {synced}");
+    }
+}
+
 /// A statement a migration prepared inside the open's transaction and runs again after it
 /// ended keeps nothing, though SQLite, the schema unchanged, does not prepare it again.
 #[tokio::test]
