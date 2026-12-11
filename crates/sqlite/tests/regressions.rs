@@ -723,6 +723,103 @@ async fn a_title_whose_writer_is_gone_outlives_its_book_dying_elsewhere() {
     );
 }
 
+/// A replica retitles its book before it knows of a twin made elsewhere. Another replica, which
+/// took both books and shows the twin's shelf, deletes the shelf of the replica's book, and the
+/// replica takes the twin and that deletion in one apply. The title is shown everywhere,
+/// whichever book has the smaller gid: the replica's book joins the twin as it dies.
+#[tokio::test]
+#[ignore = "reproduction: a book that joins its twin as it dies lends it nothing"]
+async fn a_title_outlives_its_book_dying_as_its_twin_arrives() {
+    let mut smaller = BTreeSet::new();
+    for _ in 0..64 {
+        let mut hub = Vec::new();
+        let mut peers = make(3, SHELVED, shelved).await;
+        let (made, bundles) =
+            twins_on_shelves(&mut peers, &mut hub, &[("mine", "one"), ("theirs", "two")]).await;
+        peers[2].pull(&hub).await;
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        later();
+        peers[2]
+            .run("DELETE FROM shelves WHERE name = 'mine'")
+            .await;
+        let mut batch = bundles[1].clone();
+        batch.extend(peers[2].push(&mut hub).await);
+        peers[0].apply(&batch).await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT title FROM books").await,
+            ["three"],
+            "the replica's own book's gid the {} of the two",
+            if made[0] < made[1] {
+                "smaller"
+            } else {
+                "larger"
+            }
+        );
+        smaller.insert(made[0] < made[1]);
+        if smaller.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        smaller.len(),
+        2,
+        "the trials did not give both orders of the gids"
+    );
+}
+
+/// A replica retitles its book before it knows of two twins made elsewhere, takes them, and
+/// deletes the shelf its own book is on, so the title moves off that book. The replica that made
+/// one twin deletes it, not knowing the others. The title is shown everywhere, whichever twin has
+/// the smaller gid: it outlives the twin deleted while the other lives.
+#[tokio::test]
+#[ignore = "reproduction: the title moves to one twin alone, and dies with it"]
+async fn a_title_moved_off_a_dying_book_outlives_a_twin_deleted_elsewhere() {
+    let mut smaller = BTreeSet::new();
+    for _ in 0..64 {
+        let mut hub = Vec::new();
+        let mut peers = make(3, SHELVED, shelved).await;
+        let (made, _) = twins_on_shelves(
+            &mut peers,
+            &mut hub,
+            &[("mine", "one"), ("second", "two"), ("third", "four")],
+        )
+        .await;
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        peers[0].pull(&hub).await;
+        later();
+        peers[0]
+            .run("DELETE FROM shelves WHERE name = 'mine'")
+            .await;
+        peers[0].push(&mut hub).await;
+        later();
+        peers[1].run("DELETE FROM books").await;
+        peers[1].push(&mut hub).await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT title FROM books").await,
+            ["three"],
+            "the deleted twin's gid the {} of the two",
+            if made[1] < made[2] {
+                "smaller"
+            } else {
+                "larger"
+            }
+        );
+        smaller.insert(made[1] < made[2]);
+        if smaller.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        smaller.len(),
+        2,
+        "the trials did not give both orders of the gids"
+    );
+}
+
 /// `bundle` with every gid it names replaced by one below every gid made at random, keeping the
 /// order of the gids it names.
 fn below_all(bundle: &[Change]) -> Vec<Change> {
