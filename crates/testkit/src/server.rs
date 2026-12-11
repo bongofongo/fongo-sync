@@ -882,6 +882,7 @@ impl State {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             protocol_version: PROTOCOL_VERSION,
+            protocol_versions: vec![PROTOCOL_VERSION],
             blobs: self.files,
             notifications: false,
             skew_secs: SKEW,
