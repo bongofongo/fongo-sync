@@ -390,7 +390,12 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// never depends on what the store holds or what waits in the queue. A file due whose content the
 /// look asked about goes by that answer; any other is tried without asking, as the look drops the
 /// upload of each content it finds the server holds, its store lookup and its size checked first,
-/// so that a file it does not hold, or holds and cannot send, sends nothing.
+/// so that a file it does not hold, or holds and cannot send, sends nothing. The server learns that
+/// this device holds a file only when it starts to send it, which it does for a file the server
+/// lacked when the look last asked about it, and, without asking, for one the look did not ask
+/// about in this run, which the server may hold complete already: one asked about less than a day
+/// before, one due beyond this run's lists, as after a walk of the state's references, or one the
+/// state no longer refers to that this device queued as it sealed it.
 ///
 /// One run at a time works on a file, across connections and processes: a run that finds another
 /// holding it leaves it alone. A store failure, or an answer this build does not expect, about

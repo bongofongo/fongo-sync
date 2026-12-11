@@ -701,10 +701,18 @@ content the look asked about goes by that answer, and any other is tried without
 look drops the upload of each content it finds the server holds, its store lookup and size
 checked before anything is sent. What it asks follows the state, which every device shares, and
 never what the store holds or what is queued, so the server learns nothing of what a device
-holds or lets go of from it, nor of a file it holds and cannot send. On an idle library that
+holds or lets go of from it, nor of a file it holds and cannot send. On an idle library the look
 costs a query a day for each list of the contents the state refers to, and a store lookup only
-for one the server lacks. An application using it implements `FileStore` over its own storage
-and:
+for one the server lacks. The server learns that a device holds a file only when the device
+starts to send it, which it does for a file the server lacked when the look last asked about it,
+and, without asking, for one the look did not ask about in that run, which the server may hold
+complete already. Such a file is one asked about less than a day before, which another device
+may have completed since; one due beyond the run's lists, as after a walk of the state's
+references, until a later run's look reaches it; or one the state no longer refers to that this
+device queued as it sealed it, whose claim already told the server that this device named it.
+`may_drop` asks the server about the contents named, and so shows it which contents this device
+holds and may let go of; retiring asks about contents nothing refers to, among them those this
+device uploaded. An application using it implements `FileStore` over its own storage and:
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);
@@ -730,8 +738,7 @@ meanwhile does not count either, and the run takes the next in its place. A `dis
 is the exception: what became of the file is decided by then and stands, whatever `discard`
 answers, and a partial file it does not drop is left behind, as a crash can leave one. Every run
 that passes a file away still pays two short write transactions for it, to take and let go of
-its hold, and an upload's run a place in a query to the server, which asks about the files it
-passes over in lists of up to 100.
+its hold.
 
 `may_drop` says yes only when no upload of the content is queued, no automatic field names it,
 nothing of the device's own that could name it is unsent, being sent or appended without its
