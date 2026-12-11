@@ -169,6 +169,20 @@ unsafe extern "C" fn authorize(
     }
 }
 
+/// Whether a migration's error is the fence's refusal of a statement, SQLite's "not authorized".
+pub(crate) fn denied(error: &crate::BoxError) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
+    while let Some(e) = source {
+        if let Some(e) = e.downcast_ref::<sqlx::Error>()
+            && e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23")
+        {
+            return true;
+        }
+        source = e.source();
+    }
+    false
+}
+
 /// What a migration's error becomes: SQLite's refusal of a `VACUUM` in a transaction says why
 /// in the open's words.
 pub(crate) fn vacuum_or(error: crate::BoxError) -> crate::BoxError {

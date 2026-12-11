@@ -1513,6 +1513,43 @@ async fn migrations_cannot_end_the_opens_transaction_or_go_on_past_its_end() {
     }
 }
 
+/// Goes on past the error of a statement that rolled the open's transaction back, then passes on
+/// the error of the next.
+struct CaughtThenPassed;
+
+impl Migrations for CaughtThenPassed {
+    async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+        Ok(!exists(conn, "table", "shelves").await)
+    }
+
+    async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        let _ = sqlx::query("INSERT OR ROLLBACK INTO books (id, title) VALUES (1, 'Romola')")
+            .execute(&mut *conn)
+            .await;
+        sqlx::query("CREATE TABLE shelves (id INTEGER PRIMARY KEY)")
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+}
+
+/// A migration that passes on the refusal of a write after the open's transaction ended fails
+/// the open with the end, not the refusal.
+#[tokio::test]
+async fn a_refusal_after_the_end_is_reported_as_the_end() {
+    let (path, mut conn, _) = collected_middlemarch("caught").await;
+    let failed = match open(&path, registry(vec![books()]), (), &CaughtThenPassed).await {
+        Err(OpenError::Migrations(e)) => e,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        failed.downcast_ref::<Refused>(),
+        Some(&Refused::TransactionEnded),
+        "{failed}"
+    );
+    assert!(!exists(&mut conn, "table", "shelves").await);
+}
+
 /// A statement a migration prepared inside the open's transaction and runs again after it
 /// ended keeps nothing, though SQLite, the schema unchanged, does not prepare it again.
 #[tokio::test]

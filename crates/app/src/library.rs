@@ -559,7 +559,8 @@ impl<H: Hooks> Library<H> {
         let ran = migrations.run(tx).await;
         let refused = fence.lift(tx).await.map_err(OpenError::Database)?;
         match (ran, refused) {
-            (Err(error), None | Some(Refused::TransactionEnded)) => {
+            (Err(error), None) => return Err(OpenError::Migrations(fence::vacuum_or(error))),
+            (Err(error), Some(Refused::TransactionEnded)) if !fence::denied(&error) => {
                 return Err(OpenError::Migrations(fence::vacuum_or(error)));
             }
             (_, Some(refused)) => return Err(OpenError::Migrations(Box::new(refused))),
