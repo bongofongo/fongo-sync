@@ -38,15 +38,29 @@ const UNMOVED: &str = "keys_unmoved:";
 /// whatever call upgrades the tables, under whatever SQLite, and whatever collections its registry
 /// holds.
 pub(crate) fn upgraded(db: &Db) -> Result<()> {
+    // Each table's collections are read from its primary key, one lookup each, not row by row.
+    let each = |table: &str| {
+        format!(
+            "{table}_c(c) AS (SELECT min(collection) FROM {table} UNION ALL
+                 SELECT (SELECT min(collection) FROM {table} WHERE collection > c)
+                   FROM {table}_c WHERE c IS NOT NULL)"
+        )
+    };
     db.exec(
-        "INSERT INTO fongo_meta (key, value)
-         SELECT ?1 || collection, 1 FROM (
-             SELECT collection FROM fongo_ids
-             UNION SELECT collection FROM fongo_dirty
-             UNION SELECT collection FROM fongo_found
-             UNION SELECT substr(key, 9) FROM fongo_meta WHERE key GLOB 'adopted:*')
-         WHERE true
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        &format!(
+            "WITH RECURSIVE {}, {}, {}
+             INSERT INTO fongo_meta (key, value)
+             SELECT ?1 || c, 1 FROM (
+                 SELECT c FROM fongo_ids_c
+                 UNION SELECT c FROM fongo_dirty_c
+                 UNION SELECT c FROM fongo_found_c
+                 UNION SELECT substr(key, 9) FROM fongo_meta WHERE key GLOB 'adopted:*')
+             WHERE c IS NOT NULL
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            each("fongo_ids"),
+            each("fongo_dirty"),
+            each("fongo_found")
+        ),
         &[Value::Text(UNMOVED.into())],
     )?;
     Ok(())
