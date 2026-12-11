@@ -1,8 +1,11 @@
-.PHONY: check deep bench fmt-check lint deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff FORCE
+.PHONY: check release-check deep bench speed speed-bench fmt-check lint deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff FORCE
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
 check: fmt-check lint deny test wasm lean lean-diff
+
+# Before a release: what `check` runs, and the speed suite.
+release-check: check speed
 
 fmt-check:
 	cargo fmt --all --check
@@ -95,6 +98,22 @@ deep:
 # Timings over a large library, printed as a table.
 bench:
 	cargo test --release --locked -p fongo-sync-sqlite --test bench -- --ignored --nocapture
+
+# The speed suite: the counts of SQLite's work in fixed scenarios at 1,000 rows, held to
+# crates/client/tests/speed/baseline.json (`make speed SPEED_RECORD=1` records them), and
+# crates/sqlite/tests/scaling.rs, which holds work in proportion to the rows. Not part of `check`:
+# run before a release and on a branch that changes a hot path, which are collecting
+# (crates/sqlite/src/collect.rs, replica.rs), applying (reconcile.rs, replica.rs), sending and
+# joining (replica.rs, crates/client/src/sync.rs), and opening and upgrading (replica.rs,
+# store.rs, rekey.rs). Built with the features `make test` builds with, it reuses what that built.
+speed:
+	SPEED_RECORD=$(SPEED_RECORD) cargo test --locked --workspace --all-features \
+		--test speed --test scaling --no-fail-fast -- --ignored --skip speed_table --nocapture
+
+# The same scenarios at 1,000 and 20,000 rows, optimised and timed, with the machine's load.
+speed-bench:
+	cargo test --release --locked -p fongo-sync-client --test speed -- \
+		--ignored --exact speed_table --nocapture
 
 # Builds the proofs in lean/ (toolchain in lean/lean-toolchain) and audits Laws.lean.
 lean:

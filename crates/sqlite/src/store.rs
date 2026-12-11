@@ -409,10 +409,55 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
             }
         }
     }
+    Ok(Kernel {
+        state: laid_out(layout, flagged, &tables),
+        flagged,
+        adopted,
+        triggers,
+        leaving,
+    })
+}
+
+/// [`State`] in one statement: indexed reads of `fongo_meta`, and which of the kernel's tables
+/// the connection's schema holds, which `pragma_table_list` reads without the pass over
+/// `sqlite_master` that [`read`] makes for the triggers.
+pub(crate) fn state(db: &Db) -> Result<State> {
+    let names: Vec<String> = kernel_tables().map(|t| format!("'{t}'")).collect();
+    let rows = db.query(
+        &format!(
+            "SELECT 'meta', key, value FROM fongo_meta WHERE key IN ('layout', '{SUSPENDED}')
+             UNION ALL
+             SELECT 'table', name, NULL FROM pragma_table_list
+              WHERE schema = 'main' AND type <> 'view' AND name IN ({})",
+            names.join(", ")
+        ),
+        &[],
+    );
+    // Without `fongo_meta`, `read` tells a partial kernel from none.
+    let Ok(rows) = rows else {
+        return Ok(read(db)?.state);
+    };
+    let (mut layout, mut flagged) = (None, false);
+    let mut tables = BTreeSet::new();
+    for r in rows {
+        let name = as_text(&r[1])?;
+        match as_text(&r[0])? {
+            "meta" if name == "layout" => layout = Some(r[2].clone()),
+            "meta" => flagged = true,
+            _ => {
+                tables.insert(name.to_string());
+            }
+        }
+    }
+    Ok(laid_out(layout, flagged, &tables))
+}
+
+/// What a recorded `layout`, a recorded suspension and the kernel's tables there make.
+fn laid_out(layout: Option<Value>, flagged: bool, tables: &BTreeSet<String>) -> State {
     let core = kernel_tables()
         .filter(|t| *t != ADDED)
         .all(|t| tables.contains(t));
-    let state = match layout {
+    match layout {
         Some(Value::Int(LAYOUT)) if core && tables.contains(ADDED) => {
             State::Current { suspended: flagged }
         }
@@ -425,19 +470,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
         Some(Value::Int(found)) if UPGRADES.contains(&found) => State::Partial,
         Some(Value::Int(found)) => State::Unknown(Some(found)),
         _ => State::Unknown(None),
-    };
-    Ok(Kernel {
-        state,
-        flagged,
-        adopted,
-        triggers,
-        leaving,
-    })
-}
-
-/// [`State`], read in one statement.
-pub(crate) fn state(db: &Db) -> Result<State> {
-    Ok(read(db)?.state)
+    }
 }
 
 pub(crate) fn as_clock(value: &Value) -> Result<Hlc> {

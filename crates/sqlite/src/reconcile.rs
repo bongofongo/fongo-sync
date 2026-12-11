@@ -537,18 +537,23 @@ impl Replica {
     fn free_id(
         &self,
         db: &Db,
+        sequence: &mut Option<bool>,
         c: &crate::registry::Collection,
         column: &str,
     ) -> Result<Option<i64>> {
         let (col, table) = (quoted(column), main_table(&c.table));
         let name = [Value::Text(c.name.clone())];
-        let given = if db
-            .query(
-                "SELECT 1 FROM main.sqlite_master WHERE name = 'sqlite_sequence'",
-                &[],
-            )?
-            .is_empty()
-        {
+        let sequence = match *sequence {
+            Some(there) => there,
+            None => *sequence.insert(
+                !db.query(
+                    "SELECT 1 FROM main.sqlite_master WHERE name = 'sqlite_sequence'",
+                    &[],
+                )?
+                .is_empty(),
+            ),
+        };
+        let given = if !sequence {
             None
         } else {
             let seq = db.query(
@@ -629,7 +634,7 @@ impl Replica {
                         cx.looked_at(&c.name, as_text(&r[0])?);
                     }
                 }
-                let Some(local) = self.free_id(db, c, column)? else {
+                let Some(local) = self.free_id(db, &mut cx.sequence, c, column)? else {
                     return Ok(false);
                 };
                 names.push(quoted(column));

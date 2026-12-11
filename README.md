@@ -862,6 +862,16 @@ One chain, each link checked against the one above it:
    other layouts, and makes another connection write in the middle of every call that writes;
    `tests/bench.rs` requires a small batch, with a field naming files or without, and each
    question about files to run the same statements in a large library as in a small one.
+   `make speed` runs the speed suite, which is not part of `make check`: it is run before a
+   release (`make release-check`) and on changes to the paths that collect, apply, send, join,
+   open and upgrade. `tests/scaling.rs` counts the steps SQLite takes, which grow with the rows it
+   visits, and the pages it reads, and requires collecting in steps, applying in parts, sending
+   in pages, declaring an identity in steps and capturing the application's writes to cost at
+   most a little over ten times as much for ten times the rows, idle work no more in a library
+   ten times as large, and opening a library a few passes over its schema for each collection;
+   and fixed scenarios at 1,000 rows hold their counts to
+   `crates/client/tests/speed/baseline.json`. `make speed-bench` times the scenarios at 1,000
+   and 20,000 rows.
    Where the core plans no write (rows that wait on each other through columns none of which
    accepts NULL), rows wait for the application: ignored tests in `crates/core/tests/plan.rs`,
    `tests/converge.rs` and `tests/property.rs` show it.
