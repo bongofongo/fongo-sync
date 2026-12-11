@@ -976,6 +976,72 @@ async fn a_title_written_again_outlives_its_book_where_the_twin_s_shelf_arrives_
     );
 }
 
+/// Two replicas each put a book of one isbn on a shelf of their own, and one of them takes the
+/// other's book, makes the books one and retitles them; replicas that took the shelves alone
+/// delete them, so both books die and neither is deleted. A third book of the isbn, made earlier
+/// elsewhere, arrives only after. Where its maker took the two books while they lived, it made
+/// the three one, and the title moves to the third book; where it never saw them, the third book
+/// is an entity of its own and keeps its title.
+#[tokio::test]
+async fn a_title_moves_to_a_twin_arriving_after_its_books_died_only_if_made_one_with_them() {
+    for seen in [true, false] {
+        let mut hub = Vec::new();
+        let mut held = Vec::new();
+        let mut peers = make(5, SHELVED, shelved).await;
+        peers[2]
+            .run("INSERT INTO shelves (name) VALUES ('third')")
+            .await;
+        peers[2]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'four', 'i' FROM shelves")
+            .await;
+        peers[2].push(&mut held).await;
+        later();
+        for (p, shelf) in [(0, "mine"), (1, "theirs")] {
+            peers[p]
+                .run(&format!("INSERT INTO shelves (name) VALUES ('{shelf}')"))
+                .await;
+            peers[p].push(&mut hub).await;
+        }
+        peers[3].pull(&hub).await;
+        peers[4].pull(&hub).await;
+        later();
+        for (p, title) in [(0, "one"), (1, "two")] {
+            peers[p]
+                .run(&format!(
+                    "INSERT INTO books (shelf_id, title, isbn) SELECT id, '{title}', 'i' FROM shelves"
+                ))
+                .await;
+            peers[p].push(&mut hub).await;
+            later();
+        }
+        peers[0].pull(&hub).await;
+        later();
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        peers[1].pull(&hub).await;
+        if seen {
+            peers[2].pull(&hub).await;
+        }
+        later();
+        for (p, shelf) in [(3, "theirs"), (4, "mine")] {
+            peers[p]
+                .run(&format!("DELETE FROM shelves WHERE name = '{shelf}'"))
+                .await;
+            peers[p].push(&mut hub).await;
+        }
+        peers[0].pull(&hub).await;
+        peers[1].pull(&hub).await;
+        hub.extend(held);
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT title FROM books").await,
+            [if seen { "three" } else { "four" }],
+            "the third book's maker {} the two",
+            if seen { "saw" } else { "never saw" }
+        );
+    }
+}
+
 /// `bundle` with every gid it names replaced by one below every gid made at random, keeping the
 /// order of the gids it names.
 fn below_all(bundle: &[Change]) -> Vec<Change> {
