@@ -1367,8 +1367,7 @@ impl<A: Apply> Steps<'_, A> {
         result
     }
 
-    /// Takes a turn and begins a transaction that takes the write lock as it begins
-    /// ([`writing`]).
+    /// Takes a turn and begins a transaction that takes the write lock first ([`writing`]).
     ///
     /// Fails, writing nothing, once a fault is stored or one was resolved since this sync began.
     pub(crate) async fn begin<'c>(

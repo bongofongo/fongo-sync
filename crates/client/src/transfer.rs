@@ -138,7 +138,7 @@ pub(crate) fn store_error(error: crate::store::StoreError) -> Error {
     Error::Store(error)
 }
 
-/// Runs `f` in a transaction of its own, which takes the write lock as it begins.
+/// Runs `f` in a transaction of its own, which takes the write lock first ([`writing`]).
 pub(crate) async fn write<F, R>(conn: &mut SqliteConnection, f: F) -> Result<R, Error>
 where
     F: AsyncFnOnce(&mut SqliteConnection) -> Result<R, Error>,

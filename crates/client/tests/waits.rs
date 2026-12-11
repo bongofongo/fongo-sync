@@ -112,3 +112,59 @@ async fn stepping_past_and_resending_wait_for_another_writer() {
     assert!(matches!(resent, Err(Error::NoLogFault)), "{resent:?}");
     assert!(took >= HELD, "{took:?}");
 }
+
+/// Polls `call` `polls` times, letting the database answer between polls, then drops it, as an
+/// application does with a call whose task it cancels.
+fn poll_and_drop(call: impl Future, polls: usize) {
+    let mut call = std::pin::pin!(call);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..polls {
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A call that writes, dropped at any point, leaves no transaction open: another connection can
+/// then take the write lock, and what the next call writes is seen.
+#[tokio::test]
+async fn a_call_dropped_part_way_leaves_no_transaction_open() {
+    let server = Server::new();
+    for first in [true, false] {
+        for polls in 1..=4 {
+            let name = format!("dropped-{first}-{polls}");
+            let (mut a, mut other) = two_connections(&name, &server).await;
+            let library = a.credentials.library_id();
+            if !first {
+                note_files(&mut a.conn, library, &dropped(), now())
+                    .await
+                    .unwrap();
+            }
+            let mut changes = FileChanges::default();
+            changes.dropped.push(ContentHash([7; 32]));
+            poll_and_drop(note_files(&mut a.conn, library, &changes, now()), polls);
+
+            let taken = sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut other.conn)
+                .await;
+            assert!(taken.is_ok(), "{name}: {taken:?}");
+            other.run("ROLLBACK").await;
+
+            let mut changes = FileChanges::default();
+            changes.dropped.push(ContentHash([9; 32]));
+            note_files(&mut a.conn, library, &changes, now())
+                .await
+                .unwrap();
+            let seen: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM fongo_client_retiring WHERE library = ? AND hash = ?",
+            )
+            .bind(&library.0[..])
+            .bind(&[9u8; 32][..])
+            .fetch_one(&mut other.conn)
+            .await
+            .unwrap();
+            assert_eq!(seen, 1, "{name}");
+        }
+    }
+}

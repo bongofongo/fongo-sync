@@ -50,7 +50,8 @@ use crate::fault::LogFault;
 /// The layout of the client's tables this build reads and writes.
 pub(crate) const LAYOUT: i64 = 6;
 
-const META: &str = "CREATE TABLE IF NOT EXISTS fongo_client_meta (layout INTEGER NOT NULL)";
+pub(crate) const META: &str =
+    "CREATE TABLE IF NOT EXISTS fongo_client_meta (layout INTEGER NOT NULL)";
 
 const STATE: &str = "CREATE TABLE IF NOT EXISTS fongo_client_state (
     library BLOB PRIMARY KEY,
@@ -401,7 +402,6 @@ async fn add_columns(
 /// transaction.
 async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     let mut tx = writing(conn).await?;
-    sqlx::query(META).execute(&mut *tx).await?;
     let found = layout(&mut tx).await?;
     if let Layout::None | Layout::One = found {
         if has_column(&mut tx, "fongo_client_state", "through").await? {

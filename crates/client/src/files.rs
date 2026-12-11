@@ -228,7 +228,9 @@ pub(crate) async fn add_unclaimed(
 /// only once another operation reports it, or on [`crate::fetch`].
 ///
 /// It may run inside the caller's transaction, ideally the one of the operation it reports on.
-/// `now` is the current unix time in seconds.
+/// The caller then begins it `BEGIN IMMEDIATE`, so that while another connection writes this
+/// waits for the write lock: inside a deferred one that has read, its first write fails at once
+/// with `SQLITE_BUSY`. `now` is the current unix time in seconds.
 pub async fn note_files(
     conn: &mut SqliteConnection,
     library: LibraryId,

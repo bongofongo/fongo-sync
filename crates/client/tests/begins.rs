@@ -2,20 +2,16 @@
 //! which takes the write lock first, or with `begin::reading`, for one that only reads. SQLite
 //! calls no busy handler where a transaction that has read would begin to write, so a deferred
 //! transaction that writes fails at once while another connection writes, where one that took
-//! the lock first waits. Only the lines below begin otherwise, each for the reason given.
+//! the lock first waits. Only the lines below begin otherwise, each for the reason given; none
+//! begins with sqlx's `begin_with`, which a dropped future can leave open with nothing to end it.
 
 use std::path::Path;
 
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "begin.rs",
-        "return Ok(conn.begin().await?);",
-        "`writing` inside a transaction already open: a savepoint of it",
-    ),
-    (
-        "begin.rs",
-        "Ok(conn.begin_with(\"BEGIN IMMEDIATE\").await?)",
-        "`writing`",
+        "let mut tx = conn.begin().await?;",
+        "`writing`, whose first statement takes the write lock",
     ),
     ("begin.rs", "Ok(conn.begin().await?)", "`reading`"),
     (
