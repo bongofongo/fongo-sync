@@ -1514,7 +1514,7 @@ pub(crate) async fn abandon(mut tx: Transaction<'_, Sqlite>, error: Error) -> Er
 /// Whether SQLite has a transaction open on `conn`: SQLite refuses a change of safety level inside
 /// one. The statement is prepared afresh each time, and any failure counts as inside. Being a
 /// statement, it runs after any rollback a dropped transaction queued.
-async fn in_transaction(conn: &mut SqliteConnection) -> bool {
+pub(crate) async fn in_transaction(conn: &mut SqliteConnection) -> bool {
     sqlx::query("PRAGMA temp.synchronous = OFF")
         .persistent(false)
         .execute(&mut *conn)

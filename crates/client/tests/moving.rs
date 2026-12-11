@@ -15,7 +15,7 @@ use fongo_sync_client::{
     sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{ConnectOptions, Connection, SqliteConnection};
 use support::store::MemStore;
 use support::{Server, is_append, now, scratch};
 use tokio::sync::oneshot;
@@ -1000,4 +1000,108 @@ async fn moving_on_names_the_last_library_and_moving_back_syncs_the_first_again(
     let mut b = Dev::new(joined).await;
     b.sync(&server).await.unwrap();
     assert_eq!(b.rows().await, a.rows().await);
+}
+
+/// A move inside the application's transaction, beside its record of which library the database
+/// syncs, takes effect with that transaction: none of it with a rollback, and all of it, the
+/// refusal of the old library included, with a commit.
+#[tokio::test]
+async fn a_move_inside_the_applications_transaction_takes_effect_with_its_commit() {
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Dev::new(made.clone()).await;
+    a.book("Middlemarch", 1).await;
+    a.sync(&server).await.unwrap();
+    a.run("UPDATE notes SET body = 'not sent'").await;
+    let new = create_library(&server, now).await.unwrap();
+    let (old, to) = (made.library_id(), new.library_id());
+    a.run("CREATE TABLE synced (library TEXT NOT NULL)").await;
+    a.run(&format!("INSERT INTO synced VALUES ('{}')", old.to_hex()))
+        .await;
+    let tables = a.tables().await;
+    for commit in [false, true] {
+        let mut tx = a.conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert!(move_to_library(&mut tx, &a.replica, old, to).await.unwrap() > 0);
+        sqlx::query("UPDATE synced SET library = ?")
+            .bind(to.to_hex())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        if commit {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+            assert_eq!(a.tables().await, tables);
+            assert_eq!(a.column("SELECT library FROM synced").await, [old.to_hex()]);
+        }
+    }
+    assert_eq!(a.column("SELECT library FROM synced").await, [to.to_hex()]);
+    moved_away(a.sync(&server).await, to);
+    a.credentials = new.clone();
+    assert!(a.sync(&server).await.unwrap().sent > 0);
+    let joined = join_library(&server, &new.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut b = Dev::new(joined).await;
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.rows().await, a.rows().await);
+    assert_eq!(b.column("SELECT body FROM notes").await, ["not sent"]);
+}
+
+/// A move from a library the database already left for another is refused, naming that one,
+/// and changes nothing: the database never moved to the library asked for. The same move made
+/// again changes nothing and returns 0.
+#[tokio::test]
+async fn a_move_from_a_library_left_for_another_is_refused_naming_it() {
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Dev::new(made.clone()).await;
+    a.book("Middlemarch", 1).await;
+    a.sync(&server).await.unwrap();
+    let old = made.library_id();
+    let [left_for, other] = [
+        create_library(&server, now).await.unwrap().library_id(),
+        create_library(&server, now).await.unwrap().library_id(),
+    ];
+    assert!(
+        move_to_library(&mut a.conn, &a.replica, old, left_for)
+            .await
+            .unwrap()
+            > 0
+    );
+    let tables = a.tables().await;
+    moved_away(
+        move_to_library(&mut a.conn, &a.replica, old, other).await,
+        left_for,
+    );
+    assert_eq!(a.tables().await, tables);
+    assert_eq!(
+        move_to_library(&mut a.conn, &a.replica, old, left_for)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(a.tables().await, tables);
+}
+
+/// Where sqlx counts a transaction that SQLite has already ended, a move would commit on its own,
+/// out of the caller's reach, so it is refused and changes nothing.
+#[tokio::test]
+async fn a_move_on_a_connection_whose_transaction_sqlite_ended_is_refused() {
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Dev::new(made.clone()).await;
+    a.book("Middlemarch", 1).await;
+    a.sync(&server).await.unwrap();
+    let new = create_library(&server, now).await.unwrap().library_id();
+    let tables = a.tables().await;
+    let mut tx = a.conn.begin().await.unwrap();
+    sqlx::query("COMMIT").execute(&mut *tx).await.unwrap();
+    let refused = move_to_library(&mut tx, &a.replica, made.library_id(), new).await;
+    assert!(
+        matches!(refused, Err(Error::ConnectionUnsound { source: None })),
+        "{refused:?}"
+    );
+    drop(tx);
+    assert_eq!(a.tables().await, tables);
 }

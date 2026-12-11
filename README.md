@@ -579,12 +579,13 @@ receive, and the device's own edits wait in its outbox until a renewed entitleme
 sync send them. Where the server offers files, `library_status` reads whether the library is
 entitled and `present_entitlement` hands the server a renewed token.
 A device moves to another library, as when the server deleted this one, with `move_to_library`,
-after creating or joining that library: it keeps its replica, entity ids, node and clock, puts
+after creating or joining that library and before switching to its credentials, ideally in the
+transaction that records the switch: it keeps its replica, entity ids, node and clock, puts
 everything it holds in its outbox again, drops its record of the old library and refuses every
 later sync and transfer of it, so that rows the devices shared arrive once from each and the merge
-keeps one copy, and the outbox goes to the new library alone. The new library's first sync
-reads its log from the start, its next transfers walk the state's references into its queues, and
-the device never retires a file there, its state holding changes from outside that log.
+keeps one copy, and the outbox goes to the new library alone. The new library's first sync reads
+its log from the start, its next transfers walk the state's references into its queues, and the
+device never retires a file there, its state holding changes from outside that log.
 `list_devices` lists the library's devices, and `remove_device` removes one, such as a lost phone,
 or this device as it leaves: the server refuses every request of the removed device, closes its
 notification channel, which `channel_closed` says not to open again, and stops waiting for it
