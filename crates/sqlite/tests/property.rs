@@ -592,12 +592,16 @@ impl Peer {
         Ok(())
     }
 
-    /// Since the last look, as the model merges what the replica held then and holds now: where a
-    /// member died with its owner, in a group that kept a live member, and a member that died held
-    /// the write the group showed to a field, the group shows that write or one that passes it. A
-    /// `together` set is judged by the latest write to it. Owner fields and natural keys are not
-    /// judged, nor a group a member became live in since: between the two looks, the replica may
-    /// have held the group with no live member.
+    /// Since the last look, as the model merges what the replica held then and holds now, each
+    /// group live now shows, to each field, a write that is or passes:
+    ///
+    /// - the write its members' group showed then, where a member that held it was live then and
+    ///   has died since with its owner, not deleted itself;
+    /// - the write that its members dead now, not deleted, that were in no live group then would
+    ///   show, from what they hold now.
+    ///
+    /// A `together` set is judged by the latest write to it. Owner fields and natural keys are not
+    /// judged.
     async fn judge(&mut self) -> Result<(), String> {
         if !self.judging {
             return Ok(());
@@ -619,6 +623,9 @@ impl Peer {
             groups
         };
         let (live_was, live_now) = (live(&was), live(&now));
+        let gone = |e: &model::Entity| {
+            !e.live && !matches!(e.registers.get(DELETED), Some((Value::Int(1), _)))
+        };
         for ((collection, _), before) in &live_was {
             let Some(c) = schema.collection(collection) else {
                 continue;
@@ -626,9 +633,7 @@ impl Peer {
             let mut dying: std::collections::BTreeMap<Gid, Vec<Gid>> =
                 std::collections::BTreeMap::new();
             for d in before {
-                if let Some(n) = now.entities.get(d).filter(|n| {
-                    !n.live && !matches!(n.registers.get(DELETED), Some((Value::Int(1), _)))
-                }) {
+                if let Some(n) = now.entities.get(d).filter(|n| gone(n)) {
                     dying.entry(n.canonical).or_default().push(*d);
                 }
             }
@@ -636,71 +641,40 @@ impl Peer {
                 let Some(after) = live_now.get(&(collection.clone(), canonical)) else {
                     continue;
                 };
-                if after
-                    .iter()
-                    .any(|m| !was.entities.get(m).is_some_and(|e| e.live))
-                {
-                    continue;
-                }
-                let entry = |m: &model::Merge, g: &Gid, f: &str| {
-                    m.entities.get(g).and_then(|e| e.registers.get(f)).cloned()
-                };
-                for f in &c.fields {
-                    let key = matches!(&c.identity, Identity::Natural(k) if k.contains(&f.name));
-                    if matches!(f.kind, FieldKind::Owner(_))
-                        || key
-                        || c.together.iter().any(|set| set.contains(&f.name))
-                    {
-                        continue;
-                    }
-                    let best = |m: &model::Merge, members: &[Gid]| {
-                        let mut best: Option<(Value, Hlc)> = None;
-                        for g in members {
-                            if let Some((v, k)) = entry(m, g, &f.name)
-                                && wins(f.strategy, best.as_ref().map(|(v, k)| (v, k)), &v, &k)
-                            {
-                                best = Some((v, k));
-                            }
-                        }
-                        best
-                    };
-                    let Some((v, k)) = best(&was, before) else {
-                        continue;
-                    };
-                    let held = dead
-                        .iter()
-                        .any(|d| entry(&was, d, &f.name).is_some_and(|(w, at)| at == k && w == v));
-                    let shown = best(&now, after);
-                    if held && wins(f.strategy, shown.as_ref().map(|(v, k)| (v, k)), &v, &k) {
-                        return Err(format!(
-                            "{collection} {:?}.{} = {v:?} at {k:?} died with its member, where its \
-                             group shows {shown:?}",
-                            dead, f.name
-                        ));
-                    }
-                }
-                for set in &c.together {
-                    let latest = |m: &model::Merge, members: &[Gid]| {
-                        members
-                            .iter()
-                            .flat_map(|g| set.iter().filter_map(|f| entry(m, g, f)))
-                            .map(|(_, k)| k)
-                            .max()
-                    };
-                    let Some(at) = latest(&was, before) else {
-                        continue;
-                    };
-                    let held = dead
-                        .iter()
-                        .any(|d| latest(&was, std::slice::from_ref(d)) == Some(at));
-                    if held && latest(&now, after).is_none_or(|k| k < at) {
-                        return Err(format!(
-                            "{collection} {dead:?}: the write to {set:?} at {at:?} died with its \
-                             member, where its group shows {:?}",
-                            latest(&now, after)
-                        ));
-                    }
-                }
+                shows(
+                    c,
+                    (&was, before),
+                    &dead,
+                    (&now, after),
+                    "died with its member",
+                )?;
+            }
+        }
+        for ((collection, canonical), after) in &live_now {
+            let Some(c) = schema.collection(collection) else {
+                continue;
+            };
+            let lending: Vec<Gid> = now
+                .entities
+                .iter()
+                .filter(|(g, e)| {
+                    &e.collection == collection
+                        && e.canonical == *canonical
+                        && gone(e)
+                        && was.entities.get(*g).is_none_or(|w| {
+                            !live_was.contains_key(&(w.collection.clone(), w.canonical))
+                        })
+                })
+                .map(|(g, _)| *g)
+                .collect();
+            if !lending.is_empty() {
+                shows(
+                    c,
+                    (&now, &lending),
+                    &lending,
+                    (&now, after),
+                    "is held by members that were in no live group, where their group shows",
+                )?;
             }
         }
         Ok(())
@@ -1504,6 +1478,78 @@ fn arb_op() -> impl Strategy<Value = Op> {
         6 => (any::<u64>(), any::<bool>(), any::<bool>()).prop_map(|(a, b, c)| Op::Deliver(a, b, c)),
         4 => (0usize..5, any::<bool>()).prop_map(|(a, b)| Op::Log(a, b)),
     ]
+}
+
+/// Whether the members `after` show, in `now`, to each field of `c` but owner fields, natural
+/// keys and `together` sets, a write that is or passes the one the members `before` show in `was`,
+/// where one of `held` holds it there; and for each `together` set, one at least as late.
+fn shows(
+    c: &model::Collection,
+    (was, before): (&model::Merge, &[Gid]),
+    held: &[Gid],
+    (now, after): (&model::Merge, &[Gid]),
+    what: &str,
+) -> Result<(), String> {
+    let collection = &c.name;
+    let entry = |m: &model::Merge, g: &Gid, f: &str| {
+        m.entities.get(g).and_then(|e| e.registers.get(f)).cloned()
+    };
+    for f in &c.fields {
+        let key = matches!(&c.identity, Identity::Natural(k) if k.contains(&f.name));
+        if matches!(f.kind, FieldKind::Owner(_))
+            || key
+            || c.together.iter().any(|set| set.contains(&f.name))
+        {
+            continue;
+        }
+        let best = |m: &model::Merge, members: &[Gid]| {
+            let mut best: Option<(Value, Hlc)> = None;
+            for g in members {
+                if let Some((v, k)) = entry(m, g, &f.name)
+                    && wins(f.strategy, best.as_ref().map(|(v, k)| (v, k)), &v, &k)
+                {
+                    best = Some((v, k));
+                }
+            }
+            best
+        };
+        let Some((v, k)) = best(was, before) else {
+            continue;
+        };
+        let holds = held
+            .iter()
+            .any(|d| entry(was, d, &f.name).is_some_and(|(w, at)| at == k && w == v));
+        let shown = best(now, after);
+        if holds && wins(f.strategy, shown.as_ref().map(|(v, k)| (v, k)), &v, &k) {
+            return Err(format!(
+                "{collection} {held:?}.{} = {v:?} at {k:?} {what}, where its group shows {shown:?}",
+                f.name
+            ));
+        }
+    }
+    for set in &c.together {
+        let latest = |m: &model::Merge, members: &[Gid]| {
+            members
+                .iter()
+                .flat_map(|g| set.iter().filter_map(|f| entry(m, g, f)))
+                .map(|(_, k)| k)
+                .max()
+        };
+        let Some(at) = latest(was, before) else {
+            continue;
+        };
+        let holds = held
+            .iter()
+            .any(|d| latest(was, std::slice::from_ref(d)) == Some(at));
+        if holds && latest(now, after).is_none_or(|k| k < at) {
+            return Err(format!(
+                "{collection} {held:?}: the write to {set:?} at {at:?} {what}, where its group \
+                 shows {:?}",
+                latest(now, after)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Writes made as their member dies, often, among the writes that make shelves, books, notes and
