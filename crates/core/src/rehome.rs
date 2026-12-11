@@ -39,10 +39,13 @@ impl Evaluator<'_> {
     /// Cost: at most one write a field goes to each member live after, however many members died,
     /// and those dead are read once each. Every replica holding the write sends it, unless a copy
     /// already reached it with the death, so a group of `n` live members held by `h` replicas that
-    /// take the death apart may take `h × n` copies. None can be left out: a member live here may
-    /// be dead elsewhere, where a copy reaching it moves no further, and no replica can count on
-    /// another's copy, which may never come. With a handful of twins that is a few changes; with
-    /// hundreds of members, and every copy read against the whole group, it is minutes of work.
+    /// take the death apart may take `h × n` copies. The `h` include the replica that killed the
+    /// member without holding it: the member reaches it dead, from no live group, so it lends
+    /// as a revived member does, and it may be the last replica holding the write. None can be
+    /// left out: a member live here may be dead elsewhere, where a copy reaching it moves no
+    /// further, and no replica can count on another's copy, which may never come. With a handful
+    /// of twins that is a few changes; with hundreds of members, and every copy read against the
+    /// whole group, it is minutes of work.
     ///
     /// A member whose answer needs more work than the evaluator's limits allow lends nothing, and
     /// a group whose answer does takes nothing; the other groups' moves stand. Where
@@ -86,11 +89,12 @@ impl Evaluator<'_> {
                     && let Ok(shown) = was.shown(home, &old.live)
                 {
                     for (new, dead) in dying.values() {
-                        moves.whole(|moves| {
-                            let now = will.shown(home, &new.live)?;
+                        if let Ok(due) = will.shown(home, &new.live).and_then(|now| {
                             let out = lent(coll, &shown, &now, dead, &mut was)?;
-                            send(coll, out, new, &mut will, moves)
-                        });
+                            due(coll, out, new, &mut will)
+                        }) {
+                            moves.add(&new.collection, due);
+                        }
                     }
                 }
             }
@@ -109,12 +113,13 @@ impl Evaluator<'_> {
             if lending.is_empty() {
                 continue;
             }
-            moves.whole(|moves| {
-                let shown = will.shown(home, &lending)?;
+            if let Ok(due) = will.shown(home, &lending).and_then(|shown| {
                 let now = will.shown(home, &new.live)?;
                 let out = lent(coll, &shown, &now, &lending, &mut will)?;
-                send(coll, out, &new, &mut will, moves)
-            });
+                due(coll, out, &new, &mut will)
+            }) {
+                moves.add(&new.collection, due);
+            }
         }
         Rehomed {
             moved: moves.moved,
@@ -131,12 +136,17 @@ struct Moves {
 }
 
 impl Moves {
-    /// Keeps the moves `find` adds only if it answers.
-    fn whole(&mut self, find: impl FnOnce(&mut Self) -> Result<(), Undetermined>) {
-        let mark = self.moved.len();
-        if find(self).is_err() {
-            for ch in self.moved.drain(mark..) {
-                self.sent.remove(&(ch.gid, ch.field, ch.clock));
+    /// Adds each of `due`, a write and the member it goes to, not added before.
+    fn add(&mut self, collection: &str, due: Vec<(Gid, String, Value, Hlc)>) {
+        for (gid, field, value, clock) in due {
+            if self.sent.insert((gid, field.clone(), clock)) {
+                self.moved.push(Change {
+                    collection: collection.to_owned(),
+                    gid,
+                    field,
+                    value,
+                    clock,
+                });
             }
         }
     }
@@ -247,14 +257,16 @@ fn lent<S: Source>(
     Ok(out)
 }
 
-/// Sends each write of `out` to every live member of `new` that holds nothing passing it.
-fn send<S: Source>(
+/// Each write of `out` with each live member of `new` that holds nothing passing it, all read
+/// before any is answered, so a group whose reads are undetermined sends nothing of a `together`
+/// set.
+fn due<S: Source>(
     coll: &Collection,
     out: Vec<(String, Value, Hlc)>,
     new: &Target,
     will: &mut Session<'_, S>,
-    moves: &mut Moves,
-) -> Result<(), Undetermined> {
+) -> Result<Vec<(Gid, String, Value, Hlc)>, Undetermined> {
+    let mut due = Vec::new();
     for (field, value, clock) in out {
         let set = coll.together.iter().find(|s| s.contains(&field));
         let strategy = coll
@@ -278,16 +290,10 @@ fn send<S: Source>(
                     _ => false,
                 },
             };
-            if !passed && moves.sent.insert((to, field.clone(), clock)) {
-                moves.moved.push(Change {
-                    collection: new.collection.clone(),
-                    gid: to,
-                    field: field.clone(),
-                    value: value.clone(),
-                    clock,
-                });
+            if !passed {
+                due.push((to, field.clone(), value.clone(), clock));
             }
         }
     }
-    Ok(())
+    Ok(due)
 }
