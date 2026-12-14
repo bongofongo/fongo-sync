@@ -102,8 +102,10 @@ impl Replica {
     /// names, a row held beside its twin, and a found row a first install could not adopt yet.
     /// Writing the row again counts as a new write. Rows a first install found are not writes
     /// until a collect takes them, and a mark of another node (an uninstall since it was taken),
-    /// or past the count ([`Mark`]), counts every write since the install. A read that writes
-    /// nothing.
+    /// or past the count ([`Mark`]), counts every write since the install. A mark taken as a
+    /// sync starts leaves nothing out once that sync's collect has run, which took every write
+    /// counted before the mark but those held back: asked then, it answers as an earlier mark
+    /// would. A read that writes nothing.
     pub async fn unsent_since(
         &self,
         conn: &mut SqliteConnection,
