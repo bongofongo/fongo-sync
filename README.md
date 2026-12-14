@@ -702,8 +702,10 @@ to be asked about again waits for the run whose look asks about it, the lists ta
 the order they came due, one named anew as it is named and one asked about a day after, so that
 no stream of contents named anew holds back one asked about before: a walk of the state's
 references, after an upgrade or a change of fetch modes, leaves uploads to the look, so however
-many contents it finds, nothing is sent ahead of the look, which reaches them all in turn. Any
-other is tried without asking, as the look drops the upload of each content it finds the server
+many contents it finds, nothing is sent ahead of the look, which reaches them all in turn. A
+content kept with a time past the clock, named or asked about while the clock ran ahead, is due
+at once, after those due already, rather than once the clock reaches that time. Any other upload
+is tried without asking, as the look drops the upload of each content it finds the server
 holds, its store lookup and size checked before anything is sent. What it asks follows the
 state, which every device shares, and never what the store holds or what is queued, so the
 server learns nothing of what a device holds or lets go of from it, nor of a file it holds and

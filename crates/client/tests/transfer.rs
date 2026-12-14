@@ -3324,6 +3324,91 @@ async fn an_upload_only_the_look_queued_is_forgotten_once_the_store_or_the_state
     assert_eq!(rows[0].file, own);
 }
 
+/// A content named while the clock ran ahead, so kept as due only once the clock reaches that
+/// time, is asked about and sent in the next run once the clock is set right.
+#[tokio::test]
+async fn a_content_named_while_the_clock_ran_ahead_is_asked_about_once_it_is_set_right() {
+    let (server, [mut a, _b]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let file = a.store.put(&bytes(157, 900));
+    a.book("Middlemarch", "text", file).await;
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    let ahead = server.time() + 10 * DAY;
+    let library = a.credentials.library_id();
+    note_files(&mut a.conn, library, &collected.files, ahead)
+        .await
+        .unwrap();
+    let checked = "SELECT checked_at FROM fongo_client_named";
+    let kept: i64 = sqlx::query_scalar(checked)
+        .fetch_one(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(kept, (ahead - DAY) as i64);
+    let before = queries(&server);
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(queries(&server) - before, 1, "asked about in the next run");
+    assert_eq!(report.done, 1, "sent in that run");
+    let asked: i64 = sqlx::query_scalar(checked)
+        .fetch_one(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(asked, server.time() as i64);
+}
+
+/// An upload the look queued while the clock ran ahead, and the store could not serve, waits once
+/// the clock is set right for the run whose look asks about its content again, as one due does,
+/// rather than going without asking as one asked about within the day: the lists of the first
+/// run after take four contents that came due before it, and the next run asks about it alone.
+#[tokio::test]
+async fn an_upload_the_look_queued_while_the_clock_ran_ahead_waits_for_the_look() {
+    let (server, [mut a, _b]) = blob_server().await;
+    server.with(|s| s.caps.max_query_ids = Some(1));
+    a.sync(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    let file = a.write("Middlemarch", "text", &bytes(158, 900)).await;
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    note_files(&mut a.conn, library, &collected.files, server.time())
+        .await
+        .unwrap();
+    a.store.set_away(&file, true);
+    let ahead = server.time() + 200;
+    let report = upload(
+        &mut a.conn,
+        &a.replica,
+        &server,
+        &a.credentials,
+        &a.store,
+        || ahead,
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.done, report.away), (0, 1), "{report:?}");
+    a.store.set_away(&file, false);
+    for n in 0..4u8 {
+        a.book(
+            &format!("Romola {n}"),
+            "text",
+            FileRef::of(&bytes(160 + n, 300)),
+        )
+        .await;
+    }
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    note_files(&mut a.conn, library, &collected.files, server.time())
+        .await
+        .unwrap();
+    server.advance(1);
+    let before = queries(&server);
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(queries(&server) - before, 4, "the four that came due first");
+    assert_eq!(report.done, 0, "{report:?}");
+    assert!(!complete(&server, &a, &file), "sent without asking");
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(queries(&server) - before, 5, "asked about alone");
+    assert_eq!(report.done, 1, "{report:?}");
+    assert!(complete(&server, &a, &file));
+}
+
 /// A content named anew while the look asks the server about it, as the state stopped referring
 /// to it and then referred to it again, is left due for the next run, which asks about it again,
 /// rather than taken as looked at for a day: named by a field fetched on demand, and by one

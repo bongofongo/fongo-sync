@@ -521,8 +521,9 @@ pub async fn upload<T: Transport, S: FileStore>(
 /// Makes sure the server holds what this device holds of the contents its state refers to, whoever
 /// named them, and answers, for each content it asked about, whether the server holds it complete,
 /// and how many uploads it dropped as done. Takes up to [`NAMED_LISTS`] lists of the contents due,
-/// in the order they came due: one named anew comes due as it is named, and one asked about a day
-/// after it was asked. It forgets those the state no longer refers to; asks the server about the
+/// in the order they came due: one named anew comes due as it is named, one asked about a day after
+/// it was asked, and one kept with a time past the clock, as it ran ahead then, at once, after
+/// those due already. It forgets those the state no longer refers to; asks the server about the
 /// rest; queues for upload, as only this look does, those it lacks that no upload covers and that
 /// the store holds or cannot answer for now or at all, unless the state stopped referring to them
 /// meanwhile; and drops each upload, no other run holding it, of a content the server holds, as an
@@ -540,18 +541,25 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     store: &S,
 ) -> Result<(HashMap<BlobId, bool>, usize), Error> {
     let library = run.library;
-    let cutoff = queue::at(run.now().saturating_sub(DAY));
+    let clock = run.now();
     let limit = id_limit(&run.caps).saturating_mul(NAMED_LISTS);
+    // Two bounded reads of the index, so the look never reads every content due.
     let rows: Vec<(Vec<u8>, i64, i64, bool)> = sqlx::query_as(
-        "SELECT n.hash, n.size, n.checked_at,
+        "SELECT hash, size, checked_at,
                 EXISTS (SELECT 1 FROM fongo_client_uploads u
                          WHERE u.library = ?1 AND u.hash = n.hash AND u.size = n.size)
-           FROM fongo_client_named n
-          WHERE n.library = ?1 AND n.checked_at <= ?2
-          ORDER BY n.checked_at, n.hash, n.size LIMIT ?3",
+           FROM (SELECT * FROM (SELECT hash, size, checked_at FROM fongo_client_named
+                                 WHERE library = ?1 AND checked_at <= ?2
+                                 ORDER BY checked_at, hash, size LIMIT ?4)
+                 UNION ALL
+                 SELECT * FROM (SELECT hash, size, checked_at FROM fongo_client_named
+                                 WHERE library = ?1 AND checked_at > ?3
+                                 ORDER BY checked_at, hash, size LIMIT ?4)) n
+          ORDER BY checked_at, hash, size LIMIT ?4",
     )
     .bind(&library.0[..])
-    .bind(cutoff)
+    .bind(queue::at(clock.saturating_sub(DAY)))
+    .bind(queue::at(clock))
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
     .fetch_all(&mut *conn)
     .await?;
@@ -649,20 +657,23 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     Ok((answers, done))
 }
 
-/// Whether the look at the contents the state refers to is due to ask the server about `file`.
+/// Whether the look at the contents the state refers to is due to ask the server about `file`,
+/// one kept with a time past the clock among them, as the look takes it.
 async fn due_to_look<T: Transport, N: Fn() -> u64 + Sync>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     file: &FileRef,
 ) -> Result<bool, Error> {
+    let clock = run.now();
     let due: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM fongo_client_named
-          WHERE library = ? AND hash = ? AND size = ? AND checked_at <= ?",
+          WHERE library = ? AND hash = ? AND size = ? AND (checked_at <= ? OR checked_at > ?)",
     )
     .bind(&run.library.0[..])
     .bind(&file.hash.0[..])
     .bind(queue::size_of(file)?)
-    .bind(queue::at(run.now().saturating_sub(DAY)))
+    .bind(queue::at(clock.saturating_sub(DAY)))
+    .bind(queue::at(clock))
     .fetch_optional(&mut *conn)
     .await?;
     Ok(due.is_some())
