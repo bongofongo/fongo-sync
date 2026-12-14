@@ -494,7 +494,7 @@ fn base_of(
 ) -> Result<Option<(Option<Value>, Value, Hlc)>> {
     let rows = db.query(
         "SELECT base, base_is_ref, local, local_is_ref, local_clock, base_clock
-         FROM fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+         FROM main.fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
         &[
             Value::Text(collection.to_string()),
             Value::Ref(gid),
@@ -534,7 +534,7 @@ pub(crate) fn same(a: &Value, b: &Value) -> bool {
 
 pub(crate) fn meta_get(db: &Db, key: &str) -> Result<Option<Value>> {
     let rows = db.query(
-        "SELECT value FROM fongo_meta WHERE key = ?1",
+        "SELECT value FROM main.fongo_meta WHERE key = ?1",
         &[Value::Text(key.into())],
     )?;
     Ok(rows.into_iter().next().and_then(|mut r| r.pop()))
@@ -543,7 +543,7 @@ pub(crate) fn meta_get(db: &Db, key: &str) -> Result<Option<Value>> {
 pub(crate) fn meta_set(db: &Db, key: &str, value: Value) -> Result<()> {
     debug_assert!(!key.starts_with("app:"), "{key} is left to the application");
     db.exec(
-        "INSERT INTO fongo_meta (key, value) VALUES (?1, ?2)
+        "INSERT INTO main.fongo_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         &[Value::Text(key.into()), value],
     )?;
@@ -605,7 +605,7 @@ pub(crate) fn kept_stamp(value: Option<&Value>, wall: u64) -> Option<u64> {
 /// table; those of found rows waiting to be adopted, numbered 0, are the kernel's own and stay.
 fn set_aside(db: &Db, collection: &str) -> Result<()> {
     db.exec(
-        "DELETE FROM fongo_dirty WHERE collection = ?1 AND seq <> 0",
+        "DELETE FROM main.fongo_dirty WHERE collection = ?1 AND seq <> 0",
         &[Value::Text(collection.into())],
     )?;
     Ok(())
@@ -809,7 +809,7 @@ impl Shape {
 pub(crate) fn files_ever_declared(db: &Db) -> Result<BTreeSet<(String, String)>> {
     let mut out = BTreeSet::new();
     for r in db.query(
-        "SELECT key, value FROM fongo_meta WHERE key >= 'files:' AND key < 'files;'",
+        "SELECT key, value FROM main.fongo_meta WHERE key >= 'files:' AND key < 'files;'",
         &[],
     )? {
         let Some(collection) = as_text(&r[0])?.strip_prefix("files:") else {
@@ -830,7 +830,7 @@ fn recorded_plain(db: &Db) -> Result<BTreeSet<(String, String)>> {
     let mut collections = BTreeSet::new();
     for (from, to) in [("plain:", "plain;"), ("fields:", "fields;")] {
         for r in db.query(
-            "SELECT key FROM fongo_meta WHERE key >= ?1 AND key < ?2",
+            "SELECT key FROM main.fongo_meta WHERE key >= ?1 AND key < ?2",
             &[Value::Text(from.into()), Value::Text(to.into())],
         )? {
             if let Some(c) = as_text(&r[0])?.strip_prefix(from) {
@@ -923,13 +923,13 @@ fn drop_listed(
     for (name, sql) in listed {
         if name == CLIENT_UNCLAIMED
             && !db
-                .query(&format!("SELECT 1 FROM {} LIMIT 1", quoted(name)), &[])?
+                .query(&format!("SELECT 1 FROM main.{} LIMIT 1", quoted(name)), &[])?
                 .is_empty()
         {
             continue;
         }
         if made(name, sql) {
-            db.exec(&format!("DROP {kind} IF EXISTS {}", quoted(name)), &[])?;
+            db.exec(&format!("DROP {kind} IF EXISTS main.{}", quoted(name)), &[])?;
         }
     }
     Ok(())
@@ -1047,7 +1047,7 @@ pub(crate) struct Mapped {
 
 pub(crate) fn mapping(db: &Db, collection: &str, key: &str) -> Result<Option<Mapped>> {
     let rows = db.query(
-        "SELECT gid, image, doomed FROM fongo_ids WHERE collection = ?1 AND key = ?2",
+        "SELECT gid, image, doomed FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
         &[Value::Text(collection.into()), Value::Text(key.into())],
     )?;
     let Some(r) = rows.into_iter().next() else {
@@ -1067,7 +1067,7 @@ pub(crate) fn mapping(db: &Db, collection: &str, key: &str) -> Result<Option<Map
 pub(crate) fn rows_of(db: &Db, collection: &str, gid: Gid) -> Result<Vec<(String, bool)>> {
     let mut rows = db
         .query(
-            "SELECT key, doomed FROM fongo_ids INDEXED BY fongo_ids_gid
+            "SELECT key, doomed FROM main.fongo_ids INDEXED BY fongo_ids_gid
               WHERE collection = ?1 AND gid = ?2",
             &[Value::Text(collection.into()), Value::Ref(gid)],
         )?
@@ -1690,7 +1690,7 @@ impl Replica {
     pub(crate) fn send(&self, cx: &mut Ctx, change: &Change) -> Result<()> {
         let (value, kind) = stored(&change.value);
         cx.db.exec(
-            "INSERT INTO fongo_outbox (collection, gid, field, value, is_ref, clock)
+            "INSERT INTO main.fongo_outbox (collection, gid, field, value, is_ref, clock)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             &[
                 Value::Text(change.collection.clone()),
@@ -1863,7 +1863,7 @@ impl Replica {
             kind,
         ];
         if cx.db.exec(
-            "INSERT OR IGNORE INTO fongo_foreign (collection, gid, field, clock, value, is_ref)
+            "INSERT OR IGNORE INTO main.fongo_foreign (collection, gid, field, clock, value, is_ref)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             &row,
         )? > 0
@@ -1871,7 +1871,7 @@ impl Replica {
             return Ok(());
         }
         let held = cx.db.query(
-            "SELECT value, is_ref FROM fongo_foreign
+            "SELECT value, is_ref FROM main.fongo_foreign
               WHERE collection = ?1 AND gid = ?2 AND field = ?3 AND clock = ?4",
             &row[..4],
         )?;
@@ -1892,7 +1892,7 @@ impl Replica {
         }
         if order == Ordering::Greater {
             cx.db.exec(
-                "UPDATE fongo_foreign SET value = ?5, is_ref = ?6
+                "UPDATE main.fongo_foreign SET value = ?5, is_ref = ?6
                   WHERE collection = ?1 AND gid = ?2 AND field = ?3 AND clock = ?4",
                 &row,
             )?;
@@ -1911,7 +1911,7 @@ impl Replica {
             if wrote == 0
                 || cx
                     .db
-                    .query("SELECT 1 FROM fongo_held LIMIT 1", &[])?
+                    .query("SELECT 1 FROM main.fongo_held LIMIT 1", &[])?
                     .is_empty()
             {
                 break;
@@ -2026,8 +2026,8 @@ impl Replica {
         };
         for (collection, gid) in &watch.entities {
             for r in db.query(
-                "SELECT d.seq, d.key FROM fongo_ids AS i INDEXED BY fongo_ids_gid
-                   JOIN fongo_dirty AS d ON d.collection = i.collection AND d.key = i.key
+                "SELECT d.seq, d.key FROM main.fongo_ids AS i INDEXED BY fongo_ids_gid
+                   JOIN main.fongo_dirty AS d ON d.collection = i.collection AND d.key = i.key
                   WHERE i.collection = ?1 AND i.gid = ?2",
                 &[Value::Text(collection.clone()), Value::Ref(*gid)],
             )? {
@@ -2138,7 +2138,7 @@ impl Replica {
         }
         self.lay_tables(db, kernel.state)?;
         db.exec(
-            "INSERT OR IGNORE INTO fongo_meta (key, value) VALUES ('node', randomblob(16))",
+            "INSERT OR IGNORE INTO main.fongo_meta (key, value) VALUES ('node', randomblob(16))",
             &[],
         )?;
         tables::columns(db, &self.registry)?;
@@ -2179,7 +2179,7 @@ impl Replica {
         // Nor while an earlier install's records wait: its batches are ordered among themselves.
         let record = take.is_some()
             && db
-                .query("SELECT 1 FROM fongo_dirty LIMIT 1", &[])?
+                .query("SELECT 1 FROM main.fongo_dirty LIMIT 1", &[])?
                 .is_empty()
             && !adopt::recorded(db)?;
         let mut to_record = Vec::new();
@@ -2239,7 +2239,7 @@ impl Replica {
             if meta_get(db, &adoption)?.is_none() {
                 db.exec(
                     &format!(
-                        "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
+                        "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
                          SELECT ?1, {}, 0, 0 FROM {}",
                         tables::key_json(c, ""),
                         main_table(&c.table)
@@ -2257,7 +2257,7 @@ impl Replica {
                     // values for; any other is new to it.
                     _ => db
                         .query(
-                            "SELECT 1 FROM fongo_shadow WHERE collection = ?1 AND field = ?2 LIMIT 1",
+                            "SELECT 1 FROM main.fongo_shadow WHERE collection = ?1 AND field = ?2 LIMIT 1",
                             &[Value::Text(c.name.clone()), Value::Text(f.name.clone())],
                         )?
                         .is_empty(),
@@ -2310,7 +2310,7 @@ impl Replica {
             };
             if parted || joined {
                 for r in db.query(
-                    "SELECT gid FROM fongo_ids WHERE collection = ?1",
+                    "SELECT gid FROM main.fongo_ids WHERE collection = ?1",
                     &[Value::Text(c.name.clone())],
                 )? {
                     set.insert((c.name.clone(), as_gid(&r[0])?));
@@ -2323,7 +2323,7 @@ impl Replica {
             let at = [Value::Text(c.name.clone())];
             let start = foreign.len();
             for r in db.query(
-                "SELECT gid, field, value, is_ref, clock FROM fongo_foreign WHERE collection = ?1",
+                "SELECT gid, field, value, is_ref, clock FROM main.fongo_foreign WHERE collection = ?1",
                 &at,
             )? {
                 foreign.push(Change {
@@ -2337,7 +2337,7 @@ impl Replica {
             for change in &foreign[start..] {
                 self.saw_brought(&mut cx, change)?;
             }
-            db.exec("DELETE FROM fongo_foreign WHERE collection = ?1", &at)?;
+            db.exec("DELETE FROM main.fongo_foreign WHERE collection = ?1", &at)?;
         }
         for change in &foreign {
             if !self.stamped(change) && admit(&self.schema, change).is_some() {
@@ -2351,7 +2351,7 @@ impl Replica {
             cx.collected += self.adopt(&mut cx, None)?;
             self.resume_in(db, how, only.as_ref(), &untrusted, &fresh)?;
             db.exec(
-                "DELETE FROM fongo_meta WHERE key = ?1",
+                "DELETE FROM main.fongo_meta WHERE key = ?1",
                 &[Value::Text(SUSPENDED.into())],
             )?;
         }
@@ -2463,7 +2463,7 @@ impl Replica {
         if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("shown".into())) {
             return Ok(());
         }
-        db.exec("ALTER TABLE fongo_pins ADD COLUMN shown", &[])?;
+        db.exec("ALTER TABLE main.fongo_pins ADD COLUMN shown", &[])?;
         meta_set(db, PINS_UNSHOWN, Value::Int(1))
     }
 
@@ -2476,7 +2476,7 @@ impl Replica {
         if meta_get(db, PINS_UNSHOWN)?.is_none() {
             return Ok(());
         }
-        for r in db.query("SELECT collection, key, field FROM fongo_pins", &[])? {
+        for r in db.query("SELECT collection, key, field FROM main.fongo_pins", &[])? {
             let (name, key, field) = (as_text(&r[0])?, as_text(&r[1])?, as_text(&r[2])?);
             let Some(idx) = self.registry.index(name) else {
                 continue;
@@ -2501,14 +2501,14 @@ impl Replica {
                 && let Some(value) = row.get(field)
             {
                 db.exec(
-                    "UPDATE fongo_pins SET shown = ?4 WHERE collection = ?1 AND key = ?2 AND field = ?3",
+                    "UPDATE main.fongo_pins SET shown = ?4 WHERE collection = ?1 AND key = ?2 AND field = ?3",
                     &[r[0].clone(), r[1].clone(), r[2].clone(), stored(value).0],
                 )?;
             }
         }
         if whole {
             db.exec(
-                "DELETE FROM fongo_meta WHERE key = ?1",
+                "DELETE FROM main.fongo_meta WHERE key = ?1",
                 &[Value::Text(PINS_UNSHOWN.into())],
             )?;
         }
@@ -2526,7 +2526,7 @@ impl Replica {
         let mut changes = Vec::new();
         let mut set = BTreeSet::new();
         let mapped = db.query(
-            "SELECT key, gid FROM fongo_ids WHERE collection = ?1",
+            "SELECT key, gid FROM main.fongo_ids WHERE collection = ?1",
             &[Value::Text(c.name.clone())],
         )?;
         for r in mapped {
@@ -2575,7 +2575,7 @@ impl Replica {
         }
         for f in added {
             for r in db.query(
-                "SELECT DISTINCT gid FROM fongo_shadow WHERE collection = ?1 AND field = ?2",
+                "SELECT DISTINCT gid FROM main.fongo_shadow WHERE collection = ?1 AND field = ?2",
                 &[Value::Text(c.name.clone()), Value::Text(f.clone())],
             )? {
                 set.insert((c.name.clone(), as_gid(&r[0])?));
@@ -2608,7 +2608,7 @@ impl Replica {
         let mut set = BTreeSet::new();
         let mut done = BTreeSet::new();
         let mapped = db.query(
-            "SELECT key, gid FROM fongo_ids WHERE collection = ?1 ORDER BY key",
+            "SELECT key, gid FROM main.fongo_ids WHERE collection = ?1 ORDER BY key",
             &[Value::Text(c.name.clone())],
         )?;
         for r in mapped {
@@ -2696,7 +2696,7 @@ impl Replica {
         let written = tables::next_write(db)?;
         db.exec(
             &format!(
-                "INSERT INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, {NOW}, ?3)"
+                "INSERT INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, {NOW}, ?3)"
             ),
             &[
                 Value::Text(collection.into()),
@@ -2715,7 +2715,7 @@ impl Replica {
         image: &Row,
     ) -> Result<()> {
         db.exec(
-            "UPDATE fongo_ids SET image = ?3 WHERE collection = ?1 AND key = ?2",
+            "UPDATE main.fongo_ids SET image = ?3 WHERE collection = ?1 AND key = ?2",
             &[
                 Value::Text(collection.into()),
                 Value::Text(key.into()),
@@ -2945,7 +2945,7 @@ impl Replica {
         let mark = |collection: &str, key: &str, removed: bool| {
             db.exec(
                 &format!(
-                    "INSERT INTO fongo_dirty (collection, key, at, gone, seq)
+                    "INSERT INTO main.fongo_dirty (collection, key, at, gone, seq)
                      VALUES (?1, ?2, {NOW}, ?3, ?4)
                      ON CONFLICT (collection, key) DO UPDATE SET gone = max(gone, excluded.gone)"
                 ),
@@ -2967,7 +2967,7 @@ impl Replica {
             // A mark that says which key its row left (`tables::triggers`) says so of the row
             // that was there when capture stopped; another may be there now.
             db.exec(
-                "UPDATE fongo_dirty SET gone = 0 WHERE collection = ?1 AND gone < 0",
+                "UPDATE main.fongo_dirty SET gone = 0 WHERE collection = ?1 AND gone < 0",
                 &[Value::Text(c.name.clone())],
             )?;
             // A row that cannot be sent as written is marked for a collect to hold, whatever
@@ -2978,7 +2978,7 @@ impl Replica {
             for raw in scanned.unsendable {
                 db.exec(
                     &format!(
-                        "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
+                        "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
                          VALUES (?1, CAST(?2 AS TEXT), {NOW}, ?3)"
                     ),
                     &[
@@ -2991,7 +2991,7 @@ impl Replica {
             }
             let rows: BTreeMap<String, Row> = scanned.rows.into_iter().collect();
             let mapped = db.query(
-                "SELECT key, gid, image, doomed FROM fongo_ids WHERE collection = ?1",
+                "SELECT key, gid, image, doomed FROM main.fongo_ids WHERE collection = ?1",
                 &[Value::Text(c.name.clone())],
             )?;
             let mut known = BTreeSet::new();
@@ -3041,7 +3041,7 @@ impl Replica {
                                 .unwrap_or(Value::Null);
                             let (against, kind) = stored(&against);
                             db.exec(
-                                "INSERT OR REPLACE INTO fongo_pins (collection, key, field, against, is_ref, shown)
+                                "INSERT OR REPLACE INTO main.fongo_pins (collection, key, field, against, is_ref, shown)
                                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                                 &[
                                     Value::Text(c.name.clone()),
@@ -3062,7 +3062,7 @@ impl Replica {
             for key in rows.keys().filter(|k| !known.contains(*k)) {
                 db.exec(
                     &format!(
-                        "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
+                        "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
                          VALUES (?1, ?2, {NOW}, ?3)"
                     ),
                     &[
@@ -3257,7 +3257,7 @@ impl Replica {
                 }
                 let limit = i64::try_from(at_most).unwrap_or(i64::MAX);
                 let rows = db.query(
-                    "SELECT count(*) FROM (SELECT 1 FROM fongo_dirty LIMIT ?1)",
+                    "SELECT count(*) FROM (SELECT 1 FROM main.fongo_dirty LIMIT ?1)",
                     &[Value::Int(limit)],
                 )?;
                 let marked = rows
@@ -3280,7 +3280,7 @@ impl Replica {
                 state(db)?.current()?;
                 let rows = db.query(
                     "SELECT seq, collection, gid, field, value, is_ref, clock
-                     FROM fongo_outbox ORDER BY seq LIMIT ?1",
+                     FROM main.fongo_outbox ORDER BY seq LIMIT ?1",
                     &[Value::Int(i64::from(limit))],
                 )?;
                 let mut outbox = Outbox::default();
@@ -3328,7 +3328,7 @@ impl Replica {
         loop {
             let rows = db.query(
                 "SELECT seq, collection, gid, field, value, is_ref, clock
-                 FROM fongo_outbox WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+                 FROM main.fongo_outbox WHERE seq > ?1 ORDER BY seq LIMIT ?2",
                 &[Value::Int(after), Value::Int(READ as i64)],
             )?;
             for r in &rows {
@@ -3389,7 +3389,7 @@ impl Replica {
                 for table in ["fongo_shadow", "fongo_foreign"] {
                     let n = db.exec(
                         &format!(
-                            "INSERT INTO fongo_outbox (collection, gid, field, value, is_ref, clock)
+                            "INSERT INTO main.fongo_outbox (collection, gid, field, value, is_ref, clock)
                              SELECT collection, gid, field, value, is_ref, clock FROM {table}
                              ORDER BY clock, collection, gid, field"
                         ),
@@ -3399,8 +3399,8 @@ impl Replica {
                 }
                 let aliases = db.query(
                     "SELECT a.collection, a.a, a.b, c.first
-                       FROM fongo_alias a
-                       JOIN fongo_claims c ON c.gid = a.a AND c.collection = a.collection
+                       FROM main.fongo_alias a
+                       JOIN main.fongo_claims c ON c.gid = a.a AND c.collection = a.collection
                       ORDER BY c.first, a.collection, a.a, a.b",
                     &[],
                 )?;
@@ -3409,7 +3409,7 @@ impl Replica {
                     let (from, to) = (as_gid(&row[1])?, as_gid(&row[2])?);
                     let clock = resent_alias_clock(collection, from, to, as_clock(&row[3])?);
                     db.exec(
-                        "INSERT INTO fongo_outbox (collection, gid, field, value, is_ref, clock)
+                        "INSERT INTO main.fongo_outbox (collection, gid, field, value, is_ref, clock)
                          VALUES (?1, ?2, ?3, ?4, 1, ?5)",
                         &[
                             Value::Text(collection.into()),
@@ -3432,7 +3432,7 @@ impl Replica {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 db.exec(
-                    "DELETE FROM fongo_outbox WHERE seq <= ?1",
+                    "DELETE FROM main.fongo_outbox WHERE seq <= ?1",
                     &[Value::Int(through)],
                 )?;
                 Ok(())
@@ -3492,7 +3492,7 @@ impl Replica {
         let mut held = Vec::new();
         let allowed = db.variable_limit();
         for r in db.query(
-            "SELECT collection, gid FROM fongo_held ORDER BY collection, gid",
+            "SELECT collection, gid FROM main.fongo_held ORDER BY collection, gid",
             &[],
         )? {
             let collection = as_text(&r[0])?.to_string();
@@ -3615,7 +3615,7 @@ impl Replica {
         let mut session = ev.session(&facts);
         let held: BTreeSet<Gid> = db
             .query(
-                "SELECT gid FROM fongo_held WHERE collection = ?1",
+                "SELECT gid FROM main.fongo_held WHERE collection = ?1",
                 &[Value::Text(collection.into())],
             )?
             .iter()
@@ -3766,7 +3766,7 @@ impl Replica {
         }
         let seq = cx
             .db
-            .query("SELECT max(seq) FROM fongo_outbox", &[])?
+            .query("SELECT max(seq) FROM main.fongo_outbox", &[])?
             .first()
             .map(|r| r[0].clone())
             .unwrap_or(Value::Int(0));
@@ -3780,7 +3780,7 @@ impl Replica {
             };
             let (local, local_kind) = stored(&b.change.value);
             cx.db.exec(
-                "INSERT INTO fongo_bases (collection, gid, field, key, base, base_is_ref, base_clock,
+                "INSERT INTO main.fongo_bases (collection, gid, field, key, base, base_is_ref, base_clock,
                                           local, local_is_ref, local_clock, seq)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (collection, gid, field) DO UPDATE SET
@@ -3843,7 +3843,7 @@ impl Replica {
             };
             for member in members {
                 let rows = db.query(
-                    "SELECT base_clock, local_clock, reported FROM fongo_bases
+                    "SELECT base_clock, local_clock, reported FROM main.fongo_bases
                      WHERE collection = ?1 AND gid = ?2 AND field = ?3",
                     &[
                         Value::Text(c.name.clone()),
@@ -3906,7 +3906,7 @@ impl Replica {
             for field in fields {
                 latest.remove(&(collection.clone(), member, field.clone()));
                 db.exec(
-                    "UPDATE fongo_bases SET reported = ?4
+                    "UPDATE main.fongo_bases SET reported = ?4
                      WHERE collection = ?1 AND gid = ?2 AND field = ?3",
                     &[
                         Value::Text(collection.clone()),
@@ -3943,7 +3943,7 @@ impl Replica {
         let mut conflicts = Vec::new();
         for ((collection, member, field), remote) in latest {
             db.exec(
-                "UPDATE fongo_bases SET reported = ?4 WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                "UPDATE main.fongo_bases SET reported = ?4 WHERE collection = ?1 AND gid = ?2 AND field = ?3",
                 &[
                     Value::Text(collection.clone()),
                     Value::Ref(member),
@@ -4005,7 +4005,7 @@ impl Replica {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 db.exec(
-                    "DELETE FROM fongo_bases WHERE seq <= ?1",
+                    "DELETE FROM main.fongo_bases WHERE seq <= ?1",
                     &[Value::Int(through)],
                 )?;
                 Ok(())
@@ -4364,7 +4364,7 @@ impl Replica {
                     return Ok(Vec::new());
                 }
                 let rows = db.query(
-                    "SELECT key, gid FROM fongo_ids WHERE collection = ?1 ORDER BY key",
+                    "SELECT key, gid FROM main.fongo_ids WHERE collection = ?1 ORDER BY key",
                     &[Value::Text(collection.into())],
                 )?;
                 let ev = self.evaluator();
@@ -4398,7 +4398,7 @@ impl Replica {
         };
         let schema = &self.schema;
         let mut home: BTreeMap<Gid, (Hlc, String)> = BTreeMap::new();
-        for r in db.query("SELECT gid, collection, first FROM fongo_claims", &[])? {
+        for r in db.query("SELECT gid, collection, first FROM main.fongo_claims", &[])? {
             let collection = as_text(&r[1])?.to_string();
             if schema.collection(&collection).is_none() {
                 continue;
@@ -4411,7 +4411,7 @@ impl Replica {
         }
         let mut entries: Kept = BTreeMap::new();
         for r in db.query(
-            "SELECT collection, gid, field, value, is_ref, clock FROM fongo_shadow",
+            "SELECT collection, gid, field, value, is_ref, clock FROM main.fongo_shadow",
             &[],
         )? {
             let collection = as_text(&r[0])?.to_string();
@@ -4474,7 +4474,7 @@ impl Replica {
             }
         }
         for r in db.query(
-            "SELECT collection, key, gid, local, doomed FROM fongo_ids ORDER BY collection, key",
+            "SELECT collection, key, gid, local, doomed FROM main.fongo_ids ORDER BY collection, key",
             &[],
         )? {
             let collection = as_text(&r[0])?.to_string();
@@ -4487,7 +4487,7 @@ impl Replica {
                 out.ids.push((collection, key, gid));
             }
         }
-        for r in db.query("SELECT collection, gid FROM fongo_held", &[])? {
+        for r in db.query("SELECT collection, gid FROM main.fongo_held", &[])? {
             let collection = as_text(&r[0])?.to_string();
             let gid = as_gid(&r[1])?;
             let canonical = session
@@ -4496,14 +4496,14 @@ impl Replica {
             out.held.push((collection, canonical));
         }
         for r in db.query(
-            "SELECT collection, key FROM fongo_dirty
-             UNION SELECT collection, key FROM fongo_found WHERE batch >= 0",
+            "SELECT collection, key FROM main.fongo_dirty
+             UNION SELECT collection, key FROM main.fongo_found WHERE batch >= 0",
             &[],
         )? {
             out.uncollected
                 .push((as_text(&r[0])?.to_string(), as_text(&r[1])?.to_string()));
         }
-        for r in db.query("SELECT collection, key, field FROM fongo_pins", &[])? {
+        for r in db.query("SELECT collection, key, field FROM main.fongo_pins", &[])? {
             out.pinned.push((
                 as_text(&r[0])?.to_string(),
                 as_text(&r[1])?.to_string(),
@@ -4586,19 +4586,19 @@ fn number_marks(db: &Db) -> Result<()> {
     if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("seq".into())) {
         return Ok(());
     }
-    db.exec("DROP INDEX IF EXISTS fongo_dirty_order", &[])?;
+    db.exec("DROP INDEX IF EXISTS main.fongo_dirty_order", &[])?;
     db.exec(
-        "ALTER TABLE fongo_dirty ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE main.fongo_dirty ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
         &[],
     )?;
     db.exec(
-        "UPDATE fongo_dirty SET seq = numbered.seq
+        "UPDATE main.fongo_dirty SET seq = numbered.seq
            FROM (SELECT rowid AS id,
                         CASE WHEN at > 0
                              THEN dense_rank() OVER (PARTITION BY at > 0 ORDER BY at)
                              ELSE 1 - dense_rank() OVER (PARTITION BY at > 0 ORDER BY at DESC)
                         END AS seq
-                   FROM fongo_dirty) AS numbered
+                   FROM main.fongo_dirty) AS numbered
           WHERE fongo_dirty.rowid = numbered.id",
         &[],
     )?;
@@ -4612,11 +4612,11 @@ fn number_marks(db: &Db) -> Result<()> {
 fn count_past_marks(db: &Db) -> Result<()> {
     db.exec(
         &format!(
-            "INSERT INTO fongo_meta (key, value)
+            "INSERT INTO main.fongo_meta (key, value)
              SELECT '{WRITTEN}', max(0, COALESCE(max(seq), 0),
-                    COALESCE((SELECT value FROM fongo_meta
+                    COALESCE((SELECT value FROM main.fongo_meta
                               WHERE key = '{EXAMINED}' AND typeof(value) = 'integer'), 0))
-             FROM fongo_dirty WHERE true
+             FROM main.fongo_dirty WHERE true
              ON CONFLICT (key) DO UPDATE SET value = CASE
                 WHEN typeof(value) = 'integer' AND value >= excluded.value THEN value
                 ELSE excluded.value END"
@@ -4629,7 +4629,7 @@ fn count_past_marks(db: &Db) -> Result<()> {
 /// Whether any row is marked.
 fn marked_past_start(db: &Db) -> Result<bool> {
     Ok(!db
-        .query("SELECT 1 FROM fongo_dirty LIMIT 1", &[])?
+        .query("SELECT 1 FROM main.fongo_dirty LIMIT 1", &[])?
         .is_empty())
 }
 

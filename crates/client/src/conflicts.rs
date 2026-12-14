@@ -90,7 +90,7 @@ pub(crate) async fn keep(
     let mut batch: Option<i64> = None;
     for (of_set, c) in &rows {
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO fongo_client_conflicts
+            "INSERT INTO main.fongo_client_conflicts
                 (library, batch, collection, gid, key, field, base, local, remote, remote_won)
              VALUES (?1, coalesce(?2, (SELECT coalesce(max(seq), 0) + 1 FROM sqlite_sequence
                                         WHERE name = 'fongo_client_conflicts'), 1),
@@ -126,7 +126,7 @@ pub(crate) async fn pending(
 ) -> Result<(Vec<Vec<Conflict>>, Option<i64>), Error> {
     let rows = sqlx::query(
         "SELECT batch, collection, gid, key, field, base, local, remote, remote_won, id
-           FROM fongo_client_conflicts WHERE library = ? ORDER BY id",
+           FROM main.fongo_client_conflicts WHERE library = ? ORDER BY id",
     )
     .bind(&library.0[..])
     .fetch_all(&mut *conn)
@@ -172,7 +172,7 @@ pub(crate) async fn forget(
     library: LibraryId,
     through: i64,
 ) -> Result<(), Error> {
-    sqlx::query("DELETE FROM fongo_client_conflicts WHERE library = ? AND id <= ?")
+    sqlx::query("DELETE FROM main.fongo_client_conflicts WHERE library = ? AND id <= ?")
         .bind(&library.0[..])
         .bind(through)
         .execute(&mut *conn)

@@ -482,12 +482,12 @@ pub(crate) fn found_of(report: &SyncReport, at: i64) -> Found {
 /// Lays down the notices' tables where they are not.
 pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
     sqlx::query(&format!(
-        "CREATE TABLE IF NOT EXISTS {META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
+        "CREATE TABLE IF NOT EXISTS main.{META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
     ))
     .execute(&mut *conn)
     .await?;
     sqlx::query(&format!(
-        "CREATE TABLE IF NOT EXISTS {NOTICES} (
+        "CREATE TABLE IF NOT EXISTS main.{NOTICES} (
            id INTEGER PRIMARY KEY,
            kind TEXT NOT NULL,
            key TEXT NOT NULL,
@@ -501,7 +501,7 @@ pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     .execute(&mut *conn)
     .await?;
     sqlx::query(&format!(
-        "INSERT OR IGNORE INTO {META} (key, value) VALUES (?1, ?2), (?3, 0)"
+        "INSERT OR IGNORE INTO main.{META} (key, value) VALUES (?1, ?2), (?3, 0)"
     ))
     .bind(LAYOUT_KEY)
     .bind(LAYOUT)
@@ -525,7 +525,7 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     let version: Option<i64> = if meta > 0 {
         Some(
             sqlx::query_scalar(&format!(
-                "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM {META} WHERE key = ?), 0)"
+                "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM main.{META} WHERE key = ?), 0)"
             ))
             .bind(VERSION_KEY)
             .fetch_one(&mut *tx)
@@ -535,18 +535,18 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
         None
     };
     for table in [NOTICES, META] {
-        sqlx::query(&format!("DROP TABLE IF EXISTS {table}"))
+        sqlx::query(&format!("DROP TABLE IF EXISTS main.{table}"))
             .execute(&mut *tx)
             .await?;
     }
     if let Some(version) = version {
         sqlx::query(&format!(
-            "CREATE TABLE {META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
+            "CREATE TABLE main.{META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
         ))
         .execute(&mut *tx)
         .await?;
         sqlx::query(&format!(
-            "INSERT INTO {META} (key, value) VALUES (?1, ?2), (?3, ?4)"
+            "INSERT INTO main.{META} (key, value) VALUES (?1, ?2), (?3, ?4)"
         ))
         .bind(LAYOUT_KEY)
         .bind(LAYOUT)
@@ -575,7 +575,7 @@ async fn standing(conn: &mut SqliteConnection) -> Result<Option<(i64, i64)>, sql
         return Ok(None);
     }
     let row: (Option<i64>, Option<i64>) = sqlx::query_as(&format!(
-        "SELECT (SELECT value FROM {META} WHERE key = ?1), (SELECT value FROM {META} WHERE key = ?2)"
+        "SELECT (SELECT value FROM main.{META} WHERE key = ?1), (SELECT value FROM main.{META} WHERE key = ?2)"
     ))
     .bind(LAYOUT_KEY)
     .bind(VERSION_KEY)
@@ -604,7 +604,7 @@ async fn writable(conn: &mut SqliteConnection) -> Result<i64, NoticesError> {
 }
 
 async fn set_version(conn: &mut SqliteConnection, version: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!("UPDATE {META} SET value = ?2 WHERE key = ?1"))
+    sqlx::query(&format!("UPDATE main.{META} SET value = ?2 WHERE key = ?1"))
         .bind(VERSION_KEY)
         .bind(version)
         .execute(conn)
@@ -638,7 +638,7 @@ pub(crate) async fn keep(
             Again::Keep => "WHERE data IS NOT excluded.data",
         };
         changed += sqlx::query(&format!(
-            "INSERT INTO {NOTICES} (kind, key, rev, seen, at, data) VALUES (?1, ?2, ?3, 0, ?4, ?5)
+            "INSERT INTO main.{NOTICES} (kind, key, rev, seen, at, data) VALUES (?1, ?2, ?3, 0, ?4, ?5)
              ON CONFLICT (kind, key) DO UPDATE
              SET rev = excluded.rev, at = excluded.at, data = excluded.data {only_changed}"
         ))
@@ -663,11 +663,11 @@ pub(crate) async fn keep(
         .map_err(NoticesError::Database)?;
     for kind in kinds {
         sqlx::query(&format!(
-            "DELETE FROM {NOTICES} WHERE id IN (
-               SELECT id FROM {NOTICES}
+            "DELETE FROM main.{NOTICES} WHERE id IN (
+               SELECT id FROM main.{NOTICES}
                 WHERE kind = ?1 AND (seen >= rev OR kind <> 'conflict')
                 ORDER BY seen >= rev DESC, rev, id
-                LIMIT max(0, (SELECT count(*) FROM {NOTICES} WHERE kind = ?1) - ?2))"
+                LIMIT max(0, (SELECT count(*) FROM main.{NOTICES} WHERE kind = ?1) - ?2))"
         ))
         .bind(kind)
         .bind(i64::try_from(NOTICES_KEPT_PER_KIND).unwrap_or(i64::MAX))
@@ -687,7 +687,7 @@ pub(crate) async fn keep_found(
         return Ok(());
     }
     sqlx::query(&format!(
-        "INSERT INTO {META} (key, value) VALUES (?1, ?2)
+        "INSERT INTO main.{META} (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value"
     ))
     .bind(FOUND_KEY)
@@ -703,7 +703,7 @@ pub(crate) async fn unseen(conn: &mut SqliteConnection) -> Result<Unseen, Notice
         return Ok(Unseen::default());
     };
     let count: i64 =
-        sqlx::query_scalar(&format!("SELECT count(*) FROM {NOTICES} WHERE seen < rev"))
+        sqlx::query_scalar(&format!("SELECT count(*) FROM main.{NOTICES} WHERE seen < rev"))
             .fetch_one(conn)
             .await
             .map_err(NoticesError::Database)?;
@@ -836,7 +836,7 @@ async fn list(conn: &mut SqliteConnection) -> Result<Vec<Notice>, NoticesError> 
         return Ok(Vec::new());
     }
     let rows: Vec<(i64, i64, i64, i64, String)> = sqlx::query_as(&format!(
-        "SELECT id, rev, seen, at, data FROM {NOTICES} ORDER BY rev DESC, id DESC"
+        "SELECT id, rev, seen, at, data FROM main.{NOTICES} ORDER BY rev DESC, id DESC"
     ))
     .fetch_all(conn)
     .await
@@ -864,7 +864,7 @@ async fn tell_on(conn: &mut SqliteConnection, telling: &Telling) -> Result<Shown
     readable(&mut tx).await?;
     keep(&mut tx, std::slice::from_ref(telling), now()).await?;
     let shown: (i64, i64) = sqlx::query_as(&format!(
-        "SELECT id, rev FROM {NOTICES} WHERE kind = ?1 AND key = ?2"
+        "SELECT id, rev FROM main.{NOTICES} WHERE kind = ?1 AND key = ?2"
     ))
     .bind(&telling.kind)
     .bind(&telling.key)
@@ -891,7 +891,7 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
         Mark::These(shown) => {
             for s in shown {
                 changed += sqlx::query(&format!(
-                    "UPDATE {NOTICES} SET seen = ?2 WHERE id = ?1 AND seen < ?2 AND ?2 = rev"
+                    "UPDATE main.{NOTICES} SET seen = ?2 WHERE id = ?1 AND seen < ?2 AND ?2 = rev"
                 ))
                 .bind(s.id)
                 .bind(s.rev)
@@ -903,7 +903,7 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
         }
         Mark::UpTo(up_to) => {
             changed += sqlx::query(&format!(
-                "UPDATE {NOTICES} SET seen = rev WHERE rev <= ?1 AND seen < rev"
+                "UPDATE main.{NOTICES} SET seen = rev WHERE rev <= ?1 AND seen < rev"
             ))
             .bind(up_to)
             .execute(&mut *tx)
@@ -925,7 +925,7 @@ async fn found_on(conn: &mut SqliteConnection) -> Result<Option<Found>, NoticesE
         return Ok(None);
     }
     let value: Option<String> =
-        sqlx::query_scalar(&format!("SELECT value FROM {META} WHERE key = ?1"))
+        sqlx::query_scalar(&format!("SELECT value FROM main.{META} WHERE key = ?1"))
             .bind(FOUND_KEY)
             .fetch_optional(conn)
             .await

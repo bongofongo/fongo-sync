@@ -35,13 +35,22 @@ pub(crate) const LEAVES: &str = "<> 1 AND ";
 /// puts it back: started again from 1, it would number writes as ones a collect looked at.
 macro_rules! count {
     ($n:literal) => {
+        count!("", $n)
+    };
+    ($schema:literal, $n:literal) => {
         concat!(
-            "INSERT INTO fongo_meta (key, value) VALUES ('written', ",
+            "INSERT INTO ",
+            $schema,
+            "fongo_meta (key, value) VALUES ('written', ",
             $n,
             " + max(0,
-                COALESCE((SELECT value FROM fongo_meta
+                COALESCE((SELECT value FROM ",
+            $schema,
+            "fongo_meta
                           WHERE key = 'marks_examined' AND typeof(value) = 'integer'), 0),
-                COALESCE((SELECT max(seq) FROM fongo_dirty), 0)))
+                COALESCE((SELECT max(seq) FROM ",
+            $schema,
+            "fongo_dirty), 0)))
              ON CONFLICT (key) DO UPDATE SET value = CASE
                 WHEN typeof(value) = 'integer' THEN value + ",
             $n,
@@ -60,9 +69,13 @@ const COUNT_UPDATE: &str = count!(2);
 /// The number of the write last counted.
 const THIS_WRITE: &str = "(SELECT value FROM fongo_meta WHERE key = 'written')";
 
+/// [`COUNT_WRITE`] outside a trigger, where a temporary table may hide the kernel's: a trigger
+/// of the main database reads only its own tables, and SQLite refuses a schema name in one.
+const COUNT_OWN_WRITE: &str = count!("main.", 1);
+
 /// Counts one write and answers its number, for marks the kernel makes itself.
 pub(crate) fn next_write(db: &Db) -> Result<i64> {
-    let rows = db.query(&format!("{COUNT_WRITE} RETURNING value"), &[])?;
+    let rows = db.query(&format!("{COUNT_OWN_WRITE} RETURNING value"), &[])?;
     match rows.first() {
         Some(r) => as_int(&r[0]),
         None => Err(Error::Corrupt("counting a write returned nothing".into())),
@@ -95,7 +108,7 @@ pub(crate) fn mark(
     };
     let (at, seq, gone) = (Value::Int(at), Value::Int(seq), Value::Int(gone));
     db.exec(
-        "INSERT INTO fongo_dirty (collection, key, at, seq, gone) VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO main.fongo_dirty (collection, key, at, seq, gone) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (collection, key) DO NOTHING",
         &[
             Value::Text(c.name.clone()),

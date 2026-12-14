@@ -187,8 +187,8 @@ fn names(rows: &[Vec<Value>]) -> bool {
 fn held_anywhere(db: &Db, hash: &ContentHash) -> Result<bool> {
     let (from, to) = span(hash);
     for table in [
-        "fongo_shadow INDEXED BY fongo_shadow_files",
-        "fongo_foreign INDEXED BY fongo_foreign_files",
+        "main.fongo_shadow INDEXED BY fongo_shadow_files",
+        "main.fongo_foreign INDEXED BY fongo_foreign_files",
     ] {
         let found = db.query(
             &format!(
@@ -214,7 +214,7 @@ fn declared_holds<'f>(
     for (collection, field) in fields {
         let found = db.query(
             &format!(
-                "SELECT DISTINCT value FROM fongo_shadow INDEXED BY fongo_shadow_value
+                "SELECT DISTINCT value FROM main.fongo_shadow INDEXED BY fongo_shadow_value
                   WHERE collection = ?1 AND field = ?2 AND value >= ?3 AND value < ?4
                     AND is_ref = 0 LIMIT {AT_MOST}"
             ),
@@ -335,7 +335,7 @@ impl Replica {
         let mut read = 0;
         for r in db.query(
             &format!(
-                "SELECT shown, collection, field FROM fongo_pins INDEXED BY fongo_pins_files
+                "SELECT shown, collection, field FROM main.fongo_pins INDEXED BY fongo_pins_files
                   WHERE shown >= ?1 AND shown < ?2 AND {PINNED} LIMIT {AT_MOST}"
             ),
             &[from, to],
@@ -371,7 +371,7 @@ impl Replica {
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
-        for r in db.query("SELECT collection, gid FROM fongo_held", &[])? {
+        for r in db.query("SELECT collection, gid FROM main.fongo_held", &[])? {
             let name = as_text(&r[0])?;
             let Some(idx) = self.registry.index(name) else {
                 continue;
@@ -638,8 +638,8 @@ impl Replica {
         };
         // The cursor comes first: SQLite bounds the range by the first lower bound it is given.
         for table in [
-            "fongo_shadow INDEXED BY fongo_shadow_files",
-            "fongo_foreign INDEXED BY fongo_foreign_files",
+            "main.fongo_shadow INDEXED BY fongo_shadow_files",
+            "main.fongo_foreign INDEXED BY fongo_foreign_files",
         ] {
             let rows = db.query(
                 &format!(
@@ -656,7 +656,7 @@ impl Replica {
         }
         let rows = db.query(
             &format!(
-                "SELECT shown, collection, field FROM fongo_pins INDEXED BY fongo_pins_files
+                "SELECT shown, collection, field FROM main.fongo_pins INDEXED BY fongo_pins_files
                   WHERE shown > ?1 AND {PINNED} ORDER BY shown LIMIT ?2"
             ),
             &[Value::Blob(after.clone()), Value::Int(n)],
@@ -706,11 +706,11 @@ impl Replica {
         };
         let entities = match after {
             None => db.query(
-                "SELECT collection, gid FROM fongo_held ORDER BY collection, gid LIMIT ?1",
+                "SELECT collection, gid FROM main.fongo_held ORDER BY collection, gid LIMIT ?1",
                 &[Value::Int(i64::try_from(limit).unwrap_or(i64::MAX))],
             )?,
             Some((collection, gid)) => db.query(
-                "SELECT collection, gid FROM fongo_held WHERE (collection, gid) > (?1, ?2)
+                "SELECT collection, gid FROM main.fongo_held WHERE (collection, gid) > (?1, ?2)
                   ORDER BY collection, gid LIMIT ?3",
                 &[
                     Value::Text(collection.clone()),
@@ -874,7 +874,7 @@ impl Replica {
         let mut read = 0;
         for r in db.query(
             &format!(
-                "SELECT shown, collection, field FROM fongo_pins INDEXED BY fongo_pins_files
+                "SELECT shown, collection, field FROM main.fongo_pins INDEXED BY fongo_pins_files
                   WHERE shown >= ?1 AND shown < ?2 AND {PINNED} LIMIT {AT_MOST}"
             ),
             &[from, to],
@@ -913,7 +913,7 @@ impl Replica {
         })?;
         for r in db.query(
             &format!(
-                "SELECT shown, collection, field FROM fongo_pins INDEXED BY fongo_pins_files
+                "SELECT shown, collection, field FROM main.fongo_pins INDEXED BY fongo_pins_files
                   WHERE {PINNED}"
             ),
             &[],
@@ -952,9 +952,9 @@ impl Replica {
             };
         }
         for sql in [
-            "SELECT 1 FROM fongo_dirty LIMIT 1",
-            "SELECT 1 FROM fongo_found WHERE batch >= 0 LIMIT 1",
-            "SELECT 1 FROM fongo_outbox LIMIT 1",
+            "SELECT 1 FROM main.fongo_dirty LIMIT 1",
+            "SELECT 1 FROM main.fongo_found WHERE batch >= 0 LIMIT 1",
+            "SELECT 1 FROM main.fongo_outbox LIMIT 1",
         ] {
             if !db.query(sql, &[])?.is_empty() {
                 return Ok(true);
@@ -1058,7 +1058,7 @@ impl Replica {
             };
             let left = rows - purged.examined;
             let deleted = db.query(
-                "SELECT gid, clock FROM fongo_shadow INDEXED BY fongo_shadow_value
+                "SELECT gid, clock FROM main.fongo_shadow INDEXED BY fongo_shadow_value
                   WHERE collection = ?1 AND field = ?2 AND value = 1 AND is_ref = 0 AND gid > ?3
                   ORDER BY gid LIMIT ?4",
                 &[
@@ -1078,7 +1078,7 @@ impl Replica {
                 }
                 let mut held = Vec::new();
                 for e in db.query(
-                    "SELECT field, value, is_ref, clock FROM fongo_shadow INDEXED BY fongo_shadow_entity
+                    "SELECT field, value, is_ref, clock FROM main.fongo_shadow INDEXED BY fongo_shadow_entity
                       WHERE collection = ?1 AND gid = ?2",
                     &[Value::Text(c.name.clone()), Value::Ref(gid)],
                 )? {

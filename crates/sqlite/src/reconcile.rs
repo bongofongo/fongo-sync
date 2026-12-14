@@ -110,10 +110,10 @@ impl Replica {
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
-        for r in db.query("SELECT collection, gid FROM fongo_held", &[])? {
+        for r in db.query("SELECT collection, gid FROM main.fongo_held", &[])? {
             set.insert((as_text(&r[0])?.to_string(), as_gid(&r[1])?));
         }
-        db.exec("DELETE FROM fongo_held", &[])?;
+        db.exec("DELETE FROM main.fongo_held", &[])?;
         set.retain(|(c, _)| self.registry.index(c).is_some());
         let mut held: BTreeSet<(String, Gid)> = BTreeSet::new();
         // Entities left as they are because a question about them has no answer within limits.
@@ -279,7 +279,7 @@ impl Replica {
             let i = match keep {
                 Some(key) => {
                     db.exec(
-                        "UPDATE fongo_ids SET gid = ?3, doomed = 0 WHERE collection = ?1 AND key = ?2",
+                        "UPDATE main.fongo_ids SET gid = ?3, doomed = 0 WHERE collection = ?1 AND key = ?2",
                         &[
                             Value::Text(self.collection(*idx).name.clone()),
                             Value::Text(key.clone()),
@@ -305,7 +305,7 @@ impl Replica {
 
         let columns = tables::columns(db, &self.registry)?;
         let pinning = !db
-            .query("SELECT 1 FROM fongo_pins LIMIT 1", &[])?
+            .query("SELECT 1 FROM main.fongo_pins LIMIT 1", &[])?
             .is_empty();
         let mut planned = Vec::new();
         for ((idx, canon), (row, _)) in &wanted {
@@ -328,7 +328,7 @@ impl Replica {
             }
             if pinning && let Some(key) = rows.slots[i].key.clone() {
                 for r in db.query(
-                    "SELECT field, against, is_ref FROM fongo_pins WHERE collection = ?1 AND key = ?2",
+                    "SELECT field, against, is_ref FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
                     &[Value::Text(c.name.clone()), Value::Text(key.clone())],
                 )? {
                     let field = as_text(&r[0])?.to_string();
@@ -340,7 +340,7 @@ impl Replica {
                         }
                         _ => {
                             db.exec(
-                                "DELETE FROM fongo_pins WHERE collection = ?1 AND key = ?2 AND field = ?3",
+                                "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2 AND field = ?3",
                                 &[Value::Text(c.name.clone()), Value::Text(key.clone()), Value::Text(field)],
                             )?;
                         }
@@ -395,7 +395,7 @@ impl Replica {
         }
         for (c, g) in &held {
             db.exec(
-                "INSERT OR IGNORE INTO fongo_held (collection, gid) VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO main.fongo_held (collection, gid) VALUES (?1, ?2)",
                 &[Value::Text(c.clone()), Value::Ref(*g)],
             )?;
         }
@@ -436,7 +436,7 @@ impl Replica {
             && let Some(key) = &s.key
         {
             db.exec(
-                "UPDATE fongo_ids SET doomed = 1 WHERE collection = ?1 AND key = ?2",
+                "UPDATE main.fongo_ids SET doomed = 1 WHERE collection = ?1 AND key = ?2",
                 &[Value::Text(name.clone()), Value::Text(key.clone())],
             )?;
         }
@@ -568,7 +568,7 @@ impl Replica {
         let highest = db.query(
             &format!(
                 "SELECT max(COALESCE((SELECT max({col}) FROM {table}), 0),
-                            COALESCE((SELECT max(local) FROM fongo_ids WHERE collection = ?1), 0))"
+                            COALESCE((SELECT max(local) FROM main.fongo_ids WHERE collection = ?1), 0))"
             ),
             &name,
         )?;
@@ -591,7 +591,7 @@ impl Replica {
                     UNION ALL
                     SELECT id - 1,
                            EXISTS (SELECT 1 FROM {table} WHERE {col} = down.id - 1)
-                           OR EXISTS (SELECT 1 FROM fongo_ids
+                           OR EXISTS (SELECT 1 FROM main.fongo_ids
                                        WHERE collection = ?1 AND local = down.id - 1)
                       FROM down WHERE used AND id > 1)
                  SELECT id FROM down WHERE NOT used",
@@ -622,8 +622,8 @@ impl Replica {
                 if cx.watch.is_some() {
                     for r in db.query(
                         &format!(
-                            "SELECT d.key FROM fongo_dirty AS d
-                               JOIN fongo_ids AS i ON i.collection = d.collection AND i.key = d.key
+                            "SELECT d.key FROM main.fongo_dirty AS d
+                               JOIN main.fongo_ids AS i ON i.collection = d.collection AND i.key = d.key
                               WHERE d.collection = ?1 AND d.gone > 0
                                 AND i.local > COALESCE((SELECT max({col}) FROM {table}), 0)",
                             col = quoted(column),
@@ -687,7 +687,7 @@ impl Replica {
         let report = rows.slots[i].report;
         let values = self.stored_row(db, idx, &key, values.clone(), &values)?;
         db.exec(
-            "INSERT OR REPLACE INTO fongo_ids (collection, key, gid, local, image, doomed)
+            "INSERT OR REPLACE INTO main.fongo_ids (collection, key, gid, local, image, doomed)
              VALUES (?1, ?2, ?3, ?4, ?5, 0)",
             &[
                 Value::Text(c.name.clone()),
@@ -698,7 +698,7 @@ impl Replica {
             ],
         )?;
         db.exec(
-            "DELETE FROM fongo_pins WHERE collection = ?1 AND key = ?2",
+            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
             &[Value::Text(c.name.clone()), Value::Text(key.clone())],
         )?;
         let s = &mut rows.slots[i];
@@ -802,7 +802,7 @@ impl Replica {
         if now != key {
             for table in ["fongo_ids", "fongo_pins"] {
                 db.exec(
-                    &format!("UPDATE {table} SET key = ?3 WHERE collection = ?1 AND key = ?2"),
+                    &format!("UPDATE main.{table} SET key = ?3 WHERE collection = ?1 AND key = ?2"),
                     &[
                         Value::Text(c.name.clone()),
                         Value::Text(key.clone()),
@@ -878,11 +878,11 @@ impl Replica {
         }
         let at = [Value::Text(c.name.clone()), Value::Text(key.clone())];
         db.exec(
-            "DELETE FROM fongo_ids WHERE collection = ?1 AND key = ?2",
+            "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
             &at,
         )?;
         db.exec(
-            "DELETE FROM fongo_pins WHERE collection = ?1 AND key = ?2",
+            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
             &at,
         )?;
         let s = &mut rows.slots[i];
@@ -906,7 +906,7 @@ impl Replica {
             db.exec(
                 &format!(
                     "UPDATE OR IGNORE {table} SET {col} = ?1 WHERE {col} = ?2 AND NOT EXISTS (
-                        SELECT 1 FROM fongo_ids WHERE collection = ?3 AND key = {key})",
+                        SELECT 1 FROM main.fongo_ids WHERE collection = ?3 AND key = {key})",
                     table = main_table(&c.table),
                     col = quoted(&field),
                     key = tables::key_json(c, &format!("{}.", quoted(&c.table)))

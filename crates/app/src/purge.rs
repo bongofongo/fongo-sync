@@ -117,7 +117,7 @@ async fn synced(conn: &mut SqliteConnection, library: LibraryId) -> Result<bool,
     if !state {
         return Ok(false);
     }
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM fongo_client_state WHERE library = ?)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM main.fongo_client_state WHERE library = ?)")
         .bind(&library.0[..])
         .fetch_one(conn)
         .await

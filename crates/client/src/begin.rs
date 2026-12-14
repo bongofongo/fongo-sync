@@ -7,7 +7,7 @@ use crate::error::Error;
 use crate::state::META;
 
 /// Takes the write lock and changes nothing.
-const TAKE_THE_LOCK: &str = "UPDATE fongo_client_meta SET layout = layout WHERE 0";
+const TAKE_THE_LOCK: &str = "UPDATE main.fongo_client_meta SET layout = layout WHERE 0";
 
 /// Begins a transaction that may write, taking SQLite's write lock with its first statement, so
 /// that while another connection writes it waits in the busy handler: one whose first statement

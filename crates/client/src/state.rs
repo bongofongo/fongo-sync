@@ -61,9 +61,9 @@ use crate::fault::LogFault;
 pub(crate) const LAYOUT: i64 = 7;
 
 pub(crate) const META: &str =
-    "CREATE TABLE IF NOT EXISTS fongo_client_meta (layout INTEGER NOT NULL)";
+    "CREATE TABLE IF NOT EXISTS main.fongo_client_meta (layout INTEGER NOT NULL)";
 
-const STATE: &str = "CREATE TABLE IF NOT EXISTS fongo_client_state (
+const STATE: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_state (
     library BLOB PRIMARY KEY,
     cursor INTEGER NOT NULL DEFAULT 0,
     sending_through INTEGER,
@@ -89,14 +89,14 @@ const STATE: &str = "CREATE TABLE IF NOT EXISTS fongo_client_state (
     rescan INTEGER NOT NULL DEFAULT 0,
     fetch_digest BLOB)";
 
-const APPENDED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_appended (
+const APPENDED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_appended (
     library BLOB NOT NULL,
     seq INTEGER NOT NULL,
     through INTEGER NOT NULL,
     digest BLOB,
     PRIMARY KEY (library, seq))";
 
-const PASSED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_passed (
+const PASSED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_passed (
     library BLOB NOT NULL,
     seq INTEGER NOT NULL,
     digest BLOB,
@@ -105,7 +105,7 @@ const PASSED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_passed (
 /// Ids of files appended without their claims, at the batch path, and not claimed since: each is
 /// claimed before the device next reports that it has settled. `added` counts the times an id
 /// was recorded, so that a claim forgets only what it read.
-const UNCLAIMED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_unclaimed (
+const UNCLAIMED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_unclaimed (
     library BLOB NOT NULL,
     id BLOB NOT NULL,
     added INTEGER NOT NULL DEFAULT 0,
@@ -114,7 +114,7 @@ const UNCLAIMED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_unclaimed (
 /// Contents the state stopped referring to, to retire once a settled state says nothing refers to
 /// them: since when, when and through what position a retirement or a query was last sent, and
 /// how many times it was recorded, so that what a sync read is not taken for a later record.
-const RETIRING: &str = "CREATE TABLE IF NOT EXISTS fongo_client_retiring (
+const RETIRING: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_retiring (
     library BLOB NOT NULL,
     hash BLOB NOT NULL,
     since INTEGER NOT NULL,
@@ -129,7 +129,7 @@ const RETIRING: &str = "CREATE TABLE IF NOT EXISTS fongo_client_retiring (
 /// across connections and processes, and whether only the look at the contents the state refers
 /// to queued it, so that it is forgotten once this device holds it no more or the state no longer
 /// refers to it.
-const UPLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_uploads (
+const UPLOADS: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_uploads (
     library BLOB NOT NULL,
     hash BLOB NOT NULL,
     size INTEGER NOT NULL,
@@ -146,7 +146,7 @@ const UPLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_uploads (
 /// Files to download, as uploads, with whether the application asked for the file, the token of
 /// the partial file the download is assembled in, how many chunks of it are written and made
 /// durable, and whether it was checked whole and is being accepted.
-const DOWNLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_downloads (
+const DOWNLOADS: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_downloads (
     library BLOB NOT NULL,
     hash BLOB NOT NULL,
     size INTEGER NOT NULL,
@@ -166,27 +166,27 @@ const DOWNLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_downloads (
 /// Contents the state refers to, by content and size, so that the server holds those this device
 /// holds whoever named them: when the server was last asked about each, or, for one named anew, a
 /// day before it was named, so that it is due from then.
-const NAMED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_named (
+const NAMED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_named (
     library BLOB NOT NULL,
     hash BLOB NOT NULL,
     size INTEGER NOT NULL,
     checked_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (library, hash, size)) WITHOUT ROWID";
 
-const NAMED_DUE: &str = "CREATE INDEX IF NOT EXISTS fongo_client_named_due
+const NAMED_DUE: &str = "CREATE INDEX IF NOT EXISTS main.fongo_client_named_due
     ON fongo_client_named (library, checked_at)";
 
-const UPLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS fongo_client_uploads_due
+const UPLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS main.fongo_client_uploads_due
     ON fongo_client_uploads (library, retry_at)";
 
-const DOWNLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS fongo_client_downloads_due
+const DOWNLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS main.fongo_client_downloads_due
     ON fongo_client_downloads (library, retry_at, size)";
 
 /// Conflicts applies, and [`crate::Apply::caught_up`] where a sync keeps them, found that no sync
 /// has returned yet, in order; `batch` is the `id` of the first conflict of the apply, or the
 /// `caught_up`, that found it. Ids are never used twice, so a sync forgets only what it read.
 /// Values are encoded as [`crate::conflicts`] encodes them; `base` is NULL where the field had none.
-pub(crate) const CONFLICTS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_conflicts (
+pub(crate) const CONFLICTS: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_conflicts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     library BLOB NOT NULL,
     batch INTEGER NOT NULL,
@@ -201,7 +201,7 @@ pub(crate) const CONFLICTS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_conf
 
 /// Libraries this database moved from with [`crate::move_to_library`], each with the library it
 /// moved to from there, or on to since: a sync, transfer or fetch of one is refused.
-const MOVED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_moved (
+const MOVED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_moved (
     library BLOB PRIMARY KEY,
     moved_to BLOB NOT NULL) WITHOUT ROWID";
 
@@ -378,7 +378,7 @@ async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
             || exists(conn, "fongo_client_appended").await?;
         return Ok(if any { Layout::One } else { Layout::None });
     }
-    let found: Vec<i64> = sqlx::query_scalar("SELECT layout FROM fongo_client_meta")
+    let found: Vec<i64> = sqlx::query_scalar("SELECT layout FROM main.fongo_client_meta")
         .fetch_all(&mut *conn)
         .await?;
     match found[..] {
@@ -416,14 +416,14 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
     // One statement, so that a move committing on another connection comes wholly before or after
     // it, even outside a transaction: a row the move dropped is never made again.
     sqlx::query(
-        "INSERT OR IGNORE INTO fongo_client_state (library)
-         SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM fongo_client_moved WHERE library = ?1)",
+        "INSERT OR IGNORE INTO main.fongo_client_state (library)
+         SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
     )
     .bind(&library.0[..])
     .execute(&mut *conn)
     .await?;
     let moved: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT moved_to FROM fongo_client_moved WHERE library = ?")
+        sqlx::query_scalar("SELECT moved_to FROM main.fongo_client_moved WHERE library = ?")
             .bind(&library.0[..])
             .fetch_optional(&mut *conn)
             .await?;
@@ -449,7 +449,7 @@ async fn add_columns(
 ) -> Result<(), Error> {
     for (name, kind) in columns {
         if !has_column(conn, table, name).await? {
-            sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))
+            sqlx::query(&format!("ALTER TABLE main.{table} ADD COLUMN {name} {kind}"))
                 .execute(&mut *conn)
                 .await?;
         }
@@ -465,8 +465,8 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     if let Layout::None | Layout::One = found {
         if has_column(&mut tx, "fongo_client_state", "through").await? {
             for sql in [
-                "ALTER TABLE fongo_client_state RENAME COLUMN through TO sending_through",
-                "ALTER TABLE fongo_client_state RENAME COLUMN envelope TO sending_envelope",
+                "ALTER TABLE main.fongo_client_state RENAME COLUMN through TO sending_through",
+                "ALTER TABLE main.fongo_client_state RENAME COLUMN envelope TO sending_envelope",
             ] {
                 sqlx::query(sql).execute(&mut *tx).await?;
             }
@@ -475,7 +475,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
         if exists(&mut tx, "fongo_client_appended").await?
             && !has_column(&mut tx, "fongo_client_appended", "digest").await?
         {
-            sqlx::query("ALTER TABLE fongo_client_appended ADD COLUMN digest BLOB")
+            sqlx::query("ALTER TABLE main.fongo_client_appended ADD COLUMN digest BLOB")
                 .execute(&mut *tx)
                 .await?;
         }
@@ -487,7 +487,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_THREE).await?;
         // Appends read past before now left no record, so none is known up to the cursor.
-        sqlx::query("UPDATE fongo_client_state SET tracked_from = cursor")
+        sqlx::query("UPDATE main.fongo_client_state SET tracked_from = cursor")
             .execute(&mut *tx)
             .await?;
     }
@@ -498,7 +498,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FOUR).await?;
         // An earlier layout kept no record of envelopes skipped, so each may have been.
-        sqlx::query("UPDATE fongo_client_state SET skipped = 0")
+        sqlx::query("UPDATE main.fongo_client_state SET skipped = 0")
             .execute(&mut *tx)
             .await?;
     }
@@ -508,9 +508,9 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             // No earlier layout kept the contents the state refers to: the state's references
             // are walked into them, and into the download queue where an earlier layout kept none.
             let sql = if matches!(found, Layout::Six) {
-                "UPDATE fongo_client_state SET rescan = 2 WHERE rescan = 0"
+                "UPDATE main.fongo_client_state SET rescan = 2 WHERE rescan = 0"
             } else {
-                "UPDATE fongo_client_state SET rescan = 1"
+                "UPDATE main.fongo_client_state SET rescan = 1"
             };
             sqlx::query(sql).execute(&mut *tx).await?;
         }
@@ -537,10 +537,10 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
         ] {
             sqlx::query(sql).execute(&mut *tx).await?;
         }
-        sqlx::query("DELETE FROM fongo_client_meta")
+        sqlx::query("DELETE FROM main.fongo_client_meta")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO fongo_client_meta (layout) VALUES (?)")
+        sqlx::query("INSERT INTO main.fongo_client_meta (layout) VALUES (?)")
             .bind(LAYOUT)
             .execute(&mut *tx)
             .await?;
@@ -603,7 +603,7 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
         "SELECT cursor, sending_through, sending_envelope, sending_after, stopped_seq,
                 stopped_digest, passing_seq, passing_digest, anchor, chain_seq, chain,
                 fault_kind, fault_seq, fault_other, resets, anchor_seq, sending_claims
-         FROM fongo_client_state WHERE library = ?",
+         FROM main.fongo_client_state WHERE library = ?",
     )
     .bind(&library.0[..])
     .fetch_optional(&mut *conn)
@@ -636,7 +636,7 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
     let fault = fault_of(row.try_get(11)?, row.try_get(12)?, row.try_get(13)?)?;
     let resets: i64 = row.try_get(14)?;
     let appended: Vec<(i64, Option<Vec<u8>>)> =
-        sqlx::query_as("SELECT seq, digest FROM fongo_client_appended WHERE library = ?")
+        sqlx::query_as("SELECT seq, digest FROM main.fongo_client_appended WHERE library = ?")
             .bind(&library.0[..])
             .fetch_all(&mut *conn)
             .await?;
@@ -695,7 +695,7 @@ pub(crate) async fn diverges(
     chain: Option<Digest32>,
 ) -> Result<Option<LogFault>, Error> {
     let row = sqlx::query(
-        "SELECT cursor, anchor, chain_seq, chain, anchor_seq FROM fongo_client_state
+        "SELECT cursor, anchor, chain_seq, chain, anchor_seq FROM main.fongo_client_state
          WHERE library = ?",
     )
     .bind(&library.0[..])
@@ -730,7 +730,7 @@ pub(crate) async fn advance(
 ) -> Result<(), Error> {
     let at = as_i64(seq)?;
     let moved = sqlx::query(
-        "UPDATE fongo_client_state SET cursor = ?1, anchor = ?2,
+        "UPDATE main.fongo_client_state SET cursor = ?1, anchor = ?2,
             anchor_seq = ?1,
             chain_seq = CASE WHEN ?3 IS NULL THEN chain_seq ELSE ?1 END,
             chain = CASE WHEN ?3 IS NULL THEN chain ELSE ?3 END
@@ -747,7 +747,7 @@ pub(crate) async fn advance(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE fongo_client_state SET
+        "UPDATE main.fongo_client_state SET
             anchor = CASE WHEN ?1 IS NOT NULL AND (anchor IS NULL OR anchor_seq IS NOT ?3)
                           THEN ?1 ELSE anchor END,
             anchor_seq = CASE WHEN ?1 IS NOT NULL AND (anchor IS NULL OR anchor_seq IS NOT ?3)
@@ -765,7 +765,7 @@ pub(crate) async fn advance(
     // Short of a cursor a build that keeps no digest moved on, the pull's progress is this
     // build's position, kept apart from the cursor, which only ever moves forward.
     sqlx::query(
-        "UPDATE fongo_client_state SET anchor = ?1, anchor_seq = ?3,
+        "UPDATE main.fongo_client_state SET anchor = ?1, anchor_seq = ?3,
             chain = CASE WHEN ?2 IS NOT NULL AND chain_seq < ?3 THEN ?2 ELSE chain END,
             chain_seq = CASE WHEN ?2 IS NOT NULL AND chain_seq < ?3 THEN ?3 ELSE chain_seq END
          WHERE library = ?4 AND cursor > ?3 AND anchor_seq < ?3 AND ?1 IS NOT NULL",
@@ -785,7 +785,7 @@ pub(crate) async fn stored_position(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<(Option<u64>, u64), Error> {
-    let row = sqlx::query("SELECT anchor_seq, cursor FROM fongo_client_state WHERE library = ?")
+    let row = sqlx::query("SELECT anchor_seq, cursor FROM main.fongo_client_state WHERE library = ?")
         .bind(&library.0[..])
         .fetch_one(&mut *conn)
         .await?;
@@ -805,7 +805,7 @@ pub(crate) async fn record_chain(
     anchor: Option<Digest32>,
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE fongo_client_state SET chain_seq = ?1, chain = ?2,
+        "UPDATE main.fongo_client_state SET chain_seq = ?1, chain = ?2,
             anchor = CASE WHEN cursor = ?1 AND ?3 IS NOT NULL
                                AND (anchor IS NULL OR anchor_seq IS NOT ?1)
                           THEN ?3 ELSE anchor END,
@@ -833,7 +833,7 @@ pub(crate) async fn check_turn(
     resets: i64,
 ) -> Result<(), Error> {
     let row = sqlx::query(
-        "SELECT fault_kind, fault_seq, fault_other, resets FROM fongo_client_state
+        "SELECT fault_kind, fault_seq, fault_other, resets FROM main.fongo_client_state
          WHERE library = ?",
     )
     .bind(&library.0[..])
@@ -872,7 +872,7 @@ pub(crate) async fn record_fault_in(
 ) -> Result<Option<LogFault>, Error> {
     let (kind, seq, other) = fault_columns(fault);
     sqlx::query(
-        "UPDATE fongo_client_state SET fault_kind = ?1, fault_seq = ?2, fault_other = ?3
+        "UPDATE main.fongo_client_state SET fault_kind = ?1, fault_seq = ?2, fault_other = ?3
          WHERE library = ?4 AND fault_kind IS NULL AND resets = ?5",
     )
     .bind(kind)
@@ -883,7 +883,7 @@ pub(crate) async fn record_fault_in(
     .execute(&mut *conn)
     .await?;
     let row = sqlx::query(
-        "SELECT fault_kind, fault_seq, fault_other FROM fongo_client_state WHERE library = ?",
+        "SELECT fault_kind, fault_seq, fault_other FROM main.fongo_client_state WHERE library = ?",
     )
     .bind(&library.0[..])
     .fetch_one(&mut *conn)
@@ -903,10 +903,10 @@ pub(crate) async fn reused(
     digest: Digest32,
 ) -> Result<Option<LogFault>, Error> {
     let row = sqlx::query(
-        "SELECT max(cursor, coalesce((SELECT max(seq) FROM fongo_client_appended
+        "SELECT max(cursor, coalesce((SELECT max(seq) FROM main.fongo_client_appended
                                        WHERE library = ?1), 0)),
                 tracked_from
-         FROM fongo_client_state WHERE library = ?1",
+         FROM main.fongo_client_state WHERE library = ?1",
     )
     .bind(&library.0[..])
     .fetch_one(&mut *conn)
@@ -918,10 +918,10 @@ pub(crate) async fn reused(
     }
     let at = as_i64(seq)?;
     let there = sqlx::query(
-        "SELECT 1 FROM fongo_client_appended
+        "SELECT 1 FROM main.fongo_client_appended
           WHERE library = ?1 AND seq = ?2 AND (digest IS NULL OR digest = ?3)
          UNION ALL
-         SELECT 1 FROM fongo_client_passed
+         SELECT 1 FROM main.fongo_client_passed
           WHERE library = ?1 AND seq = ?2 AND (digest IS NULL OR digest = ?3)",
     )
     .bind(&library.0[..])
@@ -945,7 +945,7 @@ pub(crate) async fn record_appended(
     digest: Digest32,
 ) -> Result<(), Error> {
     sqlx::query(
-        "INSERT OR REPLACE INTO fongo_client_appended (library, seq, through, digest)
+        "INSERT OR REPLACE INTO main.fongo_client_appended (library, seq, through, digest)
          VALUES (?, ?, ?, ?)",
     )
     .bind(&library.0[..])
@@ -966,14 +966,14 @@ pub(crate) async fn land_at(
     seq: u64,
 ) -> Result<(), Error> {
     let through: Option<i64> = sqlx::query_scalar(
-        "SELECT max(through) FROM fongo_client_appended WHERE library = ? AND digest = ?",
+        "SELECT max(through) FROM main.fongo_client_appended WHERE library = ? AND digest = ?",
     )
     .bind(&library.0[..])
     .bind(&digest[..])
     .fetch_one(&mut *conn)
     .await?;
     if let Some(through) = through {
-        sqlx::query("DELETE FROM fongo_client_appended WHERE library = ? AND digest = ?")
+        sqlx::query("DELETE FROM main.fongo_client_appended WHERE library = ? AND digest = ?")
             .bind(&library.0[..])
             .bind(&digest[..])
             .execute(&mut *conn)
@@ -991,7 +991,7 @@ pub(crate) async fn read_past(
 ) -> Result<Option<i64>, Error> {
     let read = as_i64(read)?;
     let through: Option<i64> = sqlx::query_scalar(
-        "SELECT max(through) FROM fongo_client_appended WHERE library = ? AND seq <= ?",
+        "SELECT max(through) FROM main.fongo_client_appended WHERE library = ? AND seq <= ?",
     )
     .bind(&library.0[..])
     .bind(read)
@@ -999,10 +999,10 @@ pub(crate) async fn read_past(
     .await?;
     if through.is_some() {
         for sql in [
-            "INSERT OR REPLACE INTO fongo_client_passed (library, seq, digest)
-             SELECT library, seq, digest FROM fongo_client_appended
+            "INSERT OR REPLACE INTO main.fongo_client_passed (library, seq, digest)
+             SELECT library, seq, digest FROM main.fongo_client_appended
               WHERE library = ?1 AND seq <= ?2",
-            "DELETE FROM fongo_client_appended WHERE library = ?1 AND seq <= ?2",
+            "DELETE FROM main.fongo_client_appended WHERE library = ?1 AND seq <= ?2",
         ] {
             sqlx::query(sql)
                 .bind(&library.0[..])
@@ -1011,7 +1011,7 @@ pub(crate) async fn read_past(
                 .await?;
         }
         let oldest_kept: Option<i64> = sqlx::query_scalar(
-            "SELECT seq FROM fongo_client_passed WHERE library = ?
+            "SELECT seq FROM main.fongo_client_passed WHERE library = ?
              ORDER BY seq DESC LIMIT 1 OFFSET ?",
         )
         .bind(&library.0[..])
@@ -1020,14 +1020,14 @@ pub(crate) async fn read_past(
         .await?;
         if let Some(forgotten) = oldest_kept {
             sqlx::query(
-                "UPDATE fongo_client_state SET tracked_from = max(tracked_from, ?2)
+                "UPDATE main.fongo_client_state SET tracked_from = max(tracked_from, ?2)
                  WHERE library = ?1",
             )
             .bind(&library.0[..])
             .bind(forgotten)
             .execute(&mut *conn)
             .await?;
-            sqlx::query("DELETE FROM fongo_client_passed WHERE library = ? AND seq <= ?")
+            sqlx::query("DELETE FROM main.fongo_client_passed WHERE library = ? AND seq <= ?")
                 .bind(&library.0[..])
                 .bind(forgotten)
                 .execute(&mut *conn)
@@ -1043,7 +1043,7 @@ pub(crate) async fn sending(
     library: LibraryId,
 ) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT sending_envelope IS NOT NULL FROM fongo_client_state WHERE library = ?",
+        "SELECT sending_envelope IS NOT NULL FROM main.fongo_client_state WHERE library = ?",
     )
     .bind(&library.0[..])
     .fetch_optional(&mut *conn)
@@ -1058,7 +1058,7 @@ pub(crate) async fn still_sending(
     envelope: &[u8],
 ) -> Result<bool, Error> {
     Ok(
-        sqlx::query("SELECT 1 FROM fongo_client_state WHERE library = ? AND sending_envelope = ?")
+        sqlx::query("SELECT 1 FROM main.fongo_client_state WHERE library = ? AND sending_envelope = ?")
             .bind(&library.0[..])
             .bind(envelope)
             .fetch_optional(&mut *conn)
@@ -1081,7 +1081,7 @@ pub(crate) async fn known(
     envelope: &[u8],
 ) -> Result<Option<Known>, Error> {
     let seqs: Vec<i64> = sqlx::query_scalar(
-        "SELECT seq FROM fongo_client_appended WHERE library = ? AND digest = ? ORDER BY seq",
+        "SELECT seq FROM main.fongo_client_appended WHERE library = ? AND digest = ? ORDER BY seq",
     )
     .bind(&library.0[..])
     .bind(&digest[..])
@@ -1092,7 +1092,7 @@ pub(crate) async fn known(
         return Ok(Some(Known::Appended(seqs)));
     }
     let through: Option<i64> = sqlx::query_scalar(
-        "SELECT sending_through FROM fongo_client_state WHERE library = ? AND sending_envelope = ?",
+        "SELECT sending_through FROM main.fongo_client_state WHERE library = ? AND sending_envelope = ?",
     )
     .bind(&library.0[..])
     .bind(envelope)
@@ -1107,7 +1107,7 @@ pub(crate) async fn stored_chain(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<(u64, Digest32), Error> {
-    let row = sqlx::query("SELECT chain_seq, chain FROM fongo_client_state WHERE library = ?")
+    let row = sqlx::query("SELECT chain_seq, chain FROM main.fongo_client_state WHERE library = ?")
         .bind(&library.0[..])
         .fetch_one(&mut *conn)
         .await?;
@@ -1121,7 +1121,7 @@ pub(crate) async fn record_sending(
     sending: &Sending,
 ) -> Result<(), Error> {
     let recorded = sqlx::query(
-        "UPDATE fongo_client_state
+        "UPDATE main.fongo_client_state
          SET sending_through = ?, sending_envelope = ?, sending_after = ?, sending_claims = ?
          WHERE library = ? AND sending_envelope IS NULL",
     )
@@ -1147,7 +1147,7 @@ pub(crate) async fn record_claims(
     claims: &[BlobId],
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE fongo_client_state SET sending_claims = ?
+        "UPDATE main.fongo_client_state SET sending_claims = ?
          WHERE library = ? AND sending_envelope = ?",
     )
     .bind(ids_bytes(claims))
@@ -1165,7 +1165,7 @@ pub(crate) async fn clear_sending(
     envelope: &[u8],
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE fongo_client_state
+        "UPDATE main.fongo_client_state
          SET sending_through = NULL, sending_envelope = NULL, sending_after = NULL,
              sending_claims = NULL
          WHERE library = ? AND sending_envelope = ?",
@@ -1188,7 +1188,7 @@ pub(crate) async fn record_stop(
 ) -> Result<(), Error> {
     let seq = stopped.map(|(seq, _)| as_i64(seq)).transpose()?;
     sqlx::query(
-        "UPDATE fongo_client_state SET
+        "UPDATE main.fongo_client_state SET
             stopped_seq = CASE WHEN ?1 > min(cursor, coalesce(anchor_seq, cursor)) THEN ?1
                                WHEN stopped_seq <= min(cursor, coalesce(anchor_seq, cursor))
                                THEN NULL ELSE stopped_seq END,
@@ -1212,7 +1212,7 @@ pub(crate) async fn clear_passing(
     read: u64,
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE fongo_client_state SET passing_seq = NULL, passing_digest = NULL
+        "UPDATE main.fongo_client_state SET passing_seq = NULL, passing_digest = NULL
          WHERE library = ? AND passing_seq <= ?",
     )
     .bind(&library.0[..])
@@ -1250,7 +1250,7 @@ pub async fn step_past(
     }
     let mut tx = writing(conn).await?;
     let found = sqlx::query(
-        "UPDATE fongo_client_state SET passing_seq = stopped_seq, passing_digest = stopped_digest
+        "UPDATE main.fongo_client_state SET passing_seq = stopped_seq, passing_digest = stopped_digest
          WHERE library = ? AND stopped_seq = ? AND stopped_digest = ?
            AND min(cursor, coalesce(anchor_seq, cursor)) = ? - 1",
     )
@@ -1295,7 +1295,7 @@ pub(crate) async fn read_fault(
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT fault_kind, fault_seq, fault_other FROM fongo_client_state WHERE library = ?",
+            "SELECT fault_kind, fault_seq, fault_other FROM main.fongo_client_state WHERE library = ?",
         )
         .bind(&library.0[..])
         .fetch_optional(&mut *tx)
@@ -1321,7 +1321,7 @@ pub(crate) async fn read_chain(
         if !matches!(layout(&mut tx).await?, Layout::Current) {
             return Ok((0, chain_start(library)));
         }
-        let row = sqlx::query("SELECT chain_seq, chain FROM fongo_client_state WHERE library = ?")
+        let row = sqlx::query("SELECT chain_seq, chain FROM main.fongo_client_state WHERE library = ?")
             .bind(&library.0[..])
             .fetch_optional(&mut *tx)
             .await?;
@@ -1346,7 +1346,7 @@ pub(crate) async fn resend_all(
     }
     let mut tx = writing(conn).await?;
     let reset = sqlx::query(
-        "UPDATE fongo_client_state SET
+        "UPDATE main.fongo_client_state SET
             cursor = 0, anchor = NULL, anchor_seq = 0, chain_seq = 0, chain = NULL,
             sending_through = NULL, sending_envelope = NULL, sending_after = NULL,
             sending_claims = NULL,
@@ -1368,7 +1368,7 @@ pub(crate) async fn resend_all(
         "fongo_client_passed",
         "fongo_client_retiring",
     ] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE library = ?"))
+        sqlx::query(&format!("DELETE FROM main.{table} WHERE library = ?"))
             .bind(&library.0[..])
             .execute(&mut *tx)
             .await?;
@@ -1398,7 +1398,7 @@ pub(crate) async fn move_library(
     let mut tx = writing(conn).await?;
     let (from, to) = (&from.0[..], &to.0[..]);
     let moved: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT moved_to FROM fongo_client_moved WHERE library = ?")
+        sqlx::query_scalar("SELECT moved_to FROM main.fongo_client_moved WHERE library = ?")
             .bind(from)
             .fetch_optional(&mut *tx)
             .await?;
@@ -1409,7 +1409,7 @@ pub(crate) async fn move_library(
             refused => Err(refused),
         };
     }
-    let kept = sqlx::query("SELECT 1 FROM fongo_client_state WHERE library = ?")
+    let kept = sqlx::query("SELECT 1 FROM main.fongo_client_state WHERE library = ?")
         .bind(from)
         .fetch_optional(&mut *tx)
         .await?
@@ -1418,15 +1418,15 @@ pub(crate) async fn move_library(
         tx.rollback().await?;
         return Ok(0);
     }
-    sqlx::query("UPDATE fongo_client_conflicts SET library = ?1 WHERE library = ?2")
+    sqlx::query("UPDATE main.fongo_client_conflicts SET library = ?1 WHERE library = ?2")
         .bind(to)
         .bind(from)
         .execute(&mut *tx)
         .await?;
     // Blobs are named by the library's key, so each download starts over under `to`.
     sqlx::query(
-        "INSERT INTO fongo_client_downloads (library, hash, size, queued_at, requested)
-         SELECT ?1, hash, size, queued_at, requested FROM fongo_client_downloads WHERE library = ?2
+        "INSERT INTO main.fongo_client_downloads (library, hash, size, queued_at, requested)
+         SELECT ?1, hash, size, queued_at, requested FROM main.fongo_client_downloads WHERE library = ?2
          ON CONFLICT (library, hash, size)
          DO UPDATE SET requested = max(requested, excluded.requested)",
     )
@@ -1444,25 +1444,25 @@ pub(crate) async fn move_library(
         "fongo_client_downloads",
         "fongo_client_named",
     ] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE library = ?"))
+        sqlx::query(&format!("DELETE FROM main.{table} WHERE library = ?"))
             .bind(from)
             .execute(&mut *tx)
             .await?;
     }
     // The state now holds changes from outside `to`'s log, so it is never judged by that log.
-    sqlx::query("DELETE FROM fongo_client_retiring WHERE library = ?")
+    sqlx::query("DELETE FROM main.fongo_client_retiring WHERE library = ?")
         .bind(to)
         .execute(&mut *tx)
         .await?;
     // Moved back to a library it left, the database syncs it again; one it left for `from` it
     // left for `to` now.
-    sqlx::query("DELETE FROM fongo_client_moved WHERE library = ?")
+    sqlx::query("DELETE FROM main.fongo_client_moved WHERE library = ?")
         .bind(to)
         .execute(&mut *tx)
         .await?;
     for sql in [
-        "UPDATE fongo_client_moved SET moved_to = ?1 WHERE moved_to = ?2",
-        "INSERT INTO fongo_client_moved (library, moved_to) VALUES (?2, ?1)",
+        "UPDATE main.fongo_client_moved SET moved_to = ?1 WHERE moved_to = ?2",
+        "INSERT INTO main.fongo_client_moved (library, moved_to) VALUES (?2, ?1)",
     ] {
         sqlx::query(sql)
             .bind(to)
@@ -1470,12 +1470,12 @@ pub(crate) async fn move_library(
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("INSERT OR IGNORE INTO fongo_client_state (library) VALUES (?)")
+    sqlx::query("INSERT OR IGNORE INTO main.fongo_client_state (library) VALUES (?)")
         .bind(to)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "UPDATE fongo_client_state SET
+        "UPDATE main.fongo_client_state SET
             rescan = 1, skipped = coalesce(skipped, 0), resets = resets + 1
          WHERE library = ?",
     )
@@ -1502,9 +1502,9 @@ async fn read_cursor(
         Layout::Three | Layout::Four | Layout::Five | Layout::Six | Layout::Current => {
             "SELECT CASE WHEN anchor_seq < cursor AND chain_seq <= anchor_seq THEN anchor_seq
                          ELSE cursor END
-             FROM fongo_client_state WHERE library = ?"
+             FROM main.fongo_client_state WHERE library = ?"
         }
-        _ => "SELECT cursor FROM fongo_client_state WHERE library = ?",
+        _ => "SELECT cursor FROM main.fongo_client_state WHERE library = ?",
     };
     Ok(sqlx::query_scalar(sql)
         .bind(&library.0[..])
