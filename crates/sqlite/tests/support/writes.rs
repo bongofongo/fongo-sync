@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fongo_sync_sqlite::core::model;
-use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Value};
+use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 use fongo_sync_sqlite::{Key, Kind, Replica};
 use sqlx::SqliteConnection;
 
@@ -27,6 +27,8 @@ use super::{key_columns, quoted, rows, text};
 
 /// Rows by collection and key, each field by name, so rows read under two registries compare.
 type Rows = BTreeMap<(String, String), BTreeMap<String, Value>>;
+/// Changes by collection, field and clock.
+type ByClock<'a> = BTreeMap<(&'a str, &'a str, Hlc), Vec<&'a Change>>;
 
 /// What [`Writes::suspending`] read.
 #[derive(Clone)]
@@ -112,6 +114,32 @@ async fn now(conn: &mut SqliteConnection, replica: &Replica) -> Rows {
         }
     }
     out
+}
+
+/// The local id a minted key names: `gid_of` of it asks for that key.
+fn local_of(key: &str) -> Option<i64> {
+    let local: i64 = key.strip_prefix('[')?.strip_suffix(']')?.parse().ok()?;
+    (format!("[{local}]") == key).then_some(local)
+}
+
+/// `Replica::gid_of` of each of `wanted`, asked in one `Replica::gids_of` for each collection.
+async fn gids_of(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    wanted: BTreeSet<(String, i64)>,
+) -> fongo_sync_sqlite::Result<BTreeMap<(String, i64), Option<Gid>>> {
+    let mut by_collection: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for (collection, local) in wanted {
+        by_collection.entry(collection).or_default().push(local);
+    }
+    let mut out = BTreeMap::new();
+    for (collection, locals) in by_collection {
+        let gids = replica.gids_of(conn, &collection, &locals).await?;
+        for (local, gid) in locals.into_iter().zip(gids) {
+            out.insert((collection.clone(), local), gid);
+        }
+    }
+    Ok(out)
 }
 
 fn same(a: &Value, b: &Value) -> bool {
@@ -285,6 +313,7 @@ impl Writes {
                 )
             })
             .collect();
+        let mut naming = Vec::new();
         for (at, values) in &current {
             let Some(c) = registry.collections().iter().find(|c| c.name == at.0) else {
                 continue;
@@ -305,13 +334,15 @@ impl Writes {
                 };
                 if changed {
                     let cell = (at.0.clone(), at.1.clone(), f.name.clone());
-                    if let (Kind::Ref { collection: t, .. }, Value::Int(local)) = (&f.kind, &value)
-                        && !fresh.contains(&(t.clone(), format!("[{local}]")))
-                        && let Ok(Some(g)) = replica.gid_of(conn, t, *local).await
-                    {
-                        self.named.insert(cell.clone(), g);
-                    } else {
-                        self.named.remove(&cell);
+                    match (&f.kind, &value) {
+                        (Kind::Ref { collection: t, .. }, Value::Int(local))
+                            if !fresh.contains(&(t.clone(), format!("[{local}]"))) =>
+                        {
+                            naming.push((cell.clone(), (t.clone(), *local)));
+                        }
+                        _ => {
+                            self.named.remove(&cell);
+                        }
                     }
                     self.owed.insert(cell, value);
                 }
@@ -349,9 +380,20 @@ impl Writes {
                 self.written.insert((at.0.clone(), at.1.clone(), f));
             }
         }
-        for (collection, key) in current.keys() {
-            self.remember(conn, replica, collection, key).await;
+        let named = gids_of(
+            conn,
+            replica,
+            naming.iter().map(|(_, at)| at.clone()).collect(),
+        )
+        .await;
+        for (cell, at) in naming {
+            match named.as_ref().ok().and_then(|named| named[&at]) {
+                Some(g) => self.named.insert(cell, g),
+                None => self.named.remove(&cell),
+            };
         }
+        self.remember_all(conn, replica, current.keys().cloned().collect())
+            .await;
         let gone: BTreeSet<&(String, String)> = self
             .after
             .keys()
@@ -429,9 +471,7 @@ impl Writes {
         }
         self.after = now(conn, replica).await;
         let keys: Vec<(String, String)> = self.after.keys().cloned().collect();
-        for (collection, key) in keys {
-            self.remember(conn, replica, &collection, &key).await;
-        }
+        self.remember_all(conn, replica, keys).await;
     }
 
     /// After a bounded step of collecting that left rows to collect: a row still to collect
@@ -495,9 +535,8 @@ impl Writes {
         self.owed.retain(|(c, k, f), _| !again(c, k, f));
         self.named.retain(|(c, k, f), _| !again(c, k, f));
         self.after = next;
-        for (collection, key) in current.keys() {
-            self.remember(conn, replica, collection, key).await;
-        }
+        self.remember_all(conn, replica, current.into_keys().collect())
+            .await;
     }
 
     /// After an apply, which reports the rows it wrote and removed with their entities, among
@@ -515,16 +554,45 @@ impl Writes {
         }
     }
 
+    /// [`Writes::remember`] of each of `keys`, the ids of minted keys asked in one batch.
+    async fn remember_all(
+        &mut self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        keys: Vec<(String, String)>,
+    ) {
+        let minted = keys
+            .iter()
+            .filter_map(|(c, k)| Some((c.clone(), local_of(k)?)))
+            .collect();
+        let gids = gids_of(conn, replica, minted).await;
+        for (collection, key) in keys {
+            // Before the first install there is nothing to look up.
+            let mapped = match local_of(&key) {
+                Some(local) => gids
+                    .as_ref()
+                    .map(|gids| gids[&(collection.clone(), local)])
+                    .map_err(|_| ()),
+                None => replica
+                    .gid_for_key(conn, &collection, &key)
+                    .await
+                    .map_err(|_| ()),
+            };
+            self.remember(conn, replica, &collection, &key, mapped)
+                .await;
+        }
+    }
+
+    /// Records the entity the row at `key` stands for, given what the kernel maps `key` to.
     async fn remember(
         &mut self,
         conn: &mut SqliteConnection,
         replica: &Replica,
         collection: &str,
         key: &str,
+        mapped: Result<Option<Gid>, ()>,
     ) {
         let at = (collection.to_string(), key.to_string());
-        // Before the first install there is nothing to look up.
-        let mapped = replica.gid_for_key(conn, collection, key).await;
         if let Ok(Some(gid)) = mapped {
             self.latest.insert(at.clone(), gid);
             self.gids.entry(at.clone()).or_default().insert(gid);
@@ -908,6 +976,8 @@ impl Writes {
                     .push(k.as_str());
             }
         }
+        let mut copies: Option<ByClock<'_>> = None;
+        let mut held_at: BTreeMap<(String, Gid), Option<String>> = BTreeMap::new();
         for change in sent {
             // An adoption, by an install or by a later step adopting what one recorded, takes the
             // adoption clock, which no write of the application's does.
@@ -921,13 +991,15 @@ impl Writes {
                 .flatten()
                 .map(|k| k.to_string())
                 .collect();
-            if let Some(key) = replica
-                .key_for_gid(conn, &change.collection, change.gid)
-                .await
-                .unwrap()
-            {
-                keys.push(key);
+            let at = (change.collection.clone(), change.gid);
+            if !held_at.contains_key(&at) {
+                let key = replica
+                    .key_for_gid(conn, &change.collection, change.gid)
+                    .await
+                    .unwrap();
+                held_at.insert(at.clone(), key);
             }
+            keys.extend(held_at[&at].clone());
             // A row the application made and a kernel step removed before anything named its
             // entity can only be matched by collection and field: an apply removed it, or the
             // collect that minted its entity merged that entity into another's row, which `keys`
@@ -973,6 +1045,32 @@ impl Writes {
             {
                 *left -= 1;
                 wrote = true;
+            }
+            // A write a member held as it died, moved with its clock to a live member of its
+            // group.
+            if !wrote {
+                let copies = copies.get_or_insert_with(|| {
+                    let mut by: BTreeMap<(&str, &str, Hlc), Vec<&Change>> = BTreeMap::new();
+                    for w in seen.iter().chain(sent) {
+                        by.entry((&w.collection, &w.field, w.clock))
+                            .or_default()
+                            .push(w);
+                    }
+                    by
+                });
+                wrote = copies
+                    .get(&(
+                        change.collection.as_str(),
+                        change.field.as_str(),
+                        change.clock,
+                    ))
+                    .into_iter()
+                    .flatten()
+                    .any(|w| {
+                        w.gid != change.gid
+                            && w.value == change.value
+                            && canonical(&w.collection, w.gid) == target
+                    });
             }
             if !wrote {
                 wrong.push(format!(
@@ -1041,6 +1139,21 @@ impl Writes {
         // Every value the application wrote is carried by a change sent to its entity.
         let registry = replica.registry();
         let named = std::mem::take(&mut self.named);
+        let referred = self
+            .owed
+            .iter()
+            .filter_map(|((c, _, field), value)| {
+                let collection = registry.collections().iter().find(|x| x.name == *c)?;
+                let f = collection.fields.iter().find(|f| f.name == *field)?;
+                match (&f.kind, value) {
+                    (Kind::Ref { collection: t, .. }, Value::Int(local)) => {
+                        Some((t.clone(), *local))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let holding = gids_of(conn, replica, referred).await.unwrap();
         for ((c, key, field), value) in std::mem::take(&mut self.owed) {
             let at = (c.clone(), key.clone());
             let cell = (c.clone(), key.clone(), field.clone());
@@ -1088,7 +1201,7 @@ impl Writes {
                         .flatten()
                         .map(|g| canonical(t, *g)),
                 );
-                if let Some(g) = replica.gid_of(conn, t, *local).await.unwrap() {
+                if let Some(g) = holding[&(t.clone(), *local)] {
                     names.insert(canonical(t, g));
                 }
             }
@@ -1104,6 +1217,18 @@ impl Writes {
             // into another's row, was never seen with that entity; `gids` names only the
             // entities of earlier rows at its key. Its write is carried by that entity.
             let unseen = self.made.contains(&at) && !self.after.contains_key(&at);
+            // A stamp is sent as the kernel keeps it: none for a value that is not a stamp, and
+            // one too far ahead brought back to its bound.
+            let stamp = collection
+                .fields
+                .iter()
+                .any(|f| f.stamp.as_deref() == Some(field.as_str()));
+            let kept = |sent: &Value| match (sent, &value) {
+                (Value::Null, Value::Int(ms)) => *ms < 0,
+                (Value::Null, written) => *written != Value::Null,
+                (Value::Int(kept), Value::Int(ms)) => 0 <= *kept && kept < ms,
+                _ => false,
+            };
             let carried = sent.iter().find(|ch| {
                 ch.collection == c
                     && ch.field == field
@@ -1113,7 +1238,9 @@ impl Writes {
                         (Value::Ref(a), Value::Int(_), Some(Kind::Ref { collection: t, .. })) => {
                             names.is_empty() || names.contains(&canonical(t, *a))
                         }
-                        (a, b, _) => a.total_cmp(b) == std::cmp::Ordering::Equal,
+                        (a, b, _) => {
+                            a.total_cmp(b) == std::cmp::Ordering::Equal || stamp && kept(a)
+                        }
                     }
             });
             match carried {

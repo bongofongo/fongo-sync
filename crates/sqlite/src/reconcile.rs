@@ -537,18 +537,23 @@ impl Replica {
     fn free_id(
         &self,
         db: &Db,
+        sequence: &mut Option<bool>,
         c: &crate::registry::Collection,
         column: &str,
     ) -> Result<Option<i64>> {
         let (col, table) = (quoted(column), main_table(&c.table));
         let name = [Value::Text(c.name.clone())];
-        let given = if db
-            .query(
-                "SELECT 1 FROM main.sqlite_master WHERE name = 'sqlite_sequence'",
-                &[],
-            )?
-            .is_empty()
-        {
+        let sequence = match *sequence {
+            Some(there) => there,
+            None => *sequence.insert(
+                !db.query(
+                    "SELECT 1 FROM main.sqlite_master WHERE name = 'sqlite_sequence'",
+                    &[],
+                )?
+                .is_empty(),
+            ),
+        };
+        let given = if !sequence {
             None
         } else {
             let seq = db.query(
@@ -629,7 +634,7 @@ impl Replica {
                         cx.looked_at(&c.name, as_text(&r[0])?);
                     }
                 }
-                let Some(local) = self.free_id(db, c, column)? else {
+                let Some(local) = self.free_id(db, &mut cx.sequence, c, column)? else {
                     return Ok(false);
                 };
                 names.push(quoted(column));
@@ -642,7 +647,7 @@ impl Replica {
                     .iter()
                     .map(|f| values.get(f).cloned().unwrap_or(Value::Null))
                     .collect();
-                match tables::natural_key(db, &key)? {
+                match tables::natural_key(db, c, &key)? {
                     Some(key) => (key, Value::Null),
                     None => return Ok(false),
                 }
@@ -767,12 +772,12 @@ impl Replica {
                 .iter()
                 .map(|f| image.get(f).cloned().unwrap_or(Value::Null))
                 .collect();
-            match tables::natural_key(db, &parts)? {
+            match tables::natural_key(db, c, &parts)? {
                 Some(key) => now = key,
                 None => return Ok(false),
             }
         }
-        let mut params = vec![tables::key_param(c, &key)?];
+        let mut params = tables::key_params(db, c, &key)?;
         let mut sets = Vec::new();
         for (f, v) in &values {
             params.push(v.clone());
@@ -865,7 +870,7 @@ impl Replica {
         );
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
-            match db.exec(&sql, &[tables::key_param(c, &key)?]) {
+            match db.exec(&sql, &tables::key_params(db, c, &key)?) {
                 Ok(_) => {}
                 Err(e) if refused(&e) => return Ok(false),
                 Err(e) => return Err(e),

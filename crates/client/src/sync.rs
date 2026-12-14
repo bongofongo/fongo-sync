@@ -15,6 +15,7 @@ use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Value};
 use fongo_sync_sqlite::{Applied, COLLECT_ROWS, Collected, Conflict, Replica, Touched};
 use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 
+use crate::begin::writing;
 use crate::clock::Ahead;
 use crate::conflicts;
 use crate::credentials::Credentials;
@@ -967,7 +968,10 @@ async fn run<T: Transport, A: Apply>(
     let collect = !pull.applied;
     let committed = if matches!(
         pulled,
-        Err(Error::ConnectionUnsound { .. } | Error::LogFault(_) | Error::ResolvedMeanwhile)
+        Err(Error::ConnectionUnsound { .. }
+            | Error::LogFault(_)
+            | Error::ResolvedMeanwhile
+            | Error::MovedMeanwhile)
     ) {
         Ok(())
     } else {
@@ -991,17 +995,7 @@ async fn run<T: Transport, A: Apply>(
             let settled = steps.apply.caught_up(&mut tx, replica).await?;
             end_watch(&mut tx).await?;
             if let Some(settled) = &settled {
-                files::add_candidates(&mut tx, library, &settled.files.dropped, started).await?;
-                let automatic = &settled.files.automatic;
-                queue::add(
-                    &mut tx,
-                    Queue::Downloads,
-                    library,
-                    automatic,
-                    started,
-                    false,
-                )
-                .await?;
+                files::take(&mut tx, library, &settled.files, started).await?;
                 if steps.keeps_conflicts {
                     conflicts::keep(&mut tx, library, &settled.conflicts).await?;
                 }
@@ -1366,11 +1360,7 @@ impl<A: Apply> Steps<'_, A> {
         result
     }
 
-    /// Takes a turn and begins a transaction whose first statement writes, so it waits for the
-    /// write lock at its start, in the busy handler, and never finds at a later write that another
-    /// connection wrote since it first read, which SQLite answers with an error instead of a wait.
-    /// sqlx's `begin_with("BEGIN IMMEDIATE")` would do the same, but a future dropped inside it
-    /// can leave the transaction open with nothing to end it.
+    /// Takes a turn and begins a transaction that takes the write lock first ([`writing`]).
     ///
     /// Fails, writing nothing, once a fault is stored or one was resolved since this sync began.
     pub(crate) async fn begin<'c>(
@@ -1379,11 +1369,7 @@ impl<A: Apply> Steps<'_, A> {
     ) -> Result<(Transaction<'c, Sqlite>, Instant), Error> {
         self.turn(conn).await?;
         let began = Instant::now();
-        let mut tx = conn.begin().await?;
-        sqlx::query("UPDATE fongo_client_state SET cursor = cursor WHERE library = ?")
-            .bind(&self.library.0[..])
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = writing(conn).await?;
         if let Err(error) = state::check_turn(&mut tx, self.library, self.resets).await {
             return Err(abandon(tx, error).await);
         }
@@ -1414,11 +1400,7 @@ impl<A: Apply> Steps<'_, A> {
                 begin_watch(&mut tx).await?;
                 let collected = self.apply.collect(&mut tx, replica, rows).await?;
                 end_watch(&mut tx).await?;
-                let dropped = &collected.files.dropped;
-                files::add_candidates(&mut tx, self.library, dropped, self.now).await?;
-                let automatic = &collected.files.automatic;
-                let (library, now) = (self.library, self.now);
-                queue::add(&mut tx, Queue::Downloads, library, automatic, now, false).await?;
+                files::take(&mut tx, self.library, &collected.files, self.now).await?;
                 Ok(collected)
             }
             .await;
@@ -1518,7 +1500,7 @@ pub(crate) async fn abandon(mut tx: Transaction<'_, Sqlite>, error: Error) -> Er
 /// Whether SQLite has a transaction open on `conn`: SQLite refuses a change of safety level inside
 /// one. The statement is prepared afresh each time, and any failure counts as inside. Being a
 /// statement, it runs after any rollback a dropped transaction queued.
-async fn in_transaction(conn: &mut SqliteConnection) -> bool {
+pub(crate) async fn in_transaction(conn: &mut SqliteConnection) -> bool {
     sqlx::query("PRAGMA temp.synchronous = OFF")
         .persistent(false)
         .execute(&mut *conn)
@@ -1625,18 +1607,7 @@ impl Pull {
                 files::record_skipped(&mut tx, library, seq).await?;
             }
             if let Some(applied) = &applied {
-                let dropped = &applied.files.dropped;
-                files::add_candidates(&mut tx, library, dropped, steps.now).await?;
-                let automatic = &applied.files.automatic;
-                queue::add(
-                    &mut tx,
-                    Queue::Downloads,
-                    library,
-                    automatic,
-                    steps.now,
-                    false,
-                )
-                .await?;
+                files::take(&mut tx, library, &applied.files, steps.now).await?;
                 if steps.keeps_conflicts {
                     conflicts::keep(&mut tx, library, &applied.conflicts).await?;
                 }

@@ -15,12 +15,20 @@
 //! step the files a replica reports are checked against the protocol's definition computed from
 //! the changes it holds (`support::files`), under its registry and the upgraded one, and what each
 //! apply, collect and purge reports doing to them against what it did.
+//!
+//! The upgrade also dates writes to a setting's value by a stamp the application writes beside it,
+//! a field both registries merge by greatest value: some stamps lie before every clock's reading
+//! and some years after, kept a day past the time their rows are written, and some are NULL or not
+//! integers, so a write can lose at once to one made before it.
 
 mod support;
 
 use std::collections::BTreeSet;
 
-use fongo_sync_sqlite::core::{Change, Gid, Hlc, Value, model};
+use fongo_sync_sqlite::core::model::{FieldKind, Identity};
+use fongo_sync_sqlite::core::{
+    ALIAS, Change, DELETED, Gid, Hlc, Strategy as Merge, Value, model, wins,
+};
 use fongo_sync_sqlite::{
     COLLECT_ROWS, Collection, Error, LocalDefault, Made, Registry, Replica, Resume,
 };
@@ -70,7 +78,7 @@ const SCHEMA: &[&str] = &[
         tag TEXT NOT NULL,
         note TEXT,
         PRIMARY KEY (book_id, tag))",
-    "CREATE TABLE settings (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE settings (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL, at INTEGER)",
     "CREATE TABLE covers (
         book_id INTEGER NOT NULL UNIQUE REFERENCES books(id) ON DELETE CASCADE,
         path TEXT)",
@@ -82,8 +90,9 @@ const SCHEMA: &[&str] = &[
         title TEXT)",
 ];
 
-/// The registry before and after an upgrade that adds a field, widens a set with another, and
-/// adds a field naming files and a collection whose field names files.
+/// The registry before and after an upgrade that adds a field, widens a set with another, adds a
+/// field naming files and a collection whose field names files, and dates a setting's value by
+/// the stamp beside it.
 fn registry(upgraded: bool) -> Registry {
     let mut books = Collection::minted("books", "books", "id")
         .owner("shelf_id", "shelves")
@@ -102,8 +111,12 @@ fn registry(upgraded: bool) -> Registry {
     let mut notes = Collection::minted("notes", "notes", "id")
         .owner("book_id", "books")
         .field_reporting_conflicts("body");
+    let mut settings = Collection::natural("settings", "settings", &["key"]).field("key");
     let mut later = Vec::new();
     if upgraded {
+        settings = settings
+            .field_stamped("value", "at")
+            .field_with("at", Merge::Max);
         books = books
             .field("extra")
             .field("rating")
@@ -116,6 +129,7 @@ fn registry(upgraded: bool) -> Registry {
         );
     } else {
         books = books.together(&["status", "finished"]);
+        settings = settings.field("value").field_with("at", Merge::Max);
     }
     let mut collections = vec![
         Collection::minted("shelves", "shelves", "id")
@@ -134,9 +148,7 @@ fn registry(upgraded: bool) -> Registry {
             .owner("book_id", "books")
             .field("tag")
             .field("note"),
-        Collection::natural("settings", "settings", &["key"])
-            .field("key")
-            .field("value"),
+        settings,
         Collection::minted("series", "series", "id")
             .field("code")
             .field("name")
@@ -147,6 +159,20 @@ fn registry(upgraded: bool) -> Registry {
     ];
     collections.extend(later);
     Registry::new(collections).unwrap()
+}
+
+/// The stamp a setting's value `v` is written with at key `k`: before every clock's reading, years
+/// after them, or NULL or not an integer, each value of a key with a stamp of its own, so one
+/// replica never writes two values of a key at one clock.
+fn stamp_sql(k: u8, v: u8) -> &'static str {
+    match (k, v) {
+        (0, 0) => "NULL",
+        (_, 0) => "'soon'",
+        (0, 1) => "1700000000001",
+        (_, 1) => "1700000000001.5",
+        (0, _) => "1800000000000",
+        _ => "1800000000001",
+    }
 }
 
 /// A file reference as an SQL literal: the `n`th file, or NULL for 3.
@@ -211,6 +237,15 @@ struct Peer {
     files: support::files::Reported,
     /// The changes its purges sent, which must never show.
     purged: Vec<Change>,
+    /// The clocks of the bundles sent whose writers [`Peer::living`] has judged.
+    judged: BTreeSet<Hlc>,
+    /// What the replica held before the apply under way: the collect that begins it chose its
+    /// writers from that, before the changes it merges.
+    held_before: Option<Vec<Change>>,
+    /// Whether [`Peer::judge`] looks at each step.
+    judging: bool,
+    /// What the replica held at the last look of [`Peer::judge`], merged.
+    judged_at: Option<model::Merge>,
 }
 
 impl Peer {
@@ -265,6 +300,10 @@ impl Peer {
             node: Gid([0; 16]),
             files: Default::default(),
             purged: Vec::new(),
+            judged: BTreeSet::new(),
+            held_before: None,
+            judging: false,
+            judged_at: None,
         };
         peer.install().await.unwrap();
         let node = peer.replica.inspect(&mut peer.conn).await.unwrap().node;
@@ -296,6 +335,10 @@ impl Peer {
             node: self.node,
             files: self.files.clone(),
             purged: self.purged.clone(),
+            judged: self.judged.clone(),
+            held_before: None,
+            judging: self.judging,
+            judged_at: None,
         }
     }
 
@@ -330,7 +373,7 @@ impl Peer {
                 .await;
         }
         while more {
-            self.between().await;
+            self.between().await?;
             self.before_step().await;
             let collected = self
                 .replica
@@ -361,6 +404,7 @@ impl Peer {
     /// Checks a replica that collected part of what was written against the model of what it
     /// holds.
     async fn collected(&mut self) -> Result<(), String> {
+        self.judge().await?;
         let seen = self.holding().await;
         support::midway(&mut self.conn, &self.replica, &seen).await?;
         self.files = self.files_now().await?;
@@ -429,11 +473,11 @@ impl Peer {
     }
 
     /// Between two steps of collecting, now and then, a write of the application's.
-    async fn between(&mut self) {
+    async fn between(&mut self) -> Result<(), String> {
         self.steps += 1;
         let pick = mix(self.seed, self.steps);
         if !pick.is_multiple_of(3) {
-            return;
+            return Ok(());
         }
         let n = (pick >> 8) % 7;
         let row = |table: &str| {
@@ -472,12 +516,175 @@ impl Peer {
                 row("notes")
             ),
         };
+        self.living().await?;
         self.run(&sql).await;
+        Ok(())
+    }
+
+    /// Every write in a bundle sent since the last look reached a member its group shows, as
+    /// the replica holds things once every step of the collect that made it is in, unless none
+    /// is: it went to that member, or went with its field, value and clock to members of the
+    /// group of which that member is one, as an edit goes to every live member. A write to an
+    /// owner field goes to every member, and one to an entity the bundle makes to it. What the
+    /// application writes between two steps is collected as by a later collect, so the writes
+    /// collected before it are judged before it.
+    async fn living(&mut self) -> Result<(), String> {
+        let before = self.held_before.take();
+        let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
+        let fresh: Vec<&Change> = outbox
+            .changes
+            .iter()
+            .filter(|ch| !self.judged.contains(&ch.clock))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let schema = self.replica.registry().model_schema();
+        let mut held = match before {
+            Some(held) => held,
+            None => self.holding().await,
+        };
+        held.extend(fresh.iter().map(|ch| (*ch).clone()));
+        let merge = model::merge(&schema, &held);
+        let owner = |ch: &Change| {
+            schema.collection(&ch.collection).is_some_and(|c| {
+                c.fields
+                    .iter()
+                    .any(|f| f.name == ch.field && matches!(f.kind, FieldKind::Owner(_)))
+            })
+        };
+        for ch in fresh
+            .iter()
+            .filter(|ch| ch.field != DELETED && ch.field != ALIAS)
+        {
+            let made = fresh.iter().any(|m| {
+                m.gid == ch.gid
+                    && m.clock == ch.clock
+                    && m.field == DELETED
+                    && m.value == Value::Int(0)
+            });
+            let Some(e) = merge.entities.get(&ch.gid) else {
+                continue;
+            };
+            let shown = merge
+                .entities
+                .values()
+                .any(|m| m.collection == e.collection && m.canonical == e.canonical && m.live);
+            let reached = fresh.iter().any(|w| {
+                w.collection == ch.collection
+                    && w.field == ch.field
+                    && w.clock == ch.clock
+                    && w.value == ch.value
+                    && merge
+                        .entities
+                        .get(&w.gid)
+                        .is_some_and(|m| m.live && m.canonical == e.canonical)
+            });
+            if !e.live && shown && !made && !reached && !owner(ch) {
+                return Err(format!(
+                    "{} {:?}.{} = {:?} at {:?} went to a member that is not live, where its \
+                     group has one that is",
+                    ch.collection, ch.gid, ch.field, ch.value, ch.clock
+                ));
+            }
+        }
+        self.judged.extend(fresh.iter().map(|ch| ch.clock));
+        Ok(())
+    }
+
+    /// Since the last look, as the model merges what the replica held then and holds now, each
+    /// group live now shows, to each field, a write that is or passes:
+    ///
+    /// - the write its members' group showed then, where a member that held it was live then and
+    ///   has died since with its owner, not deleted itself;
+    /// - the write that its members dead now, not deleted, that were in no live group then would
+    ///   show, from what they hold now.
+    ///
+    /// A `together` set is judged by the latest write to it. Owner fields and natural keys are not
+    /// judged.
+    async fn judge(&mut self) -> Result<(), String> {
+        if !self.judging {
+            return Ok(());
+        }
+        let schema = self.replica.registry().model_schema();
+        let now = model::merge(&schema, &self.holding().await);
+        let Some(was) = self.judged_at.replace(now.clone()) else {
+            return Ok(());
+        };
+        let live = |m: &model::Merge| {
+            let mut groups: std::collections::BTreeMap<(String, Gid), Vec<Gid>> =
+                std::collections::BTreeMap::new();
+            for (g, e) in m.entities.iter().filter(|(_, e)| e.live) {
+                groups
+                    .entry((e.collection.clone(), e.canonical))
+                    .or_default()
+                    .push(*g);
+            }
+            groups
+        };
+        let (live_was, live_now) = (live(&was), live(&now));
+        let gone = |e: &model::Entity| {
+            !e.live && !matches!(e.registers.get(DELETED), Some((Value::Int(1), _)))
+        };
+        for ((collection, _), before) in &live_was {
+            let Some(c) = schema.collection(collection) else {
+                continue;
+            };
+            let mut dying: std::collections::BTreeMap<Gid, Vec<Gid>> =
+                std::collections::BTreeMap::new();
+            for d in before {
+                if let Some(n) = now.entities.get(d).filter(|n| gone(n)) {
+                    dying.entry(n.canonical).or_default().push(*d);
+                }
+            }
+            for (canonical, dead) in dying {
+                let Some(after) = live_now.get(&(collection.clone(), canonical)) else {
+                    continue;
+                };
+                shows(
+                    c,
+                    (&was, before),
+                    &dead,
+                    (&now, after),
+                    "died with its member",
+                )?;
+            }
+        }
+        for ((collection, canonical), after) in &live_now {
+            let Some(c) = schema.collection(collection) else {
+                continue;
+            };
+            let lending: Vec<Gid> = now
+                .entities
+                .iter()
+                .filter(|(g, e)| {
+                    &e.collection == collection
+                        && e.canonical == *canonical
+                        && gone(e)
+                        && was.entities.get(*g).is_none_or(|w| {
+                            !live_was.contains_key(&(w.collection.clone(), w.canonical))
+                        })
+                })
+                .map(|(g, _)| *g)
+                .collect();
+            if !lending.is_empty() {
+                shows(
+                    c,
+                    (&now, &lending),
+                    &lending,
+                    (&now, after),
+                    "is held by members that were in no live group, where their group shows",
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Checks the replica against the model, and records what it answers of who made each live
     /// group and wrote each field, with the changes and registry it answers from.
     async fn midway(&mut self) -> Result<(), String> {
+        self.judge().await?;
+        self.living().await?;
         let (seen, answers) =
             support::midway_answering(&mut self.conn, &self.replica, &self.taken).await?;
         let mut held: BTreeSet<String> = seen.iter().map(|c| format!("{c:?}")).collect();
@@ -490,6 +697,7 @@ impl Peer {
     async fn upgrade(&mut self) -> Result<(), String> {
         if !self.upgraded {
             self.upgraded = true;
+            self.judged_at = None;
             self.held_at_upgrade = Some(self.holding().await);
             self.replica = Replica::new(registry(true));
             self.install().await?;
@@ -537,6 +745,8 @@ impl Peer {
     }
 
     async fn apply(&mut self, batch: &[Change]) -> Result<(), String> {
+        self.living().await?;
+        self.held_before = Some(self.holding().await);
         let before = self.files_now().await?;
         let waiting = self
             .replica
@@ -568,6 +778,198 @@ impl Peer {
 
     /// Declares two rows of a minted collection one record. A refusal must leave everything as
     /// it was, what the application wrote since the last collect still to be collected.
+    /// Writes to a record that several entities make one and, before or after (`first`), leaves
+    /// dead the entity the write goes to as the replica holds things, its smallest live one,
+    /// where another stays live: `kind` 0 retitles a book and deletes the shelf that entity is
+    /// on, 1 writes a tag's note and deletes the shelf of the book that entity is on, and 2
+    /// writes a note and moves the book that entity is on to a shelf of its own, then deletes
+    /// that shelf. The record is the `n`th row, or the first after it, that offers this; where
+    /// none does, two rows that would are first declared one record, made here on two shelves
+    /// of their own where the replica holds no such two and `apart` asks for them.
+    async fn written_as_it_dies(
+        &mut self,
+        n: usize,
+        kind: u8,
+        v: u8,
+        first: bool,
+        apart: bool,
+    ) -> Result<(), String> {
+        if self.write_as_it_dies(n, kind, v, first).await? {
+            return Ok(());
+        }
+        let (collection, pairs) = match kind {
+            0 | 1 => (
+                "books",
+                "SELECT a.id, b.id FROM books a JOIN books b ON a.id < b.id AND a.shelf_id != b.shelf_id
+                  ORDER BY 1, 2",
+            ),
+            _ => (
+                "notes",
+                "SELECT a.id, b.id FROM notes a JOIN notes b ON a.id < b.id AND a.book_id != b.book_id
+                  ORDER BY 1, 2",
+            ),
+        };
+        let mut found: Vec<(i64, i64)> = sqlx::query_as(pairs)
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        if found.is_empty() && apart {
+            for side in ["a", "b"] {
+                self.run(&format!(
+                    "INSERT OR IGNORE INTO shelves (name) VALUES ('apart{side}')"
+                ))
+                .await;
+                self.run(&format!(
+                    "INSERT INTO books (shelf_id, title, seen)
+                     SELECT id, 'apart{v}', 0 FROM shelves WHERE name = 'apart{side}'"
+                ))
+                .await;
+                if kind == 2 {
+                    self.run(&format!(
+                        "INSERT INTO notes (book_id, body) SELECT max(id), 'apart{v}' FROM books"
+                    ))
+                    .await;
+                }
+            }
+            found = sqlx::query_as(pairs)
+                .fetch_all(&mut self.conn)
+                .await
+                .unwrap();
+        }
+        let pairs = found;
+        let Some(&(a, b)) = pairs.get(n % pairs.len().max(1)) else {
+            return Ok(());
+        };
+        if kind == 1 {
+            self.run(&format!(
+                "INSERT OR IGNORE INTO tags (book_id, tag) VALUES ({a}, 'tag{v}'), ({b}, 'tag{v}')"
+            ))
+            .await;
+        }
+        self.declare_rows(collection, a, b, true).await?;
+        self.write_as_it_dies(n, kind, v, first).await.map(drop)
+    }
+
+    /// [`Peer::written_as_it_dies`] on a record that offers it, if any; whether one did.
+    async fn write_as_it_dies(
+        &mut self,
+        n: usize,
+        kind: u8,
+        v: u8,
+        first: bool,
+    ) -> Result<bool, String> {
+        let (collection, owner, rows) = match kind {
+            0 => (
+                "books",
+                "shelf_id",
+                "SELECT json_array(id), id FROM books ORDER BY id",
+            ),
+            1 => (
+                "tags",
+                "book_id",
+                "SELECT json_array(book_id, tag), rowid FROM tags ORDER BY rowid",
+            ),
+            _ => (
+                "notes",
+                "book_id",
+                "SELECT json_array(id), id FROM notes ORDER BY id",
+            ),
+        };
+        let rows: Vec<(String, i64)> = sqlx::query_as(rows)
+            .fetch_all(&mut self.conn)
+            .await
+            .unwrap();
+        let schema = self.replica.registry().model_schema();
+        let merge = model::merge(&schema, &self.holding().await);
+        let names = |gid: Gid, field: &str| match merge.entities.get(&gid)?.registers.get(field) {
+            Some((Value::Ref(to), _)) => Some(*to),
+            _ => None,
+        };
+        for i in 0..rows.len() {
+            let (key, row) = &rows[(n + i) % rows.len()];
+            let Some(gid) = self
+                .replica
+                .gid_for_key(&mut self.conn, collection, key)
+                .await
+                .unwrap()
+            else {
+                continue;
+            };
+            let Some(canonical) = merge.entities.get(&gid).map(|e| e.canonical) else {
+                continue;
+            };
+            let live: Vec<Gid> = merge
+                .entities
+                .iter()
+                .filter(|(_, e)| e.collection == collection && e.canonical == canonical && e.live)
+                .map(|(g, _)| *g)
+                .collect();
+            let Some(on) = live
+                .first()
+                .and_then(|w| names(*w, owner))
+                .filter(|_| live.len() > 1)
+            else {
+                continue;
+            };
+            let (dies, holder) = match kind {
+                0 => (Some(on), "shelves"),
+                1 => (names(on, "shelf_id"), "shelves"),
+                _ => (Some(on), "books"),
+            };
+            let Some(dies) = dies else {
+                continue;
+            };
+            let Some(local) = self
+                .replica
+                .key_for_gid(&mut self.conn, holder, dies)
+                .await
+                .unwrap()
+                .and_then(|k| k.trim_matches(['[', ']']).parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let shown = match kind {
+                0 => format!("SELECT shelf_id FROM books WHERE id = {row}"),
+                1 => format!(
+                    "SELECT b.shelf_id FROM tags t JOIN books b ON b.id = t.book_id
+                      WHERE t.rowid = {row}"
+                ),
+                _ => format!("SELECT book_id FROM notes WHERE id = {row}"),
+            };
+            if self.one(&shown).await == Some(local) {
+                continue;
+            }
+            let write = match kind {
+                0 => format!("UPDATE books SET title = 'dying{v}' WHERE id = {row}"),
+                1 => format!("UPDATE tags SET note = 'dying{v}' WHERE rowid = {row}"),
+                _ => format!("UPDATE notes SET body = 'dying{v}' WHERE id = {row}"),
+            };
+            let mut writes = match kind {
+                0 | 1 => vec![format!("DELETE FROM shelves WHERE id = {local}")],
+                _ => {
+                    self.run(&format!(
+                        "INSERT OR IGNORE INTO shelves (name) VALUES ('aside{local}')"
+                    ))
+                    .await;
+                    vec![
+                        format!(
+                            "UPDATE books SET shelf_id =
+                               (SELECT id FROM shelves WHERE name = 'aside{local}')
+                              WHERE id = {local}"
+                        ),
+                        format!("DELETE FROM shelves WHERE name = 'aside{local}'"),
+                    ]
+                }
+            };
+            writes.insert(if first { 0 } else { 1 }, write);
+            for sql in &writes {
+                self.run(sql).await;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn declare(&mut self, which: usize, n: usize, m: usize) -> Result<(), String> {
         let collection = ["shelves", "authors", "books", "notes", "series"][which % 5];
         let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM {collection} ORDER BY 1"))
@@ -581,13 +983,25 @@ impl Peer {
         let others: Vec<i64> = ids.into_iter().filter(|id| *id != keep).collect();
         let fold = others[m % others.len()];
         // Every other draw clears the folded row's identity first, so that more of them merge.
+        self.declare_rows(collection, keep, fold, m % 2 == 1).await
+    }
+
+    /// Declares rows `keep` and `fold` of `collection` one record, first clearing the identity of
+    /// `fold` if `clear`, and checks that a refusal changes nothing.
+    async fn declare_rows(
+        &mut self,
+        collection: &str,
+        keep: i64,
+        fold: i64,
+        clear: bool,
+    ) -> Result<(), String> {
         let identity = match collection {
             "shelves" => Some("name"),
             "books" => Some("isbn"),
             "series" => Some("code"),
             _ => None,
         };
-        if let Some(column) = identity.filter(|_| m % 2 == 1) {
+        if let Some(column) = identity.filter(|_| clear) {
             self.run(&format!(
                 "UPDATE {collection} SET {column} = NULL WHERE id = {fold}"
             ))
@@ -698,7 +1112,7 @@ impl Peer {
                     break;
                 }
                 if !quiet {
-                    self.between().await;
+                    self.between().await?;
                 }
                 self.before_step().await;
             },
@@ -959,6 +1373,8 @@ enum Op {
     MoveNoteDeleteShelf(usize, usize),
     MoveNoteDeleteBook(usize, usize),
     MoveMarkDeleteBook(usize, usize),
+    /// See [`Peer::written_as_it_dies`].
+    WrittenAsItDies(usize, u8, u8, bool, bool),
     AddAuthor(u8),
     DeleteAuthor(usize),
     SetFavourite(usize, usize),
@@ -1028,6 +1444,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveNoteDeleteShelf(a, b)),
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveNoteDeleteBook(a, b)),
         1 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::MoveMarkDeleteBook(a, b)),
+        4 => (n.clone(), 0u8..3, v.clone(), any::<bool>(), 0u8..4)
+            .prop_map(|(a, b, c, d, e)| Op::WrittenAsItDies(a, b, c, d, e == 0)),
         2 => v.clone().prop_map(Op::AddAuthor),
         1 => n.clone().prop_map(Op::DeleteAuthor),
         2 => (n.clone(), n.clone()).prop_map(|(a, b)| Op::SetFavourite(a, b)),
@@ -1059,6 +1477,101 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => Just(Op::Push),
         6 => (any::<u64>(), any::<bool>(), any::<bool>()).prop_map(|(a, b, c)| Op::Deliver(a, b, c)),
         4 => (0usize..5, any::<bool>()).prop_map(|(a, b)| Op::Log(a, b)),
+    ]
+}
+
+/// Whether the members `after` show, in `now`, to each field of `c` but owner fields, natural
+/// keys and `together` sets, a write that is or passes the one the members `before` show in `was`,
+/// where one of `held` holds it there; and for each `together` set, one at least as late.
+fn shows(
+    c: &model::Collection,
+    (was, before): (&model::Merge, &[Gid]),
+    held: &[Gid],
+    (now, after): (&model::Merge, &[Gid]),
+    what: &str,
+) -> Result<(), String> {
+    let collection = &c.name;
+    let entry = |m: &model::Merge, g: &Gid, f: &str| {
+        m.entities.get(g).and_then(|e| e.registers.get(f)).cloned()
+    };
+    for f in &c.fields {
+        let key = matches!(&c.identity, Identity::Natural(k) if k.contains(&f.name));
+        if matches!(f.kind, FieldKind::Owner(_))
+            || key
+            || c.together.iter().any(|set| set.contains(&f.name))
+        {
+            continue;
+        }
+        let best = |m: &model::Merge, members: &[Gid]| {
+            let mut best: Option<(Value, Hlc)> = None;
+            for g in members {
+                if let Some((v, k)) = entry(m, g, &f.name)
+                    && wins(f.strategy, best.as_ref().map(|(v, k)| (v, k)), &v, &k)
+                {
+                    best = Some((v, k));
+                }
+            }
+            best
+        };
+        let Some((v, k)) = best(was, before) else {
+            continue;
+        };
+        let holds = held
+            .iter()
+            .any(|d| entry(was, d, &f.name).is_some_and(|(w, at)| at == k && w == v));
+        let shown = best(now, after);
+        if holds && wins(f.strategy, shown.as_ref().map(|(v, k)| (v, k)), &v, &k) {
+            return Err(format!(
+                "{collection} {held:?}.{} = {v:?} at {k:?} {what}, where its group shows {shown:?}",
+                f.name
+            ));
+        }
+    }
+    for set in &c.together {
+        let latest = |m: &model::Merge, members: &[Gid]| {
+            members
+                .iter()
+                .flat_map(|g| set.iter().filter_map(|f| entry(m, g, f)))
+                .map(|(_, k)| k)
+                .max()
+        };
+        let Some(at) = latest(was, before) else {
+            continue;
+        };
+        let holds = held
+            .iter()
+            .any(|d| latest(was, std::slice::from_ref(d)) == Some(at));
+        if holds && latest(now, after).is_none_or(|k| k < at) {
+            return Err(format!(
+                "{collection} {held:?}: the write to {set:?} at {at:?} {what}, where its group \
+                 shows {:?}",
+                latest(now, after)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Writes made as their member dies, often, among the writes that make shelves, books, notes and
+/// tags and the exchanges that make members one.
+fn arb_op_dying() -> impl Strategy<Value = Op> {
+    let n = 0usize..6;
+    let v = 0u8..3;
+    prop_oneof![
+        3 => v.clone().prop_map(Op::AddShelf),
+        8 => (n.clone(), v.clone(), 0u8..4).prop_map(|(a, b, c)| Op::AddBook(a, b, c)),
+        3 => (n.clone(), 0u8..4).prop_map(|(a, b)| Op::SetIsbn(a, b)),
+        2 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::SetTitle(a, b)),
+        3 => (n.clone(), v.clone()).prop_map(|(a, b)| Op::AddNote(a, b)),
+        2 => (n.clone(), 0u8..2).prop_map(|(a, b)| Op::AddTag(a, b)),
+        1 => n.clone().prop_map(Op::DeleteShelf),
+        1 => n.clone().prop_map(Op::DeleteBook),
+        12 => (n.clone(), 0u8..3, v.clone(), any::<bool>())
+            .prop_map(|(a, b, c, d)| Op::WrittenAsItDies(a, b, c, d, true)),
+        1 => Just(Op::Upgrade),
+        4 => Just(Op::Sync),
+        4 => Just(Op::Push),
+        4 => (any::<u64>(), any::<bool>(), any::<bool>()).prop_map(|(a, b, c)| Op::Deliver(a, b, c)),
     ]
 }
 
@@ -1134,6 +1647,9 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
         }
         Op::Push => return peer.push(hub).await,
         Op::Declare(which, n, m) => return peer.declare(which, n, m).await,
+        Op::WrittenAsItDies(n, kind, v, first, apart) => {
+            return peer.written_as_it_dies(n, kind, v, first, apart).await;
+        }
         Op::Deliver(seed, reverse, twice) => {
             return peer
                 .deliver(hub, |i| !mix(seed, i).is_multiple_of(3), reverse, twice)
@@ -1328,8 +1844,9 @@ async fn perform(peer: &mut Peer, op: Op, hub: &mut Vec<Change>) -> Result<(), S
             None => return Ok(()),
         },
         Op::SetSetting(k, v) => format!(
-            "INSERT INTO settings VALUES ('key{k}', 'value{v}')
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value"
+            "INSERT INTO settings VALUES ('key{k}', 'value{v}', {})
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value, at = excluded.at",
+            stamp_sql(k, v)
         ),
         Op::DeleteSetting(k) => format!("DELETE FROM settings WHERE key = 'key{k}'"),
         Op::AddCover(n) => match peer.pick("books", n).await {
@@ -1581,12 +2098,12 @@ fn found_at_install(n: u64) -> &'static [&'static str] {
     match n {
         0 | 1 => &[
             "INSERT INTO shelves (id, name) VALUES (1, 'shelf0')",
-            "INSERT INTO settings VALUES ('key0', 'value0')",
+            "INSERT INTO settings VALUES ('key0', 'value0', 1800000000000)",
             "INSERT INTO books (id, shelf_id, title, isbn, seen) VALUES (1, 1, 'title0', 'i0', 1)",
         ],
         2 => &[
             "INSERT INTO shelves (id, name) VALUES (1, 'shelf0')",
-            "INSERT INTO settings VALUES ('key0', 'value1')",
+            "INSERT INTO settings VALUES ('key0', 'value1', NULL)",
         ],
         3 => &[
             "INSERT INTO shelves (id, name) VALUES (1, 'shelf1')",
@@ -1631,6 +2148,41 @@ fn run_back(
     script: &[(usize, Op)],
     step: Option<Option<usize>>,
 ) -> Result<(), String> {
+    run_judging(schema, found, seed, every, back, script, step, false)
+}
+
+/// The dying property's run: [`run_back`] with every replica collecting a row at a time, and
+/// judged by [`Peer::judge`].
+fn run_dying(
+    found: bool,
+    seed: u64,
+    every: u64,
+    back: u64,
+    script: &[(usize, Op)],
+) -> Result<(), String> {
+    run_judging(
+        SCHEMA,
+        found,
+        seed,
+        every,
+        back,
+        script,
+        Some(Some(1)),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_judging(
+    schema: &[&str],
+    found: bool,
+    seed: u64,
+    every: u64,
+    back: u64,
+    script: &[(usize, Op)],
+    step: Option<Option<usize>>,
+    judging: bool,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -1640,7 +2192,9 @@ fn run_back(
         let mut peers = Vec::new();
         for n in 0..5 {
             let rows = if found { found_at_install(n) } else { &[] };
-            peers.push(Peer::new(&world, n, schema, rows, seed, step).await);
+            let mut peer = Peer::new(&world, n, schema, rows, seed, step).await;
+            peer.judging = judging;
+            peers.push(peer);
         }
         let mut backups: Vec<Option<Peer>> = (0..5).map(|_| None).collect();
         let mut databases = 5;
@@ -1685,7 +2239,12 @@ fn run_back(
             .map_err(|e| format!("while exchanging everything: {e}"))?;
         check(&mut peers, copied).await
     });
-    outcome.map_err(|e| format!("{e}\n\n{}", reproduction(found, seed, every, back, script)))
+    outcome.map_err(|e| {
+        format!(
+            "{e}\n\n{}",
+            reproduction(found, seed, every, back, script, step, judging)
+        )
+    })
 }
 
 /// The registry of a version older than [`registry`]`(false)`: without the series and their
@@ -2252,13 +2811,24 @@ async fn copy(
 }
 
 /// A failing case as a test to paste below.
-fn reproduction(found: bool, seed: u64, every: u64, back: u64, script: &[(usize, Op)]) -> String {
-    let run = match (found, every, back) {
-        (false, 0, 0) => format!("run({seed}, &script)"),
-        (true, 0, 0) => format!("run_found({seed}, &script)"),
-        (found, every, 0) => format!("run_on(SCHEMA, {found}, {seed}, {every}, &script, None)"),
-        (found, every, back) => {
-            format!("run_back(SCHEMA, {found}, {seed}, {every}, {back}, &script, None)")
+fn reproduction(
+    found: bool,
+    seed: u64,
+    every: u64,
+    back: u64,
+    script: &[(usize, Op)],
+    step: Option<Option<usize>>,
+    judging: bool,
+) -> String {
+    let run = match (found, every, back, step) {
+        _ if judging => format!("run_dying({found}, {seed}, {every}, {back}, &script)"),
+        (false, 0, 0, None) => format!("run({seed}, &script)"),
+        (true, 0, 0, None) => format!("run_found({seed}, &script)"),
+        (found, every, 0, step) => {
+            format!("run_on(SCHEMA, {found}, {seed}, {every}, &script, {step:?})")
+        }
+        (found, every, back, step) => {
+            format!("run_back(SCHEMA, {found}, {seed}, {every}, {back}, &script, {step:?})")
         }
     };
     let steps: Vec<String> = script
@@ -2288,6 +2858,15 @@ fn resend_cases() -> u32 {
     }
 }
 
+/// Cases of the property collecting a row at a time: a quarter of [`cases`] by default;
+/// `PROPTEST_CASES` sets both.
+fn dying_cases() -> u32 {
+    match std::env::var("PROPTEST_CASES") {
+        Ok(_) => cases(),
+        Err(_) => cases() / 4,
+    }
+}
+
 /// Half as many cases for databases that share a node, unless `PROPTEST_CASES` asks for more.
 fn sharing_cases() -> u32 {
     match std::env::var("PROPTEST_CASES") {
@@ -2310,6 +2889,7 @@ proptest! {
         cases: cases(),
         rng_seed: rng_seed(),
         failure_persistence: None,
+        max_shrink_time: support::shrink_time(),
         ..ProptestConfig::default()
     })]
     #[test]
@@ -2329,9 +2909,36 @@ proptest! {
 
 proptest! {
     #![proptest_config(ProptestConfig {
+        cases: dying_cases(),
+        rng_seed: rng_seed(),
+        failure_persistence: None,
+        max_shrink_time: support::shrink_time(),
+        ..ProptestConfig::default()
+    })]
+    /// The same, with every replica collecting a row at a time, the writes of two of them drawn
+    /// from [`arb_op_dying`], so that a step that sends a write to a member a row past it leaves
+    /// dead is met, and every step judged by [`Peer::judge`].
+    #[test]
+    fn replicas_collecting_a_row_at_a_time_agree_as_members_die(
+        seed in any::<u64>(),
+        found in any::<bool>(),
+        every in prop_oneof![Just(0u64), Just(1), Just(3), Just(8), Just(40)],
+        back in prop_oneof![Just(0u64), Just(1), Just(2), Just(40)],
+        script in proptest::collection::vec((0usize..2, arb_op_dying()), 0..120)
+    ) {
+        let outcome = run_dying(found, seed, every, back, &script);
+        if let Err(error) = outcome {
+            prop_assert!(false, "{}", error);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
         cases: sharing_cases(),
         rng_seed: rng_seed(),
         failure_persistence: None,
+        max_shrink_time: support::shrink_time(),
         ..ProptestConfig::default()
     })]
     /// The same, with databases copied over others, backed up and restored, so that two
@@ -2355,6 +2962,7 @@ proptest! {
         cases: resend_cases(),
         rng_seed: rng_seed(),
         failure_persistence: None,
+        max_shrink_time: support::shrink_time(),
         ..ProptestConfig::default()
     })]
     /// A replica that holds an entity with two aliases and whatever a script leaves it resends
@@ -3907,4 +4515,591 @@ fn a_series_made_at_an_id_merged_away_at_a_resume_and_taken_by_a_delivery_is_sen
             check(&mut peers, false).await
         })
         .unwrap();
+}
+
+/// A replica's own write to a book's isbn, moved by another replica onto a book of its group
+/// as the book holding it died with its shelf, reaches it before the alias that made the two one
+/// and after a later write from elsewhere replaced its write on the book it went to: no apply
+/// takes it for a second database writing as this one.
+#[test]
+fn a_write_moved_back_to_the_replica_that_made_it_is_no_sign_of_a_copy() {
+    use Op::*;
+    let script = vec![
+        (1, AddBook(1, 1, 1)),
+        (2, SetAuthor(3, 5)),
+        (4, DeleteAuthor(4)),
+        (2, Declare(1, 0, 0)),
+        (3, AddSeries(1, 0)),
+        (4, SetAuthor(3, 0)),
+        (1, AddAttachment(1, 1)),
+        (3, WrittenAsItDies(3, 0, 2, false, false)),
+        (3, SetRating(4, 0)),
+        (4, AddBook(5, 1, 0)),
+        (1, SetNote(1, 1)),
+        (4, SetSeriesCode(4, 1)),
+        (2, AddNote(0, 0)),
+        (1, Declare(1, 1, 2)),
+        (3, SetNote(4, 0)),
+        (2, AddNote(1, 0)),
+        (2, AddVolume(3, 2)),
+        (3, AddBook(3, 0, 2)),
+        (4, SetAttachment(4, 3)),
+        (2, SetAuthor(3, 3)),
+        (3, AddShelf(2)),
+        (2, SetFavourite(5, 0)),
+        (1, DeleteBook(5)),
+        (1, SetStatus(1, 1)),
+        (3, RenameShelf(2, 2)),
+        (0, Sync),
+        (2, Sync),
+        (2, DeleteMark(4)),
+        (2, Log(4, true)),
+        (2, AddTag(3, 0)),
+        (0, RenameShelf(3, 1)),
+        (1, WrittenAsItDies(3, 1, 0, false, true)),
+        (4, Purge),
+        (2, AddMark(3, 1)),
+        (0, SetTitle(5, 2)),
+        (3, SetIsbn(4, 1)),
+        (0, AddAttachment(4, 1)),
+        (4, Sync),
+        (4, Suspended(3, 0)),
+        (3, SetCover(3, 1)),
+        (0, SetStatus(2, 0)),
+        (0, AddNote(4, 1)),
+        (0, SetScan(2, 1)),
+        (2, AddShelf(1)),
+        (4, Deliver(18843381193482654, true, true)),
+        (3, Sync),
+        (3, DeleteMark(4)),
+        (2, AddNote(4, 1)),
+        (2, DeleteAttachment(2)),
+        (3, MoveNoteDeleteShelf(1, 4)),
+        (0, AddMark(1, 1)),
+        (1, SetScan(1, 2)),
+        (3, SetIsbn(3, 0)),
+        (2, AddBook(4, 1, 2)),
+        (2, SetNote(3, 1)),
+        (1, AddNote(4, 0)),
+        (3, Log(1, false)),
+        (1, AddNote(0, 0)),
+        (0, AddNote(4, 2)),
+        (1, AddMark(0, 2)),
+        (0, DeleteMark(0)),
+        (0, AddBook(0, 1, 3)),
+        (4, SetTitle(1, 1)),
+        (4, SetTitle(0, 1)),
+        (2, SetStatus(2, 3)),
+        (2, AddNote(2, 2)),
+        (3, Deliver(10604912334325523048, false, false)),
+        (1, AddSeries(0, 0)),
+        (2, AddBook(5, 1, 2)),
+        (0, DeleteMark(3)),
+        (1, Push),
+        (3, SetIsbn(5, 0)),
+        (0, SetScan(2, 0)),
+        (2, DeleteMark(1)),
+        (0, Deliver(5546305243996063585, true, false)),
+        (4, DeleteAttachment(3)),
+        (0, AddVolume(2, 2)),
+        (2, SetExtra(1, 1)),
+        (2, SetIsbn(5, 0)),
+        (1, SetAttachment(1, 0)),
+        (2, SetExtra(5, 1)),
+        (2, Sync),
+        (3, Sync),
+        (1, AddTag(4, 1)),
+        (0, DeleteSetting(0)),
+        (2, SetStatus(1, 3)),
+        (3, SetAttachment(0, 0)),
+        (0, Upgrade),
+        (1, DeleteNote(2)),
+        (1, AddAuthor(0)),
+        (0, SetNote(3, 2)),
+        (3, SetFavourite(4, 0)),
+        (2, WrittenAsItDies(4, 2, 1, false, true)),
+        (0, SetAuthor(2, 0)),
+        (1, AddAttachment(3, 1)),
+        (4, AddBook(0, 1, 0)),
+        (3, MoveMarkDeleteBook(5, 5)),
+        (1, AddBook(0, 1, 0)),
+        (0, Upgrade),
+        (0, Log(1, false)),
+        (2, Deliver(5975899927110989688, false, false)),
+        (4, SetFavourite(1, 5)),
+        (2, AddAuthor(2)),
+        (3, WrittenAsItDies(1, 2, 0, false, false)),
+        (4, MoveNoteDeleteBook(1, 1)),
+        (2, AddCover(5)),
+        (2, AddCover(4)),
+        (4, SetTitle(2, 2)),
+        (0, Deliver(2312216494107569233, false, true)),
+        (3, SetNote(0, 2)),
+        (4, SetSetting(0, 2)),
+        (1, SetSetting(1, 2)),
+        (0, AddSeries(0, 0)),
+        (4, SetAttachment(1, 2)),
+        (3, SetTitle(0, 2)),
+        (0, DeleteBook(5)),
+        (0, AddCover(1)),
+        (3, SetCover(2, 3)),
+        (4, AddMark(1, 0)),
+        (3, SetRating(3, 1)),
+        (3, AddTag(5, 0)),
+        (1, DeleteNote(4)),
+        (0, Log(1, false)),
+        (0, SetScan(3, 1)),
+        (3, SetExtra(1, 1)),
+        (4, AddNote(4, 1)),
+        (1, AddNote(0, 0)),
+        (3, AddBook(5, 0, 3)),
+        (1, DeleteNote(5)),
+        (3, AddBook(5, 2, 3)),
+        (1, SetCover(4, 0)),
+        (0, SetSetting(0, 1)),
+        (0, AddVolume(3, 2)),
+        (3, Push),
+        (4, SetAuthor(3, 5)),
+        (3, Log(3, false)),
+        (3, Deliver(5962948737915455912, false, false)),
+        (1, SetStatus(2, 2)),
+        (4, SetAuthor(4, 3)),
+        (4, SetIsbn(3, 2)),
+        (3, AddShelf(2)),
+        (0, SetExtra(4, 2)),
+        (2, AddTag(2, 1)),
+        (4, AddAttachment(3, 0)),
+        (4, AddAuthor(1)),
+        (2, AddSeries(1, 0)),
+        (4, AddVolume(0, 1)),
+        (2, Log(0, true)),
+        (3, Deliver(10710636764463240296, false, true)),
+        (1, MoveBookDeleteShelf(2, 3)),
+        (4, SetScan(5, 1)),
+        (4, SetExtra(1, 0)),
+        (3, AddShelf(0)),
+        (2, WrittenAsItDies(4, 1, 1, false, true)),
+        (4, AddBook(5, 1, 1)),
+        (2, SetIsbn(2, 2)),
+        (0, SetTitle(4, 1)),
+        (4, AddBook(2, 1, 1)),
+        (1, AddNote(0, 1)),
+        (4, AddNote(0, 2)),
+        (3, AddSeries(0, 1)),
+        (2, SetCover(5, 3)),
+        (3, DeleteBook(3)),
+        (0, WrittenAsItDies(1, 2, 0, false, true)),
+        (1, AddMark(0, 1)),
+        (2, RenameShelf(3, 2)),
+        (2, AddAttachment(4, 2)),
+        (0, Sync),
+        (0, Pinned(3, 1)),
+        (1, DeleteBook(2)),
+        (0, Deliver(12105745679118666685, true, true)),
+        (0, SetAttachment(4, 1)),
+        (4, DeleteAttachment(4)),
+        (2, WrittenAsItDies(4, 1, 2, false, true)),
+        (1, Push),
+        (3, SetRating(5, 1)),
+        (2, AddTag(3, 1)),
+        (2, AddAttachment(3, 0)),
+        (3, AddTag(5, 0)),
+        (2, AddBook(4, 2, 2)),
+        (3, Purge),
+        (2, WrittenAsItDies(2, 2, 0, true, false)),
+        (1, AddNote(3, 0)),
+        (2, WrittenAsItDies(3, 2, 1, false, false)),
+        (0, AddNote(4, 1)),
+        (4, Deliver(5173059940034540080, true, false)),
+        (2, AddAuthor(1)),
+        (0, AddAttachment(0, 2)),
+        (2, SetStatus(1, 1)),
+        (0, SetExtra(3, 0)),
+        (2, Pinned(3, 0)),
+        (1, Sync),
+        (0, SetScan(5, 1)),
+        (2, SetTagNote(1, 0)),
+        (3, Declare(2, 0, 3)),
+        (3, SetAttachment(4, 1)),
+        (3, Log(4, true)),
+        (3, AddBook(3, 0, 3)),
+        (3, AddTag(1, 0)),
+        (0, Log(0, false)),
+        (3, AddMark(4, 2)),
+        (0, Purge),
+        (3, SetCover(3, 0)),
+        (1, AddBook(5, 1, 1)),
+        (3, SetIsbn(5, 3)),
+        (0, SetIsbn(5, 2)),
+        (1, MoveNoteDeleteBook(3, 5)),
+        (1, SetIsbn(2, 3)),
+        (2, SetSetting(1, 1)),
+        (1, RenameShelf(1, 2)),
+        (2, AddMark(1, 2)),
+        (2, SetIsbn(0, 0)),
+        (3, SetNote(0, 1)),
+        (1, SetTagNote(3, 2)),
+        (1, AddSeries(1, 2)),
+        (4, Suspended(0, 1)),
+        (1, AddBook(1, 0, 2)),
+        (0, SetTitle(3, 1)),
+        (0, AddMark(4, 2)),
+        (3, WrittenAsItDies(5, 2, 0, false, false)),
+        (4, Push),
+        (1, AddBook(0, 2, 0)),
+        (1, SetRating(2, 1)),
+        (1, Push),
+        (0, DeleteBook(3)),
+        (1, SetIsbn(1, 3)),
+        (2, SetCover(5, 0)),
+        (3, AddNote(0, 2)),
+        (0, Sync),
+        (2, AddBook(2, 1, 2)),
+        (3, WrittenAsItDies(5, 0, 0, false, false)),
+        (2, DeleteTag(1)),
+        (0, SetAuthor(2, 5)),
+        (2, AddSeries(0, 2)),
+        (2, DeleteSetting(1)),
+        (1, AddAttachment(2, 2)),
+        (2, AddBook(4, 0, 2)),
+        (2, AddBook(0, 2, 3)),
+        (1, WrittenAsItDies(0, 0, 2, true, false)),
+        (1, AddCover(2)),
+        (1, Deliver(7249238083594074038, true, false)),
+        (1, AddSeries(1, 0)),
+        (3, Declare(2, 4, 2)),
+        (0, SetScan(3, 1)),
+        (4, SetCover(3, 1)),
+        (3, DeleteSetting(0)),
+        (1, Sync),
+        (0, Sync),
+        (1, Purge),
+        (1, SetNote(1, 2)),
+        (2, SetStatus(3, 0)),
+        (3, Deliver(7595546905432963086, false, true)),
+        (0, Sync),
+        (2, SetStatus(4, 3)),
+        (3, DeleteShelf(3)),
+        (2, Sync),
+        (1, SetCover(5, 2)),
+        (4, DeleteSetting(0)),
+        (2, SetIsbn(1, 3)),
+        (3, WrittenAsItDies(2, 0, 1, true, false)),
+        (2, Log(2, false)),
+        (0, SetExtra(0, 0)),
+        (0, Purge),
+        (1, Log(1, true)),
+        (2, Sync),
+        (2, SetSetting(0, 0)),
+        (1, Declare(2, 3, 0)),
+        (1, DeleteAuthor(0)),
+        (4, SetSetting(0, 1)),
+        (1, DeleteAttachment(0)),
+        (3, DeleteBook(2)),
+        (0, AddShelf(1)),
+        (3, Deliver(15196027890325993287, false, true)),
+        (4, WrittenAsItDies(2, 1, 0, false, false)),
+        (4, Deliver(7098629843579259756, true, true)),
+    ];
+    run_back(SCHEMA, true, 12060076120229335664, 8, 0, &script, None).unwrap();
+}
+
+/// Found by the main property (seed 1264241086). A setting stamped years ahead, collected in steps
+/// a moment after a copy of the database collected it whole, is kept by both a day past the time
+/// its row was written, not a day past each collect.
+#[test]
+fn a_far_stamp_collected_in_steps_is_kept_as_when_collected_whole_at_seed_1264241086() {
+    use Op::*;
+    let script = vec![
+        (4, SetFavourite(0, 4)),
+        (3, Push),
+        (0, DeleteMark(3)),
+        (4, MoveNoteDeleteBook(4, 5)),
+        (3, DeleteTag(1)),
+        (4, AddSeries(1, 1)),
+        (2, Deliver(9592817255252215083, false, false)),
+        (2, SetExtra(2, 1)),
+        (3, AddSeries(1, 1)),
+        (3, AddTag(0, 0)),
+        (1, SetSetting(1, 1)),
+        (3, SetRating(5, 0)),
+        (1, AddBook(1, 1, 2)),
+        (0, Sync),
+        (2, Push),
+        (2, Push),
+        (0, WrittenAsItDies(4, 2, 1, false, false)),
+        (3, WrittenAsItDies(0, 0, 2, false, false)),
+        (4, SetTitle(1, 2)),
+        (2, SetIsbn(0, 1)),
+        (1, AddCover(0)),
+        (1, AddBook(4, 2, 0)),
+        (4, AddMark(4, 1)),
+        (3, AddAttachment(0, 1)),
+        (3, SetStatus(4, 3)),
+        (0, DeleteBook(4)),
+        (1, AddTag(2, 0)),
+        (4, SetTitle(3, 1)),
+        (0, SetExtra(2, 0)),
+        (0, SetIsbn(1, 3)),
+        (4, DeleteBook(2)),
+        (4, Upgrade),
+        (0, AddTag(4, 0)),
+        (0, RenameShelf(3, 0)),
+        (2, SetAuthor(5, 0)),
+        (4, SetStatus(5, 3)),
+        (4, SetNote(0, 0)),
+        (3, SetExtra(0, 2)),
+        (2, SetIsbn(3, 0)),
+        (1, AddCover(5)),
+        (0, AddVolume(4, 1)),
+        (1, DeleteTag(3)),
+        (1, AddNote(0, 0)),
+        (1, DeleteSetting(0)),
+        (2, MoveBookDeleteShelf(1, 3)),
+        (2, SetAttachment(0, 1)),
+        (2, AddAuthor(0)),
+        (0, AddBook(0, 2, 1)),
+        (0, WrittenAsItDies(4, 2, 0, true, false)),
+        (3, AddAttachment(1, 3)),
+        (1, Push),
+        (4, AddTag(4, 0)),
+        (1, AddShelf(2)),
+        (3, AddSeries(1, 2)),
+        (0, AddMark(5, 1)),
+        (2, SetSeriesCode(3, 0)),
+        (3, SetAttachment(2, 2)),
+        (3, SetStatus(2, 2)),
+        (1, SetSeriesCode(2, 0)),
+        (2, Upgrade),
+        (2, SetStatus(3, 3)),
+        (2, AddAuthor(0)),
+        (0, Log(3, true)),
+        (3, AddMark(2, 2)),
+        (2, SetCover(1, 2)),
+        (1, DeleteAttachment(3)),
+        (4, AddBook(1, 2, 3)),
+        (1, AddTag(3, 0)),
+        (0, Upgrade),
+        (2, Sync),
+        (0, SetCover(1, 1)),
+        (4, Purge),
+        (4, SetStatus(0, 0)),
+        (0, AddAuthor(2)),
+        (1, AddTag(5, 1)),
+        (2, Deliver(6931448339189810347, false, false)),
+        (2, WrittenAsItDies(4, 2, 0, true, false)),
+        (0, MoveMarkDeleteBook(1, 0)),
+        (4, AddMark(3, 2)),
+        (4, AddShelf(2)),
+        (3, Push),
+        (1, SetFavourite(3, 5)),
+        (2, AddBook(5, 1, 2)),
+        (1, AddTag(5, 1)),
+        (3, AddNote(2, 1)),
+        (3, DeleteBook(4)),
+        (4, Deliver(15934812127150643965, false, false)),
+        (2, Declare(2, 4, 0)),
+        (2, SetStatus(3, 1)),
+        (2, SetScan(1, 2)),
+        (3, Declare(4, 5, 1)),
+        (2, DeleteTag(0)),
+        (4, SetAttachment(4, 2)),
+        (2, Declare(4, 0, 0)),
+        (3, Pinned(2, 2)),
+        (2, SetAttachment(0, 3)),
+        (4, AddNote(0, 0)),
+        (0, SetStatus(1, 2)),
+        (1, SetExtra(3, 2)),
+        (3, Pinned(5, 1)),
+        (4, Purge),
+        (2, AddVolume(4, 0)),
+        (0, AddMark(0, 0)),
+        (1, SetNote(5, 2)),
+        (2, SetStatus(4, 3)),
+        (4, SetIsbn(2, 2)),
+        (3, SetSeriesCode(4, 0)),
+        (2, AddBook(3, 1, 0)),
+        (3, SetSeriesCode(1, 1)),
+        (2, Sync),
+        (0, AddNote(1, 0)),
+        (3, SetCover(5, 3)),
+        (4, AddBook(5, 2, 2)),
+        (4, AddBook(3, 2, 3)),
+        (3, AddSeries(0, 0)),
+        (2, MoveMarkDeleteBook(3, 4)),
+        (0, SetRating(5, 2)),
+        (4, SetAttachment(0, 3)),
+        (4, SetAuthor(4, 1)),
+        (1, AddAttachment(3, 3)),
+        (4, AddBook(4, 2, 3)),
+        (4, AddBook(3, 2, 3)),
+        (2, SetAttachment(1, 3)),
+        (0, SetNote(3, 1)),
+        (2, AddSeries(1, 1)),
+        (2, Declare(2, 5, 1)),
+        (0, AddTag(1, 1)),
+        (1, SetAuthor(5, 5)),
+        (3, AddVolume(1, 0)),
+        (4, SetCover(2, 1)),
+        (4, SetStatus(2, 1)),
+        (0, Deliver(14551976310194882521, true, true)),
+        (0, SetFavourite(4, 4)),
+        (3, Sync),
+        (4, SetRating(1, 2)),
+        (0, SetRating(3, 2)),
+        (3, AddMark(0, 1)),
+        (1, SetCover(3, 3)),
+        (3, SetIsbn(4, 2)),
+        (1, AddBook(2, 1, 1)),
+        (3, SetIsbn(1, 3)),
+        (2, MoveMarkDeleteBook(0, 4)),
+        (1, Deliver(12619263185413984153, false, true)),
+        (3, DeleteMark(5)),
+        (0, DeleteAttachment(4)),
+        (3, AddTag(2, 0)),
+        (2, SetAuthor(0, 0)),
+        (3, SetNote(3, 2)),
+        (2, AddCover(2)),
+        (4, SetExtra(0, 1)),
+        (4, SetTagNote(5, 2)),
+        (0, Log(1, true)),
+        (1, Deliver(13546209998041569350, true, false)),
+        (3, AddTag(1, 1)),
+        (4, Log(4, true)),
+        (4, Declare(4, 2, 3)),
+        (4, SetNote(5, 0)),
+        (3, Log(1, true)),
+        (2, DeleteMark(2)),
+        (1, AddAttachment(0, 3)),
+        (0, Log(4, false)),
+        (2, MoveMarkDeleteBook(2, 5)),
+        (3, Sync),
+        (0, SetIsbn(2, 3)),
+        (4, Deliver(16979848534394468076, false, true)),
+        (3, Deliver(3204605190555400965, false, true)),
+        (2, Sync),
+        (1, AddBook(2, 0, 0)),
+        (3, Sync),
+        (4, RenameShelf(4, 2)),
+        (3, SetIsbn(5, 1)),
+        (1, SetTitle(0, 0)),
+        (1, Sync),
+        (0, DeleteShelf(4)),
+        (1, SetNote(1, 2)),
+        (3, Log(0, false)),
+        (4, Deliver(14137521092576142476, true, true)),
+        (2, Declare(1, 2, 5)),
+        (0, SetStatus(5, 0)),
+        (1, DeleteSetting(1)),
+        (2, Sync),
+        (0, Sync),
+        (4, Sync),
+        (3, SetCover(5, 0)),
+        (3, AddMark(3, 1)),
+        (3, SetCover(1, 0)),
+        (2, AddBook(0, 0, 2)),
+        (4, Sync),
+        (4, SetExtra(0, 0)),
+        (1, SetCover(4, 3)),
+        (1, SetRating(2, 2)),
+        (1, MoveNoteDeleteBook(4, 1)),
+        (3, AddMark(2, 1)),
+        (1, AddSeries(1, 0)),
+        (2, SetSeriesCode(0, 0)),
+        (1, AddSeries(0, 2)),
+        (0, SetExtra(4, 0)),
+        (2, Push),
+        (1, AddTag(3, 1)),
+        (1, AddTag(5, 1)),
+        (0, SetTagNote(1, 2)),
+        (4, AddShelf(0)),
+        (4, AddMark(0, 1)),
+        (0, AddMark(1, 1)),
+        (2, SetStatus(5, 0)),
+        (3, AddMark(5, 1)),
+        (4, SetTitle(2, 1)),
+        (4, AddBook(2, 1, 2)),
+        (2, AddCover(4)),
+        (2, SetTitle(0, 2)),
+        (2, AddCover(3)),
+        (4, SetStatus(3, 2)),
+        (1, SetRating(5, 1)),
+        (4, Sync),
+        (1, SetSetting(1, 2)),
+        (2, SetSeriesCode(4, 1)),
+        (0, Deliver(8219410410922240517, true, true)),
+        (3, SetStatus(1, 3)),
+        (2, AddBook(2, 1, 1)),
+        (4, Log(0, false)),
+        (3, SetAttachment(2, 0)),
+        (3, AddShelf(1)),
+        (4, WrittenAsItDies(5, 0, 0, true, false)),
+        (1, SetCover(3, 1)),
+        (2, SetRating(5, 2)),
+        (0, MoveMarkDeleteBook(3, 0)),
+        (3, SetStatus(3, 1)),
+        (2, AddMark(3, 0)),
+        (4, Log(3, false)),
+        (4, Sync),
+        (1, AddVolume(5, 0)),
+        (0, AddAttachment(5, 3)),
+        (0, AddMark(0, 1)),
+        (4, AddBook(3, 2, 0)),
+        (4, AddNote(3, 2)),
+        (1, AddNote(5, 2)),
+        (0, Sync),
+        (0, AddShelf(0)),
+        (2, Deliver(14504531442910901645, false, false)),
+        (1, SetExtra(2, 1)),
+        (3, Log(3, false)),
+        (3, SetTitle(4, 0)),
+        (0, SetAttachment(3, 3)),
+        (0, SetSetting(0, 2)),
+        (2, SetCover(2, 0)),
+        (4, SetFavourite(3, 3)),
+        (0, DeleteShelf(5)),
+        (0, SetTagNote(4, 2)),
+        (0, AddCover(1)),
+        (0, SetTagNote(3, 2)),
+        (0, RenameShelf(3, 2)),
+        (0, AddMark(4, 2)),
+        (1, SetIsbn(5, 0)),
+        (0, Sync),
+        (3, SetSeriesCode(0, 0)),
+        (3, AddNote(2, 2)),
+        (2, AddVolume(3, 0)),
+        (3, AddMark(4, 1)),
+        (0, SetStatus(1, 3)),
+        (2, Deliver(6476902116622437780, true, false)),
+        (3, Sync),
+        (4, AddVolume(3, 1)),
+        (0, AddTag(4, 1)),
+        (3, SetCover(5, 2)),
+        (4, Sync),
+        (0, Log(4, false)),
+        (1, Log(4, true)),
+        (4, AddMark(0, 0)),
+        (3, AddBook(4, 1, 3)),
+        (3, AddBook(0, 2, 0)),
+        (2, AddAuthor(2)),
+        (0, Upgrade),
+        (3, Deliver(10562547708646324853, false, true)),
+        (0, Sync),
+        (0, Sync),
+        (1, AddNote(0, 1)),
+        (4, AddTag(4, 0)),
+        (3, AddMark(4, 2)),
+        (2, SetRating(2, 2)),
+        (1, MoveNoteDeleteShelf(5, 1)),
+        (2, SetStatus(2, 3)),
+        (0, SetTitle(1, 0)),
+        (3, Declare(3, 1, 2)),
+        (3, RenameShelf(5, 1)),
+        (2, Deliver(2215753971295667949, true, false)),
+        (0, SetCover(1, 0)),
+        (3, AddMark(2, 2)),
+        (2, SetAttachment(5, 2)),
+        (4, AddBook(2, 1, 0)),
+    ];
+    run_on(SCHEMA, true, 4483363922252924428, 3, &script, None).unwrap();
 }

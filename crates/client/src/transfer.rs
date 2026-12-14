@@ -8,7 +8,7 @@
 //! claimed, settled or skipped; the one record of theirs that bears on deleting a file is a
 //! candidate to retire, which the settle phase judges again from one read of the state.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fongo_sync_protocol::api::{
     BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities, CompleteBlob, CompleteBlobs, ErrorCode,
@@ -19,8 +19,9 @@ use fongo_sync_protocol::{
 };
 use fongo_sync_sqlite::{Fetch, Replica};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, SqliteConnection};
+use sqlx::SqliteConnection;
 
+use crate::begin::writing;
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::files::{self, id_limit};
@@ -34,9 +35,12 @@ use crate::transport::{Method, Transport};
 pub(crate) const DAY: u64 = 86_400;
 /// Bytes read from the store at a time.
 pub(crate) const READ_LEN: usize = 1 << 16;
+/// Lists of contents the state refers to that one upload run looks at, each as long as the server
+/// takes in one query.
+const NAMED_LISTS: usize = 4;
 /// Rows a run reads from its queue at a time, at least, once files the store cannot serve now
 /// took the place of others: however few are left to take, such files are passed over in
-/// batches, and an upload asks the server about them in lists as long as it takes.
+/// batches.
 pub(crate) const READ_ON: usize = 100;
 
 /// What one [`upload`] or [`crate::download`] run did.
@@ -137,14 +141,12 @@ pub(crate) fn store_error(error: crate::store::StoreError) -> Error {
     Error::Store(error)
 }
 
-/// Runs `f` in a transaction of its own, which takes the write lock as it begins.
+/// Runs `f` in a transaction of its own, which takes the write lock first ([`writing`]).
 pub(crate) async fn write<F, R>(conn: &mut SqliteConnection, f: F) -> Result<R, Error>
 where
     F: AsyncFnOnce(&mut SqliteConnection) -> Result<R, Error>,
 {
-    // A transaction that reads and then writes fails at once where another connection wrote
-    // since its read began; one that takes the lock first waits for it in the busy handler.
-    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = writing(conn).await?;
     let out = f(&mut tx).await?;
     tx.commit().await?;
     Ok(out)
@@ -270,13 +272,16 @@ fn fetch_digest(replica: &Replica) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
-/// Walks the state's references into the queues while the tables say to: after an upgrade from
-/// a layout that kept no queues, and whenever the registry's fetch modes differ from those of the
-/// last walk. A file the store holds is queued for upload; one it lacks, for download where it
-/// is fetched automatically; one the store fails on, to both where it is fetched automatically,
-/// and to upload otherwise, so that the walk goes on. A walk cut short begins again. The listing is not a snapshot, so a
-/// file referred to throughout can be missed in a narrow race; it is then moved only once an
-/// operation reports it or a claim finds it missing.
+/// Walks the state's references into the contents the state refers to and the download queue
+/// while the tables say to: after an upgrade from a layout that kept no queues, and whenever the
+/// registry's fetch modes differ from those of the last walk. A file fetched automatically that
+/// the store lacks, or fails on, is queued for download. Uploads are left to the look at the
+/// contents the state refers to, which asks the server about a content before this device sends
+/// it, so that a walk sends nothing the look did not ask about, however much the store holds.
+/// After an upgrade from a layout that kept queues and not those contents, the references are
+/// walked into the contents alone, without opening a file. A walk cut short begins again. The
+/// listing is not a snapshot, so a file referred to throughout can be missed in a narrow race; it
+/// is then moved only once an operation reports it or a claim finds it missing.
 pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
@@ -292,7 +297,7 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         .bind(&library.0[..])
         .execute(&mut *tx)
         .await?;
-        let rescan: bool =
+        let rescan: i64 =
             sqlx::query_scalar("SELECT rescan FROM fongo_client_state WHERE library = ?")
                 .bind(&library.0[..])
                 .fetch_one(&mut *tx)
@@ -300,9 +305,10 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         Ok(rescan)
     })
     .await?;
-    if !walk {
+    if walk == 0 {
         return Ok(());
     }
+    let queues = walk == 1;
     let mut from = None;
     loop {
         let page = run
@@ -311,27 +317,22 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             .await?;
         let files: Vec<FileRef> = page.files.iter().map(|r| r.file).collect();
         let hashes: Vec<ContentHash> = files.iter().map(|f| f.hash).collect();
-        let modes = run.replica.fetch_of(conn, &hashes).await?;
-        let (mut up, mut down) = (Vec::new(), Vec::new());
+        let modes = if queues {
+            run.replica.fetch_of(conn, &hashes).await?
+        } else {
+            Vec::new()
+        };
+        let mut down = Vec::new();
         for (file, mode) in files.iter().zip(modes) {
-            let automatic = mode == Some(Fetch::Automatic);
-            match store.open(file).await {
-                Ok(Some(_)) => up.push(*file),
-                Ok(None) if automatic => down.push(*file),
-                Ok(None) => {}
-                // Whether it is held is not known: each queue's run asks again, and sets the file
-                // aside while the store fails on it.
-                Err(_) => {
-                    up.push(*file);
-                    if automatic {
-                        down.push(*file);
-                    }
-                }
+            // One the store fails on may be lacking: the download's run asks again, and sets the
+            // file aside while the store fails on it.
+            if mode == Some(Fetch::Automatic) && !matches!(store.open(file).await, Ok(Some(_))) {
+                down.push(*file);
             }
         }
         let now = run.now();
         write(conn, async |tx: &mut SqliteConnection| {
-            queue::add(tx, Queue::Uploads, library, &up, now, false).await?;
+            files::add_named(tx, library, &files, false, now).await?;
             queue::add(tx, Queue::Downloads, library, &down, now, false).await
         })
         .await?;
@@ -364,6 +365,29 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// A completed file that nothing refers to is kept as a candidate to retire, so that a file that
 /// never entered any state is deleted too.
 ///
+/// Before it takes the queue, it makes sure the server holds each content the state refers to
+/// that the store holds, whoever named it, so that a file another device named and could not
+/// upload, such as one it named without its bytes or one of a device removed before it uploaded,
+/// is not lost while this device holds it. It asks the server about each content the state refers
+/// to in the next run after it is named anew and again a day after it last asked, in lists of at
+/// most [`Capabilities::max_query_ids`], whatever the store holds and whatever is queued, and
+/// queues those the server lacks that the store holds; a file queued already keeps its wait and
+/// its refusal, and one the server holds is done. An upload queued only so is forgotten once the
+/// store no longer holds its file or the state no longer refers to it, as it was not this device
+/// that named it.
+///
+/// Those lists are all it asks the server about which contents it holds, so that what it asks never
+/// depends on what the store holds or what waits in the queue. A file due whose content the look
+/// asked about goes by that answer. One only the look queued whose content is due to be asked about
+/// again waits for the run whose look asks about it, as the lists take contents in the order they
+/// came due. Any other is tried without asking, as the look drops the upload of each content it
+/// finds the server holds, its store lookup and its size checked first, so that a file it does not
+/// hold, or holds and cannot send, sends nothing. The server learns that this device holds a file
+/// only when it starts to send it, which it does for a file the server lacked when the look last
+/// asked about it, and, without asking, for one the server may hold complete already: one the look
+/// asked about less than a day before, one this device queued as it sealed it or as a claim found
+/// it missing, whose claim already named it to the server, or one queued under an earlier layout.
+///
 /// One run at a time works on a file, across connections and processes: a run that finds another
 /// holding it leaves it alone. A store failure, or an answer this build does not expect, about
 /// one file sets that file aside with the same backoff, and the run goes on with the next; a
@@ -395,6 +419,8 @@ pub async fn upload<T: Transport, S: FileStore>(
         return Ok(report);
     }
     rescan(&run, conn, store).await?;
+    let (asked, done) = heal(&run, conn, store).await?;
+    report.done += done;
     let (library, token) = (run.library, &run.token);
     let (mut taken, mut after, mut read) = (0, None, max_files);
     'run: while taken < max_files {
@@ -408,11 +434,17 @@ pub async fn upload<T: Transport, S: FileStore>(
         )
         .await?;
         after = rows.last().copied();
-        let ids: Vec<BlobId> = rows.iter().map(|r| run.id(&r.file)).collect();
-        let complete = run.complete(&ids).await?;
-        for (row, id) in rows.iter().zip(&ids) {
+        for row in &rows {
             if taken == max_files {
                 break 'run;
+            }
+            // Asked about only within the look's lists: one it did not ask about is tried without
+            // asking, the store and the size checked before anything is sent, unless only the look
+            // queued it and its content is due to be asked about again, as one beyond this run's
+            // lists is: it waits for the run whose look asks about it.
+            let answer = asked.get(&run.id(&row.file)).copied();
+            if answer.is_none() && row.heal && due_to_look(&run, conn, &row.file).await? {
+                continue;
             }
             match queue::lease(conn, library, &row.file, token, run.now()).await? {
                 Leased::Mine => taken += 1,
@@ -422,7 +454,7 @@ pub async fn upload<T: Transport, S: FileStore>(
                 }
                 Leased::Gone => continue,
             }
-            let outcome = if complete.contains(id) {
+            let outcome = if answer == Some(true) {
                 Outcome::Done
             } else {
                 match upload_one(&run, conn, store, row, &mut report).await {
@@ -451,6 +483,14 @@ pub async fn upload<T: Transport, S: FileStore>(
                     report.done += 1;
                     uploaded(&run, conn, row).await?;
                 }
+                // Queued for a content this device held when it looked; the next look queues it
+                // again where it holds it then.
+                Outcome::Park(Some(FileRefusal::NotHeld), _) if row.heal => {
+                    write(conn, async |tx: &mut SqliteConnection| {
+                        queue::forget(tx, library, row, token).await
+                    })
+                    .await?;
+                }
                 Outcome::Park(refusal, until) => {
                     report.parked += 1;
                     write(conn, async |tx: &mut SqliteConnection| {
@@ -477,8 +517,169 @@ pub async fn upload<T: Transport, S: FileStore>(
     Ok(report)
 }
 
-/// Forgets an upload that is done, and keeps its content as a candidate to retire if nothing
-/// refers to it.
+/// Makes sure the server holds what this device holds of the contents its state refers to, whoever
+/// named them, and answers, for each content it asked about, whether the server holds it complete,
+/// and how many uploads it dropped as done. Takes up to [`NAMED_LISTS`] lists of the contents due,
+/// in the order they came due: one named anew comes due as it is named, one asked about a day after
+/// it was asked, and one kept with a time past the clock, as it ran ahead then, at once, after
+/// those due already. It forgets those the state no longer refers to; asks the server about the
+/// rest; queues for upload, as only this look does, those it lacks that no upload covers and that
+/// the store holds or cannot answer for now or at all, unless the state stopped referring to them
+/// meanwhile; and drops each upload, no other run holding it, of a content the server holds, as an
+/// upload done is dropped.
+///
+/// What it asks the server follows the state alone, never what the store holds nor what is queued,
+/// so the server learns nothing of what this device holds or lets go of from it. So the server is
+/// asked about each content the state refers to once a day, and about one named anew as soon as the
+/// lists reach it, however many others are named after it: on an idle library, a query a day for
+/// each list of those contents, and a store lookup only for a content the server lacks that no
+/// upload covers.
+async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+    run: &Run<'_, T, N>,
+    conn: &mut SqliteConnection,
+    store: &S,
+) -> Result<(HashMap<BlobId, bool>, usize), Error> {
+    let library = run.library;
+    let clock = run.now();
+    let limit = id_limit(&run.caps).saturating_mul(NAMED_LISTS);
+    // Two bounded reads of the index, so the look never reads every content due.
+    let rows: Vec<(Vec<u8>, i64, i64, bool)> = sqlx::query_as(
+        "SELECT hash, size, checked_at,
+                EXISTS (SELECT 1 FROM fongo_client_uploads u
+                         WHERE u.library = ?1 AND u.hash = n.hash AND u.size = n.size)
+           FROM (SELECT * FROM (SELECT hash, size, checked_at FROM fongo_client_named
+                                 WHERE library = ?1 AND checked_at <= ?2
+                                 ORDER BY checked_at, hash, size LIMIT ?4)
+                 UNION ALL
+                 SELECT * FROM (SELECT hash, size, checked_at FROM fongo_client_named
+                                 WHERE library = ?1 AND checked_at > ?3
+                                 ORDER BY checked_at, hash, size LIMIT ?4)) n
+          ORDER BY checked_at, hash, size LIMIT ?4",
+    )
+    .bind(&library.0[..])
+    .bind(queue::at(clock.saturating_sub(DAY)))
+    .bind(queue::at(clock))
+    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.is_empty() {
+        return Ok((HashMap::new(), 0));
+    }
+    let mut named = Vec::with_capacity(rows.len());
+    for (hash, size, checked_at, queued) in rows {
+        named.push((queue::file_of(hash, size)?, checked_at, queued));
+    }
+    let hashes: Vec<ContentHash> = named.iter().map(|(f, ..)| f.hash).collect();
+    let referred = run.replica.refers(conn, &hashes).await?;
+    let (mut gone, mut looked) = (Vec::new(), Vec::new());
+    for (&(file, checked_at, queued), referred) in named.iter().zip(referred) {
+        if referred {
+            looked.push((file, checked_at, queued));
+        } else {
+            gone.push(file);
+        }
+    }
+    let ids: Vec<BlobId> = looked.iter().map(|(f, ..)| run.id(f)).collect();
+    let complete = run.complete(&ids).await?;
+    let (mut missing, mut held) = (Vec::new(), Vec::new());
+    for (&(file, _, queued), id) in looked.iter().zip(&ids) {
+        if complete.contains(id) {
+            if queued {
+                held.push(file);
+            }
+            continue;
+        }
+        // One the store cannot answer for is left to the upload, which tries it again.
+        if !queued && !matches!(store.open(&file).await, Ok(None)) {
+            missing.push(file);
+        }
+    }
+    let (replica, now) = (run.replica, run.now());
+    let done = write(conn, async |tx: &mut SqliteConnection| {
+        let hashes: Vec<ContentHash> = gone.iter().map(|f| f.hash).collect();
+        for (file, referred) in gone.iter().zip(replica.refers(tx, &hashes).await?) {
+            if !referred {
+                sqlx::query(
+                    "DELETE FROM fongo_client_named WHERE library = ? AND hash = ? AND size = ?",
+                )
+                .bind(&library.0[..])
+                .bind(&file.hash.0[..])
+                .bind(queue::size_of(file)?)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        let hashes: Vec<ContentHash> = missing.iter().map(|f| f.hash).collect();
+        let referred = replica.refers(tx, &hashes).await?;
+        let missing: Vec<FileRef> = missing
+            .iter()
+            .zip(referred)
+            .filter_map(|(file, referred)| referred.then_some(*file))
+            .collect();
+        queue::add_heals(tx, library, &missing, now).await?;
+        let mut done = Vec::new();
+        for file in &held {
+            if queue::complete(tx, library, file, now).await? {
+                done.push(file.hash);
+            }
+        }
+        // A content whose upload is done stays a candidate to retire if nothing refers to it.
+        let gone: Vec<ContentHash> = done
+            .iter()
+            .zip(replica.refers(tx, &done).await?)
+            .filter_map(|(hash, referred)| (!referred).then_some(*hash))
+            .collect();
+        files::add_candidates(tx, library, &gone, now).await?;
+        // Left due where an operation named it anew since the read, which moves its time, unless
+        // one dropped it and named it anew in the very second it was named before, or a day to
+        // the second after it was last asked about.
+        for (file, checked_at, _) in &looked {
+            sqlx::query(
+                "UPDATE fongo_client_named SET checked_at = ?
+                  WHERE library = ? AND hash = ? AND size = ? AND checked_at = ?",
+            )
+            .bind(queue::at(now))
+            .bind(&library.0[..])
+            .bind(&file.hash.0[..])
+            .bind(queue::size_of(file)?)
+            .bind(checked_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(done.len())
+    })
+    .await?;
+    let answers = ids
+        .into_iter()
+        .map(|id| (id, complete.contains(&id)))
+        .collect();
+    Ok((answers, done))
+}
+
+/// Whether the look at the contents the state refers to is due to ask the server about `file`,
+/// one kept with a time past the clock among them, as the look takes it.
+async fn due_to_look<T: Transport, N: Fn() -> u64 + Sync>(
+    run: &Run<'_, T, N>,
+    conn: &mut SqliteConnection,
+    file: &FileRef,
+) -> Result<bool, Error> {
+    let clock = run.now();
+    let due: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM fongo_client_named
+          WHERE library = ? AND hash = ? AND size = ? AND (checked_at <= ? OR checked_at > ?)",
+    )
+    .bind(&run.library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(queue::size_of(file)?)
+    .bind(queue::at(clock.saturating_sub(DAY)))
+    .bind(queue::at(clock))
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(due.is_some())
+}
+
+/// Forgets an upload that is done, and keeps the content as a candidate to retire if nothing refers
+/// to it. The look's schedule is left as it was, so that what it asks follows the state alone.
 async fn uploaded<T: Transport, N: Fn() -> u64 + Sync>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,

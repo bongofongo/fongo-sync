@@ -1008,6 +1008,78 @@ async fn a_sync_reports_a_change_stamped_ahead_of_this_clock() {
     assert_eq!(b.settings().await, ["font=serif", "theme=dark"]);
 }
 
+/// A write the application stamped far ahead of the clock, to a field dated by its stamp, is dated
+/// a day past the time the device that collected it read, and reported as a change stamped ahead
+/// is, with the device that sent it; applying it leaves this device's clock where it was, so its
+/// own next edit is dated by its clock.
+#[tokio::test]
+async fn a_sync_reports_a_write_stamped_far_ahead_and_keeps_its_clock() {
+    use fongo_sync_client::sqlite::core::Strategy;
+    use fongo_sync_client::sqlite::{Collection, Registry};
+    let stamped = || {
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("year"),
+            Collection::minted("notes", "notes", "id")
+                .owner("book_id", "books")
+                .field_reporting_conflicts("body"),
+            Collection::natural("settings", "settings", &["key"])
+                .field("key")
+                .field("value"),
+            Collection::natural("choices", "choices", &["provider"])
+                .field("provider")
+                .field_stamped("enabled", "at")
+                .field_with("at", Strategy::Max),
+        ])
+        .unwrap()
+    };
+    let table =
+        ["CREATE TABLE choices (provider TEXT NOT NULL PRIMARY KEY, enabled INTEGER, at INTEGER)"];
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut a = Peer::new_over(made, &table, Replica::new(stamped())).await;
+    let mut b = Peer::new_over(joined, &table, Replica::new(stamped())).await;
+    let real = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    server.with(|s| s.now = real);
+    let day = 86_400_000;
+    let far = real * 1000 + 30 * day;
+    a.run(&format!(
+        "INSERT INTO choices VALUES ('crossref', 1, {far})"
+    ))
+    .await;
+    sync(&mut a.conn, &a.replica, &server, &a.credentials, || real)
+        .await
+        .unwrap();
+    let report = sync(&mut b.conn, &b.replica, &server, &b.credentials, || real)
+        .await
+        .unwrap();
+    let ahead = report.ahead.expect("a write stamped ahead");
+    assert_eq!(ahead.device, a.credentials.device_id());
+    assert!(
+        (day - 300_000..day + 300_000).contains(&ahead.by_ms),
+        "{ahead:?}"
+    );
+    b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    b.replica.collect(&mut b.conn).await.unwrap();
+    let outbox = b.replica.outbox(&mut b.conn, 100).await.unwrap();
+    let theme: Vec<&Change> = outbox
+        .changes
+        .iter()
+        .filter(|c| c.collection == "settings")
+        .collect();
+    assert!(!theme.is_empty());
+    for change in theme {
+        assert!(change.clock.wall_ms < real * 1000 + 300_000, "{change:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_mistyped_recovery_code_is_refused_before_anything_is_sent() {
     let server = Server::new();
@@ -1871,7 +1943,7 @@ async fn a_sync_refuses_a_suspended_or_newer_kernel_before_reaching_the_server()
         .unwrap();
     assert!(peer.sync(&server).await.unwrap().sent > 0);
 
-    peer.run("UPDATE fongo_meta SET value = 7 WHERE key = 'layout'")
+    peer.run("UPDATE fongo_meta SET value = 8 WHERE key = 'layout'")
         .await;
     let requests = server.with(|s| s.requests.len());
     let file = std::fs::read(&path).unwrap();
@@ -1879,7 +1951,7 @@ async fn a_sync_refuses_a_suspended_or_newer_kernel_before_reaching_the_server()
     assert!(
         matches!(
             refused,
-            Err(Error::Database(Kernel::NewerLayout { found: 7, known: 6 }))
+            Err(Error::Database(Kernel::NewerLayout { found: 8, known: 7 }))
         ),
         "{refused:?}"
     );
@@ -1887,7 +1959,7 @@ async fn a_sync_refuses_a_suspended_or_newer_kernel_before_reaching_the_server()
     assert!(
         matches!(
             read,
-            Err(Error::Database(Kernel::NewerLayout { found: 7, known: 6 }))
+            Err(Error::Database(Kernel::NewerLayout { found: 8, known: 7 }))
         ),
         "{read:?}"
     );
@@ -1918,7 +1990,7 @@ async fn a_sync_refuses_a_database_not_installed_or_of_layout_three() {
                 "ALTER TABLE fongo_pins DROP COLUMN shown",
                 "UPDATE fongo_meta SET value = 3 WHERE key = 'layout'",
             ][..],
-            "OlderLayout { found: 3, known: 6 }",
+            "OlderLayout { found: 3, known: 7 }",
         ),
         (&[][..], "NotInstalled"),
     ] {
@@ -2046,6 +2118,68 @@ async fn a_row_that_cannot_be_sent_as_written_is_reported_by_every_sync() {
     assert!(report.applied.unsendable.is_empty(), "{report:#?}");
     b.sync(&server).await.unwrap();
     assert_eq!(b.lines(titles).await, ["Felix Holt", "Middlemarch"]);
+}
+
+/// A mark taken before a row the sync then holds back, kept as its node and number, leaves that
+/// row out, before a restart and after it; a new write counts.
+#[tokio::test]
+async fn unsent_since_leaves_a_held_row_out_across_a_restart() {
+    let server = Server::new();
+    let dir = scratch("unsent");
+    let path = dir.join("a.db");
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Peer::new_at(&path, made.clone()).await;
+    a.sync(&server).await.unwrap();
+    let mark = a.replica.mark(&mut a.conn).await.unwrap();
+    let kept = (mark.node, mark.written);
+    a.run("INSERT INTO books (title) VALUES (CAST(x'ff41' AS TEXT)), ('Middlemarch')")
+        .await;
+    assert!(
+        a.replica
+            .unsent_since(&mut a.conn, &mark)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.applied.unsendable.len(), 1, "{report:#?}");
+    assert_eq!(
+        a.replica.unsent_since(&mut a.conn, &mark).await.unwrap(),
+        None
+    );
+    drop(a);
+
+    let mut a = Peer::open(&path, made).await;
+    let mark = fongo_sync_client::sqlite::Mark {
+        node: kept.0,
+        written: kept.1,
+    };
+    assert_eq!(
+        a.replica.unsent_since(&mut a.conn, &mark).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        a.replica.uncollected_rows(&mut a.conn, 10).await.unwrap(),
+        1
+    );
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    a.run("INSERT INTO books (title) VALUES ('Felix Holt')")
+        .await;
+    let (first, last) = a
+        .replica
+        .unsent_since(&mut a.conn, &mark)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(before <= first && first == last, "{before} {first} {last}");
+    a.sync(&server).await.unwrap();
+    assert_eq!(
+        a.replica.unsent_since(&mut a.conn, &mark).await.unwrap(),
+        None
+    );
 }
 
 #[tokio::test]

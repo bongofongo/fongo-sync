@@ -161,19 +161,17 @@ pub fn collections(spec: &Spec) -> Vec<Collection> {
                         out.reference(&f.name, &target_name(spec, t))
                     }
                     (reference, _, reports_conflicts) => {
-                        out.fields.push(Field {
-                            name: f.name.clone(),
-                            kind: match reference {
-                                None => Kind::Plain,
-                                Some((t, owned)) => Kind::Ref {
-                                    collection: target_name(spec, t),
-                                    owned,
-                                },
+                        let kind = match reference {
+                            None => Kind::Plain,
+                            Some((t, owned)) => Kind::Ref {
+                                collection: target_name(spec, t),
+                                owned,
                             },
-                            strategy,
-                            reports_conflicts,
-                            fetch: Default::default(),
-                        });
+                        };
+                        let mut field = Field::new(&f.name, kind);
+                        field.strategy = strategy;
+                        field.reports_conflicts = reports_conflicts;
+                        out.fields.push(field);
                         out
                     }
                 };

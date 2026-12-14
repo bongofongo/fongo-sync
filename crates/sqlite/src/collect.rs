@@ -19,18 +19,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fongo_sync_core::model::Row;
+use fongo_sync_core::eval::Target;
+use fongo_sync_core::model::{FieldKind, Identity, Row};
 use fongo_sync_core::plan::{self, FieldEdit, NewEntity};
-use fongo_sync_core::{Change, Gid, Hlc, Value};
+use fongo_sync_core::source::{Overlay, Source};
+use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 
 use crate::db::{Db, as_blob, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
-use crate::registry::Key;
+use crate::key_text;
+use crate::marks;
+use crate::registry::{Key, Kind};
 use crate::replica::{
     Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
 };
-use crate::store::Facts;
+use crate::store::Remembered;
 use crate::tables::{self, local_of, minted_key, read_row};
 
 /// Where a marked row stands in the order rows are collected in: the number of its last write,
@@ -172,8 +176,6 @@ struct Item {
     mapped: Option<Mapped>,
     /// Why the row cannot be sent as it is written, where it cannot.
     unsendable: Option<Unsent>,
-    /// Another row the key is recorded for cannot be sent for it, the key not finding it.
-    beside: bool,
     waits: bool,
     /// The row still stands for this entity.
     keeps: Option<Gid>,
@@ -231,6 +233,9 @@ impl Replica {
         minted: &mut Minted,
     ) -> Result<Edits> {
         let db = cx.db;
+        if records.is_empty() {
+            marks::examining(db, through)?;
+        }
         let marked = match through {
             _ if !records.is_empty() => Vec::new(),
             None => db.query(
@@ -247,7 +252,7 @@ impl Replica {
                 ],
             )?,
         };
-        if marked.is_empty() && records.is_empty() {
+        if marked.is_empty() && records.is_empty() && cx.recorded.is_empty() {
             return Ok(Edits::Recorded(BTreeSet::new(), 0));
         }
         let mut names = Names {
@@ -315,7 +320,6 @@ impl Replica {
                 found: false,
                 recorded: Some(f.seq),
                 unsendable: None,
-                beside: false,
                 waits: false,
                 keeps: None,
                 old: None,
@@ -373,13 +377,6 @@ impl Replica {
                     why,
                 });
                 item.waits = true;
-            } else if item.beside {
-                cx.beside.push(Unsendable {
-                    collection: self.collection(item.idx).name.clone(),
-                    key: item.key.clone(),
-                    key_bytes: item.key.clone().into_bytes(),
-                    why: Unsent::InexactKey,
-                });
             }
             if item.waits {
                 continue;
@@ -392,7 +389,7 @@ impl Replica {
         // An entity whose target cannot be determined waits, and so does every row naming a row
         // made for it, before anything records a reference to that row's fresh gid.
         let ev = self.evaluator();
-        let facts = Facts { db };
+        let facts = Remembered::new(db);
         let mut session = ev.session(&facts);
         for item in items.iter_mut() {
             if !item.waits
@@ -530,6 +527,14 @@ impl Replica {
         let mut changes: Vec<Change> = Vec::new();
         let mut touched = BTreeSet::new();
         let mut done = Vec::new();
+        // The writes each went to the member of a group of several chosen before this step.
+        let mut written: Vec<(std::ops::Range<usize>, String, Gid)> = Vec::new();
+        let bases = cx.bases.len();
+        let earlier = records.is_empty() && !cx.recorded.is_empty();
+        if earlier {
+            written.extend(grouped(&mut session, &cx.recorded, changes.len()));
+            changes.extend(cx.recorded.iter().cloned());
+        }
         for i in order {
             let item = &items[i];
             let placed = if cx.installing
@@ -603,11 +608,28 @@ impl Replica {
                 let new = match item.new {
                     Some(gid) => Some(NewEntity {
                         gid,
-                        known: facts.claims_of(gid)?.iter().any(|k| k.collection == name),
+                        known: facts
+                            .facts
+                            .claims_of(gid)?
+                            .iter()
+                            .any(|k| k.collection == name),
                     }),
                     None => None,
                 };
-                let recorded = plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
+                let mut recorded =
+                    plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
+                if let Some(row) = &after {
+                    let written = u64::try_from(item.at).unwrap_or(0);
+                    self.date_by_stamps(cx, c, row, written, &mut recorded)?;
+                }
+                if let Some(t) = &old
+                    && t.members.len() > 1
+                    && !found.contains(&FieldEdit::Created)
+                {
+                    let writer = t.live.first().copied().unwrap_or(t.canonical);
+                    let at = changes.len();
+                    written.push((at..at + recorded.len(), name.clone(), writer));
+                }
                 self.saw_collected(cx, &item.key, &recorded);
                 if let (Some(_), Some(t)) = (item.keeps, &old) {
                     let members = if t.live.is_empty() {
@@ -623,9 +645,14 @@ impl Replica {
                         if reports {
                             cx.bases.push(Base {
                                 collection: name.clone(),
-                                gid: t.canonical,
+                                gid: base_holder(db, &name, &ch.field, t)?,
                                 key: item.key.clone(),
-                                base: facts.register(&self.schema, &name, &members, &ch.field)?,
+                                base: facts.facts.register(
+                                    &self.schema,
+                                    &name,
+                                    &members,
+                                    &ch.field,
+                                )?,
                                 change: ch.clone(),
                             });
                         }
@@ -643,6 +670,26 @@ impl Replica {
         }
         db.check()?;
         drop(session);
+        let mut decided = self.write_to_the_living(
+            cx,
+            &facts,
+            &mut changes,
+            written,
+            bases,
+            through.is_some(),
+            earlier,
+        );
+        let (moved, read) = self.rehomed(&facts, &changes);
+        drop(facts);
+        if through.is_some() && !moved.is_empty() {
+            decided.extend(read);
+        }
+        changes.extend(moved);
+        if let Some(place) = through
+            && let Some(past) = self.parting_beyond(db, &decided, place)?
+        {
+            return Ok(Edits::Beyond(past));
+        }
         self.wait_behind(cx, &items, &index);
 
         for i in done {
@@ -726,18 +773,6 @@ impl Replica {
                 &at,
             )?;
         }
-        // The row held beside a row collected stays marked, for each collect to report it.
-        for item in items.iter().filter(|i| i.beside && !i.waits) {
-            db.exec(
-                "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
-                &[
-                    Value::Text(self.collection(item.idx).name.clone()),
-                    Value::Text(item.key.clone()),
-                    Value::Int(item.at),
-                    Value::Int(item.seq),
-                ],
-            )?;
-        }
         for item in items.iter().filter(|i| i.waits && i.found) {
             db.exec(
                 "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
@@ -750,15 +785,17 @@ impl Replica {
             )?;
         }
 
-        // A row held beside its twin stays marked, so it counts as waiting, as a held row does.
         let collected = items
             .iter()
-            .filter(|i| !i.waits && !i.beside && !i.found && i.recorded.is_none())
+            .filter(|i| !i.waits && !i.found && i.recorded.is_none())
             .count();
         let mut set = match self.merge_unless(cx, &changes, true, through)? {
             Ok(set) => set,
             Err(past) => return Ok(Edits::Beyond(past)),
         };
+        if earlier {
+            cx.recorded.clear();
+        }
         set.extend(touched);
         self.remember_bases(cx)?;
         Ok(Edits::Recorded(set, collected))
@@ -885,6 +922,202 @@ impl Replica {
         Ok(())
     }
 
+    /// Merges the writes an install recorded for rows it adopted fields or sets of that no
+    /// collect took, each moved to a member live as the facts stand now.
+    pub(crate) fn merge_recorded(&self, cx: &mut Ctx) -> Result<BTreeSet<(String, Gid)>> {
+        let mut changes = std::mem::take(&mut cx.recorded);
+        if changes.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let facts = Remembered::new(cx.db);
+        let ev = self.evaluator();
+        let written = grouped(&mut ev.session(&facts), &changes, 0);
+        let bases = cx.bases.len();
+        self.write_to_the_living(cx, &facts, &mut changes, written, bases, false, true);
+        drop(facts);
+        self.merge(cx, &changes, true)
+    }
+
+    /// Whether a change can leave members dead: a deletion, or a write to an owner field.
+    pub(crate) fn kills(&self, change: &Change) -> bool {
+        change.field == DELETED && change.value == Value::Int(1)
+            || self.schema.collection(&change.collection).is_some_and(|c| {
+                c.fields
+                    .iter()
+                    .any(|f| f.name == change.field && matches!(f.kind, FieldKind::Owner(_)))
+            })
+    }
+
+    /// Whether a change can make a member live or move one into another group: a write of
+    /// `$deleted`, which every new row carries, or of `$alias`, or of a field of an identity or a
+    /// natural key. A write to an owner field is one that [`Replica::kills`] answers.
+    fn revives(&self, change: &Change) -> bool {
+        change.field == DELETED
+            || change.field == ALIAS
+            || self.schema.collection(&change.collection).is_some_and(|c| {
+                c.identity_keys
+                    .iter()
+                    .any(|set| set.contains(&change.field))
+                    || matches!(&c.identity, Identity::Natural(key) if key.contains(&change.field))
+            })
+    }
+
+    /// The writes that keep each group showing what its members killed by their owners held,
+    /// each sent with its clock to every member live after `changes`, and the entities whose facts
+    /// decided where; see [`fongo_sync_core::Rehomed`]. Nothing where no change can kill a member,
+    /// make one live or move one into another group.
+    pub(crate) fn rehomed(
+        &self,
+        facts: &impl Source,
+        changes: &[Change],
+    ) -> (Vec<Change>, Vec<(String, Gid)>) {
+        if !changes.iter().any(|ch| self.kills(ch) || self.revives(ch)) {
+            return (Vec::new(), Vec::new());
+        }
+        let rehomed = self.evaluator().rehomed(facts, changes);
+        (rehomed.moved, rehomed.read)
+    }
+
+    /// Moves the writes of `written` that went to the members of a group, where this step's own
+    /// changes leave every one of those members dead, to the smallest member they leave live, so
+    /// that the group shows them: a deletion or a move the step records, before or after the
+    /// writes, can kill the members live as things stood before it, and with `earlier`, so can
+    /// anything merged since some of the writes chose theirs. A write to an owner field goes to
+    /// every member and stays. In a bounded step, returns the entities whose facts decided where
+    /// the writes went: a row past the step standing for one may leave the member a write went
+    /// to dead once it is collected.
+    ///
+    /// One member takes them, where [`fongo_sync_core::Evaluator::rehomed`] sends a write to every
+    /// member live after, because without `earlier` no two members are live after that took none
+    /// of the writes. Each write went to every member live before the step, and what a step does
+    /// to a group's members either reaches the writer too (an owner write goes to every member),
+    /// leaves the writer live (a new row, a change of identity), or deletes the row and its writes
+    /// with it (a cascade). With `earlier` there may be several: [`Replica::merge_recorded`], or
+    /// the first step of an install, takes writes the install recorded before it merged the
+    /// changes brought to the database (`fongo_foreign`), and those may make any number of members
+    /// live. There the smallest takes the writes alone; should it die elsewhere before they
+    /// arrive, they arrive at a member already dead, as a late write may.
+    #[allow(clippy::too_many_arguments)]
+    fn write_to_the_living(
+        &self,
+        cx: &mut Ctx,
+        facts: &Remembered<'_>,
+        changes: &mut [Change],
+        written: Vec<(std::ops::Range<usize>, String, Gid)>,
+        bases: usize,
+        bounded: bool,
+        earlier: bool,
+    ) -> BTreeSet<(String, Gid)> {
+        let owner = |collection: &str, field: &str| {
+            self.schema.collection(collection).is_some_and(|c| {
+                c.fields
+                    .iter()
+                    .any(|f| f.name == field && matches!(f.kind, FieldKind::Owner(_)))
+            })
+        };
+        if written.is_empty() || !bounded && !earlier && !changes.iter().any(|ch| self.kills(ch)) {
+            return BTreeSet::new();
+        }
+        let ev = self.evaluator();
+        let overlay = Overlay::new(&self.schema, facts, changes);
+        let mut after = ev.session(&overlay);
+        let mut moved = Vec::new();
+        for (range, collection, writer) in written {
+            let Ok(t) = after.target(&collection, writer) else {
+                continue;
+            };
+            let Some(&live) = t.live.first() else {
+                continue;
+            };
+            let went = changes[range.clone()]
+                .iter()
+                .filter(|ch| ch.field != DELETED && !owner(&ch.collection, &ch.field))
+                .any(|ch| t.live.contains(&ch.gid));
+            if went || t.live.contains(&writer) {
+                continue;
+            }
+            for k in range {
+                let ch = &changes[k];
+                if ch.gid == writer && ch.field != DELETED && !owner(&ch.collection, &ch.field) {
+                    moved.push((k, live));
+                }
+            }
+        }
+        let decided = if bounded {
+            after.consulted().into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
+        drop(after);
+        for (k, live) in moved {
+            for base in cx.bases[bases..].iter_mut() {
+                if base.change == changes[k] {
+                    base.change.gid = live;
+                }
+            }
+            changes[k].gid = live;
+        }
+        decided
+    }
+
+    /// The latest place past `place` of a marked row standing for one of `entities` that, once
+    /// collected, may leave a member of a group dead or move it into or out of a group: a row
+    /// removed, moved or gone, or one whose owner fields, or fields of an identity, differ from
+    /// its image. Other writes to such a row change no member's life.
+    fn parting_beyond(
+        &self,
+        db: &Db,
+        entities: &BTreeSet<(String, Gid)>,
+        place: &Place,
+    ) -> Result<Option<Place>> {
+        let mut beyond: Option<Place> = None;
+        for (collection, gid) in entities {
+            let Some(idx) = self.registry.index(collection) else {
+                continue;
+            };
+            let c = self.collection(idx);
+            for r in db.query(
+                "SELECT d.seq, d.key, d.gone FROM fongo_ids AS i INDEXED BY fongo_ids_gid
+                   JOIN fongo_dirty AS d ON d.collection = i.collection AND d.key = i.key
+                  WHERE i.collection = ?1 AND i.gid = ?2",
+                &[Value::Text(collection.clone()), Value::Ref(*gid)],
+            )? {
+                let found = (
+                    as_int(&r[0])?,
+                    collection.clone(),
+                    as_text(&r[1])?.to_string(),
+                );
+                if found <= *place || beyond.as_ref().is_some_and(|b| *b >= found) {
+                    continue;
+                }
+                let parts = as_int(&r[2])? != 0
+                    || match (
+                        read_row(db, c, &found.2)?,
+                        mapping(db, collection, &found.2)?,
+                    ) {
+                        (Some(row), Some(m)) => c
+                            .fields
+                            .iter()
+                            .filter(|f| {
+                                matches!(f.kind, Kind::Ref { owned: true, .. })
+                                    || c.identity.iter().any(|set| set.contains(&f.name))
+                            })
+                            .any(|f| {
+                                !same(
+                                    m.image.get(&f.name).unwrap_or(&Value::Null),
+                                    row.get(&f.name).unwrap_or(&Value::Null),
+                                )
+                            }),
+                        _ => true,
+                    };
+                if parts {
+                    beyond = Some(found);
+                }
+            }
+        }
+        Ok(beyond)
+    }
+
     /// Notes in `cx` each row left waiting because it names, itself or through other waiting
     /// rows, a row held back whole, so that an apply keeps its write as it keeps the held
     /// row's.
@@ -993,28 +1226,16 @@ impl Replica {
     ) -> Result<Item> {
         let c = self.collection(idx);
         let altered = db.altered();
-        let row = if tables::overread(db, c, &key)? {
+        let row = if !tables::is_key(c, &key) || tables::overread(db, c, &key)? {
             None
         } else {
             read_row(db, c, &key)?
         };
-        let (unsendable, beside) = if db.altered() != altered {
-            (Some(Unsent::NotUtf8), false)
-        } else if tables::inexact(db, c, &key)? {
-            // A row the key finds is the key's own, sent as any row unless the key is endless.
-            if row.is_some() && !tables::endless(db, &key)? {
-                (None, true)
-            } else {
-                (Some(Unsent::InexactKey), false)
-            }
-        } else {
-            (None, false)
-        };
+        let unsendable = (db.altered() != altered).then_some(Unsent::NotUtf8);
         Ok(Item {
             idx,
             row,
             unsendable,
-            beside,
             mapped: mapping(db, &c.name, &key)?,
             key,
             at,
@@ -1149,27 +1370,34 @@ impl Replica {
         fields: &[String],
         key: &str,
     ) -> Result<Option<Gid>> {
-        let read: Vec<String> = (0..fields.len())
-            .map(|i| format!("json_extract(?1, '$[{i}]')"))
-            .collect();
-        let rows = db.query(
-            &format!("SELECT {}", read.join(", ")),
-            &[Value::Text(key.to_string())],
-        )?;
-        let Some(values) = rows.into_iter().next() else {
+        let Some(values) = key_text::read(key).filter(|v| v.len() == fields.len()) else {
             return Ok(None);
         };
-        let named = self.image_gids(db, c, &fields.iter().cloned().zip(values).collect())?;
-        let values: Vec<Value> = fields
-            .iter()
-            .map(|f| named.get(f).cloned().unwrap_or(Value::Null))
-            .collect();
-        let gid = Gid::derive(&c.name, &values);
+        let gid = self.key_gid(db, c, fields, &values)?;
         let held = db.query(
             "SELECT 1 FROM fongo_held WHERE collection = ?1 AND gid = ?2",
             &[Value::Text(c.name.clone()), Value::Ref(gid)],
         )?;
         Ok((!held.is_empty()).then_some(gid))
+    }
+
+    /// The gid a collect derives for a row of natural collection `c` at key `values`, of `fields`,
+    /// where the rows its references name are collected already: references in gid terms, through
+    /// the mapping as it is.
+    pub(crate) fn key_gid(
+        &self,
+        db: &Db,
+        c: &crate::registry::Collection,
+        fields: &[String],
+        values: &[Value],
+    ) -> Result<Gid> {
+        let key: Row = fields.iter().cloned().zip(values.iter().cloned()).collect();
+        let key = self.image_gids(db, c, &key)?;
+        let values: Vec<Value> = fields
+            .iter()
+            .map(|f| key.get(f).cloned().unwrap_or(Value::Null))
+            .collect();
+        Ok(Gid::derive(&c.name, &values))
     }
 
     /// A row in gid terms, through the mapping as it will be.
@@ -1196,4 +1424,45 @@ impl Replica {
         let _ = key_fields(c);
         Ok(out)
     }
+}
+
+/// The gid the base of an edit of `field` of the group `t` is kept under: the member one is kept
+/// under already, which a member with a smaller gid joining since left behind, or else the
+/// group's canonical gid.
+fn base_holder(db: &Db, collection: &str, field: &str, t: &Target) -> Result<Gid> {
+    for &m in &t.members {
+        if !db
+            .query(
+                "SELECT 1 FROM fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                &[
+                    Value::Text(collection.to_string()),
+                    Value::Ref(m),
+                    Value::Text(field.to_string()),
+                ],
+            )?
+            .is_empty()
+        {
+            return Ok(m);
+        }
+    }
+    Ok(t.canonical)
+}
+
+/// The writes of `recorded`, placed from `at` among a step's changes, each to a member of a group
+/// of several as the facts `session` reads stand.
+fn grouped<S: fongo_sync_core::source::Source>(
+    session: &mut fongo_sync_core::eval::Session<'_, S>,
+    recorded: &[Change],
+    at: usize,
+) -> Vec<(std::ops::Range<usize>, String, Gid)> {
+    recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            session
+                .target(&c.collection, c.gid)
+                .is_ok_and(|t| t.members.len() > 1)
+        })
+        .map(|(i, c)| (at + i..at + i + 1, c.collection.clone(), c.gid))
+        .collect()
 }

@@ -1,8 +1,11 @@
-.PHONY: check deep bench fmt-check lint deny advisories test test-sqlite wasm lean lean-diff
+.PHONY: check release-check deep bench speed speed-bench fmt-check lint deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff FORCE
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
 check: fmt-check lint deny test wasm lean lean-diff
+
+# Before a release: what `check` runs, and the speed suite.
+release-check: check speed
 
 fmt-check:
 	cargo fmt --all --check
@@ -33,8 +36,9 @@ test:
 
 # The adapter's and the client's tests against another SQLite than the one the build bundles:
 # `make test-sqlite SQLITE_SRC=dir`, for a directory holding that release's amalgamation
-# (sqlite3.c and sqlite3.h). An application may link a newer SQLite than this workspace does,
-# and what the kernel records for a row is text SQLite writes.
+# (sqlite3.c and sqlite3.h), which is compiled into target/sqlite. The bundled release writes a
+# real as other text than the kernel keys rows by, so tests of reals in natural keys check only
+# the refusal under it; under a release that writes reals as SQLite 3.54.1 does, they run whole.
 SQLITE_OUT := $(CURDIR)/target/sqlite
 SQLITE_FLAGS := -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_API_ARMOR \
 	-DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_FTS3 \
@@ -42,15 +46,30 @@ SQLITE_FLAGS := -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_AP
 	-DSQLITE_ENABLE_LOAD_EXTENSION=1 -DSQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_ENABLE_RTREE \
 	-DSQLITE_ENABLE_STAT4 -DSQLITE_ENABLE_UNLOCK_NOTIFY -DSQLITE_SOUNDEX -DSQLITE_THREADSAFE=1 \
 	-DSQLITE_USE_URI -DHAVE_USLEEP=1 -DHAVE_ISNAN
-test-sqlite:
-	@test -f "$(SQLITE_SRC)/sqlite3.c" \
-		|| { echo 'make test-sqlite SQLITE_SRC=<directory holding sqlite3.c and sqlite3.h>' >&2; exit 1; }
+SQLITE_OTHER := LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_STATIC=1 SQLITE3_LIB_DIR=$(SQLITE_OUT)/lib \
+	SQLITE3_INCLUDE_DIR="$(SQLITE_SRC)" CARGO_TARGET_DIR=$(SQLITE_OUT)
+$(SQLITE_SRC)/sqlite3.c:
+	@echo 'make $(MAKECMDGOALS) SQLITE_SRC=<directory holding sqlite3.c and sqlite3.h>' >&2; exit 1
+# Names the directory the library was compiled from, so another one compiles it again.
+$(SQLITE_OUT)/lib/source: FORCE
+	@mkdir -p $(@D); echo "$(SQLITE_SRC)" | cmp -s - $@ || echo "$(SQLITE_SRC)" > $@
+$(SQLITE_OUT)/lib/libsqlite3.a: $(SQLITE_SRC)/sqlite3.c $(SQLITE_OUT)/lib/source
 	mkdir -p $(SQLITE_OUT)/lib
 	$(CC) -O2 -w $(SQLITE_FLAGS) -c "$(SQLITE_SRC)/sqlite3.c" -o $(SQLITE_OUT)/lib/sqlite3.o
-	$(AR) rcs $(SQLITE_OUT)/lib/libsqlite3.a $(SQLITE_OUT)/lib/sqlite3.o
-	LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_STATIC=1 SQLITE3_LIB_DIR=$(SQLITE_OUT)/lib \
-		SQLITE3_INCLUDE_DIR="$(SQLITE_SRC)" CARGO_TARGET_DIR=$(SQLITE_OUT) \
-		cargo nextest run -p fongo-sync-sqlite -p fongo-sync-client --all-features --locked
+	$(AR) rcs $@ $(SQLITE_OUT)/lib/sqlite3.o
+
+test-sqlite: $(SQLITE_OUT)/lib/libsqlite3.a
+	$(SQLITE_OTHER) cargo nextest run -p fongo-sync-sqlite -p fongo-sync-client --all-features --locked
+
+# One set of database files passed between the bundled SQLite and the other, a stage under each
+# in turn, starting with the other: tests/sqlite_releases.rs.
+STAGE := cargo test --quiet --locked -p fongo-sync-sqlite --test sqlite_releases -- --ignored
+test-sqlite-pair: $(SQLITE_OUT)/lib/libsqlite3.a
+	@set -e; dir=$$(mktemp -d); export FONGO_RELEASES_DIR=$$dir; echo "in $$dir"; \
+	for stage in 1 2 3 4; do \
+		if [ $$(( stage % 2 )) = 1 ]; then FONGO_RELEASES_STAGE=$$stage $(SQLITE_OTHER) $(STAGE); \
+		else FONGO_RELEASES_STAGE=$$stage $(STAGE); fi; \
+	done
 
 wasm:
 	cargo build -p fongo-sync-protocol --target wasm32-unknown-unknown --locked
@@ -80,6 +99,22 @@ deep:
 bench:
 	cargo test --release --locked -p fongo-sync-sqlite --test bench -- --ignored --nocapture
 
+# The speed suite: the counts of SQLite's work in fixed scenarios at 1,000 rows, held to
+# crates/client/tests/speed/baseline.json (`make speed SPEED_RECORD=1` records them), and
+# crates/sqlite/tests/scaling.rs, which holds work in proportion to the rows. Not part of `check`:
+# run before a release and on a branch that changes a hot path, which are collecting
+# (crates/sqlite/src/collect.rs, replica.rs), applying (reconcile.rs, replica.rs), sending and
+# joining (replica.rs, crates/client/src/sync.rs), and opening and upgrading (replica.rs,
+# store.rs, rekey.rs). Built with the features `make test` builds with, it reuses what that built.
+speed:
+	SPEED_RECORD=$(SPEED_RECORD) cargo test --locked --workspace --all-features \
+		--test speed --test scaling --no-fail-fast -- --ignored --skip speed_table --nocapture
+
+# The same scenarios at 1,000 and 20,000 rows, optimised and timed, with the machine's load.
+speed-bench:
+	cargo test --release --locked -p fongo-sync-client --test speed -- \
+		--ignored --exact speed_table --nocapture
+
 # Builds the proofs in lean/ (toolchain in lean/lean-toolchain) and audits Laws.lean.
 lean:
 	cd lean && $(LAKE) build
@@ -98,3 +133,5 @@ lean-diff:
 	lean/.lake/build/bin/cases > lean/.lake/cases-lean.txt
 	cargo run --quiet -p fongo-sync-core --example view_cases --locked > lean/.lake/cases-rust.txt
 	diff -u lean/.lake/cases-lean.txt lean/.lake/cases-rust.txt
+
+FORCE:

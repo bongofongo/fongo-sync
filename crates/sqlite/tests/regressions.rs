@@ -261,6 +261,1264 @@ async fn a_book_on_a_shelf_deleted_meanwhile_does_not_take_its_live_twin_with_it
     );
 }
 
+/// How a replica collects what it wrote.
+#[derive(Clone, Copy, Debug)]
+enum Collecting {
+    Whole,
+    Steps(usize),
+    /// Written with capture suspended, and sent on resuming.
+    Suspended,
+}
+
+/// Collects one step of about `rows` rows, checking it; whether marked rows are left.
+async fn collect_a_step(p: &mut Peer, rows: usize) -> bool {
+    let seen = support::seen(&mut p.conn, &p.replica, &p.taken).await;
+    p.writes.before(&mut p.conn, &p.replica, &seen).await;
+    let step = p.replica.collect_step(&mut p.conn, rows).await.unwrap();
+    p.writes.touched(&step.touched);
+    if step.more {
+        p.writes.after_step(&mut p.conn, &p.replica).await;
+    } else {
+        p.writes.after(&mut p.conn, &p.replica).await;
+    }
+    p.midway().await;
+    step.more
+}
+
+/// Collects in steps of about `rows` rows until none are left, checking each step.
+async fn collect_in_steps(p: &mut Peer, rows: usize) {
+    while collect_a_step(p, rows).await {}
+}
+
+/// A replica retitles a book whose row shows the book's twin from elsewhere, and in the same
+/// writes leaves its own book dead: `kill` deletes the shelf it is on, the room of that shelf,
+/// or moves the shelf into a room the writes then delete, before or after the title. However
+/// the writes are collected, the title is shown everywhere, whichever of the two books has the
+/// smaller gid.
+async fn retitled_as_its_member_dies(kill: &str) {
+    let schema = [
+        "CREATE TABLE rooms (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE shelves (
+            id INTEGER PRIMARY KEY,
+            room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+            name TEXT)",
+        "CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+            title TEXT,
+            isbn TEXT UNIQUE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("rooms", "rooms", "id").field("name"),
+            Collection::minted("shelves", "shelves", "id")
+                .owner("room_id", "rooms")
+                .field("name"),
+            Collection::minted("books", "books", "id")
+                .owner("shelf_id", "shelves")
+                .field("title")
+                .field("isbn")
+                .identity(&["isbn"]),
+        ])
+        .unwrap()
+    };
+    let rows = "SELECT b.title || ' on ' || s.name FROM books b
+                  JOIN shelves s ON s.id = b.shelf_id ORDER BY 1";
+    let made = |sent: &[Change]| {
+        sent.iter()
+            .find(|c| c.collection == "books" && c.field == DELETED)
+            .map(|c| c.gid)
+            .unwrap()
+    };
+    let kill_sql = match kill {
+        "shelf" => "DELETE FROM shelves WHERE name = 'mine'",
+        "room" => "DELETE FROM rooms WHERE name = 'rmine'",
+        _ => {
+            "UPDATE shelves SET room_id = (SELECT id FROM rooms WHERE name = 'rgone')
+               WHERE name = 'mine'"
+        }
+    };
+    for how in [
+        Collecting::Whole,
+        Collecting::Steps(1),
+        Collecting::Steps(2),
+        Collecting::Suspended,
+    ] {
+        let mut orders = BTreeSet::new();
+        for trial in 0..64 {
+            let first = trial % 2 == 0;
+            let mut hub = Vec::new();
+            let mut peers = make(3, &schema, registry).await;
+            peers[0]
+                .run("INSERT INTO rooms (name) VALUES ('rmine')")
+                .await;
+            peers[0]
+                .run("INSERT INTO shelves (room_id, name) SELECT id, 'mine' FROM rooms")
+                .await;
+            peers[0]
+                .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+                .await;
+            let own = made(&peers[0].push(&mut hub).await);
+            later();
+            peers[1]
+                .run("INSERT INTO rooms (name) VALUES ('rtheirs')")
+                .await;
+            peers[1]
+                .run("INSERT INTO shelves (room_id, name) SELECT id, 'theirs' FROM rooms")
+                .await;
+            peers[1]
+                .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+                .await;
+            let twin = made(&peers[1].push(&mut hub).await);
+            later();
+            peers[0].pull(&hub).await;
+            peers[2].pull(&hub).await;
+            assert_eq!(peers[0].lines(rows).await, ["two on theirs"]);
+            if kill == "move" {
+                peers[0]
+                    .run("INSERT INTO rooms (name) VALUES ('rgone')")
+                    .await;
+                peers[0].push(&mut hub).await;
+                peers[2].pull(&hub).await;
+            }
+            later();
+            let mut writes = vec![kill_sql, "UPDATE books SET title = 'three'"];
+            if kill == "move" {
+                writes.push("DELETE FROM rooms WHERE name = 'rgone'");
+            }
+            if !first {
+                writes.swap(0, 1);
+            }
+            if let Collecting::Suspended = how {
+                peers[0].suspend().await;
+            }
+            for sql in &writes {
+                peers[0].run(sql).await;
+            }
+            match how {
+                Collecting::Whole => {}
+                Collecting::Steps(n) => collect_in_steps(&mut peers[0], n).await,
+                Collecting::Suspended => peers[0].resume(Resume::Send).await,
+            }
+            peers[0].push(&mut hub).await;
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, rows).await,
+                ["three on theirs"],
+                "{kill} collected {how:?}, the title written {}, the replica's own book's gid \
+                 the {} of the two",
+                if first { "last" } else { "first" },
+                if own < twin { "smaller" } else { "larger" }
+            );
+            orders.insert((first, own < twin));
+            if orders.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(
+            orders.len(),
+            4,
+            "the trials did not give each order of the writes with each order of the gids"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_title_collected_with_the_deletion_of_its_books_shelf_is_shown_however_collected() {
+    retitled_as_its_member_dies("shelf").await;
+}
+
+#[tokio::test]
+async fn a_title_collected_with_the_deletion_of_its_books_room_is_shown_however_collected() {
+    retitled_as_its_member_dies("room").await;
+}
+
+#[tokio::test]
+async fn a_title_collected_with_a_move_of_its_books_shelf_into_a_room_deleted_is_shown() {
+    retitled_as_its_member_dies("move").await;
+}
+
+/// A replica retitles a book whose row shows the book's twin from elsewhere, and its own book
+/// dies later: with `elsewhere`, another replica deletes the shelf it is on before the title
+/// arrives there; else the replica itself deletes that shelf after sending the title. The title
+/// is shown everywhere, whichever of the two books has the smaller gid.
+async fn retitled_before_its_member_dies(elsewhere: bool) {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+            title TEXT,
+            isbn TEXT UNIQUE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            Collection::minted("books", "books", "id")
+                .owner("shelf_id", "shelves")
+                .field("title")
+                .field("isbn")
+                .identity(&["isbn"]),
+        ])
+        .unwrap()
+    };
+    let rows = "SELECT b.title || ' on ' || s.name FROM books b
+                  JOIN shelves s ON s.id = b.shelf_id ORDER BY 1";
+    let made = |sent: &[Change]| {
+        sent.iter()
+            .find(|c| c.collection == "books" && c.field == DELETED)
+            .map(|c| c.gid)
+            .unwrap()
+    };
+    let mut orders = BTreeSet::new();
+    for _ in 0..64 {
+        let mut hub = Vec::new();
+        let mut peers = make(3, &schema, registry).await;
+        peers[0]
+            .run("INSERT INTO shelves (name) VALUES ('mine')")
+            .await;
+        peers[0]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+            .await;
+        let own = made(&peers[0].push(&mut hub).await);
+        later();
+        peers[1]
+            .run("INSERT INTO shelves (name) VALUES ('theirs')")
+            .await;
+        peers[1]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+            .await;
+        let twin = made(&peers[1].push(&mut hub).await);
+        later();
+        peers[0].pull(&hub).await;
+        peers[2].pull(&hub).await;
+        assert_eq!(peers[0].lines(rows).await, ["two on theirs"]);
+        later();
+        let kill = "DELETE FROM shelves WHERE name = 'mine'";
+        if elsewhere {
+            peers[2].run(kill).await;
+            peers[2].push(&mut hub).await;
+        }
+        later();
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        if !elsewhere {
+            settle(&mut peers, &mut hub).await;
+            later();
+            peers[0].run(kill).await;
+            peers[0].push(&mut hub).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            ["three on theirs"],
+            "the replica's own book's gid the {} of the two",
+            if own < twin { "smaller" } else { "larger" }
+        );
+        orders.insert(own < twin);
+        if orders.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        orders.len(),
+        2,
+        "the trials did not give both orders of the gids"
+    );
+}
+
+#[tokio::test]
+async fn a_title_sent_before_its_book_dies_here_is_kept() {
+    retitled_before_its_member_dies(false).await;
+}
+
+#[tokio::test]
+async fn a_title_written_as_another_replica_kills_its_book_is_kept() {
+    retitled_before_its_member_dies(true).await;
+}
+
+const SHELVED: &[&str] = &[
+    "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE books (
+        id INTEGER PRIMARY KEY,
+        shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+        title TEXT,
+        isbn TEXT UNIQUE)",
+    "CREATE TABLE fillers (id INTEGER PRIMARY KEY, v TEXT)",
+];
+
+fn shelved() -> Registry {
+    Registry::new(vec![
+        Collection::minted("shelves", "shelves", "id").field("name"),
+        Collection::minted("books", "books", "id")
+            .owner("shelf_id", "shelves")
+            .field("title")
+            .field("isbn")
+            .identity(&["isbn"]),
+        Collection::minted("fillers", "fillers", "id").field("v"),
+    ])
+    .unwrap()
+}
+
+/// The gid of the book `sent` makes.
+fn book_made(sent: &[Change]) -> Gid {
+    sent.iter()
+        .find(|c| c.collection == "books" && c.field == DELETED)
+        .map(|c| c.gid)
+        .unwrap()
+}
+
+/// Makes, on each of `peers` in turn, a shelf and on it a book of one isbn, sending each; returns
+/// each book's gid and what each peer sent.
+async fn twins_on_shelves(
+    peers: &mut [Peer],
+    hub: &mut Vec<Change>,
+    made: &[(&str, &str)],
+) -> (Vec<Gid>, Vec<Vec<Change>>) {
+    let (mut gids, mut bundles) = (Vec::new(), Vec::new());
+    for (p, (shelf, title)) in made.iter().enumerate() {
+        peers[p]
+            .run(&format!("INSERT INTO shelves (name) VALUES ('{shelf}')"))
+            .await;
+        peers[p]
+            .run(&format!(
+                "INSERT INTO books (shelf_id, title, isbn) SELECT id, '{title}', 'i' FROM shelves"
+            ))
+            .await;
+        let sent = peers[p].push(hub).await;
+        gids.push(book_made(&sent));
+        bundles.push(sent);
+        later();
+    }
+    (gids, bundles)
+}
+
+/// A replica retitles its book; twins of it made on two other replicas reach it later, the
+/// second only once the title is collected. With `solo` the replica knows of neither twin when it
+/// writes, so the title goes to its own book alone; else it knows of the first, whose shelf is
+/// then deleted where it was made, before the title arrives there. The replica takes the twins
+/// and deletes the shelf its own book is on, so every book the title went to is dead. The title
+/// is shown everywhere, the replica collecting whole or a row at a time with the twins taken
+/// between its steps, whichever of the three books has the smallest gid.
+async fn retitled_before_its_twins_arrive(solo: bool) {
+    for steps in [false, true] {
+        let mut smallest = BTreeSet::new();
+        for _ in 0..64 {
+            let mut hub = Vec::new();
+            let mut peers = make(3, SHELVED, shelved).await;
+            let (made, bundles) = twins_on_shelves(
+                &mut peers,
+                &mut hub,
+                &[("mine", "one"), ("second", "two"), ("third", "four")],
+            )
+            .await;
+            let third = hub.split_off(hub.len() - bundles[2].len());
+            if !solo {
+                peers[0].pull(&hub).await;
+            }
+            later();
+            peers[0].run("UPDATE books SET title = 'three'").await;
+            if steps {
+                for i in 0..6 {
+                    peers[0]
+                        .run(&format!("INSERT INTO fillers (v) VALUES ('f{i}')"))
+                        .await;
+                }
+                assert!(collect_a_step(&mut peers[0], 1).await);
+            } else {
+                peers[0].push(&mut hub).await;
+            }
+            later();
+            if !solo {
+                peers[1]
+                    .run("DELETE FROM shelves WHERE name = 'second'")
+                    .await;
+                peers[1].push(&mut hub).await;
+                later();
+            }
+            hub.extend(third);
+            peers[0].pull(&hub).await;
+            later();
+            peers[0]
+                .run("DELETE FROM shelves WHERE name = 'mine'")
+                .await;
+            if steps {
+                collect_in_steps(&mut peers[0], 1).await;
+            }
+            peers[0].push(&mut hub).await;
+            settle(&mut peers, &mut hub).await;
+            let first = (0..3).min_by_key(|&i| made[i]).unwrap();
+            assert_eq!(
+                same_everywhere(&mut peers, "SELECT title FROM books").await,
+                ["three"],
+                "collected {}, the smallest gid book {first}'s",
+                if steps { "a row at a time" } else { "whole" }
+            );
+            smallest.insert(first);
+            if smallest.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(
+            smallest.len(),
+            3,
+            "the trials did not give each book the smallest gid"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_title_written_before_its_books_twins_arrived_outlives_the_book() {
+    retitled_before_its_twins_arrive(true).await;
+}
+
+#[tokio::test]
+async fn a_title_outlives_every_book_it_went_to_once_a_twin_arrives() {
+    retitled_before_its_twins_arrive(false).await;
+}
+
+/// A replica retitles a book whose row shows the book's twin from elsewhere and sends the title,
+/// after another replica, which has not yet taken the title, deleted the shelf the replica's own
+/// book is on; the replica is never heard from again. The others show the title, whichever of
+/// the two books has the smaller gid: it went to the twin as well.
+#[tokio::test]
+async fn a_title_whose_writer_is_gone_outlives_its_book_dying_elsewhere() {
+    let mut smaller = BTreeSet::new();
+    for _ in 0..64 {
+        let mut hub = Vec::new();
+        let mut peers = make(3, SHELVED, shelved).await;
+        let (made, _) =
+            twins_on_shelves(&mut peers, &mut hub, &[("mine", "one"), ("theirs", "two")]).await;
+        peers[0].pull(&hub).await;
+        peers[2].pull(&hub).await;
+        later();
+        peers[2]
+            .run("DELETE FROM shelves WHERE name = 'mine'")
+            .await;
+        peers[2].push(&mut hub).await;
+        later();
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        let mut left: Vec<Peer> = peers.drain(1..).collect();
+        settle(&mut left, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut left, "SELECT title FROM books").await,
+            ["three"],
+            "the writer's own book's gid the {} of the two",
+            if made[0] < made[1] {
+                "smaller"
+            } else {
+                "larger"
+            }
+        );
+        smaller.insert(made[0] < made[1]);
+        if smaller.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        smaller.len(),
+        2,
+        "the trials did not give both orders of the gids"
+    );
+}
+
+/// A replica retitles its book before it knows of a twin made elsewhere. Another replica, which
+/// took both books and shows the twin's shelf, deletes the shelf of the replica's book, and the
+/// replica takes the twin and that deletion in one apply. The title is shown everywhere,
+/// whichever book has the smaller gid: the replica's book joins the twin as it dies.
+#[tokio::test]
+async fn a_title_outlives_its_book_dying_as_its_twin_arrives() {
+    let mut smaller = BTreeSet::new();
+    for _ in 0..64 {
+        let mut hub = Vec::new();
+        let mut peers = make(3, SHELVED, shelved).await;
+        let (made, bundles) =
+            twins_on_shelves(&mut peers, &mut hub, &[("mine", "one"), ("theirs", "two")]).await;
+        peers[2].pull(&hub).await;
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        later();
+        peers[2]
+            .run("DELETE FROM shelves WHERE name = 'mine'")
+            .await;
+        let mut batch = bundles[1].clone();
+        batch.extend(peers[2].push(&mut hub).await);
+        peers[0].apply(&batch).await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT title FROM books").await,
+            ["three"],
+            "the replica's own book's gid the {} of the two",
+            if made[0] < made[1] {
+                "smaller"
+            } else {
+                "larger"
+            }
+        );
+        smaller.insert(made[0] < made[1]);
+        if smaller.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        smaller.len(),
+        2,
+        "the trials did not give both orders of the gids"
+    );
+}
+
+/// A replica retitles its book before it knows of two twins made elsewhere, takes them, and
+/// deletes the shelf its own book is on, so the title moves off that book. The replica that made
+/// one twin deletes it, not knowing the others. The title is shown everywhere, whichever twin has
+/// the smaller gid: it outlives the twin deleted while the other lives.
+#[tokio::test]
+async fn a_title_moved_off_a_dying_book_outlives_a_twin_deleted_elsewhere() {
+    let mut smaller = BTreeSet::new();
+    for _ in 0..64 {
+        let mut hub = Vec::new();
+        let mut peers = make(3, SHELVED, shelved).await;
+        let (made, _) = twins_on_shelves(
+            &mut peers,
+            &mut hub,
+            &[("mine", "one"), ("second", "two"), ("third", "four")],
+        )
+        .await;
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        peers[0].pull(&hub).await;
+        later();
+        peers[0]
+            .run("DELETE FROM shelves WHERE name = 'mine'")
+            .await;
+        peers[0].push(&mut hub).await;
+        later();
+        peers[1].run("DELETE FROM books").await;
+        peers[1].push(&mut hub).await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT title FROM books").await,
+            ["three"],
+            "the deleted twin's gid the {} of the two",
+            if made[1] < made[2] {
+                "smaller"
+            } else {
+                "larger"
+            }
+        );
+        smaller.insert(made[1] < made[2]);
+        if smaller.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        smaller.len(),
+        2,
+        "the trials did not give both orders of the gids"
+    );
+}
+
+/// A replica puts a book on its shelf; three twins of it are made on replicas of their own, and
+/// the replica then retitles its book, knowing none of them. The makers of two of the twins, the
+/// two with the smaller gids or the two with the larger, each delete their own, knowing no other
+/// book, then take the book and the other twins but not the other deletion. The book's replica
+/// takes the twins and deletes its shelf. Each replica that sees the book die holds live, as the
+/// smallest or as the largest, a twin deleted elsewhere: the title is shown, as each sent it to
+/// every twin it held live, so no choice of one of them by their order keeps it.
+#[tokio::test]
+async fn a_title_moved_off_a_dying_book_outlives_the_twin_each_mover_held_smallest_or_largest() {
+    for largest in [false, true] {
+        let mut hub = Vec::new();
+        let mut peers = make(4, SHELVED, shelved).await;
+        peers[0]
+            .run("INSERT INTO shelves (name) VALUES ('mine')")
+            .await;
+        peers[0]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+            .await;
+        let mut book = peers[0].push(&mut hub).await;
+        later();
+        let mut twins = Vec::new();
+        for (p, shelf, title) in [
+            (1, "first", "two"),
+            (2, "second", "four"),
+            (3, "third", "five"),
+        ] {
+            peers[p]
+                .run(&format!("INSERT INTO shelves (name) VALUES ('{shelf}')"))
+                .await;
+            peers[p]
+                .run(&format!(
+                    "INSERT INTO books (shelf_id, title, isbn) SELECT id, '{title}', 'i' FROM shelves"
+                ))
+                .await;
+            let sent = peers[p].push(&mut hub).await;
+            twins.push((book_made(&sent), p, sent));
+            later();
+        }
+        twins.sort_by_key(|(gid, _, _)| *gid);
+        let [(_, x, tx), (_, y, ty), (_, z, tz)]: [_; 3] = twins.try_into().unwrap();
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        book.extend(peers[0].push(&mut hub).await);
+        later();
+        for p in if largest { [y, z] } else { [x, y] } {
+            peers[p].run("DELETE FROM books").await;
+            peers[p].push(&mut hub).await;
+        }
+        peers[0]
+            .apply(&[tx.clone(), ty.clone(), tz.clone()].concat())
+            .await;
+        later();
+        peers[0]
+            .run("DELETE FROM shelves WHERE name = 'mine'")
+            .await;
+        let death = peers[0].push(&mut hub).await;
+        for (p, others) in [(x, [&ty, &tz]), (y, [&tx, &tz]), (z, [&tx, &ty])] {
+            peers[p]
+                .apply(&[others[0].clone(), others[1].clone(), book.clone()].concat())
+                .await;
+            peers[p].apply(&death).await;
+            peers[p].push(&mut hub).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT title FROM books").await,
+            ["three"],
+            "largest {largest}"
+        );
+    }
+}
+
+/// A replica retitles its book before it takes a twin of it, then deletes the book's shelf: its
+/// collect moves the title to the twin, so the replica shows it at once and sends it.
+#[tokio::test]
+async fn a_collect_killing_a_book_moves_its_title_to_its_twin() {
+    let mut hub = Vec::new();
+    let mut peers = make(2, SHELVED, shelved).await;
+    let (made, _) =
+        twins_on_shelves(&mut peers, &mut hub, &[("mine", "one"), ("theirs", "two")]).await;
+    peers[0].run("UPDATE books SET title = 'three'").await;
+    peers[0].push(&mut hub).await;
+    peers[0].pull(&hub).await;
+    later();
+    peers[0]
+        .run("DELETE FROM shelves WHERE name = 'mine'")
+        .await;
+    let sent = peers[0].push(&mut hub).await;
+    assert_eq!(peers[0].lines("SELECT title FROM books").await, ["three"]);
+    assert!(
+        sent.iter().any(|c| c.gid == made[1]
+            && c.field == "title"
+            && c.value == Value::Text("three".into())),
+        "{sent:?}"
+    );
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title FROM books").await,
+        ["three"]
+    );
+}
+
+/// A replica puts a book on its shelf and retitles it. A replica that took the shelf alone deletes
+/// it, so the book dies where it is the only member of its group. A twin of the book was made
+/// earlier elsewhere, and a replica that took both while they lived made them one; what it sends
+/// arrives only after the book died, and it is never heard from again. The others take the
+/// book's death and the joining in two applies, or only the twin's maker is left and takes the
+/// book, its title, its death and the joining in one. The title is shown, whichever book has the
+/// smaller gid: the twin lives, and the book's title is the latest.
+#[tokio::test]
+async fn a_title_outlives_its_book_dying_before_its_group_has_a_live_member() {
+    for alone in [false, true] {
+        let mut smaller = BTreeSet::new();
+        for _ in 0..64 {
+            let mut hub = Vec::new();
+            let mut joined = Vec::new();
+            let mut peers = make(4, SHELVED, shelved).await;
+            peers[1]
+                .run("INSERT INTO shelves (name) VALUES ('theirs')")
+                .await;
+            peers[1]
+                .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+                .await;
+            let twin = book_made(&peers[1].push(&mut hub).await);
+            later();
+            peers[0]
+                .run("INSERT INTO shelves (name) VALUES ('mine')")
+                .await;
+            peers[0].push(&mut hub).await;
+            peers[2].pull(&hub).await;
+            later();
+            peers[0]
+                .run(
+                    "INSERT INTO books (shelf_id, title, isbn)
+                     SELECT id, 'one', 'i' FROM shelves WHERE name = 'mine'",
+                )
+                .await;
+            let mine = book_made(&peers[0].push(&mut hub).await);
+            peers[3].pull(&hub).await;
+            let alias = peers[3].push(&mut joined).await;
+            assert!(alias.iter().any(|c| c.field == ALIAS), "{alias:#?}");
+            later();
+            peers[0].run("UPDATE books SET title = 'three'").await;
+            peers[0].push(&mut hub).await;
+            later();
+            peers[2]
+                .run("DELETE FROM shelves WHERE name = 'mine'")
+                .await;
+            peers[2].push(&mut hub).await;
+            let mut left = if alone {
+                vec![peers.swap_remove(1)]
+            } else {
+                for peer in peers.iter_mut().take(3) {
+                    peer.pull(&hub).await;
+                }
+                peers.truncate(3);
+                peers
+            };
+            later();
+            hub.extend(joined);
+            settle(&mut left, &mut hub).await;
+            assert!(
+                !hub.iter()
+                    .any(|c| c.gid == mine && c.field == DELETED && c.value == Value::Int(1)),
+                "the book dies with its shelf, not deleted itself"
+            );
+            assert_eq!(
+                same_everywhere(&mut left, "SELECT title FROM books").await,
+                ["three"],
+                "{}, the dying book's gid the {} of the two",
+                if alone {
+                    "the twin's maker alone"
+                } else {
+                    "in two applies"
+                },
+                if mine < twin { "smaller" } else { "larger" }
+            );
+            smaller.insert(mine < twin);
+            if smaller.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(
+            smaller.len(),
+            2,
+            "the trials did not give both orders of the gids"
+        );
+    }
+}
+
+/// Two replicas each put a book of one isbn on a shelf of their own, which a third took alone;
+/// the second replica takes the first's book, and its retitling, and makes the books one. The
+/// third deletes the first's shelf, and the second moves the title onto its own book. The first
+/// retitles its book again, then takes all that but the second's shelf, which it is given only
+/// later, on its own: until then the second's book is not live there either, so the first sees its
+/// group with no live member as its book dies. Its later title is shown everywhere.
+#[tokio::test]
+async fn a_title_written_again_outlives_its_book_where_the_twin_s_shelf_arrives_late() {
+    let mut hub = Vec::new();
+    let mut peers = make(3, SHELVED, shelved).await;
+    peers[0]
+        .run("INSERT INTO shelves (name) VALUES ('mine')")
+        .await;
+    peers[0].push(&mut hub).await;
+    peers[1]
+        .run("INSERT INTO shelves (name) VALUES ('theirs')")
+        .await;
+    peers[1].push(&mut hub).await;
+    peers[2].pull(&hub).await;
+    let start = hub.len();
+    later();
+    peers[1]
+        .run(
+            "INSERT INTO books (shelf_id, title, isbn)
+             SELECT id, 'two', 'i' FROM shelves WHERE name = 'theirs'",
+        )
+        .await;
+    peers[1].push(&mut hub).await;
+    later();
+    peers[0]
+        .run(
+            "INSERT INTO books (shelf_id, title, isbn)
+             SELECT id, 'one', 'i' FROM shelves WHERE name = 'mine'",
+        )
+        .await;
+    peers[0].push(&mut hub).await;
+    later();
+    peers[0].run("UPDATE books SET title = 'three'").await;
+    peers[0].push(&mut hub).await;
+    peers[1].pull(&hub).await;
+    later();
+    peers[2]
+        .run("DELETE FROM shelves WHERE name = 'mine'")
+        .await;
+    peers[2].push(&mut hub).await;
+    peers[1].pull(&hub).await;
+    let moved = peers[1].push(&mut hub).await;
+    assert!(
+        moved
+            .iter()
+            .any(|c| c.field == "title" && c.value == Value::Text("three".into())),
+        "{moved:#?}"
+    );
+    later();
+    peers[0].run("UPDATE books SET title = 'five'").await;
+    peers[0].push(&mut hub).await;
+    let late: Vec<Change> = hub[start..].to_vec();
+    peers[0].apply(&late).await;
+    let shelves: Vec<Change> = hub[..start].to_vec();
+    peers[0].apply(&shelves).await;
+    peers[0].cursor = hub.len();
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title FROM books").await,
+        ["five"]
+    );
+}
+
+/// Two replicas each put a book of one isbn on a shelf of their own, and one of them takes the
+/// other's book, makes the books one and retitles them; replicas that took the shelves alone
+/// delete them, so both books die and neither is deleted. A third book of the isbn, made earlier
+/// elsewhere, arrives only after. Where its maker took the two books while they lived, it made
+/// the three one, and the title moves to the third book; where it never saw them, the third book
+/// is an entity of its own and keeps its title.
+#[tokio::test]
+async fn a_title_moves_to_a_twin_arriving_after_its_books_died_only_if_made_one_with_them() {
+    for seen in [true, false] {
+        let mut hub = Vec::new();
+        let mut held = Vec::new();
+        let mut peers = make(5, SHELVED, shelved).await;
+        peers[2]
+            .run("INSERT INTO shelves (name) VALUES ('third')")
+            .await;
+        peers[2]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'four', 'i' FROM shelves")
+            .await;
+        peers[2].push(&mut held).await;
+        later();
+        for (p, shelf) in [(0, "mine"), (1, "theirs")] {
+            peers[p]
+                .run(&format!("INSERT INTO shelves (name) VALUES ('{shelf}')"))
+                .await;
+            peers[p].push(&mut hub).await;
+        }
+        peers[3].pull(&hub).await;
+        peers[4].pull(&hub).await;
+        later();
+        for (p, title) in [(0, "one"), (1, "two")] {
+            peers[p]
+                .run(&format!(
+                    "INSERT INTO books (shelf_id, title, isbn) SELECT id, '{title}', 'i' FROM shelves"
+                ))
+                .await;
+            peers[p].push(&mut hub).await;
+            later();
+        }
+        peers[0].pull(&hub).await;
+        later();
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        peers[1].pull(&hub).await;
+        if seen {
+            peers[2].pull(&hub).await;
+        }
+        later();
+        for (p, shelf) in [(3, "theirs"), (4, "mine")] {
+            peers[p]
+                .run(&format!("DELETE FROM shelves WHERE name = '{shelf}'"))
+                .await;
+            peers[p].push(&mut hub).await;
+        }
+        peers[0].pull(&hub).await;
+        peers[1].pull(&hub).await;
+        hub.extend(held);
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT title FROM books").await,
+            [if seen { "three" } else { "four" }],
+            "the third book's maker {} the two",
+            if seen { "saw" } else { "never saw" }
+        );
+    }
+}
+
+/// A replica retitles its book while it knows of no twin, and is never heard from again. Two
+/// replicas take the book and a twin made elsewhere and make them one; a replica that took the
+/// book's shelf alone deletes it, so the book dies with its owner, and then takes both books.
+/// The title reaches only the dead book: after its death (`apart`), or with it where the death is
+/// news. It is the latest write to the group, which shows it only if a write reaching a member
+/// already dead moves on.
+#[tokio::test]
+#[ignore = "reproduction: a write reaching a member already dead stays there; not built"]
+async fn a_title_reaching_its_book_once_dead_is_shown_by_the_twin() {
+    for apart in [true, false] {
+        let mut hub = Vec::new();
+        let mut peers = make(4, SHELVED, shelved).await;
+        peers[0]
+            .run("INSERT INTO shelves (name) VALUES ('mine')")
+            .await;
+        peers[0].push(&mut hub).await;
+        peers[3].pull(&hub).await;
+        later();
+        peers[0]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+            .await;
+        peers[0].push(&mut hub).await;
+        later();
+        peers[1]
+            .run("INSERT INTO shelves (name) VALUES ('theirs')")
+            .await;
+        peers[1]
+            .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+            .await;
+        peers[1].push(&mut hub).await;
+        for peer in &mut peers[1..3] {
+            peer.pull(&hub).await;
+            peer.push(&mut hub).await;
+        }
+        later();
+        peers[3]
+            .run("DELETE FROM shelves WHERE name = 'mine'")
+            .await;
+        peers[3].push(&mut hub).await;
+        peers[3].pull(&hub).await;
+        if apart {
+            peers[1].pull(&hub).await;
+            peers[2].pull(&hub).await;
+        }
+        later();
+        peers[0].run("UPDATE books SET title = 'three'").await;
+        peers[0].push(&mut hub).await;
+        let mut left: Vec<Peer> = peers.drain(1..).collect();
+        settle(&mut left, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut left, "SELECT title FROM books").await,
+            ["three"],
+            "the title arriving {}",
+            if apart { "after the death" } else { "with it" }
+        );
+    }
+}
+
+/// `bundle` with every gid it names replaced by one below every gid made at random, keeping the
+/// order of the gids it names.
+fn below_all(bundle: &[Change]) -> Vec<Change> {
+    let gids: BTreeSet<Gid> = bundle.iter().map(|c| c.gid).collect();
+    let fresh: std::collections::BTreeMap<Gid, Gid> = gids
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let mut b = [0u8; 16];
+            b[15] = i as u8 + 1;
+            (*g, Gid(b))
+        })
+        .collect();
+    bundle
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            c.gid = fresh[&c.gid];
+            if let Value::Ref(r) = &c.value
+                && let Some(f) = fresh.get(r)
+            {
+                c.value = Value::Ref(*f);
+            }
+            c
+        })
+        .collect()
+}
+
+/// A replica edits a field that reports conflicts, of a book whose row shows the book's twin from
+/// elsewhere. A third twin, made before the edit on a third replica with a gid below the other
+/// two, joins the group, so its canonical gid moves to the newcomer: with `apart`, before an edit
+/// the twin's replica makes later arrives, and then with `again` the replica edits the field once
+/// more; else in the same apply as that edit. The newcomer's title, written after the value the
+/// replica's edit replaced, is a conflict of its own. Each apply reports one conflict, against
+/// the value the replica's first edit replaced, with its latest edit as the local value, under
+/// the newcomer's gid.
+async fn conflict_as_the_canonical_moves(apart: bool, again: bool) {
+    let schema = ["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT UNIQUE)"];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field_reporting_conflicts("title")
+                .field("isbn")
+                .identity(&["isbn"]),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(3, &schema, registry).await;
+    let mut made = Vec::new();
+    for (p, title) in ["one", "two", "four"].into_iter().enumerate() {
+        peers[p]
+            .run(&format!(
+                "INSERT INTO books (title, isbn) VALUES ('{title}', 'i')"
+            ))
+            .await;
+        made.push(peers[p].push(&mut hub).await);
+        later();
+    }
+    let third = below_all(&hub.split_off(hub.len() - made[2].len()));
+    peers[0].pull(&hub).await;
+    peers[1].pull(&hub).await;
+    later();
+    peers[0].run("UPDATE books SET title = 'three'").await;
+    peers[0].push(&mut hub).await;
+    let local = if apart {
+        hub.extend(third.iter().cloned());
+        let applied = peers[0].pull(&hub).await;
+        assert_eq!(told(&applied), [conflict("two", "three", "four", false)]);
+        if again {
+            later();
+            peers[0].run("UPDATE books SET title = 'five'").await;
+            peers[0].push(&mut hub).await;
+            "five"
+        } else {
+            "three"
+        }
+    } else {
+        "three"
+    };
+    later();
+    peers[1].run("UPDATE books SET title = 'other'").await;
+    peers[1].push(&mut hub).await;
+    if !apart {
+        hub.extend(third.iter().cloned());
+    }
+    let applied = peers[0].pull(&hub).await;
+    assert_eq!(
+        told(&applied),
+        [conflict("two", local, "other", true)],
+        "the newcomer {}",
+        if apart { "first" } else { "with the edit" }
+    );
+    assert_eq!(applied.conflicts[0].gid, third[0].gid);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title FROM books").await,
+        ["other"]
+    );
+}
+
+#[tokio::test]
+async fn a_conflict_is_reported_against_its_base_as_a_newcomer_takes_the_canonical_gid() {
+    conflict_as_the_canonical_moves(true, false).await;
+    conflict_as_the_canonical_moves(false, false).await;
+}
+
+#[tokio::test]
+async fn an_edit_after_a_newcomer_took_the_canonical_gid_keeps_the_first_base() {
+    conflict_as_the_canonical_moves(true, true).await;
+}
+
+/// A replica holds a book whose row shows the book's twin from elsewhere and deletes the shelf
+/// its own book is on. Before it collects, it upgrades: with `set` to a registry that draws the
+/// title and subtitle into one set, after editing the subtitle; else to one that syncs the
+/// subtitle, which only its own row holds. What the install records for the group goes to the
+/// member that the deletion it collects leaves live, so it is shown everywhere, whichever of the
+/// two books has the smaller gid and however the install collects.
+async fn upgraded_as_its_member_dies(set: bool) {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+            title TEXT,
+            isbn TEXT UNIQUE,
+            subtitle TEXT)",
+    ];
+    let registry = |wide: bool, together: bool| {
+        let mut books = Collection::minted("books", "books", "id")
+            .owner("shelf_id", "shelves")
+            .field("title")
+            .field("isbn")
+            .identity(&["isbn"]);
+        if wide {
+            books = books.field("subtitle");
+        }
+        if together {
+            books = books.together(&["title", "subtitle"]);
+        }
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            books,
+        ])
+        .unwrap()
+    };
+    let rows = "SELECT b.title || '/' || COALESCE(b.subtitle, '-') || ' on ' || s.name
+                  FROM books b JOIN shelves s ON s.id = b.shelf_id ORDER BY 1";
+    let made = |sent: &[Change]| {
+        sent.iter()
+            .find(|c| c.collection == "books" && c.field == DELETED)
+            .map(|c| c.gid)
+            .unwrap()
+    };
+    for steps in [None, Some(1), Some(2)] {
+        let mut orders = BTreeSet::new();
+        for _ in 0..64 {
+            let mut hub = Vec::new();
+            let mut peers = make(3, &schema, || registry(set, false)).await;
+            peers[0]
+                .run("INSERT INTO shelves (name) VALUES ('mine')")
+                .await;
+            peers[0]
+                .run(
+                    "INSERT INTO books (shelf_id, title, isbn, subtitle)
+                     SELECT id, 'one', 'i', 'sub' FROM shelves",
+                )
+                .await;
+            let own = made(&peers[0].push(&mut hub).await);
+            later();
+            peers[1]
+                .run("INSERT INTO shelves (name) VALUES ('theirs')")
+                .await;
+            peers[1]
+                .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+                .await;
+            let twin = made(&peers[1].push(&mut hub).await);
+            later();
+            peers[0].pull(&hub).await;
+            peers[2].pull(&hub).await;
+            if set {
+                later();
+                peers[0].run("UPDATE books SET subtitle = 'sub'").await;
+                peers[0].push(&mut hub).await;
+                peers[2].pull(&hub).await;
+            }
+            later();
+            peers[0]
+                .run("DELETE FROM shelves WHERE name = 'mine'")
+                .await;
+            for (n, p) in peers.iter_mut().enumerate() {
+                match steps {
+                    Some(rows) if n == 0 => p.upgrade_in_steps(registry(true, set), rows).await,
+                    _ => p.upgrade(registry(true, set)).await,
+                }
+            }
+            peers[0].push(&mut hub).await;
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, rows).await,
+                ["two/sub on theirs"],
+                "installed {steps:?}, the replica's own book's gid the {} of the two",
+                if own < twin { "smaller" } else { "larger" }
+            );
+            orders.insert(own < twin);
+            if orders.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(
+            orders.len(),
+            2,
+            "the trials did not give each order of the gids"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_field_adopted_as_the_install_collects_the_deletion_of_its_books_shelf_is_shown() {
+    upgraded_as_its_member_dies(false).await;
+}
+
+#[tokio::test]
+async fn a_set_completed_as_the_install_collects_the_deletion_of_its_books_shelf_is_shown() {
+    upgraded_as_its_member_dies(true).await;
+}
+
+/// A replica retitles each of many books, each one of a pair with a twin from elsewhere that its
+/// row shows, and then renames the shelf its own books are on. Collected in steps, no step
+/// reaches past what it was asked to take for the rename: a rename leaves every member of every
+/// pair as live as it was, so no retitle needs it collected first.
+#[tokio::test]
+async fn a_rename_written_after_edits_to_pairs_leaves_their_steps_as_asked() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+            title TEXT,
+            isbn TEXT UNIQUE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            Collection::minted("books", "books", "id")
+                .owner("shelf_id", "shelves")
+                .field("title")
+                .field("isbn")
+                .identity(&["isbn"]),
+        ])
+        .unwrap()
+    };
+    let (pairs, rows) = (24, 3);
+    let mut hub = Vec::new();
+    let mut peers = make(3, &schema, registry).await;
+    for (p, tag) in [(0, "mine"), (1, "theirs")] {
+        peers[p]
+            .run(&format!("INSERT INTO shelves (name) VALUES ('{tag}')"))
+            .await;
+        peers[p]
+            .run(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < {pairs})
+                 INSERT INTO books (shelf_id, title, isbn)
+                 SELECT (SELECT id FROM shelves), 'b' || i, 'i' || i FROM n"
+            ))
+            .await;
+        peers[p].push(&mut hub).await;
+        later();
+    }
+    peers[0].pull(&hub).await;
+    later();
+    for id in peers[0]
+        .lines("SELECT CAST(id AS TEXT) FROM books ORDER BY id")
+        .await
+    {
+        peers[0]
+            .run(&format!(
+                "UPDATE books SET title = 'r' || id WHERE id = {id}"
+            ))
+            .await;
+    }
+    peers[0]
+        .run("UPDATE shelves SET name = 'renamed' WHERE name = 'mine'")
+        .await;
+    let p = &mut peers[0];
+    let mut taken = Vec::new();
+    loop {
+        let seen = support::seen(&mut p.conn, &p.replica, &p.taken).await;
+        p.writes.before(&mut p.conn, &p.replica, &seen).await;
+        let step = p.replica.collect_step(&mut p.conn, rows).await.unwrap();
+        p.writes.touched(&step.touched);
+        if step.more {
+            p.writes.after_step(&mut p.conn, &p.replica).await;
+        } else {
+            p.writes.after(&mut p.conn, &p.replica).await;
+        }
+        p.midway().await;
+        taken.push((step.rows, step.abandoned));
+        if !step.more {
+            break;
+        }
+    }
+    assert!(
+        taken
+            .iter()
+            .all(|&(n, given_up)| n <= rows && given_up == 0),
+        "rows taken and given up by each step of {rows}: {taken:?}"
+    );
+    peers[0].push(&mut hub).await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(
+            &mut peers,
+            "SELECT CAST(count(*) AS TEXT) FROM books WHERE title LIKE 'r%'"
+        )
+        .await,
+        [pairs.to_string()]
+    );
+}
+
 #[tokio::test]
 async fn a_tag_completed_by_a_local_write_joins_its_twin_everywhere() {
     let schema = [

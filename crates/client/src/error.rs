@@ -97,10 +97,22 @@ pub enum Error {
     /// until the application resolves it. See [`crate::LogFault`].
     #[error("{0}")]
     LogFault(crate::LogFault),
-    /// A fault was resolved, on another connection, while this sync ran: it wrote nothing after
-    /// that. Sync again.
+    /// A fault was resolved, or the database moved into this library with
+    /// [`crate::move_to_library`], on another connection, while this sync ran: it wrote nothing
+    /// after that. Sync again.
     #[error("a fault was resolved while this sync ran; sync again")]
     ResolvedMeanwhile,
+    /// The database moved out of this library with [`crate::move_to_library`], on another
+    /// connection, while this sync ran: it wrote nothing after that. Sync the library it moved to
+    /// instead, and never this one again on this database.
+    #[error("the database moved to another library while this sync ran")]
+    MovedMeanwhile,
+    /// The database moved out of this library with [`crate::move_to_library`]: every sync,
+    /// upload, download and fetch of it, [`crate::may_drop`] and [`crate::note_files`] on this
+    /// database are refused, before they reach the server or write anything. `to` is the library
+    /// it moved to from there, or on to since; sync that one instead.
+    #[error("the database moved from this library to another")]
+    MovedAway { to: fongo_sync_protocol::LibraryId },
     /// [`crate::resend_all`] was called with no fault stored. Nothing changed.
     #[error("no fault in the server's log is stored to resolve")]
     NoLogFault,
@@ -118,7 +130,9 @@ pub enum Error {
     TransactionEnded,
     /// The connection cannot be trusted: SQLite has a transaction open on it, or sqlx counts one
     /// that SQLite does not have. Either a sync found it so before reading or writing anything, or
-    /// a sync that failed left it so, and `source` is that failure. Finish a transaction the
+    /// a sync that failed left it so, and `source` is that failure; or [`crate::move_to_library`]
+    /// found sqlx counting a transaction SQLite does not have, and changed nothing. Finish a
+    /// transaction the
     /// application opened; otherwise close the connection, awaiting the close, before writing
     /// anything more, and open a fresh one. A pooled connection is detached and closed rather
     /// than given back.

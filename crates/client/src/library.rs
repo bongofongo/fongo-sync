@@ -27,6 +27,15 @@ use crate::transport::{Method, Transport};
 /// A server that requires an entitlement refuses this call with
 /// [`ErrorCode::NotEntitled`]; use [`create_library_with_entitlement`] there.
 ///
+/// A server never creates a library id again once it deleted the library: the call then fails
+/// with [`ErrorCode::LibraryDeleted`], as when a create whose answer was lost is repeated after
+/// the deletion, read from the device list the call reads once the id is refused; see
+/// [`Standing`](crate::Standing). It fails with [`ErrorCode::LibraryLapsed`] where the library
+/// under this id exists and its subscription lapsed, which lasts only until it is renewed: the
+/// library may be this device's own, from a create whose answer was lost. Keep the credentials,
+/// with their creation still pending, and call again once the subscription is renewed; never
+/// drop pending credentials on this refusal.
+///
 /// A server over a temporary limit, such as one on how often libraries are created, refuses with
 /// [`ErrorCode::RateLimited`], also when the call checks whether a lost create took effect
 /// ([`Error::is_temporary`]): whether the create took effect is then unknown. Call again later
@@ -49,9 +58,10 @@ pub async fn create_library_with<T: Transport>(
 /// [`Credentials::for_new_library`], store them with a flag of the application's own saying that
 /// the creation is pending, obtain a token for their library id, then call. Clear the flag once
 /// the call succeeds, and never call this or [`create_library_with`] with stored credentials
-/// whose creation is not pending: were the library deleted from the server, the call would
-/// quietly create it again, empty, and every other device would be refused as
-/// [`ErrorCode::UnknownDevice`].
+/// whose creation is not pending. A server that deleted the library refuses its id, and the call
+/// fails with [`ErrorCode::LibraryDeleted`]; but one that keeps no record of the ids it deleted
+/// may, once it drops the library's storage, create it again, empty, and every other device would
+/// then be refused as [`ErrorCode::UnknownDevice`].
 ///
 /// A create whose response was lost is repeated with the same credentials, and any token, an
 /// expired one included: whatever order the server checks the token and the library's existence
@@ -73,6 +83,11 @@ pub async fn create_library_with<T: Transport>(
 ///   existence first, the library these credentials created lists this key removed, which
 ///   [`join_library_with`] restores. Otherwise make new credentials and get a token for them;
 ///   with random ids this practically never happens.
+/// - [`ErrorCode::LibraryDeleted`]: the server deleted the library under this id and will not
+///   create it again; see [`Standing`](crate::Standing).
+/// - [`ErrorCode::LibraryLapsed`]: the library under this id exists and its subscription lapsed;
+///   it may be this device's own, from a create whose answer was lost. Keep the credentials, with
+///   their creation still pending, and call again once the subscription is renewed.
 /// - [`Error::Transport`]: whether the create took effect is unknown. Call again with the same
 ///   credentials.
 pub async fn create_library_with_entitlement<T: Transport>(
@@ -126,6 +141,12 @@ async fn create<T: Transport>(
         ) => match created_before(&rpc, library, device, &recovery).await {
             Ok(Some(devices)) => devices,
             Err(error) if error.is_temporary() => return Err(error),
+            Err(
+                gone @ Error::Server {
+                    code: ErrorCode::LibraryDeleted | ErrorCode::LibraryLapsed,
+                    ..
+                },
+            ) => return Err(gone),
             Ok(None) | Err(Error::Server { .. }) => return Err(refused),
             Err(error) => return Err(error),
         },

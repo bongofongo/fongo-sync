@@ -24,10 +24,12 @@
 //! transaction or savepoint it works in (indexed reads of the kernel's meta table and one pass
 //! over the schema), whether the kernel's tables are there, of which layout, and whether capture
 //! is suspended; what it refuses, it refuses before changing anything.
+//! [`Replica::installed_state`] reads the same and refuses nothing: the rules below are those of
+//! every other call.
 //!
 //! - Tables of a later layout than this build's are refused by every call
 //!   ([`Error::NewerLayout`]).
-//! - Tables of layouts 3, 4 and 5 are upgraded by `install`, `install_step`, `resume` and
+//! - Tables of layouts 3, 4, 5 and 6 are upgraded by `install`, `install_step`, `resume` and
 //!   `suspend`, removed by `uninstall`, and read by `suspended`; every other call refuses them
 //!   ([`Error::OlderLayout`]).
 //! - Tables of any other layout, or that record none, are removed by `uninstall` and refused by
@@ -46,6 +48,16 @@
 //!   `collect`, `collect_step`, `apply`, `purge_step` and `uncollected_rows` refuse
 //!   ([`Error::Suspended`]); the reads, `acknowledge` and `release_bases` answer as at any other
 //!   time.
+//! - Under a SQLite that writes a real in JSON otherwise than SQLite 3.54.1 does, `install`,
+//!   `install_step` and `resume` refuse a registry keying a collection by a column of `REAL`
+//!   affinity, and every call refuses where it meets a real in a natural key
+//!   ([`Error::RealKeys`]). Under one that writes reals as 3.54.1 does, the first install,
+//!   resume, collect or apply after tables of an earlier layout are upgraded whose registry
+//!   holds a collection moves what another SQLite recorded for its rows keyed by reals to the rows
+//!   it stands for, marks the rows a mark another SQLite wrote may stand for, and collects the
+//!   rows and removals such a record or mark left unsent; every collect and apply marks the rows
+//!   the marks made since may stand for. A build of an earlier layout refuses every call on
+//!   tables this build has installed.
 //!
 //! Every call that writes, called with no transaction open, takes SQLite's write lock with its
 //! first statement, so while another connection writes it waits in the busy handler. Called
@@ -69,6 +81,10 @@
 //! named as one of the kernel's would be taken for it; `install`, `install_step` and `resume`
 //! refuse a trigger of the application's named as a capture trigger they would make
 //! ([`Error::Reserved`]).
+//!
+//! Keys of `fongo_meta` that begin `app:` are left to the application and the crates built on
+//! the kernel: the kernel writes none, and removes them only with the table, which `uninstall`
+//! drops.
 //!
 //! # Files
 //!
@@ -148,8 +164,11 @@ mod db;
 mod error;
 mod files;
 mod image;
+mod key_text;
+mod marks;
 mod reconcile;
 mod registry;
+mod rekey;
 mod replica;
 mod store;
 mod tables;
@@ -158,8 +177,10 @@ pub use error::{Error, Refusal, Result};
 pub use files::{FileChanges, FilePage, FilesFrom, PurgeFrom, Purged, Referred, Settling};
 pub use fongo_sync_core as core;
 pub use fongo_sync_protocol::{ContentHash, FileRef};
+pub use marks::Mark;
 pub use registry::{Collection, Fetch, Field, Key, Kind, LocalDefault, Registry};
 pub use replica::{
-    Applied, COLLECT_ROWS, Collected, Conflict, Declared, Held, HeldReason, Inspection, Made,
-    Outbox, Replica, Resume, SharedNode, TooLarge, Touched, Unsendable, Unsent, installed,
+    Applied, COLLECT_ROWS, Collected, Conflict, Declared, Held, HeldReason, Inspection, Installed,
+    Made, Outbox, Replica, Resume, SharedNode, Suspension, TooLarge, Touched, Unsendable, Unsent,
+    installed,
 };

@@ -78,6 +78,17 @@ pub enum Error {
         "the sync kernel's tables are of layout {found:?}, which this build cannot upgrade to layout {known}; uninstall them first"
     )]
     UnknownLayout { found: Option<i64>, known: i64 },
+    /// A natural key of `collection` holds, or may hold, a real, and the SQLite linked (`release`)
+    /// writes a real in JSON as other text than the kernel keys a row by, which is SQLite
+    /// 3.54.1's: the key the capture triggers write for such a row would not name it, or name
+    /// another. An install refuses a registry that keys a collection by a column of `REAL`
+    /// affinity, and every call refuses where it meets a real in a natural key, before changing
+    /// anything. A SQLite that writes reals as 3.54.1 does (3.54.1 and 3.55.0 were checked to)
+    /// opens the database as it was left.
+    #[error(
+        "`{collection}` is keyed by reals, and SQLite {release}, linked here, writes a real as other text than the sync kernel keys a row by; link SQLite 3.54.1 or later"
+    )]
+    RealKeys { collection: String, release: String },
     /// [`crate::Replica::declare_same`] refused to make two rows one; nothing was written.
     #[error("two rows cannot be declared the same: {0}")]
     Refused(#[from] Refusal),

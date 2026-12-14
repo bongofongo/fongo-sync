@@ -41,6 +41,7 @@ pub fn runner(cases: u32) -> TestRunner {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(512),
+        max_shrink_time: crate::support::shrink_time(),
         ..Config::default()
     })
 }

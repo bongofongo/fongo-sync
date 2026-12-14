@@ -177,13 +177,10 @@ fn a_file_field_is_a_plain_field_merged_by_clock_outside_keys_and_sets() {
     );
     for (strategy, reports) in [(Strategy::Max, false), (Strategy::Lww, true)] {
         let mut c = books();
-        c.fields.push(Field {
-            name: "cover".into(),
-            kind: Kind::File,
-            strategy,
-            reports_conflicts: reports,
-            fetch: Default::default(),
-        });
+        let mut cover = Field::new("cover", Kind::File);
+        cover.strategy = strategy;
+        cover.reports_conflicts = reports;
+        c.fields.push(cover);
         assert!(Registry::new(vec![c]).is_err(), "{strategy:?} {reports}");
     }
     let schema = Registry::new(vec![books().file("cover")])
@@ -817,7 +814,7 @@ async fn an_upgrade_indexes_the_files_already_held() {
         }
         let refused = one.refers(&mut b, &[hash(1)]).await;
         assert!(
-            matches!(refused, Err(Error::OlderLayout { found, known: 6 }) if found == layout),
+            matches!(refused, Err(Error::OlderLayout { found, known: 7 }) if found == layout),
             "{refused:?}"
         );
         one.install(&mut b).await.unwrap();
@@ -1850,7 +1847,7 @@ async fn an_upgrade_records_which_fields_name_files_with_it() {
                 records,
                 [
                     ("files:books".into(), String::new()),
-                    ("layout".into(), "6".into()),
+                    ("layout".into(), "7".into()),
                     ("plain:books".into(), "cover,title".into()),
                 ]
             );

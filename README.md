@@ -13,6 +13,9 @@ nothing about any particular application.
 | `fongo-sync-sqlite` | the storage adapter: change capture by trigger, the core's facts kept in SQLite, and every row written as the core plans it. |
 | `fongo-sync-protocol` | the wire protocol: batch encoding, keys, encrypted and signed batches, request signatures, recovery codes, the format of stored files and server messages. Builds for `wasm32-unknown-unknown`. |
 | `fongo-sync-client` | a device's side: creating and joining a library, and one sync round against a server, over a transport the application implements with its own HTTP client. |
+| `fongo-sync-app` | what an application around a synced library would otherwise write for itself. So far `Library::open`, which runs the application's migrations with change capture suspended around them, resumes capture an earlier open left suspended and installs the registry, then takes what is left in paced steps; and `Pacer`, the write-lock budget a library's sync shares with the application's own bulk writers, so that together they leave SQLite's write lock free as often as a sync alone does. |
+| `fongo-sync-http` | `HttpTransport`, the client's transport over HTTP (reqwest and rustls) for an application without an HTTP client of its own: only a server's root, `https://` but on this computer or a private network, no redirects or retries, every answer bounded, and nothing of a request's target, headers or body in an error or a log line. |
+| `fongo-sync-testkit` | for an application's tests: a server in memory that follows the protocol and can be told to fail as a real one does, served directly as a transport or on a loopback port; and several replicas of the application's own schema synced through it, with a check that they converge. |
 
 An application declares its synced tables in a `Registry`, calls `Replica::install` when it opens
 its database, `Replica::collect` to turn local writes into changes, and `Replica::apply` to merge
@@ -27,13 +30,16 @@ a new row written again after the rows naming it is collected with all of them. 
 in a collection's tables when it is first installed in steps are recorded by that install and
 adopted by the steps after it, in batches, as a whole install at that moment would adopt them;
 what the application writes meanwhile is collected after them as its edits. The kernel's tables
-are of layout 6: a build of layout 3 or 4 refuses to install over them and one of layout 5
-refuses every call on them, and this one upgrades layouts 3, 4 and 5 in place at its next
+are of layout 7: a build of layout 3 or 4 refuses to install over them and one of layout 5 or 6
+refuses every call on them, and this one upgrades layouts 3, 4, 5 and 6 in place at its next
 install or suspend. Every call reads the layout first: this build refuses tables of a later
-layout in every call, and layouts 3, 4 and 5 in every call but `install`, `install_step`,
+layout in every call, and layouts 3 to 6 in every call but `install`, `install_step`,
 `resume`, `suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that
 needs them fails with `Error::NotInstalled`, and with some of them missing every call but
-`uninstall` fails with `Error::Corrupt`.
+`uninstall` fails with `Error::Corrupt`. `Replica::installed_state` says which of these the
+tables are, refusing none, and whether capture is suspended and why (a suspend recorded, or
+collections whose triggers are gone), for an application that decides before it installs,
+upgrades or resumes; `installed` answers only whether they are there at this build's layout.
 
 Within one collect, rows are dated in the order the application wrote them. The capture
 triggers number every write to a synced row, in the write's own transaction, and a collect,
@@ -54,6 +60,23 @@ place, even if it was written again while suspended. That rule is permanent: lat
 it. A row that cannot be collected yet, such as
 one naming a row that has no entity yet, waits, and is dated when it is collected at last, so it
 can come after rows written later.
+
+An application that times its syncs by its writes takes a `Mark` with `Replica::mark`, as a sync
+starts: the database's node and the number of the last write counted, which it may store and
+compare across restarts. `Replica::unsent_since(conn, &mark)` then gives when the triggers stamped
+the first and the last of the writes counted after the mark that no collect has taken. A row a
+collect held back, such as one that cannot be sent as written or one waiting on another, is left
+out until the application writes it again, whatever the mark, so a row that waits does not keep a
+sync due. A mark past the count, as after the database was put back from an older copy, counts
+every write since the install, but only until the count reaches the mark again: then the first
+answer is a false `None`, and the writes made since the copy are left out after it. A count lost
+otherwise goes on past every row still marked and every write a collect looked at.
+`Replica::undelivered(conn)` gives the clocks of the first and
+the last change in the outbox not yet acknowledged, as after a send that failed. Count those
+toward a sync being due only after a sync failed, under its back-off: a sync that succeeds can
+leave changes in the outbox while the log is still being hashed, and counting them then would make
+every tick due. With the `testing` feature, `Replica::date_writes` stamps the writes counted after
+a mark with a time a test chooses, since the triggers stamp the wall clock in SQL.
 
 A registry only grows: a field is never left out of one. A field the application no longer uses,
 whose column it drops or renames, is retired with `Registry::retire`: neither captured nor shown,
@@ -113,8 +136,9 @@ that hold them on two replicas each waits on the other); a local dependent namin
 table or column that does not exist; a local default whose SQL does not prepare; and a
 connection that binds to a statement (`SQLITE_LIMIT_VARIABLE_NUMBER`) fewer variables than the
 kernel's widest statement binds, 11, or than writing a row of a collection binds: one per field,
-one per local default given as a value, and one for the key. A connection that lowers the limit
-after the install holds the rows it cannot write, each reported in `Applied::held` with
+plus one per local default given as a value and one for a minted key, or, for a natural key, the
+more of those defaults and its columns. A connection that lowers the limit after the install
+holds the rows it cannot write, each reported in `Applied::held` with
 `HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
@@ -125,66 +149,114 @@ the single update trigger of earlier builds, an update off the key costs 8 to 13
 names key columns without changing them (`SET k = k, n = n + 1`, a write of every column,
 `SET rowid = rowid`) costs 5% more on a natural collection and 10% more on a minted one; a
 minted key moved costs 8% more; and an install costs 43% more at each open, for 40
-collections, and 28% more the first time. An
-application that uses `REPLACE`, or an insert or update `OR REPLACE`, on a synced table with a
-unique index must write with `PRAGMA recursive_triggers` on: with it off SQLite runs no trigger
-for a row such a statement removes because another row takes its value, so the removal is never
-collected and the row stays on the other devices. With it on the removal is sent as a delete. A row
-`REPLACE` writes at its own key is an edit of the record there, and only its changed fields are
-sent, where SQLite runs no delete trigger for the row it replaces, as with the pragma off. That
-rule is permanent: later versions keep it. With the pragma on, this version collects such a
-replace as the removal of the row and a new record at its key, as it collects a `DELETE` and an
-`INSERT`. A natural
-key holds integers and text. A blob written to a natural key column fails the statement that
-writes it, with SQLite's `JSON cannot hold BLOB values`, as the key the capture triggers record
-is JSON, which holds no blob; an install or resume that finds one already there refuses with
-`Error::Registry`, changing nothing. An install looks in a collection's key columns when it
-first takes in the collection's rows, and when the capture triggers on its table are not the ones
-it lays, as after a build that let blobs through; a resume looks in those of every collection it
-compares with its images. Neither looks otherwise. A real in a key is recorded as the SQLite linked writes it in JSON: the release this
-workspace bundles (3.46) writes 15 significant digits, and later ones write every digit. So a
-natural key column that holds reals ties every device, and every reopening of a database, to
-one SQLite release: a key recorded by one release is not the key another records for the same
-row. A change carries text as UTF-8. A row cannot be sent as written if it holds text that is not UTF-8, in a
-field or in its natural key, or if its natural key holds a real the key recorded for it does
-not carry: one of more digits than the key holds, so that the key does not find the row, or an
-infinity, which no device receiving it could record. Such a row is not sent altered: every
-collect holds it back whole and reports it (`Collected::unsendable`, `Applied::unsendable`, and
-`SyncReport::applied.unsendable` from the client, each with the bytes of the key recorded, as
-two keys that are not UTF-8 may read alike), as it holds a row too large to send, and sends and
-receives everything else. A row that the key recorded for a held row also finds, as the key 15
-digits record for 1/3 finds 0.333333333333333, is not held with it: it is sent, and takes changes
-from elsewhere, as any row. A real is compared with infinity only where a key holds a real, so
-text such as `Inf` beside a real in a key is sent. The row stays marked and is sent by the first collect after the
-application has rewritten the value; one the application removes is forgotten. Rows an install
-or a resume finds, and rows over which a registry newly declares a field, are held the same
-way. A row whose key moved to one that cannot be sent is removed at the old key, as any row
-whose key changes is, and held at the new one. A held row is read again by every collect, step
-and apply until it is mended, as a row too large to send is, and a step takes at least as many
-rows as it holds back ahead of them, so it may collect more than it was asked for. Looking for
-rows their keys do not find adds about a tenth to the collect of a collection whose key holds
-reals, and nothing measurable to any other. A database an earlier build collected may already
-have sent text altered: this build sends such a row again only when it is next written, and a
-resend sends what was recorded, altered. A row an earlier build left unsent for a real in its
-key is sent, or held, once it is next written or capture is resumed. A row of a natural collection whose key changes is
-removed at the old key and made at the new one. One that is back at the key it was last
-collected at by the next collect, by whatever way and edited or not, is the record it was, and
-only its edits are sent. One that reaches a key another row was collected at is sent as a new
-record there, as a row inserted there is, so it outlasts a removal of that key made elsewhere
-meanwhile; so is a row that comes back to its own key after resting at a key another row was
-collected at. What tells a row that came back from another row is a number the row's mark
-carries from the key it left, kept as a negative `gone` in `fongo_dirty`; the layout is still 6.
-A build from before reads such a mark as it reads one that carries nothing, and the triggers
-its install lays carry nothing, so under it a row moved into a key another row left is sent as
-edits of the record at that key, as that build always sent it, and nothing else differs. A
-resume forgets what the marks carry, since rows may have moved unseen while capture was off:
-a row that comes back to its key after one is sent as a new record. A collection can also
-declare:
+collections, and 28% more the first time.
+
+An application edits a row with an upsert (`INSERT … ON CONFLICT DO UPDATE`) or an `UPDATE`, not
+with `REPLACE`. The rule for `REPLACE` is stated for `PRAGMA recursive_triggers` off, SQLite's
+default: a row `REPLACE` writes at its own key is an edit of the record there, and only its
+changed fields are sent, since SQLite runs no delete trigger for the row it replaces. That rule
+is permanent: later versions keep it. With the pragma on, `REPLACE` at a row's own key is a
+delete and a create: the record there is removed and a new one made at its key, as for a
+`DELETE` and an `INSERT`. An application that uses `REPLACE`, or an insert or update
+`OR REPLACE`, on a synced table with a unique index all the same must write with the pragma on:
+with it off SQLite runs no trigger for a row such a statement removes because another row takes
+its value, so the removal is never collected and the row stays on the other devices. With it on
+the removal is sent as a delete.
+
+A natural key holds no blob. A blob written to a natural key column fails the statement that
+writes it, with SQLite's `JSON cannot hold BLOB values`, as the key the capture triggers record is
+JSON, which holds no blob; an install or resume that finds one already there refuses with
+`Error::Registry`, changing nothing. An install looks in a collection's key columns when it first
+takes in the collection's rows, and when the capture triggers on its table are not the ones it
+lays, as after a build that let blobs through; a resume looks in those of every collection it
+compares with its images. Neither looks otherwise.
+
+A natural key is recorded as the JSON array of its values, in the text SQLite 3.54.1's
+`json_array` writes: a real as `printf("%!0.17g")`, seventeen significant digits, or the fewest of
+fifteen or sixteen that read back as the same real where the seventeenth falls on a rounding edge.
+The kernel writes that text itself, by integer arithmetic alone, so it is the same on every
+platform, and reads a key's values back itself, so a key finds its row exactly. The capture
+triggers write a key with the SQLite linked, since they run in the application's own writes, and a
+release that writes a real otherwise, as SQLite 3.46 does with fifteen digits, writes one text for
+every real within half a unit of the fifteenth digit, and one rounding without a wider float may
+write it a unit off: its marks would name another row, or none. So every device that syncs a
+natural key holding reals must link a SQLite that writes reals in JSON as SQLite 3.54.1 does.
+3.54.1 and 3.55.0 were checked to, byte for byte over about 650,000 reals; 3.53.1 and the
+releases before it write fifteen digits; any release is checked when it is linked. The kernel
+reads, once in a process, how the SQLite linked writes a few hundred reals that tell the ways
+apart, and under one that writes them otherwise an install refuses a registry keying a
+collection by a column of `REAL` affinity (declared `REAL`, `FLOAT` or `DOUBLE`, say), and every
+call refuses where it meets a real in a natural key, all with `Error::RealKeys` and before
+changing anything; the bundled SQLite of this workspace is such a release, so its own tests of
+real keys check the refusal, and `make test-sqlite SQLITE_SRC=<dir>` runs them under another. No
+key is read back through SQLite's JSON for its reals.
+
+A database kept under a release writing fifteen digits, by an earlier build or by the capture
+triggers while this one refused, holds records and marks under that text, and two rows it writes
+alike under one record; and that build may have taken the mark of one row for the mark of
+another, so that a new row or a removal went unsent. After this build upgrades the kernel's tables
+of an earlier layout, the first install, resume, collect or apply under a SQLite writing reals as
+3.54.1 does whose registry holds a collection moves each of its records to the row it stands for:
+the row whose key values its gid derives from (a reference among them read as the gid of the row
+it names, as a collect reads it), else the row holding the values of the record's image (that
+build may have collected another row into it), unless that build marked a removal at the record's
+text, which may be the removal of the row the gid stands for; a record standing for neither has
+lost its row. A text stands for the rows within a unit of its fifteenth digit. It sends, as made
+then, the removal of each record keyed by a real whose row is gone and whose key no mark names;
+and a row keyed by a real that no record, mark or found row then stands for is collected as a new
+row, dated as an install dates the rows it adopts, so what was written to it elsewhere wins over
+it. Such rows are collected together, in one step even through `install_step`: an upgrade over
+many of them holds SQLite's write lock for about 0.25 ms a row. That call, and every collect and
+apply for the marks made since the last, marks each row that a mark of fifteen digits or fewer may
+stand for, and sends a removal or move such a mark records for each record it may stand for whose
+row is gone: another program linking such a SQLite may write the tables between two collects. No
+row is removed but one the application removed, and no edit goes to another row. That call reads
+every record and found row keyed by a real, and every row, of a collection whose key may hold a
+real: one with a key column not of text affinity in a table that is not strict, or declared `REAL`
+or `ANY` in a strict one; no other call reads any of it. An earlier build refuses a database this
+build has installed, so none keeps it under fifteen digits after. What such a build did before
+stands: an edit it made to a row and sent as another row's, which the upgrade then sets back, is
+lost, and the row it was made on is collected as an install dates the rows it adopts. A row such a
+build took in from another device under the record of a row it writes alike, and that the
+application removed here before the upgrade, stays on the other devices, as this device holds no
+record of it as a row of its own.
+
+A change carries text as UTF-8. A row cannot be sent as written if it holds text that is not
+UTF-8, in a field or in its natural key. Such a row is not sent altered: every collect holds it
+back whole and reports it (`Collected::unsendable`, `Applied::unsendable`, and
+`SyncReport::applied.unsendable` from the client, each with the bytes of the key recorded, as two
+keys that are not UTF-8 may read alike), as it holds a row too large to send, and sends and
+receives everything else. A row whose key reads as a held row's key reads, with a replacement
+character for each byte that is not UTF-8, is not held with it: it is sent, and takes changes from
+elsewhere, as any row. The row stays marked and is sent by the first collect after the application
+has rewritten the value; one the application removes is forgotten. Rows an install or a resume
+finds, and rows over which a registry newly declares a field, are held the same way. A row whose
+key moved to one that cannot be sent is removed at the old key, as any row whose key changes is,
+and held at the new one. A held row is read again by every collect, step and apply until it is
+mended, as a row too large to send is, and a step takes at least as many rows as it holds back
+ahead of them, so it may collect more than it was asked for. A database an earlier build collected
+may already have sent text altered: this build sends such a row again only when it is next
+written, and a resend sends what was recorded, altered.
+
+A row of a natural collection whose key changes is removed at the old key and made at the new one.
+One that is back at the key it was last collected at by the next collect, by whatever way and
+edited or not, is the record it was, and only its edits are sent. One that reaches a key another
+row was collected at is sent as a new record there, as a row inserted there is, so it outlasts a
+removal of that key made elsewhere meanwhile; so is a row that comes back to its own key after
+resting at a key another row was collected at. What tells a row that came back from another row is
+a number the row's mark carries from the key it left, kept as a negative `gone` in `fongo_dirty`.
+A resume forgets what the marks carry, since rows may have moved unseen while capture was off: a
+row that comes back to its key after one is sent as a new record. A collection can also declare:
 
 - identities, such as an ISBN column. When two replicas create the same thing independently,
   the two entities become one on every replica: the kernel records that their ids are aliases,
   keeps one row, points every reference at it, and merges the live members' fields as each field
   merges, by clock or by greatest value.
+  An edit of such a record goes to every live member, so that it stays shown while any of them
+  lives: it costs one change per live member for each field it sets, and a group shrinks only as
+  its members die. A replica that sees members die with their owners, such as books on a shelf
+  deleted, sends each write the row showed that only they held, with its clock, to every member
+  left live; a member deleted lends nothing.
   An identity's own fields merge by clock: a registry with one that merges by greatest value is
   refused when it is made, since a value a row gave up would come back as its record's greatest
   and join the row to whichever row took the value next.
@@ -299,6 +371,46 @@ references, each by bytes. Numbers compare exactly as numbers, an integer just b
 equal value, and two values are equal only when identical, so the integer 1 and the real 1.0 stay
 different values.
 
+A field declared with `Collection::field_stamped` is dated by a stamp the application writes beside
+it: another field of its collection, merged by greatest value, holding milliseconds since the Unix
+epoch. Each write to the field, and each value of it an install adopts, takes the stamp its row
+holds as its clock's wall time, with the counter and node of the reading it would otherwise have
+taken; it then merges by clock as any field does, so the latest stamp wins, then the greater
+counter, node and value. A stamp more than a day past the wall time at which the row was last
+written on the device that collects it, or at which a device adopts the row at an install, counts as
+a day past that time, both where it dates the write and in the stamp field, which is sent with that
+value and written back to the row with it: a stamp written wrong, as one in microseconds, holds the
+field for a day at most. As the bound is the time of the write, a row collected at once, later, or
+in steps keeps the same stamp. The bound is the device's wall time, not its clock's reading, which a
+change dated ahead moves on, so a kept stamp that another replica takes for a reading never carries
+the bound further. It bounds the stamps an application writes against the time on the device that
+writes them, not how far a device's clock may run ahead: a device whose clock is ahead bounds them
+against its own time, and its writes are dated as its clock reads. A stamp that is NULL, not an
+integer or negative dates the write as an adopted row is, before every stamped write, and is
+collected as NULL, so it holds no greater value in the stamp field either. On such a field a later
+write on one device no longer comes after an earlier one: a write stamped before the value its
+replica holds loses at once, and the kernel writes the winner back into the row, though the write is
+sent; two writes one device stamps alike, as when the application changes the field and leaves its
+stamp, can share a clock, and the greater value wins. So a row deleted and made again at its key
+with a stamp before the one its value held, or with none, shows that value again as soon as it is
+collected: the deletion ended the row, not the value, and a value the application means to replace
+it with takes a later stamp.
+
+A stamp is not a reading of any replica's clock: collecting or applying one moves no clock, and
+neither is taken as a sign that two databases write as one node. A replica whose registry declares
+the field without stamping it, of an earlier build or not, takes a stamp as a reading: its clock
+moves up to the latest stamp it receives, as to any change a clock dated ahead, and so does a
+replica whose registry lacked the collection once it upgrades to such a registry, as it replays the
+changes it kept. Such a replica collects the stamp field as written, without the bound of a day. A
+replica whose registry lacks the collection moves its clock for none of them, though it, like one
+that declares the field without stamping it, can report two writes stamped alike as one node.
+`SyncReport::ahead` reports a write stamped ahead as it reports a change a clock dated ahead. How a
+field is dated is neither recorded nor sent: a registry may stamp a field it declared before, or
+stop, and nothing else changes. A replica keeps the writes to a field its registry does not declare,
+of a collection it does, by clock: once a later registry declares a stamp field there, the replica
+holds the latest of the stamps it received before, not the greatest, until a greater one is written.
+A stamp field declared with its collection has no such gap.
+
 A replica keeps the changes to a collection its registry lacks for a later registry that has it,
 one value for each field and clock: the greater of two, but never one the later registry would
 ignore in place of one it keeps. That is exact for every field merged by clock or by greatest
@@ -408,10 +520,11 @@ this revision adds carry one too, though every client that reads `fallback` know
 `{"code": "library_lapsed", "message": "...", "fallback": "not_entitled"}` (402: the library's
 subscription lapsed past the read-only stage, and the server serves nothing of it until it is
 renewed) and `{"code": "library_deleted", "message": "...", "fallback": "library_not_found"}`
-(410: the server deleted its copy). A client reads each field of the body on its own, so that a
-`message` or `fallback` it cannot read loses no `code`, and acts on `code` where it knows it,
-otherwise on `fallback` where it knows that; a body whose code and fallback it knows neither of,
-or that it cannot read, is a refusal it does not know, never a malformed answer.
+(410: the server deleted its copy, answered on every route of the library; it never creates the
+id again, refusing a create with `library_exists`). A client reads each field of the body on its
+own, so that a `message` or `fallback` it cannot read loses no `code`, and acts on `code` where it
+knows it, otherwise on `fallback` where it knows that; a body whose code and fallback it knows
+neither of, or that it cannot read, is a refusal it does not know, never a malformed answer.
 
 `fongo-sync-client` drives a `Replica` against such a server: `sync` reads what devices appended
 after its cursor, refuses envelopes it cannot trust, waits at one from a signer the device list
@@ -489,8 +602,9 @@ behind its cursor, or a server withholding the newest envelopes, is not detected
 stay with the application; the client stores only its cursor, the digest of the envelope there
 and the fingerprint, the envelope it is sending, where its recent envelopes landed and where its
 pull stopped, a fault it found, the conflicts no sync has returned yet, and, for files, what is
-to upload and download, files appended without their claims, and contents to retire, in tables
-of its own, which record their own layout.
+to upload and download, files appended without their claims, contents to retire, and the
+contents its state refers to with when it last asked the server about each, in tables of its
+own, which record their own layout.
 A device makes its credentials and stores them before creating or joining a library, so that a
 create or join whose response is lost can be repeated with the same result; each registers the
 device's wrap key and a membership proof, which shows the library's other devices that whoever
@@ -506,6 +620,14 @@ what to tell the user and do. A library that is not entitled is read-only: its s
 receive, and the device's own edits wait in its outbox until a renewed entitlement lets the next
 sync send them. Where the server offers files, `library_status` reads whether the library is
 entitled and `present_entitlement` hands the server a renewed token.
+A device moves to another library, as when the server deleted this one, with `move_to_library`,
+after creating or joining that library and before switching to its credentials, ideally in the
+transaction that records the switch: it keeps its replica, entity ids, node and clock, puts
+everything it holds in its outbox again, drops its record of the old library and refuses every
+later sync and transfer of it, so that rows the devices shared arrive once from each and the merge
+keeps one copy, and the outbox goes to the new library alone. The new library's first sync reads
+its log from the start, its next transfers walk the state's references into its queues, and the
+device never retires a file there, its state holding changes from outside that log.
 `list_devices` lists the library's devices, and `remove_device` removes one, such as a lost phone,
 or this device as it leaves: the server refuses every request of the removed device, closes its
 notification channel, which `channel_closed` says not to open again, and stops waiting for it
@@ -647,8 +769,38 @@ few indexed lookups per file and a read of the rows held back, never a scan of t
 
 The client moves files' bytes through two durable queues, filled by the envelopes it seals, by
 the files each operation makes an automatic field name (`FileChanges::automatic`), by the files
-a claim finds missing, by `fetch`, and by a walk of the state's references after an upgrade or a
-change of fetch modes. An application using it implements `FileStore` over its own storage and:
+a claim finds missing, by `fetch`, by a walk of the state's references after an upgrade or a
+change of fetch modes, and by the look each `upload` takes first at the contents the state
+refers to. That look makes sure the server holds every such content the store holds, whoever
+named it, so that a file another device named and could not upload, because it named it without
+its bytes or was removed first, is not lost while this device holds it: the client asks the
+server about each content the state refers to the run after an operation names it anew and then
+once a day, in lists of at most `max_query_ids`, and queues for upload those the server lacks
+that the store holds, leaving a file queued already to its own wait and refusal, and forgetting
+one queued so once the store no longer holds it or the state no longer refers to it. Those lists
+are the only questions an upload asks about which contents the server holds. A queued file whose
+content the look asked about goes by that answer. One only the look queued whose content is due
+to be asked about again waits for the run whose look asks about it, the lists taking contents in
+the order they came due, one named anew as it is named and one asked about a day after, so that
+no stream of contents named anew holds back one asked about before: a walk of the state's
+references, after an upgrade or a change of fetch modes, leaves uploads to the look, so however
+many contents it finds, nothing is sent ahead of the look, which reaches them all in turn. A
+content kept with a time past the clock, named or asked about while the clock ran ahead, is due
+at once, after those due already, rather than once the clock reaches that time. Any other upload
+is tried without asking, as the look drops the upload of each content it finds the server
+holds, its store lookup and size checked before anything is sent. What it asks follows the
+state, which every device shares, and never what the store holds or what is queued, so the
+server learns nothing of what a device holds or lets go of from it, nor of a file it holds and
+cannot send. On an idle library the look costs a query a day for each list of the contents the
+state refers to, and a store lookup only for one the server lacks. The server learns that a
+device holds a file only when the device starts to send it, which it does for a file the server
+lacked when the look last asked about it, and, without asking, for one the server may hold
+complete already: one the look asked about less than a day before, which another device may have
+completed since; one this device queued as it sealed it or as a claim found it missing, whose
+claim already told the server that this device named it; or one queued under an earlier layout.
+`may_drop` asks the server about the contents named, and so shows it which contents this device
+holds and may let go of; retiring asks about contents nothing refers to, among them those this
+device uploaded. An application using it implements `FileStore` over its own storage and:
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);
@@ -662,7 +814,9 @@ change of fetch modes. An application using it implements `FileStore` over its o
    the server may delete meanwhile;
 5. keeps the store's promises for partial files, below, and may delete partial files that no
    queue row names, which a crash can leave, while no transfer runs;
-6. calls `note_files` for operations it runs itself.
+6. calls `note_files` for operations it runs itself;
+7. keeps, as well as every file a row names, every content `queued_uploads` lists: contents still
+   to be uploaded from this device, queued or parked after a failure or a refusal.
 
 A store that cannot serve a file now, as when the folder holding it is away, answers
 `StoreError::not_now` for it, from any operation: a transfer run lets go of that file and leaves
@@ -674,8 +828,7 @@ meanwhile does not count either, and the run takes the next in its place. A `dis
 is the exception: what became of the file is decided by then and stands, whatever `discard`
 answers, and a partial file it does not drop is left behind, as a crash can leave one. Every run
 that passes a file away still pays two short write transactions for it, to take and let go of
-its hold, and an upload's run a place in a query to the server, which asks about the files it
-passes over in lists of up to 100.
+its hold.
 
 `may_drop` says yes only when no upload of the content is queued, no automatic field names it,
 nothing of the device's own that could name it is unsent, being sent or appended without its
@@ -815,6 +968,16 @@ One chain, each link checked against the one above it:
    other layouts, and makes another connection write in the middle of every call that writes;
    `tests/bench.rs` requires a small batch, with a field naming files or without, and each
    question about files to run the same statements in a large library as in a small one.
+   `make speed` runs the speed suite, which is not part of `make check`: it is run before a
+   release (`make release-check`) and on changes to the paths that collect, apply, send, join,
+   open and upgrade. `tests/scaling.rs` counts the steps SQLite takes, which grow with the rows it
+   visits, and the pages it reads, and requires collecting in steps, applying in parts, sending
+   in pages, declaring an identity in steps and capturing the application's writes to cost at
+   most a little over ten times as much for ten times the rows, idle work no more in a library
+   ten times as large, and opening a library a few passes over its schema for each collection;
+   and fixed scenarios at 1,000 rows hold their counts to
+   `crates/client/tests/speed/baseline.json`. `make speed-bench` times the scenarios at 1,000
+   and 20,000 rows.
    Where the core plans no write (rows that wait on each other through columns none of which
    accepts NULL), rows wait for the application: ignored tests in `crates/core/tests/plan.rs`,
    `tests/converge.rs` and `tests/property.rs` show it.

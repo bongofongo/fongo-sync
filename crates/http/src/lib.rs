@@ -1,0 +1,302 @@
+//! [`HttpTransport`]: the client's [`Transport`] over HTTP, for an application that has no HTTP
+//! client of its own to carry the requests. It uses reqwest with rustls and the web PKI's root
+//! certificates, so it needs no system TLS library.
+//!
+//! ```
+//! use fongo_sync_http::{HttpTransport, Origin, Settings};
+//!
+//! let origin = Origin::parse("https://sync.example.org")?;
+//! let settings = Settings {
+//!     user_agent: "my-app/1.0".into(),
+//!     ..Settings::default()
+//! };
+//! let transport = HttpTransport::with_settings(origin, &settings)?;
+//! // `&transport` is what `fongo_sync_client::sync` and the client's other calls take.
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! What it does on its own account:
+//!
+//! - **Only a server's root.** Requests are signed over their target exactly as written, so a
+//!   server under a further path could not verify them; [`Origin::parse`] accepts an address with
+//!   nothing after the host but an optional `/`, and no user name or password.
+//! - **`https://`, except nearby.** Plain `http://` is accepted only for this computer and private
+//!   networks ([`Origin::require_secure`]), and never through a proxy.
+//! - **No redirects.** A redirect would carry the signed headers to a target they were not signed
+//!   for, perhaps on another host, so a 3xx is handed to the client as the answer.
+//! - **No retries.** The client decides what a failed request means, and its next sync tries again.
+//! - **Bounded answers.** A read of the log may be large; a file chunk is at most
+//!   [`SEALED_CHUNK_LEN`]; anything else is small JSON. An answer over its bound fails with
+//!   [`Failure::TooLarge`], whatever its `Content-Length` said, rather than exhaust memory.
+//!   Answers are never decompressed.
+//! - **Nothing of a request in an error or in this crate's log lines.** A target carries the
+//!   library's id and the log position being read, and the headers a signature, so neither
+//!   appears: errors say what failed ([`Failure`]) and this crate's `debug` lines name the
+//!   endpoint only. Nor does anything of a response's body. reqwest's, hyper-util's and rustls's
+//!   own `debug` and `trace` lines do name the server's host and port; an application that keeps
+//!   the address out of its logs filters them out, as with
+//!   `reqwest=info,hyper_util=info,rustls=info`.
+//!
+//! [`client_builder`], [`Origin::configure`] and [`read_limited`] build another client the same
+//! way, for an application's own service beside the sync server.
+
+use std::time::Duration;
+
+use fongo_sync_client::protocol::SEALED_CHUNK_LEN;
+use fongo_sync_client::protocol::api::Route;
+use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
+
+mod origin;
+
+pub use origin::{AddressError, NeedsHttps, Origin};
+/// The reqwest this crate builds on, for [`client_builder`] and [`read_limited`].
+pub use reqwest;
+
+/// How long a connection may take to open.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A server that stops sending mid-answer is given up on after this long without a byte.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// A whole request, answer included: long enough for a page at [`PAGE_LIMIT`] over a slow link,
+/// short enough that a server trickling bytes cannot hold a sync for ever.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The largest answer to a read of the log. A page's size is bounded only by capabilities a
+/// server may leave out (`max_page_batches`, `max_batch_bytes`, `max_page_bytes`; absent means
+/// unlimited), so no legitimate maximum is knowable here: this is a fixed ceiling, far above what
+/// a page of a real library reaches.
+pub const PAGE_LIMIT: usize = 128 << 20;
+/// The largest answer to a read of a file chunk: a sealed chunk, which is never longer.
+pub const CHUNK_LIMIT: usize = SEALED_CHUNK_LEN;
+/// The largest answer to anything else: capabilities, a device list, an append's position, an
+/// error. All are small JSON.
+pub const JSON_LIMIT: usize = 1 << 20;
+
+/// What a transport is built with. [`Settings::default`] holds the constants of this crate and
+/// a user agent naming it; an application names itself instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub user_agent: String,
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+    pub request_timeout: Duration,
+    pub page_limit: usize,
+    pub chunk_limit: usize,
+    pub json_limit: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            user_agent: concat!("fongo-sync/", env!("CARGO_PKG_VERSION")).to_owned(),
+            connect_timeout: CONNECT_TIMEOUT,
+            read_timeout: READ_TIMEOUT,
+            request_timeout: REQUEST_TIMEOUT,
+            page_limit: PAGE_LIMIT,
+            chunk_limit: CHUNK_LIMIT,
+            json_limit: JSON_LIMIT,
+        }
+    }
+}
+
+/// Why a transport could not be built.
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    #[error(transparent)]
+    NeedsHttps(#[from] NeedsHttps),
+    /// reqwest could not set up its client, such as its TLS configuration.
+    #[error("the HTTP client could not be set up")]
+    Client(#[source] reqwest::Error),
+}
+
+/// Carries the client's requests to one server. Cloning it shares its connections.
+#[derive(Debug, Clone)]
+pub struct HttpTransport {
+    client: reqwest::Client,
+    origin: Origin,
+    page_limit: usize,
+    chunk_limit: usize,
+    json_limit: usize,
+}
+
+impl HttpTransport {
+    /// [`HttpTransport::with_settings`] with [`Settings::default`].
+    pub fn new(origin: Origin) -> Result<HttpTransport, BuildError> {
+        HttpTransport::with_settings(origin, &Settings::default())
+    }
+
+    /// Refuses an origin [`Origin::require_secure`] refuses.
+    pub fn with_settings(origin: Origin, settings: &Settings) -> Result<HttpTransport, BuildError> {
+        origin.require_secure()?;
+        let builder = client_builder(
+            &settings.user_agent,
+            settings.connect_timeout,
+            settings.read_timeout,
+            settings.request_timeout,
+        );
+        let client = origin
+            .configure(builder)
+            .build()
+            .map_err(BuildError::Client)?;
+        Ok(HttpTransport {
+            client,
+            origin,
+            page_limit: settings.page_limit,
+            chunk_limit: settings.chunk_limit,
+            json_limit: settings.json_limit,
+        })
+    }
+
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    fn limit(&self, request: &Request) -> usize {
+        match (request.method, Route::parse(&request.target)) {
+            (Method::Get, Some((Route::Batches(_), _))) => self.page_limit,
+            (Method::Get, Some((Route::BlobChunk(..), _))) => self.chunk_limit,
+            _ => self.json_limit,
+        }
+    }
+}
+
+/// A reqwest client builder as this crate's transport is built: the user agent and timeouts
+/// given, no redirect followed (a 3xx is the answer), and no decompression.
+pub fn client_builder(
+    user_agent: &str,
+    connect: Duration,
+    read: Duration,
+    request: Duration,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(connect)
+        .read_timeout(read)
+        .timeout(request)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+}
+
+/// Why a request got no response, or its answer was not read. Says nothing of where it was going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Failure {
+    #[error("the sync server did not answer in time")]
+    Timeout,
+    #[error("could not connect to the sync server")]
+    Connect,
+    #[error("the request to the sync server failed")]
+    Request,
+    #[error("the sync server's answer could not be read")]
+    Body,
+    #[error("the sync server's answer is larger than any it should send")]
+    TooLarge,
+}
+
+impl Failure {
+    pub fn of(e: &reqwest::Error) -> Failure {
+        if e.is_timeout() {
+            Failure::Timeout
+        } else if e.is_connect() {
+            Failure::Connect
+        } else if e.is_body() || e.is_decode() {
+            Failure::Body
+        } else {
+            Failure::Request
+        }
+    }
+}
+
+/// The body, refused once it passes `limit` bytes whatever its `Content-Length` said.
+pub async fn read_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, Failure> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(Failure::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| Failure::of(&e))? {
+        if chunk.len() > limit - body.len() {
+            return Err(Failure::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The endpoint a target names, for logs: never its library id, blob id or query.
+fn endpoint(target: &str) -> &'static str {
+    match Route::parse(target) {
+        Some((route, _)) => match route {
+            Route::Capabilities => "capabilities",
+            Route::Libraries => "libraries",
+            Route::Devices(_) => "devices",
+            Route::RemoveDevice(_) => "remove device",
+            Route::Batches(_) => "batches",
+            Route::BatchesClaiming(_) => "batches claiming",
+            Route::Notifications(_) => "notifications",
+            Route::Settled(_) => "settled",
+            Route::Status(_) => "status",
+            Route::Entitlement(_) => "entitlement",
+            Route::Blob(..) => "blob",
+            Route::BlobChunk(..) => "blob chunk",
+            Route::BlobComplete(..) => "blob complete",
+            Route::BlobWhole(..) => "blob whole",
+            Route::BlobsQuery(_) => "blobs query",
+            Route::BlobsClaim(_) => "blobs claim",
+            Route::BlobsRetire(_) => "blobs retire",
+        },
+        None => "unknown",
+    }
+}
+
+impl Transport for HttpTransport {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let endpoint = endpoint(&request.target);
+        let limit = self.limit(&request);
+        let method = match request.method {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+        };
+        let mut builder = self.client.request(
+            method,
+            format!("{}{}", self.origin.as_str(), request.target),
+        );
+        for (name, value) in &request.headers {
+            builder = builder.header(*name, value);
+        }
+        if request.method == Method::Post {
+            builder = builder.body(request.body);
+        }
+        let response = builder.send().await.map_err(|e| {
+            let failure = Failure::of(&e);
+            tracing::debug!(endpoint, %failure, "sync request got no response");
+            TransportError::new(failure)
+        })?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+            })
+            .collect();
+        let body = read_limited(response, limit).await.map_err(|failure| {
+            tracing::debug!(endpoint, status, %failure, "sync server's answer was not read");
+            TransportError::new(failure)
+        })?;
+        if !(200..300).contains(&status) {
+            tracing::debug!(endpoint, status, "sync server refused a request");
+        }
+        Ok(Response {
+            status,
+            headers,
+            body,
+        })
+    }
+}

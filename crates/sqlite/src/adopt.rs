@@ -13,7 +13,7 @@ use crate::error::Result;
 use crate::image;
 use crate::registry::Key;
 use crate::replica::{Ctx, Replica, meta_get, meta_set};
-use crate::tables::{every_row, minted_key, read_row};
+use crate::tables::{REMOVED, every_row, mark, minted_key, now, read_row, refuse_real};
 
 /// Whether found rows wait to be adopted from their records. The records' table is there: every
 /// call reads this only once it has found the kernel's tables at this layout, or laid them.
@@ -323,8 +323,10 @@ impl Replica {
     }
 
     /// Adopts found rows from their records: the next batches, until at least `want` rows, or
-    /// every one with `None`; and brings the rows they affect up to date. Returns how many it
-    /// adopted.
+    /// every one with `None`; and brings the rows they affect up to date. A found row gone from
+    /// its table by then is marked removed where nothing marks its key, as the capture triggers
+    /// mark a removal: a write that removed or moved it may have marked it under other text, as a
+    /// SQLite writing reals otherwise does. Returns how many it adopted.
     pub(crate) fn adopt(&self, cx: &mut Ctx, want: Option<usize>) -> Result<usize> {
         let db = cx.db;
         let mut rows = match want {
@@ -367,10 +369,16 @@ impl Replica {
                 )?;
                 continue;
             };
+            let (c, key) = (self.collection(idx), as_text(&r[1])?);
+            refuse_real(db, c, key)?;
             let image = match &r[5] {
                 Value::Blob(bytes) => image::decode(bytes)?,
                 _ => continue,
             };
+            if read_row(db, c, key)?.is_none() {
+                let (at, seq) = now(db)?;
+                mark(db, c, key, Some((at, seq, REMOVED)))?;
+            }
             records.push(Found {
                 idx,
                 key: as_text(&r[1])?.to_string(),

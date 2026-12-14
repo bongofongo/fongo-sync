@@ -1,8 +1,9 @@
 //! The facts `fongo_sync_core::source` describes, kept in the kernel's tables and read back
 //! through the indexed questions of [`Source`].
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fongo_sync_core::model::Schema;
 use fongo_sync_core::source::{Alias, Body, Claim, Entry, Fact, Slot, Source, keep};
@@ -12,7 +13,7 @@ use crate::db::{Db, as_gid, as_text, loaded, stored};
 use crate::error::{Error, Result};
 use crate::tables::{KERNEL_VARIABLES, LEAVES};
 
-/// The kernel's own tables. Layout 6: facts as `source::admit` keeps them, a row image and the
+/// The kernel's own tables. Layout 7, the tables of layout 6: facts as `source::admit` keeps them, a row image and the
 /// entity each local row stands for, the rows written since the last collect with the number of
 /// each one's last write, what waits, the rows a first install found that it has not adopted
 /// yet, and indexes of the values kept that may be file references.
@@ -64,26 +65,32 @@ use crate::tables::{KERNEL_VARIABLES, LEAVES};
 ///
 /// # Upgrades
 ///
-/// Layouts 3, 4 and 5 are upgraded in place by the next install or suspend, in its transaction.
+/// Layouts 3, 4, 5 and 6 are upgraded in place by the next install or suspend, in its transaction.
 /// Layout 3 gains the empty `fongo_found` table; layouts 3 and 4 gain the indexes of values that
-/// may name files, and the column `shown` of `fongo_pins` with its index, filled from the rows
-/// by that install, or by the resume after that suspend (and by the suspend itself where the
-/// tables already hold the pinned column). All three gain the column `seq` of `fongo_dirty` and
+/// may name files, and the column `shown` of `fongo_pins` with its index, filled from the rows by
+/// that install, or by the resume after that suspend (and by the suspend itself where the tables
+/// already hold the pinned column). Layouts 3, 4 and 5 gain the column `seq` of `fongo_dirty` and
 /// the index of marks in collecting order on it: the rows marked then are numbered in the order
 /// they were collected in before (by the time of their last write, then by collection and key),
-/// rows marked with one time sharing one number, found rows (time 0) taking 0 and any marked
-/// before that time less, so the upgrade changes nothing about how they are collected;
-/// [`WRITTEN`] starts past the greatest number, and the install puts back every capture trigger,
-/// now numbering writes. Every install also puts [`WRITTEN`] back past every mark if it was lost
-/// or is not an integer. Everything else is kept as it was. The move is one way: a build of
-/// layout 3, 4 or 5 refuses to install over layout 6, as over any layout it does not know. It
-/// must: its capture triggers would mark rows without a number; besides, the registry recorded
-/// with found rows (`found_registry`) may hold a field of the file kind, which a build of layout
-/// 3 or 4 cannot read, and pins it would write leave `shown` empty. A build of layout 3 or 4
-/// calling `collect` or `apply` without installing first is not refused; an application installs
-/// at every open. A build of layout 5 refuses every call on layout 6, changing nothing. This
-/// build refuses every call on a later layout, and every call but an install, a resume, a
-/// suspend, an uninstall or asking whether capture is suspended on layouts 3, 4 and 5.
+/// rows marked with one time sharing one number, found rows (time 0) taking 0 and any marked before
+/// that time less, so the upgrade changes nothing about how they are collected; [`WRITTEN`] starts
+/// past the greatest number, and the install puts back every capture trigger, now numbering writes.
+/// Every install also puts [`WRITTEN`] back past every mark and past [`EXAMINED`] if it was lost
+/// or is not an integer.
+/// Every upgrade also records, for each collection the tables hold anything of, that the keys a
+/// build of the earlier layout kept, under a SQLite writing reals otherwise than the kernel, are
+/// still to be moved, which the first install, resume, collect or apply under a SQLite writing
+/// them as the kernel does, whose registry holds the collection, then does once (`rekey`); layout
+/// 6 gains nothing else. Everything else is kept as it was. The move is one way: a build of layout
+/// 3 or 4 refuses to install over layout 7, as over any layout it does not know. It must: its
+/// capture triggers would mark rows without a number; besides, the registry recorded with found
+/// rows (`found_registry`) may hold a field of the file kind, which a build of layout 3 or 4 cannot
+/// read, and pins it would write leave `shown` empty. A build of layout 3 or 4 calling `collect` or
+/// `apply` without installing first is not refused; an application installs at every open. A build
+/// of layout 5 or 6 refuses every call on layout 7, changing nothing, so none keeps a store under
+/// its own keys after this build has moved them. This build refuses every call on a later layout,
+/// and every call but an install, a resume, a suspend, an uninstall or asking whether capture is
+/// suspended on layouts 3, 4, 5 and 6.
 pub(crate) const TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS fongo_meta (key TEXT PRIMARY KEY, value)",
     // The smallest clock among a gid's facts in each collection.
@@ -197,16 +204,23 @@ pub(crate) const TABLES: &[&str] = &[
         PRIMARY KEY (collection, gid, field))",
 ];
 
-pub(crate) const LAYOUT: i64 = 6;
+pub(crate) const LAYOUT: i64 = 7;
 
 /// Earlier layouts the next install upgrades in place, adding what `TABLES` adds.
-pub(crate) const UPGRADES: &[i64] = &[3, 4, 5];
+pub(crate) const UPGRADES: &[i64] = &[3, 4, 5, 6];
 
 /// The `fongo_meta` key that counts the writes the capture triggers mark: each one adds one and
 /// stamps the row it marks with the count, in the transaction of the write; an update adds two,
 /// and where it moves a row to another key, marks the key it left with the first. Nothing lowers it,
-/// so of two marks the later write's has the greater number, whatever the wall clock read.
+/// so of two marks the later write's has the greater number, whatever the wall clock read. Lost,
+/// or not an integer, the next write counts on past every mark and past [`EXAMINED`].
 pub(crate) const WRITTEN: &str = "written";
+
+/// The `fongo_meta` key holding the number of the last write through which collects have looked
+/// at every mark: a row still marked with that number or a lower one was held back by the collect
+/// that looked at it. Each collect raises it and nothing lowers it: a count of writes lost goes on
+/// past it. Missing, or not an integer, it reads as 0.
+pub(crate) const EXAMINED: &str = "marks_examined";
 
 /// What makes a kernel value one that may be a file reference: the condition of the indexes of
 /// such values in [`TABLES`], word for word, or a query naming it cannot use them.
@@ -271,7 +285,7 @@ pub(crate) fn kernel_tables() -> impl Iterator<Item = &'static str> {
 }
 
 /// The table layout 4 added to layout 3; layout 5 added indexes and a column of `fongo_pins`;
-/// layout 6 the column `seq` of `fongo_dirty`.
+/// layout 6 the column `seq` of `fongo_dirty`; layout 7 nothing.
 const ADDED: &str = "fongo_found";
 
 /// The suffixes of the capture triggers named `fongo_<collection>_<suffix>`; the fourth, for a
@@ -404,10 +418,59 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
             }
         }
     }
+    Ok(Kernel {
+        state: laid_out(layout, flagged, &tables),
+        flagged,
+        adopted,
+        triggers,
+        leaving,
+    })
+}
+
+/// SQLite's list of tables, named so that no object of its name stands in for it: a temporary one
+/// is not in `main`, and a table of its name in `main` fails the statement, as it is called.
+pub(crate) const TABLE_LIST: &str = "main.pragma_table_list(NULL)";
+
+/// [`State`] in one statement: indexed reads of `fongo_meta`, and which of the kernel's tables
+/// the connection's schema holds, which [`TABLE_LIST`] reads without the pass over
+/// `sqlite_master` that [`read`] makes for the triggers.
+pub(crate) fn state(db: &Db) -> Result<State> {
+    let names: Vec<String> = kernel_tables().map(|t| format!("'{t}'")).collect();
+    let rows = db.query(
+        &format!(
+            "SELECT 'meta', key, value FROM fongo_meta WHERE key IN ('layout', '{SUSPENDED}')
+             UNION ALL
+             SELECT 'table', name, NULL FROM {TABLE_LIST}
+              WHERE schema = 'main' AND type <> 'view' AND name IN ({})",
+            names.join(", ")
+        ),
+        &[],
+    );
+    // Without `fongo_meta`, or with a table named as the list, `read` answers.
+    let Ok(rows) = rows else {
+        return Ok(read(db)?.state);
+    };
+    let (mut layout, mut flagged) = (None, false);
+    let mut tables = BTreeSet::new();
+    for r in rows {
+        let name = as_text(&r[1])?;
+        match as_text(&r[0])? {
+            "meta" if name == "layout" => layout = Some(r[2].clone()),
+            "meta" => flagged = true,
+            _ => {
+                tables.insert(name.to_string());
+            }
+        }
+    }
+    Ok(laid_out(layout, flagged, &tables))
+}
+
+/// What a recorded `layout`, a recorded suspension and the kernel's tables there make.
+fn laid_out(layout: Option<Value>, flagged: bool, tables: &BTreeSet<String>) -> State {
     let core = kernel_tables()
         .filter(|t| *t != ADDED)
         .all(|t| tables.contains(t));
-    let state = match layout {
+    match layout {
         Some(Value::Int(LAYOUT)) if core && tables.contains(ADDED) => {
             State::Current { suspended: flagged }
         }
@@ -420,19 +483,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
         Some(Value::Int(found)) if UPGRADES.contains(&found) => State::Partial,
         Some(Value::Int(found)) => State::Unknown(Some(found)),
         _ => State::Unknown(None),
-    };
-    Ok(Kernel {
-        state,
-        flagged,
-        adopted,
-        triggers,
-        leaving,
-    })
-}
-
-/// [`State`], read in one statement.
-pub(crate) fn state(db: &Db) -> Result<State> {
-    Ok(read(db)?.state)
+    }
 }
 
 pub(crate) fn as_clock(value: &Value) -> Result<Hlc> {
@@ -817,6 +868,149 @@ impl Source for Facts<'_> {
     }
 }
 
+/// A value as a key, equal only to the same value bit for bit.
+#[derive(PartialEq, Eq, Hash)]
+enum Bits {
+    Null,
+    Int(i64),
+    Real(u64),
+    Text(String),
+    Blob(Vec<u8>),
+    Ref(Gid),
+}
+
+impl From<&Value> for Bits {
+    fn from(value: &Value) -> Bits {
+        match value {
+            Value::Null => Bits::Null,
+            Value::Int(n) => Bits::Int(*n),
+            Value::Real(r) => Bits::Real(r.to_bits()),
+            Value::Text(t) => Bits::Text(t.clone()),
+            Value::Blob(b) => Bits::Blob(b.clone()),
+            Value::Ref(g) => Bits::Ref(*g),
+        }
+    }
+}
+
+type HoldingKey = (String, Vec<(String, Bits)>);
+type HoldersKey = (usize, String, Vec<(String, Vec<Bits>)>);
+
+/// The facts while nothing writes them: each question is read from the tables once and answered
+/// again from memory, so the passes an operation makes over one step's facts read each once. A
+/// write while one is held would leave its answers stale; a debug build fails at the next question
+/// or at the drop after one.
+pub(crate) struct Remembered<'a> {
+    pub facts: Facts<'a>,
+    written: u64,
+    claims: RefCell<HashMap<Gid, Vec<Claim>>>,
+    entries: RefCell<HashMap<(String, Gid), Vec<Entry>>>,
+    aliases: RefCell<HashMap<Gid, Vec<Alias>>>,
+    holding: RefCell<HashMap<HoldingKey, Vec<Gid>>>,
+    holders: RefCell<HashMap<HoldersKey, (usize, Vec<Gid>)>>,
+}
+
+impl<'a> Remembered<'a> {
+    pub(crate) fn new(db: &'a Db) -> Remembered<'a> {
+        Remembered {
+            facts: Facts { db },
+            written: db.facts_written(),
+            claims: RefCell::default(),
+            entries: RefCell::default(),
+            aliases: RefCell::default(),
+            holding: RefCell::default(),
+            holders: RefCell::default(),
+        }
+    }
+
+    fn unchanged(&self) {
+        debug_assert_eq!(
+            self.facts.db.facts_written(),
+            self.written,
+            "a write landed on the facts while they were remembered"
+        );
+    }
+}
+
+impl Drop for Remembered<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.unchanged();
+        }
+    }
+}
+
+impl Source for Remembered<'_> {
+    fn claims(&self, gid: Gid) -> Vec<Claim> {
+        self.unchanged();
+        let mut memory = self.claims.borrow_mut();
+        memory
+            .entry(gid)
+            .or_insert_with(|| self.facts.claims(gid))
+            .clone()
+    }
+
+    fn entries(&self, collection: &str, gid: Gid) -> Vec<Entry> {
+        self.unchanged();
+        let mut memory = self.entries.borrow_mut();
+        memory
+            .entry((collection.to_string(), gid))
+            .or_insert_with(|| self.facts.entries(collection, gid))
+            .clone()
+    }
+
+    fn aliases(&self, gid: Gid) -> Vec<Alias> {
+        self.unchanged();
+        let mut memory = self.aliases.borrow_mut();
+        memory
+            .entry(gid)
+            .or_insert_with(|| self.facts.aliases(gid))
+            .clone()
+    }
+
+    fn holding(&self, collection: &str, fields: &[(&str, &Value)]) -> Vec<Gid> {
+        self.unchanged();
+        let key = (
+            collection.to_string(),
+            fields
+                .iter()
+                .map(|&(f, v)| (f.to_string(), Bits::from(v)))
+                .collect(),
+        );
+        let mut memory = self.holding.borrow_mut();
+        memory
+            .entry(key)
+            .or_insert_with(|| self.facts.holding(collection, fields))
+            .clone()
+    }
+
+    fn holders(
+        &self,
+        schema: &Schema,
+        collection: &str,
+        fields: &[(&str, &[Value])],
+    ) -> (usize, Vec<Gid>) {
+        self.unchanged();
+        let key = (
+            std::ptr::from_ref(schema) as usize,
+            collection.to_string(),
+            fields
+                .iter()
+                .map(|&(f, vs)| (f.to_string(), vs.iter().map(Bits::from).collect()))
+                .collect(),
+        );
+        let mut memory = self.holders.borrow_mut();
+        memory
+            .entry(key)
+            .or_insert_with(|| self.facts.holders(schema, collection, fields))
+            .clone()
+    }
+
+    fn gids(&self) -> Vec<Gid> {
+        self.unchanged();
+        self.facts.gids()
+    }
+}
+
 /// `texts` as a JSON array of strings.
 fn json_texts<'a>(texts: impl Iterator<Item = &'a str>) -> String {
     let mut out = String::from("[");
@@ -1093,13 +1287,115 @@ mod tests {
         db.check().unwrap();
     }
 
+    /// Every answer `source` gives to the questions the evaluator asks about `gids` and `fields`.
+    fn answers(
+        source: &impl Source,
+        schema: &Schema,
+        gids: &[Gid],
+        fields: &[(&str, Vec<Value>)],
+    ) -> Vec<String> {
+        let lists: Vec<(&str, &[Value])> = fields.iter().map(|(f, v)| (*f, v.as_slice())).collect();
+        let pairs: Vec<(&str, &Value)> = fields.iter().map(|(f, v)| (*f, &v[0])).collect();
+        let mut out = vec![format!("{:?}", source.gids())];
+        for &g in gids {
+            out.push(format!("{:?}", source.claims(g)));
+            out.push(format!("{:?}", source.aliases(g)));
+            for c in ["a", "b", "n"] {
+                out.push(format!("{:?}", source.entries(c, g)));
+            }
+        }
+        for c in ["a", "b", "n"] {
+            out.push(format!("{:?}", source.holding(c, &pairs)));
+            out.push(format!("{:?}", source.holders(schema, c, &lists)));
+        }
+        out
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a write landed on the facts while they were remembered")]
+    fn a_write_to_the_facts_while_they_are_remembered_fails_a_debug_build() {
+        let schema = schema();
+        let db = open();
+        let remembered = Remembered::new(&db);
+        let g = Gid([10; 16]);
+        assert!(remembered.claims(g).is_empty());
+        let fact = admit(&schema, &at(g, "p", Value::Int(1))).unwrap();
+        Facts { db: &db }.keep(&fact).unwrap();
+        let _ = remembered.claims(g);
+    }
+
+    #[test]
+    fn a_write_beside_the_facts_leaves_them_remembered() {
+        let db = open();
+        let remembered = Remembered::new(&db);
+        let g = Gid([10; 16]);
+        assert!(remembered.claims(g).is_empty());
+        db.exec(
+            "INSERT INTO fongo_meta (key, value) VALUES ('beside', 1)",
+            &[],
+        )
+        .unwrap();
+        assert!(remembered.claims(g).is_empty());
+        drop(remembered);
+        db.check().unwrap();
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 1024,
             rng_seed: proptest::test_runner::RngSeed::Fixed(29),
             failure_persistence: None,
+            max_shrink_time: match ProptestConfig::default().max_shrink_time {
+                0 => 120_000,
+                set => set,
+            },
             ..ProptestConfig::default()
         })]
+
+        /// Remembered facts answer every question as the facts do, and a question asked again
+        /// starts no statement. The same fields are asked about with a second list of values,
+        /// each `shift` along from the first, under the same memory, so an answer kept for one
+        /// value never serves another: 0.0, -0.0 and NaN share an integer part, and holders asked
+        /// about other values of the same fields must not get the first values' answer.
+        #[test]
+        fn remembered_facts_answer_as_the_facts_and_read_each_question_once(
+            raw in proptest::collection::vec(any::<(u8, u8, u8, u8, u8, u8)>(), 0..120),
+            asked in proptest::collection::vec((0..4u8, any::<u8>(), 1..4u8), 1..4),
+            shift in 1..14u8,
+        ) {
+            let schema = schema();
+            let (db, started) = open_counting();
+            let facts = Facts { db: &db };
+            for c in raw.into_iter().map(change) {
+                if let Some(fact) = admit(&schema, &c) {
+                    facts.keep(&fact).unwrap();
+                }
+            }
+            let gids: Vec<Gid> = (0..4).map(|g| Gid([10 + g; 16])).collect();
+            let fields = |shift: u8| -> Vec<(&str, Vec<Value>)> {
+                asked
+                    .iter()
+                    .map(|&(f, v, n)| {
+                        let v = v.wrapping_add(shift);
+                        let values = (0..n).map(|k| value(v.wrapping_add(k * 2))).collect();
+                        (["p", "r", "o", DELETED][usize::from(f)], values)
+                    })
+                    .collect()
+            };
+            let (fields, others) = (fields(0), fields(shift));
+            let remembered = Remembered::new(&db);
+            let first = answers(&remembered, &schema, &gids, &fields);
+            let second = answers(&remembered, &schema, &gids, &others);
+            prop_assert_eq!(&first, &answers(&facts, &schema, &gids, &fields));
+            prop_assert_eq!(&second, &answers(&facts, &schema, &gids, &others));
+            let before = started.load(AtomicOrdering::Relaxed);
+            prop_assert_eq!(&answers(&remembered, &schema, &gids, &fields), &first);
+            prop_assert_eq!(&answers(&remembered, &schema, &gids, &others), &second);
+            prop_assert_eq!(started.load(AtomicOrdering::Relaxed) - before, 2, "only gids() is read again");
+            drop(remembered);
+            db.check().unwrap();
+        }
 
         /// The adapter's `holders` names every gid the in-memory store names for the field the
         /// adapter chose, and nothing more once filtered as the definition says, choosing the

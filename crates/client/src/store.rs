@@ -154,8 +154,7 @@ impl StoreError {
     /// queue row names any more: what became of the file is decided by then, and stands.
     ///
     /// Such a file still costs every run that passes it two short write transactions, taking
-    /// and letting go of its hold, and an upload's run its place in a query to the server: the
-    /// run asks about the files it passes over in lists of up to 100.
+    /// and letting go of its hold.
     pub fn not_now(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
         StoreError {
             error: error.into(),

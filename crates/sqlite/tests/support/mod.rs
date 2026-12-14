@@ -20,6 +20,7 @@ pub mod files;
 pub mod library;
 pub mod peer;
 pub mod statements;
+pub mod visits;
 pub mod world;
 pub mod writes;
 
@@ -31,6 +32,16 @@ use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value, wins};
 use fongo_sync_sqlite::{Collected, Collection, Error, Key, Kind, Made, Registry, Replica};
 use sqlx::sqlite::LockedSqliteHandle;
 use sqlx::{Connection, SqliteConnection};
+
+/// How long proptest shrinks a failure before reporting it: two minutes unless
+/// `PROPTEST_MAX_SHRINK_TIME` asks otherwise, so a failure reports inside the test runner's limit
+/// however long one run of the test takes.
+pub fn shrink_time() -> u32 {
+    match proptest::test_runner::Config::default().max_shrink_time {
+        0 => 120_000,
+        set => set,
+    }
+}
 
 /// The connection's SQLite handle, taken as the adapter takes it: after a ping, without which a
 /// run of these can leave sqlx unlock commands to answer later and in time deadlock the connection.
@@ -957,7 +968,7 @@ fn lists(fields: Vec<&str>) -> Vec<Vec<&str>> {
 pub type Origins = BTreeMap<(String, Gid), (Made, BTreeMap<String, Option<bool>>, Gid)>;
 
 /// What `Replica::made` and `Replica::written_here` answer of every live group, by canonical gid
-/// and by its largest live member.
+/// and by its largest live member, asked once where they are one.
 pub async fn answers(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -965,7 +976,11 @@ pub async fn answers(
 ) -> Origins {
     let mut out = Origins::new();
     for ((collection, canonical), (_, fields, largest)) in expected {
-        for gid in [*canonical, *largest] {
+        let mut gids = vec![*canonical];
+        if largest != canonical {
+            gids.push(*largest);
+        }
+        for gid in gids {
             let made = replica.made(conn, collection, gid).await.unwrap();
             let mut written = BTreeMap::new();
             for list in fields.keys() {

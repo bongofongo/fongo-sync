@@ -9,7 +9,9 @@ use fongo_sync_core::plan::Columns;
 
 use crate::db::{Db, as_int, as_text, main_table, quoted};
 use crate::error::{Error, Result};
+use crate::key_text;
 use crate::registry::{Collection, Key, LocalDefault, Registry};
+use crate::store::TABLE_LIST;
 
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
 /// removed or another row arrived at; a removal outranks a move. A negative value is not one of
@@ -28,14 +30,32 @@ const QUIET: &str = "WHEN COALESCE((SELECT value FROM fongo_meta WHERE key = 'ap
 /// trigger laid for those.
 pub(crate) const LEAVES: &str = "<> 1 AND ";
 
-/// Counts one write in [`crate::store::WRITTEN`], the first making the count.
-const COUNT_WRITE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 1)
-     ON CONFLICT (key) DO UPDATE SET value = value + 1";
+/// Counts `$n` writes in [`crate::store::WRITTEN`]. A count that is missing or not an integer
+/// starts again past every number a mark holds and past [`crate::store::EXAMINED`], as an install
+/// puts it back: started again from 1, it would number writes as ones a collect looked at.
+macro_rules! count {
+    ($n:literal) => {
+        concat!(
+            "INSERT INTO fongo_meta (key, value) VALUES ('written', ",
+            $n,
+            " + max(0,
+                COALESCE((SELECT value FROM fongo_meta
+                          WHERE key = 'marks_examined' AND typeof(value) = 'integer'), 0),
+                COALESCE((SELECT max(seq) FROM fongo_dirty), 0)))
+             ON CONFLICT (key) DO UPDATE SET value = CASE
+                WHEN typeof(value) = 'integer' THEN value + ",
+            $n,
+            " ELSE excluded.value END"
+        )
+    };
+}
+
+/// Counts one write.
+const COUNT_WRITE: &str = count!(1);
 
 /// Counts one update as two writes, the first leaving the row's key and the second arriving at
 /// it, which is the same key unless the row moved.
-const COUNT_UPDATE: &str = "INSERT INTO fongo_meta (key, value) VALUES ('written', 2)
-     ON CONFLICT (key) DO UPDATE SET value = value + 2";
+const COUNT_UPDATE: &str = count!(2);
 
 /// The number of the write last counted.
 const THIS_WRITE: &str = "(SELECT value FROM fongo_meta WHERE key = 'written')";
@@ -49,7 +69,47 @@ pub(crate) fn next_write(db: &Db) -> Result<i64> {
     }
 }
 
-/// A row's key as the triggers write it: the JSON array of its key columns.
+/// The time and number a write made now is marked with.
+pub(crate) fn now(db: &Db) -> Result<(i64, i64)> {
+    let at = match db.query(&format!("SELECT {NOW}"), &[])?.first() {
+        Some(r) => as_int(&r[0])?,
+        None => 0,
+    };
+    Ok((at, next_write(db)?))
+}
+
+/// Marks the row at `key`, as a write would, unless it is marked: with `None`, as written now;
+/// else with the time, number and `gone` given.
+pub(crate) fn mark(
+    db: &Db,
+    c: &Collection,
+    key: &str,
+    from: Option<(i64, i64, i64)>,
+) -> Result<()> {
+    let (at, seq, gone) = match from {
+        Some(m) => m,
+        None => {
+            let (at, seq) = now(db)?;
+            (at, seq, 0)
+        }
+    };
+    let (at, seq, gone) = (Value::Int(at), Value::Int(seq), Value::Int(gone));
+    db.exec(
+        "INSERT INTO fongo_dirty (collection, key, at, seq, gone) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (collection, key) DO NOTHING",
+        &[
+            Value::Text(c.name.clone()),
+            Value::Text(key.into()),
+            at,
+            seq,
+            gone,
+        ],
+    )?;
+    Ok(())
+}
+
+/// A row's key as the triggers write it: the JSON array of its key columns, in SQL, which is the
+/// text [`natural_key`] writes where the SQLite linked writes reals as the kernel does.
 pub(crate) fn key_json(c: &Collection, row: &str) -> String {
     let parts: Vec<String> = c
         .key_columns()
@@ -87,31 +147,34 @@ pub(crate) fn no_blob_in_key(db: &Db, c: &Collection) -> Result<()> {
     Ok(())
 }
 
-/// Whether the capture triggers on `c`'s table are those this build lays for it.
-pub(crate) fn laid(db: &Db, c: &Collection) -> Result<bool> {
-    for sql in triggers(c) {
-        // By its text, which names it: a name the text quotes is stored unquoted.
-        let found = db.query(
-            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND sql = ?1",
-            &[Value::Text(sql)],
-        )?;
-        if found.is_empty() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+/// Whether the capture triggers on `c`'s table are those this build lays for it, given `texts`,
+/// the texts of the triggers in the database whose names start with `fongo`: a trigger whose text
+/// is one this build lays has its name.
+pub(crate) fn laid(texts: &BTreeSet<&str>, c: &Collection) -> bool {
+    // By its text, which names it: a name the text quotes is stored unquoted.
+    triggers(c).iter().all(|sql| texts.contains(sql.as_str()))
 }
 
-/// The condition that picks a row by its key, bound as `?1`.
+/// The condition that picks a row by its key, bound from `?1` on by [`key_params`].
 pub(crate) fn where_key(c: &Collection) -> String {
     match &c.key {
         Key::Minted { column } => format!("{} = ?1", quoted(column)),
         Key::Natural { fields } => fields
             .iter()
             .enumerate()
-            .map(|(i, f)| format!("{} = json_extract(?1, '$[{i}]')", quoted(f)))
+            .map(|(i, f)| format!("{} = ?{}", quoted(f), i + 1))
             .collect::<Vec<_>>()
             .join(" AND "),
+    }
+}
+
+/// Whether `key` is the text of a key of `c`, as a mark of a row the kernel can find holds it: a
+/// natural key's text holds a value for each of its columns, and none that JSON nests. A mark the
+/// triggers of an earlier build wrote for a blob that reads as JSON is not.
+pub(crate) fn is_key(c: &Collection, key: &str) -> bool {
+    match &c.key {
+        Key::Minted { .. } => local_of(key).is_some(),
+        Key::Natural { fields } => key_text::read(key).is_some_and(|v| v.len() == fields.len()),
     }
 }
 
@@ -128,13 +191,24 @@ pub(crate) fn minted_key(local: i64) -> String {
     format!("[{local}]")
 }
 
-/// What binds `?1` of [`where_key`] for this key.
-pub(crate) fn key_param(c: &Collection, key: &str) -> Result<Value> {
+/// What binds [`where_key`] for this key: a minted row's id, or a natural key's values as
+/// [`key_text::read`] reads them. A natural key holding a real is refused where the SQLite linked
+/// writes reals otherwise ([`key_text::alike`]): its text may be a mark the triggers wrote, which
+/// would name another row.
+pub(crate) fn key_params(db: &Db, c: &Collection, key: &str) -> Result<Vec<Value>> {
     match &c.key {
         Key::Minted { .. } => local_of(key)
-            .map(Value::Int)
+            .map(|local| vec![Value::Int(local)])
             .ok_or_else(|| Error::Corrupt(format!("`{key}` is not a minted key"))),
-        Key::Natural { .. } => Ok(Value::Text(key.to_string())),
+        Key::Natural { fields } => {
+            let values = key_text::read(key)
+                .filter(|v| v.len() == fields.len())
+                .ok_or_else(|| Error::Corrupt(format!("`{key}` is not a key of `{}`", c.name)))?;
+            if values.iter().any(|v| matches!(v, Value::Real(_))) && !key_text::alike(db)? {
+                return Err(key_text::refused(&c.name));
+            }
+            Ok(values)
+        }
     }
 }
 
@@ -151,7 +225,7 @@ pub(crate) fn read_row(db: &Db, c: &Collection, key: &str) -> Result<Option<Row>
         main_table(&c.table),
         where_key(c)
     );
-    let rows = db.query(&sql, &[key_param(c, key)?])?;
+    let rows = db.query(&sql, &key_params(db, c, key)?)?;
     Ok(rows.into_iter().next().map(|values| {
         c.fields
             .iter()
@@ -170,10 +244,23 @@ pub(crate) struct Rows {
     pub unsendable: Vec<Vec<u8>>,
 }
 
-/// Every row of a table.
+/// Refuses a natural key of `c` holding a real where the SQLite linked writes reals otherwise
+/// ([`key_text::alike`]), as [`key_params`] does: the text that SQLite writes for it may stand for
+/// another row too.
+pub(crate) fn refuse_real(db: &Db, c: &Collection, key: &str) -> Result<()> {
+    if matches!(c.key, Key::Natural { .. })
+        && !key_text::alike(db)?
+        && key_text::read(key).is_some_and(|v| v.iter().any(|v| matches!(v, Value::Real(_))))
+    {
+        return Err(key_text::refused(&c.name));
+    }
+    Ok(())
+}
+
+/// Every row of a table. A real in a natural key is refused as [`refuse_real`] refuses it.
 pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Rows> {
     let key = key_json(c, "");
-    let mut columns = vec![format!("CAST({key} AS BLOB)"), inexact_sql(c)];
+    let mut columns = vec![format!("CAST({key} AS BLOB)")];
     columns.extend(c.fields.iter().map(|f| quoted(&f.name)));
     let sql = format!(
         "SELECT {} FROM {}",
@@ -188,12 +275,13 @@ pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Rows> {
         let Value::Blob(raw) = &values[0] else {
             return Err(Error::Corrupt("a key is not text".into()));
         };
+        refuse_real(db, c, &String::from_utf8_lossy(raw))?;
         match std::str::from_utf8(raw) {
-            Ok(key) if !altered && values[1] == Value::Int(0) => {
+            Ok(key) if !altered => {
                 let row = c
                     .fields
                     .iter()
-                    .zip(&values[2..])
+                    .zip(&values[1..])
                     .map(|(f, v)| (f.name.clone(), v.clone()))
                     .collect();
                 out.rows.push((key.to_string(), row));
@@ -204,45 +292,6 @@ pub(crate) fn every_row(db: &Db, c: &Collection) -> Result<Rows> {
     Ok(out)
 }
 
-/// A condition over a row of `c`'s table, for `key` an expression that is a key recorded for
-/// it: the key holds a real and does not find the row, the real having more digits than the
-/// key holds, or could not be made again where the row is received, the real not being finite.
-/// Such a row cannot be sent as written.
-fn unfound(c: &Collection, key: &str) -> String {
-    let Key::Natural { fields } = &c.key else {
-        return "0".into();
-    };
-    let real: Vec<String> = fields
-        .iter()
-        .map(|f| format!("typeof({}) = 'real'", quoted(f)))
-        .collect();
-    let found: Vec<String> = fields
-        .iter()
-        .enumerate()
-        .map(|(i, f)| format!("{} = json_extract({key}, '$[{i}]')", quoted(f)))
-        .collect();
-    let endless: Vec<String> = fields
-        .iter()
-        .map(|f| {
-            format!(
-                "(typeof({0}) = 'real' AND {0} IN (9e999, -9e999))",
-                quoted(f)
-            )
-        })
-        .collect();
-    format!(
-        "(({}) AND (NOT ({}) OR {}))",
-        real.join(" OR "),
-        found.join(" AND "),
-        endless.join(" OR ")
-    )
-}
-
-/// An expression over a row of `c`'s table: 1 where the row cannot be sent for its key.
-fn inexact_sql(c: &Collection) -> String {
-    format!("COALESCE({}, 0)", unfound(c, &key_json(c, "")))
-}
-
 /// Whether `key` reads as a real that is not finite and finds a row whose key is written
 /// otherwise: 15 digits of a real near the largest, which read as infinity, written for that real
 /// and not for the row at infinity they find.
@@ -250,83 +299,25 @@ pub(crate) fn overread(db: &Db, c: &Collection, key: &str) -> Result<bool> {
     if !matches!(c.key, Key::Natural { .. }) || !holds_real(key) {
         return Ok(false);
     }
+    let mut params = key_params(db, c, key)?;
+    if !params
+        .iter()
+        .any(|v| matches!(v, Value::Real(r) if r.is_infinite()))
+    {
+        return Ok(false);
+    }
+    params.push(Value::Text(key.into()));
     let found = db.query(
         &format!(
-            "SELECT 1 FROM {} WHERE {} AND {} <> ?1
-               AND EXISTS (SELECT 1 FROM json_each(?1)
-                            WHERE type = 'real' AND atom IN (9e999, -9e999))",
+            "SELECT 1 FROM {} WHERE {} AND {} <> ?{}",
             main_table(&c.table),
             where_key(c),
-            key_json(c, "")
-        ),
-        &[key_param(c, key)?],
-    )?;
-    Ok(!found.is_empty())
-}
-
-/// Whether `key` holds a real that is not finite.
-pub(crate) fn endless(db: &Db, key: &str) -> Result<bool> {
-    let found = db.query(
-        "SELECT 1 FROM json_each(?1) WHERE type = 'real' AND atom IN (9e999, -9e999) LIMIT 1",
-        &[Value::Text(key.into())],
-    )?;
-    Ok(!found.is_empty())
-}
-
-/// Whether the table holds a row that `key` is recorded for and that cannot be sent for its
-/// key.
-pub(crate) fn inexact(db: &Db, c: &Collection, key: &str) -> Result<bool> {
-    let Key::Natural { fields } = &c.key else {
-        return Ok(false);
-    };
-    if !holds_real(key) {
-        return Ok(false);
-    }
-    let text = Value::Text(key.into());
-    let parts = db.query(
-        "SELECT type = 'real', atom FROM json_each(?1) ORDER BY key",
-        std::slice::from_ref(&text),
-    )?;
-    let real = |part: &Vec<Value>| part[0] == Value::Int(1);
-    if parts.len() != fields.len() || !parts.iter().any(real) {
-        return Ok(false);
-    }
-    // The row is looked for through the key's index: each real of it lies within far more
-    // than the digits a recorded key drops of what the key reads as, and one the key reads as
-    // endless is past every real of 15 digits. Which of those rows it is, the condition says.
-    let mut params = vec![text];
-    let mut near = Vec::new();
-    for (i, (f, part)) in fields.iter().zip(&parts).enumerate() {
-        let (Value::Int(1), Value::Real(v)) = (&part[0], &part[1]) else {
-            near.push(format!("{} = json_extract(?1, '$[{i}]')", quoted(f)));
-            continue;
-        };
-        let (low, high) = if v.is_infinite() {
-            let edge = 1e308_f64.copysign(*v);
-            (edge.min(*v), edge.max(*v))
-        } else {
-            let span = (v.abs() * 1e-9).max(1e-300);
-            (v - span, v + span)
-        };
-        params.extend([Value::Real(low), Value::Real(high)]);
-        near.push(format!(
-            "{} BETWEEN ?{} AND ?{}",
-            quoted(f),
-            params.len() - 1,
-            params.len()
-        ));
-    }
-    let held = db.query(
-        &format!(
-            "SELECT 1 FROM {} WHERE {} AND {} = ?1 AND {} LIMIT 1",
-            main_table(&c.table),
-            near.join(" AND "),
             key_json(c, ""),
-            unfound(c, "?1")
+            params.len()
         ),
         &params,
     )?;
-    Ok(!held.is_empty())
+    Ok(!found.is_empty())
 }
 
 /// Whether a key, as JSON, holds a number written as a real.
@@ -344,16 +335,39 @@ fn holds_real(key: &str) -> bool {
     false
 }
 
-/// Whether the table holds a row whose key, as a mark holds it, is `raw`, which is not UTF-8.
+/// Whether the table holds a row whose key, as a mark holds it, is `raw`, which is not UTF-8: the
+/// row whose key's text is `raw`, looked for through the key's index by its values, a real read
+/// here and the rest read by SQLite, which reads text and integers as it wrote them. A real in it
+/// is refused as [`refuse_real`] refuses it.
 pub(crate) fn holds_raw(db: &Db, c: &Collection, raw: &[u8]) -> Result<bool> {
+    let Key::Natural { fields } = &c.key else {
+        return Ok(false);
+    };
+    let lossy = String::from_utf8_lossy(raw);
+    refuse_real(db, c, &lossy)?;
+    let read = key_text::read(&lossy).filter(|v| v.len() == fields.len());
+    let mut params = vec![Value::Blob(raw.to_vec())];
+    let mut found = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
+        match read.as_ref().map(|v| &v[i]) {
+            Some(Value::Real(r)) => {
+                params.push(Value::Real(*r));
+                found.push(format!("{} = ?{}", quoted(f), params.len()));
+            }
+            _ => found.push(format!(
+                "{} = json_extract(CAST(?1 AS TEXT), '$[{i}]')",
+                quoted(f)
+            )),
+        }
+    }
     let held = db.query(
         &format!(
             "SELECT 1 FROM {} WHERE {} AND {} = CAST(?1 AS TEXT) LIMIT 1",
             main_table(&c.table),
-            where_key(c).replace("?1", "CAST(?1 AS TEXT)"),
+            found.join(" AND "),
             key_json(c, "")
         ),
-        &[Value::Blob(raw.to_vec())],
+        &params,
     )?;
     Ok(!held.is_empty())
 }
@@ -377,27 +391,18 @@ pub(crate) fn rows_naming(
         .collect()
 }
 
-/// The key the triggers would record for a natural row holding these key values, or `None` if
-/// they could not record one: SQLite's JSON holds no blob, and a non-finite real would not read
-/// back as itself.
-pub(crate) fn natural_key(db: &Db, values: &[Value]) -> Result<Option<String>> {
-    let storable = |v: &Value| match v {
-        Value::Null | Value::Int(_) | Value::Text(_) => true,
-        Value::Real(r) => r.is_finite(),
-        Value::Blob(_) | Value::Ref(_) => false,
-    };
-    if !values.iter().all(storable) {
+/// The key the kernel records for a row of `c` holding these key values, [`key_text::write`], or
+/// `None` if it records none: JSON holds no blob and no real that is not a number, and SQLite
+/// stores no text longer than its limit. A real is refused where the SQLite
+/// linked writes reals otherwise, as [`key_params`] refuses it.
+pub(crate) fn natural_key(db: &Db, c: &Collection, values: &[Value]) -> Result<Option<String>> {
+    let Some(key) = key_text::write(values) else {
         return Ok(None);
+    };
+    if values.iter().any(|v| matches!(v, Value::Real(_))) && !key_text::alike(db)? {
+        return Err(key_text::refused(&c.name));
     }
-    let marks = vec!["?"; values.len()].join(", ");
-    match db.query(&format!("SELECT json_array({marks})"), values) {
-        Ok(rows) => match rows.first().map(|r| &r[0]) {
-            Some(Value::Text(key)) => Ok(Some(key.clone())),
-            _ => Ok(None),
-        },
-        Err(e) if crate::db::refused(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
+    Ok((key.len() <= db.length_limit()).then_some(key))
 }
 
 pub(crate) fn triggers(c: &Collection) -> Vec<String> {
@@ -520,9 +525,10 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
 /// minted key is the table's `INTEGER PRIMARY KEY`. A natural key is held unique by the rowid,
 /// which is then one of its columns, or by a unique index over some of them, and none of its
 /// columns is declared `BLOB`, which the recorded key does not carry. Key and identity columns
-/// compare as `BINARY`, as the model compares them. A local dependent names a column that
-/// exists, and a local default given as SQL prepares. The connection binds to a statement as many
-/// variables as the kernel's own statements and a write of a row of each collection bind.
+/// compare as `BINARY`, as the model compares them. A stamp is a column declared with integer
+/// affinity. A local dependent names a column that exists, and a local default given as SQL
+/// prepares. The connection binds to a statement as many variables as the kernel's own statements
+/// and a write of a row of each collection bind.
 pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
     let bad = |message: String| Err(Error::Registry(message));
     let allowed = db.variable_limit();
@@ -555,7 +561,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         let declared = |column: &str| info.iter().find(|i| i.name == column);
         let primary: Vec<&ColumnInfo> = info.iter().filter(|i| i.primary).collect();
         let indexed = db.query(
-            "SELECT 1 FROM pragma_index_list(?1, 'main') WHERE origin = 'pk'",
+            "SELECT 1 FROM main.pragma_index_list(?1, 'main') WHERE origin = 'pk'",
             &[Value::Text(table.clone())],
         )?;
         let rowid = match primary[..] {
@@ -587,6 +593,14 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
                             "key column `{table}.{f}` of a natural collection is declared `{kind}`; the key the kernel records holds no blob"
                         ));
                     }
+                    let real = ["REAL", "FLOA", "DOUB"];
+                    if real.iter().any(|t| kind.contains(t))
+                        && !other.iter().any(|t| kind.contains(t))
+                        && !kind.contains("BLOB")
+                        && !key_text::alike(db)?
+                    {
+                        return Err(key_text::refused(&c.name));
+                    }
                 }
                 let by_rowid = rowid.is_some_and(|r| fields.iter().any(|f| f == r));
                 if !by_rowid && !held_unique(db, table, fields)? {
@@ -602,7 +616,9 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         let strict = !c.identity.is_empty()
             && !db
                 .query(
-                    "SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND name = ?1 AND strict",
+                    &format!(
+                        "SELECT 1 FROM {TABLE_LIST} WHERE schema = 'main' AND name = ?1 AND strict"
+                    ),
                     &[Value::Text(table.clone())],
                 )?
                 .is_empty();
@@ -618,6 +634,18 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
             if bare && !typed.iter().any(|t| kind.contains(t)) {
                 return bad(format!(
                     "identity column `{table}.{column}` is declared with no type, as a blob or as ANY in a STRICT table; it holds numbers equal in value as different values, which an identity cannot tell from one"
+                ));
+            }
+        }
+        for f in &c.fields {
+            let Some(stamp) = &f.stamp else {
+                continue;
+            };
+            let kind = declared(stamp).map_or(String::new(), |i| i.declared.to_uppercase());
+            if !kind.contains("INT") {
+                return bad(format!(
+                    "stamp column `{table}.{stamp}` of `{}.{}` is declared `{kind}`; a stamp is a column of integer affinity holding milliseconds",
+                    c.name, f.name
                 ));
             }
         }
@@ -673,7 +701,8 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
 pub(crate) const KERNEL_VARIABLES: usize = 11;
 
 /// The most variables a write of one row of `c` binds: an insert binds every field, each local
-/// default given as a value and a minted key; an update binds the fields it sets and the key.
+/// default given as a value and a minted key; an update binds the fields it sets and the key, a
+/// natural key's values one each.
 pub(crate) fn row_variables(c: &Collection) -> usize {
     let values = c
         .local_defaults
@@ -681,10 +710,38 @@ pub(crate) fn row_variables(c: &Collection) -> usize {
         .filter(|(_, d)| matches!(d, LocalDefault::Value(_)))
         .count();
     c.fields.len()
-        + match c.key {
+        + match &c.key {
             Key::Minted { .. } => 1 + values,
-            Key::Natural { .. } => values.max(1),
+            Key::Natural { fields } => values.max(fields.len()),
         }
+}
+
+/// Whether a key column of natural collection `c` may hold a real: one not of text affinity, which
+/// holds a number as text, in a table that is not strict; or one declared `REAL` or `ANY` in a
+/// strict table.
+pub(crate) fn may_hold_real(db: &Db, c: &Collection) -> Result<bool> {
+    let Key::Natural { fields } = &c.key else {
+        return Ok(false);
+    };
+    let info = table_info(db, &c.table)?;
+    let strict = !db
+        .query(
+            &format!("SELECT 1 FROM {TABLE_LIST} WHERE schema = 'main' AND name = ?1 AND strict"),
+            &[Value::Text(c.table.clone())],
+        )?
+        .is_empty();
+    Ok(fields.iter().any(|f| {
+        let kind = info
+            .iter()
+            .find(|i| i.name == *f)
+            .map(|i| i.declared.to_uppercase())
+            .unwrap_or_default();
+        if strict {
+            kind == "REAL" || kind == "ANY"
+        } else {
+            kind.contains("INT") || !["CHAR", "CLOB", "TEXT"].iter().any(|t| kind.contains(t))
+        }
+    }))
 }
 
 struct ColumnInfo {
@@ -712,7 +769,7 @@ fn hidden(db: &Db, table: &str) -> Result<bool> {
 
 fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
     db.query(
-        "SELECT name, type, pk FROM pragma_table_info(?1, 'main')",
+        "SELECT name, type, pk FROM main.pragma_table_info(?1, 'main')",
         &[Value::Text(table.into())],
     )?
     .iter()
@@ -730,12 +787,12 @@ fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
 /// so that no two rows hold the same values in all of them.
 fn held_unique(db: &Db, table: &str, fields: &[String]) -> Result<bool> {
     let indexes = db.query(
-        "SELECT name FROM pragma_index_list(?1, 'main') WHERE \"unique\" = 1 AND partial = 0",
+        "SELECT name FROM main.pragma_index_list(?1, 'main') WHERE \"unique\" = 1 AND partial = 0",
         &[Value::Text(table.into())],
     )?;
     for index in indexes {
         let columns = db.query(
-            "SELECT name FROM pragma_index_info(?1, 'main')",
+            "SELECT name FROM main.pragma_index_info(?1, 'main')",
             &[index[0].clone()],
         )?;
         let within = |row: &Vec<Value>| matches!(&row[0], Value::Text(n) if fields.contains(n));
@@ -755,7 +812,9 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     for c in registry.collections() {
         let table = sql_text(&c.table);
         let info = db.query(
-            &format!("SELECT name, \"notnull\", pk, type FROM pragma_table_info({table}, 'main')"),
+            &format!(
+                "SELECT name, \"notnull\", pk, type FROM main.pragma_table_info({table}, 'main')"
+            ),
             &[],
         )?;
         if info.is_empty() {
@@ -814,7 +873,9 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
 /// and WITHOUT ROWID tables (always an index).
 fn has_primary_key_index(db: &Db, table: &str) -> Result<bool> {
     let rows = db.query(
-        &format!("SELECT count(*) FROM pragma_index_list({table}, 'main') WHERE origin = 'pk'"),
+        &format!(
+            "SELECT count(*) FROM main.pragma_index_list({table}, 'main') WHERE origin = 'pk'"
+        ),
         &[],
     )?;
     Ok(rows.first().map(|r| as_int(&r[0])).transpose()? != Some(0))

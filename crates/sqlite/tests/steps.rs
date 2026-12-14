@@ -792,6 +792,7 @@ proptest! {
         cases: cases(),
         rng_seed: rng_seed(),
         failure_persistence: None,
+        max_shrink_time: support::shrink_time(),
         ..ProptestConfig::default()
     })]
     #[test]

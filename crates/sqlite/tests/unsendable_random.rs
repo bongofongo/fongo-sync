@@ -1,6 +1,6 @@
 //! Three replicas writing, at random, values that can be sent and values that cannot: text that
-//! is not UTF-8 in fields, in an identity column and in natural keys, and reals in natural keys
-//! that the key recorded does not carry, beside rows the same key does find and beside text
+//! is not UTF-8 in fields, in an identity column and in natural keys; and, where the SQLite linked
+//! writes reals in JSON as the kernel keys rows, reals in natural keys, of every kind, beside text
 //! that reads as a real. Changes are delivered in part, out of order and more than once, while
 //! each replica reopens, mends some of its rows and deletes others. Nothing that cannot be sent
 //! as written ever leaves; every collect reports exactly the rows the database holds that cannot
@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use fongo_sync_sqlite::core::{Change, Value, model};
 use fongo_sync_sqlite::{Collection, Registry, Unsent};
+use sqlx::{Connection, SqliteConnection};
 use support::peer::{Peer, same_everywhere, settle};
 
 const SCHEMA: &[&str] = &[
@@ -24,29 +25,51 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE w (a REAL NOT NULL, b TEXT NOT NULL, v TEXT, PRIMARY KEY (a, b))",
 ];
 
-fn registry() -> Registry {
-    Registry::new(vec![
+/// The registry, keying `w` by a real only where `reals`.
+fn registry(reals: bool) -> Registry {
+    let mut collections = vec![
         Collection::minted("t", "t", "id")
             .field("a")
             .field("b")
             .field("n")
             .identity(&["n"]),
         Collection::natural("u", "u", &["k"]).field("k").field("v"),
-        Collection::natural("w", "w", &["a", "b"])
-            .field("a")
-            .field("b")
-            .field("v"),
-    ])
-    .unwrap()
+    ];
+    if reals {
+        collections.push(
+            Collection::natural("w", "w", &["a", "b"])
+                .field("a")
+                .field("b")
+                .field("v"),
+        );
+    }
+    Registry::new(collections).unwrap()
 }
 
-/// Keys written to `u`: text, reals every SQLite records as they are, reals some or none
-/// record so, the reals SQLite that writes 15 digits records as the same key as two of those,
-/// and text that is not UTF-8.
+/// Whether the SQLite linked writes reals in JSON as the kernel keys rows: where it does not, a
+/// call meeting a real in a key refuses, so no real is written to one.
+async fn alike() -> bool {
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    let text: String = sqlx::query_scalar("SELECT json_array(0.1 + 0.2)")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    text == "[0.30000000000000004]"
+}
+
+/// Keys written to `u`: text, and text that is not UTF-8.
 const KEYS: &[&str] = &[
     "'k0'",
     "'k1'",
     "'k2'",
+    "CAST(x'ff6b30' AS TEXT)",
+    "CAST(x'fe6b30' AS TEXT)",
+];
+
+/// Reals written to `u` beside [`KEYS`]: some that SQLite writing 15 digits writes as they are,
+/// some it does not, some it writes as the same key as two of those, and the largest and
+/// endless reals.
+const REAL_KEYS: &[&str] = &[
     "0.5",
     "-2.0",
     "1e15",
@@ -57,23 +80,15 @@ const KEYS: &[&str] = &[
     "1.7976931348623157e308",
     "9e999",
     "-9e999",
-    "CAST(x'ff6b30' AS TEXT)",
-    "CAST(x'fe6b30' AS TEXT)",
 ];
 
-/// The rows of `u` whose key cannot be sent as written, whatever SQLite is linked.
-const BAD_KEY: &str = "(hex(k) LIKE 'FF%' OR hex(k) LIKE 'FE%'
-    OR (typeof(k) = 'real'
-        AND (NOT COALESCE(json_extract(json_array(k), '$[0]') = k, 0) OR abs(k) >= 9e999)))";
+/// The rows of `u` whose key cannot be sent as written.
+const BAD_KEY: &str = "(hex(k) LIKE 'FF%' OR hex(k) LIKE 'FE%')";
 
-/// The reals and texts of keys written to `w`: text that reads as a real not finite where a
-/// real is compared with it.
+/// The reals and texts of keys written to `w`: text that reads as a real not finite beside a
+/// real.
 const PLACES: &[&str] = &["0.5", "1.0 / 3", "9e999"];
 const LABELS: &[&str] = &["'Inf'", "'-Inf'", "'x'"];
-
-/// The rows of `w` whose key cannot be sent as written, whatever SQLite is linked.
-const BAD_PLACE: &str = "(typeof(a) = 'real'
-    AND (NOT COALESCE(json_extract(json_array(a, b), '$[0]') = a, 0) OR abs(a) >= 9e999))";
 
 const BAD_TEXT: &str = "(hex(a) LIKE 'FF%' OR hex(b) LIKE 'FF%' OR hex(n) LIKE 'FF%')";
 
@@ -127,10 +142,8 @@ async fn unsendable(p: &mut Peer) -> BTreeSet<(String, String)> {
     for key in p.lines(&u).await {
         rows.insert(("u".to_string(), key));
     }
-    let w = format!(
-        "SELECT hex(CAST(json_array(a, b) AS BLOB)) FROM w WHERE {BAD_PLACE} OR hex(v) LIKE 'FF%'"
-    );
-    for key in p.lines(&w).await {
+    let w = "SELECT hex(CAST(json_array(a, b) AS BLOB)) FROM w WHERE hex(v) LIKE 'FF%'";
+    for key in p.lines(w).await {
         rows.insert(("w".to_string(), key));
     }
     rows
@@ -152,9 +165,7 @@ async fn sendable_rows_differ(p: &mut Peer) -> Vec<String> {
         (
             "w",
             &["a", "b", "v"][..],
-            format!(
-                "SELECT json_array(a, b), a, b, v FROM w WHERE NOT {BAD_PLACE} AND hex(v) NOT LIKE 'FF%'"
-            ),
+            "SELECT json_array(a, b), a, b, v FROM w WHERE hex(v) NOT LIKE 'FF%'".to_string(),
         ),
     ];
     let mut wrong = Vec::new();
@@ -220,10 +231,8 @@ async fn push(p: &mut Peer, me: usize, hub: &mut Vec<Change>, log: &mut Log, ste
         if steps { " in steps of 1" } else { "" }
     ));
     for change in &sent {
-        match &change.value {
-            Value::Text(text) => assert!(!text.contains('\u{fffd}'), "sent altered: {change:?}"),
-            Value::Real(real) => assert!(real.is_finite(), "sent: {change:?}"),
-            _ => {}
+        if let Value::Text(text) = &change.value {
+            assert!(!text.contains('\u{fffd}'), "sent altered: {change:?}");
         }
     }
     let collected = p.replica.collect_reported(&mut p.conn).await.unwrap();
@@ -239,7 +248,6 @@ async fn push(p: &mut Peer, me: usize, hub: &mut Vec<Change>, log: &mut Log, ste
         let fits = match u.why {
             Unsent::NotUtf8 => std::str::from_utf8(&u.key_bytes).is_ok(),
             Unsent::KeyNotUtf8 => std::str::from_utf8(&u.key_bytes).is_err(),
-            Unsent::InexactKey => u.collection == "u" || u.collection == "w",
             _ => false,
         };
         assert!(fits, "{u:?}");
@@ -249,9 +257,14 @@ async fn push(p: &mut Peer, me: usize, hub: &mut Vec<Change>, log: &mut Log, ste
 async fn case(seed: u64, ops: usize) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut log = Log(vec![format!("seed {seed}")]);
+    let reals = alike().await;
+    let mut keys = KEYS.to_vec();
+    if reals {
+        keys.extend(REAL_KEYS);
+    }
     let mut peers = Vec::new();
     for _ in 0..3 {
-        peers.push(Peer::new(SCHEMA, registry()).await);
+        peers.push(Peer::new(SCHEMA, registry(reals)).await);
     }
     let mut hub: Vec<Change> = Vec::new();
     let mut seq = 0u64;
@@ -261,7 +274,7 @@ async fn case(seed: u64, ops: usize) {
         push(&mut peers[me], me, &mut hub, &mut log, steps).await;
         let ids = peers[me].lines("SELECT CAST(id AS TEXT) FROM t").await;
         let pick = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize].clone();
-        let key = |rng: &mut Rng| KEYS[rng.below(KEYS.len() as u64) as usize];
+        let key = |rng: &mut Rng| keys[rng.below(keys.len() as u64) as usize];
         let place = |rng: &mut Rng| PLACES[rng.below(PLACES.len() as u64) as usize];
         let label = |rng: &mut Rng| LABELS[rng.below(LABELS.len() as u64) as usize];
         let sql = match rng.below(18) {
@@ -301,16 +314,13 @@ async fn case(seed: u64, ops: usize) {
             }
             9 => format!("DELETE FROM u WHERE k = {}", key(&mut rng)),
             // Mends what one table holds that cannot be sent.
-            10 => match rng.below(4) {
+            10 => match rng.below(3) {
                 0 => {
                     let f = ["a", "b", "n"][rng.below(3) as usize];
                     format!("UPDATE t SET {f} = 'r{me}:m' || id WHERE hex({f}) LIKE 'FF%'")
                 }
                 1 => format!("UPDATE u SET v = 'r{me}:m' WHERE hex(v) LIKE 'FF%'"),
-                2 => format!("UPDATE u SET k = 'r{me}:m' || rowid WHERE {BAD_KEY}"),
-                _ => format!(
-                    "UPDATE OR IGNORE w SET a = -(rowid * 3 + {me}) - 0.5 WHERE {BAD_PLACE}"
-                ),
+                _ => format!("UPDATE u SET k = 'r{me}:m' || rowid WHERE {BAD_KEY}"),
             },
             11 => {
                 log.0.push(format!("r{me} reopens"));
@@ -318,6 +328,7 @@ async fn case(seed: u64, ops: usize) {
                 continue;
             }
             12 => continue,
+            13..=14 if !reals => continue,
             13 => {
                 let (a, b, v) = (
                     place(&mut rng),
@@ -392,17 +403,6 @@ async fn case(seed: u64, ops: usize) {
             "UPDATE w SET v = 'r{me}:fixv' WHERE hex(v) LIKE 'FF%'"
         ))
         .await;
-        for round in 0..10 {
-            let bad = format!("SELECT count(*) FROM w WHERE {BAD_PLACE}");
-            if p.int(&bad).await == 0 {
-                break;
-            }
-            p.run(&format!(
-                "UPDATE OR IGNORE w SET a = -(rowid * 3 + {me}) - 0.25 - {round} * 1e6
-                  WHERE {BAD_PLACE}"
-            ))
-            .await;
-        }
         assert!(unsendable(p).await.is_empty());
     }
     log.0

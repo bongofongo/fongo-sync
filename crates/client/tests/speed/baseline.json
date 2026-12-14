@@ -1,0 +1,77 @@
+{
+  "rows": 1000,
+  "scenarios": {
+    "a write, until another device holds it": {
+      "pages": 810,
+      "scanned": 631,
+      "statements": 400,
+      "steps": 19676
+    },
+    "an identity declared, in steps": {
+      "pages": 67271,
+      "scanned": 505,
+      "statements": 16496,
+      "steps": 499778
+    },
+    "apply": {
+      "pages": 135932,
+      "scanned": 94,
+      "statements": 51547,
+      "steps": 948015
+    },
+    "apply, under one owner": {
+      "pages": 160687,
+      "scanned": 82,
+      "statements": 55053,
+      "steps": 1202545
+    },
+    "collect": {
+      "pages": 135991,
+      "scanned": 1301,
+      "statements": 45550,
+      "steps": 950450
+    },
+    "collect, under one owner": {
+      "pages": 171243,
+      "scanned": 1295,
+      "statements": 53054,
+      "steps": 1306457
+    },
+    "join from the log": {
+      "pages": 107851,
+      "scanned": 840,
+      "statements": 51667,
+      "steps": 952059
+    },
+    "open 50 libraries at once": {
+      "pages": 23050,
+      "scanned": 53400,
+      "statements": 9400,
+      "steps": 347100
+    },
+    "send to the server": {
+      "pages": 120534,
+      "scanned": 7152,
+      "statements": 45949,
+      "steps": 1030249
+    },
+    "sync 50 idle libraries": {
+      "pages": 10350,
+      "scanned": 12950,
+      "statements": 5950,
+      "steps": 340000
+    },
+    "writes, captured": {
+      "pages": 47914,
+      "scanned": 998,
+      "statements": 4,
+      "steps": 435568
+    },
+    "writes, untracked": {
+      "pages": 5305,
+      "scanned": 998,
+      "statements": 4,
+      "steps": 60055
+    }
+  }
+}

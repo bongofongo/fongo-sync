@@ -37,14 +37,16 @@ use fongo_sync_protocol::api::{
 use fongo_sync_protocol::{BlobId, ContentHash, FileRef, LibraryId, open};
 use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{FileChanges, Replica};
-use sqlx::{Connection, Row, SqliteConnection};
+use sqlx::{Row, SqliteConnection};
 
+use crate::begin::{reading, writing};
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::queue::{self, Queue};
 use crate::rpc::{Body, Rpc, json};
 use crate::state::{self, as_i64, seq_of};
 use crate::sync::{Apply, Steps, abandon};
+use crate::transfer::DAY;
 use crate::transport::{Method, Transport};
 
 /// Seconds between two retirements, or two queries, of one candidate.
@@ -199,6 +201,74 @@ pub(crate) async fn add_candidates(
     Ok(())
 }
 
+/// Keeps `files` as contents the state refers to, due to be asked about from `now`: each is kept
+/// as last asked about a day before, so that the look, which takes the contents asked about
+/// longest ago first, takes them in the order they came due. With `again`, one kept already is
+/// asked about in the next upload run too, as one named anew may have been deleted while nothing
+/// named it: one not due becomes due from `now`, and one due already keeps its place, a second
+/// earlier, so that a look that read it meanwhile finds it changed. A content listed more than
+/// once is kept once.
+pub(crate) async fn add_named(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    files: &[FileRef],
+    again: bool,
+    now: u64,
+) -> Result<(), Error> {
+    let sql = if again {
+        "INSERT INTO fongo_client_named (library, hash, size, checked_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (library, hash, size) DO UPDATE
+            SET checked_at = CASE WHEN checked_at <= ?4 THEN checked_at - 1 ELSE ?4 END"
+    } else {
+        "INSERT OR IGNORE INTO fongo_client_named (library, hash, size, checked_at)
+         VALUES (?1, ?2, ?3, ?4)"
+    };
+    let due = queue::at(now.saturating_sub(DAY));
+    let mut seen = BTreeSet::new();
+    for file in files {
+        if !seen.insert(file.encode()) {
+            continue;
+        }
+        sqlx::query(sql)
+            .bind(&library.0[..])
+            .bind(&file.hash.0[..])
+            .bind(queue::size_of(file)?)
+            .bind(due)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Takes what an operation reports about the files: the contents the state stopped referring to,
+/// as candidates to retire, no longer named, and no longer to upload where only the look at the
+/// contents named queued them; the files a field fetched automatically names anew, to download;
+/// and every content named anew, to look at.
+pub(crate) async fn take(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    changes: &FileChanges,
+    now: u64,
+) -> Result<(), Error> {
+    add_candidates(conn, library, &changes.dropped, now).await?;
+    for hash in &changes.dropped {
+        for sql in [
+            "DELETE FROM fongo_client_named WHERE library = ? AND hash = ?",
+            "DELETE FROM fongo_client_uploads WHERE library = ? AND hash = ? AND heal = 1",
+        ] {
+            sqlx::query(sql)
+                .bind(&library.0[..])
+                .bind(&hash.0[..])
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    let automatic = &changes.automatic;
+    queue::add(conn, Queue::Downloads, library, automatic, now, false).await?;
+    let named: Vec<FileRef> = changes.added.iter().chain(automatic).copied().collect();
+    add_named(conn, library, &named, true, now).await
+}
+
 /// Keeps `ids` to claim before the next settled report.
 pub(crate) async fn add_unclaimed(
     conn: &mut SqliteConnection,
@@ -220,28 +290,30 @@ pub(crate) async fn add_unclaimed(
 
 /// Takes from what an operation the application ran itself reports, such as
 /// [`Replica::collect_reported`], [`Replica::purge_step`] or [`Replica::declare_same`], the
-/// contents the state stopped referring to, as candidates to retire, and the files it made a
-/// field fetched automatically name ([`FileChanges::automatic`]), to download. A sync takes them
-/// from its own operations. A content left out of `dropped` is never retired by this device,
-/// which is never unsafe: the file stays on the server. One left out of `automatic` is downloaded
-/// only once another operation reports it, or on [`crate::fetch`].
+/// contents the state stopped referring to, as candidates to retire, the files it made a field
+/// fetched automatically name ([`FileChanges::automatic`]), to download, and every content it
+/// named anew ([`FileChanges::added`]), so that [`crate::upload`] makes sure the server holds it
+/// if this device does. A sync takes them from its own operations. A content left out of
+/// `dropped` is never retired by this device, which is never unsafe: the file stays on the
+/// server. One left out of `automatic` is downloaded only once another operation reports it, or
+/// on [`crate::fetch`]; one left out of `added` is looked at within a day of the last look.
 ///
 /// It may run inside the caller's transaction, ideally the one of the operation it reports on.
-/// `now` is the current unix time in seconds.
+/// The caller then begins it `BEGIN IMMEDIATE`, so that while another connection writes this
+/// waits for the write lock: inside a deferred one that has read, its first write fails at once
+/// with `SQLITE_BUSY`. `now` is the current unix time in seconds.
 pub async fn note_files(
     conn: &mut SqliteConnection,
     library: LibraryId,
     changes: &FileChanges,
     now: u64,
 ) -> Result<(), Error> {
-    if changes.dropped.is_empty() && changes.automatic.is_empty() {
+    if changes.dropped.is_empty() && changes.automatic.is_empty() && changes.added.is_empty() {
         return Ok(());
     }
-    let mut tx = conn.begin().await?;
+    let mut tx = writing(conn).await?;
     state::ensure(&mut tx, library).await?;
-    add_candidates(&mut tx, library, &changes.dropped, now).await?;
-    let automatic = &changes.automatic;
-    queue::add(&mut tx, Queue::Downloads, library, automatic, now, false).await?;
+    take(&mut tx, library, changes, now).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -374,7 +446,7 @@ async fn snapshot(
     due: usize,
     now: u64,
 ) -> Result<Snapshot, Error> {
-    let mut tx = conn.begin().await?;
+    let mut tx = reading(conn).await?;
     let read = async {
         let row = sqlx::query(
             "SELECT min(s.cursor, coalesce(s.anchor_seq, s.cursor)),
@@ -388,8 +460,9 @@ async fn snapshot(
         )
         .bind(resets)
         .bind(&library.0[..])
-        .fetch_one(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::MovedMeanwhile)?;
         let version: i64 = sqlx::query_scalar("PRAGMA data_version")
             .fetch_one(&mut *tx)
             .await?;
@@ -489,8 +562,9 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     let seen: Option<i64> =
         sqlx::query_scalar("SELECT blobs_seen FROM fongo_client_state WHERE library = ?")
             .bind(&library.0[..])
-            .fetch_one(&mut *conn)
-            .await?;
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(Error::MovedMeanwhile)?;
     let offered = i64::from(caps.blobs);
     // A server never seen offering files needs no record that it does not.
     if seen != Some(offered) && (caps.blobs || seen.is_some()) {
@@ -531,7 +605,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
 
 /// Whether the database is as the snapshot read it, as far as a request about to go depends on
 /// it: with `any`, no other connection has committed since; otherwise no fault was stored or
-/// resolved since.
+/// resolved, and the database did not move out of the library, since.
 async fn unchanged(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -545,14 +619,14 @@ async fn unchanged(
             .await?;
         return Ok(version == snap.version);
     }
-    let fault: bool = sqlx::query_scalar(
+    let fault: Option<bool> = sqlx::query_scalar(
         "SELECT fault_kind IS NOT NULL OR resets != ? FROM fongo_client_state WHERE library = ?",
     )
     .bind(resets)
     .bind(&library.0[..])
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(!fault)
+    Ok(fault == Some(false))
 }
 
 /// Claims every id appended without its claim, forgetting each list once claimed. Returns
@@ -570,14 +644,15 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         // An id is recorded before its plain append is sent, so while an envelope is recorded as
         // being sent its append may not have landed yet, and a claim now would be recorded below
         // it. The rows and that record are read in one transaction.
-        let mut tx = conn.begin().await?;
+        let mut tx = reading(conn).await?;
         let read = async {
             let sending: bool = sqlx::query_scalar(
                 "SELECT sending_envelope IS NOT NULL FROM fongo_client_state WHERE library = ?",
             )
             .bind(&library.0[..])
-            .fetch_one(&mut *tx)
-            .await?;
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::MovedMeanwhile)?;
             let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
                 "SELECT id, added FROM fongo_client_unclaimed WHERE library = ? ORDER BY id LIMIT ?",
             )

@@ -16,7 +16,11 @@ allow = [
     "MIT",
     "Apache-2.0",
     "BSD-3-Clause",
+    # ring, rustls-webpki and untrusted, under fongo-sync-http's TLS.
+    "ISC",
     "Unicode-3.0",
+    # webpki-roots, the root certificates fongo-sync-http trusts.
+    "CDLA-Permissive-2.0",
     "Zlib",
 ]
 confidence-threshold = 0.8

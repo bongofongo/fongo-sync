@@ -1,0 +1,768 @@
+//! Fields whose writes are dated by a stamp the application writes beside them
+//! (`Collection::field_stamped`): the latest stamp wins, whenever a replica wrote or found it.
+//! Every apply and collect is checked against the reference model.
+
+mod support;
+
+use fongo_sync_sqlite::core::{Change, Strategy as Merge, Value};
+use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
+use support::peer::{Peer, later, same_everywhere, settle};
+use support::world::World;
+
+const SCHEMA: &[&str] = &["CREATE TABLE choices (
+        provider TEXT NOT NULL PRIMARY KEY,
+        enabled INTEGER,
+        at INTEGER,
+        note TEXT)"];
+
+const ROWS: &str = "SELECT provider || ' ' || quote(enabled) || ' ' || quote(at) FROM choices
+                     ORDER BY provider";
+
+/// A provider's choice, dated by `at`, beside a note merged by clock.
+fn registry() -> Registry {
+    Registry::new(vec![
+        Collection::natural("choices", "choices", &["provider"])
+            .field("provider")
+            .field_stamped("enabled", "at")
+            .field_with("at", Merge::Max)
+            .field("note"),
+    ])
+    .unwrap()
+}
+
+/// A replica over the schema holding the rows `rows` writes before it first installs.
+async fn found(rows: &[&str]) -> Peer {
+    let mut peer = Peer::bare(SCHEMA, registry()).await;
+    for sql in rows {
+        peer.run(sql).await;
+    }
+    peer.install().await;
+    peer
+}
+
+/// The changes to `field` among `sent`.
+fn to(field: &str, sent: &[Change]) -> Vec<Change> {
+    sent.iter().filter(|c| c.field == field).cloned().collect()
+}
+
+/// A choice a replica found at install is dated by its stamp, so one made later in real time
+/// wins over one written after the install, and of two found choices the later wins, whichever
+/// replica adopted more rows. A choice found with no stamp is dated as adopted and loses to any
+/// stamped one.
+#[tokio::test]
+async fn a_choice_found_at_install_is_dated_by_its_stamp() {
+    let a = found(&[
+        "INSERT INTO choices (provider, enabled, at) VALUES ('crossref', 0, 2000)",
+        "INSERT INTO choices (provider, enabled, at) VALUES ('openalex', 0, 3000)",
+        "INSERT INTO choices (provider, enabled, at) VALUES ('arxiv', 1, NULL)",
+    ])
+    .await;
+    let mut b = found(&[
+        "INSERT INTO choices (provider, enabled, at) VALUES ('crossref', 1, 1000)",
+        "INSERT INTO choices (provider, enabled, at) VALUES ('pubmed', 1, 1)",
+        "INSERT INTO choices (provider, enabled, at) VALUES ('zotero', 1, 1)",
+    ])
+    .await;
+    // After its install, b switches openalex on and arxiv off, stamped before a's openalex and
+    // after a's unstamped arxiv.
+    b.run("INSERT INTO choices (provider, enabled, at) VALUES ('openalex', 1, 2500)")
+        .await;
+    b.run("INSERT INTO choices (provider, enabled, at) VALUES ('arxiv', 0, 10)")
+        .await;
+    let mut peers = [a, b];
+    let mut hub = Vec::new();
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, ROWS).await,
+        [
+            "arxiv 0 10",
+            "crossref 0 2000",
+            "openalex 0 3000",
+            "pubmed 1 1",
+            "zotero 1 1",
+        ]
+    );
+}
+
+/// A write stamped before the value the replica holds loses to it as soon as it is collected:
+/// the row shows the winner again, and the write is sent all the same, dated by its stamp.
+#[tokio::test]
+async fn a_write_stamped_before_the_winner_loses_at_once_and_the_row_shows_the_winner() {
+    let mut peers = [
+        Peer::new(SCHEMA, registry()).await,
+        Peer::new(SCHEMA, registry()).await,
+    ];
+    let mut hub = Vec::new();
+    peers[0]
+        .run("INSERT INTO choices (provider, enabled, at) VALUES ('crossref', 0, 2000)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run("UPDATE choices SET enabled = 1, at = 1000 WHERE provider = 'crossref'")
+        .await;
+    let sent = peers[1].push(&mut hub).await;
+    let enabled = to("enabled", &sent);
+    assert_eq!(enabled.len(), 1, "{sent:?}");
+    assert_eq!(enabled[0].clock.wall_ms, 1000);
+    assert_eq!(peers[1].lines(ROWS).await, ["crossref 0 2000"]);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ROWS).await, ["crossref 0 2000"]);
+}
+
+/// Two devices whose clocks disagree: the choice stamped later wins, though it was written and
+/// sent first, and a choice written after it with an earlier stamp does not displace it. Two
+/// choices stamped alike go to the greater counter and node, as the clock orders them.
+#[tokio::test]
+async fn devices_with_skewed_clocks_agree_on_the_latest_stamp() {
+    let mut peers = [
+        Peer::new(SCHEMA, registry()).await,
+        Peer::new(SCHEMA, registry()).await,
+    ];
+    let mut hub = Vec::new();
+    // a's clock runs ahead: it stamps 9000 for what b, on time, stamps 8000 later on.
+    peers[0]
+        .run("INSERT INTO choices (provider, enabled, at) VALUES ('crossref', 1, 9000)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[1]
+        .run("UPDATE choices SET enabled = 0, at = 8000 WHERE provider = 'crossref'")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ROWS).await, ["crossref 1 9000"]);
+    peers[1]
+        .run("UPDATE choices SET enabled = 0, at = 9500 WHERE provider = 'crossref'")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ROWS).await, ["crossref 0 9500"]);
+
+    // Written apart, stamped alike.
+    peers[0]
+        .run("UPDATE choices SET enabled = 1, at = 10000 WHERE provider = 'crossref'")
+        .await;
+    peers[1]
+        .run("UPDATE choices SET enabled = 2, at = 10000 WHERE provider = 'crossref'")
+        .await;
+    let mut sent = peers[0].push(&mut hub).await;
+    sent.extend(peers[1].push(&mut hub).await);
+    let enabled = to("enabled", &sent);
+    assert_eq!(enabled.len(), 2, "{sent:?}");
+    assert!(enabled.iter().all(|c| c.clock.wall_ms == 10000));
+    let winner = enabled
+        .iter()
+        .max_by(|x, y| x.clock.cmp(&y.clock).then(x.value.total_cmp(&y.value)))
+        .unwrap();
+    settle(&mut peers, &mut hub).await;
+    let Value::Int(value) = winner.value else {
+        panic!("{winner:?}");
+    };
+    let want = format!("crossref {value} 10000");
+    assert_eq!(same_everywhere(&mut peers, ROWS).await, [want]);
+}
+
+/// A write whose stamp is NULL, not an integer or negative is dated as adopted rows are, and loses
+/// to any stamped write, though made after it. The stamp itself is kept as none, so it holds no
+/// greater value than a stamp does: the row shows the stamp it had.
+#[tokio::test]
+async fn a_write_with_no_stamp_loses_to_every_stamped_write_and_keeps_no_stamp() {
+    let mut peers = [
+        Peer::new(SCHEMA, registry()).await,
+        Peer::new(SCHEMA, registry()).await,
+    ];
+    let mut hub = Vec::new();
+    peers[0]
+        .run(
+            "INSERT INTO choices (provider, enabled, at) VALUES
+                ('a', 0, 1), ('b', 0, 1), ('c', 0, 1), ('d', 0, 1)",
+        )
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[1]
+        .run(
+            "UPDATE choices SET enabled = 1, at = CASE provider
+                WHEN 'a' THEN NULL WHEN 'b' THEN 'soon' WHEN 'c' THEN 1.5 ELSE -5 END",
+        )
+        .await;
+    let sent = peers[1].push(&mut hub).await;
+    let enabled = to("enabled", &sent);
+    assert_eq!(enabled.len(), 4, "{sent:?}");
+    assert!(enabled.iter().all(|c| c.clock.wall_ms == 0), "{enabled:?}");
+    let at = to("at", &sent);
+    assert_eq!(at.len(), 4, "{sent:?}");
+    assert!(at.iter().all(|c| c.value == Value::Null), "{at:?}");
+    let rows = ["a 0 1", "b 0 1", "c 0 1", "d 0 1"];
+    assert_eq!(peers[1].lines(ROWS).await, rows);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ROWS).await, rows);
+}
+
+/// A stamp more than a day past the wall time at which the device that collects it wrote it is
+/// kept as a day past it, both where it dates the write and in the stamp itself, so it does not hold the field
+/// for longer than a day: a write collected later with a stamp as far ahead wins over it.
+#[tokio::test]
+async fn a_stamp_far_ahead_is_kept_a_day_past_the_time_it_is_written() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let now = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        u64::try_from(since.unwrap().as_millis()).unwrap()
+    };
+    let mut peers = [
+        Peer::new(SCHEMA, registry()).await,
+        Peer::new(SCHEMA, registry()).await,
+    ];
+    let mut hub = Vec::new();
+    let mut kept = Vec::new();
+    for (i, far) in [
+        (0, "281474976710655"),
+        (1, "281474976710656"),
+        (0, "9223372036854775807"),
+        (1, "(unixepoch() + 2 * 86400) * 1000"),
+    ] {
+        later();
+        let before = now();
+        peers[i]
+            .run(&format!(
+                "INSERT INTO choices (provider, enabled, at) VALUES ('crossref', {i}, {far})
+                 ON CONFLICT (provider) DO UPDATE SET enabled = excluded.enabled, at = excluded.at"
+            ))
+            .await;
+        let sent = peers[i].push(&mut hub).await;
+        let after = now();
+        let enabled = to("enabled", &sent);
+        let at = to("at", &sent);
+        assert!(enabled.len() == 1 && at.len() == 1, "{sent:?}");
+        let stamp = enabled[0].clock.wall_ms;
+        assert_eq!(at[0].value, Value::Int(stamp as i64), "{sent:?}");
+        assert!((before + DAY..=after + DAY).contains(&stamp), "{sent:?}");
+        assert!(
+            kept.last().is_none_or(|last| *last < stamp),
+            "{kept:?} {stamp}"
+        );
+        kept.push(stamp);
+        assert_eq!(
+            peers[i].lines(ROWS).await,
+            [format!("crossref {i} {stamp}")]
+        );
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ROWS).await,
+            [format!("crossref {i} {stamp}")]
+        );
+    }
+}
+
+/// A row an install adopts keeps its stamp against the wall time of the install: one
+/// within a day of it as it is, one further ahead as a day past it.
+#[tokio::test]
+async fn a_stamp_found_at_install_is_kept_against_the_time_of_the_install() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let now = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        u64::try_from(since.unwrap().as_millis()).unwrap()
+    };
+    let before = now();
+    let hour_ago = before - 60 * 60 * 1000;
+    let mut a = found(&[&format!(
+        "INSERT INTO choices (provider, enabled, at) VALUES
+            ('crossref', 1, {hour_ago}), ('pubmed', 1, 9000000000000000)"
+    )])
+    .await;
+    let mut hub = Vec::new();
+    let sent = a.push(&mut hub).await;
+    let after = now();
+    let sorted = |mut v: Vec<u64>| {
+        v.sort_unstable();
+        v
+    };
+    let walls = sorted(
+        to("enabled", &sent)
+            .iter()
+            .map(|c| c.clock.wall_ms)
+            .collect(),
+    );
+    let kept = sorted(
+        to("at", &sent)
+            .iter()
+            .map(|c| match c.value {
+                Value::Int(ms) => ms as u64,
+                _ => panic!("{sent:?}"),
+            })
+            .collect(),
+    );
+    assert_eq!(kept.len(), 2, "{sent:?}");
+    assert_eq!(kept[0], hour_ago, "{sent:?}");
+    assert!((before + DAY..=after + DAY).contains(&kept[1]), "{sent:?}");
+    assert_eq!(walls, kept, "{sent:?}");
+    assert_eq!(
+        a.lines(ROWS).await,
+        [
+            format!("crossref 1 {hour_ago}"),
+            format!("pubmed 1 {}", kept[1])
+        ]
+    );
+}
+
+/// A row deleted and made again at its key with a stamp before the one its value held, or none,
+/// shows that value again as soon as it is collected: the deletion ended the row, not the value.
+#[tokio::test]
+async fn a_row_made_again_with_an_earlier_stamp_shows_the_value_it_held() {
+    for again in [
+        "('crossref', 1, 1000, 'fresh')",
+        "('crossref', 1, NULL, 'fresh')",
+    ] {
+        let mut peers = [
+            Peer::new(SCHEMA, registry()).await,
+            Peer::new(SCHEMA, registry()).await,
+        ];
+        let mut hub = Vec::new();
+        peers[0]
+            .run("INSERT INTO choices VALUES ('crossref', 0, 6000, 'old')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[1].run("DELETE FROM choices").await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[0]
+            .run(&format!("INSERT INTO choices VALUES {again}"))
+            .await;
+        peers[0].push(&mut hub).await;
+        assert_eq!(peers[0].lines(ROWS).await, ["crossref 0 6000"], "{again}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, ROWS).await, ["crossref 0 6000"]);
+    }
+}
+
+/// A choice changed with its stamp left as it was is dated as the write before it: the two share
+/// a clock and the greater value wins. Neither replica takes that for another database writing as
+/// one of them.
+#[tokio::test]
+async fn a_stamp_left_alike_shares_a_clock_and_is_no_sign_of_a_shared_node() {
+    let mut peers = [
+        Peer::new(SCHEMA, registry()).await,
+        Peer::new(SCHEMA, registry()).await,
+    ];
+    let mut hub = Vec::new();
+    peers[0]
+        .run("INSERT INTO choices (provider, enabled, at) VALUES ('crossref', 1, 5000)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[0]
+        .run("UPDATE choices SET enabled = 0 WHERE provider = 'crossref'")
+        .await;
+    let sent = peers[0].push(&mut hub).await;
+    let enabled = to("enabled", &hub);
+    assert_eq!(enabled.len(), 2, "{sent:?}");
+    assert_eq!(enabled[0].clock, enabled[1].clock);
+    assert_eq!(peers[0].lines(ROWS).await, ["crossref 1 5000"]);
+    for peer in &mut peers {
+        let applied = peer.pull(&hub).await;
+        assert!(applied.shared.is_empty(), "{applied:?}");
+    }
+    assert_eq!(same_everywhere(&mut peers, ROWS).await, ["crossref 1 5000"]);
+}
+
+/// A stamp far ahead is not a reading of any clock: neither the replica that collects it nor one
+/// that applies it dates its next write any later for it, and the replica that wrote it does not
+/// take it for a reading another database issued as its node when it comes back.
+#[tokio::test]
+async fn a_stamp_far_ahead_moves_no_clock() {
+    let mut peers = [
+        Peer::new(SCHEMA, registry()).await,
+        Peer::new(SCHEMA, registry()).await,
+    ];
+    let mut hub = Vec::new();
+    let far: u64 = 4_000_000_000_000;
+    peers[0]
+        .run(&format!(
+            "INSERT INTO choices (provider, enabled, at) VALUES ('crossref', 1, {far})"
+        ))
+        .await;
+    peers[0].push(&mut hub).await;
+    for peer in &mut peers {
+        let applied = peer.pull(&hub).await;
+        assert!(applied.shared.is_empty(), "{applied:?}");
+    }
+    // Kept a day past the time it was collected, the stamp is still past any reading since.
+    let stamp = to("enabled", &hub)[0].clock.wall_ms;
+    for peer in &mut peers {
+        peer.run("UPDATE choices SET note = hex(randomblob(4))")
+            .await;
+        let sent = peer.push(&mut hub).await;
+        let note = to("note", &sent);
+        assert_eq!(note.len(), 1, "{sent:?}");
+        assert!(note[0].clock.wall_ms < stamp, "{note:?} {stamp}");
+    }
+    settle(&mut peers, &mut hub).await;
+    same_everywhere(&mut peers, ROWS).await;
+}
+
+/// A stamp is a field of the same collection, merged by greatest value and outside the key, in a
+/// column of integer affinity; the field it stamps is plain, outside the key, the identities and
+/// the sets.
+#[tokio::test]
+async fn a_stamp_that_is_not_an_integer_field_of_the_collection_is_refused() {
+    let choices = || Collection::natural("choices", "choices", &["provider"]).field("provider");
+    let refused = |c: Collection| {
+        assert!(
+            matches!(Registry::new(vec![c.clone()]), Err(Error::Registry(_))),
+            "{c:?}"
+        );
+    };
+    // Not declared, or declared in another collection.
+    refused(choices().field_stamped("enabled", "at"));
+    let other = Registry::new(vec![
+        choices().field_stamped("enabled", "at"),
+        Collection::natural("times", "times", &["at"]).field_with("at", Merge::Max),
+    ]);
+    assert!(matches!(other, Err(Error::Registry(_))));
+    // Merged by clock, a file, a key field, or stamped itself.
+    refused(choices().field_stamped("enabled", "at").field("at"));
+    refused(choices().field_stamped("enabled", "at").file("at"));
+    refused(choices().field_stamped("enabled", "provider"));
+    refused(
+        choices()
+            .field_stamped("enabled", "at")
+            .field_stamped("at", "enabled"),
+    );
+    // The stamped field in a key or a set.
+    refused(
+        Collection::natural("choices", "choices", &["enabled"])
+            .field_stamped("enabled", "at")
+            .field_with("at", Merge::Max),
+    );
+    refused(
+        choices()
+            .field_stamped("enabled", "at")
+            .field_with("at", Merge::Max)
+            .field("note")
+            .together(&["enabled", "note"]),
+    );
+    assert!(
+        Registry::new(vec![
+            choices()
+                .field_stamped("enabled", "at")
+                .field_with("at", Merge::Max)
+        ])
+        .is_ok()
+    );
+
+    // A column of another affinity is refused at install.
+    for declared in ["TEXT", "REAL", "BLOB", ""] {
+        let sql = format!(
+            "CREATE TABLE choices (provider TEXT NOT NULL PRIMARY KEY, enabled INTEGER, at {declared}, note TEXT)"
+        );
+        let mut peer = Peer::bare(&[sql.as_str()], registry()).await;
+        let installed = Replica::new(registry()).install(&mut peer.conn).await;
+        assert!(
+            matches!(&installed, Err(Error::Registry(m)) if m.contains("stamp column")),
+            "{declared}: {installed:?}"
+        );
+    }
+}
+
+/// The registry of a version that syncs `enabled` and `at` but does not stamp `enabled`.
+fn unstamped() -> Registry {
+    Registry::new(vec![
+        Collection::natural("choices", "choices", &["provider"])
+            .field("provider")
+            .field("enabled")
+            .field_with("at", Merge::Max)
+            .field("note"),
+    ])
+    .unwrap()
+}
+
+/// The registry of a version that syncs another table and not `choices`.
+fn without() -> Registry {
+    Registry::new(vec![
+        Collection::natural("others", "others", &["k"]).field("k"),
+    ])
+    .unwrap()
+}
+
+/// The registry of a version that syncs `choices` but not `enabled`.
+fn before_enabled() -> Registry {
+    Registry::new(vec![
+        Collection::natural("choices", "choices", &["provider"])
+            .field("provider")
+            .field_with("at", Merge::Max)
+            .field("note"),
+    ])
+    .unwrap()
+}
+
+/// A replica whose registry lacks the collection keeps a stamped write for a later registry and
+/// moves its clock no further for it. Upgraded to a registry that stamps the field, it still does
+/// not; upgraded to one that declares the field and does not stamp it, it takes the stamp as a
+/// reading of a clock, as it would have taken the write had it declared the field all along.
+#[tokio::test]
+async fn a_stamp_kept_for_a_later_registry_moves_the_clock_only_of_one_that_does_not_stamp_it() {
+    for (upgraded, moves) in [(registry(), false), (unstamped(), true)] {
+        let schema = [
+            "CREATE TABLE others (k TEXT NOT NULL PRIMARY KEY)",
+            SCHEMA[0],
+        ];
+        let mut peers = [
+            Peer::new(SCHEMA, registry()).await,
+            Peer::new(&schema, without()).await,
+        ];
+        let mut hub = Vec::new();
+        peers[0]
+            .run(
+                "INSERT INTO choices (provider, enabled, at) VALUES ('crossref', 1, 4000000000000)",
+            )
+            .await;
+        settle(&mut peers, &mut hub).await;
+        let stamp = to("enabled", &hub)[0].clock.wall_ms;
+        peers[1].run("INSERT INTO others VALUES ('x')").await;
+        let sent = peers[1].push(&mut hub).await;
+        assert!(to("k", &sent)[0].clock.wall_ms < stamp, "{sent:?} {stamp}");
+        peers[1].upgrade(upgraded).await;
+        assert_eq!(peers[1].lines(ROWS).await, [format!("crossref 1 {stamp}")]);
+        peers[1].run("UPDATE choices SET note = 'after'").await;
+        let sent = peers[1].push(&mut hub).await;
+        let note = to("note", &sent);
+        assert_eq!(note.len(), 1, "{sent:?}");
+        assert_eq!(note[0].clock.wall_ms >= stamp, moves, "{note:?} {stamp}");
+    }
+}
+
+/// An upgrade that declares a stamped field over rows that already hold values for it dates each
+/// value it adopts by the stamp beside it, so a value stamped later than one another replica wrote
+/// before the upgrade wins over it, whether the upgrade adopts in one step or several.
+#[tokio::test]
+async fn an_upgrade_declaring_a_stamped_field_dates_what_it_adopts_by_its_stamp() {
+    for steps in [false, true] {
+        let mut peers = [
+            Peer::new(SCHEMA, before_enabled()).await,
+            Peer::new(SCHEMA, registry()).await,
+        ];
+        let mut hub = Vec::new();
+        peers[0]
+            .run("INSERT INTO choices VALUES ('crossref', 1, 5000, 'n'), ('pubmed', 1, 5000, 'n')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[1]
+            .run("UPDATE choices SET enabled = 0, at = 3000")
+            .await;
+        peers[1].push(&mut hub).await;
+        peers[0].pull(&hub).await;
+        later();
+        if steps {
+            peers[0].upgrade_in_steps(registry(), 1).await;
+        } else {
+            peers[0].upgrade(registry()).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ROWS).await,
+            ["crossref 1 5000", "pubmed 1 5000"],
+            "steps {steps}"
+        );
+    }
+}
+
+/// Rows found by an install in steps and adopted after the registry changed are adopted under the
+/// registry they were found with, and dated by the stamps the current registry declares there.
+#[tokio::test]
+async fn rows_found_before_the_registry_changed_are_dated_by_their_stamps() {
+    let noted = || {
+        Registry::new(vec![
+            Collection::natural("choices", "choices", &["provider"])
+                .field("provider")
+                .field_stamped("enabled", "at")
+                .field_with("at", Merge::Max),
+        ])
+        .unwrap()
+    };
+    let mut a = Peer::bare(SCHEMA, noted()).await;
+    a.checking = false;
+    a.run(
+        "INSERT INTO choices (provider, enabled, at) VALUES
+            ('crossref', 1, 5000), ('pubmed', 1, 5000), ('zotero', 1, 5000)",
+    )
+    .await;
+    let first = a.replica.clone();
+    assert!(first.install_step(&mut a.conn, 1).await.unwrap().more);
+    let mut b = Peer::new(SCHEMA, registry()).await;
+    b.run(
+        "INSERT INTO choices (provider, enabled, at) VALUES
+            ('crossref', 0, 3000), ('pubmed', 0, 3000), ('zotero', 0, 3000)",
+    )
+    .await;
+    a.upgrade(registry()).await;
+    let mut peers = [a, b];
+    let mut hub = Vec::new();
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, ROWS).await,
+        ["crossref 1 5000", "pubmed 1 5000", "zotero 1 5000"]
+    );
+}
+
+/// A stamp far ahead is kept a day past the wall time at which the device that collects it wrote
+/// it, not past its clock's reading: a replica that declares the field without stamping it takes each kept stamp
+/// for a reading and dates its own next write by it, and the collecting replica observes that
+/// write, but the stamps it keeps after it are no further ahead.
+#[tokio::test]
+async fn far_stamps_relayed_by_a_replica_that_does_not_stamp_them_stay_a_day_ahead() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    for relay in [unstamped(), registry()] {
+        let world = World::new(7);
+        let mut peers = [
+            Peer::in_world(&world, 0, SCHEMA, registry()).await,
+            Peer::in_world(&world, 1, SCHEMA, relay).await,
+        ];
+        let mut hub = Vec::new();
+        for round in 0..6 {
+            world.later(1000);
+            let wall = peers[0]
+                .int("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)")
+                .await;
+            let wall = u64::try_from(wall).unwrap();
+            peers[0]
+                .run(&format!(
+                    "INSERT INTO choices (provider, enabled, at)
+                     VALUES ('crossref', {round}, 4000000000000)
+                     ON CONFLICT (provider)
+                     DO UPDATE SET enabled = excluded.enabled, at = excluded.at"
+                ))
+                .await;
+            let sent = peers[0].push(&mut hub).await;
+            let enabled = to("enabled", &sent);
+            assert_eq!(enabled.len(), 1, "{sent:?}");
+            let ahead = enabled[0].clock.wall_ms - wall;
+            assert!(
+                (DAY..DAY + 1000).contains(&ahead),
+                "round {round}: {ahead} ms ahead"
+            );
+            peers[1].pull(&hub).await;
+            world.later(1000);
+            peers[1]
+                .run(&format!("UPDATE choices SET note = 'r{round}'"))
+                .await;
+            peers[1].push(&mut hub).await;
+            peers[0].pull(&hub).await;
+        }
+    }
+}
+
+/// A step that collects rows marked with no time of writing, as an upgrade marks the rows it finds
+/// of a collection that already holds entities from elsewhere, keeps their stamps against the
+/// device's wall time, not against its clock, which a change dated ahead moved on: the upgrade in
+/// steps keeps the stamp a whole one does.
+#[tokio::test]
+async fn rows_marked_with_no_time_keep_their_stamps_against_the_wall_in_steps() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let others = || Collection::natural("others", "others", &["k"]).field("k");
+    let prefs = || {
+        Collection::minted("prefs", "prefs", "id")
+            .field("provider")
+            .identity(&["provider"])
+            .field_stamped("enabled", "at")
+            .field_with("at", Merge::Max)
+    };
+    let both = || Registry::new(vec![others(), prefs()]).unwrap();
+    let schema = [
+        "CREATE TABLE others (k TEXT NOT NULL PRIMARY KEY)",
+        "CREATE TABLE prefs (id INTEGER PRIMARY KEY, provider TEXT, enabled INTEGER, at INTEGER)",
+    ];
+    let rows = "SELECT provider || ' ' || quote(enabled) FROM prefs ORDER BY provider";
+    let mut kept = Vec::new();
+    for steps in [false, true] {
+        let (here, ahead) = (World::new(8), World::new(9));
+        ahead.later(3 * DAY);
+        let only_others = Registry::new(vec![others()]).unwrap();
+        let mut peers = [
+            Peer::in_world(&here, 0, &schema, only_others).await,
+            Peer::in_world(&ahead, 0, &schema, both()).await,
+        ];
+        let mut hub = Vec::new();
+        peers[0]
+            .run(
+                "INSERT INTO prefs (provider, enabled, at) VALUES
+                    ('pubmed', 1, 9000000000000000), ('arxiv', 1, 9000000000000000)",
+            )
+            .await;
+        peers[1].run("INSERT INTO others VALUES ('x')").await;
+        peers[1]
+            .run("INSERT INTO prefs (provider, enabled, at) VALUES ('crossref', 1, 1000)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        // Written before the upgrade and marked after the rows it finds, so a step can end at
+        // them.
+        peers[0].run("INSERT INTO others VALUES ('y')").await;
+        let wall = peers[0]
+            .int("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)")
+            .await;
+        let wall = u64::try_from(wall).unwrap();
+        if steps {
+            peers[0].upgrade_in_steps(both(), 1).await;
+        } else {
+            peers[0].upgrade(both()).await;
+        }
+        let sent = peers[0].push(&mut hub).await;
+        let at: Vec<u64> = to("at", &sent)
+            .iter()
+            .filter_map(|c| match c.value {
+                Value::Int(ms) => u64::try_from(ms).ok(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(at.len(), 2, "steps {steps}: {sent:?}");
+        for at in at {
+            let ahead = at - wall;
+            assert!(
+                (DAY..DAY + 1000).contains(&ahead),
+                "steps {steps}: kept {ahead} ms past the wall"
+            );
+            kept.push(ahead / 1000);
+        }
+        settle(&mut peers, &mut hub).await;
+        same_everywhere(&mut peers, rows).await;
+    }
+    assert!(kept.iter().all(|k| *k == kept[0]), "{kept:?}");
+}
+
+/// A stamp is kept a day past the wall time at its row's last write on the device that collects
+/// it, not the time it is collected, so one collect of it, whole an hour later or in steps on a
+/// copy of the database, keeps it alike.
+#[tokio::test]
+async fn a_stamp_is_kept_against_the_time_its_row_was_written_however_it_is_collected() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let world = World::new(10);
+    let mut peer = Peer::in_world(&world, 0, SCHEMA, registry()).await;
+    world.hold(true);
+    peer.run(
+        "INSERT INTO choices (provider, enabled, at) VALUES ('crossref', 1, 9000000000000000)",
+    )
+    .await;
+    let written = peer
+        .int("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)")
+        .await;
+    world.hold(false);
+    world.later(60 * 60 * 1000);
+    peer.run("INSERT INTO choices (provider, enabled, at) VALUES ('arxiv', 1, 1000)")
+        .await;
+    let mut copy = peer.copy(&world, 1).await;
+    let kept = written + DAY as i64;
+    for (how, sent) in [
+        ("whole", peer.push(&mut Vec::new()).await),
+        ("in steps", copy.push_in_steps(&mut Vec::new(), 1).await),
+    ] {
+        let at: Vec<Value> = to("at", &sent).into_iter().map(|c| c.value).collect();
+        assert!(
+            at.contains(&Value::Int(kept)),
+            "{how}: {at:?}, written at {written}"
+        );
+        let enabled = to("enabled", &sent);
+        assert!(
+            enabled.iter().any(|c| c.clock.wall_ms == kept as u64),
+            "{how}: {enabled:?}"
+        );
+    }
+}

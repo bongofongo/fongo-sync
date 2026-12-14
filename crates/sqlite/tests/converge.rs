@@ -1002,13 +1002,26 @@ async fn an_identity_of_several_fields_with_an_owner_is_matched_under_the_same_o
     assert_eq!(peers[0].aliases().await.len(), 2);
 }
 
-#[tokio::test]
-async fn an_owner_graph_with_many_paths_is_walked_once() {
-    // Each level is a collection whose two rows are both owned by both rows of the level above,
-    // so a row at the bottom has 2^depth chains of owners up to the top.
-    const LEVELS: usize = 30;
+/// SQLite's work on a connection from now on, in units of 64 virtual machine instructions.
+async fn count_work(conn: &mut SqliteConnection) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    let work = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = work.clone();
+    let mut handle = support::lock(conn).await;
+    handle.set_progress_handler(64, move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    });
+    work
+}
+
+/// SQLite's work on two peers, one of which builds an owner graph of `levels` levels, each a
+/// collection, under two rows at the top; they sync it, then one deletes a row at the top, which
+/// takes every row below it, and they sync again. In a lattice each level has two rows, both
+/// owned by both rows of the level above, so that a row at the bottom has 2^levels chains of
+/// owners up to the top; in a chain each level has one row, owned twice by the first row above.
+async fn owner_graph_work(levels: usize, lattice: bool) -> u64 {
     let mut schema = vec!["CREATE TABLE level0 (id INTEGER PRIMARY KEY, label TEXT)".to_string()];
-    for level in 1..LEVELS {
+    for level in 1..levels {
         let up = level - 1;
         schema.push(format!(
             "CREATE TABLE level{level} (
@@ -1020,7 +1033,7 @@ async fn an_owner_graph_with_many_paths_is_walked_once() {
     let schema: Vec<&str> = schema.iter().map(String::as_str).collect();
     let registry = || {
         let mut collections = vec![Collection::minted("level0", "level0", "id").field("label")];
-        for level in 1..LEVELS {
+        for level in 1..levels {
             let (name, up) = (format!("level{level}"), format!("level{}", level - 1));
             collections.push(
                 Collection::minted(&name, &name, "id")
@@ -1035,22 +1048,32 @@ async fn an_owner_graph_with_many_paths_is_walked_once() {
         Peer::with(&schema, registry()).await,
         Peer::with(&schema, registry()).await,
     ];
+    let work = [
+        count_work(&mut peers[0].conn).await,
+        count_work(&mut peers[1].conn).await,
+    ];
     peers[0]
         .run("INSERT INTO level0 (id, label) VALUES (1, 'a'), (2, 'b')")
         .await;
-    for level in 1..LEVELS {
+    let rows = if lattice {
+        "(1, 1, 2), (2, 1, 2)"
+    } else {
+        "(1, 1, 1)"
+    };
+    for level in 1..levels {
         peers[0]
             .run(&format!(
-                "INSERT INTO level{level} (id, a, b) VALUES (1, 1, 2), (2, 1, 2)"
+                "INSERT INTO level{level} (id, a, b) VALUES {rows}"
             ))
             .await;
     }
-    let started = std::time::Instant::now();
     settle(&mut peers, &mut hub).await;
-    let bottom = format!("SELECT count(*) FROM level{}", LEVELS - 1);
-    assert_eq!(count(&mut peers[1], &bottom).await, 2);
+    let bottom = format!("SELECT count(*) FROM level{}", levels - 1);
+    assert_eq!(
+        count(&mut peers[1], &bottom).await,
+        if lattice { 2 } else { 1 }
+    );
 
-    // Deleting one row at the top takes every row below it, since each is owned by it.
     peers[0].run("DELETE FROM level0 WHERE id = 1").await;
     settle(&mut peers, &mut hub).await;
     for peer in peers.iter_mut() {
@@ -1062,7 +1085,26 @@ async fn an_owner_graph_with_many_paths_is_walked_once() {
     let kept = peers[0].gid("level0", 2).await;
     let row = count(&mut peers[1], "SELECT id FROM level0").await;
     assert_eq!(peers[1].gid("level0", row).await, kept);
-    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    work.iter()
+        .map(|w| w.load(std::sync::atomic::Ordering::Relaxed))
+        .sum()
+}
+
+/// A lattice of owners 30 levels deep costs SQLite at most about as much again as a chain of the
+/// same depth, for twice the rows, though a row at its bottom has 2^30 chains of owners: each
+/// entity is looked at once. Ownership cycles are refused, so the depth is also the number of
+/// collections, which each sync's work grows with; the chain has as many.
+#[tokio::test]
+async fn an_owner_graph_with_many_paths_is_walked_once() {
+    let started = std::time::Instant::now();
+    let chain = owner_graph_work(30, false).await;
+    let lattice = owner_graph_work(30, true).await;
+    eprintln!("30 levels: a chain, work {chain}; a lattice, work {lattice}");
+    assert!(
+        lattice <= chain * 3 + 50,
+        "work {chain} for a chain, then {lattice} for a lattice"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(600));
 }
 
 #[tokio::test]

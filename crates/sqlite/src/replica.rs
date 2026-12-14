@@ -26,8 +26,10 @@ use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
 use crate::registry::{Collection, Key, Kind, Registry};
+use crate::rekey;
 use crate::store::{
-    Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock, read, state,
+    EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock,
+    read, state,
 };
 use crate::tables::{self, NOW, every_row, read_row};
 
@@ -129,8 +131,7 @@ pub struct TooLarge {
 pub struct Unsendable {
     pub collection: String,
     /// The key recorded for the row, as [`Touched::key`] writes keys. Where the key itself is
-    /// not UTF-8 this shows a replacement character for each byte that is not, and where it is
-    /// [`Unsent::InexactKey`] it is not the key the row holds.
+    /// not UTF-8 this shows a replacement character for each byte that is not.
     pub key: String,
     /// The bytes of the key recorded: those of `key`, unless the key is not UTF-8. Two rows
     /// held are two rows where these differ, though `key` reads the same.
@@ -146,11 +147,6 @@ pub enum Unsent {
     NotUtf8,
     /// The row is of a collection keyed by its fields, and its key holds text that is not UTF-8.
     KeyNotUtf8,
-    /// The row is of a collection keyed by its fields, and its key holds a real that the key
-    /// recorded for the row does not carry: one of more digits than the key recorded holds, so
-    /// that the key does not find the row, or one that is not finite, which no device that
-    /// received it could record.
-    InexactKey,
 }
 
 /// Local changes waiting to be sent, oldest first.
@@ -214,16 +210,35 @@ pub struct Applied {
 ///
 /// One apply finds it, and reports it once; nothing records it. It finds two kinds:
 /// - a change carrying this database's own node that this database did not make: one with a
-///   clock later than any this database had issued when the apply began, or one that gives the
-///   facts something they could not hold had this database made it (an entity's first claim, an
-///   alias, a field's first entry);
+///   clock later than any this database had issued when the apply began, or one to a field whose
+///   writes stay on the entity they were written to (`$deleted`, an alias, an owner field or a
+///   natural key's field) that gives the facts something they could not hold had this database
+///   made it: the entity's first claim in its collection, an alias, the field's first entry;
 /// - two different values written to one field at exactly one clock, of any node.
+///
+/// A field the registry dates by a stamp ([`Collection::field_stamped`]) gives neither: its clock
+/// is not a reading of a replica's clock.
 ///
 /// Both are sound: an honest database that alone holds its node, its clocks and its facts gives
 /// neither, whatever it applies again of its own, after a resume, a reinstall (which takes a new
-/// node) or an adoption of found rows. Neither is complete: a copy's write that loses to a later
-/// clock, or that the other copy's facts already pass, leaves no trace, so a copy can go
-/// unnoticed until both write one field at one clock.
+/// node) or an adoption of found rows. A write to any other field can come back to the database
+/// that made it on an entity it never wrote: as members of a group die with their owners, a
+/// replica moves a write only they held to a member left live, with its value and its clock, and
+/// the database that made the write may by then hold it nowhere, or not yet know that the two
+/// are one record. Such a move never gives a tie: a database writes one field of two entities at
+/// one clock only in an edit of a group, which writes one value to every member, or in completing
+/// a set written together, which moves only to a member holding nothing of the set at or past
+/// that clock. Which fields stay reads alike under every registry, so what one replica moves no
+/// other counts: a field never changes its kind, nor a collection its key, from one registry to
+/// the next (an install refuses either where the database recorded the earlier registry, with
+/// [`Error::Registry`]), and a replica moves no field its registry does not declare and counts
+/// nothing of one.
+///
+/// Neither is complete. A copy's write that loses to a later clock, or that the other copy's
+/// facts already pass, leaves no trace, and so does its write to a field whose writes may move,
+/// even to an entity the other copy has never held. A copy is still found when it makes an entity
+/// the other has never held, by the entity's `$deleted`, when it writes at a clock the other has
+/// not reached, and when both write one field at one clock.
 ///
 /// What an install finds while it replays the changes kept for a collection its registry lacked
 /// is not reported: an install returns no report.
@@ -410,6 +425,7 @@ pub(crate) fn meta_get(db: &Db, key: &str) -> Result<Option<Value>> {
 }
 
 pub(crate) fn meta_set(db: &Db, key: &str, value: Value) -> Result<()> {
+    debug_assert!(!key.starts_with("app:"), "{key} is left to the application");
     db.exec(
         "INSERT INTO fongo_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -445,6 +461,28 @@ fn now_ms(db: &Db) -> Result<u64> {
             _ => None,
         })
         .unwrap_or(0))
+}
+
+/// How far past the collecting device's wall time a stamp the application writes is kept: a day,
+/// which leaves room for devices whose clocks disagree by hours, and for a stamp written in local
+/// time, while a stamp written wrong wins for no more than a day of real time.
+pub(crate) const STAMP_AHEAD_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The stamp a stamp field holding `value` keeps, collected at wall time `wall`: an integer from 0
+/// to [`STAMP_AHEAD_MS`] past `wall` as it is, one further ahead as that bound; NULL, a negative
+/// or other number, text or a blob keeps none.
+pub(crate) fn kept_stamp(value: Option<&Value>, wall: u64) -> Option<u64> {
+    let Some(&Value::Int(ms)) = value else {
+        return None;
+    };
+    let ms = u64::try_from(ms)
+        .ok()?
+        .min(wall.saturating_add(STAMP_AHEAD_MS));
+    let clock = Hlc {
+        wall_ms: ms,
+        ..Hlc::zero(Gid([0; 16]))
+    };
+    clock.encodable().then_some(ms)
 }
 
 /// Drops the marks of `collection` that a trigger left, which may stand for writes to another
@@ -745,12 +783,28 @@ fn drop_kernel(db: &Db, kind: &str) -> Result<()> {
 }
 
 fn drop_made(db: &Db, kind: &str, made: impl Fn(&str, &str) -> bool) -> Result<()> {
-    let names = db.query(
+    drop_listed(db, kind, &named_fongo(db, kind)?, made)
+}
+
+/// The name and text of every object of type `kind` whose name starts with `fongo`.
+fn named_fongo(db: &Db, kind: &str) -> Result<Vec<(String, String)>> {
+    let rows = db.query(
         "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = ?1 AND name LIKE 'fongo%'",
         &[Value::Text(kind.into())],
     )?;
-    for row in names {
-        let name = as_text(&row[0])?;
+    rows.iter()
+        .map(|row| Ok((as_text(&row[0])?.to_string(), as_text(&row[1])?.to_string())))
+        .collect()
+}
+
+/// Drops those of `listed`, objects of type `kind` by name and text, that `made` picks.
+fn drop_listed(
+    db: &Db,
+    kind: &str,
+    listed: &[(String, String)],
+    made: impl Fn(&str, &str) -> bool,
+) -> Result<()> {
+    for (name, sql) in listed {
         if name == CLIENT_UNCLAIMED
             && !db
                 .query(&format!("SELECT 1 FROM {} LIMIT 1", quoted(name)), &[])?
@@ -758,7 +812,7 @@ fn drop_made(db: &Db, kind: &str, made: impl Fn(&str, &str) -> bool) -> Result<(
         {
             continue;
         }
-        if made(name, as_text(&row[1])?) {
+        if made(name, sql) {
             db.exec(&format!("DROP {kind} IF EXISTS {}", quoted(name)), &[])?;
         }
     }
@@ -787,12 +841,85 @@ pub(crate) async fn with_db<T>(
 /// they are of another layout. A read that writes nothing.
 pub async fn installed(conn: &mut SqliteConnection) -> Result<bool> {
     with_db(conn, |db| {
-        db.atomically(|db| match state(db)? {
+        db.reading(|db| match state(db)? {
             State::Absent => Ok(false),
             other => other.current().map(|_| true),
         })
     })
     .await
+}
+
+/// What the kernel's tables in a database are, of whatever layout, as
+/// [`Replica::installed_state`] reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Installed {
+    /// There are none: `install` installs.
+    Absent,
+    /// Of the layout this build uses, with capture running.
+    Current,
+    /// Of the layout this build uses or of an earlier one, with capture stopped: every call that
+    /// would collect, merge or put the triggers back refuses with [`Error::Suspended`] until
+    /// [`Replica::resume`], which upgrades an earlier layout as it resumes.
+    Suspended(Suspension),
+    /// Of an earlier layout that `install`, `install_step`, `resume` and `suspend` upgrade in
+    /// place, with capture running.
+    Older(i64),
+    /// Of a later layout than this build knows: every call refuses them.
+    Newer(i64),
+    /// Of a layout this build neither uses nor upgrades, or recording none: `uninstall` removes
+    /// them.
+    Unknown(Option<i64>),
+    /// Some of them are missing, the record of their layout perhaps among them: `uninstall`
+    /// removes the rest.
+    Partial,
+}
+
+/// Why capture is stopped, as [`Installed::Suspended`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Suspension {
+    /// A suspend is recorded: [`Replica::suspend`] stopped it, as around an application's own
+    /// migrations.
+    Recorded,
+    /// None is recorded, but these collections of the registry lack a capture trigger on their
+    /// tables: the application rebuilt a table, or renamed it away, without suspending first, or
+    /// a build that recorded no suspension dropped them.
+    CaptureLost(Vec<String>),
+}
+
+impl Replica {
+    /// What the kernel's tables are, refusing no layout, and whether capture is suspended as
+    /// [`Replica::suspended`] finds it: [`installed`] for an application that needs a plain
+    /// answer before it installs, upgrades or resumes. A read that writes nothing.
+    pub async fn installed_state(&self, conn: &mut SqliteConnection) -> Result<Installed> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                let kernel = read(db)?;
+                let running = matches!(kernel.state, State::Current { .. } | State::Older(_));
+                let lost = if running {
+                    self.lost(&kernel)
+                } else {
+                    BTreeSet::new()
+                };
+                Ok(match kernel.state {
+                    _ if running && kernel.flagged => Installed::Suspended(Suspension::Recorded),
+                    _ if !lost.is_empty() => Installed::Suspended(Suspension::CaptureLost(
+                        lost.into_iter()
+                            .map(|idx| self.collection(idx).name.clone())
+                            .collect(),
+                    )),
+                    State::Absent => Installed::Absent,
+                    State::Current { .. } => Installed::Current,
+                    State::Older(found) => Installed::Older(found),
+                    State::Newer(found) => Installed::Newer(found),
+                    State::Unknown(found) => Installed::Unknown(found),
+                    State::Partial => Installed::Partial,
+                })
+            })
+        })
+        .await
+    }
 }
 
 /// A local row: what the kernel last knew of it.
@@ -879,11 +1006,15 @@ pub(crate) struct Ctx<'d> {
     pub too_large: Vec<TooLarge>,
     /// Rows collecting held back whole because they cannot be sent as written.
     pub unsendable: Vec<Unsendable>,
-    /// Rows that cannot be sent for their key, held beside the row their key finds, which is
-    /// collected as any row is.
-    pub beside: Vec<Unsendable>,
     /// Rows collecting left waiting behind a row it held back whole, by collection and key.
     pub behind: Vec<(String, String)>,
+    /// Writes an install recorded for rows it adopts fields or sets of, to be merged with what
+    /// its collect finds, so that each goes to a member live once that collect's deletions and
+    /// moves are taken.
+    pub recorded: Vec<Change>,
+    /// Whether `sqlite_sequence` was there when first asked. An application's `AUTOINCREMENT`
+    /// table creates it along with itself, so the answer holds for the rest of the operation.
+    pub sequence: Option<bool>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -905,8 +1036,8 @@ struct Saved {
     bases: usize,
     too_large: usize,
     unsendable: usize,
-    beside: usize,
     behind: usize,
+    recorded: Vec<Change>,
 }
 
 pub(crate) struct Base {
@@ -945,8 +1076,9 @@ impl<'d> Ctx<'d> {
             files: None,
             too_large: Vec::new(),
             unsendable: Vec::new(),
-            beside: Vec::new(),
             behind: Vec::new(),
+            recorded: Vec::new(),
+            sequence: None,
         })
     }
 
@@ -969,7 +1101,7 @@ impl<'d> Ctx<'d> {
     /// the bytes of the key.
     pub(crate) fn unsendable(&self) -> Vec<Unsendable> {
         let mut out: Vec<Unsendable> = Vec::new();
-        for u in self.unsendable.iter().chain(&self.beside) {
+        for u in &self.unsendable {
             if !out
                 .iter()
                 .any(|o| o.collection == u.collection && o.key_bytes == u.key_bytes)
@@ -1021,8 +1153,8 @@ impl<'d> Ctx<'d> {
             bases: self.bases.len(),
             too_large: self.too_large.len(),
             unsendable: self.unsendable.len(),
-            beside: self.beside.len(),
             behind: self.behind.len(),
+            recorded: self.recorded.clone(),
         }
     }
 
@@ -1035,8 +1167,8 @@ impl<'d> Ctx<'d> {
         self.bases.truncate(saved.bases);
         self.too_large.truncate(saved.too_large);
         self.unsendable.truncate(saved.unsendable);
-        self.beside.truncate(saved.beside);
         self.behind.truncate(saved.behind);
+        self.recorded = saved.recorded;
         self.watch = None;
     }
 
@@ -1210,7 +1342,7 @@ impl Replica {
     /// The limit [`Replica::record_max_envelope`] recorded, `None` if none is.
     pub async fn recorded_max_envelope(&self, conn: &mut SqliteConnection) -> Result<Option<u64>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 recorded_max_envelope(db)
             })
@@ -1247,6 +1379,86 @@ impl Replica {
 
     pub(crate) fn collection(&self, idx: usize) -> &Collection {
         &self.registry.collections()[idx]
+    }
+
+    /// Whether no replica moves `change` off the entity it was written to
+    /// ([`fongo_sync_core::model::Collection::stays`]).
+    fn stays(&self, change: &Change) -> bool {
+        self.schema
+            .collection(&change.collection)
+            .is_some_and(|c| c.stays(&change.field))
+    }
+
+    /// Whether the registry dates writes to `change`'s field by a stamp
+    /// ([`Collection::field_stamped`]): its clock is then not a reading of any replica's clock.
+    pub(crate) fn stamped(&self, change: &Change) -> bool {
+        self.registry
+            .index(&change.collection)
+            .map(|idx| self.collection(idx))
+            .and_then(|c| c.fields.iter().find(|f| f.name == change.field))
+            .is_some_and(|f| f.stamp.is_some())
+    }
+
+    /// Dates each of `changes`, recorded from `row` of collection `c`, to a field `c` stamps by the
+    /// stamp the row holds, keeping the counter and node of its clock; one with no stamp kept as
+    /// adopted rows are, at its own clock where that is an adoption clock already. A change to a
+    /// stamp itself takes the stamp kept of it, so that what the stamp holds and what it dates
+    /// agree on every replica. A stamp is kept against the device's wall time at the row's last
+    /// write, `written`, so that collecting the row whole, in steps or later keeps it alike; where
+    /// the row has no time of writing (0), as rows an install adopts, against the wall time for
+    /// the operation. Never against the clock's reading, which a change dated ahead moves on: a
+    /// replica that takes a kept stamp for a reading would otherwise carry the bound a day further
+    /// with each write it relays. Only where the wall time reads 0 is the reading taken; see
+    /// [`kept_stamp`].
+    pub(crate) fn date_by_stamps(
+        &self,
+        cx: &mut Ctx,
+        c: &Collection,
+        row: &Row,
+        written: u64,
+        changes: &mut [Change],
+    ) -> Result<()> {
+        if c.fields.iter().all(|f| f.stamp.is_none()) {
+            return Ok(());
+        }
+        let last = cx.clock.last().wall_ms;
+        let mut adopted = None;
+        for change in changes.iter_mut() {
+            let wall = match (written, cx.wall, change.clock.wall_ms) {
+                (0, 0, 0) => last,
+                (0, 0, reading) => reading,
+                (0, wall, _) => wall,
+                (written, ..) => written,
+            };
+            if c.fields
+                .iter()
+                .any(|f| f.stamp.as_deref() == Some(change.field.as_str()))
+            {
+                change.value = kept_stamp(Some(&change.value), wall)
+                    .and_then(|ms| i64::try_from(ms).ok())
+                    .map_or(Value::Null, Value::Int);
+            }
+            let Some(stamp) = c
+                .fields
+                .iter()
+                .find(|f| f.name == change.field)
+                .and_then(|f| f.stamp.as_ref())
+            else {
+                continue;
+            };
+            change.clock = match kept_stamp(row.get(stamp), wall) {
+                Some(wall_ms) => Hlc {
+                    wall_ms,
+                    ..change.clock
+                },
+                None if change.clock.wall_ms == 0 => change.clock,
+                None => match adopted {
+                    Some(clock) => clock,
+                    None => *adopted.insert(cx.adoption_clock()?),
+                },
+            };
+        }
+        Ok(())
     }
 
     /// The (collection, field) pairs that refer to rows of collection `idx`.
@@ -1358,7 +1570,9 @@ impl Replica {
             if kept.changed {
                 cx.accepted += 1;
             }
-            if kept.tied || (kept.new && change.clock.node == cx.node) {
+            if (kept.tied || (kept.new && change.clock.node == cx.node && self.stays(change)))
+                && !self.stamped(change)
+            {
                 cx.shared_at(change.clock);
             }
         }
@@ -1385,6 +1599,7 @@ impl Replica {
         mut set: BTreeSet<(String, Gid)>,
         take: Option<usize>,
     ) -> Result<bool> {
+        rekey::remark(cx.db, self)?;
         cx.collected += self.adopt_as_recorded(cx)?;
         if adopt::recorded(cx.db)? {
             // Found rows are adopted before anything written since: a step adopts the next
@@ -1409,7 +1624,9 @@ impl Replica {
         }
         let limit = cx.db.length_limit();
         for change in incoming {
-            if change.clock.node == cx.node && !cx.had_issued(&change.clock)? {
+            // A stamp is the application's, not a reading of any replica's clock.
+            let stamped = self.stamped(change);
+            if !stamped && change.clock.node == cx.node && !cx.had_issued(&change.clock)? {
                 cx.shared_at(change.clock);
             }
             if self.registry.index(&change.collection).is_none()
@@ -1418,11 +1635,13 @@ impl Replica {
             {
                 self.keep_foreign(cx, change)?;
             }
-            if admit(&self.schema, change).is_some() {
+            if !stamped && admit(&self.schema, change).is_some() {
                 cx.clock.observe(&change.clock);
             }
         }
+        let (moved, _) = self.rehomed(&Facts { db: cx.db }, incoming);
         set.extend(self.merge(cx, incoming, false)?);
+        set.extend(self.merge(cx, &moved, true)?);
         self.settle(cx, set)?;
         Ok(false)
     }
@@ -1509,7 +1728,9 @@ impl Replica {
     /// they were. That holds when no row marked past the prefix is one collecting the prefix
     /// reads and could find changed (a row it names, or one naming a row it gives a new entity),
     /// one standing for an entity the prefix's changes affect, or one standing for a member of a
-    /// group the step evaluated, or that it looked at, in bringing rows up to date. A prefix that
+    /// group the step evaluated, or that it looked at, in bringing rows up to date, or one
+    /// standing for an entity whose facts decided which member of a group an edit the prefix
+    /// records goes to. A prefix that
     /// breaks this is undone and grown until it holds, at worst to every marked row; one always
     /// takes every row found at a first install. Returns whether rows are still marked past it.
     fn bounded(&self, cx: &mut Ctx, set: BTreeSet<(String, Gid)>, want: usize) -> Result<bool> {
@@ -1534,8 +1755,10 @@ impl Replica {
             let saved = cx.save();
             // As a collect made just after the prefix's last write: rows written later that it
             // leaves are stamped after anything it records, as they would be after that collect.
+            // A row marked with no time of writing, as found rows are, leaves the wall time as
+            // it is: stamps are kept against it.
             let last = written_at(db, &place)?.map_or(wall, |at| u64::try_from(at).unwrap_or(0));
-            cx.wall = wall.min(last);
+            cx.wall = if last == 0 { wall } else { wall.min(last) };
             db.exec("SAVEPOINT fongo_step", &[])?;
             let need = match self.collect_edits(cx, Some(&place), &mut minted)? {
                 Edits::Beyond(past) => Some(past),
@@ -1589,7 +1812,12 @@ impl Replica {
 
     /// The latest place past `place` of a marked row that `watch` names, or that stands for an
     /// entity it names.
-    fn marked_beyond(&self, db: &Db, watch: &Watch, place: &Place) -> Result<Option<Place>> {
+    pub(crate) fn marked_beyond(
+        &self,
+        db: &Db,
+        watch: &Watch,
+        place: &Place,
+    ) -> Result<Option<Place>> {
         let mut beyond: Option<Place> = None;
         let mut see = |found: Place| {
             if found > *place && beyond.as_ref().is_none_or(|b| *b < found) {
@@ -1623,7 +1851,7 @@ impl Replica {
     /// possible writes, so they fill gaps in a library but never overwrite it. Refuses a
     /// registry whose tables lack a column it names, or whose natural key columns accept NULL,
     /// and kernel tables of a layout it cannot upgrade, which [`Replica::uninstall`] removes;
-    /// layouts 3, 4 and 5 are upgraded in place. Where there are no kernel tables, the client's own
+    /// layouts 3 to 6 are upgraded in place. Where there are no kernel tables, the client's own
     /// tables (named `fongo_client_...`) are removed first: they describe a state that is gone.
     /// Refuses with [`Error::Suspended`] while capture is
     /// suspended: only [`Replica::resume`] puts the triggers back then, having compared the
@@ -1714,9 +1942,14 @@ impl Replica {
             &[],
         )?;
         tables::columns(db, &self.registry)?;
+        rekey::remark(db, self)?;
         self.fill_pins(db, true)?;
         // Only the triggers this build lays refuse a blob in a natural key: under others, an
         // earlier build's, one may have been written. A resume looks at the tables it compares.
+        // The triggers are read once, for this and to drop them: each read is a pass over the
+        // whole schema.
+        let triggers = named_fongo(db, "trigger")?;
+        let texts = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
         let mut unguarded = BTreeSet::new();
         for (idx, c) in self.registry.collections().iter().enumerate() {
             let compared = match &resuming {
@@ -1724,11 +1957,13 @@ impl Replica {
                 Some((_, Some(only))) => only.contains(&idx),
                 None => false,
             };
-            if matches!(c.key, Key::Natural { .. }) && !compared && !tables::laid(db, c)? {
+            if matches!(c.key, Key::Natural { .. }) && !compared && !tables::laid(&texts, c) {
                 unguarded.insert(idx);
             }
         }
-        drop_kernel(db, "trigger")?;
+        drop_listed(db, "trigger", &triggers, |name, sql| {
+            made_here("trigger", name, sql, true)
+        })?;
         for c in self.registry.collections() {
             for sql in tables::triggers(c) {
                 db.exec(&sql, &[])?;
@@ -1882,7 +2117,7 @@ impl Replica {
                 }
             }
         }
-        set.extend(self.merge(&mut cx, &adopted, true)?);
+        cx.recorded = adopted;
         let mut foreign = Vec::new();
         for c in self.registry.collections() {
             let at = [Value::Text(c.name.clone())];
@@ -1905,7 +2140,7 @@ impl Replica {
             db.exec("DELETE FROM fongo_foreign WHERE collection = ?1", &at)?;
         }
         for change in &foreign {
-            if admit(&self.schema, change).is_some() {
+            if !self.stamped(change) && admit(&self.schema, change).is_some() {
                 cx.clock.observe(&change.clock);
             }
         }
@@ -1924,6 +2159,11 @@ impl Replica {
         cx.installing = true;
         let more = self.step(&mut cx, &[], set, take)?;
         cx.installing = false;
+        // A step that adopted found rows collected nothing, so nothing took the recorded writes.
+        if !cx.recorded.is_empty() {
+            let set = self.merge_recorded(&mut cx)?;
+            self.settle(&mut cx, set)?;
+        }
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         Ok(Collected {
@@ -1946,6 +2186,9 @@ impl Replica {
         }
         for sql in TABLES {
             db.exec(sql, &[])?;
+        }
+        if matches!(state, State::Older(_)) {
+            rekey::upgraded(db)?;
         }
         count_past_marks(db)?;
         meta_set(db, "layout", Value::Int(LAYOUT))
@@ -2013,7 +2256,10 @@ impl Replica {
     /// Gives the pins of an older layout the column layout 5 added, and records that it is still
     /// to be filled from the rows.
     fn show_pins(&self, db: &Db) -> Result<()> {
-        let columns = db.query("SELECT name FROM pragma_table_info('fongo_pins')", &[])?;
+        let columns = db.query(
+            "SELECT name FROM main.pragma_table_info('fongo_pins', 'main')",
+            &[],
+        )?;
         if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("shown".into())) {
             return Ok(());
         }
@@ -2039,7 +2285,7 @@ impl Replica {
             pinned.fields.retain(|f| f.name == field);
             let mut present = BTreeSet::new();
             for c in db.query(
-                "SELECT name FROM pragma_table_info(?1, 'main')",
+                "SELECT name FROM main.pragma_table_info(?1, 'main')",
                 &[Value::Text(pinned.table.clone())],
             )? {
                 present.insert(as_text(&c[0])?.to_string());
@@ -2121,14 +2367,10 @@ impl Replica {
                 continue;
             };
             let clock = cx.adoption_clock()?;
-            changes.extend(plan::record(
-                &self.schema,
-                &c.name,
-                &found,
-                Some(&target),
-                None,
-                clock,
-            ));
+            let mut recorded =
+                plan::record(&self.schema, &c.name, &found, Some(&target), None, clock);
+            self.date_by_stamps(cx, c, &row, 0, &mut recorded)?;
+            changes.extend(recorded);
             set.insert((c.name.clone(), gid));
         }
         for f in added {
@@ -2371,7 +2613,7 @@ impl Replica {
     /// the kernel's tables are missing or of a layout this build cannot upgrade.
     pub async fn suspended(&self, conn: &mut SqliteConnection) -> Result<bool> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 let kernel = read(db)?;
                 if !matches!(kernel.state, State::Older(_)) {
                     kernel.state.current()?;
@@ -2736,7 +2978,9 @@ impl Replica {
     /// A step takes more than `rows` where rows it takes depend on later ones: a row naming
     /// one made since, made again, or removed, and written again later; rows naming a row the
     /// step makes again; what a removed owner owned, written later; rows found to be one; and a
-    /// row made again later at an id named by a row the step writes or removes. Most of these are
+    /// row made again later at an id named by a row the step writes or removes; and an edit to a
+    /// record several entities make one, with a later row deciding which of them is live, such as
+    /// the removal of what one of them belongs to. Most of these are
     /// found by reading the rows before anything is collected, so a chain of rows each needing a
     /// later one, such as rows each naming the next, is taken as one step as long as the chain.
     /// The rest are found only once the step's changes are merged; the step then gives up what it
@@ -2807,7 +3051,7 @@ impl Replica {
         at_most: usize,
     ) -> Result<usize> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 if self.ready(db)? == State::Absent {
                     return Ok(0);
                 }
@@ -2829,7 +3073,7 @@ impl Replica {
 
     pub async fn outbox(&self, conn: &mut SqliteConnection, limit: u32) -> Result<Outbox> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 let rows = db.query(
                     "SELECT seq, collection, gid, field, value, is_ref, clock
@@ -3456,7 +3700,7 @@ impl Replica {
         gid: Gid,
     ) -> Result<BTreeMap<String, Value>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 let Some(c) = self.schema.collection(collection) else {
                     return Ok(BTreeMap::new());
@@ -3557,7 +3801,7 @@ impl Replica {
         gid: Gid,
     ) -> Result<Option<Made>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 let Some(origin) = self.origin_in(db, collection, gid)? else {
                     return Ok(None);
@@ -3616,7 +3860,7 @@ impl Replica {
         fields: &[&str],
     ) -> Result<Option<bool>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 if let Some(c) = self.registry.index(collection).map(|i| self.collection(i))
                     && let Some(f) = fields
@@ -3658,7 +3902,7 @@ impl Replica {
         key: &str,
     ) -> Result<Option<Gid>> {
         with_db(conn, |db| {
-            db.atomically(|db| self.gid_for_key_in(db, collection, key))
+            db.reading(|db| self.gid_for_key_in(db, collection, key))
         })
         .await
     }
@@ -3700,7 +3944,7 @@ impl Replica {
         gid: Gid,
     ) -> Result<(Gid, Option<String>)> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 if self.registry.index(collection).is_none() {
                     return Ok((gid, None));
@@ -3737,7 +3981,7 @@ impl Replica {
     ) -> Result<Option<Gid>> {
         let key = tables::minted_key(local_id);
         with_db(conn, |db| {
-            db.atomically(|db| self.gid_for_key_in(db, collection, &key))
+            db.reading(|db| self.gid_for_key_in(db, collection, &key))
         })
         .await
     }
@@ -3751,7 +3995,7 @@ impl Replica {
         local_ids: &[i64],
     ) -> Result<Vec<Option<Gid>>> {
         with_db(conn, |db| {
-            db.atomically(|db| {
+            db.reading(|db| {
                 state(db)?.current()?;
                 if self.registry.index(collection).is_none() {
                     return Ok(vec![None; local_ids.len()]);
@@ -3780,7 +4024,7 @@ impl Replica {
 
     /// Everything this replica holds that decides what its rows show; see [`Inspection`].
     pub async fn inspect(&self, conn: &mut SqliteConnection) -> Result<Inspection> {
-        with_db(conn, |db| db.atomically(|db| self.inspect_in(db))).await
+        with_db(conn, |db| db.reading(|db| self.inspect_in(db))).await
     }
 
     fn inspect_in(&self, db: &Db) -> Result<Inspection> {
@@ -3972,7 +4216,10 @@ pub(crate) fn key_fields(c: &Collection) -> &[String] {
 /// take 0 and marks before that time less; [`count_past_marks`] then numbers the writes from now
 /// on past them all.
 fn number_marks(db: &Db) -> Result<()> {
-    let columns = db.query("SELECT name FROM pragma_table_info('fongo_dirty')", &[])?;
+    let columns = db.query(
+        "SELECT name FROM main.pragma_table_info('fongo_dirty', 'main')",
+        &[],
+    )?;
     if columns.is_empty() || columns.iter().any(|r| r[0] == Value::Text("seq".into())) {
         return Ok(());
     }
@@ -3995,14 +4242,18 @@ fn number_marks(db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// Puts the count of writes past every mark: the greater of itself and the highest number a mark
-/// holds, a count that is missing or not an integer taken as 0. Writes from now on are numbered
-/// past every row marked, whatever became of the count.
+/// Puts the count of writes past every mark and past [`EXAMINED`]: the greatest of itself, the
+/// highest number a mark holds and the last write collects looked through, a count that is
+/// missing or not an integer taken as 0. Writes from now on are numbered past every row marked,
+/// whatever became of the count, and none reads as looked at by a collect.
 fn count_past_marks(db: &Db) -> Result<()> {
     db.exec(
         &format!(
             "INSERT INTO fongo_meta (key, value)
-             SELECT '{WRITTEN}', max(0, COALESCE(max(seq), 0)) FROM fongo_dirty WHERE true
+             SELECT '{WRITTEN}', max(0, COALESCE(max(seq), 0),
+                    COALESCE((SELECT value FROM fongo_meta
+                              WHERE key = '{EXAMINED}' AND typeof(value) = 'integer'), 0))
+             FROM fongo_dirty WHERE true
              ON CONFLICT (key) DO UPDATE SET value = CASE
                 WHEN typeof(value) = 'integer' AND value >= excluded.value THEN value
                 ELSE excluded.value END"

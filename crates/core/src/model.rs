@@ -159,6 +159,19 @@ impl Collection {
         self
     }
 
+    /// Whether a write to `field` stays on the entity it was written to: `$deleted`, an alias, an
+    /// owner field or a natural key's field. A write to any other field, one this collection does
+    /// not declare among them, may go to another member of its group as the members holding it
+    /// die with their owners ([`crate::eval::Evaluator::rehomed`]).
+    pub fn stays(&self, field: &str) -> bool {
+        field == DELETED
+            || field == ALIAS
+            || self
+                .declared(field)
+                .is_some_and(|f| matches!(f.kind, FieldKind::Owner(_)))
+            || matches!(&self.identity, Identity::Natural(key) if key.iter().any(|k| k == field))
+    }
+
     fn declared(&self, field: &str) -> Option<&Field> {
         self.fields.iter().find(|f| f.name == field)
     }

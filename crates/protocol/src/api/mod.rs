@@ -125,6 +125,19 @@
 //! with a chunk missing answers [`ErrorCode::BlobIncomplete`], and one whose stored chunks do not
 //! match the digest [`ErrorCode::BlobMismatch`], whether or not the library is entitled.
 //!
+//! # Deleted libraries
+//!
+//! A server may delete a library's copy, as a hosted service may once its subscription lapses,
+//! and keep its storage for a while after. A library id, once created, is never created again: a
+//! [`CreateLibrary`] for the id of a deleted library is refused with [`ErrorCode::LibraryExists`],
+//! as for any id taken, and every route under the library's path, served or not, answers
+//! [`ErrorCode::LibraryDeleted`] before the request is authenticated or anything else in it is
+//! checked. A device whose create is refused learns which it is as it learns that a create whose
+//! answer it lost took effect, by reading the device list with its own key: a deleted library
+//! answers that read with [`ErrorCode::LibraryDeleted`]. A server that keeps no record of the ids
+//! it deleted must still refuse each while it keeps that library's storage; a create of the id
+//! after may then make a new, empty library under it.
+//!
 //! # Appending an envelope twice
 //!
 //! A server may recognise an envelope identical to one it holds, at either batch path, or may not;
@@ -628,10 +641,12 @@ impl Capabilities {
 }
 
 /// Registers a library with its first device and its recovery key. The server must refuse an id
-/// already taken and a `proof` that does not verify.
+/// already taken, the id of a library it deleted included ([Deleted
+/// libraries](self#deleted-libraries)), and a `proof` that does not verify.
 ///
 /// A device that repeats a create whose answer it lost is refused the id; it learns that its
-/// first create took effect by reading the device list with its own key.
+/// first create took effect by reading the device list with its own key, and that the library was
+/// deleted since by that read's [`ErrorCode::LibraryDeleted`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawCreateLibrary")]
 pub struct CreateLibrary {

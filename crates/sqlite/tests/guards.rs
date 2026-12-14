@@ -295,6 +295,12 @@ enum Call {
     HeldFiles,
     NothingPending,
     PurgeStep,
+    InstalledState,
+    Mark,
+    UnsentSince,
+    Undelivered,
+    #[cfg(feature = "testing")]
+    DateWrites,
 }
 
 const CALLS: &[Call] = &[
@@ -325,6 +331,12 @@ const CALLS: &[Call] = &[
     Call::HeldFiles,
     Call::NothingPending,
     Call::PurgeStep,
+    Call::InstalledState,
+    Call::Mark,
+    Call::UnsentSince,
+    Call::Undelivered,
+    #[cfg(feature = "testing")]
+    Call::DateWrites,
 ];
 
 /// What a call returned: `Ok`, with the answer where it is a count or a flag, or the error.
@@ -400,8 +412,29 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .purge_step(conn, u64::MAX, None, 10)
             .await
             .map(|_| String::new()),
+        Call::InstalledState => replica
+            .installed_state(conn)
+            .await
+            .map(|v| format!("{v:?}")),
+        Call::Mark => replica.mark(conn).await.map(|_| String::new()),
+        Call::UnsentSince => replica
+            .unsent_since(conn, &MARK)
+            .await
+            .map(|_| String::new()),
+        Call::Undelivered => replica.undelivered(conn).await.map(|_| String::new()),
+        #[cfg(feature = "testing")]
+        Call::DateWrites => replica
+            .date_writes(conn, &MARK, 1)
+            .await
+            .map(|_| String::new()),
     })
 }
+
+/// A mark of no node, before every write.
+const MARK: fongo_sync_sqlite::Mark = fongo_sync_sqlite::Mark {
+    node: [0; 16],
+    written: 0,
+};
 
 /// The state of the database a call meets.
 #[derive(Debug, Clone, Copy)]
@@ -416,6 +449,8 @@ enum Laid {
     OlderFour,
     /// Kernel tables of layout 5, laid down as the upgrade tests lay them.
     OlderFive,
+    /// Kernel tables of layout 6, which are this layout's.
+    OlderSix,
     /// Kernel tables of layout 2, which this build does not upgrade.
     Unknown,
     /// Kernel tables that record no layout.
@@ -482,8 +517,9 @@ async fn laid(state: Laid) -> (SqliteConnection, Replica) {
             replica.suspend(&mut c).await.unwrap();
             &["UPDATE books SET title = 'Romola!' WHERE id = 2"]
         }
-        Laid::Newer => &["UPDATE fongo_meta SET value = 7 WHERE key = 'layout'"],
+        Laid::Newer => &["UPDATE fongo_meta SET value = 8 WHERE key = 'layout'"],
         Laid::OlderFive => &[],
+        Laid::OlderSix => &["UPDATE fongo_meta SET value = 6 WHERE key = 'layout'"],
         Laid::Older => &[
             "DROP TABLE fongo_found",
             "DROP INDEX fongo_shadow_files",
@@ -527,7 +563,27 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             | Files
             | Refers
             | HeldFiles
+            | Mark
+            | UnsentSince
+            | Undelivered
     );
+    if call == InstalledState {
+        let found = match state {
+            Laid::Installed => "Current",
+            Laid::Suspended | Laid::OddFlag => "Suspended(Recorded)",
+            Laid::TriggersLost => "Suspended(CaptureLost([\"books\", \"notes\"]))",
+            Laid::Newer => "Newer(8)",
+            Laid::Older => "Older(3)",
+            Laid::OlderFour => "Older(4)",
+            Laid::OlderFive => "Older(5)",
+            Laid::OlderSix => "Older(6)",
+            Laid::Unknown => "Unknown(Some(2))",
+            Laid::Unrecorded => "Unknown(None)",
+            Laid::Absent | Laid::ClientOnly => "Absent",
+            Laid::NoMeta | Laid::NoDirty | Laid::NoIds => "Partial",
+        };
+        return (format!("Ok({found})"), true);
+    }
     match state {
         Laid::Installed => match call {
             Installed | Suspended => (format!("Ok({})", call == Installed), true),
@@ -549,22 +605,23 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Uninstall => ok(false),
             _ => ("Err(Corrupt(".into(), true),
         },
-        Laid::Newer => refused("NewerLayout { found: 7, known: 6 }"),
-        Laid::Older | Laid::OlderFour | Laid::OlderFive => match call {
+        Laid::Newer => refused("NewerLayout { found: 8, known: 7 }"),
+        Laid::Older | Laid::OlderFour | Laid::OlderFive | Laid::OlderSix => match call {
             // A suspend upgrades the layout, as an install does.
             Install | InstallStep | Resume | Uninstall | Suspend => ok(false),
             Suspended => ("Ok(false)".into(), true),
-            _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 6 }"),
-            _ if matches!(state, Laid::OlderFour) => refused("OlderLayout { found: 4, known: 6 }"),
-            _ => refused("OlderLayout { found: 5, known: 6 }"),
+            _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 7 }"),
+            _ if matches!(state, Laid::OlderFour) => refused("OlderLayout { found: 4, known: 7 }"),
+            _ if matches!(state, Laid::OlderFive) => refused("OlderLayout { found: 5, known: 7 }"),
+            _ => refused("OlderLayout { found: 6, known: 7 }"),
         },
         Laid::Unknown => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: Some(2), known: 6 }"),
+            _ => refused("UnknownLayout { found: Some(2), known: 7 }"),
         },
         Laid::Unrecorded => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: None, known: 6 }"),
+            _ => refused("UnknownLayout { found: None, known: 7 }"),
         },
         Laid::Absent | Laid::ClientOnly => match call {
             Install | InstallStep | Resume => ok(false),
@@ -589,6 +646,7 @@ async fn every_call_in_every_state() {
         Laid::Older,
         Laid::OlderFour,
         Laid::OlderFive,
+        Laid::OlderSix,
         Laid::Unknown,
         Laid::Unrecorded,
         Laid::Absent,
@@ -619,10 +677,15 @@ async fn every_call_in_every_state() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Layouts 3, 4 and 5 are upgraded by an install, and only then do the other calls work on them.
+/// Layouts 3 to 6 are upgraded by an install, and only then do the other calls work on them.
 #[tokio::test]
 async fn an_older_layout_works_once_installed() {
-    for state in [Laid::Older, Laid::OlderFour, Laid::OlderFive] {
+    for state in [
+        Laid::Older,
+        Laid::OlderFour,
+        Laid::OlderFive,
+        Laid::OlderSix,
+    ] {
         for &c in CALLS {
             let (mut conn, replica) = laid(state).await;
             replica.install(&mut conn).await.unwrap();
@@ -879,11 +942,11 @@ fn pinned(inspection: &fongo_sync_sqlite::Inspection, field: &str) -> bool {
 }
 
 /// Capture dropped without a suspend being recorded, as a build that recorded none left it, at
-/// this layout or at layouts 5, 4 and 3: an install is refused, and a resume compares the tables
-/// as after a suspend, sending or keeping what was written meanwhile as asked.
+/// this layout or at layouts 6, 5, 4 and 3: an install is refused, and a resume compares the
+/// tables as after a suspend, sending or keeping what was written meanwhile as asked.
 #[tokio::test]
 async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
-    for layout in [6, 5, 4, 3] {
+    for layout in [7, 6, 5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let world = World::new(10);
             let mut c = database(&world, 0).await;
@@ -894,6 +957,13 @@ async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
             sent(&replica, &mut c).await;
             drop_triggers(&mut c, "fongo%").await;
             run(&mut c, "UPDATE books SET title = 'Romola'").await;
+            if layout == 6 {
+                run(
+                    &mut c,
+                    "UPDATE fongo_meta SET value = 6 WHERE key = 'layout'",
+                )
+                .await;
+            }
             if layout < 6 {
                 support::unnumbered_marks(&mut c).await;
             }
@@ -1760,13 +1830,13 @@ const ADD_YEAR: &[&str] = &[
 ];
 
 /// An application update brings both a kernel of a later layout and a migration of its own, so
-/// the first call on its database, at layout 5, 4 or 3, is a suspend. It suspends, the migration
+/// the first call on its database, at layout 6, 5, 4 or 3, is a suspend. It suspends, the migration
 /// runs, and the resume keeps everything: a write captured before and not collected is sent,
 /// what came from elsewhere stays, a write made while suspended is sent or kept as asked, and
 /// capture works after.
 #[tokio::test]
 async fn an_older_layout_suspends_for_a_migration_and_resumes() {
-    for layout in [5, 4, 3] {
+    for layout in [6, 5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let at = format!("layout {layout}, {how:?}");
             let world = World::new(12);
@@ -1789,7 +1859,15 @@ async fn an_older_layout_suspends_for_a_migration_and_resumes() {
                 "UPDATE books SET title = 'Middlemarch, a study' WHERE id = 1",
             )
             .await;
-            support::unnumbered_marks(&mut c).await;
+            if layout == 6 {
+                run(
+                    &mut c,
+                    "UPDATE fongo_meta SET value = 6 WHERE key = 'layout'",
+                )
+                .await;
+            } else {
+                support::unnumbered_marks(&mut c).await;
+            }
             if layout < 5 {
                 run(&mut c, "DROP INDEX fongo_shadow_files").await;
                 run(&mut c, "DROP INDEX fongo_foreign_files").await;
@@ -1962,6 +2040,191 @@ async fn pins_of_an_older_layout_are_shown_across_a_suspended_migration() {
             run(&mut c, &format!("UPDATE {table} SET title = 'Felix Holt'")).await;
             replica.collect(&mut c).await.unwrap();
             assert!(sends(&sent(&replica, &mut c).await, "Felix Holt"), "{at}");
+        }
+    }
+}
+
+/// Two connections to a new file `path` in `journal` mode, holding the application's tables.
+async fn two_connections(
+    path: &std::path::Path,
+    journal: &str,
+) -> (SqliteConnection, SqliteConnection) {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let mut a = options.connect().await.unwrap();
+    run(&mut a, &format!("PRAGMA journal_mode = {journal}")).await;
+    for sql in SCHEMA {
+        run(&mut a, sql).await;
+    }
+    let b = options.connect().await.unwrap();
+    (a, b)
+}
+
+/// Every call reads which of the kernel's tables there are as of its own transaction, so it
+/// sees what another connection made or dropped since its last call.
+#[tokio::test]
+async fn kernel_tables_another_connection_makes_or_drops_are_seen_at_the_next_call() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("guards-schema-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for journal in ["delete", "wal"] {
+        let path = dir.join(format!("{journal}.db"));
+        let (mut a, mut b) = two_connections(&path, journal).await;
+        let replica = Replica::new(registry());
+        assert!(
+            !fongo_sync_sqlite::installed(&mut a).await.unwrap(),
+            "{journal}"
+        );
+        replica.install(&mut b).await.unwrap();
+        assert!(
+            fongo_sync_sqlite::installed(&mut a).await.unwrap(),
+            "{journal}"
+        );
+        run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+        replica.collect(&mut a).await.unwrap();
+
+        let made: Vec<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'fongo_found' AND sql IS NOT NULL
+              ORDER BY type = 'table' DESC",
+        )
+        .fetch_all(&mut b)
+        .await
+        .unwrap();
+        run(&mut b, "DROP TABLE fongo_found").await;
+        let gone = fongo_sync_sqlite::installed(&mut a).await;
+        assert!(
+            matches!(gone, Err(Error::Corrupt(_))),
+            "{journal}: {gone:?}"
+        );
+        let gone = replica.collect(&mut a).await;
+        assert!(
+            matches!(gone, Err(Error::Corrupt(_))),
+            "{journal}: {gone:?}"
+        );
+
+        for sql in &made {
+            run(&mut b, sql).await;
+        }
+        assert!(
+            fongo_sync_sqlite::installed(&mut a).await.unwrap(),
+            "{journal}"
+        );
+        run(&mut a, "UPDATE books SET title = 'Romola'").await;
+        replica.collect(&mut a).await.unwrap();
+        assert!(sends(&sent(&replica, &mut a).await, "Romola"), "{journal}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A kernel table dropped in an application's transaction is missing to calls made inside it,
+/// and there again once the transaction is rolled back.
+#[tokio::test]
+async fn a_kernel_table_dropped_in_a_transaction_rolled_back_is_there_again() {
+    let world = World::new(11);
+    let (mut c, replica) = installed(&world).await;
+    run(&mut c, "BEGIN").await;
+    run(&mut c, "DROP TABLE fongo_found").await;
+    let gone = fongo_sync_sqlite::installed(&mut c).await;
+    assert!(matches!(gone, Err(Error::Corrupt(_))), "{gone:?}");
+    let gone = replica.collect(&mut c).await;
+    assert!(matches!(gone, Err(Error::Corrupt(_))), "{gone:?}");
+    run(&mut c, "ROLLBACK").await;
+    assert!(fongo_sync_sqlite::installed(&mut c).await.unwrap());
+    replica.collect(&mut c).await.unwrap();
+    assert!(sends(&sent(&replica, &mut c).await, "Romola"));
+}
+
+/// A temporary view named as SQLite's list of tables hides nothing from the kernel: it reads the
+/// list of the database's own schema, so it finds its tables, and every call works.
+#[tokio::test]
+async fn a_temporary_view_named_as_the_list_of_tables_hides_none_of_the_kernel_s() {
+    let world = World::new(64);
+    let mut conn = database(&world, 0).await;
+    let replica = Replica::new(registry());
+    replica.install(&mut conn).await.unwrap();
+    run(
+        &mut conn,
+        "CREATE TEMP VIEW pragma_table_list AS
+           SELECT 'main' AS schema, 'books' AS name, 'table' AS type, 0 AS strict",
+    )
+    .await;
+    assert!(fongo_sync_sqlite::installed(&mut conn).await.unwrap());
+    run(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+    )
+    .await;
+    replica.collect(&mut conn).await.unwrap();
+    replica.install(&mut conn).await.unwrap();
+    assert!(sends(&sent(&replica, &mut conn).await, "Middlemarch"));
+}
+
+/// A table of the application's named as SQLite's list of tables is not read as that list: the
+/// kernel's state is read whole, and an install, which reads the list for a table's strictness,
+/// fails with SQLite's error rather than taking the table for the list.
+#[tokio::test]
+async fn a_table_named_as_the_list_of_tables_is_not_read_as_it() {
+    let world = World::new(65);
+    let mut conn = database(&world, 0).await;
+    let replica = Replica::new(registry());
+    replica.install(&mut conn).await.unwrap();
+    run(
+        &mut conn,
+        "CREATE TABLE pragma_table_list (schema TEXT, name TEXT, type TEXT, strict INTEGER)",
+    )
+    .await;
+    assert!(fongo_sync_sqlite::installed(&mut conn).await.unwrap());
+    run(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+    )
+    .await;
+    replica.collect(&mut conn).await.unwrap();
+    assert!(sends(&sent(&replica, &mut conn).await, "Middlemarch"));
+    match replica.install(&mut conn).await {
+        Err(Error::Sqlite { message, .. }) => assert!(message.contains("pragma_table_list")),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Temporary objects named as the tables SQLite's pragmas read break no call: the kernel reads
+/// each pragma in `main`.
+#[tokio::test]
+async fn temporary_objects_named_as_sqlite_s_pragmas_break_no_call() {
+    for (n, name) in [
+        "pragma_table_info",
+        "pragma_index_list",
+        "pragma_index_info",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for kind in ["VIEW", "TABLE"] {
+            let world = World::new(66 + n as u64);
+            let mut conn = database(&world, 0).await;
+            let replica = Replica::new(registry());
+            replica.install(&mut conn).await.unwrap();
+            let made = match kind {
+                "VIEW" => format!("CREATE TEMP VIEW {name} AS SELECT 'x' AS name"),
+                _ => format!("CREATE TEMP TABLE {name} (name TEXT)"),
+            };
+            run(&mut conn, &made).await;
+            assert!(
+                fongo_sync_sqlite::installed(&mut conn).await.unwrap(),
+                "{kind} {name}"
+            );
+            run(
+                &mut conn,
+                "INSERT INTO books (title) VALUES ('Middlemarch')",
+            )
+            .await;
+            replica.collect(&mut conn).await.unwrap();
+            let again = replica.install(&mut conn).await;
+            assert!(again.is_ok(), "{kind} {name}: {again:?}");
+            assert!(sends(&sent(&replica, &mut conn).await, "Middlemarch"));
         }
     }
 }

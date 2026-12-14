@@ -882,16 +882,15 @@ async fn a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_re
 #[ignore = "known fault: a collect in steps writes a greatest-value reference back to a deleted row's id, now another row"]
 async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
     let mut c = fongo_sync_sqlite::Collection::minted("t", "t", "id");
-    c.fields.push(fongo_sync_sqlite::Field {
-        name: "r".into(),
-        kind: fongo_sync_sqlite::Kind::Ref {
+    let mut r = fongo_sync_sqlite::Field::new(
+        "r",
+        fongo_sync_sqlite::Kind::Ref {
             collection: "t".into(),
             owned: false,
         },
-        strategy: fongo_sync_sqlite::core::Strategy::Max,
-        reports_conflicts: false,
-        fetch: Default::default(),
-    });
+    );
+    r.strategy = fongo_sync_sqlite::core::Strategy::Max;
+    c.fields.push(r);
     let registry = fongo_sync_sqlite::Registry::new(vec![c]).unwrap();
     let schema =
         ["CREATE TABLE t (id INTEGER PRIMARY KEY, r INTEGER REFERENCES t(id) ON DELETE SET NULL)"];
@@ -917,34 +916,6 @@ async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
             break;
         }
     }
-}
-
-/// Reals as natural keys: each row is found by its own key, and another replica shows the same
-/// rows. A trigger records a natural key as SQLite's JSON text of it, which keeps 15 significant
-/// digits, so `0.1 + 0.2` and `1.0 / 3` are recorded as keys that name no row, and those rows
-/// are held back and reported until they are rewritten.
-#[tokio::test]
-#[ignore = "open decision: a real natural key that 15 significant digits do not hold is held and reported, not sent; recording every digit would change the keys recorded"]
-async fn real_natural_keys_read_back_as_themselves() {
-    let schema = ["CREATE TABLE t (k REAL NOT NULL PRIMARY KEY, v TEXT)"];
-    let registry = || {
-        fongo_sync_sqlite::Registry::new(vec![
-            fongo_sync_sqlite::Collection::natural("t", "t", &["k"])
-                .field("k")
-                .field("v"),
-        ])
-        .unwrap()
-    };
-    let mut peers = steady(2, &schema, registry).await;
-    peers[0]
-        .run("INSERT INTO t VALUES (0.1 + 0.2, 'a'), (1.0 / 3, 'b'), (-0.0, 'c'), (1e308, 'd')")
-        .await;
-    let mut hub = Vec::new();
-    support::peer::settle(&mut peers, &mut hub).await;
-    peers[1].run("UPDATE t SET v = v || '!'").await;
-    support::peer::settle(&mut peers, &mut hub).await;
-    let rows = support::peer::same_everywhere(&mut peers, "SELECT v FROM t ORDER BY v").await;
-    assert_eq!(rows, ["a!", "b!", "c!", "d!"]);
 }
 
 fn merging() -> fongo_sync_sqlite::Registry {
