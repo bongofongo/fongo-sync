@@ -995,17 +995,7 @@ async fn run<T: Transport, A: Apply>(
             let settled = steps.apply.caught_up(&mut tx, replica).await?;
             end_watch(&mut tx).await?;
             if let Some(settled) = &settled {
-                files::add_candidates(&mut tx, library, &settled.files.dropped, started).await?;
-                let automatic = &settled.files.automatic;
-                queue::add(
-                    &mut tx,
-                    Queue::Downloads,
-                    library,
-                    automatic,
-                    started,
-                    false,
-                )
-                .await?;
+                files::take(&mut tx, library, &settled.files, started).await?;
                 if steps.keeps_conflicts {
                     conflicts::keep(&mut tx, library, &settled.conflicts).await?;
                 }
@@ -1410,11 +1400,7 @@ impl<A: Apply> Steps<'_, A> {
                 begin_watch(&mut tx).await?;
                 let collected = self.apply.collect(&mut tx, replica, rows).await?;
                 end_watch(&mut tx).await?;
-                let dropped = &collected.files.dropped;
-                files::add_candidates(&mut tx, self.library, dropped, self.now).await?;
-                let automatic = &collected.files.automatic;
-                let (library, now) = (self.library, self.now);
-                queue::add(&mut tx, Queue::Downloads, library, automatic, now, false).await?;
+                files::take(&mut tx, self.library, &collected.files, self.now).await?;
                 Ok(collected)
             }
             .await;
@@ -1621,18 +1607,7 @@ impl Pull {
                 files::record_skipped(&mut tx, library, seq).await?;
             }
             if let Some(applied) = &applied {
-                let dropped = &applied.files.dropped;
-                files::add_candidates(&mut tx, library, dropped, steps.now).await?;
-                let automatic = &applied.files.automatic;
-                queue::add(
-                    &mut tx,
-                    Queue::Downloads,
-                    library,
-                    automatic,
-                    steps.now,
-                    false,
-                )
-                .await?;
+                files::take(&mut tx, library, &applied.files, steps.now).await?;
                 if steps.keeps_conflicts {
                     conflicts::keep(&mut tx, library, &applied.conflicts).await?;
                 }

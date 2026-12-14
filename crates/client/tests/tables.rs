@@ -183,6 +183,7 @@ async fn as_layout_two(peer: &mut Peer) {
         "DROP TABLE fongo_client_uploads".to_string(),
         "DROP TABLE fongo_client_downloads".to_string(),
         "DROP TABLE fongo_client_conflicts".to_string(),
+        "DROP TABLE fongo_client_named".to_string(),
         "DROP TABLE fongo_client_moved".to_string(),
     ]
     .into_iter()
@@ -207,6 +208,7 @@ async fn as_layout_four(peer: &mut Peer) {
         "DROP TABLE fongo_client_uploads",
         "DROP TABLE fongo_client_downloads",
         "DROP TABLE fongo_client_conflicts",
+        "DROP TABLE fongo_client_named",
         "DROP TABLE fongo_client_moved",
         "UPDATE fongo_client_meta SET layout = 4",
     ] {
@@ -1176,8 +1178,9 @@ async fn columns_of(peer: &mut Peer, tables: &[&str]) -> Vec<String> {
 }
 
 /// Tables of layout 4 are upgraded in place to layout 7: the state gains `rescan`, set, and
-/// `fetch_digest`, and the file queues and the conflicts no sync has returned are made, as pinned
-/// here. A fresh install starts with nothing to walk.
+/// `fetch_digest`, and the file queues, the contents the state refers to, the conflicts no sync
+/// has returned and the record of the libraries moved from are made, as pinned here. A fresh
+/// install starts with nothing to walk.
 #[tokio::test]
 async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
     let server = Server::new();
@@ -1192,7 +1195,7 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
         "uploads: library BLOB NOT NULL PK1, hash BLOB NOT NULL PK2, size INTEGER NOT NULL PK3, \
          queued_at INTEGER NOT NULL, retry_at INTEGER NOT NULL DEFAULT 0, \
          tries INTEGER NOT NULL DEFAULT 0, refusal INTEGER, added INTEGER NOT NULL DEFAULT 0, \
-         lease_owner BLOB, lease_until INTEGER NOT NULL DEFAULT 0",
+         lease_owner BLOB, lease_until INTEGER NOT NULL DEFAULT 0, heal INTEGER NOT NULL DEFAULT 0",
         "downloads: library BLOB NOT NULL PK1, hash BLOB NOT NULL PK2, \
          size INTEGER NOT NULL PK3, queued_at INTEGER NOT NULL, \
          retry_at INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, refusal INTEGER, \
@@ -1203,8 +1206,11 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
         "conflicts: id INTEGER PK1, library BLOB NOT NULL, batch INTEGER NOT NULL, \
          collection TEXT NOT NULL, gid BLOB NOT NULL, key TEXT, field TEXT NOT NULL, base BLOB, \
          local BLOB NOT NULL, remote BLOB NOT NULL, remote_won INTEGER NOT NULL",
+        "named: library BLOB NOT NULL PK1, hash BLOB NOT NULL PK2, size INTEGER NOT NULL PK3, \
+         checked_at INTEGER NOT NULL DEFAULT 0",
+        "moved: library BLOB NOT NULL PK1, moved_to BLOB NOT NULL",
     ];
-    let tables = ["uploads", "downloads", "conflicts"];
+    let tables = ["uploads", "downloads", "conflicts", "named", "moved"];
     assert_eq!(columns_of(&mut a, &tables).await, pinned);
     let state = columns_of(&mut a, &["state"]).await;
     assert!(
@@ -1230,36 +1236,58 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
         .await;
     assert_eq!(
         indexes,
-        ["fongo_client_downloads_due", "fongo_client_uploads_due"]
+        [
+            "fongo_client_downloads_due",
+            "fongo_client_named_due",
+            "fongo_client_uploads_due"
+        ]
     );
 }
 
-/// Tables of layout 6 are upgraded in place to layout 7, which adds the record of the libraries
-/// the database moved from, as pinned here: the state's references, walked under layout 6, are not
-/// walked again.
+/// Tables of layout 6 are upgraded in place to layout 7: the uploads gain `heal`, the contents the
+/// state refers to and the record of the libraries the database moved from are made, and the state
+/// is marked to walk its references into the contents alone, as layout 6 queued every file
+/// already; a full walk still pending stays one. Nothing else of the state changes.
 #[tokio::test]
-async fn tables_of_layout_six_are_upgraded_in_place_and_walk_nothing_again() {
+async fn tables_of_layout_six_are_upgraded_in_place_and_walk_only_into_the_contents() {
     let server = Server::new();
     let [mut a, _b] = pair(&server).await;
     a.sync(&server).await.unwrap();
-    let pinned = ["moved: library BLOB NOT NULL PK1, moved_to BLOB NOT NULL"];
-    assert_eq!(columns_of(&mut a, &["moved"]).await, pinned);
-    a.run("DROP TABLE fongo_client_moved").await;
-    a.run("UPDATE fongo_client_meta SET layout = 6").await;
-    let state = a
-        .lines("SELECT quote(cursor) || ' ' || quote(skipped) FROM fongo_client_state")
-        .await;
-    a.sync(&server).await.unwrap();
-    assert_eq!(layout_of(&mut a).await, ["7"]);
-    assert_eq!(columns_of(&mut a, &["moved"]).await, pinned);
+    let pinned = columns_of(&mut a, &["uploads", "named", "moved"]).await;
     assert_eq!(
-        a.lines("SELECT quote(cursor) || ' ' || quote(skipped) FROM fongo_client_state")
-            .await,
-        state
+        pinned[2],
+        "moved: library BLOB NOT NULL PK1, moved_to BLOB NOT NULL"
     );
-    assert_eq!(
-        a.lines("SELECT CAST(rescan AS TEXT) FROM fongo_client_state")
-            .await,
-        ["0"]
-    );
+    for pending in ["0", "1"] {
+        for sql in [
+            "DROP TABLE fongo_client_named",
+            "DROP TABLE fongo_client_moved",
+            "ALTER TABLE fongo_client_uploads DROP COLUMN heal",
+            "UPDATE fongo_client_meta SET layout = 6",
+        ] {
+            a.run(sql).await;
+        }
+        a.run(&format!("UPDATE fongo_client_state SET rescan = {pending}"))
+            .await;
+        let state = a
+            .lines("SELECT quote(cursor) || ' ' || quote(skipped) FROM fongo_client_state")
+            .await;
+        a.sync(&server).await.unwrap();
+        assert_eq!(layout_of(&mut a).await, ["7"]);
+        assert_eq!(
+            columns_of(&mut a, &["uploads", "named", "moved"]).await,
+            pinned
+        );
+        assert_eq!(
+            a.lines("SELECT quote(cursor) || ' ' || quote(skipped) FROM fongo_client_state")
+                .await,
+            state
+        );
+        let walk = if pending == "0" { "2" } else { "1" };
+        assert_eq!(
+            a.lines("SELECT CAST(rescan AS TEXT) FROM fongo_client_state")
+                .await,
+            [walk]
+        );
+    }
 }

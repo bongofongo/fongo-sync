@@ -600,8 +600,9 @@ behind its cursor, or a server withholding the newest envelopes, is not detected
 stay with the application; the client stores only its cursor, the digest of the envelope there
 and the fingerprint, the envelope it is sending, where its recent envelopes landed and where its
 pull stopped, a fault it found, the conflicts no sync has returned yet, and, for files, what is
-to upload and download, files appended without their claims, and contents to retire, in tables
-of its own, which record their own layout.
+to upload and download, files appended without their claims, contents to retire, and the
+contents its state refers to with when it last asked the server about each, in tables of its
+own, which record their own layout.
 A device makes its credentials and stores them before creating or joining a library, so that a
 create or join whose response is lost can be repeated with the same result; each registers the
 device's wrap key and a membership proof, which shows the library's other devices that whoever
@@ -766,8 +767,38 @@ few indexed lookups per file and a read of the rows held back, never a scan of t
 
 The client moves files' bytes through two durable queues, filled by the envelopes it seals, by
 the files each operation makes an automatic field name (`FileChanges::automatic`), by the files
-a claim finds missing, by `fetch`, and by a walk of the state's references after an upgrade or a
-change of fetch modes. An application using it implements `FileStore` over its own storage and:
+a claim finds missing, by `fetch`, by a walk of the state's references after an upgrade or a
+change of fetch modes, and by the look each `upload` takes first at the contents the state
+refers to. That look makes sure the server holds every such content the store holds, whoever
+named it, so that a file another device named and could not upload, because it named it without
+its bytes or was removed first, is not lost while this device holds it: the client asks the
+server about each content the state refers to the run after an operation names it anew and then
+once a day, in lists of at most `max_query_ids`, and queues for upload those the server lacks
+that the store holds, leaving a file queued already to its own wait and refusal, and forgetting
+one queued so once the store no longer holds it or the state no longer refers to it. Those lists
+are the only questions an upload asks about which contents the server holds. A queued file whose
+content the look asked about goes by that answer. One only the look queued whose content is due
+to be asked about again waits for the run whose look asks about it, the lists taking contents in
+the order they came due, one named anew as it is named and one asked about a day after, so that
+no stream of contents named anew holds back one asked about before: a walk of the state's
+references, after an upgrade or a change of fetch modes, leaves uploads to the look, so however
+many contents it finds, nothing is sent ahead of the look, which reaches them all in turn. A
+content kept with a time past the clock, named or asked about while the clock ran ahead, is due
+at once, after those due already, rather than once the clock reaches that time. Any other upload
+is tried without asking, as the look drops the upload of each content it finds the server
+holds, its store lookup and size checked before anything is sent. What it asks follows the
+state, which every device shares, and never what the store holds or what is queued, so the
+server learns nothing of what a device holds or lets go of from it, nor of a file it holds and
+cannot send. On an idle library the look costs a query a day for each list of the contents the
+state refers to, and a store lookup only for one the server lacks. The server learns that a
+device holds a file only when the device starts to send it, which it does for a file the server
+lacked when the look last asked about it, and, without asking, for one the server may hold
+complete already: one the look asked about less than a day before, which another device may have
+completed since; one this device queued as it sealed it or as a claim found it missing, whose
+claim already told the server that this device named it; or one queued under an earlier layout.
+`may_drop` asks the server about the contents named, and so shows it which contents this device
+holds and may let go of; retiring asks about contents nothing refers to, among them those this
+device uploaded. An application using it implements `FileStore` over its own storage and:
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);
@@ -795,8 +826,7 @@ meanwhile does not count either, and the run takes the next in its place. A `dis
 is the exception: what became of the file is decided by then and stands, whatever `discard`
 answers, and a partial file it does not drop is left behind, as a crash can leave one. Every run
 that passes a file away still pays two short write transactions for it, to take and let go of
-its hold, and an upload's run a place in a query to the server, which asks about the files it
-passes over in lists of up to 100.
+its hold.
 
 `may_drop` says yes only when no upload of the content is queued, no automatic field names it,
 nothing of the device's own that could name it is unsent, being sent or appended without its

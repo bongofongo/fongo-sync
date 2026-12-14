@@ -45,7 +45,8 @@ use crate::sync::in_transaction;
 /// devices, including changes to collections its registry lacks and which entities are one, is
 /// put in its outbox, as [`Replica::resend`] does and [`crate::resend_all`] describes; the record
 /// of `from` is dropped, with its position in the log, the envelope being sent, where its appends
-/// landed, the files it was to claim and to retire, and its upload queue; its download queue moves
+/// landed, the files it was to claim and to retire, its upload queue and the contents the state
+/// refers to as last walked; its download queue moves
 /// to `to`, each file from its start, as do the conflicts no sync has returned yet, which the next
 /// sync of `to` returns; a record of `to` is made, its position 0, where a sync of `to` had not
 /// made one already; and the database records that it moved from `from` to `to`. The first sync of
@@ -58,7 +59,8 @@ use crate::sync::in_transaction;
 /// values kept as this replica's own on resuming, stay its own, as [`Replica::resend`] says.
 ///
 /// Files: `to`'s server holds none of them at first. The next upload or download of `to` walks the
-/// state's references into the queues, as after an upgrade of the client's tables: a file the
+/// state's references into the queues and the contents it refers to, as after an upgrade of the
+/// client's tables: a file the
 /// store holds is queued for upload, and one it lacks for download where it is fetched
 /// automatically. Each envelope sealed from the outbox also queues the files it names, as always.
 /// So every file some device that moves holds reaches `to`'s server; one that only devices that do

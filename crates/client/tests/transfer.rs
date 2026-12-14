@@ -5,7 +5,7 @@
 mod support;
 
 use fongo_sync_client::protocol::api::{
-    BlobDigest, BlobInfo, BlobState, CompleteBlob, ErrorBody, ErrorCode, HaveChunk,
+    BlobDigest, BlobIds, BlobInfo, BlobState, CompleteBlob, ErrorBody, ErrorCode, HaveChunk,
 };
 use fongo_sync_client::protocol::{
     BlobId, ContentHash, DeviceId, FILE_CHUNK_LEN, FileRef, SEALED_CHUNK_LEN, random_request_nonce,
@@ -20,6 +20,7 @@ use fongo_sync_client::{
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use support::blobs::DAY;
 use support::store::{MemStore, Refusal, Step};
@@ -602,7 +603,7 @@ async fn files_of_one_and_of_three_chunks_are_uploaded_and_leave_the_queue() {
     );
 }
 
-/// A file the server already holds complete is done after one query, without a begin.
+/// A file the server already holds complete is done by the look's query, without a begin.
 #[tokio::test]
 async fn a_file_the_server_holds_is_done_without_sending_it() {
     let (server, [mut a, _b]) = blob_server().await;
@@ -1677,13 +1678,13 @@ async fn a_download_the_store_cannot_go_on_with_now_keeps_its_progress_and_is_du
     }
 }
 
-/// An upload run asks the server about the files the store cannot serve now in lists as long
-/// as it takes, not one query for each: with the one file it may take behind 39 away, a run of
-/// one file asks once about the first row, as a run that finds none away does, and then about
-/// the rest in lists of up to 100.
+/// An upload run asks the server about the files the store cannot serve now only in the look's
+/// lists, as long as it takes, never one query for each: with the one file it may take behind 39
+/// away, a run of one file asks about all forty in one list, or in four of ten where the server
+/// takes ten, and nothing more as it passes the away files over.
 #[tokio::test]
 async fn files_the_store_cannot_serve_now_are_asked_about_in_whole_lists() {
-    for (limit, queries) in [(None, 2), (Some(10), 5)] {
+    for (limit, queries) in [(None, 1), (Some(10), 4)] {
         let (server, [mut a, _b]) = blob_server().await;
         server.with(|s| s.caps.max_query_ids = limit);
         for n in 0..40 {
@@ -2281,6 +2282,8 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
             .unwrap();
     }
     for sql in [
+        "DROP TABLE fongo_client_named",
+        "ALTER TABLE fongo_client_uploads DROP COLUMN heal",
         "DROP TABLE fongo_client_downloads",
         DOWNLOADS_OF_LAYOUT_FIVE[0],
         DOWNLOADS_OF_LAYOUT_FIVE[1],
@@ -2480,4 +2483,1028 @@ async fn a_row_set_aside_or_finished_after_the_queue_was_read_is_passed_over() {
             );
         }
     }
+}
+
+async fn trio(server: &Server) -> [Dev; 3] {
+    let made = create_library(server, now).await.unwrap();
+    let code = made.recovery_code();
+    let b = join_library(server, &code, now).await.unwrap();
+    let c = join_library(server, &code, now).await.unwrap();
+    [Dev::new(made).await, Dev::new(b).await, Dev::new(c).await]
+}
+
+fn queries(server: &Server) -> usize {
+    server.with(|s| {
+        s.requests
+            .iter()
+            .filter(|(m, t)| *m == Method::Post && t.ends_with("/blobs/query"))
+            .count()
+    })
+}
+
+/// A file the state names that the server lacks is uploaded by a device that holds it, whoever
+/// named it: here the device that named it did so without its bytes, or was removed before it
+/// uploaded, and the file is named in a field fetched automatically or in one fetched on demand.
+#[tokio::test]
+async fn a_device_holding_a_file_another_named_uploads_it_where_the_server_lacks_it() {
+    for field in ["cover", "text"] {
+        for removed in [false, true] {
+            let (server, [mut a, mut b]) = blob_server().await;
+            server.with(|s| s.caps.device_removal = true);
+            // The first run walks the state's references, which queues what the store holds.
+            b.download(&server).await.unwrap();
+            let data = bytes(62, 900);
+            let file = if removed {
+                a.write("Middlemarch", field, &data).await
+            } else {
+                a.book("Middlemarch", field, FileRef::of(&data)).await;
+                FileRef::of(&data)
+            };
+            b.store.put(&data);
+            a.sync(&server).await.unwrap();
+            b.sync(&server).await.unwrap();
+            if removed {
+                let device = a.credentials.device_id();
+                remove_device(&server, &b.credentials, device, || server.time())
+                    .await
+                    .unwrap();
+            } else {
+                a.upload(&server).await.unwrap();
+            }
+            assert!(!complete(&server, &b, &file), "{field} {removed}");
+            let report = b.upload(&server).await.unwrap();
+            assert_eq!(uploaded(&report), (1, 0, None), "{field} {removed}");
+            assert!(complete(&server, &b, &file), "{field} {removed}");
+            assert!(b.queue("fongo_client_uploads").await.is_empty());
+        }
+    }
+}
+
+/// Two devices that hold a file a third named without its bytes upload it at once, one cut
+/// anywhere in its upload: the other completes it, the first then finds it complete or completes
+/// it too, and the server holds the honest blob.
+#[tokio::test]
+async fn two_devices_uploading_the_same_named_file_at_once_end_with_the_honest_blob() {
+    let len = 2 * FILE_CHUNK_LEN + 3;
+    for cut in [Cut::Lose, Cut::Hang(false), Cut::Hang(true)] {
+        for n in 1.. {
+            let server = Server::new();
+            server.set_blobs(true);
+            let [mut a, mut b, mut c] = trio(&server).await;
+            b.download(&server).await.unwrap();
+            c.download(&server).await.unwrap();
+            let data = bytes(63, len);
+            let file = FileRef::of(&data);
+            a.book("Middlemarch", "text", file).await;
+            b.store.put(&data);
+            c.store.put(&data);
+            a.sync(&server).await.unwrap();
+            b.sync(&server).await.unwrap();
+            c.sync(&server).await.unwrap();
+            let store = b.store.clone();
+            if !cut_at(&server, &store, cut, n, b.upload(&server)).await {
+                break;
+            }
+            c.upload(&server).await.unwrap();
+            for _ in 0..2 {
+                server.advance(DAY);
+                b.upload(&server).await.unwrap();
+            }
+            assert!(complete(&server, &b, &file), "{cut:?} {n}");
+            let library = b.credentials.library_id();
+            let stored = server.blob(library, id_of(&b, &file)).unwrap();
+            assert_eq!(stored.chunks, honest(&b, &data).chunks, "{cut:?} {n}");
+            for dev in [&mut b, &mut c] {
+                assert!(
+                    dev.queue("fongo_client_uploads").await.is_empty(),
+                    "{cut:?} {n}"
+                );
+            }
+        }
+    }
+}
+
+/// A file whose upload row waits under a refusal keeps that wait and refusal when it is named
+/// anew: one too large for the server is not tried again before its day is out. One only the look
+/// at the contents named queued is forgotten once named no more, and is asked about afresh once
+/// named anew, then waits out its refusal in turn.
+#[tokio::test]
+async fn a_named_file_parked_under_a_refusal_keeps_its_wait() {
+    for sealed in [true, false] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        b.download(&server).await.unwrap();
+        let data = bytes(64, 900);
+        let file = FileRef::of(&data);
+        if sealed {
+            b.write("Middlemarch", "text", &data).await;
+            b.sync(&server).await.unwrap();
+            a.sync(&server).await.unwrap();
+        } else {
+            a.book("Middlemarch", "text", file).await;
+            b.store.put(&data);
+            a.sync(&server).await.unwrap();
+            b.sync(&server).await.unwrap();
+        }
+        server.with(|s| s.caps.max_blob_bytes = Some(10));
+        assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 1, None));
+        let parked = b.queue("fongo_client_uploads").await;
+        assert_eq!(
+            b.status(&[file]).await,
+            [FileStatus::ToUpload {
+                refused: Some(FileRefusal::TooLarge)
+            }]
+        );
+        // Named no more, and then anew, by the other device.
+        sqlx::query("UPDATE books SET text = NULL")
+            .execute(&mut a.conn)
+            .await
+            .unwrap();
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        assert_eq!(b.queue("fongo_client_uploads").await.is_empty(), !sealed);
+        a.book("Romola", "text", file).await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        server.advance(DAY / 2);
+        if !sealed {
+            assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 1, None));
+        }
+        let parked = if sealed {
+            parked
+        } else {
+            b.queue("fongo_client_uploads").await
+        };
+        for _ in 0..3 {
+            assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 0, None));
+        }
+        assert_eq!(b.queue("fongo_client_uploads").await, parked, "{sealed}");
+        server.with(|s| s.caps.max_blob_bytes = None);
+        server.advance(DAY);
+        assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
+        assert!(complete(&server, &b, &file));
+    }
+}
+
+/// The server is asked about the contents a device holds in the run after they are named and
+/// then once a day, in lists as long as it takes, and about nothing more on an idle library; a
+/// file the server lost meanwhile is uploaded again at the next day's look.
+#[tokio::test]
+async fn held_contents_are_asked_about_once_a_day_and_one_lost_goes_up_again() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    b.download(&server).await.unwrap();
+    server.with(|s| s.caps.max_query_ids = Some(2));
+    let mut files = Vec::new();
+    for n in 0..5 {
+        let data = bytes(70 + n, 500);
+        files.push(a.write(&format!("Middlemarch {n}"), "text", &data).await);
+        b.store.put(&data);
+    }
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let before = queries(&server);
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 0, None));
+    assert_eq!(queries(&server) - before, 3);
+    for _ in 0..3 {
+        server.advance(DAY / 4);
+        let before = queries(&server);
+        b.upload(&server).await.unwrap();
+        assert_eq!(queries(&server), before);
+    }
+    let lost = id_of(&b, &files[2]);
+    let library = b.credentials.library_id();
+    server.with(|s| {
+        let files = &mut s.libraries.get_mut(&library).unwrap().files;
+        files.complete.remove(&lost);
+        files.uploads.remove(&lost);
+    });
+    server.advance(DAY / 4);
+    let before = queries(&server);
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
+    // Three lists of the contents held, and nothing more: the run goes by the look's answer.
+    assert_eq!(queries(&server) - before, 3);
+    assert!(complete(&server, &b, &files[2]));
+}
+
+/// Puts `dev`'s client tables back to layout 6, as a build of that layout would have left them.
+async fn as_layout_six(dev: &mut Dev) {
+    for sql in [
+        "DROP TABLE fongo_client_named",
+        "ALTER TABLE fongo_client_uploads DROP COLUMN heal",
+        "UPDATE fongo_client_meta SET layout = 6",
+    ] {
+        sqlx::query(sql).execute(&mut dev.conn).await.unwrap();
+    }
+}
+
+/// Tables of layout 6, which kept no record of the contents the state refers to, are upgraded in
+/// place by the next run, whose walk of the state's references records them: a file another device
+/// named without its bytes, whose bytes this one comes to hold after the walk, is then uploaded.
+#[tokio::test]
+async fn tables_of_layout_six_are_upgraded_and_their_walk_names_what_the_state_refers_to() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let data = bytes(65, 900);
+    let file = FileRef::of(&data);
+    a.book("Middlemarch", "text", file).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.download(&server).await.unwrap();
+    as_layout_six(&mut b).await;
+    b.download(&server).await.unwrap();
+    assert_eq!(layout_of(&mut b).await, 7);
+    assert_eq!(rows_of(&mut b, "fongo_client_named").await.len(), 1);
+    b.store.put(&data);
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
+    assert!(complete(&server, &b, &file));
+}
+
+/// What the look at the contents the state refers to asks the server follows the state alone:
+/// whatever this device's store holds or lets go of from day to day, each day it asks about the
+/// same contents in the same lists, and it opens the store for none of them while the server
+/// holds them all.
+#[tokio::test]
+async fn the_look_asks_the_server_the_same_whatever_the_store_holds() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    b.download(&server).await.unwrap();
+    server.with(|s| s.caps.max_query_ids = Some(2));
+    let mut files = Vec::new();
+    let mut datas = Vec::new();
+    for n in 0..3u8 {
+        let data = bytes(160 + n, 300);
+        files.push(a.write(&format!("Book {n}"), "text", &data).await);
+        datas.push(data);
+    }
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let bodies: Arc<StdMutex<Vec<Vec<u8>>>> = Arc::default();
+    let seen = bodies.clone();
+    server.respond(move |r| {
+        if r.method == Method::Post && r.target.ends_with("/blobs/query") {
+            seen.lock().unwrap().push(r.body.clone());
+        }
+        None
+    });
+    let mut days = Vec::new();
+    for holds in [vec![], vec![0], vec![1, 2], vec![2], vec![0, 1, 2]] {
+        for f in &files {
+            b.store.evict(f);
+        }
+        for k in &holds {
+            b.store.put(&datas[*k]);
+        }
+        let opened = b.store.with(|s| s.opened.len());
+        b.upload(&server).await.unwrap();
+        assert_eq!(b.store.with(|s| s.opened.len()), opened, "{holds:?}");
+        days.push(std::mem::take(&mut *bodies.lock().unwrap()));
+        server.advance(DAY + 1);
+    }
+    assert_eq!(days[0].len(), 2);
+    assert!(days.iter().all(|d| *d == days[0]), "{days:?}");
+}
+
+/// What an upload asks the server follows the state alone, never what the store holds nor what
+/// waits in the queue. Another device names contents without their bytes, each larger than the
+/// server takes, and uploads one other. Whether this device does not hold them, holds them, or
+/// holds them while its store cannot serve them, each day it asks about the same contents in the
+/// same lists and sends nothing else, in the look's run and in a later one that day; and it sends
+/// as many requests for six such contents as for one, however many wait set aside.
+#[tokio::test]
+async fn what_an_upload_asks_never_depends_on_files_held_and_unsendable() {
+    type Day = Vec<String>;
+    let mut seen: Vec<(usize, &str, Vec<Day>)> = Vec::new();
+    for lacking in [1usize, 6] {
+        for world in ["not held", "held, too large", "held, away"] {
+            let (server, [mut a, mut b]) = blob_server().await;
+            b.download(&server).await.unwrap();
+            let mut named = Vec::new();
+            for n in 0..lacking {
+                let data = bytes(90 + n as u8, 5000);
+                let file = FileRef::of(&data);
+                a.book(&format!("Romola {n}"), "text", file).await;
+                named.push((file, data));
+            }
+            let other = a.write("Middlemarch", "text", &bytes(89, 300)).await;
+            a.sync(&server).await.unwrap();
+            a.upload(&server).await.unwrap();
+            b.sync(&server).await.unwrap();
+            for (file, data) in &named {
+                if world != "not held" {
+                    b.store.put(data);
+                }
+                if world == "held, away" {
+                    b.store.set_away(file, true);
+                }
+            }
+            server.with(|s| s.caps.max_blob_bytes = Some(1000));
+            let bodies: Arc<StdMutex<Vec<Vec<u8>>>> = Arc::default();
+            let into = bodies.clone();
+            server.respond(move |r| {
+                if r.method == Method::Post && r.target.ends_with("/blobs/query") {
+                    into.lock().unwrap().push(r.body.clone());
+                }
+                None
+            });
+            let other_id = id_of(&b, &other);
+            let named_ids: Vec<BlobId> = named.iter().map(|(f, _)| id_of(&b, f)).collect();
+            let name = |id: &BlobId| {
+                if *id == other_id {
+                    return "other".to_string();
+                }
+                let n = named_ids.iter().position(|i| i == id).unwrap();
+                format!("named {n}")
+            };
+            let mut days = Vec::new();
+            for _ in 0..4 {
+                let mut day = Vec::new();
+                for _ in 0..2 {
+                    let before = server.with(|s| s.requests.len());
+                    assert_eq!(b.upload(&server).await.unwrap().done, 0);
+                    let sent: Vec<String> = server.with(|s| {
+                        s.requests[before..]
+                            .iter()
+                            .map(|(m, t)| format!("{m:?} {}", t.rsplit('/').next().unwrap()))
+                            .collect()
+                    });
+                    day.push(format!("sent: {}", sent.join(", ")));
+                    for body in std::mem::take(&mut *bodies.lock().unwrap()) {
+                        let ids: BlobIds = serde_json::from_slice(&body).unwrap();
+                        let names: Vec<String> = ids.ids.iter().map(&name).collect();
+                        day.push(format!("asked: {}", names.join(" ")));
+                    }
+                    server.advance(3_600);
+                }
+                days.push(day);
+                server.advance(DAY);
+            }
+            // Held and unsendable, each waits in the queue all along: set aside as too large, or
+            // due while the store cannot serve it.
+            let rows = b.queue("fongo_client_uploads").await;
+            let held = if world == "not held" { 0 } else { lacking };
+            assert_eq!(rows.len(), held, "{world}: {rows:?}");
+            let too_large = world == "held, too large";
+            assert!(
+                rows.iter().all(|r| r.refusal.is_some() == too_large),
+                "{world}: {rows:?}"
+            );
+            seen.push((lacking, world, days));
+        }
+    }
+    for (lacking, world, days) in &seen {
+        let (_, _, first) = seen.iter().find(|(n, ..)| n == lacking).unwrap();
+        assert_eq!(days, first, "{lacking} named, {world}");
+    }
+    // As many requests in each run for six contents set aside as for one.
+    let count = |days: &[Day]| -> Vec<usize> {
+        days.iter()
+            .flatten()
+            .filter_map(|line| line.strip_prefix("sent: "))
+            .map(|line| line.split(", ").count())
+            .collect()
+    };
+    assert_eq!(count(&seen[0].2), count(&seen[3].2));
+}
+
+/// One upload run of `dev`, with what it asked the server about, from the query bodies `bodies`
+/// collects, and which of `known` it sent anything for.
+async fn upload_noting(
+    server: &Server,
+    dev: &mut Dev,
+    bodies: &Arc<StdMutex<Vec<Vec<u8>>>>,
+    known: &[BlobId],
+) -> (TransferReport, HashSet<BlobId>, HashSet<BlobId>) {
+    let before = server.with(|s| s.requests.len());
+    let report = dev.upload(server).await.unwrap();
+    let targets: Vec<String> =
+        server.with(|s| s.requests[before..].iter().map(|r| r.1.clone()).collect());
+    let mut asked = HashSet::new();
+    for body in std::mem::take(&mut *bodies.lock().unwrap()) {
+        let ids: BlobIds = serde_json::from_slice(&body).unwrap();
+        asked.extend(ids.ids);
+    }
+    let sent = known
+        .iter()
+        .filter(|id| targets.iter().any(|t| t.contains(&id.to_hex())))
+        .copied()
+        .collect();
+    (report, asked, sent)
+}
+
+/// Collects the body of every query the server is asked from now.
+fn note_queries(server: &Server) -> Arc<StdMutex<Vec<Vec<u8>>>> {
+    let bodies: Arc<StdMutex<Vec<Vec<u8>>>> = Arc::default();
+    let into = bodies.clone();
+    server.respond(move |r| {
+        if r.method == Method::Post && r.target.ends_with("/blobs/query") {
+            into.lock().unwrap().push(r.body.clone());
+        }
+        None
+    });
+    bodies
+}
+
+/// A walk of the state's references leaves uploads to the look, so a device holding more contents
+/// another device named than the look's lists take in one run sends a file only once a run's look
+/// asked about it: with the server taking lists of ten, each run asks about forty, none asked
+/// before, and uploads them, and all 120 go up in three runs, with one more for a file written
+/// meanwhile. That file, queued as this device sealed it, goes up in its own run, though the look
+/// has not reached it.
+#[tokio::test]
+async fn a_walk_sends_nothing_the_look_did_not_ask_about_and_drains_in_turn() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    server.with(|s| s.caps.max_query_ids = Some(10));
+    let mut named = Vec::new();
+    for n in 0..120u8 {
+        let data = bytes(n, 300);
+        let file = FileRef::of(&data);
+        a.book(&format!("Middlemarch {n}"), "text", file).await;
+        b.store.put(&data);
+        named.push(file);
+    }
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let unwalked: bool = sqlx::query_scalar("SELECT fetch_digest IS NULL FROM fongo_client_state")
+        .fetch_one(&mut b.conn)
+        .await
+        .unwrap();
+    assert!(unwalked, "the first run walks the state's references");
+    let mut known: Vec<BlobId> = named.iter().map(|f| id_of(&b, f)).collect();
+    let bodies = note_queries(&server);
+    let mut asked_before = HashSet::new();
+    let mut written = None;
+    for run in 0..4 {
+        let (report, asked, sent) = upload_noting(&server, &mut b, &bodies, &known).await;
+        let own = written.map(|f| id_of(&b, &f));
+        assert!(
+            sent.iter().all(|id| asked.contains(id) || Some(*id) == own),
+            "run {run} sent for a content it did not ask about"
+        );
+        assert!(asked.is_disjoint(&asked_before), "run {run} asked again");
+        // The file written meanwhile is asked about in the third run, among the forty left, so
+        // that the last of them waits for the fourth.
+        let up = named.iter().filter(|f| complete(&server, &b, f)).count();
+        assert_eq!(up, [40, 80, 119, 120][run], "after run {run}: {report:?}");
+        if run == 1 {
+            let own = written.unwrap();
+            assert!(!asked.contains(&id_of(&b, &own)), "the look reached it");
+            assert!(complete(&server, &b, &own), "written during the backlog");
+        }
+        asked_before.extend(asked);
+        if run == 0 {
+            // A content the next run's lists do not reach, as forty others named before it sort
+            // ahead of it, and that sorts ahead of the last of the forty after them.
+            let mut left: Vec<ContentHash> = named
+                .iter()
+                .filter(|f| !complete(&server, &b, f))
+                .map(|f| f.hash)
+                .collect();
+            left.sort();
+            let file = (130..=255u8)
+                .map(|n| bytes(n, 400))
+                .find(|data| (left[39]..left[79]).contains(&FileRef::of(data).hash))
+                .unwrap();
+            written = Some(b.write("Romola", "text", &file).await);
+            b.sync(&server).await.unwrap();
+            known.push(id_of(&b, &written.unwrap()));
+        }
+    }
+    assert!(named.iter().all(|f| complete(&server, &b, f)));
+}
+
+/// An upload only the look queued waits, while its content is due to be asked about again, for
+/// the run whose look asks about it: a day after the server refused 120 such files as too large,
+/// each run takes up only the forty whose contents its look asked about, those asked about
+/// longest ago, and all go up in three runs. One whose store could not serve it in its run is
+/// tried again in the next, without asking, as its content was asked about that day.
+#[tokio::test]
+async fn an_upload_only_the_look_queued_waits_for_the_run_that_asks_about_it() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    server.with(|s| s.caps.max_query_ids = Some(10));
+    let mut named = Vec::new();
+    for n in 0..120u8 {
+        let data = bytes(n, 300);
+        let file = FileRef::of(&data);
+        a.book(&format!("Middlemarch {n}"), "text", file).await;
+        b.store.put(&data);
+        named.push(file);
+    }
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    server.with(|s| s.caps.max_blob_bytes = Some(10));
+    for _ in 0..3 {
+        assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 40, None));
+    }
+    assert_eq!(b.queue("fongo_client_uploads").await.len(), 120);
+    server.with(|s| s.caps.max_blob_bytes = None);
+    server.advance(DAY + 1);
+    let known: Vec<BlobId> = named.iter().map(|f| id_of(&b, f)).collect();
+    // The first run's lists take the forty that sort first, as all were asked about at once.
+    let mut first: Vec<FileRef> = named.clone();
+    first.sort_by_key(|f| f.hash);
+    let away = first[7];
+    b.store.set_away(&away, true);
+    let bodies = note_queries(&server);
+    for run in 0..3 {
+        let (report, asked, sent) = upload_noting(&server, &mut b, &bodies, &known).await;
+        assert!(
+            sent.iter()
+                .all(|id| asked.contains(id) || (run == 1 && *id == id_of(&b, &away))),
+            "run {run} sent for a content it did not ask about: {report:?}"
+        );
+        assert_eq!(asked.len(), 40, "run {run}");
+        if run == 0 {
+            assert!(asked.contains(&id_of(&b, &away)));
+            assert_eq!((report.done, report.away), (39, 1), "{report:?}");
+            b.store.set_away(&away, false);
+        }
+        if run == 1 {
+            assert!(!asked.contains(&id_of(&b, &away)));
+            assert_eq!(report.done, 41, "{report:?}");
+        }
+    }
+    assert!(named.iter().all(|f| complete(&server, &b, f)));
+    assert!(b.queue("fongo_client_uploads").await.is_empty());
+}
+
+/// Contents come due in the order they were named or asked about, so a stream of contents named
+/// anew holds back none asked about before. With the server taking lists of two, eight contents
+/// another device names before each run, every six hours, fill each run's lists; still a content
+/// whose bytes arrived after its look goes up in the first run a day after that look, or in the
+/// next where the contents named just before that run sort ahead of it, and one whose store could
+/// not serve it for more than a day goes up in the first run after the store serves it again.
+#[tokio::test]
+async fn a_stream_of_contents_named_anew_holds_back_none_asked_about_before() {
+    for away in [false, true] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        b.download(&server).await.unwrap();
+        server.with(|s| s.caps.max_query_ids = Some(2));
+        let data = bytes(200, 300);
+        let target = FileRef::of(&data);
+        a.book("Middlemarch", "text", target).await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        if away {
+            b.store.put(&data);
+            b.store.set_away(&target, true);
+        }
+        let looked = server.time();
+        b.upload(&server).await.unwrap();
+        if !away {
+            b.store.put(&data);
+        }
+        let mut named = 0usize;
+        let mut up_after = None;
+        for _ in 0..12 {
+            server.advance(DAY / 4);
+            if away && server.time() >= looked + DAY + DAY / 4 {
+                b.store.set_away(&target, false);
+            }
+            for _ in 0..8 {
+                let file = FileRef::of(&bytes((named % 200) as u8, 1000 + named));
+                a.book(&format!("Romola {named}"), "text", file).await;
+                named += 1;
+            }
+            a.sync(&server).await.unwrap();
+            b.sync(&server).await.unwrap();
+            b.upload(&server).await.unwrap();
+            if up_after.is_none() && complete(&server, &b, &target) {
+                up_after = Some(server.time() - looked);
+            }
+        }
+        let up_after = up_after.unwrap_or_else(|| panic!("away {away}: never went up"));
+        if away {
+            assert_eq!(up_after, DAY + DAY / 4, "away");
+        } else {
+            assert!(
+                (DAY..=DAY + DAY / 4).contains(&up_after),
+                "up {up_after} s after its look"
+            );
+        }
+    }
+}
+
+/// Contents the server lacks that the store cannot serve now are queued, as the upload asks the
+/// store again, so however many there are they keep no other content from being looked at: a
+/// content held behind them goes up in the next run, and they go up once the store serves them.
+#[tokio::test]
+async fn contents_the_store_cannot_serve_now_keep_no_other_from_the_look() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    b.download(&server).await.unwrap();
+    server.with(|s| s.caps.max_query_ids = Some(2));
+    let mut away = Vec::new();
+    for n in 0..8u8 {
+        let data = bytes(100 + n, 300);
+        let file = FileRef::of(&data);
+        a.book(&format!("Away {n}"), "text", file).await;
+        b.store.put(&data);
+        b.store.set_away(&file, true);
+        away.push(file);
+    }
+    let data = bytes(120, 300);
+    let target = FileRef::of(&data);
+    a.book("Target", "text", target).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    for _ in 0..2 {
+        b.upload(&server).await.unwrap();
+    }
+    assert_eq!(b.queue("fongo_client_uploads").await.len(), 8);
+    b.store.put(&data);
+    server.advance(DAY + 1);
+    // The lists take eight of the nine contents, the target among them; the one left out waits for
+    // the next run's look rather than being tried without asking.
+    let report = b.upload(&server).await.unwrap();
+    assert_eq!((report.done, report.away), (1, 7), "{report:?}");
+    assert!(complete(&server, &b, &target));
+    for f in &away {
+        b.store.set_away(f, false);
+    }
+    let report = b.upload(&server).await.unwrap();
+    assert_eq!(report.done, 8, "{report:?}");
+    assert!(b.queue("fongo_client_uploads").await.is_empty());
+}
+
+/// Tables of layout 6 queued every file already, so their upgrade walks the state's references
+/// into the contents it refers to alone: it opens no file and queues none, a row set aside keeps
+/// its wait, and a file written after it goes up in the next run.
+#[tokio::test]
+async fn an_upgrade_from_layout_six_walks_only_into_the_contents_and_queues_nothing() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let mut files = Vec::new();
+    for i in 0..30u8 {
+        files.push(
+            a.write(&format!("Book {i}"), "cover", &bytes(130 + i, 300))
+                .await,
+        );
+    }
+    let data = bytes(198, 300);
+    let refused = FileRef::of(&data);
+    a.book("Refused", "text", refused).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.download(&server).await.unwrap();
+    assert!(files.iter().all(|f| b.store.holds(f)));
+    b.store.put(&data);
+    server.with(|s| s.caps.max_blob_bytes = Some(10));
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 1, None));
+    server.with(|s| s.caps.max_blob_bytes = None);
+    let parked = b.queue("fongo_client_uploads").await;
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].file, refused);
+
+    as_layout_six(&mut b).await;
+    let opened = b.store.with(|s| s.opened.len());
+    let report = b.upload_up_to(&server, 5).await.unwrap();
+    assert_eq!(layout_of(&mut b).await, 7);
+    assert_eq!(uploaded(&report), (0, 0, None));
+    assert_eq!(b.store.with(|s| s.opened.len()), opened);
+    assert_eq!(b.queue("fongo_client_uploads").await, parked);
+    assert_eq!(rows_of(&mut b, "fongo_client_named").await.len(), 31);
+    let walk: i64 = sqlx::query_scalar("SELECT rescan FROM fongo_client_state")
+        .fetch_one(&mut b.conn)
+        .await
+        .unwrap();
+    assert_eq!(walk, 0);
+    let own = b.write("Own", "text", &bytes(200, 300)).await;
+    b.sync(&server).await.unwrap();
+    assert_eq!(
+        uploaded(&b.upload_up_to(&server, 5).await.unwrap()),
+        (1, 0, None)
+    );
+    assert!(complete(&server, &b, &own));
+    assert_eq!(b.queue("fongo_client_uploads").await, parked);
+}
+
+/// A content the state stops referring to while the look asks the server about it is not queued:
+/// the look queues only what the state still refers to as it writes.
+#[tokio::test]
+async fn a_content_dropped_while_the_look_asks_about_it_is_not_queued() {
+    let (server, [mut a, joined]) = blob_server().await;
+    let path = support::scratch("dropped-mid-look").join("b.db");
+    let path = path.to_str().unwrap().to_string();
+    let mut b = Dev::at(&path, joined.credentials).await;
+    let mut other = SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    b.download(&server).await.unwrap();
+    let data = bytes(140, 900);
+    let file = FileRef::of(&data);
+    a.book("Middlemarch", "text", file).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.store.put(&data);
+    let hold = server.hold_if(
+        |r| r.method == Method::Post && r.target.ends_with("/blobs/query"),
+        true,
+    );
+    let replica = Replica::new(registry(Fetch::Automatic));
+    let (report, ()) = tokio::join!(b.upload(&server), async {
+        hold.reached().await;
+        sqlx::query("UPDATE books SET text = NULL")
+            .execute(&mut other)
+            .await
+            .unwrap();
+        replica.collect(&mut other).await.unwrap();
+        hold.release();
+    });
+    let report = report.unwrap();
+    assert_eq!(uploaded(&report), (0, 0, None));
+    assert!(!complete(&server, &b, &file));
+    assert!(b.queue("fongo_client_uploads").await.is_empty());
+}
+
+/// An upload this device queues as it seals, on another connection while the look asks the server
+/// about the same content, keeps its kind: the look, finding it queued as it writes, leaves it as
+/// it is, so that it is kept while the store lacks the file and goes up once the store holds it,
+/// rather than forgotten as an upload only the look queued would be.
+#[tokio::test]
+async fn an_upload_sealed_while_the_look_asks_about_its_content_is_kept_as_sealed() {
+    let (server, [mut a, joined]) = blob_server().await;
+    let credentials = joined.credentials.clone();
+    let path = support::scratch("sealed-mid-look").join("b.db");
+    let path = path.to_str().unwrap().to_string();
+    let mut b = Dev::at(&path, joined.credentials).await;
+    let mut other = SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    b.download(&server).await.unwrap();
+    let data = bytes(145, 900);
+    let file = FileRef::of(&data);
+    a.book("Middlemarch", "text", file).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    // The store cannot answer for the file as the look opens it, and lacks it after.
+    b.store.set_away(&file, true);
+    let hold = server.hold_if(
+        |r| r.method == Method::Post && r.target.ends_with("/blobs/query"),
+        false,
+    );
+    let replica = Replica::new(registry(Fetch::Automatic));
+    let (report, ()) = tokio::join!(b.upload(&server), async {
+        hold.reached().await;
+        sqlx::query("INSERT INTO books (title, text) VALUES ('Romola', ?)")
+            .bind(file.encode())
+            .execute(&mut other)
+            .await
+            .unwrap();
+        sync(&mut other, &replica, &server, &credentials, || {
+            server.time()
+        })
+        .await
+        .unwrap();
+        hold.release();
+    });
+    let report = report.unwrap();
+    assert_eq!((report.done, report.away), (0, 1), "{report:?}");
+    let heal = async |b: &mut Dev| -> Vec<bool> {
+        sqlx::query_scalar("SELECT heal FROM fongo_client_uploads")
+            .fetch_all(&mut b.conn)
+            .await
+            .unwrap()
+    };
+    assert_eq!(heal(&mut b).await, [false]);
+    b.store.set_away(&file, false);
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 1, None));
+    assert_eq!(heal(&mut b).await, [false]);
+    assert_eq!(
+        b.status(&[file]).await,
+        [FileStatus::ToUpload {
+            refused: Some(FileRefusal::NotHeld)
+        }]
+    );
+    b.store.put(&data);
+    server.advance(3_600);
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
+    assert!(complete(&server, &b, &file));
+}
+
+/// An upload only the look queued is forgotten once the store no longer holds its file, and is
+/// queued again by the look a day later where the store holds it then; and it is forgotten once
+/// the state no longer refers to its content. One this device queued as it sealed is kept.
+#[tokio::test]
+async fn an_upload_only_the_look_queued_is_forgotten_once_the_store_or_the_state_lets_go() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    b.download(&server).await.unwrap();
+    let data = bytes(150, 900);
+    let file = FileRef::of(&data);
+    a.book("Middlemarch", "text", file).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.store.put(&data);
+    let store = b.store.clone();
+    store.with(|s| {
+        s.opened.clear();
+        s.stop_at_open = Some(2);
+    });
+    let gate = store.gate(Step::Open);
+    let (report, ()) = tokio::join!(b.upload(&server), async {
+        gate.reached().await;
+        store.evict(&file);
+        gate.release();
+    });
+    assert_eq!(uploaded(&report.unwrap()), (0, 0, None));
+    assert!(b.queue("fongo_client_uploads").await.is_empty());
+    b.store.put(&data);
+    b.upload(&server).await.unwrap();
+    assert!(!complete(&server, &b, &file));
+    server.advance(DAY + 1);
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
+    assert!(complete(&server, &b, &file));
+
+    // Queued by the look and set aside, then named no more.
+    let data = bytes(151, 900);
+    let other = FileRef::of(&data);
+    a.book("Romola", "text", other).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.store.put(&data);
+    server.with(|s| s.caps.max_blob_bytes = Some(10));
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 1, None));
+    assert_eq!(b.queue("fongo_client_uploads").await.len(), 1);
+    sqlx::query("UPDATE books SET text = NULL WHERE title = 'Romola'")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert!(b.queue("fongo_client_uploads").await.is_empty());
+
+    // Queued as this device sealed it: kept while the store lacks it, named or not.
+    server.with(|s| s.caps.max_blob_bytes = None);
+    let own = FileRef::of(&bytes(152, 900));
+    b.book("Daniel Deronda", "text", own).await;
+    b.sync(&server).await.unwrap();
+    sqlx::query("UPDATE books SET text = NULL WHERE title = 'Daniel Deronda'")
+        .execute(&mut b.conn)
+        .await
+        .unwrap();
+    b.sync(&server).await.unwrap();
+    for _ in 0..3 {
+        b.upload(&server).await.unwrap();
+        server.advance(DAY + 1);
+    }
+    let rows = b.queue("fongo_client_uploads").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].file, own);
+}
+
+/// A content named while the clock ran ahead, so kept as due only once the clock reaches that
+/// time, is asked about and sent in the next run once the clock is set right.
+#[tokio::test]
+async fn a_content_named_while_the_clock_ran_ahead_is_asked_about_once_it_is_set_right() {
+    let (server, [mut a, _b]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let file = a.store.put(&bytes(157, 900));
+    a.book("Middlemarch", "text", file).await;
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    let ahead = server.time() + 10 * DAY;
+    let library = a.credentials.library_id();
+    note_files(&mut a.conn, library, &collected.files, ahead)
+        .await
+        .unwrap();
+    let checked = "SELECT checked_at FROM fongo_client_named";
+    let kept: i64 = sqlx::query_scalar(checked)
+        .fetch_one(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(kept, (ahead - DAY) as i64);
+    let before = queries(&server);
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(queries(&server) - before, 1, "asked about in the next run");
+    assert_eq!(report.done, 1, "sent in that run");
+    let asked: i64 = sqlx::query_scalar(checked)
+        .fetch_one(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(asked, server.time() as i64);
+}
+
+/// An upload the look queued while the clock ran ahead, and the store could not serve, waits once
+/// the clock is set right for the run whose look asks about its content again, as one due does,
+/// rather than going without asking as one asked about within the day: the lists of the first
+/// run after take four contents that came due before it, and the next run asks about it alone.
+#[tokio::test]
+async fn an_upload_the_look_queued_while_the_clock_ran_ahead_waits_for_the_look() {
+    let (server, [mut a, _b]) = blob_server().await;
+    server.with(|s| s.caps.max_query_ids = Some(1));
+    a.sync(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    let file = a.write("Middlemarch", "text", &bytes(158, 900)).await;
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    note_files(&mut a.conn, library, &collected.files, server.time())
+        .await
+        .unwrap();
+    a.store.set_away(&file, true);
+    let ahead = server.time() + 200;
+    let report = upload(
+        &mut a.conn,
+        &a.replica,
+        &server,
+        &a.credentials,
+        &a.store,
+        || ahead,
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.done, report.away), (0, 1), "{report:?}");
+    a.store.set_away(&file, false);
+    for n in 0..4u8 {
+        a.book(
+            &format!("Romola {n}"),
+            "text",
+            FileRef::of(&bytes(160 + n, 300)),
+        )
+        .await;
+    }
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    note_files(&mut a.conn, library, &collected.files, server.time())
+        .await
+        .unwrap();
+    server.advance(1);
+    let before = queries(&server);
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(queries(&server) - before, 4, "the four that came due first");
+    assert_eq!(report.done, 0, "{report:?}");
+    assert!(!complete(&server, &a, &file), "sent without asking");
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(queries(&server) - before, 5, "asked about alone");
+    assert_eq!(report.done, 1, "{report:?}");
+    assert!(complete(&server, &a, &file));
+}
+
+/// A content named anew while the look asks the server about it, as the state stopped referring
+/// to it and then referred to it again, is left due for the next run, which asks about it again,
+/// rather than taken as looked at for a day: named by a field fetched on demand, and by one
+/// fetched automatically, which reports it both as named anew and as to fetch.
+#[tokio::test]
+async fn a_content_named_anew_while_the_look_asks_about_it_is_asked_about_in_the_next_run() {
+    for field in ["text", "cover"] {
+        named_anew_while_the_look_asks(field).await;
+    }
+}
+
+async fn named_anew_while_the_look_asks(field: &str) {
+    let (server, [mut a, joined]) = blob_server().await;
+    let path = support::scratch("named-anew-mid-look").join("b.db");
+    let path = path.to_str().unwrap().to_string();
+    let mut b = Dev::at(&path, joined.credentials).await;
+    let mut other = SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    b.download(&server).await.unwrap();
+    let file = a.write("Middlemarch", field, &bytes(141, 900)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.upload(&server).await.unwrap();
+    let checked = "SELECT checked_at FROM fongo_client_named";
+    let looked: i64 = sqlx::query_scalar(checked)
+        .fetch_one(&mut b.conn)
+        .await
+        .unwrap();
+    assert!(looked > 0);
+    server.advance(DAY + 1);
+    let hold = server.hold_if(
+        |r| r.method == Method::Post && r.target.ends_with("/blobs/query"),
+        true,
+    );
+    let replica = Replica::new(registry(Fetch::Automatic));
+    let library = b.credentials.library_id();
+    let now = server.time();
+    let (report, ()) = tokio::join!(b.upload(&server), async {
+        hold.reached().await;
+        for value in [None, Some(file.encode())] {
+            sqlx::query(&format!("UPDATE books SET {field} = ?"))
+                .bind(value)
+                .execute(&mut other)
+                .await
+                .unwrap();
+            let collected = replica.collect_reported(&mut other).await.unwrap();
+            note_files(&mut other, library, &collected.files, now)
+                .await
+                .unwrap();
+        }
+        hold.release();
+    });
+    report.unwrap();
+    let left: i64 = sqlx::query_scalar(checked)
+        .fetch_one(&mut b.conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        left,
+        (now - DAY) as i64,
+        "{field}: due from when it was named anew"
+    );
+    let before = queries(&server);
+    b.upload(&server).await.unwrap();
+    assert_eq!(queries(&server) - before, 1, "{field}");
 }
