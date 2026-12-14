@@ -13,6 +13,11 @@
 //! whose writes share clocks: every third of them, or every one with `EXHAUSTIVE_COPIED_EVERY=1`,
 //! as `make deep` sets.
 //!
+//! A write other than one making a shelf changes nothing on a replica that never held a row, and
+//! sends an empty batch, so scripts differing only in which such write it is run alike: each
+//! runs once, as the one naming [`Write::RenameShelf`], under every seed and kind of collecting
+//! the others would have run under ([`canonical`]).
+//!
 //! A shelf names a badge file, so that merged and deleted shelves keep referring to theirs; after
 //! every apply and collect the files a replica reports are checked against the protocol's
 //! definition over the changes it holds (`support::files`).
@@ -61,7 +66,7 @@ fn registry() -> Registry {
 
 /// What one replica's application does, always to its first row of a kind. Making a shelf also
 /// puts a book and a tag on it, so short scripts reach merges that carry children.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Write {
     MakeShelf,
     RenameShelf,
@@ -151,7 +156,7 @@ impl Write {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Op {
     /// The replica writes, then collects and sends its outbox as one batch.
     Write(usize, Write),
@@ -194,6 +199,31 @@ fn scripts(replicas: usize, steps: usize) -> Vec<Vec<Op>> {
     let mut out = Vec::new();
     extend(replicas, steps, &mut Vec::new(), &mut out);
     out
+}
+
+/// `script` with each write by a replica that has held no row, and that makes none, replaced by
+/// [`Write::RenameShelf`]: on such a replica it changes nothing and sends an empty batch, whichever
+/// write it is. `held` says which replicas hold rows before the script.
+fn canonical(script: &[Op], mut held: Vec<bool>) -> Vec<Op> {
+    let mut carries = Vec::new();
+    script
+        .iter()
+        .map(|op| match *op {
+            Op::Write(r, w) => {
+                held[r] |= matches!(w, Write::MakeShelf | Write::Fold);
+                carries.push(held[r]);
+                if held[r] {
+                    *op
+                } else {
+                    Op::Write(r, Write::RenameShelf)
+                }
+            }
+            Op::Take(r, n) => {
+                held[r] |= carries[n];
+                *op
+            }
+        })
+        .collect()
 }
 
 struct Peer {
@@ -341,16 +371,17 @@ impl Peer {
     }
 }
 
-/// Runs `script`. With `copied`, replica 0 first makes a shelf and sends it, and replica 1's
-/// database is then a copy of replica 0's, which issues the clocks replica 0 issues: with the
-/// clock held still from there on, the two give their writes the same clocks.
+/// Runs `script`, returning what each replica ends holding. With `copied`, replica 0 first makes
+/// a shelf and sends it, and replica 1's database is then a copy of replica 0's, which issues the
+/// clocks replica 0 issues: with the clock held still from there on, the two give their writes
+/// the same clocks.
 async fn run(
     seed: u64,
     replicas: usize,
     script: &[Op],
     step: Option<usize>,
     copied: bool,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let world = World::new(seed);
     let mut peers = Vec::new();
     for n in 0..replicas {
@@ -428,7 +459,14 @@ async fn run(
                     .kept(peer.replica.registry(), &everything)
                     .map_err(|e| format!("replica {r}: {e}"))?;
             }
-            return Ok(());
+            let mut ends = Vec::new();
+            for peer in &mut peers {
+                ends.push(format!(
+                    "{:?}",
+                    peer.replica.inspect(&mut peer.conn).await.unwrap()
+                ));
+            }
+            return Ok(ends);
         }
     }
     Err("the replicas never stopped sending".into())
@@ -465,34 +503,45 @@ fn every_short_script(copied: bool) {
         let every = setting("EXHAUSTIVE_COPIED_EVERY", 3).max(1);
         all = all.into_iter().step_by(every).collect();
     }
-    let all = Arc::new(all);
+    let held: Vec<bool> = (0..replicas).map(|r| copied && r < 2).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut runs = Vec::new();
+    for (i, script) in all.iter().enumerate() {
+        for seed in 0..seeds {
+            let step = match copied {
+                false => [None, Some(1), Some(2)][(i + seed as usize) % 3],
+                true => None,
+            };
+            let run = (canonical(script, held.clone()), seed, step);
+            if seen.insert(run.clone()) {
+                runs.push(run);
+            }
+        }
+    }
+    let runs = Arc::new(runs);
     let next = Arc::new(AtomicUsize::new(0));
     let failures = Arc::new(Mutex::new(Vec::new()));
     let started = std::time::Instant::now();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let workers: Vec<_> = (0..threads)
         .map(|_| {
-            let (all, next, failures) = (all.clone(), next.clone(), failures.clone());
+            let (runs, next, failures) = (runs.clone(), next.clone(), failures.clone());
             std::thread::spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .build()
                     .unwrap();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(script) = all.get(i) else { break };
-                    for seed in 0..seeds {
-                        let step = match copied {
-                            false => [None, Some(1), Some(2)][(i + seed as usize) % 3],
-                            true => None,
-                        };
-                        let ran = runtime.block_on(run(seed, replicas, script, step, copied));
-                        if let Err(e) = ran {
-                            failures.lock().unwrap().push((
-                                script.clone(),
-                                seed,
-                                format!("steps {step:?}: {e}"),
-                            ));
-                        }
+                    let Some((script, seed, step)) = runs.get(i) else {
+                        break;
+                    };
+                    let ran = runtime.block_on(run(*seed, replicas, script, *step, copied));
+                    if let Err(e) = ran {
+                        failures.lock().unwrap().push((
+                            script.clone(),
+                            *seed,
+                            format!("steps {step:?}: {e}"),
+                        ));
                     }
                 }
             })
@@ -503,15 +552,43 @@ fn every_short_script(copied: bool) {
     }
     let failures = failures.lock().unwrap();
     eprintln!(
-        "{} scripts of {steps} steps over {replicas} replicas, {seeds} seed(s) each, in {:?}",
+        "{} scripts of {steps} steps over {replicas} replicas, {seeds} seed(s) each, as {} runs, in {:?}",
         all.len(),
+        runs.len(),
         started.elapsed()
     );
     if let Some((script, seed, error)) = failures.iter().min_by_key(|(s, _, _)| s.len()) {
         panic!(
-            "{} of {} scripts fail; one of them, seed {seed}:\n{script:?}\n{error}",
+            "{} of {} runs fail; one of them, seed {seed}:\n{script:?}\n{error}",
             failures.len(),
-            all.len() * seeds as usize
+            runs.len()
         );
     }
+}
+
+/// What [`canonical`] rests on: a script whose first write, by a replica holding nothing, is any
+/// write but one that makes a shelf ends as the one naming [`Write::RenameShelf`] does, and one
+/// whose first write makes a shelf is left as it is, and ends otherwise.
+#[tokio::test]
+async fn writes_to_a_replica_holding_nothing_run_as_the_canonical_one() {
+    let renamed = [
+        Op::Write(0, Write::RenameShelf),
+        Op::Write(1, Write::MakeShelf),
+        Op::Take(0, 1),
+    ];
+    let ends = run(0, 2, &renamed, Some(1), false).await.unwrap();
+    for w in WRITES {
+        let script = [Op::Write(0, *w), renamed[1], renamed[2]];
+        let canon = canonical(&script, vec![false, false]);
+        let made = run(0, 2, &script, Some(1), false).await.unwrap();
+        if matches!(w, Write::MakeShelf | Write::Fold) {
+            assert_eq!(canon, script);
+            assert_ne!(made, ends, "{w:?}");
+        } else {
+            assert_eq!(canon, renamed);
+            assert_eq!(made, ends, "{w:?}");
+        }
+    }
+    let copied = [Op::Write(0, Write::Badge), Op::Write(1, Write::Badge)];
+    assert_eq!(canonical(&copied, vec![true, true]), copied);
 }
