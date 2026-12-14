@@ -1179,8 +1179,10 @@ async fn run<T: Transport, A: Apply>(
         }
         merge_conflicts(&mut conflicts, applied);
     }
-    let mut set_conflicts = std::mem::take(&mut report.applied.set_conflicts);
-    for conflict in &mut set_conflicts {
+    // An identity merge between two applies can move an earlier report of a local write onto the
+    // gid a later one names, so they are merged again once both name the group.
+    let mut set_conflicts = Vec::new();
+    for mut conflict in std::mem::take(&mut report.applied.set_conflicts) {
         if let Ok((gid, key)) = replica
             .group_of(conn, &conflict.collection, conflict.gid)
             .await
@@ -1188,6 +1190,8 @@ async fn run<T: Transport, A: Apply>(
             conflict.gid = gid;
             conflict.key = key;
         }
+        merge_set_conflicts(&mut set_conflicts, std::slice::from_ref(&conflict));
+        set_conflicts.push(conflict);
     }
     drop_reported_in_sets(&mut conflicts, &set_conflicts);
     report.applied.conflicts = conflicts;

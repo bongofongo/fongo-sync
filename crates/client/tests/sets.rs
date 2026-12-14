@@ -438,6 +438,86 @@ async fn a_cut_set_write_is_held_on_across_a_field_between_its_parts() {
     assert_eq!(report.applied.set_conflicts.len(), 1, "{report:?}");
 }
 
+const SHELVED: &str =
+    "CREATE TABLE shelved (id INTEGER PRIMARY KEY, isbn TEXT UNIQUE, value TEXT, source TEXT)";
+
+fn shelved_registry() -> Registry {
+    let mut collections = support::registry().collections().to_vec();
+    collections.push(
+        Collection::minted("shelved", "shelved", "id")
+            .field("isbn")
+            .field_reporting_conflicts("value")
+            .field("source")
+            .together(&["value", "source"])
+            .identity(&["isbn"]),
+    );
+    Registry::new(collections).unwrap()
+}
+
+/// One local write to a set met by two remote writes to it in two applies of one sync, with an
+/// identity merge of the entity between them, is reported once, with the later remote write. The
+/// merge moves the first report to the group's gid, the lesser of the two; it moves only where the
+/// twin's gid is the lesser, so the case is drawn until it is.
+#[tokio::test]
+async fn a_set_conflict_moved_by_an_identity_merge_is_reported_once() {
+    let mut lesser_twin = false;
+    for _ in 0..64 {
+        let server = Server::new();
+        let made = create_library(&server, now).await.unwrap();
+        let code = made.recovery_code();
+        let registry = shelved_registry;
+        let mut maker = Peer::new_over(made, &[SHELVED], Replica::new(registry())).await;
+        let joined = join_library(&server, &code, now).await.unwrap();
+        let mut twin = Peer::new_over(joined, &[SHELVED], Replica::new(registry())).await;
+        let joined = join_library(&server, &code, now).await.unwrap();
+        let mut reader = Peer::new_over(joined, &[SHELVED], Replica::new(registry())).await;
+        maker
+            .run("INSERT INTO shelved (isbn, value, source) VALUES ('m', 'base', 'shelf')")
+            .await;
+        maker.sync(&server).await.unwrap();
+        reader.sync(&server).await.unwrap();
+        later();
+        twin.run("INSERT INTO shelved (isbn, value, source) VALUES ('m', 'twin', 'twin')")
+            .await;
+        let made_twice = taken_out(&mut twin).await;
+        later();
+        reader.run("UPDATE shelved SET value = 'mine'").await;
+        later();
+        maker
+            .run("UPDATE shelved SET value = 'r1', source = 'p1'")
+            .await;
+        let first = taken_out(&mut maker).await;
+        later();
+        maker
+            .run("UPDATE shelved SET value = 'r2', source = 'p2'")
+            .await;
+        let second = taken_out(&mut maker).await;
+        for (sender, changes) in [(&maker, &first), (&twin, &made_twice), (&maker, &second)] {
+            let c = &sender.credentials;
+            let envelope = seal(changes, c.library(), c.epoch(), c.device(), random_nonce().unwrap());
+            server.inject(c.library_id(), envelope);
+        }
+        let item = maker.replica.gid_of(&mut maker.conn, "shelved", 1).await;
+        let other = twin.replica.gid_of(&mut twin.conn, "shelved", 1).await;
+        let (item, other) = (item.unwrap().unwrap(), other.unwrap().unwrap());
+        let mut paced = Paced::new(1, 1_000);
+        let report = sync_paced(&mut reader, &server, &mut paced).await.unwrap();
+        assert!(report.applied.conflicts.is_empty(), "{report:?}");
+        let remote: Vec<Vec<Value>> = report
+            .applied
+            .set_conflicts
+            .iter()
+            .map(|s| s.fields.iter().map(|f| f.remote.clone()).collect())
+            .collect();
+        assert_eq!(remote, [vec![text("r2"), text("p2")]], "{report:?}");
+        if other < item {
+            lesser_twin = true;
+            break;
+        }
+    }
+    assert!(lesser_twin, "no twin of a lesser gid was drawn");
+}
+
 /// A provider whose registry draws the set without the fetch time writes value and source alone:
 /// a reader that draws it wider never holds the write whole, reports each field on its own, and
 /// holds nothing past twice `Pace::apply` waiting for the rest.
