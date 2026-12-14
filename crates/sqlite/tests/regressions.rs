@@ -1367,6 +1367,85 @@ async fn a_tag_grouped_by_its_key_moved_to_a_dead_shelf_lends_its_note() {
     assert_eq!(peers[2].lines("SELECT note FROM tags").await, ["new"]);
 }
 
+const COVERED: &[&str] = &[
+    "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE books (
+        id INTEGER PRIMARY KEY,
+        shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+        title TEXT,
+        isbn TEXT UNIQUE)",
+    "CREATE TABLE covers (
+        book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+        url TEXT)",
+];
+
+fn covered() -> Registry {
+    Registry::new(vec![
+        Collection::minted("shelves", "shelves", "id").field("name"),
+        Collection::minted("books", "books", "id")
+            .owner("shelf_id", "shelves")
+            .field("title")
+            .field("isbn")
+            .identity(&["isbn"]),
+        Collection::natural("covers", "covers", &["book_id"])
+            .owner("book_id", "books")
+            .field("url"),
+    ])
+    .unwrap()
+}
+
+/// Covers are one per book, keyed by their owner field alone. Twin books are made one, and one
+/// dies with its shelf while the other lives. A later cover of the dead book, which the facts
+/// hold nothing of, arrives where a cover of the live twin is held. It lives by its owner's
+/// group, as the twin's cover does, so the group shows its url with nothing moved.
+#[tokio::test]
+async fn a_cover_keyed_by_its_owner_alone_lives_by_its_owner_s_group() {
+    let mut hub = Vec::new();
+    let mut peers = make(4, COVERED, covered).await;
+    peers[0]
+        .run("INSERT INTO shelves (name) VALUES ('mine')")
+        .await;
+    let mine = peers[0].push(&mut hub).await;
+    peers[1]
+        .run("INSERT INTO shelves (name) VALUES ('theirs')")
+        .await;
+    let theirs = peers[1].push(&mut hub).await;
+    peers[3].apply(&mine).await;
+    peers[0]
+        .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+        .await;
+    let book = peers[0].push(&mut hub).await;
+    peers[1]
+        .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+        .await;
+    let twin = peers[1].push(&mut hub).await;
+    peers[1]
+        .run("INSERT INTO covers (book_id, url) SELECT id, 'old' FROM books")
+        .await;
+    let twin_cover = peers[1].push(&mut hub).await;
+    later();
+    peers[0]
+        .run("INSERT INTO covers (book_id, url) SELECT id, 'new' FROM books")
+        .await;
+    let cover = peers[0].push(&mut hub).await;
+    later();
+    peers[3]
+        .run("DELETE FROM shelves WHERE name = 'mine'")
+        .await;
+    let death = peers[3].push(&mut hub).await;
+    peers[2].apply(&[mine, theirs, book, twin].concat()).await;
+    assert_eq!(
+        peers[2].lines("SELECT 'made one' FROM books").await,
+        ["made one"]
+    );
+    peers[2].apply(&[twin_cover, death].concat()).await;
+    assert_eq!(peers[2].lines("SELECT url FROM covers").await, ["old"]);
+    peers[2].apply(&cover).await;
+    assert_eq!(peers[2].lines("SELECT url FROM covers").await, ["new"]);
+    let sent = peers[2].push(&mut hub).await;
+    assert!(sent.iter().all(|c| c.field != "url"), "{sent:#?}");
+}
+
 /// A replica retitles its book while it knows of no twin, and is never heard from again. Two
 /// replicas take the book and a twin made elsewhere and make them one; a replica that took the
 /// book's shelf alone deletes it, so the book dies with its owner, and then takes both books.
