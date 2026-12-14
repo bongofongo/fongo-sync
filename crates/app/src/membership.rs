@@ -1,0 +1,667 @@
+//! Creating, joining and leaving a library, with the device's credentials stored before the
+//! server is asked, so that a create or join whose answer was lost is repeated by calling again,
+//! registering nothing twice.
+
+use std::future::Future;
+
+use fongo_sync_client::protocol::LibraryId;
+use fongo_sync_client::sqlite::{Error as KernelError, Installed};
+use fongo_sync_client::{
+    Credentials, Error as ClientError, Registered, Standing, Transport, WrapListing,
+};
+use sqlx::sqlite::SqliteConnection;
+
+use crate::hosted::{Link, LinkSeen};
+use crate::library::{BoxError, Hooks, Library, Problem, Step};
+use crate::notices::{self, Told};
+use crate::round::{SyncError, SyncLock};
+
+/// How a device came to its library, kept with its credentials so that an attempt whose answer
+/// was lost is repeated only by one of its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Purpose {
+    Create,
+    Join,
+}
+
+/// What the server's answer to a create or join said of the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Registration {
+    /// Stored before the server is asked, and kept until change capture is installed: while
+    /// sync is off, calling again registers the same credentials again, which registers nothing
+    /// twice.
+    Pending,
+    /// Listed with the wrap key and membership proof the credentials make.
+    Member,
+    /// Listed with another wrap key or membership proof, or without one: the device syncs, but
+    /// cannot count on being sent a new library secret ([`fongo_sync_client::Registered`]).
+    Otherwise,
+}
+
+/// A device's place in a library, which a [`CredentialStore`] keeps.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Identity {
+    pub credentials: Credentials,
+    /// The server, in the application's words, such as its address: a create or join stored for
+    /// another server is not repeated.
+    pub server: String,
+    pub purpose: Purpose,
+    pub registration: Registration,
+    /// A create went out with these credentials, or may have: the library they name may exist.
+    /// A move stores its credentials, then marks them so, and stores them again, just before it
+    /// asks the server to create the library; credentials a move stored for a create keep it
+    /// from going elsewhere while so marked ([`MembershipError::RemakeUnfinished`]), and are
+    /// dropped while not.
+    pub create_sent: bool,
+    /// The library's link to a subscription on a hosted site, if any ([`Library::start_link`]).
+    pub link: Option<Link>,
+}
+
+impl Identity {
+    pub fn new(credentials: Credentials, server: impl Into<String>, purpose: Purpose) -> Identity {
+        Identity {
+            credentials,
+            server: server.into(),
+            purpose,
+            registration: Registration::Pending,
+            create_sent: false,
+            link: None,
+        }
+    }
+
+    pub(crate) fn same(&self, other: &Identity) -> bool {
+        *self.credentials.to_bytes() == *other.credentials.to_bytes()
+            && self.server == other.server
+            && self.purpose == other.purpose
+            && self.registration == other.registration
+            && self.create_sent == other.create_sent
+            && self.link == other.link
+    }
+}
+
+/// An [`Identity`] as a status shows it, without its secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Peeked {
+    pub library: LibraryId,
+    pub server: String,
+    pub purpose: Purpose,
+    pub registration: Registration,
+    pub link: Option<LinkSeen>,
+}
+
+impl Peeked {
+    pub fn new(
+        library: LibraryId,
+        server: impl Into<String>,
+        purpose: Purpose,
+        registration: Registration,
+        link: Option<LinkSeen>,
+    ) -> Peeked {
+        Peeked {
+            library,
+            server: server.into(),
+            purpose,
+            registration,
+            link,
+        }
+    }
+
+    pub fn of(identity: &Identity) -> Peeked {
+        Peeked::new(
+            identity.credentials.library_id(),
+            identity.server.clone(),
+            identity.purpose,
+            identity.registration,
+            identity.link.as_ref().map(LinkSeen::of),
+        )
+    }
+}
+
+/// Where the application keeps the device's [`Identity`], its secrets among it: the platform's
+/// keychain, or a file only the application reads. Implement it with `async fn`; the futures must
+/// be `Send`. The library's create, join, leave and moves call it under the library's
+/// [`SyncLock`](crate::SyncLock), so that no two processes store at once, the later over the
+/// other's identity: anything else that stores or removes the identity holds the lock too.
+///
+/// Beside the device's own identity it keeps the identity of the library a move goes to
+/// ([`Library::remake`], [`Library::follow`]) until the move commits. The two are kept apart: a
+/// change to one never changes the other, nor removes anything the other's secrets are in, such as
+/// a keychain item both name once the device's own identity is the one the move stored.
+pub trait CredentialStore: Send + Sync {
+    /// The identity stored, if any.
+    fn load(&self) -> impl Future<Output = Result<Option<Identity>, BoxError>> + Send;
+    /// Stores `identity` in place of any, durably: once it returns, a load after a crash gives
+    /// it.
+    fn store(&self, identity: &Identity) -> impl Future<Output = Result<(), BoxError>> + Send;
+    /// Removes the identity stored; where none is, does nothing.
+    fn remove(&self) -> impl Future<Output = Result<(), BoxError>> + Send;
+
+    /// The identity of the library a move goes to, if any is stored. One that cannot be read as an
+    /// identity at all, as one the store would not have written, is none; one whose secrets cannot
+    /// be read now, as in a keychain that is locked, is an error.
+    fn load_next(&self) -> impl Future<Output = Result<Option<Identity>, BoxError>> + Send;
+    /// Stores `identity` as the one a move goes to, in place of any, durably.
+    fn store_next(&self, identity: &Identity) -> impl Future<Output = Result<(), BoxError>> + Send;
+    /// Removes the identity a move goes to; where none is, does nothing.
+    fn remove_next(&self) -> impl Future<Output = Result<(), BoxError>> + Send;
+    /// Makes the identity a move goes to the device's own, in place of it, and keeps none for a
+    /// move. A load after a stop part-way gives one of the two. By default it stores the one and
+    /// then removes the other, so that a stop between the two leaves both of one library, which the
+    /// next move or [`Library::finish_move`] removes as left over.
+    fn switch_to_next(&self) -> impl Future<Output = Result<(), BoxError>> + Send {
+        async {
+            let next = self
+                .load_next()
+                .await?
+                .ok_or("no identity is stored for a move")?;
+            self.store(&next).await?;
+            self.remove_next().await
+        }
+    }
+
+    /// The identity stored, without its secrets, so that a store whose secrets are behind a
+    /// prompt, as in a keychain, can answer a status without one. By default
+    /// [`CredentialStore::load`]'s.
+    fn peek(&self) -> impl Future<Output = Result<Option<Peeked>, BoxError>> + Send {
+        async { Ok(self.load().await?.as_ref().map(Peeked::of)) }
+    }
+
+    /// The identity of the library a move goes to, as [`CredentialStore::peek`] gives the
+    /// device's own. By default [`CredentialStore::load_next`]'s.
+    fn peek_next(&self) -> impl Future<Output = Result<Option<Peeked>, BoxError>> + Send {
+        async { Ok(self.load_next().await?.as_ref().map(Peeked::of)) }
+    }
+
+    /// Whether the identity stored keeps its secrets where the store would rather not, as in a
+    /// file because the keychain refused them. A create or join that stores such an identity
+    /// tells it ([`Told::SecretsInFile`]). False by default.
+    fn secrets_in_file(&self) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
+}
+
+/// Why a create, join or leave failed. Each leaves the credentials stored as they were when it
+/// failed, which calling again picks up, unless it says otherwise.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MembershipError {
+    /// The library syncs already, or holds kernel tables of some layout: leave it first.
+    #[error("this library syncs already")]
+    AlreadySyncs,
+    /// Another process holds the library's sync lock: its sync, create, join or leave runs.
+    #[error("this library is being synced by another program")]
+    Busy,
+    /// The recovery code is not one: nothing was stored or asked.
+    #[error("that is not a recovery code")]
+    RecoveryCode(#[source] ClientError),
+    /// The credential store failed.
+    #[error("the device's credentials could not be stored or read")]
+    Store(#[source] BoxError),
+    /// The credential store gave back other than what it was given: nothing was asked of the
+    /// server.
+    #[error("the device's credentials were not stored as given")]
+    NotStored,
+    /// The server creates a library only with an entitlement, and none was given.
+    #[error("this server needs a subscription to create a library")]
+    EntitlementNeeded,
+    /// The server could not confirm the entitlement given: call again with the same one or
+    /// another.
+    #[error("the subscription could not be confirmed")]
+    EntitlementRefused(#[source] ClientError),
+    /// The server says the device was removed before its registration was answered. Its
+    /// credentials are removed from the store, since registering a removed key again would
+    /// restore it: calling again registers a new device.
+    #[error("this device was removed from the library before it joined")]
+    RemovedBeforeRegistering,
+    /// The server refused in a way that calling again with the same credentials cannot change:
+    /// the library was deleted, is not there, or under this id is not the one these credentials
+    /// were made for, as where its devices do not list this one. The stored attempt is removed, so
+    /// calling again starts afresh: a create or remake makes a new library.
+    #[error("the server refused this device's registration for good")]
+    Refused(#[source] ClientError),
+    /// The server refused for now, as for a library whose subscription lapsed, or no answer came:
+    /// call again, which registers nothing twice.
+    #[error(transparent)]
+    Client(ClientError),
+    /// The store holds the identity of a library this device was registered in, though sync is
+    /// off here, as when a leave's store kept what it was told to remove. Nothing was asked:
+    /// leave first, which removes it, so that a create or join does not register this device's
+    /// rows in that library again.
+    #[error("this device still holds the credentials of a library it synced with")]
+    LeftOver,
+    /// The store still holds an identity after it was removed: the device's own after a leave,
+    /// which did nothing more, so that the library syncs as before; or the one a move stored, which
+    /// the next leave, create, join or move removes again.
+    #[error("the device's credentials could not be removed")]
+    NotRemoved,
+    /// A move was asked of a library that does not sync.
+    #[error("sync is off for this library")]
+    Off,
+    /// A move was asked, and the store holds no identity of the library this one syncs with.
+    #[error("the device's credentials for this library are not stored")]
+    NoIdentity,
+    /// The library syncs with another library than the one the move was asked from, as when
+    /// another program or call moved it meanwhile: nothing was done.
+    #[error("this library moved to another library meanwhile")]
+    LibraryChanged,
+    /// The library already syncs with the library the move goes to: nothing was done.
+    #[error("this library already syncs with that library")]
+    AlreadyOn,
+    /// The server still serves the library this one syncs with, and lists this device: making it
+    /// anew would move this device away from the devices that sync with it. Nothing was stored or
+    /// asked; remake with `force` to make it anew all the same.
+    #[error("the server still serves the library this device syncs with")]
+    StillServed,
+    /// The server of the library this one syncs with could not be asked whether it still serves
+    /// it: nothing was stored or asked. Call again, or remake with `force`.
+    #[error("the server could not be asked whether it still serves this library")]
+    NotAsked(#[source] ClientError),
+    /// A library this device made anew may exist, with credentials a move stored and sent a
+    /// create with ([`Identity::create_sent`]), and the move asked would not go there: nothing was
+    /// done. Make the library anew again on the same server, which finishes it, or leave, which
+    /// drops it.
+    #[error("a library this device made anew is unfinished")]
+    RemakeUnfinished,
+    /// The database moved to a library whose credentials are not stored registered, as when they
+    /// were lost: nothing was changed. Follow the library it moved to with its recovery code, or
+    /// make it anew again.
+    #[error("the move cannot be finished with the credentials stored")]
+    MoveUnfinished,
+    /// The database could not be moved to the library made or followed, whose credentials are
+    /// stored and registered: nothing of the move was kept. Call again, which registers nothing
+    /// twice.
+    #[error("the library could not be moved")]
+    Move(#[source] ClientError),
+    /// The server registered the device, but the first step of change capture failed: sync is
+    /// off, with the identity still stored as an attempt; calling again registers the same
+    /// credentials, which registers nothing twice, and installs.
+    #[error("sync could not begin on this library")]
+    Install(#[source] Problem),
+    /// The kernel's tables are of a layout this build does not know: nothing was changed.
+    #[error("this library was synced by a newer version of the application; update to leave it")]
+    NewerKernel { found: i64 },
+    #[error("the library's sync lock could not be taken")]
+    Lock(#[source] std::io::Error),
+    #[error("the library's database could not be opened")]
+    Database(#[source] sqlx::Error),
+    #[error(transparent)]
+    Kernel(KernelError),
+    /// The hosted site did not answer, or answered what this version does not read: call again
+    /// later.
+    #[error("the hosted site could not be reached")]
+    SiteUnavailable,
+    /// The hosted site asks to wait `retry_after` seconds before calling again.
+    #[error("the hosted site is busy")]
+    SiteBusy { retry_after: u64 },
+    /// The hosted site refused, with `code` its own name for why, or `status N` where it gave
+    /// none.
+    #[error("the hosted site refused: {code}")]
+    SiteRefused { code: String },
+    /// The hosted site no longer accepts the device's grant: the link was undone there. The grant
+    /// is forgotten; link the library again.
+    #[error("the hosted site no longer accepts this device's link")]
+    LinkRevoked,
+    /// The hosted site no longer knows the link, or the identity it was started for is gone:
+    /// start it again.
+    #[error("the link to the hosted site was lost")]
+    LinkLost,
+    /// A link to a hosted site is under way, which this would replace: poll it, or abandon it.
+    #[error("a link to a hosted site is under way")]
+    LinkUnderWay,
+    /// No link to a hosted site is under way, and the device holds no grant for its library.
+    #[error("this library is not linked to a hosted site")]
+    NotLinked,
+    /// The site given is not the one the link is at.
+    #[error("the link is to another site")]
+    OtherSite,
+    /// The device's name for a site is empty, longer than 64 characters, or holds a control or
+    /// invisible character.
+    #[error("a device's name for the site is 1 to 64 visible characters")]
+    Label,
+}
+
+/// What the device asks the server.
+#[derive(Clone, Copy)]
+pub(crate) enum Ask<'a> {
+    Create { entitlement: Option<&'a str> },
+    Join,
+}
+
+impl<H: Hooks> Library<H> {
+    /// Creates a library on the server `transport` reaches, called `server` in the store, with
+    /// this one's rows, and stores this device's [`Identity`] in `store`; show the user its
+    /// [`Credentials::recovery_code`], the only way back in if every device is lost.
+    ///
+    /// The credentials are stored before the server is asked, as an attempt: where a create for
+    /// `server` was stored and sync is still off, as when its answer was lost, it is repeated with
+    /// the same credentials, which registers nothing twice. The identity is stored as registered
+    /// once capture is installed; one stored so while sync is off is left over from a library
+    /// this device synced with, and refused ([`MembershipError::LeftOver`]). Where it cannot be
+    /// stored so, which is logged, it stays an attempt: should the tables then be lost without a
+    /// leave, a call that would repeat it (a create for the same server, or a join of the same
+    /// library there) registers in its library again, as after a failed install, rather than
+    /// refuse it. Where the server creates libraries only with an entitlement, `entitlement` is
+    /// the token its operator issued, sent with this request alone and never stored.
+    ///
+    /// Once the server has registered the device, change capture is installed with the smallest
+    /// first step, which records the rows here; later steps adopt them, each a transaction of its
+    /// own, through [`Library::settle`] or each sync's rounds. From the first step on the library
+    /// syncs; start its schedule anew ([`crate::Scheduler::anew`]). Takes the turn and the sync
+    /// lock as [`Library::sync`] does.
+    pub async fn create<T: Transport, S: CredentialStore>(
+        &self,
+        transport: &T,
+        server: &str,
+        store: &S,
+        entitlement: Option<&str>,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<Identity, MembershipError> {
+        if self.link_under_way() {
+            return Err(MembershipError::LinkUnderWay);
+        }
+        self.register(
+            transport,
+            server,
+            store,
+            Ask::Create { entitlement },
+            None,
+            &now,
+        )
+        .await
+    }
+
+    /// Joins this library to the one `recovery_code` names, on the server `transport` reaches,
+    /// called `server` in the store, and stores this device's [`Identity`] in `store`. The rows
+    /// here are kept, and sent by the first sync, which also brings in the library's. As
+    /// [`Library::create`]: the credentials are stored before the server is asked, a join for the
+    /// same library and server stored while sync is still off is repeated with the same
+    /// credentials, and capture is installed in steps once the server has registered the device.
+    ///
+    /// Offer a rejoin with a removed device's stored credentials only behind the recovery code or
+    /// the operating system's own lock: see `fongo-sync-client` on removal.
+    pub async fn join<T: Transport, S: CredentialStore>(
+        &self,
+        transport: &T,
+        server: &str,
+        store: &S,
+        recovery_code: &str,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<Identity, MembershipError> {
+        let fresh =
+            Credentials::for_recovery_code(recovery_code).map_err(MembershipError::RecoveryCode)?;
+        if self.link_under_way() {
+            return Err(MembershipError::LinkUnderWay);
+        }
+        self.register(transport, server, store, Ask::Join, Some(fresh), &now)
+            .await
+    }
+
+    /// Stops syncing on this device, keeping every row: the identity in `store` goes first, even
+    /// one that cannot be read, and is read back to be sure it is gone
+    /// ([`MembershipError::NotRemoved`] otherwise), then change capture with the kernel's and the
+    /// client's tables, then any identity a move stored, then the notices ([`Library::notices`])
+    /// and what the last round found. A stop between any two leaves the rest, and leaving again
+    /// finishes. Leaving a library that does not sync removes any identity stored, and the
+    /// notices. Tables of a newer layout are refused before anything is removed
+    /// ([`MembershipError::NewerKernel`]); where the tables' removal fails or finds them so, as
+    /// when a newer build opened the library meanwhile, the identity is stored again and the
+    /// library syncs as before.
+    ///
+    /// A later create or join makes this device a new one, which adopts the rows here as a join
+    /// does: joining the same library again duplicates, on every device, each row that has no
+    /// identity of its own. No server is told, and the server goes on listing the device until
+    /// one removes it ([`fongo_sync_client::remove_device`]). Forget the device's schedule too
+    /// ([`crate::Scheduler::forget`]). Takes the turn and the sync lock as [`Library::sync`]
+    /// does.
+    pub async fn leave<S: CredentialStore>(&self, store: &S) -> Result<(), MembershipError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        let replica = self.replica();
+        let absent = match replica
+            .installed_state(&mut conn)
+            .await
+            .map_err(MembershipError::Kernel)?
+        {
+            Installed::Newer(found) => return Err(MembershipError::NewerKernel { found }),
+            Installed::Absent => true,
+            _ => false,
+        };
+        let identity = store.load().await.ok().flatten();
+        store.remove().await.map_err(MembershipError::Store)?;
+        if store
+            .load()
+            .await
+            .map_err(MembershipError::Store)?
+            .is_some()
+        {
+            return Err(MembershipError::NotRemoved);
+        }
+        if !absent {
+            let uninstalled = replica.uninstall(&mut conn).await;
+            if uninstalled.is_err()
+                && let Some(identity) = &identity
+            {
+                keep(store, identity).await?;
+            }
+            uninstalled.map_err(|e| match e {
+                KernelError::NewerLayout { found, .. } => MembershipError::NewerKernel { found },
+                e => MembershipError::Kernel(e),
+            })?;
+        }
+        drop_next(store).await?;
+        notices::forget(&mut conn)
+            .await
+            .map_err(MembershipError::Database)?;
+        self.publish_unseen(&mut conn).await;
+        Ok(())
+    }
+
+    async fn register<T: Transport, S: CredentialStore>(
+        &self,
+        transport: &T,
+        server: &str,
+        store: &S,
+        ask: Ask<'_>,
+        fresh: Option<Credentials>,
+        now: &(impl Fn() -> u64 + Sync),
+    ) -> Result<Identity, MembershipError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        self.register_held(&mut conn, transport, server, store, ask, fresh, now, false)
+            .await
+    }
+
+    /// [`Library::register`] under the turn and the sync lock the caller holds; `linking` for a
+    /// link's own create, which a grant stored does not refuse.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn register_held<T: Transport, S: CredentialStore>(
+        &self,
+        conn: &mut SqliteConnection,
+        transport: &T,
+        server: &str,
+        store: &S,
+        ask: Ask<'_>,
+        fresh: Option<Credentials>,
+        now: &(impl Fn() -> u64 + Sync),
+        linking: bool,
+    ) -> Result<Identity, MembershipError> {
+        if self.installed(conn).await? {
+            return Err(MembershipError::AlreadySyncs);
+        }
+        drop_next(store).await?;
+        let purpose = match ask {
+            Ask::Create { .. } => Purpose::Create,
+            Ask::Join => Purpose::Join,
+        };
+        let stored = store.load().await.map_err(MembershipError::Store)?;
+        if stored
+            .as_ref()
+            .is_some_and(|stored| stored.registration != Registration::Pending)
+        {
+            return Err(MembershipError::LeftOver);
+        }
+        if !linking
+            && stored
+                .as_ref()
+                .and_then(|stored| stored.link.as_ref())
+                .is_some_and(|link| link.grant.is_some())
+        {
+            return Err(MembershipError::LinkUnderWay);
+        }
+        let stored = stored.filter(|stored| {
+            stored.purpose == purpose
+                && stored.server == server
+                && fresh
+                    .as_ref()
+                    .is_none_or(|fresh| stored.credentials.recovery_code() == fresh.recovery_code())
+        });
+        let mut identity = match (stored, fresh) {
+            (Some(stored), _) => stored,
+            (None, Some(fresh)) => Identity::new(fresh, server, purpose),
+            (None, None) => Identity::new(
+                Credentials::for_new_library().map_err(MembershipError::Client)?,
+                server,
+                purpose,
+            ),
+        };
+        keep(store, &identity).await?;
+        let max = fongo_sync_client::max_envelope(transport)
+            .await
+            .map_err(MembershipError::Client)?;
+        let answer = ask_server(transport, &identity.credentials, ask, now).await;
+        let registration = match registration_of(answer) {
+            Ok(registration) => registration,
+            Err(e) if e.standing() == Some(Standing::DeviceRemoved) => {
+                store.remove().await.map_err(MembershipError::Store)?;
+                return Err(MembershipError::RemovedBeforeRegistering);
+            }
+            Err(e) if refused_for_good(&e) => {
+                store.remove().await.map_err(MembershipError::Store)?;
+                return Err(MembershipError::Refused(e));
+            }
+            Err(e) if e.standing() == Some(Standing::NotEntitled) => {
+                return Err(match ask {
+                    Ask::Create { entitlement: None } => MembershipError::EntitlementNeeded,
+                    _ => MembershipError::EntitlementRefused(e),
+                });
+            }
+            Err(e) => return Err(MembershipError::Client(e)),
+        };
+        self.step(conn, Step::Install { max })
+            .await
+            .map_err(MembershipError::Install)?;
+        identity.registration = registration;
+        if let Err(error) = keep(store, &identity).await {
+            tracing::warn!(%error, "the device's registration could not be stored");
+        }
+        if store.secrets_in_file().await {
+            self.tell_quietly(conn, &Told::SecretsInFile).await;
+        }
+        Ok(identity)
+    }
+
+    pub(crate) fn membership_lock(&self) -> Result<Option<SyncLock>, MembershipError> {
+        match self.state_dir() {
+            Some(dir) => match SyncLock::take(dir) {
+                Ok(lock) => Ok(Some(lock)),
+                Err(SyncError::Lock(e)) => Err(MembershipError::Lock(e)),
+                Err(_) => Err(MembershipError::Busy),
+            },
+            None => Ok(None),
+        }
+    }
+}
+
+/// Whether a refusal stands however often the same credentials repeat it: the library was
+/// deleted, whose id is never created again, is not there, or under this id is not the one they
+/// were made for. A lapsed library is not one, since a renewal restores it, nor an id the client
+/// could not confirm as this device's earlier create
+/// ([`fongo_sync_client::protocol::api::ErrorCode::LibraryExists`]): either may be the library
+/// this device's lost create made.
+pub(crate) fn refused_for_good(error: &ClientError) -> bool {
+    matches!(
+        error.standing(),
+        Some(Standing::LibraryDeleted | Standing::NoSuchLibrary | Standing::NotAMember)
+    )
+}
+
+/// Asks the server to register `credentials` as `ask` says.
+pub(crate) async fn ask_server<T: Transport>(
+    transport: &T,
+    credentials: &Credentials,
+    ask: Ask<'_>,
+    now: &(impl Fn() -> u64 + Sync),
+) -> Result<Registered, ClientError> {
+    match ask {
+        Ask::Create { entitlement: None } => {
+            fongo_sync_client::create_library_with(transport, credentials, now).await
+        }
+        Ask::Create {
+            entitlement: Some(token),
+        } => {
+            fongo_sync_client::create_library_with_entitlement(transport, credentials, token, now)
+                .await
+        }
+        Ask::Join => fongo_sync_client::join_library_with(transport, credentials, now).await,
+    }
+}
+
+/// What a registration's answer says of the device, where it registered it.
+pub(crate) fn registration_of(
+    answer: Result<Registered, ClientError>,
+) -> Result<Registration, ClientError> {
+    match answer {
+        Ok(Registered {
+            wrap: WrapListing::Kept,
+            proof_kept: true,
+            ..
+        }) => Ok(Registration::Member),
+        Ok(_) | Err(ClientError::RegisteredOtherwise { .. }) => Ok(Registration::Otherwise),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stores `identity` and reads it back.
+pub(crate) async fn keep<S: CredentialStore>(
+    store: &S,
+    identity: &Identity,
+) -> Result<(), MembershipError> {
+    store
+        .store(identity)
+        .await
+        .map_err(MembershipError::Store)?;
+    match store.load().await.map_err(MembershipError::Store)? {
+        Some(stored) if stored.same(identity) => Ok(()),
+        _ => Err(MembershipError::NotStored),
+    }
+}
+
+/// Stores `identity` as the one a move goes to, and reads it back.
+pub(crate) async fn keep_next<S: CredentialStore>(
+    store: &S,
+    identity: &Identity,
+) -> Result<(), MembershipError> {
+    store
+        .store_next(identity)
+        .await
+        .map_err(MembershipError::Store)?;
+    match store.load_next().await.map_err(MembershipError::Store)? {
+        Some(stored) if stored.same(identity) => Ok(()),
+        _ => Err(MembershipError::NotStored),
+    }
+}
+
+/// Removes the identity a move stored, and reads to be sure it is gone.
+pub(crate) async fn drop_next<S: CredentialStore>(store: &S) -> Result<(), MembershipError> {
+    store.remove_next().await.map_err(MembershipError::Store)?;
+    match store.load_next().await.map_err(MembershipError::Store)? {
+        None => Ok(()),
+        Some(_) => Err(MembershipError::NotRemoved),
+    }
+}

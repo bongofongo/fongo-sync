@@ -1,0 +1,869 @@
+//! Creating, joining and leaving a library, on testkit's server.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use fongo_sync_app::{
+    BoxError, Config, CredentialStore, Hooks, Identity, IdentityFile, KeychainError, Library,
+    MembershipError, MemoryKeychain, Notice, Problem, Purpose, Registration, SyncError, SyncLock,
+    Told,
+};
+use fongo_sync_client::protocol::api::{ErrorBody, ErrorCode};
+use fongo_sync_client::sqlite::{Collected, Collection, Installed, Registry};
+use fongo_sync_client::{Credentials, Request, Response, Transport, TransportError};
+use fongo_sync_testkit::{Endpoint, TestServer};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{ConnectOptions, Connection};
+
+const SCHEMA: [&str; 2] = [
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, \
+     book_id INTEGER REFERENCES books(id) ON DELETE CASCADE)",
+];
+
+const SERVER: &str = "https://sync.example.org";
+
+fn registry() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id").field("title"),
+        Collection::minted("notes", "notes", "id")
+            .owner("book_id", "books")
+            .field("body"),
+    ])
+    .unwrap()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("membership-{name}-{}-{call}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+}
+
+/// A credential store in memory, which can be made to give back nothing, or to keep what it is
+/// told to remove.
+#[derive(Default)]
+struct Store {
+    kept: Mutex<Option<Identity>>,
+    next: Mutex<Option<Identity>>,
+    forgetful: AtomicBool,
+    keeps_on_remove: AtomicBool,
+    /// A database whose kernel tables the next remove marks as of a newer layout, as a newer
+    /// build opening the library in another program meanwhile would.
+    newer_on_remove: Mutex<Option<PathBuf>>,
+}
+
+impl Store {
+    fn kept(&self) -> Option<Identity> {
+        self.kept.lock().unwrap().clone()
+    }
+}
+
+impl CredentialStore for Store {
+    async fn load(&self) -> Result<Option<Identity>, BoxError> {
+        if self.forgetful.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        Ok(self.kept())
+    }
+
+    async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
+        *self.kept.lock().unwrap() = Some(identity.clone());
+        Ok(())
+    }
+
+    async fn remove(&self) -> Result<(), BoxError> {
+        let newer = self.newer_on_remove.lock().unwrap().take();
+        if let Some(database) = newer {
+            let mut conn = options(&database).connect().await?;
+            sqlx::query("UPDATE fongo_meta SET value = 1000 WHERE key = 'layout'")
+                .execute(&mut conn)
+                .await?;
+            conn.close().await?;
+        }
+        if !self.keeps_on_remove.load(Ordering::SeqCst) {
+            *self.kept.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+
+    async fn load_next(&self) -> Result<Option<Identity>, BoxError> {
+        Ok(self.next.lock().unwrap().clone())
+    }
+
+    async fn store_next(&self, identity: &Identity) -> Result<(), BoxError> {
+        *self.next.lock().unwrap() = Some(identity.clone());
+        Ok(())
+    }
+
+    async fn remove_next(&self) -> Result<(), BoxError> {
+        *self.next.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+/// The server, watched for a create or join asked while the store held nothing.
+struct Watched<'a> {
+    server: &'a TestServer,
+    store: &'a Store,
+    asked_unstored: AtomicBool,
+}
+
+impl<'a> Watched<'a> {
+    fn new(server: &'a TestServer, store: &'a Store) -> Watched<'a> {
+        Watched {
+            server,
+            store,
+            asked_unstored: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Transport for Watched<'_> {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if matches!(
+            Endpoint::of(&request),
+            Endpoint::Create | Endpoint::AddDevice
+        ) && self.store.kept().is_none()
+        {
+            self.asked_unstored.store(true, Ordering::SeqCst);
+        }
+        self.server.send(request).await
+    }
+}
+
+/// One device's library, holding `titles`, synced with nothing yet.
+struct Shelf<H: Hooks = ()> {
+    dir: PathBuf,
+    library: Library<H>,
+    store: Store,
+}
+
+impl<H: Hooks> Shelf<H> {
+    async fn conn(&self) -> SqliteConnection {
+        options(&self.dir.join("library.db"))
+            .connect()
+            .await
+            .unwrap()
+    }
+
+    async fn installed(&self) -> Installed {
+        let mut conn = self.conn().await;
+        self.library
+            .replica()
+            .installed_state(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    async fn count_tables(&self, like: &str) -> i64 {
+        let mut conn = self.conn().await;
+        sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name LIKE ?",
+        )
+        .bind(like)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+    }
+
+    async fn titles(&self) -> Vec<String> {
+        let mut conn = self.conn().await;
+        sqlx::query_scalar("SELECT title FROM books ORDER BY title")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    async fn create(&self, server: &TestServer) -> Result<Identity, MembershipError> {
+        self.library
+            .create(server, SERVER, &self.store, None, || server.time())
+            .await
+    }
+
+    async fn join(&self, server: &TestServer, code: &str) -> Result<Identity, MembershipError> {
+        self.library
+            .join(server, SERVER, &self.store, code, || server.time())
+            .await
+    }
+
+    async fn sync(&self, server: &TestServer) -> Result<(), SyncError> {
+        let credentials = self.store.kept().expect("an identity").credentials;
+        self.library
+            .sync(server, &credentials, || server.time(), &mut ())
+            .await
+            .map(drop)
+    }
+}
+
+async fn shelf_with<H: Hooks>(name: &str, titles: &[&str], hooks: H) -> Shelf<H> {
+    let dir = scratch(name);
+    let database = dir.join("library.db");
+    let mut conn = options(&database).connect().await.unwrap();
+    for sql in SCHEMA {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    for title in titles {
+        sqlx::query("INSERT INTO books (title) VALUES (?)")
+            .bind(title)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    conn.close().await.unwrap();
+    let mut config = Config::new(options(&database), registry());
+    config.state_dir = Some(dir.clone());
+    let library = Library::open(config, hooks, &()).await.unwrap().library;
+    Shelf {
+        dir,
+        library,
+        store: Store::default(),
+    }
+}
+
+async fn shelf(name: &str, titles: &[&str]) -> Shelf {
+    shelf_with(name, titles, ()).await
+}
+
+fn library_of(identity: &Identity) -> fongo_sync_client::protocol::LibraryId {
+    identity.credentials.library_id()
+}
+
+/// The credentials are stored before the server is asked, and a create whose answer was lost is
+/// repeated with them, registering nothing twice; then the library syncs.
+#[tokio::test]
+async fn a_create_stores_the_credentials_first_and_a_lost_answer_is_repeated() {
+    let server = TestServer::new();
+    let shelf = shelf("create-lost", &["Middlemarch"]).await;
+    let watched = Watched::new(&server, &shelf.store);
+    server.reset_after(Endpoint::Create, 1);
+    let lost = shelf
+        .library
+        .create(&watched, SERVER, &shelf.store, None, || server.time())
+        .await;
+    assert!(matches!(lost, Err(MembershipError::Client(_))), "{lost:?}");
+    let stored = shelf.store.kept().unwrap();
+    assert_eq!(
+        (stored.purpose, stored.registration),
+        (Purpose::Create, Registration::Pending)
+    );
+    assert_eq!(server.libraries(), [library_of(&stored)]);
+    assert_eq!(shelf.installed().await, Installed::Absent);
+
+    let created = shelf
+        .library
+        .create(&watched, SERVER, &shelf.store, None, || server.time())
+        .await
+        .unwrap();
+    assert!(!watched.asked_unstored.load(Ordering::SeqCst));
+    assert_eq!(library_of(&created), library_of(&stored));
+    assert_eq!(created.registration, Registration::Member);
+    assert_eq!(
+        shelf.store.kept().unwrap().registration,
+        Registration::Member
+    );
+    assert_eq!(server.libraries().len(), 1);
+    assert_eq!(server.devices(), 1);
+    assert_eq!(
+        library_of(&shelf.store.kept().unwrap()),
+        library_of(&stored)
+    );
+    assert_ne!(shelf.installed().await, Installed::Absent);
+    shelf.sync(&server).await.unwrap();
+    assert!(server.log_len() > 0, "Middlemarch was sent");
+}
+
+/// A join keeps the rows here and sends them, brings in the library's, and is repeated with the
+/// same credentials when its answer was lost.
+#[tokio::test]
+async fn a_join_adopts_the_rows_here_and_a_lost_answer_is_repeated() {
+    let server = TestServer::new();
+    let first = shelf("join-first", &["Middlemarch"]).await;
+    let code = first
+        .create(&server)
+        .await
+        .unwrap()
+        .credentials
+        .recovery_code();
+    first.sync(&server).await.unwrap();
+
+    let second = shelf("join-second", &["Romola"]).await;
+    let watched = Watched::new(&server, &second.store);
+    server.reset_after(Endpoint::AddDevice, 1);
+    let lost = second
+        .library
+        .join(&watched, SERVER, &second.store, &code, || server.time())
+        .await;
+    assert!(matches!(lost, Err(MembershipError::Client(_))), "{lost:?}");
+    let stored = second.store.kept().unwrap();
+    assert_eq!(stored.purpose, Purpose::Join);
+    let joined = second
+        .library
+        .join(&watched, SERVER, &second.store, &code, || server.time())
+        .await
+        .unwrap();
+    assert!(!watched.asked_unstored.load(Ordering::SeqCst));
+    assert_eq!(
+        joined.credentials.device().verifying_key(),
+        stored.credentials.device().verifying_key()
+    );
+    assert_eq!(server.devices(), 2);
+
+    second.sync(&server).await.unwrap();
+    first.sync(&server).await.unwrap();
+    assert_eq!(first.titles().await, ["Middlemarch", "Romola"]);
+    assert_eq!(second.titles().await, ["Middlemarch", "Romola"]);
+}
+
+/// A library that syncs is neither created nor joined again, and nothing is asked.
+#[tokio::test]
+async fn a_library_that_syncs_is_not_created_or_joined_again() {
+    let server = TestServer::new();
+    let shelf = shelf("again", &["Middlemarch"]).await;
+    let code = shelf
+        .create(&server)
+        .await
+        .unwrap()
+        .credentials
+        .recovery_code();
+    let requests = server.requests();
+    assert!(matches!(
+        shelf.create(&server).await,
+        Err(MembershipError::AlreadySyncs)
+    ));
+    assert!(matches!(
+        shelf.join(&server, &code).await,
+        Err(MembershipError::AlreadySyncs)
+    ));
+    assert_eq!(server.requests(), requests);
+}
+
+/// A store that does not give back what it was given stops a create before the server is asked.
+#[tokio::test]
+async fn a_store_that_loses_the_credentials_stops_before_the_server_is_asked() {
+    let server = TestServer::new();
+    let shelf = shelf("forgetful", &["Middlemarch"]).await;
+    shelf.store.forgetful.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        shelf.create(&server).await,
+        Err(MembershipError::NotStored)
+    ));
+    assert_eq!(server.requests(), 0);
+    assert_eq!(shelf.installed().await, Installed::Absent);
+}
+
+/// What was stored for a create on another server, or for a join, or for a join of another
+/// library, is not repeated: fresh credentials are made.
+#[tokio::test]
+async fn only_an_unfinished_attempt_of_the_same_kind_is_repeated() {
+    let server = TestServer::new();
+    let first = shelf("unfinished", &["Middlemarch"]).await;
+    let elsewhere = Identity::new(
+        Credentials::for_new_library().unwrap(),
+        "https://elsewhere.example.org",
+        Purpose::Create,
+    );
+    first.store.store(&elsewhere).await.unwrap();
+    let created = first.create(&server).await.unwrap();
+    assert_ne!(library_of(&created), library_of(&elsewhere));
+
+    let other = shelf("unfinished-other", &["Romola"]).await;
+    let code = created.credentials.recovery_code();
+    let a_join = Identity::new(
+        Credentials::for_new_library().unwrap(),
+        SERVER,
+        Purpose::Join,
+    );
+    other.store.store(&a_join).await.unwrap();
+    let joined = other.join(&server, &code).await.unwrap();
+    assert_eq!(library_of(&joined), library_of(&created));
+
+    let third = shelf("unfinished-third", &["Silas Marner"]).await;
+    third.store.store(&a_join).await.unwrap();
+    assert_ne!(
+        library_of(&third.create(&server).await.unwrap()),
+        library_of(&a_join),
+        "a join is not repeated by a create"
+    );
+}
+
+/// Fails the first install step once.
+#[derive(Default)]
+struct FailsOnce {
+    failed: AtomicBool,
+}
+
+impl Hooks for FailsOnce {
+    async fn after(&self, _: &mut SqliteConnection, _: &Collected) -> Result<(), BoxError> {
+        if self.failed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err("the application's hook failed".into())
+    }
+}
+
+/// An install whose first step fails leaves sync off with the identity stored as an attempt, and
+/// calling again repeats it and installs, registering nothing twice.
+#[tokio::test]
+async fn a_first_install_step_that_fails_is_taken_again_by_calling_again() {
+    let server = TestServer::new();
+    let shelf = shelf_with("install-fails", &["Middlemarch"], FailsOnce::default()).await;
+    let failed = shelf.create(&server).await;
+    assert!(
+        matches!(failed, Err(MembershipError::Install(Problem::Hook(_)))),
+        "{failed:?}"
+    );
+    let stored = shelf.store.kept().unwrap();
+    assert_eq!(stored.registration, Registration::Pending);
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    let created = shelf.create(&server).await.unwrap();
+    assert_eq!(library_of(&created), library_of(&stored));
+    assert_eq!(
+        shelf.store.kept().unwrap().registration,
+        Registration::Member
+    );
+    assert_eq!((server.libraries().len(), server.devices()), (1, 1));
+    assert_ne!(shelf.installed().await, Installed::Absent);
+}
+
+/// A server that creates libraries only with an entitlement says so, and refuses a token it
+/// cannot confirm; the same credentials go with each try.
+#[tokio::test]
+async fn a_create_on_a_server_that_needs_an_entitlement() {
+    let server = TestServer::new();
+    server.require_entitlement("renewed-2026");
+    let shelf = shelf("entitlement", &["Middlemarch"]).await;
+    let create = |token: Option<&'static str>| {
+        shelf
+            .library
+            .create(&server, SERVER, &shelf.store, token, || server.time())
+    };
+    assert!(matches!(
+        create(None).await,
+        Err(MembershipError::EntitlementNeeded)
+    ));
+    let first = library_of(&shelf.store.kept().unwrap());
+    assert!(matches!(
+        create(Some("forged")).await,
+        Err(MembershipError::EntitlementRefused(_))
+    ));
+    let created = create(Some("renewed-2026")).await.unwrap();
+    assert_eq!(library_of(&created), first);
+    assert_eq!(server.libraries(), [first]);
+}
+
+/// Leaving removes the identity, then the kernel's tables, and keeps every row; leaving a
+/// library that does not sync removes any identity left.
+#[tokio::test]
+async fn leaving_removes_the_identity_then_the_kernel_and_keeps_every_row() {
+    let server = TestServer::new();
+    let shelf = shelf("leave", &["Middlemarch", "Romola"]).await;
+    shelf.create(&server).await.unwrap();
+    shelf.sync(&server).await.unwrap();
+    let credentials = shelf.store.kept().unwrap().credentials;
+    shelf.library.leave(&shelf.store).await.unwrap();
+    assert!(shelf.store.kept().is_none());
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert_eq!(shelf.titles().await, ["Middlemarch", "Romola"]);
+    let off = shelf
+        .library
+        .sync(&server, &credentials, || server.time(), &mut ())
+        .await;
+    assert!(matches!(off, Err(SyncError::Off)), "{off:?}");
+
+    let left = Identity::new(credentials, SERVER, Purpose::Join);
+    shelf.store.store(&left).await.unwrap();
+    shelf.library.leave(&shelf.store).await.unwrap();
+    assert!(shelf.store.kept().is_none());
+}
+
+/// A create, join or leave while another program holds the sync lock is refused at once,
+/// changing nothing.
+#[tokio::test]
+async fn a_create_or_leave_while_another_program_syncs_is_busy() {
+    let server = TestServer::new();
+    let shelf = shelf("busy", &["Middlemarch"]).await;
+    let lock = SyncLock::take(&shelf.dir).unwrap();
+    assert!(matches!(
+        shelf.create(&server).await,
+        Err(MembershipError::Busy)
+    ));
+    assert!(shelf.store.kept().is_none());
+    assert_eq!(server.requests(), 0);
+    drop(lock);
+    shelf.create(&server).await.unwrap();
+
+    let lock = SyncLock::take(&shelf.dir).unwrap();
+    assert!(matches!(
+        shelf.library.leave(&shelf.store).await,
+        Err(MembershipError::Busy)
+    ));
+    assert!(shelf.store.kept().is_some());
+    drop(lock);
+    shelf.library.leave(&shelf.store).await.unwrap();
+}
+
+/// The install keeps to the limit on envelopes the server states, and records it.
+#[tokio::test]
+async fn the_install_records_the_servers_limit_on_envelopes() {
+    for titles in [&["Middlemarch"][..], &[]] {
+        let server = TestServer::new();
+        server.max_batch_bytes(64 * 1024);
+        let shelf = shelf("max-envelope", titles).await;
+        shelf.create(&server).await.unwrap();
+        let mut conn = shelf.conn().await;
+        let recorded = shelf
+            .library
+            .replica()
+            .recorded_max_envelope(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(recorded, Some(64 * 1024), "{titles:?}");
+    }
+}
+
+/// Kernel tables of a newer layout are refused by a leave before anything is removed, the
+/// identity among it.
+#[tokio::test]
+async fn a_leave_refuses_tables_of_a_newer_layout_changing_nothing() {
+    let server = TestServer::new();
+    let shelf = shelf("leave-newer", &["Middlemarch"]).await;
+    shelf.create(&server).await.unwrap();
+    let mut conn = shelf.conn().await;
+    sqlx::query("UPDATE fongo_meta SET value = 1000 WHERE key = 'layout'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let refused = shelf.library.leave(&shelf.store).await;
+    assert!(
+        matches!(refused, Err(MembershipError::NewerKernel { found: 1000 })),
+        "{refused:?}"
+    );
+    assert!(shelf.store.kept().is_some());
+    assert_eq!(shelf.installed().await, Installed::Newer(1000));
+}
+
+fn refusal(code: ErrorCode) -> Response {
+    Response {
+        status: code.status(),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(&ErrorBody::new(code)).unwrap(),
+    }
+}
+
+/// A server that answers a create by saying the device was removed, as one may that lost the
+/// create's answer and removed the device meanwhile.
+struct Removed<'a>(&'a TestServer);
+
+impl Transport for Removed<'_> {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if Endpoint::of(&request) != Endpoint::Create {
+            return self.0.send(request).await;
+        }
+        Ok(refusal(ErrorCode::DeviceRemoved))
+    }
+}
+
+/// A device the server says was removed before its registration was answered forgets its
+/// credentials, so that calling again registers a new device rather than restore the removed one.
+#[tokio::test]
+async fn a_device_removed_before_its_registration_was_answered_forgets_its_credentials() {
+    let server = TestServer::new();
+    let shelf = shelf("removed", &["Middlemarch"]).await;
+    let removed = shelf
+        .library
+        .create(&Removed(&server), SERVER, &shelf.store, None, || {
+            server.time()
+        })
+        .await;
+    assert!(
+        matches!(removed, Err(MembershipError::RemovedBeforeRegistering)),
+        "{removed:?}"
+    );
+    assert!(shelf.store.kept().is_none());
+    assert_eq!(shelf.installed().await, Installed::Absent);
+}
+
+/// A server that refuses with `code` every request naming the library `library`, its create
+/// among them, as a server does once it has deleted a library.
+struct Gone<'a> {
+    server: &'a TestServer,
+    library: fongo_sync_client::protocol::LibraryId,
+    code: ErrorCode,
+}
+
+impl Transport for Gone<'_> {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let named = if Endpoint::of(&request) == Endpoint::Create {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            body["library"] == serde_json::to_value(self.library).unwrap()
+        } else {
+            let hex = self.library.to_hex();
+            request.target.to_ascii_lowercase().contains(&hex)
+        };
+        if named {
+            return Ok(refusal(self.code));
+        }
+        self.server.send(request).await
+    }
+}
+
+/// A create whose answer was lost, of a library the server has deleted since, is refused for
+/// good and its attempt forgotten, so that calling again creates another library; a join of a
+/// library the server does not hold, or has deleted, is refused so too.
+#[tokio::test]
+async fn a_registration_refused_for_good_forgets_its_attempt() {
+    let server = TestServer::new();
+    let first = shelf("refused", &["Middlemarch"]).await;
+    server.reset_after(Endpoint::Create, 1);
+    let lost = first.create(&server).await;
+    assert!(matches!(lost, Err(MembershipError::Client(_))), "{lost:?}");
+    let attempt = first.store.kept().unwrap();
+    let gone = Gone {
+        server: &server,
+        library: library_of(&attempt),
+        code: ErrorCode::LibraryDeleted,
+    };
+    let create = || {
+        first
+            .library
+            .create(&gone, SERVER, &first.store, None, || server.time())
+    };
+    let refused = create().await;
+    assert!(
+        matches!(refused, Err(MembershipError::Refused(_))),
+        "{refused:?}"
+    );
+    assert!(first.store.kept().is_none());
+    let created = create().await.unwrap();
+    assert_ne!(library_of(&created), library_of(&attempt));
+    assert_ne!(first.installed().await, Installed::Absent);
+
+    let other = shelf("refused-join", &["Romola"]).await;
+    let nowhere = Credentials::for_new_library().unwrap().recovery_code();
+    let refused = other.join(&server, &nowhere).await;
+    assert!(
+        matches!(refused, Err(MembershipError::Refused(_))),
+        "{refused:?}"
+    );
+    assert!(other.store.kept().is_none());
+    assert_eq!(other.installed().await, Installed::Absent);
+
+    let gone = Gone {
+        server: &server,
+        library: library_of(&created),
+        code: ErrorCode::LibraryDeleted,
+    };
+    let code = created.credentials.recovery_code();
+    let refused = other
+        .library
+        .join(&gone, SERVER, &other.store, &code, || server.time())
+        .await;
+    assert!(
+        matches!(refused, Err(MembershipError::Refused(_))),
+        "{refused:?}"
+    );
+    assert!(other.store.kept().is_none());
+
+    let lapsed = Gone {
+        code: ErrorCode::LibraryLapsed,
+        ..gone
+    };
+    let refused = other
+        .library
+        .join(&lapsed, SERVER, &other.store, &code, || server.time())
+        .await;
+    assert!(
+        matches!(refused, Err(MembershipError::Client(_))),
+        "{refused:?}"
+    );
+    assert!(
+        other.store.kept().is_some(),
+        "a lapsed library may be renewed"
+    );
+}
+
+/// A leave whose store keeps the identity it was told to remove stops before the kernel's
+/// tables, and the library syncs as before.
+#[tokio::test]
+async fn a_leave_whose_store_keeps_the_identity_changes_nothing_more() {
+    let server = TestServer::new();
+    let shelf = shelf("keeps", &["Middlemarch"]).await;
+    shelf.create(&server).await.unwrap();
+    shelf.store.keeps_on_remove.store(true, Ordering::SeqCst);
+    let refused = shelf.library.leave(&shelf.store).await;
+    assert!(
+        matches!(refused, Err(MembershipError::NotRemoved)),
+        "{refused:?}"
+    );
+    assert_ne!(shelf.installed().await, Installed::Absent);
+    shelf.sync(&server).await.unwrap();
+}
+
+/// An identity registered in a library, stored while sync is off, is left over: a create or join
+/// refuses it, asking nothing, rather than register this device in that library again; once a
+/// leave removes it, a create makes another library.
+#[tokio::test]
+async fn a_registered_identity_left_while_sync_is_off_is_refused() {
+    let server = TestServer::new();
+    let first = shelf("left-over", &["Middlemarch"]).await;
+    let created = first.create(&server).await.unwrap();
+    let code = created.credentials.recovery_code();
+    first.library.leave(&first.store).await.unwrap();
+    first.store.store(&created).await.unwrap();
+    let requests = server.requests();
+    let refused = first.create(&server).await;
+    assert!(
+        matches!(refused, Err(MembershipError::LeftOver)),
+        "{refused:?}"
+    );
+    let refused = first.join(&server, &code).await;
+    assert!(
+        matches!(refused, Err(MembershipError::LeftOver)),
+        "{refused:?}"
+    );
+    assert_eq!(server.requests(), requests);
+    assert_eq!(first.installed().await, Installed::Absent);
+
+    first.library.leave(&first.store).await.unwrap();
+    let again = first.create(&server).await.unwrap();
+    assert_ne!(library_of(&again), library_of(&created));
+}
+
+/// A leave that finds the kernel's tables of a newer layout only as it removes them, as when a
+/// newer build opened the library meanwhile, stores the identity again.
+#[tokio::test]
+async fn a_leave_that_finds_a_newer_layout_late_stores_the_identity_again() {
+    let server = TestServer::new();
+    let shelf = shelf("leave-newer-late", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    *shelf.store.newer_on_remove.lock().unwrap() = Some(shelf.dir.join("library.db"));
+    let refused = shelf.library.leave(&shelf.store).await;
+    assert!(
+        matches!(refused, Err(MembershipError::NewerKernel { found: 1000 })),
+        "{refused:?}"
+    );
+    let kept = shelf.store.kept().unwrap();
+    assert_eq!(library_of(&kept), library_of(&created));
+    assert_eq!(kept.registration, Registration::Member);
+    assert_eq!(shelf.installed().await, Installed::Newer(1000));
+}
+
+/// A create refused as existing, which the client could not confirm as this device's earlier
+/// one, or as lapsed, keeps its attempt: the id may be this device's own library, as when the
+/// server's answer to the confirming read was lost, and a lapsed one is restored by a renewal.
+#[tokio::test]
+async fn a_create_refused_as_existing_or_lapsed_keeps_its_attempt() {
+    let server = TestServer::new();
+    for code in [ErrorCode::LibraryExists, ErrorCode::LibraryLapsed] {
+        let shelf = shelf("exists", &["Middlemarch"]).await;
+        server.reset_after(Endpoint::Create, 1);
+        let lost = shelf.create(&server).await;
+        assert!(matches!(lost, Err(MembershipError::Client(_))), "{lost:?}");
+        let attempt = shelf.store.kept().unwrap();
+        let unconfirmed = Gone {
+            server: &server,
+            library: library_of(&attempt),
+            code,
+        };
+        let refused = shelf
+            .library
+            .create(&unconfirmed, SERVER, &shelf.store, None, || server.time())
+            .await;
+        assert!(
+            matches!(refused, Err(MembershipError::Client(_))),
+            "{code:?}: {refused:?}"
+        );
+        assert_eq!(
+            library_of(&shelf.store.kept().unwrap()),
+            library_of(&attempt)
+        );
+        let created = shelf.create(&server).await.unwrap();
+        assert_eq!(library_of(&created), library_of(&attempt));
+    }
+}
+
+/// An identity file keeps what a create stores, its secrets in the keychain, and a leave takes
+/// both away; a leave also removes an identity whose keychain cannot be read now, which keeps
+/// its item.
+#[tokio::test]
+async fn an_identity_file_keeps_what_a_create_stores_and_a_leave_removes() {
+    let server = TestServer::new();
+    for keychain_fails in [false, true] {
+        let shelf = shelf("identity-file", &["Middlemarch"]).await;
+        let keychain = Arc::new(MemoryKeychain::new());
+        let store = IdentityFile::new(&shelf.dir).with_keychain(keychain.clone());
+        let created = shelf
+            .library
+            .create(&server, SERVER, &store, None, || server.time())
+            .await
+            .unwrap();
+        let kept = store.load().await.unwrap().unwrap();
+        assert_eq!(library_of(&kept), library_of(&created));
+        assert_eq!(kept.registration, Registration::Member);
+        assert_eq!(keychain.names().len(), 1);
+        shelf
+            .library
+            .sync(&server, &kept.credentials, || server.time(), &mut ())
+            .await
+            .unwrap();
+
+        if keychain_fails {
+            keychain.fail(Some(KeychainError::Unavailable));
+        }
+        shelf
+            .library
+            .tell("unwritten", "Middlemarch.md", "")
+            .await
+            .unwrap();
+        shelf.library.leave(&store).await.unwrap();
+        assert!(shelf.library.notices().await.unwrap().is_empty());
+        assert_eq!(shelf.library.found().await.unwrap(), None);
+        assert!(!store.path().exists());
+        assert_eq!(keychain.names().len(), usize::from(keychain_fails));
+        assert_eq!(shelf.installed().await, Installed::Absent);
+    }
+}
+
+/// A create whose keychain refuses the secrets keeps them in the identity file and tells it, until
+/// a leave forgets every notice.
+#[tokio::test]
+async fn a_create_that_keeps_the_secrets_in_the_file_tells_it() {
+    let server = TestServer::new();
+    let shelf = shelf("secrets-in-file", &["Middlemarch"]).await;
+    let keychain = Arc::new(MemoryKeychain::new());
+    keychain.fail(Some(KeychainError::Unavailable));
+    let store = IdentityFile::new(&shelf.dir).with_keychain(keychain);
+    shelf
+        .library
+        .create(&server, SERVER, &store, None, || server.time())
+        .await
+        .unwrap();
+    assert!(store.secrets_in_file().unwrap());
+    let notices = shelf.library.notices().await.unwrap();
+    assert!(
+        matches!(
+            &notices[..],
+            [Notice {
+                told: Told::SecretsInFile,
+                seen: false,
+                ..
+            }]
+        ),
+        "{notices:?}"
+    );
+    shelf.library.leave(&store).await.unwrap();
+    assert!(shelf.library.notices().await.unwrap().is_empty());
+    assert_eq!(shelf.count_tables("fongo_app_notices").await, 0);
+}

@@ -1,0 +1,2430 @@
+//! When a library syncs on its own, with real replicas syncing through the testkit's server and
+//! the scheduler's clock set by the test, so nothing sleeps.
+
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
+
+use fongo_sync_app::{
+    Due, Ended, FileState, IfDue, SCHEDULE_FILE, SCHEDULE_LOCK_FILE, SchedulePolicy, Scheduler,
+    Status, Stop, SyncFailure,
+};
+use fongo_sync_client::protocol::LibraryId;
+use fongo_sync_client::protocol::api::ErrorCode;
+use fongo_sync_client::sqlite::{Collection, Registry, Replica};
+use fongo_sync_client::{Credentials, Error, SyncReport, TransportError};
+use fongo_sync_testkit::{Device, TestServer, join, new_library};
+use sqlx::ConnectOptions;
+use sqlx::sqlite::SqliteConnectOptions;
+
+const SCHEMA: &[&str] = &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)"];
+
+fn replica() -> Replica {
+    Replica::new(
+        Registry::new(vec![
+            Collection::minted("books", "books", "id").field("title"),
+        ])
+        .unwrap(),
+    )
+}
+
+fn state_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("schedule-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Far enough ahead of the real clock that no write this test makes for real looks newer than a
+/// time it sets.
+fn base() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(now.as_millis()).unwrap() + 3_600_000
+}
+
+fn ms(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap()
+}
+
+/// A library's device, its scheduler, and the scheduler's clock.
+struct Synced {
+    device: Device,
+    scheduler: Scheduler,
+    clock: Arc<AtomicI64>,
+    dir: PathBuf,
+}
+
+impl Synced {
+    fn set_clock(&self, at: i64) {
+        self.clock.store(at, Ordering::SeqCst);
+    }
+
+    /// A scheduler made again on the same state directory, as when the library opens again in
+    /// another process: the one before is dropped first, so that the new one reads the file.
+    fn reopen(&mut self, version: &str) {
+        let library = self.library();
+        self.scheduler = scheduler(&self.dir.join("elsewhere"), &self.clock, library, version);
+        self.scheduler = scheduler(&self.dir, &self.clock, library, version);
+    }
+
+    fn library(&self) -> LibraryId {
+        self.device.credentials.library_id()
+    }
+
+    async fn if_due(&mut self, server: &TestServer) -> Result<IfDue<SyncReport>, Error> {
+        let Device {
+            conn,
+            replica,
+            credentials,
+        } = &mut self.device;
+        let (replica, credentials) = (&*replica, &*credentials);
+        self.scheduler
+            .sync_if_due(conn, replica, async |conn| {
+                fongo_sync_client::sync(conn, replica, server, credentials, || server.time()).await
+            })
+            .await
+    }
+
+    async fn ran(&mut self, server: &TestServer) -> bool {
+        matches!(self.if_due(server).await.unwrap(), IfDue::Ran(_))
+    }
+
+    async fn not_due(&mut self, server: &TestServer) -> (Option<i64>, Due) {
+        match self.if_due(server).await.unwrap() {
+            IfDue::NotDue { next_at, why } => (next_at, why),
+            other => panic!("expected not due, got {other:?}"),
+        }
+    }
+
+    /// A sync that cannot reach the server, run if due.
+    async fn unreachable(&mut self) -> Result<IfDue<SyncReport>, Error> {
+        self.failing(|| Error::Transport(TransportError::new("unreachable")))
+            .await
+    }
+
+    async fn failing(&mut self, error: impl Fn() -> Error) -> Result<IfDue<SyncReport>, Error> {
+        let Device { conn, replica, .. } = &mut self.device;
+        self.scheduler
+            .sync_if_due(conn, replica, async |_| Err(error()))
+            .await
+    }
+
+    /// A sync the application asks for, whatever the schedule.
+    async fn asked(&mut self, server: &TestServer) -> Result<SyncReport, Error> {
+        let Device {
+            conn,
+            replica,
+            credentials,
+        } = &mut self.device;
+        let run = self.scheduler.begin(conn, replica).await.unwrap();
+        let result =
+            fongo_sync_client::sync(conn, replica, server, credentials, || server.time()).await;
+        run.end(&result).await;
+        result
+    }
+
+    /// A local write the kernel dates at `at`, in milliseconds since the Unix epoch.
+    async fn write_at(&mut self, statement: &str, at: i64) {
+        let d = &mut self.device;
+        let mark = d.replica.mark(&mut d.conn).await.unwrap();
+        d.execute(statement).await.unwrap();
+        d.replica.date_writes(&mut d.conn, &mark, at).await.unwrap();
+    }
+
+    fn status(&self) -> Status {
+        self.scheduler.health().borrow().status
+    }
+}
+
+fn scheduler(dir: &Path, clock: &Arc<AtomicI64>, library: LibraryId, version: &str) -> Scheduler {
+    let clock = clock.clone();
+    Scheduler::new(dir, library, version).with_clock(move || clock.load(Ordering::SeqCst))
+}
+
+/// A device of a new library holding Middlemarch, whose scheduler's clock reads `at`.
+async fn device(server: &TestServer, name: &str, at: i64) -> Synced {
+    let credentials = new_library(server).await.unwrap();
+    with(name, at, credentials).await
+}
+
+/// A device of the library of `credentials` holding Middlemarch, whose scheduler's clock reads
+/// `at`.
+async fn with(name: &str, at: i64, credentials: Credentials) -> Synced {
+    let mut device = Device::in_memory(SCHEMA, replica(), credentials)
+        .await
+        .unwrap();
+    device
+        .execute("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await
+        .unwrap();
+    let dir = state_dir(name);
+    let clock = Arc::new(AtomicI64::new(at));
+    Synced {
+        scheduler: scheduler(&dir, &clock, credentials_library(&device), "1.0"),
+        device,
+        clock,
+        dir,
+    }
+}
+
+fn credentials_library(device: &Device) -> LibraryId {
+    device.credentials.library_id()
+}
+
+/// A device that has synced once, automatically, at `at`.
+async fn opened_and_synced(server: &TestServer, name: &str, at: i64) -> Synced {
+    let mut d = device(server, name, at).await;
+    assert!(d.ran(server).await, "a sync is due at open");
+    d
+}
+
+#[tokio::test]
+async fn a_sync_is_due_at_open_and_not_again_while_nothing_waits() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = device(&server, "open", t).await;
+    let IfDue::Ran(report) = d.if_due(&server).await.unwrap() else {
+        panic!("a sync is due at open");
+    };
+    assert!(report.sent > 0);
+    let (next, why) = d.not_due(&server).await;
+    assert_eq!(why, Due::Idle, "the sync itself left nothing to deliver");
+    assert_eq!(next, Some(t + ms(SchedulePolicy::default().interval)));
+    let schedule = d
+        .scheduler
+        .schedule(&mut d.device.conn, &d.device.replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(schedule.next_at, next);
+    assert!(schedule.automatic && !schedule.running);
+
+    d.reopen("1.0");
+    assert!(d.ran(&server).await, "due again at the next open");
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
+#[tokio::test]
+async fn local_changes_are_due_once_they_settle() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "settle", t).await;
+    let settle = ms(SchedulePolicy::default().settle);
+
+    let edit = t + 1_000;
+    d.write_at("INSERT INTO books (title) VALUES ('Romola')", edit)
+        .await;
+    d.set_clock(edit + settle - 1_000);
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(edit + settle), Due::LocalChanges)
+    );
+    d.set_clock(edit + settle);
+    let IfDue::Ran(report) = d.if_due(&server).await.unwrap() else {
+        panic!("due once the edit settled");
+    };
+    assert!(report.sent > 0);
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
+/// Changes a sync that succeeded left in the outbox, as one leaves them while the log is still
+/// being hashed, make no sync due: they go with the next, on the schedule.
+#[tokio::test]
+async fn changes_a_sync_that_succeeded_left_in_the_outbox_make_none_due() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "left", t).await;
+    let settle = ms(SchedulePolicy::default().settle);
+    d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1_000)
+        .await;
+    d.set_clock(t + 1_000 + settle);
+    let Device { conn, replica, .. } = &mut d.device;
+    let replica = &*replica;
+    let collected = d
+        .scheduler
+        .sync_if_due(conn, replica, async |conn| {
+            replica.collect(conn).await.map_err(Error::from)
+        })
+        .await
+        .unwrap();
+    assert!(matches!(collected, IfDue::Ran(_)), "{collected:?}");
+    let left = d.device.replica.undelivered(&mut d.device.conn).await;
+    assert!(left.unwrap().is_some());
+    assert_eq!(
+        d.not_due(&server).await,
+        (
+            Some(t + 1_000 + settle + ms(SchedulePolicy::default().interval)),
+            Due::Idle
+        )
+    );
+}
+
+/// A row written again and again is dated by its last write, and still waits no longer than the
+/// longest wait from the first the scheduler saw.
+#[tokio::test]
+async fn edits_that_go_on_are_sent_after_the_longest_wait() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "longest", t).await;
+    let policy = SchedulePolicy::default();
+    let first = t + 1_000;
+    let mut at = first;
+    d.write_at("UPDATE books SET title = 'Romola 0'", at).await;
+    d.set_clock(at);
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(at + ms(policy.settle)), Due::LocalChanges)
+    );
+    let mut edits = 0;
+    while at + ms(Duration::from_secs(20)) < first + ms(policy.max_wait) {
+        at += ms(Duration::from_secs(20));
+        edits += 1;
+        d.write_at(&format!("UPDATE books SET title = 'Romola {edits}'"), at)
+            .await;
+        d.set_clock(at);
+        assert_eq!(
+            d.not_due(&server).await,
+            (
+                Some((at + ms(policy.settle)).min(first + ms(policy.max_wait))),
+                Due::LocalChanges
+            ),
+            "after {edits} edits"
+        );
+    }
+    d.set_clock(first + ms(policy.max_wait));
+    assert!(d.ran(&server).await, "due at the longest wait");
+}
+
+#[tokio::test]
+async fn an_idle_library_syncs_on_the_interval() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "idle", t).await;
+    let interval = ms(SchedulePolicy::default().interval);
+    d.set_clock(t + interval - 1);
+    assert_eq!(d.not_due(&server).await, (Some(t + interval), Due::Idle));
+    d.set_clock(t + interval);
+    assert!(d.ran(&server).await);
+}
+
+#[tokio::test]
+async fn failures_back_off_doubling_to_a_cap_and_a_success_resets() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "backoff", t).await;
+    let mut now = t + ms(SchedulePolicy::default().interval);
+    let mut delays = Vec::new();
+    for failures in 1..=8 {
+        d.set_clock(now);
+        assert!(
+            d.unreachable().await.is_err(),
+            "due after {failures} failures"
+        );
+        let schedule = d
+            .scheduler
+            .schedule(&mut d.device.conn, &d.device.replica)
+            .await
+            .unwrap()
+            .unwrap();
+        let backoff = schedule.backoff.unwrap();
+        assert_eq!(backoff.failures, failures);
+        assert_eq!(schedule.why, Some(Due::Retry));
+        assert_eq!(schedule.next_at, Some(now + ms(backoff.delay)));
+        assert_eq!(d.status(), Status::Failing(backoff));
+        d.set_clock(now + ms(backoff.delay) - 1);
+        assert_eq!(d.not_due(&server).await.1, Due::Retry);
+        delays.push(backoff.delay.as_secs());
+        now += ms(backoff.delay);
+    }
+    assert_eq!(delays, [30, 60, 120, 240, 480, 960, 1800, 1800]);
+    d.set_clock(now);
+    assert!(d.ran(&server).await);
+    assert_eq!(d.status(), Status::Idle);
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
+#[tokio::test]
+async fn a_temporary_refusal_backs_off() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "rate", t).await;
+    d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1_000)
+        .await;
+    server.refuse_appends(Some(ErrorCode::RateLimited));
+    let settled = t + 1_000 + ms(SchedulePolicy::default().settle);
+    d.set_clock(settled);
+    assert!(d.if_due(&server).await.is_err());
+    let (next, why) = d.not_due(&server).await;
+    assert_eq!((next, why), (Some(settled + 30_000), Due::Retry));
+    server.refuse_appends(None);
+    d.set_clock(settled + 30_000);
+    assert!(d.ran(&server).await);
+}
+
+#[tokio::test]
+async fn a_refusal_of_standing_stops_automatic_sync_until_one_asked_for_succeeds() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "removed", t).await;
+    d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1_000)
+        .await;
+    server.refuse_appends(Some(ErrorCode::DeviceRemoved));
+    d.set_clock(t + 1_000 + ms(SchedulePolicy::default().settle));
+    assert!(d.if_due(&server).await.is_err());
+    let schedule = d
+        .scheduler
+        .schedule(&mut d.device.conn, &d.device.replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(schedule.stopped_by, Some(Stop::DeviceRemoved));
+    assert_eq!((schedule.next_at, schedule.why), (None, Some(Due::Stopped)));
+    assert_eq!(schedule.backoff, None);
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+    d.set_clock(t + 365 * 86_400_000);
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+
+    server.refuse_appends(None);
+    d.asked(&server).await.unwrap();
+    assert_eq!(d.status(), Status::Idle);
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
+/// A lapse can be put right from another device, so a sync checks again on the interval, and
+/// the first that succeeds ends the stop.
+#[tokio::test]
+async fn a_lapse_is_checked_again_on_the_interval_until_it_is_renewed() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "lapse", t).await;
+    server.offer_files(true);
+    server.require_entitlement("renewal");
+    server.lapse();
+    let interval = ms(SchedulePolicy::default().interval);
+    d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1_000)
+        .await;
+    let settled = t + 1_000 + ms(SchedulePolicy::default().settle);
+    d.set_clock(settled);
+    assert!(d.if_due(&server).await.is_err());
+    assert_eq!(d.status(), Status::Stopped(Stop::NotEntitled));
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(settled + interval), Due::Stopped)
+    );
+    d.set_clock(settled + interval);
+    assert!(
+        d.if_due(&server).await.is_err(),
+        "checked again, still lapsed"
+    );
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(settled + 2 * interval), Due::Stopped)
+    );
+
+    fongo_sync_client::present_entitlement(&server, &d.device.credentials, "renewal", || {
+        server.time()
+    })
+    .await
+    .unwrap();
+    d.set_clock(settled + 2 * interval);
+    let IfDue::Ran(report) = d.if_due(&server).await.unwrap() else {
+        panic!("checked again once renewed elsewhere");
+    };
+    assert!(report.sent > 0);
+    assert_eq!(d.status(), Status::Idle);
+}
+
+#[tokio::test]
+async fn never_two_at_once() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = device(&server, "two", t).await;
+    let other = scheduler(&d.dir, &d.clock, d.library(), "1.0");
+    let run = d
+        .scheduler
+        .begin(&mut d.device.conn, &d.device.replica)
+        .await
+        .unwrap();
+    assert!(
+        d.scheduler
+            .begin(&mut d.device.conn, &d.device.replica)
+            .await
+            .is_none()
+    );
+    let Device { conn, replica, .. } = &mut d.device;
+    assert_eq!(
+        d.scheduler
+            .sync_if_due(conn, replica, async |_| Ok::<_, Error>(()))
+            .await
+            .unwrap(),
+        IfDue::Running
+    );
+    let schedule = d.scheduler.schedule(conn, replica).await.unwrap().unwrap();
+    assert!(schedule.running);
+    assert_eq!(d.scheduler.health().borrow().status, Status::Syncing);
+    assert!(
+        other
+            .schedule(conn, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .running,
+        "another scheduler of the directory shares the runs"
+    );
+    assert!(other.begin(conn, replica).await.is_none());
+    run.end(&Ok::<_, Error>(())).await;
+    assert!(
+        !d.scheduler
+            .schedule(conn, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .running
+    );
+    assert_eq!(d.status(), Status::Idle);
+}
+
+#[tokio::test]
+async fn off_means_never_due_and_the_setting_outlives_a_reopen_but_not_forgetting() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "off", t).await;
+    d.scheduler.set_automatic(false).await.unwrap();
+    assert!(!d.scheduler.health().borrow().automatic);
+    d.set_clock(t + 86_400_000);
+    assert_eq!(d.if_due(&server).await.unwrap(), IfDue::Off);
+    let schedule = d
+        .scheduler
+        .schedule(&mut d.device.conn, &d.device.replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!schedule.automatic);
+    assert_eq!((schedule.next_at, schedule.why), (None, None));
+
+    d.reopen("1.0");
+    assert_eq!(d.if_due(&server).await.unwrap(), IfDue::Off);
+    d.asked(&server).await.unwrap();
+    assert_eq!(
+        d.if_due(&server).await.unwrap(),
+        IfDue::Off,
+        "asked for, still off"
+    );
+
+    d.scheduler.forget().await.unwrap();
+    assert!(d.scheduler.health().borrow().automatic);
+    assert!(d.ran(&server).await, "forgotten: due as at open");
+}
+
+/// A sync dropped part-way, as by a timeout around it, counts as failed: automatic syncs back
+/// off, so that a server that hangs is not asked again at every ask.
+#[tokio::test]
+async fn a_sync_dropped_part_way_counts_as_failed() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = device(&server, "dropped", t).await;
+    {
+        let Device { conn, replica, .. } = &mut d.device;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let starting = started.clone();
+        let never = d.scheduler.sync_if_due(conn, replica, async move |_| {
+            starting.notify_one();
+            std::future::pending::<()>().await;
+            Ok::<_, Error>(())
+        });
+        tokio::select! {
+            _ = never => panic!("the sync never ends"),
+            () = started.notified() => {}
+        }
+    }
+    let schedule = d
+        .scheduler
+        .schedule(&mut d.device.conn, &d.device.replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!schedule.running);
+    assert_eq!(schedule.why, Some(Due::Retry));
+    assert_eq!(schedule.backoff.map(|b| b.failures), Some(1));
+    assert!(matches!(d.status(), Status::Failing(_)));
+    assert!(d.dir.join(SCHEDULE_FILE).exists());
+    assert_eq!(d.not_due(&server).await, (Some(t + 30_000), Due::Retry));
+    d.set_clock(t + 30_000);
+    assert!(d.ran(&server).await);
+}
+
+#[tokio::test]
+async fn what_arrives_from_another_device_leaves_nothing_due() {
+    let server = TestServer::new();
+    let t = base();
+    let mut a = opened_and_synced(&server, "arrives-a", t).await;
+    let credentials = join(&server, &a.device.credentials).await.unwrap();
+    let mut b = with("arrives-b", t, credentials).await;
+    b.device.execute("DELETE FROM books").await.unwrap();
+    assert!(b.ran(&server).await);
+
+    a.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1_000)
+        .await;
+    a.set_clock(t + 1_000 + ms(SchedulePolicy::default().settle));
+    assert!(a.ran(&server).await);
+    let report = b.asked(&server).await.unwrap();
+    assert!(report.received > 0);
+    b.set_clock(t + 1_000 + ms(SchedulePolicy::default().settle));
+    assert_eq!(b.not_due(&server).await.1, Due::Idle);
+}
+
+#[test]
+fn the_defaults_are_as_decided() {
+    let policy = SchedulePolicy::default();
+    assert_eq!(policy.settle, Duration::from_secs(30));
+    assert_eq!(policy.max_wait, Duration::from_secs(5 * 60));
+    assert_eq!(policy.interval, Duration::from_secs(15 * 60));
+    assert_eq!(policy.first_backoff, Duration::from_secs(30));
+    assert_eq!(policy.max_backoff, Duration::from_secs(30 * 60));
+    assert_eq!(policy.backoff(0), Duration::from_secs(30));
+    assert_eq!(policy.backoff(u32::MAX), Duration::from_secs(30 * 60));
+}
+
+/// Times recorded after the clock reads now count as now: the next sync is not put off by the
+/// gap, and a write made after the clock went back is counted by number, not time.
+#[tokio::test]
+async fn a_clock_set_back_neither_delays_the_next_sync_nor_hides_edits() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "back", t).await;
+    let policy = SchedulePolicy::default();
+    let back = t - 86_400_000;
+    d.set_clock(back);
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(back + ms(policy.interval)), Due::Idle)
+    );
+    d.write_at("INSERT INTO books (title) VALUES ('Romola')", back + 1_000)
+        .await;
+    d.set_clock(back + 1_000);
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(back + 1_000 + ms(policy.settle)), Due::LocalChanges)
+    );
+}
+
+#[tokio::test]
+async fn a_stop_for_an_update_ends_with_the_update() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "update", t).await;
+    d.set_clock(t + ms(SchedulePolicy::default().interval));
+    assert!(
+        d.failing(|| Error::NewerProtocol {
+            server: 9,
+            client: 1
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(d.status(), Status::Stopped(Stop::NeedsUpdate));
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    d.reopen("1.0");
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    assert_eq!(d.status(), Status::Stopped(Stop::NeedsUpdate));
+    d.reopen("1.1");
+    assert_eq!(d.schedule().await.why, Some(Due::Open));
+    assert_eq!(d.status(), Status::Idle);
+    assert!(d.ran(&server).await, "updated: due as at open");
+}
+
+#[tokio::test]
+async fn a_back_off_with_no_end_is_due_now() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = device(&server, "no-end", t).await;
+    std::fs::write(d.dir.join(SCHEDULE_FILE), r#"{"layout":1,"failures":2}"#).unwrap();
+    d.reopen("1.0");
+    let schedule = d
+        .scheduler
+        .schedule(&mut d.device.conn, &d.device.replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (schedule.next_at, schedule.why),
+        (Some(t), Some(Due::Retry))
+    );
+    assert!(d.ran(&server).await);
+}
+
+#[tokio::test]
+async fn a_notification_makes_a_sync_due_at_once_but_not_through_a_back_off() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "notified", t).await;
+    d.set_clock(t + 1_000);
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+    d.scheduler.notified();
+    let schedule = d
+        .scheduler
+        .schedule(&mut d.device.conn, &d.device.replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (schedule.next_at, schedule.why),
+        (Some(t + 1_000), Some(Due::Notified))
+    );
+    assert!(d.ran(&server).await);
+    assert_eq!(d.not_due(&server).await.1, Due::Idle, "the sync ended it");
+
+    d.set_clock(t + ms(SchedulePolicy::default().interval) + 1_000);
+    assert!(d.unreachable().await.is_err());
+    d.scheduler.notified();
+    assert_eq!(d.not_due(&server).await.1, Due::Retry);
+}
+
+/// The server's log rolled back behind what this device read stops automatic syncs; the
+/// application, once it has resolved the fault, starts them again.
+#[tokio::test]
+async fn a_log_fault_stops_until_the_application_says_it_was_resolved() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "fault", t).await;
+    server.roll_back_to(0);
+    d.set_clock(t + ms(SchedulePolicy::default().interval));
+    assert!(d.if_due(&server).await.is_err());
+    let Status::Stopped(stop @ Stop::LogFault { .. }) = d.status() else {
+        panic!("stopped by the fault, not {:?}", d.status());
+    };
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    d.scheduler.resume(|s| s == Stop::DeviceRemoved).await;
+    assert_eq!(d.status(), Status::Stopped(stop), "not what was put right");
+    d.scheduler
+        .resume(|s| matches!(s, Stop::LogFault { .. }))
+        .await;
+    assert_eq!(d.status(), Status::Idle);
+    let schedule = d
+        .scheduler
+        .schedule(&mut d.device.conn, &d.device.replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(schedule.why, Some(Due::Open));
+}
+
+#[tokio::test]
+async fn a_database_without_the_kernel_is_off() {
+    let mut conn = SqliteConnectOptions::from_str("sqlite::memory:")
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(SCHEMA[0]).execute(&mut conn).await.unwrap();
+    let dir = state_dir("off-kernel");
+    let scheduler = Scheduler::new(&dir, LibraryId([7; 16]), "1.0");
+    assert_eq!(scheduler.health().borrow().status, Status::Unknown);
+    let replica = replica();
+    assert_eq!(scheduler.schedule(&mut conn, &replica).await.unwrap(), None);
+    assert_eq!(
+        scheduler
+            .sync_if_due(&mut conn, &replica, async |_| Ok::<_, Error>(()))
+            .await
+            .unwrap(),
+        IfDue::Off
+    );
+    assert_eq!(scheduler.health().borrow().status, Status::Off);
+}
+
+/// What the scheduler keeps is the file's first layout: one an application ships, and so one
+/// later builds read.
+#[tokio::test]
+async fn the_kept_schedule_is_layout_one() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "layout", t).await;
+    d.scheduler.set_automatic(false).await.unwrap();
+    d.scheduler.stop(Stop::NeedsUpdate).await;
+    let kept: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(d.dir.join(SCHEDULE_FILE)).unwrap()).unwrap();
+    let mark = d.device.replica.mark(&mut d.device.conn).await.unwrap();
+    let node: String = mark.node.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        kept,
+        serde_json::json!({
+            "layout": 1,
+            "library": d.library().to_hex(),
+            "generation": 3,
+            "only_when_asked": true,
+            "started": { "node": node, "written": mark.written },
+            "ended_at": t,
+            "failures": 0,
+            "stopped": { "stop": "needs_update", "version": "1.0" },
+            "stopped_at": t,
+        })
+    );
+}
+
+/// Health follows what the scheduler sees: syncing while a sync it began runs, and what the last
+/// one found after.
+#[tokio::test]
+async fn health_says_syncing_while_a_sync_runs() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = device(&server, "health", t).await;
+    let mut health = d.scheduler.health();
+    assert_eq!(health.borrow_and_update().status, Status::Unknown);
+    let seen = health.clone();
+    let Device { conn, replica, .. } = &mut d.device;
+    d.scheduler
+        .sync_if_due(conn, replica, async |_| {
+            assert_eq!(seen.borrow().status, Status::Syncing);
+            Ok::<_, Error>(())
+        })
+        .await
+        .unwrap();
+    assert!(health.has_changed().unwrap());
+    let now = health.borrow_and_update().clone();
+    assert_eq!((now.status, now.ended_at), (Status::Idle, Some(t)));
+}
+
+/// A write the capture triggers date with the wall clock, not one a test dated.
+#[tokio::test]
+async fn a_write_dated_by_the_triggers_is_due_once_it_settles() {
+    let server = TestServer::new();
+    let wall = || {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    let mut d = opened_and_synced(&server, "wall", wall()).await;
+    let settle = ms(SchedulePolicy::default().settle);
+    let before = wall();
+    d.device
+        .execute("INSERT INTO books (title) VALUES ('Romola')")
+        .await
+        .unwrap();
+    let after = wall();
+    d.set_clock(after);
+    let (next, why) = d.not_due(&server).await;
+    assert_eq!(why, Due::LocalChanges);
+    let next = next.unwrap();
+    assert!(
+        before + settle <= next && next <= after + settle,
+        "{before} {next} {after}"
+    );
+    d.set_clock(next);
+    assert!(d.ran(&server).await);
+}
+
+/// What stopped automatic syncs, once put right, leaves no back-off of the failures before it.
+#[tokio::test]
+async fn a_stop_put_right_leaves_no_back_off_behind() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "put-right", t).await;
+    let interval = ms(SchedulePolicy::default().interval);
+    d.set_clock(t + interval);
+    assert!(d.unreachable().await.is_err());
+    d.set_clock(t + interval + 30_000);
+    assert!(d.unreachable().await.is_err());
+    d.scheduler.stop(Stop::LibraryLapsed).await;
+    assert_eq!(d.status(), Status::Stopped(Stop::LibraryLapsed));
+    d.scheduler.resume(|s| s == Stop::LibraryLapsed).await;
+    assert_eq!(d.status(), Status::Idle);
+    let schedule = d
+        .scheduler
+        .schedule(&mut d.device.conn, &d.device.replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(schedule.backoff, None);
+    assert_eq!(schedule.why, Some(Due::Open));
+}
+
+const DAY: i64 = 86_400_000;
+
+/// A failure the test chooses the meaning of.
+#[derive(Debug)]
+struct Chosen(Ended);
+
+impl SyncFailure for Chosen {
+    fn ended(&self) -> Ended {
+        self.0
+    }
+}
+
+impl From<fongo_sync_client::sqlite::Error> for Chosen {
+    fn from(error: fongo_sync_client::sqlite::Error) -> Chosen {
+        panic!("{error}")
+    }
+}
+
+impl Synced {
+    async fn schedule(&mut self) -> fongo_sync_app::Schedule {
+        self.scheduler
+            .schedule(&mut self.device.conn, &self.device.replica)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A sync, run if due, that ends as `ended` says.
+    async fn ending(&mut self, ended: Ended) -> Result<IfDue<()>, Chosen> {
+        let Device { conn, replica, .. } = &mut self.device;
+        self.scheduler
+            .sync_if_due(conn, replica, async |_| Err::<(), _>(Chosen(ended)))
+            .await
+    }
+
+    /// A sync, run if due, that succeeds without collecting or sending anything.
+    async fn idle_sync(&mut self) -> IfDue<()> {
+        let Device { conn, replica, .. } = &mut self.device;
+        self.scheduler
+            .sync_if_due(conn, replica, async |_| Ok::<_, Error>(()))
+            .await
+            .unwrap()
+    }
+
+    fn file(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.dir.join(SCHEDULE_FILE)).ok()
+    }
+}
+
+/// After a sync with the clock far ahead, and an edit made then, a clock put back right lets
+/// automatic syncs through on their usual times, every day after as on the first: what was
+/// recorded later than the clock counts from when the scheduler first saw it so.
+#[tokio::test]
+async fn a_clock_put_back_from_far_ahead_stalls_nothing() {
+    let policy = SchedulePolicy::default();
+    let (interval, settle) = (ms(policy.interval), ms(policy.settle));
+    let server = TestServer::new();
+    let t = base();
+    let ahead = t + 365 * DAY;
+
+    let mut idle = opened_and_synced(&server, "ahead-idle", ahead).await;
+    idle.set_clock(t);
+    assert_eq!(idle.not_due(&server).await, (Some(t + interval), Due::Idle));
+    idle.set_clock(t + interval);
+    assert!(
+        idle.ran(&server).await,
+        "due on the interval from when it was put back"
+    );
+
+    let mut edits = opened_and_synced(&server, "ahead-edits", ahead).await;
+    edits
+        .write_at("INSERT INTO books (title) VALUES ('Romola')", ahead + 1_000)
+        .await;
+    edits.set_clock(t);
+    assert_eq!(
+        edits.not_due(&server).await,
+        (Some(t + settle), Due::LocalChanges)
+    );
+    edits.set_clock(t + settle);
+    let IfDue::Ran(report) = edits.if_due(&server).await.unwrap() else {
+        panic!("the edit made ahead is due once it settles");
+    };
+    assert!(report.sent > 0);
+
+    let mut retry = opened_and_synced(&server, "ahead-retry", ahead).await;
+    retry.set_clock(ahead + interval);
+    assert!(retry.unreachable().await.is_err());
+    retry.set_clock(t);
+    assert_eq!(retry.not_due(&server).await, (Some(t + 30_000), Due::Retry));
+    retry.set_clock(t + 30_000);
+    assert!(retry.ran(&server).await);
+
+    let mut lapsed = opened_and_synced(&server, "ahead-lapsed", ahead).await;
+    lapsed.set_clock(ahead + interval);
+    assert!(
+        lapsed
+            .ending(Ended::Stopped(Stop::LibraryLapsed))
+            .await
+            .is_err()
+    );
+    lapsed.set_clock(t);
+    assert_eq!(
+        lapsed.not_due(&server).await,
+        (Some(t + interval), Due::Stopped)
+    );
+    lapsed.set_clock(t + interval);
+    assert!(lapsed.ran(&server).await, "checked again on the interval");
+
+    for d in [&mut idle, &mut edits, &mut retry, &mut lapsed] {
+        let mut ran_at = d.schedule().await.next_at.unwrap();
+        for day in [1, 2, 7, 30] {
+            let ask = t + day * DAY;
+            d.set_clock(ask);
+            assert!(ask >= ran_at && d.ran(&server).await, "day {day}");
+            ran_at = ask + interval;
+            assert_eq!(d.not_due(&server).await, (Some(ran_at), Due::Idle));
+        }
+    }
+}
+
+/// A stop that checks again does so on the interval from when it was recorded, though no sync
+/// had ended: in a fresh schedule, and in one started anew.
+#[tokio::test]
+async fn a_lapse_recorded_before_any_sync_ended_is_checked_again() {
+    let server = TestServer::new();
+    let t = base();
+    let interval = ms(SchedulePolicy::default().interval);
+    let mut d = device(&server, "lapse-fresh", t).await;
+    d.scheduler.stop(Stop::LibraryLapsed).await;
+    assert_eq!(d.not_due(&server).await, (Some(t + interval), Due::Stopped));
+    d.set_clock(t + interval);
+    assert!(d.ran(&server).await);
+
+    d.scheduler.anew(d.library()).await;
+    d.set_clock(t + 2 * interval);
+    d.scheduler.stop(Stop::LibraryLapsed).await;
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(t + 3 * interval), Due::Stopped)
+    );
+    d.set_clock(t + 3 * interval);
+    assert!(d.ran(&server).await);
+    assert!(Stop::LibraryLapsed.rechecks() && Stop::NotEntitled.rechecks());
+    assert!(!Stop::DeviceRemoved.rechecks());
+}
+
+/// Syncs a timeout drops count as failed, so a server that hangs is asked again only once the
+/// back-off has passed.
+#[tokio::test]
+async fn syncs_a_timeout_drops_back_off() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "timeouts", t).await;
+    let interval = ms(SchedulePolicy::default().interval);
+    let begun = std::sync::atomic::AtomicUsize::new(0);
+    for i in 0..6 {
+        d.set_clock(t + interval + i * 1_000);
+        let Device { conn, replica, .. } = &mut d.device;
+        let begun = &begun;
+        let hang = d.scheduler.sync_if_due(conn, replica, async |_| {
+            begun.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            Ok::<_, Error>(())
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(20), hang).await;
+    }
+    assert_eq!(begun.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        d.status(),
+        Status::Failing(fongo_sync_app::Backoff {
+            failures: 1,
+            delay: Duration::from_secs(30),
+        })
+    );
+}
+
+/// A directory made read-only until dropped, so that a failing test leaves none behind that
+/// cannot be cleaned away.
+struct ReadOnly(PathBuf);
+
+impl ReadOnly {
+    fn new(dir: &Path) -> ReadOnly {
+        set_read_only(dir, true).unwrap();
+        ReadOnly(dir.to_owned())
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        let _ = set_read_only(&self.0, false);
+    }
+}
+
+fn set_read_only(dir: &Path, read_only: bool) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(dir)?.permissions();
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(dir, permissions)
+}
+
+/// A state directory that cannot be written loses nothing the scheduler knows: failures back
+/// off and a stop stands, health says the file is behind, and once the directory can be written
+/// again the next ask writes it.
+#[tokio::test]
+async fn a_schedule_that_cannot_be_written_is_kept_in_memory() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "read-only", t).await;
+    let interval = ms(SchedulePolicy::default().interval);
+    let read_only = ReadOnly::new(&d.dir);
+    let mut ran = 0;
+    for i in 0..5 {
+        d.set_clock(t + interval + i * 1_000);
+        if d.unreachable().await.is_err() {
+            ran += 1;
+        }
+    }
+    assert_eq!(
+        ran, 1,
+        "the failure backs off though it could not be written"
+    );
+    assert_eq!(d.scheduler.health().borrow().file, FileState::NotWritten);
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    assert!(d.scheduler.set_automatic(false).await.is_err());
+    assert!(
+        !d.scheduler.health().borrow().automatic,
+        "the setting holds"
+    );
+
+    drop(read_only);
+    assert_eq!(d.if_due(&server).await.unwrap(), IfDue::Off);
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+    let kept: serde_json::Value = serde_json::from_slice(&d.file().unwrap()).unwrap();
+    assert_eq!(kept["stopped"]["stop"], "device_removed");
+    assert_eq!(kept["only_when_asked"], true);
+    assert_eq!(kept["failures"], 0);
+}
+
+/// Temporary files that writes left behind neither stop a later write that would take the same
+/// name, nor stay once they are old.
+#[tokio::test]
+async fn temporary_files_left_behind_stop_nothing() {
+    let server = TestServer::new();
+    let t = base();
+    let dir = state_dir("temporaries");
+    let left = |n: usize| dir.join(format!(".{SCHEDULE_FILE}.{}.{n}", std::process::id()));
+    for n in 0..256 {
+        std::fs::write(left(n), b"{").unwrap();
+    }
+    let old = dir.join(format!(".{SCHEDULE_FILE}.1.1"));
+    std::fs::write(&old, b"{").unwrap();
+    let file = std::fs::File::options().write(true).open(&old).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+        .unwrap();
+    drop(file);
+
+    let credentials = new_library(&server).await.unwrap();
+    let mut device = Device::in_memory(SCHEMA, replica(), credentials)
+        .await
+        .unwrap();
+    let clock = Arc::new(AtomicI64::new(t));
+    let scheduler = scheduler(&dir, &clock, device.credentials.library_id(), "1.0");
+    assert!(!old.exists(), "an old one is removed");
+    let Device {
+        conn,
+        replica,
+        credentials,
+    } = &mut device;
+    let ran = scheduler
+        .sync_if_due(conn, replica, async |conn| {
+            fongo_sync_client::sync(conn, replica, &server, credentials, || server.time()).await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(ran, IfDue::Ran(_)));
+    assert_eq!(scheduler.health().borrow().file, FileState::Written);
+}
+
+/// A schedule kept for another library is not this one's, but for the setting: put back over a
+/// new library's file, it stops nothing.
+#[tokio::test]
+async fn another_librarys_schedule_is_not_this_ones() {
+    let server = TestServer::new();
+    let t = base();
+    let mut a = opened_and_synced(&server, "other-library", t).await;
+    a.scheduler.set_automatic(false).await.unwrap();
+    a.scheduler.stop(Stop::LibraryDeleted).await;
+    let a_file = a.file().unwrap();
+
+    let b = new_library(&server).await.unwrap();
+    a.device.credentials = b.clone();
+    a.scheduler.anew(b.library_id()).await;
+    assert_eq!(a.status(), Status::Idle);
+    std::fs::write(a.dir.join(SCHEDULE_FILE), &a_file).unwrap();
+    a.reopen("1.0");
+    assert_eq!(a.status(), Status::Unknown);
+    let schedule = a.schedule().await;
+    assert_eq!(schedule.stopped_by, None);
+    assert!(!schedule.automatic, "the setting is the device's");
+
+    a.scheduler.stop(Stop::LibraryDeleted).await;
+    let c = scheduler(&a.dir, &a.clock, LibraryId([9; 16]), "1.0");
+    let schedule = a.schedule().await;
+    assert_eq!(
+        schedule.stopped_by, None,
+        "made for another library beside it"
+    );
+    drop(c);
+}
+
+/// A sync of the library the device left, ending after the schedule started anew or was
+/// forgotten, records nothing in it.
+#[tokio::test]
+async fn a_sync_of_the_library_left_ends_without_effect() {
+    let server = TestServer::new();
+    let t = base();
+    for forget in [false, true] {
+        let mut d = opened_and_synced(&server, &format!("left-{forget}"), t).await;
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        if forget {
+            d.scheduler.forget().await.unwrap();
+        } else {
+            d.scheduler.anew(LibraryId([9; 16])).await;
+        }
+        run.end(&Err::<(), _>(Chosen(Ended::Stopped(Stop::LibraryDeleted))))
+            .await;
+        let schedule = d.schedule().await;
+        assert_eq!(schedule.stopped_by, None, "forget {forget}");
+        assert_eq!(schedule.why, Some(Due::Open));
+        assert_eq!(d.status(), Status::Idle);
+    }
+}
+
+/// Starting anew forgets the schedule but keeps the setting.
+#[tokio::test]
+async fn starting_anew_forgets_the_schedule_but_not_the_setting() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "anew", t).await;
+    d.set_clock(t + ms(SchedulePolicy::default().interval));
+    assert!(d.unreachable().await.is_err());
+    d.scheduler.set_automatic(false).await.unwrap();
+    d.scheduler.anew(LibraryId([9; 16])).await;
+    let schedule = d.schedule().await;
+    assert!(!schedule.automatic);
+    d.scheduler.set_automatic(true).await.unwrap();
+    let schedule = d.schedule().await;
+    assert_eq!((schedule.why, schedule.backoff), (Some(Due::Open), None));
+    let kept: serde_json::Value = serde_json::from_slice(&d.file().unwrap()).unwrap();
+    assert_eq!(kept["library"], LibraryId([9; 16]).to_hex());
+}
+
+/// A file a newer build wrote is left as it is, and automatic sync is off while it stands.
+#[tokio::test]
+async fn a_newer_builds_schedule_is_left_as_it_is() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = device(&server, "newer", t).await;
+    let newer = br#"{"layout":2,"only_when_asked":false,"cadence":"weekly"}"#;
+    std::fs::write(d.dir.join(SCHEDULE_FILE), newer).unwrap();
+    d.reopen("1.0");
+    let health = d.scheduler.health().borrow().clone();
+    assert_eq!((health.automatic, health.file), (false, FileState::Newer));
+    assert_eq!(d.if_due(&server).await.unwrap(), IfDue::Off);
+    assert!(d.scheduler.set_automatic(true).await.is_err());
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    d.asked(&server).await.unwrap();
+    d.scheduler.forget().await.unwrap();
+    assert!(!d.scheduler.health().borrow().automatic);
+    assert_eq!(d.file().unwrap(), newer);
+}
+
+/// A file that cannot be read whole reads as automatic sync off, with what can be read kept, and
+/// health says so until a write replaces it.
+#[tokio::test]
+async fn an_unreadable_schedule_reads_as_automatic_off() {
+    let server = TestServer::new();
+    let t = base();
+    let cases: [(&str, &[u8], bool, FileState); 6] = [
+        (
+            "truncated",
+            br#"{"layout":1,"only_wh"#,
+            false,
+            FileState::Unreadable,
+        ),
+        (
+            "no-layout",
+            br#"{"only_when_asked":false}"#,
+            false,
+            FileState::Unreadable,
+        ),
+        (
+            "setting",
+            br#"{"layout":1,"only_when_asked":"no"}"#,
+            false,
+            FileState::Unreadable,
+        ),
+        (
+            "failures",
+            br#"{"layout":1,"only_when_asked":false,"failures":"x"}"#,
+            true,
+            FileState::Unreadable,
+        ),
+        (
+            "unknown-stop",
+            br#"{"layout":1,"only_when_asked":false,"stopped":{"stop":"gone"}}"#,
+            true,
+            FileState::Unreadable,
+        ),
+        (
+            "older-field",
+            br#"{"layout":1,"failures":0}"#,
+            true,
+            FileState::Written,
+        ),
+    ];
+    for (name, bytes, automatic, file) in cases {
+        let mut d = device(&server, &format!("unreadable-{name}"), t).await;
+        std::fs::write(d.dir.join(SCHEDULE_FILE), bytes).unwrap();
+        d.reopen("1.0");
+        let health = d.scheduler.health().borrow().clone();
+        assert_eq!((health.automatic, health.file), (automatic, file), "{name}");
+        let schedule = d.schedule().await;
+        assert_eq!(schedule.stopped_by, None, "{name}");
+        assert_eq!(schedule.backoff, None, "{name}");
+    }
+    let mut d = device(&server, "unreadable-replaced", t).await;
+    std::fs::write(d.dir.join(SCHEDULE_FILE), b"{").unwrap();
+    d.reopen("1.0");
+    d.scheduler.set_automatic(true).await.unwrap();
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+    assert!(d.ran(&server).await);
+}
+
+/// A notification is taken only by a sync that begins after it and ends as an attempt: not by
+/// one that was no attempt, nor by one already running when it came.
+#[tokio::test]
+async fn a_notification_waits_for_a_sync_that_takes_it() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "notice", t).await;
+    d.set_clock(t + 1_000);
+    d.scheduler.notified();
+    assert!(d.ending(Ended::NoAttempt).await.is_err());
+    assert_eq!(d.schedule().await.why, Some(Due::Notified));
+
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    d.scheduler.notified();
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(d.schedule().await.why, Some(Due::Notified));
+    assert!(d.ran(&server).await);
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
+/// Reading the schedule while a sync runs changes nothing an ask decides by: an edit after the
+/// sync waits to settle as any other.
+#[tokio::test]
+async fn reading_the_schedule_while_a_sync_runs_changes_nothing() {
+    let policy = SchedulePolicy::default();
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "read-while", t).await;
+    d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1_000)
+        .await;
+    d.set_clock(t + 1_000 + ms(policy.max_wait));
+    {
+        let Synced {
+            device, scheduler, ..
+        } = &mut d;
+        let Device {
+            conn,
+            replica,
+            credentials,
+        } = device;
+        let run = scheduler.begin(conn, replica).await.unwrap();
+        let schedule = scheduler.schedule(conn, replica).await.unwrap().unwrap();
+        assert!(schedule.running);
+        assert_eq!(
+            schedule.why,
+            Some(Due::Idle),
+            "what the sync sends is not shown as waiting"
+        );
+        let result =
+            fongo_sync_client::sync(conn, replica, &server, credentials, || server.time()).await;
+        run.end(&result).await;
+    }
+    let edit = t + 305_000;
+    d.write_at("INSERT INTO books (title) VALUES ('Daniel Deronda')", edit)
+        .await;
+    d.set_clock(edit + 1_000);
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(edit + ms(policy.settle)), Due::LocalChanges)
+    );
+}
+
+/// Two schedulers of one state directory in a process share one schedule: one's run is the
+/// other's, and neither writes over what the other recorded.
+#[tokio::test]
+async fn two_schedulers_of_one_directory_share_one_schedule() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "shared", t).await;
+    let other = scheduler(&d.dir, &d.clock, d.library(), "1.0");
+    d.set_clock(t + ms(SchedulePolicy::default().interval));
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    assert!(other.begin(conn, replica).await.is_none());
+    assert_eq!(
+        other
+            .sync_if_due(conn, replica, async |_| Ok::<_, Error>(()))
+            .await
+            .unwrap(),
+        IfDue::Running
+    );
+    run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+    let schedule = other.schedule(conn, replica).await.unwrap().unwrap();
+    assert_eq!(schedule.why, Some(Due::Retry));
+    assert!(matches!(other.health().borrow().status, Status::Failing(_)));
+}
+
+/// A stop recorded while a sync runs stands though the sync succeeds.
+#[tokio::test]
+async fn a_stop_recorded_during_a_sync_that_succeeds_stands() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "stop-during", t).await;
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+
+    d.scheduler.resume(|_| true).await;
+    d.scheduler.stop(Stop::NotAMember).await;
+    d.asked(&server).await.unwrap();
+    assert_eq!(
+        d.status(),
+        Status::Idle,
+        "one recorded before the sync began ends"
+    );
+    let kept: serde_json::Value = serde_json::from_slice(&d.file().unwrap()).unwrap();
+    assert!(kept["stopped"].is_null() && kept["stopped_at"].is_null());
+}
+
+/// Edits whose settling ends exactly at the interval are local changes; past it, the interval
+/// comes first.
+#[tokio::test]
+async fn local_changes_come_first_only_up_to_the_interval() {
+    let server = TestServer::new();
+    let t = base();
+    for (settle, why) in [(60_000, Due::LocalChanges), (60_001, Due::Idle)] {
+        let mut d = opened_and_synced(&server, &format!("order-{settle}"), t).await;
+        let policy = SchedulePolicy {
+            settle: Duration::from_millis(settle),
+            max_wait: Duration::from_secs(3600),
+            interval: Duration::from_secs(61),
+            ..SchedulePolicy::default()
+        };
+        d.scheduler = scheduler(&d.dir, &d.clock, d.library(), "1.0").with_policy(policy);
+        d.set_clock(t + 1_000);
+        d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1_000)
+            .await;
+        assert_eq!(d.not_due(&server).await, (Some(t + 61_000), why));
+    }
+}
+
+#[test]
+fn the_back_off_doubles_sixteen_times_at_most() {
+    let policy = SchedulePolicy {
+        first_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_secs(86_400),
+        ..SchedulePolicy::default()
+    };
+    assert_eq!(policy.backoff(1), Duration::from_millis(1));
+    assert_eq!(policy.backoff(17), Duration::from_millis(1 << 16));
+    assert_eq!(policy.backoff(40), Duration::from_millis(1 << 16));
+}
+
+/// Each refusal that stands stops automatic sync as what it says.
+#[test]
+fn every_refusal_that_stands_stops_as_it_says() {
+    let refused = |code: ErrorCode| Error::Server {
+        status: code.status(),
+        code,
+    };
+    for (code, stop) in [
+        (ErrorCode::DeviceRemoved, Stop::DeviceRemoved),
+        (ErrorCode::UnknownDevice, Stop::NotAMember),
+        (ErrorCode::LibraryNotFound, Stop::NoSuchLibrary),
+        (ErrorCode::LibraryDeleted, Stop::LibraryDeleted),
+        (ErrorCode::NotEntitled, Stop::NotEntitled),
+        (ErrorCode::LibraryLapsed, Stop::LibraryLapsed),
+    ] {
+        assert_eq!(Stop::of(&refused(code)), Some(stop), "{code:?}");
+        assert_eq!(refused(code).ended(), Ended::Stopped(stop));
+    }
+    for code in [
+        ErrorCode::LibraryFull,
+        ErrorCode::RateLimited,
+        ErrorCode::Internal,
+    ] {
+        assert_eq!(Stop::of(&refused(code)), None, "{code:?}");
+        assert_eq!(refused(code).ended(), Ended::Failed);
+    }
+    use fongo_sync_client::sqlite::Error as Kernel;
+    for newer in [
+        Error::NewerProtocol {
+            server: 9,
+            client: 1,
+        },
+        Error::NewerClientTables { found: 9, known: 1 },
+        Error::Database(Kernel::NewerLayout { found: 9, known: 1 }),
+        Error::Database(Kernel::NewerRegistry {
+            collection: "books".into(),
+            field: "subtitle".into(),
+        }),
+    ] {
+        assert_eq!(Stop::of(&newer), Some(Stop::NeedsUpdate), "{newer:?}");
+    }
+    let fault = Error::LogFault(fongo_sync_client::LogFault::Rewritten { seq: 42 });
+    assert_eq!(Stop::of(&fault), Some(Stop::LogFault { at: 42 }));
+}
+
+/// A stop ends the count of failures before it: once it no longer stands, a sync is due as at
+/// open, not after a back-off.
+#[tokio::test]
+async fn a_stop_ends_the_count_of_failures() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "stop-count", t).await;
+    let interval = ms(SchedulePolicy::default().interval);
+    d.set_clock(t + interval);
+    assert!(d.unreachable().await.is_err());
+    d.set_clock(t + interval + 30_000);
+    assert!(d.unreachable().await.is_err());
+    d.set_clock(t + interval + 90_000);
+    assert!(d.ending(Ended::Stopped(Stop::NeedsUpdate)).await.is_err());
+    d.reopen("1.1");
+    let schedule = d.schedule().await;
+    assert_eq!((schedule.why, schedule.backoff), (Some(Due::Open), None));
+}
+
+/// A sync that was no attempt changes nothing: no back-off, and the next sync due as before.
+#[tokio::test]
+async fn a_sync_that_was_no_attempt_changes_nothing() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "no-attempt", t).await;
+    let interval = ms(SchedulePolicy::default().interval);
+    let before = d.file();
+    d.set_clock(t + interval);
+    assert!(d.ending(Ended::NoAttempt).await.is_err());
+    assert_eq!(d.file(), before);
+    assert_eq!(d.status(), Status::Idle);
+    let schedule = d.schedule().await;
+    assert_eq!(
+        (schedule.next_at, schedule.why),
+        (Some(t + interval), Some(Due::Idle))
+    );
+}
+
+/// A policy given after the scheduler was made is the one health shows the back-off by.
+#[tokio::test]
+async fn health_shows_the_back_off_of_the_policy_given() {
+    let dir = state_dir("policy");
+    std::fs::write(dir.join(SCHEDULE_FILE), br#"{"layout":1,"failures":1}"#).unwrap();
+    let policy = SchedulePolicy {
+        first_backoff: Duration::from_secs(7),
+        ..SchedulePolicy::default()
+    };
+    let scheduler = Scheduler::new(&dir, LibraryId([7; 16]), "1.0").with_policy(policy);
+    let health = scheduler.health().borrow().clone();
+    assert_eq!(health.status, Status::Unknown);
+    let mut conn = SqliteConnectOptions::from_str("sqlite::memory:")
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(SCHEMA[0]).execute(&mut conn).await.unwrap();
+    let replica = replica();
+    replica.install(&mut conn).await.unwrap();
+    scheduler.schedule(&mut conn, &replica).await.unwrap();
+    assert_eq!(
+        scheduler.health().borrow().status,
+        Status::Failing(fongo_sync_app::Backoff {
+            failures: 1,
+            delay: Duration::from_secs(7),
+        })
+    );
+    let beside = Scheduler::new(&dir, LibraryId([7; 16]), "1.0").with_policy(SchedulePolicy {
+        first_backoff: Duration::from_secs(9),
+        ..SchedulePolicy::default()
+    });
+    assert_eq!(
+        beside.health().borrow().status,
+        Status::Failing(fongo_sync_app::Backoff {
+            failures: 1,
+            delay: Duration::from_secs(9),
+        })
+    );
+    assert!(scheduler.forget().await.is_ok());
+    assert!(scheduler.forget().await.is_ok(), "nothing to forget");
+}
+
+/// Writes made before the last sync began, and still not collected, are not local changes: a
+/// sync that collected nothing leaves them to the next sync on the interval.
+#[tokio::test]
+async fn writes_from_before_the_last_sync_began_are_not_local_changes() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "before-began", t).await;
+    d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1_000)
+        .await;
+    let settled = t + 1_000 + ms(SchedulePolicy::default().settle);
+    d.set_clock(settled);
+    assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+    assert_eq!(
+        d.idle_sync().await,
+        IfDue::NotDue {
+            next_at: Some(settled + ms(SchedulePolicy::default().interval)),
+            why: Due::Idle
+        }
+    );
+}
+
+/// A notification makes no sync due through a stop.
+#[tokio::test]
+async fn a_notification_does_not_cut_through_a_stop() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "notice-stop", t).await;
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    d.scheduler.notified();
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+}
+
+/// What a scheduler in another process wrote is taken in at the next ask where it differs from
+/// what this one last wrote or read, whatever its generation; another library's leaves this one
+/// behind.
+#[tokio::test]
+async fn a_schedule_another_process_wrote_later_is_taken_in() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "elsewhere", t).await;
+    let mut kept: serde_json::Value = serde_json::from_slice(&d.file().unwrap()).unwrap();
+    let generation = kept["generation"].as_u64().unwrap();
+    let file = d.dir.join(SCHEDULE_FILE);
+    let mut write = |generation: u64, failures: u32, library: String| {
+        kept["generation"] = generation.into();
+        kept["failures"] = failures.into();
+        kept["library"] = library.into();
+        std::fs::write(&file, kept.to_string()).unwrap();
+    };
+
+    write(generation + 5, 2, d.library().to_hex());
+    assert_eq!(d.not_due(&server).await, (Some(t + 60_000), Due::Retry));
+    write(generation + 5, 0, d.library().to_hex());
+    assert_eq!(
+        d.not_due(&server).await.1,
+        Due::Idle,
+        "at the same generation"
+    );
+    write(generation + 2, 2, d.library().to_hex());
+    assert_eq!(d.not_due(&server).await.1, Due::Retry, "at an earlier one");
+    write(generation + 9, 0, LibraryId([9; 16]).to_hex());
+    assert_eq!(
+        d.if_due(&server).await.unwrap(),
+        IfDue::Off,
+        "another library's"
+    );
+    assert_eq!(d.scheduler.health().borrow().file, FileState::LeftBehind);
+}
+
+/// A write dated after the clock counts from when an ask first saw it, and from the clock where
+/// that is put back further: for the longest wait as for settling.
+#[tokio::test]
+async fn a_write_dated_ahead_counts_from_when_it_was_seen() {
+    let server = TestServer::new();
+    let t = base();
+    let (minute, hour) = (60_000, 3_600_000);
+    let c = t + 1_000;
+
+    let mut longest = opened_and_synced(&server, "dated-ahead-longest", t).await;
+    longest.scheduler = scheduler(&longest.dir, &longest.clock, longest.library(), "1.0")
+        .with_policy(SchedulePolicy {
+            settle: Duration::from_secs(600),
+            max_wait: Duration::from_secs(300),
+            ..SchedulePolicy::default()
+        });
+    longest.set_clock(c);
+    longest
+        .write_at("INSERT INTO books (title) VALUES ('Romola')", c + hour)
+        .await;
+    assert_eq!(
+        longest.not_due(&server).await,
+        (Some(c + 5 * minute), Due::LocalChanges)
+    );
+
+    let mut settles = opened_and_synced(&server, "dated-ahead-settles", t).await;
+    settles.set_clock(c);
+    settles
+        .write_at("INSERT INTO books (title) VALUES ('Romola')", c + hour)
+        .await;
+    assert_eq!(
+        settles.not_due(&server).await,
+        (Some(c + 30_000), Due::LocalChanges)
+    );
+    let back = c - 10 * minute;
+    settles.set_clock(back);
+    assert_eq!(
+        settles.not_due(&server).await,
+        (Some(back + 30_000), Due::LocalChanges)
+    );
+}
+
+/// Writes another process's sync took in are no longer counted from when this one saw them.
+#[tokio::test]
+async fn writes_another_process_synced_are_counted_no_more() {
+    let server = TestServer::new();
+    let t = base();
+    let minute = 60_000;
+    let c = t + 1_000;
+    let mut d = opened_and_synced(&server, "synced-elsewhere", t).await;
+    d.set_clock(c);
+    d.write_at("INSERT INTO books (title) VALUES ('Romola')", c)
+        .await;
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(c + 30_000), Due::LocalChanges)
+    );
+
+    let mark = d.device.replica.mark(&mut d.device.conn).await.unwrap();
+    let mut kept: serde_json::Value = serde_json::from_slice(&d.file().unwrap()).unwrap();
+    let node: String = mark.node.iter().map(|b| format!("{b:02x}")).collect();
+    kept["generation"] = (kept["generation"].as_u64().unwrap() + 5).into();
+    kept["started"] = serde_json::json!({ "node": node, "written": mark.written });
+    kept["ended_at"] = c.into();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), kept.to_string()).unwrap();
+
+    let later = c + 6 * minute;
+    d.set_clock(later);
+    d.write_at("INSERT INTO books (title) VALUES ('Daniel Deronda')", later)
+        .await;
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(later + 30_000), Due::LocalChanges)
+    );
+}
+
+/// A sync asked for while an ask is reading what waits to be sent runs, and the ask then finds
+/// it running rather than starting another.
+#[tokio::test]
+async fn an_ask_reading_what_waits_finds_a_sync_begun_meanwhile() {
+    use std::future::Future;
+    use std::task::Poll;
+    let server = TestServer::new();
+    let t = base();
+    let credentials = new_library(&server).await.unwrap();
+    let mut a = with("meanwhile", t, credentials.clone()).await;
+    let mut b = Device::in_memory(SCHEMA, replica(), credentials)
+        .await
+        .unwrap();
+    let beside = scheduler(&a.dir, &a.clock, a.library(), "1.0");
+    let health = a.scheduler.health();
+    let Device { conn, replica, .. } = &mut a.device;
+    let mut ask = std::pin::pin!(
+        a.scheduler
+            .sync_if_due(conn, replica, async |_| Ok::<_, Error>(()))
+    );
+    loop {
+        let polled = std::future::poll_fn(|cx| Poll::Ready(ask.as_mut().poll(cx))).await;
+        assert!(polled.is_pending(), "the ask waits on the database");
+        if health.borrow().status != Status::Unknown {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let run = beside.begin(&mut b.conn, &b.replica).await.unwrap();
+    assert_eq!(ask.await.unwrap(), IfDue::Running);
+    run.end(&Err::<(), _>(Chosen(Ended::NoAttempt))).await;
+}
+
+/// Not a test of its own: the other process the tests below run, a scheduler of the directory
+/// its environment names, which does what each line of its input says and answers each with a
+/// line.
+#[tokio::test]
+async fn another_process() {
+    use std::io::BufRead;
+    let Ok(dir) = std::env::var("FONGO_SCHEDULE_OTHER_DIR") else {
+        return;
+    };
+    let library = std::env::var("FONGO_SCHEDULE_OTHER_LIBRARY").unwrap();
+    let library = LibraryId::from_hex(&library).unwrap();
+    let at: i64 = std::env::var("FONGO_SCHEDULE_OTHER_CLOCK")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let scheduler = Scheduler::new(&dir, library, "1.0").with_clock(move || at);
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        match line.split(' ').collect::<Vec<_>>()[..] {
+            ["off"] => scheduler.set_automatic(false).await.unwrap(),
+            ["on"] => scheduler.set_automatic(true).await.unwrap(),
+            ["stop"] => scheduler.stop(Stop::DeviceRemoved).await,
+            ["forget"] => scheduler.forget().await.unwrap(),
+            ["anew", library] => scheduler.anew(LibraryId::from_hex(library).unwrap()).await,
+            ["look"] => scheduler.resume(|_| false).await,
+            ["quit"] => return,
+            _ => panic!("{line}"),
+        }
+        println!("done {line}");
+    }
+}
+
+/// A scheduler of the same directory in another process: this test binary, running
+/// [`another_process`].
+struct Other {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Other {
+    fn start(d: &Synced) -> Other {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "another_process",
+                "--exact",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env("FONGO_SCHEDULE_OTHER_DIR", &d.dir)
+            .env("FONGO_SCHEDULE_OTHER_LIBRARY", d.library().to_hex())
+            .env(
+                "FONGO_SCHEDULE_OTHER_CLOCK",
+                d.clock.load(Ordering::SeqCst).to_string(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Other {
+            input: child.stdin.take().unwrap(),
+            output: std::io::BufReader::new(child.stdout.take().unwrap()),
+            child,
+        }
+    }
+
+    /// Has the other process do `command`, and waits until it has.
+    fn tell(&mut self, command: &str) {
+        use std::io::{BufRead, Write};
+        writeln!(self.input, "{command}").unwrap();
+        self.input.flush().unwrap();
+        let done = format!("done {command}");
+        loop {
+            let mut line = String::new();
+            assert_ne!(self.output.read_line(&mut line).unwrap(), 0, "it ended");
+            if line.trim_end().ends_with(&done) {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Other {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn kept(d: &Synced) -> serde_json::Value {
+    serde_json::from_slice(&d.file().unwrap()).unwrap()
+}
+
+/// A setting another process changed while a sync ran here outlives the sync's end, and a
+/// restart.
+#[tokio::test]
+async fn a_setting_another_process_changed_during_a_run_outlives_it() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "other-setting", t).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("off");
+    run.end(&Ok::<_, Error>(())).await;
+    assert!(!d.scheduler.health().borrow().automatic);
+    assert_eq!(kept(&d)["only_when_asked"], true);
+    d.reopen("1.0");
+    assert!(!d.scheduler.health().borrow().automatic);
+}
+
+/// A change made here takes in first what another process wrote, and writes past it.
+#[tokio::test]
+async fn a_change_takes_in_what_another_process_wrote_first() {
+    let server = TestServer::new();
+    let t = base();
+    let d = opened_and_synced(&server, "other-first", t).await;
+    let before = kept(&d)["generation"].as_u64().unwrap();
+    let mut other = Other::start(&d);
+    other.tell("stop");
+    d.scheduler.set_automatic(false).await.unwrap();
+    let after = kept(&d);
+    assert_eq!(after["generation"].as_u64().unwrap(), before + 2);
+    assert_eq!(after["stopped"]["stop"], "device_removed");
+    assert_eq!(after["only_when_asked"], true);
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+
+    other.tell("on");
+    d.scheduler.stop(Stop::NotEntitled).await;
+    let after = kept(&d);
+    assert_eq!(after["stopped"]["stop"], "not_entitled");
+    assert_eq!(after["only_when_asked"], false);
+    other.tell("off");
+    d.scheduler.anew(d.library()).await;
+    assert_eq!(kept(&d)["only_when_asked"], true);
+}
+
+/// A stop another process recorded while a sync ran here outlives the sync's success.
+#[tokio::test]
+async fn a_stop_another_process_recorded_during_a_run_outlives_its_success() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "other-stop", t).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("stop");
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+    assert_eq!(kept(&d)["stopped"]["stop"], "device_removed");
+}
+
+/// Forgetting writes the library's forgotten schedule past every generation, which a scheduler
+/// in another process holding the old one takes in rather than write back what it held.
+#[tokio::test]
+async fn forgetting_is_taken_in_by_another_process_rather_than_written_back() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "other-forget", t).await;
+    d.scheduler.set_automatic(false).await.unwrap();
+    d.scheduler.stop(Stop::LibraryDeleted).await;
+    let mut other = Other::start(&d);
+    other.tell("on");
+    let before = kept(&d)["generation"].as_u64().unwrap();
+    d.scheduler.forget().await.unwrap();
+    let forgotten = kept(&d);
+    assert_eq!(forgotten["library"], d.library().to_hex());
+    assert_eq!(forgotten["forgotten"], true);
+    assert!(forgotten["stopped"].is_null());
+    assert_eq!(forgotten["generation"].as_u64().unwrap(), before + 1);
+    other.tell("off");
+    assert!(kept(&d)["stopped"].is_null(), "taken in elsewhere");
+    other.tell("on");
+    other.tell("stop");
+    assert_eq!(kept(&d)["only_when_asked"], false);
+    d.scheduler.resume(|_| true).await;
+    drop(other);
+    assert!(d.ran(&server).await, "forgotten: due as at open");
+}
+
+/// A sync running here when another process forgets the schedule ends without changing it.
+#[tokio::test]
+async fn a_run_here_ends_without_effect_when_another_process_forgets() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "other-forgets", t).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("forget");
+    run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+    let kept = kept(&d);
+    assert_eq!(
+        (kept["failures"].as_u64(), kept["started"].is_null()),
+        (Some(0), true)
+    );
+    assert_eq!(d.status(), Status::Idle);
+}
+
+/// A newer build's file written after the scheduler was made is left as it is, and turns
+/// automatic sync off.
+#[tokio::test]
+async fn a_newer_builds_file_written_after_the_open_is_left_as_it_is() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "newer-later", t).await;
+    let mut readable = kept(&d);
+    let newer = br#"{"layout":2,"only_when_asked":false}"#;
+    std::fs::write(d.dir.join(SCHEDULE_FILE), newer).unwrap();
+    assert_eq!(d.if_due(&server).await.unwrap(), IfDue::Off);
+    let health = d.scheduler.health().borrow().clone();
+    assert_eq!((health.automatic, health.file), (false, FileState::Newer));
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    d.asked(&server).await.unwrap();
+    assert_eq!(d.file().unwrap(), newer);
+
+    readable["generation"] = (readable["generation"].as_u64().unwrap() + 50).into();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), readable.to_string()).unwrap();
+    assert_eq!(
+        d.if_due(&server).await.unwrap(),
+        IfDue::Off,
+        "a newer build is about until a restart"
+    );
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Newer);
+}
+
+/// A generation at the top reads as unreadable, at open and after it, and the next change
+/// writes past what was read before it, adding nowhere near an overflow.
+#[tokio::test]
+async fn a_generation_at_the_top_reads_as_unreadable() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "top", t).await;
+    let mut top = kept(&d);
+    let generation = top["generation"].as_u64().unwrap();
+    top["generation"] = u64::MAX.into();
+    top["failures"] = 5.into();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), top.to_string()).unwrap();
+    assert_eq!(d.not_due(&server).await.1, Due::Idle, "not taken in");
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    let written = kept(&d);
+    assert_eq!(written["generation"].as_u64().unwrap(), generation + 1);
+    assert_eq!(written["stopped"]["stop"], "device_removed");
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+
+    std::fs::write(d.dir.join(SCHEDULE_FILE), top.to_string()).unwrap();
+    d.reopen("1.0");
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+    d.scheduler.set_automatic(false).await.unwrap();
+    assert_eq!(kept(&d)["generation"].as_u64().unwrap(), 1);
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+}
+
+/// A change waits for another process holding the lock beside the file, then writes.
+#[tokio::test]
+async fn a_change_waits_for_the_lock_another_process_holds() {
+    let server = TestServer::new();
+    let t = base();
+    let d = opened_and_synced(&server, "locked", t).await;
+    let lock = std::fs::File::create(d.dir.join(SCHEDULE_LOCK_FILE)).unwrap();
+    lock.lock().unwrap();
+    let stopping = d.scheduler.stop(Stop::DeviceRemoved);
+    tokio::pin!(stopping);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut stopping)
+            .await
+            .is_err(),
+        "it waits for the lock"
+    );
+    assert!(kept(&d)["stopped"].is_null());
+    lock.unlock().unwrap();
+    stopping.await;
+    assert_eq!(kept(&d)["stopped"]["stop"], "device_removed");
+}
+
+/// A scheduler opened on another library's schedule, as when the device joined this one and
+/// nothing wrote its schedule yet, writes its first change past that library's written later.
+#[tokio::test]
+async fn a_change_is_written_past_another_librarys_schedule_found_later() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "past-other", t).await;
+    let mut other = kept(&d);
+    other["library"] = LibraryId([9; 16]).to_hex().into();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), other.to_string()).unwrap();
+    d.reopen("1.0");
+    let generation = other["generation"].as_u64().unwrap() + 5;
+    other["generation"] = generation.into();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), other.to_string()).unwrap();
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    let written = kept(&d);
+    assert_eq!(written["generation"].as_u64().unwrap(), generation + 1);
+    assert_eq!(written["library"], d.library().to_hex());
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+
+    let joined = LibraryId([5; 16]);
+    let beside = scheduler(&d.dir, &d.clock, joined, "1.0");
+    let mut left = kept(&d);
+    left["generation"] = (generation + 7).into();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), left.to_string()).unwrap();
+    beside.stop(Stop::NotEntitled).await;
+    assert_eq!(
+        kept(&d)["library"],
+        joined.to_hex(),
+        "started anew in this process"
+    );
+    assert_eq!(beside.health().borrow().file, FileState::Written);
+}
+
+/// A forget that could not be written holds, and is written as one once it can be.
+#[tokio::test]
+async fn a_forget_that_could_not_be_written_holds() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "forget-read-only", t).await;
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    let read_only = ReadOnly::new(&d.dir);
+    assert!(d.scheduler.forget().await.is_err());
+    assert_eq!(d.schedule().await.stopped_by, None);
+    assert!(matches!(d.if_due(&server).await.unwrap(), IfDue::Ran(_)));
+    assert_eq!(d.schedule().await.stopped_by, None);
+    drop(read_only);
+    d.scheduler.stop(Stop::NotEntitled).await;
+    let written = kept(&d);
+    assert_eq!(written["forgotten"], true);
+    assert_eq!(written["stopped"]["stop"], "not_entitled");
+    d.scheduler.set_automatic(false).await.unwrap();
+    assert!(kept(&d)["forgotten"].is_null());
+}
+
+/// A process still on a library another process left for another one is left behind: it turns
+/// automatic sync off, writes nothing, not even when it forgets, and says so, until it starts
+/// anew with the library joined, whose schedule it then takes in.
+#[tokio::test]
+async fn a_process_left_on_a_library_another_process_left_writes_nothing() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "left-behind", t).await;
+    d.reopen("1.0");
+    let joined = LibraryId([5; 16]);
+    let mut other = Other::start(&d);
+    other.tell("forget");
+    other.tell(&format!("anew {}", joined.to_hex()));
+    other.tell("stop");
+    let theirs = d.file().unwrap();
+
+    d.scheduler.stop(Stop::NotEntitled).await;
+    let health = d.scheduler.health().borrow().clone();
+    assert_eq!(
+        (health.automatic, health.file),
+        (false, FileState::LeftBehind)
+    );
+    assert_eq!(d.if_due(&server).await.unwrap(), IfDue::Off);
+    assert!(d.scheduler.set_automatic(true).await.is_err());
+    d.scheduler.forget().await.unwrap();
+    d.asked(&server).await.unwrap();
+    assert_eq!(
+        d.file().unwrap(),
+        theirs,
+        "nothing written over the joined library's"
+    );
+    assert_eq!(d.scheduler.health().borrow().file, FileState::LeftBehind);
+
+    d.scheduler.anew(joined).await;
+    assert_eq!(d.file().unwrap(), theirs, "taken in as it was");
+    let health = d.scheduler.health().borrow().clone();
+    assert_eq!((health.automatic, health.file), (true, FileState::Written));
+    assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+}
+
+/// A process on the joined library passes by the forgotten schedule of the library left, as one
+/// left behind without the lock might write, and writes past it.
+#[tokio::test]
+async fn another_librarys_forgotten_schedule_is_passed_by() {
+    let server = TestServer::new();
+    let t = base();
+    let d = opened_and_synced(&server, "forgotten-other", t).await;
+    let joined = LibraryId([5; 16]);
+    let mut other = Other::start(&d);
+    other.tell(&format!("anew {}", joined.to_hex()));
+    other.tell("stop");
+    drop(other);
+    d.scheduler.forget().await.unwrap();
+    assert_eq!(kept(&d)["library"], joined.to_hex());
+    assert_eq!(kept(&d)["stopped"]["stop"], "device_removed");
+
+    d.scheduler.anew(joined).await;
+    let mut forgotten = kept(&d);
+    let generation = forgotten["generation"].as_u64().unwrap() + 3;
+    forgotten["generation"] = generation.into();
+    forgotten["library"] = d.library().to_hex().into();
+    forgotten["forgotten"] = true.into();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), forgotten.to_string()).unwrap();
+    d.scheduler.stop(Stop::NotEntitled).await;
+    let written = kept(&d);
+    assert_eq!(written["library"], joined.to_hex());
+    assert_eq!(written["stopped"]["stop"], "not_entitled");
+    assert_eq!(written["generation"].as_u64().unwrap(), generation + 1);
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+}
+
+/// A schedule of this library that differs from what this scheduler last wrote or read is taken
+/// in, though its generation is lower: written by a process that opened after the file was
+/// removed, or put back from a backup.
+#[tokio::test]
+async fn a_schedule_written_at_a_lower_generation_is_taken_in() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "lower", t).await;
+    d.scheduler.set_automatic(false).await.unwrap();
+    let backup = d.file().unwrap();
+    d.scheduler.set_automatic(true).await.unwrap();
+    for _ in 0..3 {
+        d.scheduler.stop(Stop::NotEntitled).await;
+        d.scheduler.resume(|_| true).await;
+    }
+    let high = kept(&d)["generation"].as_u64().unwrap();
+    std::fs::remove_file(d.dir.join(SCHEDULE_FILE)).unwrap();
+    let mut other = Other::start(&d);
+    other.tell("off");
+    assert_eq!(kept(&d)["generation"], 1);
+    d.scheduler.stop(Stop::NotEntitled).await;
+    let written = kept(&d);
+    assert_eq!(written["only_when_asked"], true, "the setting taken in");
+    assert_eq!(written["stopped"]["stop"], "not_entitled");
+    assert_eq!(written["generation"].as_u64().unwrap(), high + 1);
+    drop(other);
+
+    d.scheduler.set_automatic(true).await.unwrap();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), &backup).unwrap();
+    assert_eq!(d.if_due(&server).await.unwrap(), IfDue::Off);
+    assert!(!d.scheduler.health().borrow().automatic);
+}
+
+/// A change waits a bounded time for a lock held too long, then goes on without it and says so,
+/// until a change takes it again.
+#[tokio::test]
+async fn a_change_goes_on_without_a_lock_held_too_long() {
+    let server = TestServer::new();
+    let t = base();
+    let d = opened_and_synced(&server, "lock-held", t).await;
+    let waiting =
+        scheduler(&d.dir, &d.clock, d.library(), "1.0").with_lock_wait(Duration::from_millis(200));
+    let lock = std::fs::File::create(d.dir.join(SCHEDULE_LOCK_FILE)).unwrap();
+    lock.lock().unwrap();
+    let started = std::time::Instant::now();
+    waiting.stop(Stop::DeviceRemoved).await;
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(200) && waited < Duration::from_secs(2),
+        "{waited:?}"
+    );
+    assert_eq!(kept(&d)["stopped"]["stop"], "device_removed");
+    assert_eq!(waiting.health().borrow().file, FileState::Unlocked);
+    lock.unlock().unwrap();
+    waiting.set_automatic(false).await.unwrap();
+    assert_eq!(waiting.health().borrow().file, FileState::Written);
+}
+
+/// An ask waits for a busy lock off the runtime's threads, so that a timeout around it ends it
+/// on time.
+#[tokio::test]
+async fn an_ask_waits_for_a_busy_lock_off_the_runtime() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "lock-ask", t).await;
+    let lock = std::fs::File::create(d.dir.join(SCHEDULE_LOCK_FILE)).unwrap();
+    lock.lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(lock);
+    });
+    let started = std::time::Instant::now();
+    let asked = tokio::time::timeout(Duration::from_millis(100), d.if_due(&server)).await;
+    assert!(asked.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    release.join().unwrap();
+    assert!(matches!(
+        d.if_due(&server).await.unwrap(),
+        IfDue::NotDue { .. }
+    ));
+}
+
+/// Holds the lock beside the schedule, as another process does, from now until `hold` has passed.
+fn hold_lock(dir: &Path, hold: Duration) -> std::thread::JoinHandle<()> {
+    let lock = std::fs::File::create(dir.join(SCHEDULE_LOCK_FILE)).unwrap();
+    lock.lock().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(hold);
+        drop(lock);
+    })
+}
+
+/// A task that ticks every 10 ms for `run`, and answers the longest gap between two ticks.
+fn ticker(run: Duration) -> tokio::task::JoinHandle<Duration> {
+    tokio::spawn(async move {
+        let end = Instant::now() + run;
+        let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+        while Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+        }
+        longest
+    })
+}
+
+/// Waits, a few seconds at most, for `done`.
+async fn eventually(done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < end, "it never happened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A change waiting for the lock another process holds holds up no other task of the runtime,
+/// and is written once the lock is let go.
+async fn a_change_waiting_for_the_lock_holds_up_no_task(name: &str) {
+    let server = TestServer::new();
+    let t = base();
+    let d = opened_and_synced(&server, name, t).await;
+    let holder = hold_lock(&d.dir, Duration::from_millis(1200));
+    let ticks = ticker(Duration::from_millis(1000));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    d.scheduler.set_automatic(false).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(900), "it waited");
+    assert!(ticks.await.unwrap() < Duration::from_millis(600));
+    holder.join().unwrap();
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+    assert_eq!(kept(&d)["only_when_asked"], true);
+}
+
+#[tokio::test]
+async fn a_change_waiting_for_the_lock_holds_up_no_task_on_one_thread() {
+    a_change_waiting_for_the_lock_holds_up_no_task("waiting-one").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_waiting_for_the_lock_holds_up_no_task_on_many() {
+    a_change_waiting_for_the_lock_holds_up_no_task("waiting-many").await;
+}
+
+/// A sync begun while another process holds the lock, and a change made beside it on the same
+/// runtime, both go on once the lock is let go: the lock the begin waited for is not kept from
+/// the change while the begin's future waits to be polled.
+async fn a_begin_and_a_change_beside_it_both_take_the_lock(name: &str) {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, name, t).await;
+    for _ in 0..3 {
+        let holder = hold_lock(&d.dir, Duration::from_millis(300));
+        let Synced {
+            device, scheduler, ..
+        } = &mut d;
+        let scheduler = &*scheduler;
+        let (run, (set, took)) = tokio::join!(
+            async {
+                let Device { conn, replica, .. } = device;
+                scheduler.begin(conn, replica).await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let started = Instant::now();
+                (scheduler.set_automatic(false).await, started.elapsed())
+            }
+        );
+        holder.join().unwrap();
+        set.unwrap();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(scheduler.health().borrow().file, FileState::Written);
+        run.unwrap().end(&Ok::<_, Error>(())).await;
+        scheduler.set_automatic(true).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_begin_and_a_change_beside_it_both_take_the_lock_on_one_thread() {
+    a_begin_and_a_change_beside_it_both_take_the_lock("beside-one").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_begin_and_a_change_beside_it_both_take_the_lock_on_many() {
+    a_begin_and_a_change_beside_it_both_take_the_lock("beside-many").await;
+}
+
+/// A run dropped while another process holds the lock returns at once, and is recorded as a
+/// failure once the lock is let go.
+async fn a_run_dropped_while_the_lock_is_held_is_recorded_after(name: &str) {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, name, t).await;
+    let run = {
+        let Device { conn, replica, .. } = &mut d.device;
+        d.scheduler.begin(conn, replica).await.unwrap()
+    };
+    let holder = hold_lock(&d.dir, Duration::from_millis(600));
+    let started = Instant::now();
+    drop(run);
+    assert!(started.elapsed() < Duration::from_millis(300));
+    assert_eq!(d.status(), Status::Syncing, "until it is recorded");
+    holder.join().unwrap();
+    eventually(|| matches!(d.status(), Status::Failing(_))).await;
+    assert_eq!(d.schedule().await.backoff.map(|b| b.failures), Some(1));
+    assert_eq!(kept(&d)["failures"], 1);
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+}
+
+#[tokio::test]
+async fn a_run_dropped_while_the_lock_is_held_is_recorded_after_on_one_thread() {
+    a_run_dropped_while_the_lock_is_held_is_recorded_after("dropped-run-one").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_dropped_while_the_lock_is_held_is_recorded_after_on_many() {
+    a_run_dropped_while_the_lock_is_held_is_recorded_after("dropped-run-many").await;
+}
+
+/// A change whose future is dropped while it waits for the lock is made all the same once the
+/// lock is let go, and lets go of the lock in turn.
+async fn a_change_dropped_while_it_waits_is_made_and_lets_go(name: &str) {
+    let server = TestServer::new();
+    let t = base();
+    let d = opened_and_synced(&server, name, t).await;
+    let holder = hold_lock(&d.dir, Duration::from_millis(300));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            d.scheduler.stop(Stop::DeviceRemoved)
+        )
+        .await
+        .is_err()
+    );
+    holder.join().unwrap();
+    eventually(|| kept(&d)["stopped"]["stop"] == "device_removed").await;
+    let lock = std::fs::File::create(d.dir.join(SCHEDULE_LOCK_FILE)).unwrap();
+    eventually(|| lock.try_lock().is_ok()).await;
+}
+
+#[tokio::test]
+async fn a_change_dropped_while_it_waits_is_made_and_lets_go_on_one_thread() {
+    a_change_dropped_while_it_waits_is_made_and_lets_go("dropped-change-one").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_dropped_while_it_waits_is_made_and_lets_go_on_many() {
+    a_change_dropped_while_it_waits_is_made_and_lets_go("dropped-change-many").await;
+}
+
+/// A process that opened on no schedule file, or on one it could not read, holds its library's
+/// schedule: once another process has left that library and joined another, it writes nothing
+/// over the joined library's schedule, neither a stop nor a forget, and the joined library keeps
+/// its stop.
+#[tokio::test]
+async fn a_process_opened_on_no_file_is_left_behind_by_a_join_elsewhere() {
+    for unreadable in [false, true] {
+        opened_on_no_file_then_joined_elsewhere(unreadable).await;
+    }
+}
+
+async fn opened_on_no_file_then_joined_elsewhere(unreadable: bool) {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, &format!("no-file-left-{unreadable}"), t).await;
+    let joined = LibraryId([5; 16]);
+    if unreadable {
+        std::fs::write(d.dir.join(SCHEDULE_FILE), b"{").unwrap();
+    } else {
+        std::fs::remove_file(d.dir.join(SCHEDULE_FILE)).unwrap();
+    }
+    d.reopen("1.0");
+    let mut other = Other::start(&d);
+    other.tell("look");
+    d.scheduler.forget().await.unwrap();
+    d.scheduler.anew(joined).await;
+    d.scheduler.stop(Stop::NotEntitled).await;
+    let written = kept(&d);
+    assert_eq!(written["library"], joined.to_hex());
+    other.tell("stop");
+    other.tell("forget");
+    assert_eq!(kept(&d), written, "the process left behind wrote nothing");
+    drop(other);
+    d.scheduler = scheduler(&d.dir.join("elsewhere"), &d.clock, joined, "1.0");
+    let restarted = scheduler(&d.dir, &d.clock, joined, "1.0");
+    restarted.set_automatic(false).await.unwrap();
+    assert_eq!(kept(&d)["stopped"]["stop"], "not_entitled");
+    assert_eq!(kept(&d)["library"], joined.to_hex());
+}

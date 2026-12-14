@@ -1,0 +1,586 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use fongo_sync_app::{
+    BoxError, Config, Ended, Hooks, Library, Pacer, Problem, Rounds, SYNC_LOCK_FILE, SyncError,
+    SyncFailure, SyncLock, Synced,
+};
+use fongo_sync_client::sqlite::{Collection, Registry, Replica};
+use fongo_sync_client::{Credentials, Request, Response, Transport, TransportError};
+use fongo_sync_testkit::seeded::{Replicas, Rng, Schedule, assert_settled, play};
+use fongo_sync_testkit::{Device, Endpoint, TestServer, join, new_library};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{ConnectOptions, Connection};
+use tokio::sync::Notify;
+
+const SCHEMA: [&str; 3] = [
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, year INTEGER)",
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, \
+     book_id INTEGER REFERENCES books(id) ON DELETE CASCADE)",
+    "CREATE TABLE settings (key TEXT NOT NULL PRIMARY KEY, value TEXT)",
+];
+
+const TITLES: [&str; 4] = ["Middlemarch", "Romola", "Silas Marner", "Adam Bede"];
+
+fn registry() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field("year"),
+        Collection::minted("notes", "notes", "id")
+            .owner("book_id", "books")
+            .field("body"),
+        Collection::natural("settings", "settings", &["key"])
+            .field("key")
+            .field("value"),
+    ])
+    .unwrap()
+}
+
+/// A directory of its own for one call's files, even where tests running at once in one process
+/// give the same name.
+fn scratch(name: &str) -> PathBuf {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("round-{name}-{}-{call}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+}
+
+/// One device's library: its directory, which holds the database and the sync lock, and its
+/// credentials.
+struct Shelf<H: Hooks = ()> {
+    dir: PathBuf,
+    library: Library<H>,
+    credentials: Credentials,
+}
+
+impl<H: Hooks> Shelf<H> {
+    fn database(&self) -> PathBuf {
+        self.dir.join("library.db")
+    }
+
+    async fn conn(&self) -> SqliteConnection {
+        options(&self.database()).connect().await.unwrap()
+    }
+
+    async fn exec(&self, sql: &str) {
+        let mut conn = self.conn().await;
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+
+    async fn sync(&self, server: &TestServer) -> Result<Synced, SyncError> {
+        self.library
+            .sync(server, &self.credentials, || server.time(), &mut ())
+            .await
+    }
+
+    async fn device(&self) -> Device {
+        Device {
+            conn: self.conn().await,
+            replica: self.library.replica().clone(),
+            credentials: self.credentials.clone(),
+        }
+    }
+}
+
+fn config(dir: &Path) -> Config {
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir.to_owned());
+    config
+}
+
+/// A database with the application's tables and the kernel installed, in a directory of its own.
+async fn synced_database(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+    for sql in SCHEMA {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    Replica::new(registry()).install(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    dir
+}
+
+async fn open<H: Hooks>(config: Config, hooks: H) -> Library<H> {
+    Library::open(config, hooks, &()).await.unwrap().library
+}
+
+async fn shelf_with<H: Hooks>(
+    name: &str,
+    credentials: Credentials,
+    hooks: H,
+    configure: impl FnOnce(&mut Config),
+) -> Shelf<H> {
+    let dir = synced_database(name).await;
+    let mut config = config(&dir);
+    configure(&mut config);
+    let library = open(config, hooks).await;
+    Shelf {
+        dir,
+        library,
+        credentials,
+    }
+}
+
+async fn shelf(name: &str, credentials: Credentials) -> Shelf {
+    shelf_with(name, credentials, (), |_| {}).await
+}
+
+/// A library created on `server` and `n - 1` more devices joined to it.
+async fn shelves(server: &TestServer, name: &str, n: usize) -> Vec<Shelf> {
+    let first = new_library(server).await.unwrap();
+    let mut shelves = vec![shelf(name, first.clone()).await];
+    for _ in 1..n {
+        let joined = join(server, &first).await.unwrap();
+        shelves.push(shelf(name, joined).await);
+    }
+    shelves
+}
+
+async fn titles(shelf: &Shelf) -> Vec<String> {
+    let mut conn = shelf.conn().await;
+    let titles = sqlx::query_scalar("SELECT title FROM books ORDER BY title")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    titles
+}
+
+/// A book, or a field of one, or a note on one, or a setting; rows named by their place among
+/// the rows, so that writes on different devices reach the same entities once synced.
+fn statement(rng: &mut Rng) -> String {
+    let nth = rng.below(4);
+    let book = format!("(SELECT id FROM books ORDER BY title, id LIMIT 1 OFFSET {nth})");
+    match rng.below(7) {
+        0 | 1 => format!(
+            "INSERT INTO books (title, year) VALUES ('{}', {})",
+            TITLES[rng.below(TITLES.len())],
+            1859 + rng.below(20)
+        ),
+        2 => format!(
+            "UPDATE books SET year = {} WHERE id = {book}",
+            1859 + rng.below(20)
+        ),
+        3 => format!(
+            "UPDATE books SET title = '{}' WHERE id = {book}",
+            TITLES[rng.below(TITLES.len())]
+        ),
+        4 => format!("DELETE FROM books WHERE id = {book}"),
+        5 => format!(
+            "INSERT INTO notes (body, book_id) SELECT 'note {}', id FROM books WHERE id = {book}",
+            rng.below(100)
+        ),
+        _ => format!(
+            "INSERT INTO settings (key, value) VALUES ('theme', '{}') \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            ["light", "dark", "sepia"][rng.below(3)]
+        ),
+    }
+}
+
+/// Libraries written by the application's own connections and synced by [`Library::sync`].
+struct Libraries<'a>(&'a [Shelf]);
+
+impl Replicas for Libraries<'_> {
+    type Error = SyncError;
+
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    async fn write(&mut self, replica: usize, rng: &mut Rng) -> Result<(), SyncError> {
+        self.0[replica].exec(&statement(rng)).await;
+        Ok(())
+    }
+
+    async fn sync(&mut self, replica: usize, server: &TestServer) -> Result<bool, SyncError> {
+        let synced = self.0[replica].sync(server).await?;
+        Ok(synced.sent() + synced.received() > 0)
+    }
+}
+
+/// Libraries synced round by round converge, with nothing left over, on every seed's writes,
+/// syncs and faults, and with a library whose sync is dropped part way, as when its program is
+/// ended, syncing again once the others have settled.
+#[tokio::test]
+async fn libraries_settle_and_converge_on_every_seed() {
+    let (mut failed, mut away) = (0, 0);
+    for seed in 0..12 {
+        let server = TestServer::new();
+        let shelves = shelves(&server, "seeded", 3).await;
+        let keys = shelves[0].credentials.library().clone();
+        let schedule = Schedule::draw(seed, shelves.len(), 32);
+        let played = play(&schedule, &server, &mut Libraries(&shelves))
+            .await
+            .unwrap_or_else(|failed| panic!("{failed}\n{schedule}"));
+        failed += played.failed.len();
+        away += played.away;
+        let mut devices = Vec::new();
+        for shelf in &shelves {
+            devices.push(shelf.device().await);
+        }
+        assert_settled(&mut devices, &server, &keys).await;
+    }
+    assert!(failed > 0, "no fault ever failed a sync");
+    assert!(
+        away > 0,
+        "no library ever went away in the middle of a sync"
+    );
+}
+
+/// Two syncs of one library at once take turns: the second waits for the first, reaching the
+/// server only once it is done, and both succeed, the changes sent once.
+#[tokio::test]
+async fn two_syncs_at_once_take_turns_and_both_succeed() {
+    let server = TestServer::new();
+    let a = &shelves(&server, "turns", 1).await[0];
+    a.sync(&server).await.unwrap();
+    a.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    let before = server.count(Endpoint::Append);
+    server.hold_on(Endpoint::Append);
+    let second = async {
+        server.held().await;
+        let arrived = server.arrived();
+        let second = a.sync(&server);
+        tokio::pin!(second);
+        let raced = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+        assert!(raced.is_err(), "the second sync ran beside the first");
+        assert_eq!(
+            server.arrived(),
+            arrived,
+            "the second sync reached the server"
+        );
+        server.release();
+        second.await
+    };
+    let (first, second) = tokio::join!(a.sync(&server), second);
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert!(
+        first.sent() > 0 && second.sent() == 0,
+        "{first:?} {second:?}"
+    );
+    assert_eq!(server.count(Endpoint::Append) - before, 1);
+}
+
+/// Another program's sync of the library, holding its sync lock, makes a sync fail at once, as no
+/// attempt, without reaching the server; once it lets go, the sync runs.
+#[tokio::test]
+async fn a_sync_while_another_program_holds_the_sync_lock_is_no_attempt() {
+    let server = TestServer::new();
+    let a = &shelves(&server, "lock", 1).await[0];
+    a.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    let requests = server.requests();
+    let other = SyncLock::take(&a.dir).unwrap();
+    assert!(a.dir.join(SYNC_LOCK_FILE).exists());
+    let busy = a.sync(&server).await.unwrap_err();
+    assert!(matches!(busy, SyncError::Busy), "{busy:?}");
+    assert_eq!(busy.ended(), Ended::NoAttempt);
+    assert_eq!(server.requests(), requests);
+    drop(other);
+    assert!(a.sync(&server).await.unwrap().sent() > 0);
+}
+
+/// The same library opened a second time, as by another program, cannot sync while the first
+/// syncs: the sync lock keeps them apart.
+#[tokio::test]
+async fn a_library_opened_twice_syncs_once_at_a_time() {
+    let server = TestServer::new();
+    let a = &shelves(&server, "twice", 1).await[0];
+    a.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    let again = open(config(&a.dir), ()).await;
+    server.hold_on(Endpoint::Append);
+    let second = async {
+        server.held().await;
+        let busy = again
+            .sync(&server, &a.credentials, || server.time(), &mut ())
+            .await;
+        server.release();
+        busy
+    };
+    let (first, second) = tokio::join!(a.sync(&server), second);
+    assert!(first.unwrap().sent() > 0);
+    assert!(matches!(second, Err(SyncError::Busy)), "{second:?}");
+}
+
+/// Holds the write lock of a database for a while, as another connection of the application's
+/// writing would.
+async fn hold_write_lock(path: &Path, for_: Duration) -> tokio::task::JoinHandle<()> {
+    let mut writer = options(path).connect().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO books (title) VALUES ('Romola')")
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep(for_).await;
+        sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+        writer.close().await.unwrap();
+    })
+}
+
+fn quick(config: &mut Config) {
+    config.rounds = Rounds {
+        busy_retries: 4,
+        busy_backoff: Duration::from_millis(50),
+        busy_timeout: Duration::from_millis(50),
+        elsewhere_rounds: 2,
+    };
+}
+
+/// A sync that finds the database locked by another connection tries again until it is free,
+/// and loses nothing of what either wrote.
+#[tokio::test]
+async fn a_sync_while_another_connection_writes_tries_again_and_loses_nothing() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let a = shelf_with("busy-a", first.clone(), (), quick).await;
+    let b = shelf("busy-b", join(&server, &first).await.unwrap()).await;
+    a.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    let release = hold_write_lock(&a.database(), Duration::from_millis(300)).await;
+    let synced = a.sync(&server).await.unwrap();
+    release.await.unwrap();
+    assert!(synced.busy_retries > 0, "{synced:?}");
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(titles(&b).await, ["Middlemarch", "Romola"]);
+}
+
+/// A database locked through every try fails the sync as busy, a failure the schedule backs off
+/// from, after the tries allowed.
+#[tokio::test]
+async fn a_database_locked_through_every_try_fails_busy() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let a = shelf_with("locked", first, (), |config| {
+        config.rounds = Rounds {
+            busy_retries: 2,
+            busy_backoff: Duration::from_millis(20),
+            busy_timeout: Duration::from_millis(20),
+            elsewhere_rounds: 2,
+        };
+    })
+    .await;
+    let release = hold_write_lock(&a.database(), Duration::from_secs(3)).await;
+    let began = Instant::now();
+    let failed = a.sync(&server).await.unwrap_err();
+    assert!(
+        matches!(failed, SyncError::Prepare(Problem::Busy)),
+        "{failed:?}"
+    );
+    assert_eq!(failed.ended(), Ended::Failed);
+    assert!(began.elapsed() >= Duration::from_millis(20 + 40));
+    release.await.unwrap();
+}
+
+/// Records when the kernel's steps begin.
+#[derive(Clone, Default)]
+struct Stamps(Arc<Mutex<Vec<Instant>>>);
+
+impl Hooks for Stamps {
+    async fn before(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+        self.0.lock().unwrap().push(Instant::now());
+        Ok(())
+    }
+}
+
+/// A sync after a bulk writer spent the library's write-lock budget leaves the lock free for the
+/// pause before it takes it.
+#[tokio::test]
+async fn a_sync_leaves_the_lock_free_for_the_pause_a_bulk_writer_left() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let pause = Duration::from_millis(400);
+    let pacer = Arc::new(Pacer::new(Duration::from_millis(5), pause));
+    let stamps = Stamps::default();
+    let a = shelf_with("pause", first, stamps.clone(), |config| {
+        config.pacer = pacer.clone();
+    })
+    .await;
+    stamps.0.lock().unwrap().clear();
+    let hold = pacer.begin();
+    std::thread::sleep(Duration::from_millis(10));
+    hold.end();
+    let ended = Instant::now();
+    a.sync(&server).await.unwrap();
+    let first_step = stamps.0.lock().unwrap()[0];
+    assert!(first_step - ended >= pause, "{:?}", first_step - ended);
+}
+
+/// A pull too long for one call is read in rounds, each carrying on from what the one before
+/// held the write lock for.
+#[tokio::test]
+async fn a_long_pull_takes_rounds_each_carrying_what_the_last_held() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let a = shelf("long-a", first.clone()).await;
+    a.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.sync(&server).await.unwrap();
+    // One call reads at most 1,000 pages; unreadable envelopes are refused without being opened.
+    server.page_batches(1);
+    for _ in 0..1_100 {
+        server.append_raw(&[0; 8]);
+    }
+    let b = shelf_with(
+        "long-b",
+        join(&server, &first).await.unwrap(),
+        (),
+        |config| {
+            config.pacer = Arc::new(Pacer::new(
+                Duration::from_secs(3600),
+                Duration::from_secs(60),
+            ));
+        },
+    )
+    .await;
+    let synced = b.sync(&server).await.unwrap();
+    let rounds = &synced.rounds;
+    assert!(rounds.len() >= 2, "{rounds:#?}");
+    assert!(rounds[0].report.more && !rounds.last().unwrap().report.more);
+    assert!(rounds[0].report.held > Duration::ZERO);
+    assert!(
+        rounds[1].held_before >= rounds[0].report.held,
+        "{:?} after {:?}",
+        rounds[1].held_before,
+        rounds[0].report.held
+    );
+    assert_eq!(titles(&b).await, ["Middlemarch"]);
+}
+
+/// Capture left suspended, as by an open stopped before it resumed it, is resumed by the round,
+/// and what was written meanwhile is sent.
+#[tokio::test]
+async fn a_round_resumes_capture_left_suspended_and_sends_what_was_written_meanwhile() {
+    let server = TestServer::new();
+    let shelves = shelves(&server, "suspended", 2).await;
+    let (a, b) = (&shelves[0], &shelves[1]);
+    let mut conn = a.conn().await;
+    a.library.replica().suspend(&mut conn).await.unwrap();
+    sqlx::query("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let synced = a.sync(&server).await.unwrap();
+    assert_eq!(synced.rounds[0].prepared.rows, 1);
+    assert!(synced.sent() > 0);
+    b.sync(&server).await.unwrap();
+    assert_eq!(titles(b).await, ["Middlemarch"]);
+}
+
+/// A library whose kernel was removed, as by another program leaving sync, does not sync, and
+/// nothing reaches the server.
+#[tokio::test]
+async fn a_library_without_the_kernel_does_not_sync() {
+    let server = TestServer::new();
+    let a = &shelves(&server, "off", 1).await[0];
+    let mut conn = a.conn().await;
+    a.library.replica().uninstall(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    let requests = server.requests();
+    let off = a.sync(&server).await.unwrap_err();
+    assert!(matches!(off, SyncError::Off), "{off:?}");
+    assert_eq!(server.requests(), requests);
+}
+
+/// The server, with the first read of a sync stopped until the test lets it go.
+struct Gated {
+    server: TestServer,
+    armed: AtomicBool,
+    entered: Notify,
+    open: Notify,
+}
+
+impl Transport for Gated {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if Endpoint::of(&request) == Endpoint::Read && self.armed.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.open.notified().await;
+        }
+        self.server.send(request).await
+    }
+}
+
+/// Runs, on a second opening of one library's database, a sync that finds the changes it would
+/// send claimed by a sync of the first opening still sending them: how its rounds went.
+async fn sync_beside_another(name: &str, elsewhere_rounds: u32) -> Synced {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let dir = synced_database(name).await;
+    let opening = |configure: fn(&mut Config)| {
+        let mut config = Config::new(options(&dir.join("library.db")), registry());
+        configure(&mut config);
+        config.rounds.elsewhere_rounds = elsewhere_rounds;
+        open(config, ())
+    };
+    let one = opening(|_| {}).await;
+    let two = opening(quick).await;
+    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+    sqlx::query("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    let gated = Arc::new(Gated {
+        server: server.clone(),
+        armed: AtomicBool::new(true),
+        entered: Notify::new(),
+        open: Notify::new(),
+    });
+    let beside = tokio::spawn({
+        let (gated, credentials) = (gated.clone(), first.clone());
+        let server = server.clone();
+        async move {
+            two.sync(&*gated, &credentials, || server.time(), &mut ())
+                .await
+        }
+    });
+    gated.entered.notified().await;
+    server.hold_on(Endpoint::Append);
+    let sending = tokio::spawn({
+        let server = server.clone();
+        async move { one.sync(&server, &first, || server.time(), &mut ()).await }
+    });
+    server.held().await;
+    gated.open.notify_one();
+    let beside = beside.await.unwrap().unwrap();
+    server.release();
+    sending.await.unwrap().unwrap();
+    beside
+}
+
+/// A sync that finds another sync of the database sending the changes it would send runs again,
+/// as many rounds as allowed, rather than seal them twice.
+#[tokio::test]
+async fn a_sync_beside_another_that_is_sending_runs_again() {
+    let again = sync_beside_another("elsewhere", 2).await;
+    assert!(again.rounds[0].report.sending_elsewhere, "{again:#?}");
+    assert_eq!(again.rounds.len(), 2, "{again:#?}");
+    assert!(!again.rounds[1].report.sending_elsewhere);
+
+    let once = sync_beside_another("elsewhere-once", 0).await;
+    assert_eq!(once.rounds.len(), 1, "{once:#?}");
+    assert!(once.rounds[0].report.sending_elsewhere);
+}

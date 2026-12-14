@@ -439,6 +439,10 @@ impl TestServer {
         self.with(|s| s.page_batches = n.max(1));
     }
 
+    pub(crate) fn pages(&self) -> u32 {
+        self.with(|s| s.page_batches)
+    }
+
     /// Lets every library store at most `bytes` of files, or any amount.
     pub fn allowance(&self, bytes: Option<u64>) {
         self.with(|s| s.allowance = bytes);
@@ -518,6 +522,41 @@ impl TestServer {
                 .flat_map(|opened| opened.changes)
                 .collect()
         })
+    }
+
+    /// Every change that two different envelopes of a library's log carry, once each: changes
+    /// a device sealed again rather than send what it sealed before. An envelope stored twice,
+    /// byte for byte, counts once.
+    pub fn sealed_twice(&self, keys: &LibraryKeys) -> Vec<Change> {
+        let envelopes: BTreeSet<Vec<u8>> = self.log(keys.id).into_iter().collect();
+        let opened: Vec<Vec<u8>> = envelopes.into_iter().collect();
+        let mut seen = HashSet::new();
+        let mut twice = Vec::new();
+        for envelope in opened {
+            let changes = self.with(|s| {
+                let library = s.libraries.get(&keys.id)?;
+                let key_of = |id: DeviceId| {
+                    library
+                        .devices
+                        .iter()
+                        .find(|d| !d.recovery && DeviceId::of(&d.public_key) == id)
+                        .map(|d| d.public_key)
+                };
+                open(&envelope, keys, key_of).ok().map(|o| o.changes)
+            });
+            for change in changes.into_iter().flatten() {
+                let id = (
+                    change.collection.clone(),
+                    change.gid,
+                    change.field.clone(),
+                    change.clock,
+                );
+                if !seen.insert(id) {
+                    twice.push(change);
+                }
+            }
+        }
+        twice
     }
 
     /// Devices every library lists, recovery keys left out, removed devices included.
@@ -600,7 +639,9 @@ impl TestServer {
     }
 
     /// Reads see only the first `horizon` envelopes of each log, as from a replica of the
-    /// server that lags; or all of it.
+    /// server that lags; or all of it. The protocol has a server never show a log shorter than
+    /// one it has served, so a horizon short of what a device has read is, to that device, a log
+    /// that lost envelopes: it stops with `LogFault::Behind` until the application resolves it.
     pub fn lag_reads(&self, horizon: Option<usize>) {
         self.with(|s| s.horizon = horizon);
     }

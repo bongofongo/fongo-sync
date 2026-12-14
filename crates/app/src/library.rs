@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fongo_sync_client::sqlite::{
@@ -9,6 +10,9 @@ use sqlx::{ConnectOptions, Connection, Sqlite, Transaction};
 
 use crate::Pacer;
 use crate::fence::{self, Refused};
+use crate::hosted::{PendingLink, Shown};
+use crate::notices::{self, Unseen};
+use crate::round::Rounds;
 
 /// An error of the application's, from its [`Hooks`] or [`Migrations`].
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -33,9 +37,16 @@ pub struct Config {
     /// Rows a step of collecting takes, in [`Library::settle`] and before the migrations. By
     /// default [`COLLECT_ROWS`].
     pub collect_rows: usize,
-    /// The database's write-lock budget, which [`Library::settle`] keeps to and which the
-    /// application's own bulk writers share. One per database: two databases never share one.
+    /// The database's write-lock budget, which [`Library::settle`] and [`Library::sync`] keep to
+    /// and which the application's own bulk writers share. One per database: two databases never
+    /// share one.
     pub pacer: Arc<Pacer>,
+    /// How a sync goes on when one round cannot finish it.
+    pub rounds: Rounds,
+    /// Where the library keeps what is its own beside the database: the [`crate::SyncLock`] that
+    /// keeps syncs of it in other processes apart from this one's. Without one, only syncs in this
+    /// process are kept apart.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -45,6 +56,8 @@ impl Config {
             registry,
             collect_rows: COLLECT_ROWS,
             pacer: Arc::new(Pacer::default()),
+            rounds: Rounds::default(),
+            state_dir: None,
         }
     }
 }
@@ -287,6 +300,14 @@ pub struct Library<H: Hooks = ()> {
     pacer: Arc<Pacer>,
     hooks: Arc<H>,
     collect_rows: usize,
+    rounds: Rounds,
+    state_dir: Option<Arc<Path>>,
+    unseen: Arc<tokio::sync::watch::Sender<Unseen>>,
+    /// The turn of the one sync at a time in this process.
+    pub(crate) turn: Arc<tokio::sync::Mutex<()>>,
+    /// The link to a hosted site under way, and what a status shows of it.
+    pub(crate) link: Arc<tokio::sync::Mutex<Option<PendingLink>>>,
+    pub(crate) shown: Arc<std::sync::Mutex<Option<Shown>>>,
 }
 
 impl<H: Hooks> Clone for Library<H> {
@@ -297,6 +318,12 @@ impl<H: Hooks> Clone for Library<H> {
             pacer: self.pacer.clone(),
             hooks: self.hooks.clone(),
             collect_rows: self.collect_rows,
+            rounds: self.rounds,
+            state_dir: self.state_dir.clone(),
+            unseen: self.unseen.clone(),
+            turn: self.turn.clone(),
+            link: self.link.clone(),
+            shown: self.shown.clone(),
         }
     }
 }
@@ -320,7 +347,7 @@ async fn kernel_state(conn: &mut SqliteConnection) -> Result<Kernel, Problem> {
 }
 
 /// Whether the database has any of the kernel's tables, of whatever layout.
-async fn kernel_present(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+pub(crate) async fn kernel_present(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     match installed(conn).await {
         Ok(present) => Ok(present),
         Err(KernelError::Sql(e)) => Err(e),
@@ -352,7 +379,7 @@ async fn broken_keys(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
 
 /// The kernel's work for one step.
 #[derive(Clone, Copy)]
-enum Step {
+pub(crate) enum Step {
     /// At open: resume capture suspended, or else install with the smallest step.
     Open,
     /// Resume capture suspended, take an upgrade's next install step, or else collect a step.
@@ -363,6 +390,11 @@ enum Step {
     CollectAll,
     /// Resume capture, suspended for the migrations, with what they wrote as the baseline.
     Baseline,
+    /// Before a sync's round: resume capture suspended, or else an install step.
+    Prepare,
+    /// After a create or join: the smallest first step of an install, with the server's limit
+    /// on envelopes, which the install keeps to and records.
+    Install { max: Option<u64> },
 }
 
 impl<H: Hooks> Library<H> {
@@ -401,6 +433,12 @@ impl<H: Hooks> Library<H> {
             pacer: config.pacer,
             hooks: Arc::new(hooks),
             collect_rows: config.collect_rows.max(1),
+            rounds: config.rounds,
+            state_dir: config.state_dir.map(Arc::from),
+            unseen: Arc::new(tokio::sync::watch::Sender::new(Unseen::default())),
+            turn: Arc::default(),
+            link: Arc::default(),
+            shown: Arc::default(),
         };
         let mut conn = library.connect().await.map_err(OpenError::Database)?;
         let opened = library.open_on(&mut conn, migrations).await;
@@ -667,7 +705,7 @@ impl<H: Hooks> Library<H> {
     /// One transaction of the kernel's work, between the application's hooks, counted by the
     /// pacer. `None` where there was nothing to do: no kernel tables, as when another connection
     /// left sync since the library looked, or nothing to collect from before an upgrade.
-    async fn step(
+    pub(crate) async fn step(
         &self,
         conn: &mut SqliteConnection,
         step: Step,
@@ -678,7 +716,7 @@ impl<H: Hooks> Library<H> {
             .map_err(Problem::of_sql)?;
         let hold = self.pacer.begin();
         let kernel = kernel_state(&mut tx).await?;
-        if matches!(kernel, Kernel::Absent)
+        if (matches!(kernel, Kernel::Absent) && !matches!(step, Step::Install { .. }))
             || matches!((step, kernel), (Step::Collect, Kernel::Older))
         {
             return Ok(None);
@@ -717,6 +755,9 @@ impl<H: Hooks> Library<H> {
         step: Step,
         kernel: Kernel,
     ) -> Result<Collected, Problem> {
+        if matches!(step, Step::Open | Step::Install { .. } | Step::Baseline) {
+            notices::create(conn).await.map_err(Problem::of_sql)?;
+        }
         self.hooks.before(conn).await.map_err(Problem::Hook)?;
         let collected = self
             .kernel_step(conn, step, kernel)
@@ -736,6 +777,12 @@ impl<H: Hooks> Library<H> {
         kernel: Kernel,
     ) -> Result<Collected, KernelError> {
         let replica = &self.replica;
+        if let Step::Install { max } = step {
+            let replica = Replica::clone(replica).with_max_envelope(max);
+            let collected = replica.install_step(conn, OPEN_STEP_ROWS).await?;
+            replica.record_max_envelope(conn, max).await?;
+            return Ok(collected);
+        }
         if matches!(step, Step::Baseline) {
             return replica.resume_reported(conn, Resume::Baseline).await;
         }
@@ -745,6 +792,7 @@ impl<H: Hooks> Library<H> {
         }
         match (step, kernel) {
             (Step::Open, _) => replica.install_step(conn, OPEN_STEP_ROWS).await,
+            (Step::Prepare, _) => replica.install_step(conn, self.collect_rows).await,
             (Step::Next, Kernel::Older) => replica.install_step(conn, self.collect_rows).await,
             (Step::CollectAll, _) => replica.collect_reported(conn).await,
             _ => replica.collect_step(conn, self.collect_rows).await,
@@ -758,6 +806,22 @@ impl<H: Hooks> Library<H> {
 
     pub fn replica(&self) -> &Replica {
         &self.replica
+    }
+
+    pub(crate) fn database_options(&self) -> &SqliteConnectOptions {
+        &self.database
+    }
+
+    pub(crate) fn rounds_policy(&self) -> Rounds {
+        self.rounds
+    }
+
+    pub(crate) fn state_dir(&self) -> Option<&Path> {
+        self.state_dir.as_deref()
+    }
+
+    pub(crate) fn unseen_sender(&self) -> &tokio::sync::watch::Sender<Unseen> {
+        &self.unseen
     }
 
     /// The database's write-lock budget, for the application's own bulk writers to share.

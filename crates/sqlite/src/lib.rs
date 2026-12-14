@@ -69,8 +69,8 @@
 //!
 //! # Reserved names
 //!
-//! Names beginning `fongo_`, in any case, are reserved to the kernel and its client, for tables,
-//! indexes and triggers; a registry naming such a table is refused. What the kernel does to
+//! Names beginning `fongo_`, in any case, are reserved to the kernel, its client and
+//! `fongo-sync-app`, for tables, indexes and triggers; a registry naming such a table is refused. What the kernel does to
 //! objects so named: `install`, `install_step`, `resume`, `suspend` and `uninstall` drop the
 //! capture triggers, those named `fongo_<collection>_ai`, `_au` or `_ad`, or
 //! `fongo_<collection>$moved_au`, whose body marks rows in

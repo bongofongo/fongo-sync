@@ -1,0 +1,419 @@
+use std::fs::{File, OpenOptions, TryLockError};
+use std::future::Future;
+use std::path::Path;
+use std::time::Duration;
+
+use fongo_sync_client::sqlite::core::Change;
+use fongo_sync_client::sqlite::{self, Applied, Collected, Error as KernelError, Replica};
+use fongo_sync_client::{Apply, Credentials, Error as ClientError, Pace, SyncReport, Transport};
+use sqlx::sqlite::SqliteConnection;
+use sqlx::{ConnectOptions, Connection};
+
+use crate::library::{Hooks, Library, Problem, Step};
+use crate::notices::{self, NoticesError};
+use crate::schedule::{Ended, SyncFailure};
+
+/// The file in a library's state directory whose OS lock is the turn of the one sync of the
+/// library at a time across processes. It is never removed: two holders could then lock two
+/// files.
+pub const SYNC_LOCK_FILE: &str = "sync.lock";
+
+/// How a sync goes on when one round cannot finish it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rounds {
+    /// Tries after the first when another connection holds the database. Default 4.
+    pub busy_retries: u32,
+    /// The wait after the first busy try, doubled after each one after it. Default 100 ms.
+    pub busy_backoff: Duration,
+    /// How long each try waits for the write lock, shorter than the application's own: a sync
+    /// that finds the database locked gives way and tries again rather than wait, since in
+    /// rollback-journal mode two waiting writers can only fail anyway. Default 1 s.
+    pub busy_timeout: Duration,
+    /// Rounds a sync runs again after another sync on the same database held its changes back
+    /// ([`SyncReport::sending_elsewhere`]). Default 2.
+    pub elsewhere_rounds: u32,
+}
+
+impl Default for Rounds {
+    fn default() -> Rounds {
+        Rounds {
+            busy_retries: 4,
+            busy_backoff: Duration::from_millis(100),
+            busy_timeout: Duration::from_secs(1),
+            elsewhere_rounds: 2,
+        }
+    }
+}
+
+/// One round of a sync: the pace it started with and what the client reported.
+#[derive(Debug)]
+pub struct Round {
+    /// How long writers had held the write lock, counted by the library's pacer, as the round
+    /// began: the sync pauses where one longer sync would have.
+    pub held_before: Duration,
+    /// What the steps before the round collected: capture resumed, or an install step.
+    pub prepared: Collected,
+    pub report: SyncReport,
+}
+
+/// What [`Library::sync`] did, round by round.
+#[derive(Debug, Default)]
+pub struct Synced {
+    pub rounds: Vec<Round>,
+    /// Tries that found the database locked by another connection and were made again.
+    pub busy_retries: u32,
+}
+
+impl Synced {
+    /// The last round's report: what the sync leaves standing, such as [`SyncReport::head`].
+    pub fn last(&self) -> Option<&SyncReport> {
+        self.rounds.last().map(|r| &r.report)
+    }
+
+    /// Changes received over every round.
+    pub fn received(&self) -> usize {
+        self.rounds.iter().map(|r| r.report.received).sum()
+    }
+
+    /// Changes sent over every round.
+    pub fn sent(&self) -> usize {
+        self.rounds.iter().map(|r| r.report.sent).sum()
+    }
+}
+
+/// Why [`Library::sync`] failed. Nothing of the round that failed was kept; what earlier rounds
+/// committed stays.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SyncError {
+    /// Another process holds the library's sync lock: its sync, create, join or leave runs.
+    #[error("this library is being synced by another program")]
+    Busy,
+    /// The database has no kernel tables: sync is off for it. [`Library::purge`] says so too
+    /// where they hold nothing of the library it was given, as after a leave.
+    #[error("sync is off for this library")]
+    Off,
+    /// [`Library::purge`] was given a time more than a day after now, as a time in milliseconds
+    /// rather than seconds would be; both are seconds since the Unix epoch.
+    #[error("a purge was asked to clear rows deleted up to a day or more from now")]
+    PurgeAhead { before: u64, now: u64 },
+    /// The steps before a round failed: resuming capture or an install step.
+    #[error("sync could not prepare this library")]
+    Prepare(#[source] Problem),
+    #[error(transparent)]
+    Client(ClientError),
+    #[error("the library's sync lock could not be taken")]
+    Lock(#[source] std::io::Error),
+    #[error("the library's database could not be opened")]
+    Database(#[source] sqlx::Error),
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
+}
+
+impl SyncFailure for SyncError {
+    fn ended(&self) -> Ended {
+        match self {
+            SyncError::Busy => Ended::NoAttempt,
+            SyncError::Client(e) => e.ended(),
+            _ => Ended::Failed,
+        }
+    }
+}
+
+/// The OS lock on a library's [`SYNC_LOCK_FILE`], released when dropped and by the OS when the
+/// process ends.
+#[derive(Debug)]
+pub struct SyncLock {
+    _file: File,
+}
+
+impl SyncLock {
+    /// The lock, or [`SyncError::Busy`] at once if another holds it.
+    pub fn take(state_dir: &Path) -> Result<SyncLock, SyncError> {
+        std::fs::create_dir_all(state_dir).map_err(SyncError::Lock)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(state_dir.join(SYNC_LOCK_FILE))
+            .map_err(SyncError::Lock)?;
+        match file.try_lock() {
+            Ok(()) => Ok(SyncLock { _file: file }),
+            Err(TryLockError::WouldBlock) => Err(SyncError::Busy),
+            Err(TryLockError::Error(e)) => Err(SyncError::Lock(e)),
+        }
+    }
+}
+
+/// The application's [`Apply`] with the pace the library's pacer gives the round, keeping what
+/// each of its transactions tells as notices in that transaction, at `at`.
+struct Paced<'a, A> {
+    apply: &'a mut A,
+    pace: Pace,
+    at: i64,
+}
+
+fn noticed(error: NoticesError) -> ClientError {
+    match error {
+        NoticesError::Database(e) => ClientError::Database(sqlite::Error::Sql(e)),
+        other => ClientError::Application(Box::new(other)),
+    }
+}
+
+impl<A: Apply> Apply for Paced<'_, A> {
+    async fn apply(
+        &mut self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        changes: &[Change],
+    ) -> Result<Applied, ClientError> {
+        let applied = self.apply.apply(conn, replica, changes).await?;
+        notices::keep(conn, &notices::of_applied(&applied), self.at)
+            .await
+            .map_err(noticed)?;
+        Ok(applied)
+    }
+
+    async fn collect(
+        &mut self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        rows: usize,
+    ) -> Result<Collected, ClientError> {
+        let collected = self.apply.collect(conn, replica, rows).await?;
+        notices::keep(conn, &notices::of_collected(&collected), self.at)
+            .await
+            .map_err(noticed)?;
+        Ok(collected)
+    }
+
+    async fn caught_up(
+        &mut self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+    ) -> Result<Option<Applied>, ClientError> {
+        let applied = self.apply.caught_up(conn, replica).await?;
+        if let Some(applied) = &applied {
+            notices::keep(conn, &notices::of_applied(applied), self.at)
+                .await
+                .map_err(noticed)?;
+        }
+        Ok(applied)
+    }
+
+    fn between(
+        &mut self,
+        conn: &mut SqliteConnection,
+    ) -> impl Future<Output = Result<(), ClientError>> + Send {
+        self.apply.between(conn)
+    }
+
+    fn pace(&self) -> Pace {
+        self.pace
+    }
+
+    fn keeps_conflicts(&self) -> bool {
+        self.apply.keeps_conflicts()
+    }
+}
+
+/// How one try of a round ended.
+enum Tried {
+    Done(Box<Round>),
+    /// Another connection held the database: the error, should no try find it free.
+    Busy(SyncError),
+    ResolvedMeanwhile,
+    Failed(SyncError),
+}
+
+impl<H: Hooks> Library<H> {
+    /// Syncs the library with the server `transport` reaches, as `credentials`, in as many rounds
+    /// as it takes, one at a time on the library: the turn in this process, and where the library
+    /// has a state directory ([`crate::Config::state_dir`]), its [`SyncLock`] across processes,
+    /// which fails at once with [`SyncError::Busy`] where another holds it.
+    ///
+    /// Each try opens a connection of its own with [`Rounds::busy_timeout`] and closes it before
+    /// the next, so nothing that might hold the write lock outlives the try. A round first takes,
+    /// in a transaction of its own between the library's [`Hooks`], what an open would: capture
+    /// suspended resumes sending what was written meanwhile, or else an install step; then the
+    /// client's sync runs with `apply`, paced by the library's pacer, which counts what each
+    /// round held for the next. Rounds go on while the client reports [`SyncReport::more`], and
+    /// up to [`Rounds::elsewhere_rounds`] while another sync on the database is sending; a try
+    /// that finds the database locked is made again after a wait doubling from
+    /// [`Rounds::busy_backoff`], up to [`Rounds::busy_retries`] times, as is one the client
+    /// reports [`ClientError::ResolvedMeanwhile`] for.
+    pub async fn sync<T: Transport, A: Apply>(
+        &self,
+        transport: &T,
+        credentials: &Credentials,
+        now: impl Fn() -> u64 + Sync,
+        apply: &mut A,
+    ) -> Result<Synced, SyncError> {
+        let turn = self.turn.lock().await;
+        let lock = match self.state_dir() {
+            Some(dir) => Some(SyncLock::take(dir)?),
+            None => None,
+        };
+        let synced = self.rounds(transport, credentials, &now, apply).await;
+        drop(lock);
+        drop(turn);
+        synced
+    }
+
+    async fn rounds<T: Transport, A: Apply>(
+        &self,
+        transport: &T,
+        credentials: &Credentials,
+        now: &(impl Fn() -> u64 + Sync),
+        apply: &mut A,
+    ) -> Result<Synced, SyncError> {
+        let policy = self.rounds_policy();
+        let mut synced = Synced::default();
+        let (mut busy, mut elsewhere) = (0, 0);
+        loop {
+            match self.try_round(transport, credentials, now, apply).await {
+                Tried::Done(round) => {
+                    busy = 0;
+                    let report = &round.report;
+                    let again = report.more
+                        || (report.sending_elsewhere && elsewhere < policy.elsewhere_rounds);
+                    if report.sending_elsewhere {
+                        elsewhere += 1;
+                        if again {
+                            tokio::time::sleep(policy.busy_backoff).await;
+                        }
+                    }
+                    synced.rounds.push(*round);
+                    if !again {
+                        return Ok(synced);
+                    }
+                }
+                Tried::Busy(_) if busy < policy.busy_retries => {
+                    let backoff = policy.busy_backoff * 2u32.pow(busy);
+                    tokio::time::sleep(backoff).await;
+                    // How long the try held the lock is unknown: a wait shorter than the pause is
+                    // followed by the pause.
+                    if backoff < self.pacer().pause() {
+                        self.pacer().after_another_writer();
+                    }
+                    busy += 1;
+                    synced.busy_retries += 1;
+                }
+                Tried::ResolvedMeanwhile if busy < policy.busy_retries => busy += 1,
+                Tried::ResolvedMeanwhile => {
+                    return Err(SyncError::Client(ClientError::ResolvedMeanwhile));
+                }
+                Tried::Busy(e) | Tried::Failed(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn try_round<T: Transport, A: Apply>(
+        &self,
+        transport: &T,
+        credentials: &Credentials,
+        now: &(impl Fn() -> u64 + Sync),
+        apply: &mut A,
+    ) -> Tried {
+        let options = self
+            .database_options()
+            .clone()
+            .busy_timeout(self.rounds_policy().busy_timeout);
+        let mut conn = match options.connect().await {
+            Ok(conn) => conn,
+            Err(e) if sqlx_busy(&e) => return Tried::Busy(SyncError::Database(e)),
+            Err(e) => return Tried::Failed(SyncError::Database(e)),
+        };
+        let tried = self
+            .round_on(&mut conn, transport, credentials, now, apply)
+            .await;
+        self.publish_unseen(&mut conn).await;
+        let _ = conn.close().await;
+        tried
+    }
+
+    async fn round_on<T: Transport, A: Apply>(
+        &self,
+        conn: &mut SqliteConnection,
+        transport: &T,
+        credentials: &Credentials,
+        now: &(impl Fn() -> u64 + Sync),
+        apply: &mut A,
+    ) -> Tried {
+        let pacer = self.pacer();
+        pacer.ready().await;
+        let prepared = match self.step(conn, Step::Prepare).await {
+            Ok(Some(collected)) => collected,
+            Ok(None) => return Tried::Failed(SyncError::Off),
+            Err(Problem::Busy) => return Tried::Busy(SyncError::Prepare(Problem::Busy)),
+            Err(problem) => return Tried::Failed(SyncError::Prepare(problem)),
+        };
+        pacer.ready().await;
+        let pace = pacer.pace_for_sync(apply.pace());
+        let held_before = pace.held;
+        let at = i64::try_from(now()).unwrap_or(i64::MAX);
+        let mut paced = Paced { apply, pace, at };
+        let report = fongo_sync_client::sync_with(
+            conn,
+            self.replica(),
+            transport,
+            credentials,
+            now,
+            &mut paced,
+        )
+        .await;
+        match report {
+            Ok(report) => {
+                pacer.synced(report.held);
+                if let Err(error) = keep_round(conn, &report, at).await {
+                    tracing::warn!(%error, "what a round told could not be kept");
+                }
+                Tried::Done(Box::new(Round {
+                    held_before,
+                    prepared,
+                    report,
+                }))
+            }
+            Err(e) if client_busy(&e) => Tried::Busy(SyncError::Client(e)),
+            Err(ClientError::ResolvedMeanwhile) => Tried::ResolvedMeanwhile,
+            Err(e) => Tried::Failed(SyncError::Client(e)),
+        }
+    }
+}
+
+/// Keeps, in a transaction of its own, what a round that succeeded told beyond its applies and
+/// what it found standing.
+async fn keep_round(
+    conn: &mut SqliteConnection,
+    report: &SyncReport,
+    at: i64,
+) -> Result<(), NoticesError> {
+    let mut tx = conn
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(NoticesError::Database)?;
+    notices::keep(&mut tx, &notices::of_round(report), at).await?;
+    notices::keep_found(&mut tx, &notices::found_of(report, at)).await?;
+    tx.commit().await.map_err(NoticesError::Database)
+}
+
+/// SQLITE_BUSY or SQLITE_LOCKED, with any extended code.
+fn sqlite_busy(code: i32) -> bool {
+    matches!(code & 0xff, 5 | 6)
+}
+
+fn sqlx_busy(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .and_then(|c| c.parse::<i32>().ok())
+        .is_some_and(sqlite_busy)
+}
+
+/// Whether the client's sync failed because another connection held the database.
+fn client_busy(e: &ClientError) -> bool {
+    match e {
+        ClientError::Database(sqlite::Error::Sql(e)) => sqlx_busy(e),
+        ClientError::Database(sqlite::Error::Sqlite { code, .. }) => sqlite_busy(*code),
+        _ => false,
+    }
+}

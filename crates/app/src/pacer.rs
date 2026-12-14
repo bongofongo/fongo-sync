@@ -97,18 +97,25 @@ impl Pacer {
     /// Call it in the writer's turn, right before it takes the lock: what it waits for is what
     /// the writers before it held.
     pub async fn ready(&self) {
-        let until = {
-            let mut state = self.state();
-            if state.held >= self.hold {
-                state.held = Duration::ZERO;
-                let free = state.ended.map(|ended| ended + self.pause);
-                state.free_until = state.free_until.max(free);
-            }
-            state.free_until
-        };
-        if let Some(until) = until {
+        if let Some(until) = self.free_until() {
             tokio::time::sleep_until(until).await;
         }
+    }
+
+    /// Whether [`Pacer::ready`] would answer at once.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.free_until()
+            .is_none_or(|until| until <= Instant::now())
+    }
+
+    fn free_until(&self) -> Option<Instant> {
+        let mut state = self.state();
+        if state.held >= self.hold {
+            state.held = Duration::ZERO;
+            let free = state.ended.map(|ended| ended + self.pause);
+            state.free_until = state.free_until.max(free);
+        }
+        state.free_until
     }
 
     /// Starts counting a transaction that has just taken the lock, after [`Pacer::ready`]. The
