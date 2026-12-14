@@ -90,11 +90,15 @@ pub enum Feature {
 
 impl Error {
     /// What this error says about the device's place in the library, when the server refused a
-    /// request for one of the reasons [`Standing`] lists; `None` for every other error. The error
-    /// itself is unchanged: it is still [`Error::Server`] with the code the server sent.
+    /// request for one of the reasons [`Standing`] lists, or answered with a device list that
+    /// lacks this device ([`Error::NotListed`]); `None` for every other error. The error itself is
+    /// unchanged: it is still [`Error::Server`] with the code the server sent.
     pub fn standing(&self) -> Option<Standing> {
-        let Error::Server { code, .. } = self else {
-            return None;
+        let code = match self {
+            Error::Server { code, .. } => code,
+            Error::NotListed { removed: true } => return Some(Standing::DeviceRemoved),
+            Error::NotListed { removed: false } => return Some(Standing::NotAMember),
+            _ => return None,
         };
         Some(match code {
             ErrorCode::DeviceRemoved => Standing::DeviceRemoved,
@@ -136,6 +140,9 @@ mod tests {
             (ErrorCode::DeviceLimit, Standing::DeviceLimit),
         ];
         assert!(!refused(ErrorCode::QuotaExceeded).is_temporary());
+        let listed = |removed| Error::NotListed { removed }.standing();
+        assert_eq!(listed(true), Some(Standing::DeviceRemoved));
+        assert_eq!(listed(false), Some(Standing::NotAMember));
         for (code, standing) in cases {
             assert_eq!(refused(code).standing(), Some(standing), "{code:?}");
         }

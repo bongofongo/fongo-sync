@@ -152,6 +152,15 @@ pub enum Error {
     /// the request for them.
     #[error("the server does not offer {0:?}")]
     NotOffered(crate::Feature),
+    /// The library's device list, in the documented form, lacks this device, or lists it removed
+    /// (`removed`), though the server answered this device's request with it: from
+    /// [`crate::list_devices`], and [`crate::remove_device`] naming another device. A server that
+    /// knows the list lacks the asker refuses the request instead, so this comes from one
+    /// answering across a removal or not keeping to the protocol. [`Error::standing`] reads it as
+    /// those refusals: [`crate::Standing::DeviceRemoved`] where it is listed removed,
+    /// [`crate::Standing::NotAMember`] where it is not listed.
+    #[error("the device list lacks this device, or lists it removed")]
+    NotListed { removed: bool },
 }
 
 impl Error {

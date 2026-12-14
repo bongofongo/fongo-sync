@@ -16,10 +16,6 @@ use crate::membership::{
 use crate::notices::Told;
 use crate::round::{SyncError, Synced};
 
-/// The client's words for a device list in the documented form that lacks this device, or lists
-/// it removed; any other malformed list is the server's fault.
-const UNLISTED: &str = "the device list lacks this device, or lists it removed";
-
 /// A remake as its caller asked for it.
 #[derive(Debug, Clone, Copy)]
 pub struct Remake<'a> {
@@ -500,7 +496,7 @@ async fn registered<T: Transport, S: CredentialStore>(
             code: fongo_sync_client::protocol::api::ErrorCode::LibraryExists,
             ..
         } => match fongo_sync_client::list_devices(transport, &identity.credentials, now).await {
-            Err(ClientError::MalformedResponse(UNLISTED)) => {
+            Err(ClientError::NotListed { .. }) => {
                 drop_next(store).await?;
                 return Err(MembershipError::Refused(refused));
             }

@@ -56,9 +56,10 @@ impl DeviceList {
 
 /// Reads the library's devices, signed by this device.
 ///
-/// Fails with [`Error::MalformedResponse`] when the list does not hold this device, not removed,
-/// or the library's recovery key: neither can be true of a server that answers this device at
-/// all. Refused [`crate::Standing::DeviceRemoved`] once this device was removed.
+/// Fails with [`Error::NotListed`] when the list does not hold this device, not removed, and with
+/// [`Error::MalformedResponse`] when it lacks the library's recovery key: neither can be true of a
+/// server that keeps to the protocol and answers this device at all. Refused
+/// [`crate::Standing::DeviceRemoved`] once this device was removed.
 pub async fn list_devices<T: Transport>(
     transport: &T,
     credentials: &Credentials,
@@ -90,14 +91,16 @@ pub(crate) fn device_list(
 ) -> Result<DeviceList, Error> {
     let me = credentials.device().verifying_key();
     let recovery = credentials.library().recovery_signing_key().verifying_key();
-    if !devices
-        .devices
-        .iter()
-        .any(|d| d.public_key == me && !d.recovery && !d.removed)
-    {
-        return Err(Error::MalformedResponse(
-            "the device list lacks this device, or lists it removed",
-        ));
+    let mine = || {
+        devices
+            .devices
+            .iter()
+            .filter(|d| d.public_key == me && !d.recovery)
+    };
+    if !mine().any(|d| !d.removed) {
+        return Err(Error::NotListed {
+            removed: mine().next().is_some(),
+        });
     }
     if !devices
         .devices
@@ -178,8 +181,9 @@ pub enum Removal {
 /// request for the server's capabilities, when the server does not offer removal: tell the user
 /// that this server cannot remove devices. Naming the recovery key, which [`list_devices`] never
 /// lists, is refused [`ErrorCode::Forbidden`]. An answer that lists `device` not removed or as
-/// the recovery key, that lacks the library's recovery key, or that does not list this device,
-/// removed when it named itself and not removed otherwise, is [`Error::MalformedResponse`].
+/// the recovery key, that lacks the library's recovery key, or that does not list this device
+/// removed when it named itself, is [`Error::MalformedResponse`]; one that does not list this
+/// device not removed when it named another is [`Error::NotListed`].
 pub async fn remove_device<T: Transport>(
     transport: &T,
     credentials: &Credentials,
