@@ -288,7 +288,9 @@ carrying it a few changes past `Pace::seal` where it must; collecting holds back
 `too_large`, a row whose set write seals to an envelope longer than the server accepts though each
 of its fields fits alone, naming the set's field with the longest value; and a receiving sync
 holds envelopes together a while longer where one ends inside a set write that the next goes on
-with, as a device of an earlier version cuts them, up to twice `Pace::apply`. Where a field of a
+with, as a device of an earlier version cuts them, up to twice `Pace::apply`. The hold covers
+that device's envelopes where they follow one another in the log; where another device's envelope
+lands between two parts of the write, the parts are applied apart. Where a field of a
 set reports conflicts, a local write to the set and a remote one are reported once, in
 `Applied::set_conflicts` (`SetConflict`), with the base, local and remote value of every field of
 the set, those that report no conflicts included, and which write won the set.
