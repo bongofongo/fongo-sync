@@ -1354,11 +1354,15 @@ mod tests {
         })]
 
         /// Remembered facts answer every question as the facts do, and a question asked again
-        /// starts no statement.
+        /// starts no statement. The same fields are asked about with a second list of values,
+        /// each `shift` along from the first, under the same memory, so an answer kept for one
+        /// value never serves another: 0.0, -0.0 and NaN share an integer part, and holders asked
+        /// about other values of the same fields must not get the first values' answer.
         #[test]
         fn remembered_facts_answer_as_the_facts_and_read_each_question_once(
             raw in proptest::collection::vec(any::<(u8, u8, u8, u8, u8, u8)>(), 0..120),
             asked in proptest::collection::vec((0..4u8, any::<u8>(), 1..4u8), 1..4),
+            shift in 1..14u8,
         ) {
             let schema = schema();
             let (db, started) = open_counting();
@@ -1369,20 +1373,26 @@ mod tests {
                 }
             }
             let gids: Vec<Gid> = (0..4).map(|g| Gid([10 + g; 16])).collect();
-            let fields: Vec<(&str, Vec<Value>)> = asked
-                .iter()
-                .map(|&(f, v, n)| {
-                    let values = (0..n).map(|k| value(v.wrapping_add(k * 2))).collect();
-                    (["p", "r", "o", DELETED][usize::from(f)], values)
-                })
-                .collect();
+            let fields = |shift: u8| -> Vec<(&str, Vec<Value>)> {
+                asked
+                    .iter()
+                    .map(|&(f, v, n)| {
+                        let v = v.wrapping_add(shift);
+                        let values = (0..n).map(|k| value(v.wrapping_add(k * 2))).collect();
+                        (["p", "r", "o", DELETED][usize::from(f)], values)
+                    })
+                    .collect()
+            };
+            let (fields, others) = (fields(0), fields(shift));
             let remembered = Remembered::new(&db);
             let first = answers(&remembered, &schema, &gids, &fields);
+            let second = answers(&remembered, &schema, &gids, &others);
             prop_assert_eq!(&first, &answers(&facts, &schema, &gids, &fields));
+            prop_assert_eq!(&second, &answers(&facts, &schema, &gids, &others));
             let before = started.load(AtomicOrdering::Relaxed);
-            let again = answers(&remembered, &schema, &gids, &fields);
-            prop_assert_eq!(&again, &first);
-            prop_assert_eq!(started.load(AtomicOrdering::Relaxed) - before, 1, "only gids() is read again");
+            prop_assert_eq!(&answers(&remembered, &schema, &gids, &fields), &first);
+            prop_assert_eq!(&answers(&remembered, &schema, &gids, &others), &second);
+            prop_assert_eq!(started.load(AtomicOrdering::Relaxed) - before, 2, "only gids() is read again");
             drop(remembered);
             db.check().unwrap();
         }
