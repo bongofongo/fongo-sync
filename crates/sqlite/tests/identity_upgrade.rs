@@ -415,6 +415,26 @@ async fn a_series_left_standing_by_the_upgrade_names_its_group_among_others() {
         let one_by_one: Vec<_> = order.iter().map(|&id| alone[id as usize - 1]).collect();
         assert_eq!(together, one_by_one, "{order:?}");
     }
+    let listed = peer
+        .replica
+        .gids_in(&mut peer.conn, "series")
+        .await
+        .unwrap();
+    assert_eq!(
+        listed,
+        [
+            ("[1]".to_string(), alone[0].unwrap()),
+            ("[2]".to_string(), alone[1].unwrap()),
+            ("[3]".to_string(), alone[2].unwrap()),
+        ]
+    );
+    assert_eq!(
+        peer.replica
+            .gids_in(&mut peer.conn, "no_such")
+            .await
+            .unwrap(),
+        []
+    );
 }
 
 async fn made(peer: &mut Peer, gid: fongo_sync_sqlite::core::Gid) -> Option<Made> {

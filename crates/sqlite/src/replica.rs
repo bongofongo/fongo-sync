@@ -4348,6 +4348,43 @@ impl Replica {
         .await
     }
 
+    /// Every key of `collection` that [`Replica::gid_for_key`] answers for, with its answer, in
+    /// key order, read at once from one state of the database: minted and natural collections
+    /// alike, so that an application reads them all without reading the kernel's tables. Empty
+    /// for a collection the registry lacks.
+    pub async fn gids_in(
+        &self,
+        conn: &mut SqliteConnection,
+        collection: &str,
+    ) -> Result<Vec<(String, Gid)>> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                state(db)?.current()?;
+                if self.registry.index(collection).is_none() {
+                    return Ok(Vec::new());
+                }
+                let rows = db.query(
+                    "SELECT key, gid FROM fongo_ids WHERE collection = ?1 ORDER BY key",
+                    &[Value::Text(collection.into())],
+                )?;
+                let ev = self.evaluator();
+                let facts = Facts { db };
+                let mut session = ev.session(&facts);
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let gid = as_gid(&r[1])?;
+                    let canonical = session
+                        .target(collection, gid)
+                        .map_or(gid, |t| t.canonical);
+                    out.push((as_text(&r[0])?.to_string(), canonical));
+                }
+                db.check()?;
+                Ok(out)
+            })
+        })
+        .await
+    }
+
     /// Everything this replica holds that decides what its rows show; see [`Inspection`].
     pub async fn inspect(&self, conn: &mut SqliteConnection) -> Result<Inspection> {
         with_db(conn, |db| db.reading(|db| self.inspect_in(db))).await
