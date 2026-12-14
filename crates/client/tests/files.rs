@@ -864,15 +864,19 @@ impl World {
         }
         // Every content the run asked the server about that it lacks and the store holds is
         // queued, whatever the store answered about it, unless the state no longer refers to it.
+        // Only the look moves a content to the run's time, as naming one anew moves its time too;
+        // one kept there before the run was asked about by an earlier run in the same second.
         if up && named.is_some() {
             let files = server.files(self.keys.id);
             let key = self.keys.file_name_key();
+            let asked = server.time() as i64;
             for (file, at) in device.named().await {
                 let was = looked_before
                     .iter()
                     .find(|(f, _)| *f == file)
                     .map(|(_, a)| *a);
-                if was.is_none_or(|was| at <= was)
+                if at != asked
+                    || was == Some(asked)
                     || !device.store.holds(&file)
                     || files.is_complete(&key.blob_id(&file.hash))
                     || !device
@@ -1911,25 +1915,7 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
     let steps = env("FONGO_FILES_STEPS", 300);
     let mut total = Tally::default();
     for seed in first..first + env("FONGO_FILES_CASES", 8) {
-        let mut rng = Rng::new(seed);
-        let mut world = World::new(seed).await;
-        world.server.with(|s| {
-            s.caps.blobs = true;
-            s.caps.device_removal = true;
-            s.caps.max_query_ids = Some(1 + (seed % 3) as u32);
-            s.caps.blob_wait_days = Some(1 + (seed % 2) as u32);
-            s.caps.max_page_batches = Some(1 + (seed % 4) as u32);
-            s.store_again = seed % 5 == 0;
-            if seed % 3 == 0 {
-                s.max_records = Some(6);
-            }
-        });
-        world.skips = seed % 3 == 2;
-        for _ in 0..steps {
-            world.step(&mut rng, true).await;
-        }
-        world.tally.early = world.tally.deleted;
-        world.quiet(&mut rng).await;
+        let world = schedule(seed, steps).await;
         let tally = &world.tally;
         println!("seed {seed}: {tally:?}");
         total.steps += tally.steps;
@@ -1964,6 +1950,41 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         total.refused_named > 0,
         "no upload set aside as too large was found while its device was due to ask about it"
     );
+}
+
+/// Seed 49 of the schedules above: a content named anew during an upload run whose query then
+/// failed, so its time moved forward without the look asking about it.
+#[tokio::test]
+async fn the_schedule_of_seed_49_holds() {
+    let world = schedule(49, 300).await;
+    assert!(
+        world.tally.renamed > 0,
+        "nothing was named anew during a run"
+    );
+}
+
+/// One schedule of `steps` random steps from `seed`, and its quiet end.
+async fn schedule(seed: u64, steps: u64) -> World {
+    let mut rng = Rng::new(seed);
+    let mut world = World::new(seed).await;
+    world.server.with(|s| {
+        s.caps.blobs = true;
+        s.caps.device_removal = true;
+        s.caps.max_query_ids = Some(1 + (seed % 3) as u32);
+        s.caps.blob_wait_days = Some(1 + (seed % 2) as u32);
+        s.caps.max_page_batches = Some(1 + (seed % 4) as u32);
+        s.store_again = seed.is_multiple_of(5);
+        if seed.is_multiple_of(3) {
+            s.max_records = Some(6);
+        }
+    });
+    world.skips = seed % 3 == 2;
+    for _ in 0..steps {
+        world.step(&mut rng, true).await;
+    }
+    world.tally.early = world.tally.deleted;
+    world.quiet(&mut rng).await;
+    world
 }
 
 impl Device {
