@@ -296,6 +296,7 @@ impl Dev {
             "fongo_client_retiring",
             "fongo_client_uploads",
             "fongo_client_downloads",
+            "fongo_client_named",
             "fongo_client_conflicts",
             "fongo_client_moved",
         ] {
@@ -521,6 +522,8 @@ async fn a_row_in_every_table(dev: &mut Dev) {
         "INSERT INTO fongo_client_downloads
             (library, hash, size, queued_at, tries, requested, chunks_done, partial, retry_at)
          VALUES (?1, x'11', 9, 7, 2, 1, 1, x'0102', 99)",
+        "INSERT INTO fongo_client_named (library, hash, size, checked_at)
+         VALUES (?1, zeroblob(32), 9, 5)",
         "INSERT INTO fongo_client_conflicts
             (library, batch, collection, gid, field, local, remote, remote_won)
          VALUES (?1, 1, 'books', zeroblob(16), 'title', x'00', x'00', 1)",
@@ -572,6 +575,7 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
         ("fongo_client_retiring", "DELETE"),
         ("fongo_client_uploads", "DELETE"),
         ("fongo_client_downloads", "DELETE"),
+        ("fongo_client_named", "DELETE"),
         ("fongo_client_moved", "DELETE"),
         ("fongo_client_moved", "UPDATE"),
         ("fongo_client_moved", "INSERT"),
@@ -648,6 +652,7 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
         "fongo_client_unclaimed",
         "fongo_client_retiring",
         "fongo_client_uploads",
+        "fongo_client_named",
     ] {
         assert!(
             a.column(&format!("SELECT 'row' FROM {table}"))

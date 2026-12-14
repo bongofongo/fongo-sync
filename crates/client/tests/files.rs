@@ -11,7 +11,9 @@
 //! protocol's limits: a value a device wrote after it last reported that it has settled, and
 //! what a device that skipped an envelope shows. A device that skipped never retires again. Once
 //! the schedule goes quiet, in a schedule where no device skipped, every complete file nothing
-//! names is deleted.
+//! names is deleted. Along the way every file a device appends a reference to is queued for upload
+//! by its own seal, and every content an upload run asks the server about that the server lacks
+//! and the device holds is queued, while one named anew during the run is left to the next.
 
 #[allow(dead_code)]
 mod support;
@@ -110,7 +112,9 @@ fn keyed(seed: u64, n: u64) -> [u8; 32] {
 /// Once armed, it also appends another device's envelope just before this device's next append,
 /// so that this device's lands past its cursor; and, before this device's next claim, has the
 /// application clear a file field and collect on a second connection, so that the sync finds a
-/// change pending that it did not send.
+/// change pending that it did not send. Armed to name a content anew, before the next query about
+/// files it has the application clear every reference to the content and collect, then write one
+/// back and collect, on a second connection.
 struct Wire {
     server: Arc<Server>,
     me: DeviceId,
@@ -119,6 +123,9 @@ struct Wire {
     full_once: AtomicBool,
     race: std::sync::Mutex<Option<(LibraryId, Vec<u8>)>>,
     meddle: tokio::sync::Mutex<Option<Meddle>>,
+    rename: tokio::sync::Mutex<Option<(Meddle, FileRef)>>,
+    /// The content named anew, once it was.
+    renamed: std::sync::Mutex<Option<FileRef>>,
 }
 
 /// The application on a second connection to a device's database.
@@ -159,6 +166,47 @@ impl Transport for Wire {
             note_files(&mut m.conn, m.library, &collected.files, m.now)
                 .await
                 .unwrap();
+        }
+        if request.target.ends_with("/blobs/query")
+            && let Some((mut m, file)) = self.rename.lock().await.take()
+        {
+            let encoded = file.encode();
+            let ids: Vec<i64> =
+                sqlx::query_scalar("SELECT id FROM books WHERE cover = ?1 OR back = ?1")
+                    .bind(&encoded)
+                    .fetch_all(&mut m.conn)
+                    .await
+                    .unwrap();
+            for sql in [
+                "UPDATE books SET cover = NULL WHERE cover = ?",
+                "UPDATE books SET back = NULL WHERE back = ?",
+            ] {
+                sqlx::query(sql)
+                    .bind(&encoded)
+                    .execute(&mut m.conn)
+                    .await
+                    .unwrap();
+            }
+            let collected = m.replica.collect_reported(&mut m.conn).await.unwrap();
+            note_files(&mut m.conn, m.library, &collected.files, m.now)
+                .await
+                .unwrap();
+            let dropped = collected.files.dropped.contains(&file.hash);
+            if let Some(id) = ids.first() {
+                sqlx::query("UPDATE books SET cover = ? WHERE id = ?")
+                    .bind(&encoded)
+                    .bind(id)
+                    .execute(&mut m.conn)
+                    .await
+                    .unwrap();
+                let collected = m.replica.collect_reported(&mut m.conn).await.unwrap();
+                note_files(&mut m.conn, m.library, &collected.files, m.now)
+                    .await
+                    .unwrap();
+                if dropped && collected.files.added.contains(&file) {
+                    *self.renamed.lock().unwrap() = Some(file);
+                }
+            }
         }
         let mut response = self.server.send(request).await?;
         if reading && response.status == 200 && self.damage.load(Ordering::SeqCst) {
@@ -229,6 +277,8 @@ impl Device {
             full_once: AtomicBool::new(false),
             race: std::sync::Mutex::new(None),
             meddle: tokio::sync::Mutex::new(None),
+            rename: tokio::sync::Mutex::new(None),
+            renamed: std::sync::Mutex::new(None),
         };
         Device {
             path,
@@ -353,6 +403,19 @@ fn envelopes(server: &Server, keys: &LibraryKeys) -> Vec<Vec<Change>> {
     })
 }
 
+/// The files the envelopes `device` appended to the log from `from` on name.
+fn appended_by(server: &Server, keys: &LibraryKeys, from: usize, device: DeviceId) -> Vec<FileRef> {
+    let log = server.log(keys.id);
+    let changes = envelopes(server, keys);
+    log.iter()
+        .zip(changes)
+        .skip(from)
+        .filter(|(bytes, _)| Envelope::decode(bytes).is_ok_and(|e| e.device == device))
+        .flat_map(|(_, changes)| changes)
+        .filter_map(|c| reference(&c.value))
+        .collect()
+}
+
 /// The contents each prefix of the log refers to by the protocol's definition, under the
 /// registry that marks the most fields: for each position from 1, the set through it.
 fn referred_by_prefix(log: &[Vec<Change>]) -> Vec<BTreeSet<ContentHash>> {
@@ -420,10 +483,28 @@ struct Tally {
     stalled: usize,
     /// Devices removed.
     removed: usize,
+    /// Uploads set aside as too large, of contents their device holds and names, that an upload
+    /// run found not due while the device was due to ask the server about them.
+    refused_named: usize,
+    /// Contents named anew while an upload run asked the server about files, after their device
+    /// had asked about them once.
+    renamed: usize,
+    /// Contents an upload run asked the server about that it lacked and the device held.
+    looked_missing: usize,
+    /// Upload runs during which the store could not serve a content the run was due to ask
+    /// about.
+    looking_away: usize,
 }
 
 /// A queue row's hash, size, tries, when it is due, refusal and when it was added.
 type QueuedRow = (Vec<u8>, i64, i64, i64, Option<i64>, i64);
+
+/// Uploads set aside, each with its tries, when it is due, refusal and when it was added, and the
+/// fetch digest and walk flag of the state.
+type SetAside = (
+    Vec<(FileRef, (i64, i64, Option<i64>, i64))>,
+    Option<(Option<Vec<u8>>, bool)>,
+);
 
 struct World {
     server: Arc<Server>,
@@ -442,10 +523,6 @@ struct World {
     /// Contents a device wrote a reference to, without their bytes, after some device let go of
     /// them: the rule that bytes come before the reference was broken, so nobody may hold them.
     bare_after_eviction: BTreeSet<ContentHash>,
-    /// Contents a device wrote a reference to, without their bytes, while the server lacked them.
-    /// An upload is owed only by a device that sent a reference with the bytes, so a device that
-    /// holds them from elsewhere does not send them on this reference's account.
-    bare_while_lacking: BTreeSet<ContentHash>,
     /// The clock every database of the world reads.
     wall: Arc<Mutex<Wall>>,
     /// Where the streams of random bytes of the world's connections are drawn from.
@@ -455,9 +532,11 @@ struct World {
     /// Contents only a removed device held, not complete on the server and still queued there to
     /// upload when it was removed: they went with it.
     held_by_removed: BTreeSet<ContentHash>,
-    /// Contents a removed device held, not complete on the server and still queued there to
-    /// upload when it was removed, whoever else holds them: the upload was owed by that device.
-    owed_by_removed: BTreeSet<ContentHash>,
+    /// Until when the server refuses every file as too large, if it does.
+    refused_until: Option<u64>,
+    /// The draws of the refusals, apart from the schedule's, so that the rest of a schedule is as
+    /// it was without them.
+    side: Rng,
     tally: Tally,
 }
 
@@ -517,12 +596,12 @@ impl World {
             held_once: BTreeSet::new(),
             evicted: BTreeSet::new(),
             bare_after_eviction: BTreeSet::new(),
-            bare_while_lacking: BTreeSet::new(),
             wall,
             streams,
             removed: Vec::new(),
             held_by_removed: BTreeSet::new(),
-            owed_by_removed: BTreeSet::new(),
+            refused_until: None,
+            side: Rng::new(!seed),
             tally: Tally::default(),
         }
     }
@@ -564,11 +643,11 @@ impl World {
         let key = self.keys.file_name_key();
         for k in queued {
             let file = content(k);
-            if gone.store.holds(&file) && !files.is_complete(&key.blob_id(&file.hash)) {
-                self.owed_by_removed.insert(file.hash);
-                if !self.devices.iter().any(|e| e.store.holds(&file)) {
-                    self.held_by_removed.insert(file.hash);
-                }
+            if gone.store.holds(&file)
+                && !self.devices.iter().any(|e| e.store.holds(&file))
+                && !files.is_complete(&key.blob_id(&file.hash))
+            {
+                self.held_by_removed.insert(file.hash);
             }
         }
         self.removed.push(gone);
@@ -579,6 +658,33 @@ impl World {
     /// after putting into its store, sometimes, the bytes it wrote references to too early.
     async fn transfer(&mut self, rng: &mut Rng, d: usize, faults: bool, up: bool) {
         let server = self.server.clone();
+        // Drawn apart from the schedule, so that the rest of a schedule is as it was without it.
+        if up && faults && self.side.one_in(3) {
+            let shown = self.devices[d].shown().await;
+            let due = self.devices[d].due_to_look(server.time()).await;
+            // Not one named at this very time and never asked about since, whose time naming it
+            // anew leaves as it was.
+            let named_now = server.time().saturating_sub(DAY) as i64;
+            let aimed: Vec<FileRef> = shown
+                .iter()
+                .filter(|f| due.iter().any(|(g, at)| g == *f && *at != named_now))
+                .copied()
+                .collect();
+            let pick = if aimed.is_empty() { &shown } else { &aimed };
+            if !pick.is_empty() {
+                let file = pick[self.side.below(pick.len() as u64) as usize];
+                self.devices[d].since_report.insert(file.hash);
+                let conn = self.connect(d).await;
+                let device = &self.devices[d];
+                let meddle = Meddle {
+                    conn,
+                    replica: Replica::new(registry(device.version)),
+                    library: device.library(),
+                    now: server.time(),
+                };
+                *device.wire.rename.lock().await = Some((meddle, file));
+            }
+        }
         let device = &mut self.devices[d];
         if !faults || rng.one_in(2) {
             for k in std::mem::take(&mut device.late) {
@@ -642,6 +748,67 @@ impl World {
         if faults && rng.one_in(8) {
             device.store.away_at(Some(1 + rng.below(12) as usize));
         }
+        // The store cannot serve, throughout the run, a content it holds that the run is due to
+        // ask the server about and the server lacks.
+        let mut looking_away = None;
+        if up && faults {
+            let files = server.files(self.keys.id);
+            let key = self.keys.file_name_key();
+            let candidates: Vec<FileRef> = device
+                .due_to_look(server.time())
+                .await
+                .into_iter()
+                .map(|(f, _)| f)
+                .filter(|f| device.store.holds(f) && !files.is_complete(&key.blob_id(&f.hash)))
+                .collect();
+            if !candidates.is_empty() && self.side.one_in(2) {
+                let file = candidates[self.side.below(candidates.len() as u64) as usize];
+                device.store.set_away(&file, true);
+                looking_away = Some(file);
+            }
+        }
+        let set_aside = if up {
+            device.set_aside(server.time()).await
+        } else {
+            (Vec::new(), None)
+        };
+        let library = device.library();
+        let named: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_named'",
+        )
+        .fetch_optional(&mut device.conn)
+        .await
+        .unwrap();
+        let looked_before = if up && named.is_some() {
+            device.named().await
+        } else {
+            Vec::new()
+        };
+        for (file, _) in &set_aside.0 {
+            if named.is_none() || !device.store.holds(file) {
+                continue;
+            }
+            let status = file_status(&mut device.conn, library, &[*file])
+                .await
+                .unwrap()[0];
+            let due: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM fongo_client_named WHERE hash = ? AND size = ? AND checked_at <= ?",
+            )
+            .bind(&file.hash.0[..])
+            .bind(file.size as i64)
+            .bind(server.time().saturating_sub(DAY) as i64)
+            .fetch_optional(&mut device.conn)
+            .await
+            .unwrap();
+            if status
+                == (FileStatus::ToUpload {
+                    refused: Some(FileRefusal::TooLarge),
+                })
+                && due.is_some()
+            {
+                self.tally.refused_named += 1;
+            }
+        }
         let clock = || server.time();
         let max = 1 + rng.below(4) as usize;
         let result = if up {
@@ -675,6 +842,67 @@ impl World {
         };
         server.behave();
         device.store.away_at(None);
+        if let Some(file) = looking_away {
+            device.store.set_away(&file, false);
+            self.tally.looking_away += 1;
+        }
+        device.wire.rename.lock().await.take();
+        // A content named anew during the run, unless it was named at this very time and never
+        // asked about since, is due to be asked about again, as the server may have let it go
+        // while nothing named it.
+        let renamed = device.wire.renamed.lock().unwrap().take();
+        let due = server.time().saturating_sub(DAY) as i64;
+        if let Some(file) = renamed
+            && looked_before.iter().any(|(f, at)| *f == file && *at != due)
+        {
+            self.tally.renamed += 1;
+            let now = device.named().await;
+            assert!(
+                now.iter().any(|(f, at)| *f == file && *at <= due),
+                "device {d} took a content named anew during an upload run as asked about: {now:?}"
+            );
+        }
+        // Every content the run asked the server about that it lacks and the store holds is
+        // queued, whatever the store answered about it, unless the state no longer refers to it.
+        // Only the look moves a content to the run's time, as naming one anew moves its time too;
+        // one kept there before the run was asked about by an earlier run in the same second.
+        if up && named.is_some() {
+            let files = server.files(self.keys.id);
+            let key = self.keys.file_name_key();
+            let asked = server.time() as i64;
+            for (file, at) in device.named().await {
+                let was = looked_before
+                    .iter()
+                    .find(|(f, _)| *f == file)
+                    .map(|(_, a)| *a);
+                if at != asked
+                    || was == Some(asked)
+                    || !device.store.holds(&file)
+                    || files.is_complete(&key.blob_id(&file.hash))
+                    || !device
+                        .replica
+                        .refers(&mut device.conn, &[file.hash])
+                        .await
+                        .unwrap()[0]
+                {
+                    continue;
+                }
+                self.tally.looked_missing += 1;
+                let queued: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM fongo_client_uploads WHERE hash = ? AND size = ?",
+                )
+                .bind(&file.hash.0[..])
+                .bind(file.size as i64)
+                .fetch_optional(&mut device.conn)
+                .await
+                .unwrap();
+                assert!(
+                    queued.is_some(),
+                    "device {d} asked about a content it holds, which the server lacks, and left \
+                     it unqueued"
+                );
+            }
+        }
         if let Some((file, before, added, (digest, rescan))) = away {
             device.store.set_away(&file, false);
             // Left as it was, unless done without the store, as a file the server holds is; a run
@@ -702,6 +930,39 @@ impl World {
                 }),
                 "a file the store could not serve was set aside: {before:?} added {added}, then {after:?}"
             );
+        }
+        // A row set aside stays so until it is due, whatever names its file meanwhile, unless the
+        // run walked the state's references, which queue every file anew, or the server holds its
+        // file, which the look at the contents named finds.
+        if let (rows, Some((digest, rescan))) = set_aside {
+            let files = server.files(self.keys.id);
+            let key = self.keys.file_name_key();
+            let digest_now: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT fetch_digest FROM fongo_client_state")
+                    .fetch_one(&mut device.conn)
+                    .await
+                    .unwrap();
+            if !rescan && digest_now == digest {
+                for (file, row) in rows {
+                    let after: Option<(i64, i64, Option<i64>, i64)> = sqlx::query_as(
+                        "SELECT tries, retry_at, refusal, added FROM fongo_client_uploads
+                          WHERE hash = ? AND size = ?",
+                    )
+                    .bind(&file.hash.0[..])
+                    .bind(file.size as i64)
+                    .fetch_optional(&mut device.conn)
+                    .await
+                    .unwrap();
+                    if after.is_none() && files.is_complete(&key.blob_id(&file.hash)) {
+                        continue;
+                    }
+                    assert_eq!(
+                        after,
+                        Some(row),
+                        "device {d} took up an upload set aside as {row:?} before it was due"
+                    );
+                }
+            }
         }
         self.tally.transfers += 1;
         match result {
@@ -967,10 +1228,33 @@ impl World {
             _ => {}
         }
         let retired_before = server.files(self.keys.id).retired.len();
+        let head = server.log(self.keys.id).len();
         let device = &mut self.devices[d];
         let result = until_hung(&server, device.sync(&server)).await;
         server.behave();
         self.tally.syncs += 1;
+        // Every file an envelope this device appended names was queued for upload as it sealed
+        // the envelope, held or not, and is kept until the server holds it: the look at the
+        // contents the state refers to is not what uploads what a device names itself.
+        let me = device.credentials.device_id();
+        let key = self.keys.file_name_key();
+        for file in appended_by(&server, &self.keys, head, me) {
+            let heal: Option<i64> = sqlx::query_scalar(
+                "SELECT heal FROM fongo_client_uploads WHERE hash = ? AND size = ?",
+            )
+            .bind(&file.hash.0[..])
+            .bind(file.size as i64)
+            .fetch_optional(&mut device.conn)
+            .await
+            .unwrap();
+            assert!(
+                heal == Some(0)
+                    || server
+                        .files(self.keys.id)
+                        .is_complete(&key.blob_id(&file.hash)),
+                "device {d} appended an envelope naming {file:?} without queueing it ({heal:?})"
+            );
+        }
         let clean = match result {
             Some(Ok(report)) => {
                 self.tally.plain += report.files.plain;
@@ -1067,8 +1351,32 @@ impl World {
         }
     }
 
+    /// Refuses every file as too large for a day or so, and runs an upload on device `d` under the
+    /// refusal, so that what it holds and queues is set aside with it while other devices go on
+    /// naming those files. It comes some hours on, so that what the device asked the server about
+    /// earlier may be set aside past the time it is due to ask again. Only the refusal's own draws
+    /// decide when it comes and how long it lasts.
+    async fn refuse(&mut self, d: usize) {
+        if self.refused_until.is_some() {
+            return;
+        }
+        let mut side = std::mem::replace(&mut self.side, Rng::new(0));
+        self.server.advance(1 + side.below(DAY / 2));
+        self.refused_until = Some(self.server.time() + DAY / 2 + side.below(DAY));
+        self.server.with(|s| s.caps.max_blob_bytes = Some(1));
+        self.transfer(&mut side, d, false, true).await;
+        self.side = side;
+    }
+
     async fn step(&mut self, rng: &mut Rng, faults: bool) {
         self.tally.steps += 1;
+        if self
+            .refused_until
+            .is_some_and(|until| self.server.time() >= until)
+        {
+            self.refused_until = None;
+            self.server.with(|s| s.caps.max_blob_bytes = None);
+        }
         let d = rng.below(self.devices.len() as u64) as usize;
         match rng.below(113) {
             0..25 => self.write(rng, d).await,
@@ -1155,10 +1463,6 @@ impl World {
                 if self.evicted.contains(&content(k).hash) {
                     self.bare_after_eviction.insert(content(k).hash);
                 }
-                let id = self.keys.file_name_key().blob_id(&content(k).hash);
-                if !self.server.files(self.keys.id).is_complete(&id) {
-                    self.bare_while_lacking.insert(content(k).hash);
-                }
                 let device = &mut self.devices[d];
                 device.since_report.insert(content(k).hash);
                 device
@@ -1204,6 +1508,7 @@ impl World {
                 .unwrap();
             }
             112 if self.devices.len() > 1 && rng.one_in(3) => self.remove(rng, d).await,
+            91..93 | 112 => self.refuse(d).await,
             _ => {}
         }
     }
@@ -1236,14 +1541,14 @@ impl World {
     /// complete is held once asked again; no upload row is left for a file its device holds and
     /// the server holds complete, and every file a device holds and queues to upload with no
     /// refusal is complete on the server; every content a device holds and the log refers to is
-    /// complete on the server, queued or not, unless its upload stands refused for a reason the
-    /// final state still gives (a file too large, a library at its limit of records), a device
-    /// wrote a reference to it without its bytes while the server lacked it, a removed device
-    /// owed its upload, or one of the excuses that follow covers it; and every content a device
-    /// names that some device once held is held by some device or complete on the server, unless
-    /// it was deleted within a limit of the protocol, a device wrote a reference to it without its
-    /// bytes after some device let go of it, or it went with a removed device before it was
-    /// uploaded. Every upload a device lets go of along the way is complete on the server.
+    /// complete on the server, whoever named it and queued or not, unless its upload stands
+    /// refused for a reason the final state still gives (a file too large, a library at its limit
+    /// of records); and every content a device names that some device once held is held by some
+    /// device or complete on the server, unless it was deleted within a limit of the protocol, a
+    /// device wrote a reference to it without its bytes after some device let go of it, or it went
+    /// with a removed device before it was uploaded. An upload only a device's look at the contents
+    /// its state refers to queued is kept only while it holds the file and refers to it. Every
+    /// other upload a device lets go of along the way is complete on the server.
     async fn available(&mut self) {
         for _ in 0..3 {
             for d in 0..self.devices.len() {
@@ -1336,6 +1641,28 @@ impl World {
                          but the server lacks it"
                     );
                 }
+                // An upload only the look queued is kept only while the device holds the file and
+                // its state refers to it.
+                let heal: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM fongo_client_uploads WHERE hash = ? AND heal = 1",
+                )
+                .bind(&file.hash.0[..])
+                .fetch_optional(&mut device.conn)
+                .await
+                .unwrap();
+                if heal.is_some() {
+                    let refers = device
+                        .replica
+                        .refers(&mut device.conn, &[file.hash])
+                        .await
+                        .unwrap()[0];
+                    assert!(
+                        device.store.holds(&file) && refers,
+                        "device {d} keeps an upload of content {k} only its look queued, though \
+                         it holds it {} and refers to it {refers}",
+                        device.store.holds(&file)
+                    );
+                }
             }
         }
         let library = self.keys.id;
@@ -1369,11 +1696,7 @@ impl World {
                     "device {d} holds content {k}, which the log refers to and the server lacks, \
                      refused as {refusal:?}, which the final state does not give"
                 ),
-                _ => assert!(
-                    self.lost.contains(&file.hash)
-                        || self.bare_after_eviction.contains(&file.hash)
-                        || self.bare_while_lacking.contains(&file.hash)
-                        || self.owed_by_removed.contains(&file.hash),
+                _ => panic!(
                     "device {d} holds content {k}, which the log refers to, but the server lacks it \
                      ({status:?})"
                 ),
@@ -1431,12 +1754,17 @@ impl World {
     async fn quiet(&mut self, rng: &mut Rng) {
         self.server.behave();
         self.server.set_blobs(true);
-        self.server.with(|s| s.max_records = None);
+        self.server.with(|s| {
+            s.max_records = None;
+            s.caps.max_blob_bytes = None;
+        });
+        self.refused_until = None;
         for device in &self.devices {
             device.wire.damage.store(false, Ordering::SeqCst);
             device.wire.race.lock().unwrap().take();
             device.wire.full_once.store(false, Ordering::SeqCst);
             device.wire.meddle.lock().await.take();
+            device.wire.rename.lock().await.take();
         }
         // Every held file goes up now, waiting out any backoff, so that what completes later
         // cannot be a file nothing names left undeleted at the end.
@@ -1587,25 +1915,7 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
     let steps = env("FONGO_FILES_STEPS", 300);
     let mut total = Tally::default();
     for seed in first..first + env("FONGO_FILES_CASES", 8) {
-        let mut rng = Rng::new(seed);
-        let mut world = World::new(seed).await;
-        world.server.with(|s| {
-            s.caps.blobs = true;
-            s.caps.device_removal = true;
-            s.caps.max_query_ids = Some(1 + (seed % 3) as u32);
-            s.caps.blob_wait_days = Some(1 + (seed % 2) as u32);
-            s.caps.max_page_batches = Some(1 + (seed % 4) as u32);
-            s.store_again = seed % 5 == 0;
-            if seed % 3 == 0 {
-                s.max_records = Some(6);
-            }
-        });
-        world.skips = seed % 3 == 2;
-        for _ in 0..steps {
-            world.step(&mut rng, true).await;
-        }
-        world.tally.early = world.tally.deleted;
-        world.quiet(&mut rng).await;
+        let world = schedule(seed, steps).await;
         let tally = &world.tally;
         println!("seed {seed}: {tally:?}");
         total.steps += tally.steps;
@@ -1624,6 +1934,10 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         total.evicted += tally.evicted;
         total.stalled += tally.stalled;
         total.removed += tally.removed;
+        total.refused_named += tally.refused_named;
+        total.renamed += tally.renamed;
+        total.looked_missing += tally.looked_missing;
+        total.looking_away += tally.looking_away;
     }
     println!("all: {total:?}");
     assert!(total.deleted > 0, "the schedules deleted nothing");
@@ -1632,6 +1946,45 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         "no store answered that it could not serve a file now"
     );
     assert!(total.removed > 0, "the schedules removed no device");
+    assert!(
+        total.refused_named > 0,
+        "no upload set aside as too large was found while its device was due to ask about it"
+    );
+}
+
+/// Seed 49 of the schedules above: a content named anew during an upload run whose query then
+/// failed, so its time moved forward without the look asking about it.
+#[tokio::test]
+async fn the_schedule_of_seed_49_holds() {
+    let world = schedule(49, 300).await;
+    assert!(
+        world.tally.renamed > 0,
+        "nothing was named anew during a run"
+    );
+}
+
+/// One schedule of `steps` random steps from `seed`, and its quiet end.
+async fn schedule(seed: u64, steps: u64) -> World {
+    let mut rng = Rng::new(seed);
+    let mut world = World::new(seed).await;
+    world.server.with(|s| {
+        s.caps.blobs = true;
+        s.caps.device_removal = true;
+        s.caps.max_query_ids = Some(1 + (seed % 3) as u32);
+        s.caps.blob_wait_days = Some(1 + (seed % 2) as u32);
+        s.caps.max_page_batches = Some(1 + (seed % 4) as u32);
+        s.store_again = seed.is_multiple_of(5);
+        if seed.is_multiple_of(3) {
+            s.max_records = Some(6);
+        }
+    });
+    world.skips = seed % 3 == 2;
+    for _ in 0..steps {
+        world.step(&mut rng, true).await;
+    }
+    world.tally.early = world.tally.deleted;
+    world.quiet(&mut rng).await;
+    world
 }
 
 impl Device {
@@ -1660,7 +2013,60 @@ impl Device {
         assert_eq!(self.store.with(|s| s.shared_writes), 0);
     }
 
-    /// The contents this device queues to upload, none before its first sync made the queue.
+    /// The contents an upload run at `now` is due to ask the server about, each with when it last
+    /// did: not asked about for a day, and queued for no upload; none before the tables exist.
+    async fn due_to_look(&mut self, now: u64) -> Vec<(FileRef, i64)> {
+        let made: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_named'",
+        )
+        .fetch_optional(&mut self.conn)
+        .await
+        .unwrap();
+        if made.is_none() {
+            return Vec::new();
+        }
+        let rows: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(
+            "SELECT hash, size, checked_at FROM fongo_client_named n WHERE checked_at <= ?
+               AND NOT EXISTS (SELECT 1 FROM fongo_client_uploads u
+                                WHERE u.hash = n.hash AND u.size = n.size)",
+        )
+        .bind(now.saturating_sub(DAY) as i64)
+        .fetch_all(&mut self.conn)
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(|(hash, size, at)| {
+                let file = FileRef {
+                    hash: ContentHash(hash.try_into().unwrap()),
+                    size: size as u64,
+                };
+                (file, at)
+            })
+            .collect()
+    }
+
+    /// The contents the device's state refers to, as its tables keep them, each with when the
+    /// server was last asked about it.
+    async fn named(&mut self) -> Vec<(FileRef, i64)> {
+        let rows: Vec<(Vec<u8>, i64, i64)> =
+            sqlx::query_as("SELECT hash, size, checked_at FROM fongo_client_named")
+                .fetch_all(&mut self.conn)
+                .await
+                .unwrap();
+        rows.into_iter()
+            .map(|(hash, size, at)| {
+                let file = FileRef {
+                    hash: ContentHash(hash.try_into().unwrap()),
+                    size: size as u64,
+                };
+                (file, at)
+            })
+            .collect()
+    }
+
+    /// The contents this device queues to upload, but those only its look at the contents its
+    /// state refers to queued, which it forgets once it no longer holds them or no longer refers
+    /// to them; none before its first sync made the queue.
     async fn queued_uploads(&mut self) -> BTreeSet<u64> {
         let made: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_uploads'",
@@ -1671,13 +2077,56 @@ impl Device {
         if made.is_none() {
             return BTreeSet::new();
         }
-        let hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT hash FROM fongo_client_uploads")
-            .fetch_all(&mut self.conn)
-            .await
-            .unwrap();
+        let hashes: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT hash FROM fongo_client_uploads WHERE heal = 0")
+                .fetch_all(&mut self.conn)
+                .await
+                .unwrap();
         (0..8)
             .filter(|&k| hashes.iter().any(|h| h[..] == content(k).hash.0[..]))
             .collect()
+    }
+
+    /// The device's uploads set aside until after `now`, with their tries, when they are due,
+    /// refusal and when they were added, and how the state's references were last walked; nothing
+    /// before its first sync.
+    async fn set_aside(&mut self, now: u64) -> SetAside {
+        let made: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_uploads'",
+        )
+        .fetch_optional(&mut self.conn)
+        .await
+        .unwrap();
+        if made.is_none() {
+            return (Vec::new(), None);
+        }
+        let walk: Option<(Option<Vec<u8>>, bool)> =
+            sqlx::query_as("SELECT fetch_digest, rescan FROM fongo_client_state")
+                .fetch_optional(&mut self.conn)
+                .await
+                .unwrap();
+        let Some(walk) = walk else {
+            return (Vec::new(), None);
+        };
+        let rows: Vec<QueuedRow> = sqlx::query_as(
+            "SELECT hash, size, tries, retry_at, refusal, added FROM fongo_client_uploads
+              WHERE retry_at > ?",
+        )
+        .bind(now as i64)
+        .fetch_all(&mut self.conn)
+        .await
+        .unwrap();
+        let rows = rows
+            .into_iter()
+            .map(|(hash, size, tries, retry_at, refusal, added)| {
+                let file = FileRef {
+                    hash: ContentHash(hash.try_into().unwrap()),
+                    size: size as u64,
+                };
+                (file, (tries, retry_at, refusal, added))
+            })
+            .collect();
+        (rows, Some(walk))
     }
 
     async fn run(&mut self, sql: &str, value: Option<FileRef>) {

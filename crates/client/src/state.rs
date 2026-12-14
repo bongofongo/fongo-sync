@@ -6,26 +6,32 @@
 //! it reads the log past it; and where its latest appends that it has read past landed. For files:
 //! the ids the envelope being sent claims, ids appended without their claims and not claimed since,
 //! whether the device ever skipped an envelope, the last position it reported settled at, whether
-//! the server last offered files, the contents it may retire, the files it is to upload and to
-//! download, whether the state's references are to be walked into those queues and the fetch
-//! modes they were last walked under. And the conflicts applies, and [`crate::Apply::caught_up`]
-//! where a sync keeps them, found that no sync has returned yet; and the libraries the database
-//! moved from, which it syncs no more. No secret is stored here.
+//! the server last offered files, the contents it may retire, the files it is to upload, with
+//! whether only the look at the contents the state refers to queued each, and to download, whether
+//! the state's references are to be walked into the download queue or only into the contents and
+//! the fetch modes they were last walked under, and the contents the state refers to with when the
+//! server was last asked whether it holds each. And the conflicts applies, and
+//! [`crate::Apply::caught_up`] where a sync keeps them, found that no sync has returned yet; and
+//! the libraries the database moved from, which it syncs no more. No secret is stored here.
 //!
 //! The tables are of layout 7, recorded in `fongo_client_meta`. Layouts 1 to 6 are upgraded in
 //! place, in one transaction. A device whose tables are upgraded from before layout 4 counts as
 //! having skipped an envelope, since an earlier layout kept no record of it: it never retires a
-//! file again until it joins afresh. One upgraded from before layout 6 is marked (`rescan`) to have
-//! the state's references walked into the file queues by the next transfer, since no earlier layout
-//! queued downloads, and layouts before 5 queued no uploads; layout 6 adds the token of the partial
-//! file a download is assembled in, and whether it is being accepted; layout 7 adds the record of
-//! the libraries moved from, which builds of layouts 2 to 6 never read: each refuses these tables
-//! by their recorded layout, as below, so none syncs such a library. Layout 1 kept no record of its
-//! layout: a sync of a layout-1 build on these tables asks the server for its capabilities, adds a
-//! row with cursor 0 for a library that has none, and then fails reading the column `through`,
-//! which layout 2 renamed, before it reads the log or writes anything else. A build of layout 2
-//! reads the layout first, so every sync of it that begins after the upgrade refuses these tables
-//! with [`Error::NewerClientTables`].
+//! file again until it joins afresh. One upgraded from before layout 6 is marked (`rescan` 1) to
+//! have the state's references walked into the download queue and the contents it refers to by
+//! the next transfer, whose look at those contents queues the uploads, since no layout before 6
+//! queued downloads, and none before 5 queued uploads; one
+//! upgraded from layout 6 (`rescan` 2) to have them walked into the contents alone, which no
+//! earlier layout kept, without opening a file or queueing one, since its queues are whole. Layout
+//! 6 adds the token of the partial file a download is assembled in, and whether it is being
+//! accepted; layout 7 adds the contents the state refers to, marks an upload only the look at them
+//! queued, and adds the record of the libraries moved from, which builds of layouts 2 to 6 never
+//! read: each refuses these tables by their recorded layout, as below, so none syncs such a
+//! library. Layout 1 kept no record of its layout: a sync of a layout-1 build on these tables asks
+//! the server for its capabilities, adds a row with cursor 0 for a library that has none, and then
+//! fails reading the column `through`, which layout 2 renamed, before it reads the log or writes
+//! anything else. A build of layout 2 or later reads the layout first, so every sync of it that
+//! begins after the upgrade refuses these tables with [`Error::NewerClientTables`].
 //!
 //! A sync of a layout-2 build already running when another connection upgrades the tables goes on
 //! with its own statements, which touch none of layout 3's columns. It can move the cursor alone,
@@ -119,8 +125,10 @@ const RETIRING: &str = "CREATE TABLE IF NOT EXISTS fongo_client_retiring (
 
 /// Files to upload, by content and size: when first queued, not before when to try again, how
 /// many tries in a row failed, the last refusal, how many times it was queued, so that a run
-/// forgets only what it read, and which run works on it until when, so that one run at a time
-/// does, across connections and processes.
+/// forgets only what it read, which run works on it until when, so that one run at a time does,
+/// across connections and processes, and whether only the look at the contents the state refers
+/// to queued it, so that it is forgotten once this device holds it no more or the state no longer
+/// refers to it.
 const UPLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_uploads (
     library BLOB NOT NULL,
     hash BLOB NOT NULL,
@@ -132,6 +140,7 @@ const UPLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_uploads (
     added INTEGER NOT NULL DEFAULT 0,
     lease_owner BLOB,
     lease_until INTEGER NOT NULL DEFAULT 0,
+    heal INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (library, hash, size)) WITHOUT ROWID";
 
 /// Files to download, as uploads, with whether the application asked for the file, the token of
@@ -153,6 +162,19 @@ const DOWNLOADS: &str = "CREATE TABLE IF NOT EXISTS fongo_client_downloads (
     partial BLOB,
     accepting INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (library, hash, size)) WITHOUT ROWID";
+
+/// Contents the state refers to, by content and size, so that the server holds those this device
+/// holds whoever named them: when the server was last asked about each, or, for one named anew, a
+/// day before it was named, so that it is due from then.
+const NAMED: &str = "CREATE TABLE IF NOT EXISTS fongo_client_named (
+    library BLOB NOT NULL,
+    hash BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (library, hash, size)) WITHOUT ROWID";
+
+const NAMED_DUE: &str = "CREATE INDEX IF NOT EXISTS fongo_client_named_due
+    ON fongo_client_named (library, checked_at)";
 
 const UPLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS fongo_client_uploads_due
     ON fongo_client_uploads (library, retry_at)";
@@ -224,6 +246,9 @@ const ADDED_IN_SIX: [(&str, &str); 2] = [
     ("partial", "BLOB"),
     ("accepting", "INTEGER NOT NULL DEFAULT 0"),
 ];
+
+/// What layout 7 adds to layout 5's `fongo_client_uploads`.
+const ADDED_IN_SEVEN: [(&str, &str); 1] = [("heal", "INTEGER NOT NULL DEFAULT 0")];
 
 /// How many of this database's appends it keeps a record of once read past, so that an append
 /// answered with the place of an earlier copy of the same envelope is told from reuse.
@@ -480,16 +505,20 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     if !matches!(found, Layout::Current) {
         if exists(&mut tx, "fongo_client_state").await? {
             add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FIVE).await?;
-            if !matches!(found, Layout::Six) {
-                // No earlier layout queued downloads: the state's references are walked into the
-                // queues.
-                sqlx::query("UPDATE fongo_client_state SET rescan = 1")
-                    .execute(&mut *tx)
-                    .await?;
-            }
+            // No earlier layout kept the contents the state refers to: the state's references
+            // are walked into them, and into the download queue where an earlier layout kept none.
+            let sql = if matches!(found, Layout::Six) {
+                "UPDATE fongo_client_state SET rescan = 2 WHERE rescan = 0"
+            } else {
+                "UPDATE fongo_client_state SET rescan = 1"
+            };
+            sqlx::query(sql).execute(&mut *tx).await?;
         }
         if exists(&mut tx, "fongo_client_downloads").await? {
             add_columns(&mut tx, "fongo_client_downloads", &ADDED_IN_SIX).await?;
+        }
+        if exists(&mut tx, "fongo_client_uploads").await? {
+            add_columns(&mut tx, "fongo_client_uploads", &ADDED_IN_SEVEN).await?;
         }
         for sql in [
             STATE,
@@ -501,6 +530,8 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             DOWNLOADS,
             UPLOADS_DUE,
             DOWNLOADS_DUE,
+            NAMED,
+            NAMED_DUE,
             CONFLICTS,
             MOVED,
         ] {
@@ -1411,6 +1442,7 @@ pub(crate) async fn move_library(
         "fongo_client_retiring",
         "fongo_client_uploads",
         "fongo_client_downloads",
+        "fongo_client_named",
     ] {
         sqlx::query(&format!("DELETE FROM {table} WHERE library = ?"))
             .bind(from)

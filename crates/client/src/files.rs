@@ -46,6 +46,7 @@ use crate::queue::{self, Queue};
 use crate::rpc::{Body, Rpc, json};
 use crate::state::{self, as_i64, seq_of};
 use crate::sync::{Apply, Steps, abandon};
+use crate::transfer::DAY;
 use crate::transport::{Method, Transport};
 
 /// Seconds between two retirements, or two queries, of one candidate.
@@ -200,6 +201,74 @@ pub(crate) async fn add_candidates(
     Ok(())
 }
 
+/// Keeps `files` as contents the state refers to, due to be asked about from `now`: each is kept
+/// as last asked about a day before, so that the look, which takes the contents asked about
+/// longest ago first, takes them in the order they came due. With `again`, one kept already is
+/// asked about in the next upload run too, as one named anew may have been deleted while nothing
+/// named it: one not due becomes due from `now`, and one due already keeps its place, a second
+/// earlier, so that a look that read it meanwhile finds it changed. A content listed more than
+/// once is kept once.
+pub(crate) async fn add_named(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    files: &[FileRef],
+    again: bool,
+    now: u64,
+) -> Result<(), Error> {
+    let sql = if again {
+        "INSERT INTO fongo_client_named (library, hash, size, checked_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (library, hash, size) DO UPDATE
+            SET checked_at = CASE WHEN checked_at <= ?4 THEN checked_at - 1 ELSE ?4 END"
+    } else {
+        "INSERT OR IGNORE INTO fongo_client_named (library, hash, size, checked_at)
+         VALUES (?1, ?2, ?3, ?4)"
+    };
+    let due = queue::at(now.saturating_sub(DAY));
+    let mut seen = BTreeSet::new();
+    for file in files {
+        if !seen.insert(file.encode()) {
+            continue;
+        }
+        sqlx::query(sql)
+            .bind(&library.0[..])
+            .bind(&file.hash.0[..])
+            .bind(queue::size_of(file)?)
+            .bind(due)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Takes what an operation reports about the files: the contents the state stopped referring to,
+/// as candidates to retire, no longer named, and no longer to upload where only the look at the
+/// contents named queued them; the files a field fetched automatically names anew, to download;
+/// and every content named anew, to look at.
+pub(crate) async fn take(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    changes: &FileChanges,
+    now: u64,
+) -> Result<(), Error> {
+    add_candidates(conn, library, &changes.dropped, now).await?;
+    for hash in &changes.dropped {
+        for sql in [
+            "DELETE FROM fongo_client_named WHERE library = ? AND hash = ?",
+            "DELETE FROM fongo_client_uploads WHERE library = ? AND hash = ? AND heal = 1",
+        ] {
+            sqlx::query(sql)
+                .bind(&library.0[..])
+                .bind(&hash.0[..])
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    let automatic = &changes.automatic;
+    queue::add(conn, Queue::Downloads, library, automatic, now, false).await?;
+    let named: Vec<FileRef> = changes.added.iter().chain(automatic).copied().collect();
+    add_named(conn, library, &named, true, now).await
+}
+
 /// Keeps `ids` to claim before the next settled report.
 pub(crate) async fn add_unclaimed(
     conn: &mut SqliteConnection,
@@ -221,11 +290,13 @@ pub(crate) async fn add_unclaimed(
 
 /// Takes from what an operation the application ran itself reports, such as
 /// [`Replica::collect_reported`], [`Replica::purge_step`] or [`Replica::declare_same`], the
-/// contents the state stopped referring to, as candidates to retire, and the files it made a
-/// field fetched automatically name ([`FileChanges::automatic`]), to download. A sync takes them
-/// from its own operations. A content left out of `dropped` is never retired by this device,
-/// which is never unsafe: the file stays on the server. One left out of `automatic` is downloaded
-/// only once another operation reports it, or on [`crate::fetch`].
+/// contents the state stopped referring to, as candidates to retire, the files it made a field
+/// fetched automatically name ([`FileChanges::automatic`]), to download, and every content it
+/// named anew ([`FileChanges::added`]), so that [`crate::upload`] makes sure the server holds it
+/// if this device does. A sync takes them from its own operations. A content left out of
+/// `dropped` is never retired by this device, which is never unsafe: the file stays on the
+/// server. One left out of `automatic` is downloaded only once another operation reports it, or
+/// on [`crate::fetch`]; one left out of `added` is looked at within a day of the last look.
 ///
 /// It may run inside the caller's transaction, ideally the one of the operation it reports on.
 /// The caller then begins it `BEGIN IMMEDIATE`, so that while another connection writes this
@@ -237,14 +308,12 @@ pub async fn note_files(
     changes: &FileChanges,
     now: u64,
 ) -> Result<(), Error> {
-    if changes.dropped.is_empty() && changes.automatic.is_empty() {
+    if changes.dropped.is_empty() && changes.automatic.is_empty() && changes.added.is_empty() {
         return Ok(());
     }
     let mut tx = writing(conn).await?;
     state::ensure(&mut tx, library).await?;
-    add_candidates(&mut tx, library, &changes.dropped, now).await?;
-    let automatic = &changes.automatic;
-    queue::add(&mut tx, Queue::Downloads, library, automatic, now, false).await?;
+    take(&mut tx, library, changes, now).await?;
     tx.commit().await?;
     Ok(())
 }
