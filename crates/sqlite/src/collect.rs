@@ -936,38 +936,89 @@ impl Replica {
 
     /// Whether a change can leave members dead: a deletion, or a write to an owner field.
     pub(crate) fn kills(&self, change: &Change) -> bool {
-        change.field == DELETED && change.value == Value::Int(1)
-            || self.schema.collection(&change.collection).is_some_and(|c| {
-                c.fields
-                    .iter()
-                    .any(|f| f.name == change.field && matches!(f.kind, FieldKind::Owner(_)))
-            })
+        change.field == DELETED && change.value == Value::Int(1) || self.owns(change)
+    }
+
+    /// Whether a change writes an owner field.
+    fn owns(&self, change: &Change) -> bool {
+        self.schema.collection(&change.collection).is_some_and(|c| {
+            c.fields
+                .iter()
+                .any(|f| f.name == change.field && matches!(f.kind, FieldKind::Owner(_)))
+        })
+    }
+
+    /// Whether a change writes a field of an identity or a natural key.
+    fn keyed(&self, change: &Change) -> bool {
+        self.schema.collection(&change.collection).is_some_and(|c| {
+            c.identity_keys
+                .iter()
+                .any(|set| set.contains(&change.field))
+                || matches!(&c.identity, Identity::Natural(key) if key.contains(&change.field))
+        })
     }
 
     /// Whether a change can make a member live or move one into another group: a write of
     /// `$deleted`, which every new row carries, or of `$alias`, or of a field of an identity or a
     /// natural key. A write to an owner field is one that [`Replica::kills`] answers.
     fn revives(&self, change: &Change) -> bool {
-        change.field == DELETED
-            || change.field == ALIAS
-            || self.schema.collection(&change.collection).is_some_and(|c| {
-                c.identity_keys
+        change.field == DELETED || change.field == ALIAS || self.keyed(change)
+    }
+
+    /// Whether move-on-death looks at a batch for `change`: one that can kill a member, make one
+    /// live or move one into another group, unless it writes `$deleted` or an owner field, of no
+    /// identity or natural key, of an entity the facts hold nothing of. Such an entity held no
+    /// write to move, is in no group but its own, and owns nothing whose life it could change.
+    /// `unheard` keeps, by gid, whether the facts hold nothing of an entity.
+    fn may_move(
+        &self,
+        facts: &impl Source,
+        change: &Change,
+        unheard: &mut BTreeMap<Gid, bool>,
+    ) -> bool {
+        if !(self.kills(change) || self.revives(change)) {
+            return false;
+        }
+        if !(change.field == DELETED || self.owns(change)) || self.keyed(change) {
+            return true;
+        }
+        !*unheard
+            .entry(change.gid)
+            .or_insert_with(|| self.unheard_of(facts, change.gid))
+    }
+
+    /// Whether the facts hold nothing of `gid`: no claim, no alias, and no entry of an owner
+    /// field naming it.
+    fn unheard_of(&self, facts: &impl Source, gid: Gid) -> bool {
+        let named = Value::Ref(gid);
+        facts.claims(gid).is_empty()
+            && facts.aliases(gid).is_empty()
+            && self.schema.collections.iter().all(|c| {
+                c.fields
                     .iter()
-                    .any(|set| set.contains(&change.field))
-                    || matches!(&c.identity, Identity::Natural(key) if key.contains(&change.field))
+                    .filter(|f| matches!(f.kind, FieldKind::Owner(_)))
+                    .all(|f| {
+                        facts
+                            .holding(&c.name, &[(f.name.as_str(), &named)])
+                            .is_empty()
+                    })
             })
     }
 
     /// The writes that keep each group showing what its members killed by their owners held,
     /// each sent with its clock to every member live after `changes`, and the entities whose facts
     /// decided where; see [`fongo_sync_core::Rehomed`]. Nothing where no change can kill a member,
-    /// make one live or move one into another group.
+    /// make one live or move one into another group ([`Replica::may_move`]).
     pub(crate) fn rehomed(
         &self,
         facts: &impl Source,
         changes: &[Change],
     ) -> (Vec<Change>, Vec<(String, Gid)>) {
-        if !changes.iter().any(|ch| self.kills(ch) || self.revives(ch)) {
+        let mut unheard = BTreeMap::new();
+        if !changes
+            .iter()
+            .any(|ch| self.may_move(facts, ch, &mut unheard))
+        {
             return (Vec::new(), Vec::new());
         }
         let rehomed = self.evaluator().rehomed(facts, changes);

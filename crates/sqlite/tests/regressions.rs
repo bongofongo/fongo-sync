@@ -1141,6 +1141,230 @@ async fn a_title_moves_to_a_twin_arriving_after_its_books_died_only_if_made_one_
     }
 }
 
+/// The orders in which [`a_twin_dead_unseen`] gives its fourth replica the book and the twin's
+/// death: the book after the death and its shelf alone after the book (`Late`); the book with
+/// its shelf after the death (`Together`); the book before the death and its shelf alone after it
+/// (`Chain`). The book's maker making the two one comes with the book each time.
+#[derive(Clone, Copy, Debug)]
+enum Arrival {
+    Late,
+    Together,
+    Chain,
+}
+
+/// A replica puts a book of an isbn on its shelf; a second, unaware of it, puts a later twin on a
+/// shelf of its own; the first takes the twin while it lives and makes the two one. A third
+/// replica that took only the twin's shelf deletes it, so the twin dies and is not deleted, where
+/// no replica holds the book live. A fourth replica takes the twin, its death and the book in
+/// `order`, the book dead until its shelf arrives. Once the shelf is there it shows the twin's
+/// later title, before any other replica moves the title to it, and so does every replica.
+async fn a_twin_dead_unseen(order: Arrival) {
+    let mut hub = Vec::new();
+    let mut peers = make(4, SHELVED, shelved).await;
+    peers[0]
+        .run("INSERT INTO shelves (name) VALUES ('mine')")
+        .await;
+    let mine = peers[0].push(&mut hub).await;
+    peers[1]
+        .run("INSERT INTO shelves (name) VALUES ('theirs')")
+        .await;
+    let theirs = peers[1].push(&mut hub).await;
+    peers[2].apply(&theirs).await;
+    later();
+    peers[0]
+        .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+        .await;
+    let book = peers[0].push(&mut hub).await;
+    later();
+    peers[1]
+        .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+        .await;
+    let twin = peers[1].push(&mut hub).await;
+    peers[0]
+        .apply(&[theirs.clone(), twin.clone()].concat())
+        .await;
+    let one = peers[0].push(&mut hub).await;
+    assert!(one.iter().any(|c| c.field == ALIAS), "{one:#?}");
+    later();
+    peers[2]
+        .run("DELETE FROM shelves WHERE name = 'theirs'")
+        .await;
+    let death = peers[2].push(&mut hub).await;
+    let parts: Vec<Vec<Change>> = match order {
+        Arrival::Late => vec![theirs, twin, death, book, one, mine],
+        Arrival::Together => vec![theirs, twin, death, [mine, book, one].concat()],
+        Arrival::Chain => vec![theirs, twin, book, one, death, mine],
+    };
+    for part in &parts {
+        peers[3].apply(part).await;
+    }
+    assert_eq!(
+        same_everywhere(&mut peers[3..], "SELECT title FROM books").await,
+        ["two"],
+        "{order:?}, as the fourth replica took it"
+    );
+    peers[3].cursor = hub.len();
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title FROM books").await,
+        ["two"],
+        "{order:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_shelf_arriving_alone_after_its_book_lends_the_book_its_dead_twin_s_title() {
+    a_twin_dead_unseen(Arrival::Late).await;
+}
+
+#[tokio::test]
+async fn a_book_arriving_after_its_twin_died_takes_the_twin_s_title() {
+    a_twin_dead_unseen(Arrival::Together).await;
+}
+
+#[tokio::test]
+async fn a_book_dead_before_its_twin_died_takes_its_title_once_its_shelf_arrives() {
+    a_twin_dead_unseen(Arrival::Chain).await;
+}
+
+/// A replica takes a twin that died with its shelf, then the alias making it one with a book, and
+/// only then the book the alias names, which it knew nothing of: its `$deleted` and shelf first,
+/// apart from its isbn. The book holds no fact yet but the alias naming it, and its first writes
+/// are of no identity, yet they join a live member to the dead twin's group, which then shows the
+/// twin's later title. Where the alias names the twin, the twin is the one taken late, dead.
+#[tokio::test]
+async fn a_member_an_alias_names_before_its_own_writes_still_moves_on_death() {
+    let mut hub = Vec::new();
+    let mut peers = make(4, SHELVED, shelved).await;
+    peers[0]
+        .run("INSERT INTO shelves (name) VALUES ('mine')")
+        .await;
+    let mine = peers[0].push(&mut hub).await;
+    peers[1]
+        .run("INSERT INTO shelves (name) VALUES ('theirs')")
+        .await;
+    let theirs = peers[1].push(&mut hub).await;
+    peers[2].apply(&theirs).await;
+    later();
+    peers[0]
+        .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'one', 'i' FROM shelves")
+        .await;
+    let book = peers[0].push(&mut hub).await;
+    later();
+    peers[1]
+        .run("INSERT INTO books (shelf_id, title, isbn) SELECT id, 'two', 'i' FROM shelves")
+        .await;
+    let twin = peers[1].push(&mut hub).await;
+    peers[0]
+        .apply(&[theirs.clone(), twin.clone()].concat())
+        .await;
+    let one = peers[0].push(&mut hub).await;
+    assert!(one.iter().all(|c| c.field == ALIAS), "{one:#?}");
+    later();
+    peers[2]
+        .run("DELETE FROM shelves WHERE name = 'theirs'")
+        .await;
+    let death = peers[2].push(&mut hub).await;
+    let Value::Ref(named) = one[0].value else {
+        panic!("{one:#?}")
+    };
+    let (early, late) = if named == book_made(&book) {
+        (twin, book)
+    } else {
+        assert_eq!(named, book_made(&twin));
+        (book, twin)
+    };
+    let (keyed, unkeyed): (Vec<Change>, Vec<Change>) =
+        late.into_iter().partition(|c| c.field == "isbn");
+    for part in [theirs, mine, death, early, one, unkeyed, keyed] {
+        peers[3].apply(&part).await;
+    }
+    assert_eq!(
+        same_everywhere(&mut peers[3..], "SELECT title FROM books").await,
+        ["two"]
+    );
+}
+
+const TAGGED: &[&str] = &[
+    "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT UNIQUE)",
+    "CREATE TABLE tags (
+        book_id INTEGER NOT NULL REFERENCES books(id),
+        tag TEXT NOT NULL,
+        shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+        note TEXT,
+        PRIMARY KEY (book_id, tag))",
+];
+
+fn tagged() -> Registry {
+    Registry::new(vec![
+        Collection::minted("shelves", "shelves", "id").field("name"),
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field("isbn")
+            .identity(&["isbn"]),
+        Collection::natural("tags", "tags", &["book_id", "tag"])
+            .reference("book_id", "books")
+            .field("tag")
+            .owner("shelf_id", "shelves")
+            .field("note"),
+    ])
+    .unwrap()
+}
+
+/// Two twin books each tagged alike, so the two tags are one group through their keys, though
+/// neither tag has an alias. The later tag's writer, unaware its new shelf was deleted, moves the
+/// tag there: the tag holds facts, no alias and owns nothing, and its owner write is of no key,
+/// yet it dies by its owner, so a replica that takes the move shows its later note on the twin's
+/// tag.
+#[tokio::test]
+async fn a_tag_grouped_by_its_key_moved_to_a_dead_shelf_lends_its_note() {
+    let mut hub = Vec::new();
+    let mut peers = make(4, TAGGED, tagged).await;
+    peers[0]
+        .run("INSERT INTO shelves (name) VALUES ('kept'), ('gone')")
+        .await;
+    peers[0].sync(&mut hub).await;
+    peers[1].pull(&hub).await;
+    peers[2].pull(&hub).await;
+    peers[3].pull(&hub).await;
+    peers[1]
+        .run("INSERT INTO books (title, isbn) VALUES ('Middlemarch', 'i')")
+        .await;
+    peers[1]
+        .run("INSERT INTO tags (book_id, tag, shelf_id, note) SELECT b.id, 'a', s.id, 'old' FROM books b, shelves s WHERE s.name = 'kept'")
+        .await;
+    let earlier = peers[1].push(&mut hub).await;
+    later();
+    peers[0]
+        .run("INSERT INTO books (title, isbn) VALUES ('Middlemarch', 'i')")
+        .await;
+    peers[0]
+        .run("INSERT INTO tags (book_id, tag, shelf_id, note) SELECT b.id, 'a', s.id, 'new' FROM books b, shelves s WHERE s.name = 'kept'")
+        .await;
+    let later_tag = peers[0].push(&mut hub).await;
+    peers[2].apply(&[earlier, later_tag].concat()).await;
+    peers[2].push(&mut hub).await;
+    assert_eq!(peers[2].lines("SELECT note FROM tags").await, ["new"]);
+    later();
+    peers[3]
+        .run("DELETE FROM shelves WHERE name = 'gone'")
+        .await;
+    let death = peers[3].push(&mut hub).await;
+    peers[2].apply(&death).await;
+    later();
+    peers[0]
+        .run("UPDATE tags SET shelf_id = (SELECT id FROM shelves WHERE name = 'gone')")
+        .await;
+    let moved = peers[0].push(&mut hub).await;
+    assert!(
+        moved.iter().all(|c| c.collection == "tags" && c.field == "shelf_id"),
+        "{moved:#?}"
+    );
+    peers[2].apply(&moved).await;
+    assert_eq!(peers[2].lines("SELECT note FROM tags").await, ["new"]);
+}
+
 /// A replica retitles its book while it knows of no twin, and is never heard from again. Two
 /// replicas take the book and a twin made elsewhere and make them one; a replica that took the
 /// book's shelf alone deletes it, so the book dies with its owner, and then takes both books.
