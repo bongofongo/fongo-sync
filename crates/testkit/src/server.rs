@@ -124,7 +124,8 @@ impl fmt::Display for Endpoint {
     }
 }
 
-/// How long a request served over HTTP may wait to be answered.
+/// How long a request served over HTTP may wait to be answered, and [`TestServer::held`] for a
+/// held request to arrive.
 const GIVE_UP: Duration = Duration::from_secs(300);
 
 /// How far a request's timestamp may be from the server's clock, in seconds.
@@ -702,12 +703,42 @@ impl TestServer {
     }
 
     /// Returns once the held request has arrived.
+    ///
+    /// # Panics
+    ///
+    /// When none has after five minutes: no request reached the hold, or the hold was released
+    /// before this was called.
     pub async fn held(&self) {
+        self.held_within(GIVE_UP).await;
+    }
+
+    async fn held_within(&self, limit: Duration) {
         let reached = self.hold.reached.notified();
         if self.with(|s| s.hold_at.is_some_and(|at| s.arrived >= at)) {
             return;
         }
-        reached.await;
+        // A thread keeps the time, so this needs no runtime's timer; it ends when `stop` drops.
+        let (fire, mut expired) = tokio::sync::oneshot::channel::<()>();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if stopped.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = fire.send(());
+            }
+        });
+        let mut reached = std::pin::pin!(reached);
+        let gave_up = std::future::poll_fn(|cx| {
+            if reached.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(false);
+            }
+            std::pin::Pin::new(&mut expired).poll(cx).map(|_| true)
+        })
+        .await;
+        drop(stop);
+        assert!(
+            !gave_up,
+            "TestServer::held: no request was held within {limit:?}; none reached the hold, \
+             or it was released before held() was called"
+        );
     }
 
     /// Lets a held request go on.
@@ -1593,5 +1624,32 @@ impl State {
             *last ^= 1;
         }
         Ok(binary(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::TestServer;
+
+    #[tokio::test]
+    async fn held_gives_up_when_no_request_is_held() {
+        let waiting = tokio::spawn(async {
+            TestServer::new()
+                .held_within(Duration::from_millis(50))
+                .await;
+        });
+        let ended = tokio::time::timeout(Duration::from_secs(20), waiting)
+            .await
+            .expect("held() gave up within its limit");
+        let panic = ended
+            .expect_err("held() returned with nothing held")
+            .into_panic();
+        let message = panic.downcast_ref::<String>().expect("a formatted message");
+        assert!(
+            message.contains("no request was held within 50ms"),
+            "{message}"
+        );
     }
 }

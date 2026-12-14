@@ -20,6 +20,9 @@ use crate::transport::Transport;
 /// catches up; past the server's allowed skew every signed request is refused.
 /// [`SyncReport::clock_offset`](crate::SyncReport::clock_offset) gives the same reading from each
 /// sync's first request.
+///
+/// The call changes nothing on the server, so whether an [`Error::Transport`]
+/// [`is_unsent`](crate::TransportError::is_unsent) matters to no caller: call again.
 pub async fn clock_offset<T: Transport>(
     transport: &T,
     now: impl Fn() -> u64 + Sync,

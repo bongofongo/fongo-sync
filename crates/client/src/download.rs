@@ -380,6 +380,10 @@ async fn accepted<T: Transport, N: Fn() -> u64 + Sync>(
 /// It fails, leaving the row as it was, on a transport error, [`Error::ClockSkew`], a removed
 /// device, a server over a temporary limit ([`Error::is_temporary`]) or a database error. Run it
 /// on a connection of its own, beside [`crate::sync`].
+///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
+/// request that failed never left this device: an earlier request of the same call may have reached
+/// the server and been acted on. Treat it as any other transport failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn download<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
@@ -439,6 +443,10 @@ pub async fn download<T: Transport, S: FileStore>(
 /// downloading it; otherwise what the queues say of it afterwards, `Idle` once it is held.
 ///
 /// It fails as [`download`] does, with the request kept.
+///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
+/// request that failed never left this device: an earlier request of the same call may have reached
+/// the server and been acted on. Treat it as any other transport failure.
 pub async fn fetch<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -749,6 +757,10 @@ async fn verified<P: PartialFile>(partial: &mut P, file: &FileRef) -> Result<boo
 ///
 /// This is the one rule an application must keep to: a copy deleted otherwise, while this device
 /// is the only holder, is lost for every device.
+///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
+/// request that failed never left this device: an earlier request of the same call may have reached
+/// the server and been acted on. Treat it as any other transport failure.
 pub async fn may_drop<T: Transport>(
     conn: &mut SqliteConnection,
     replica: &Replica,

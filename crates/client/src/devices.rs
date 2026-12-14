@@ -60,6 +60,9 @@ impl DeviceList {
 /// [`Error::MalformedResponse`] when it lacks the library's recovery key: neither can be true of a
 /// server that keeps to the protocol and answers this device at all. Refused
 /// [`crate::Standing::DeviceRemoved`] once this device was removed.
+///
+/// The call changes nothing on the server, so whether an [`Error::Transport`]
+/// [`is_unsent`](crate::TransportError::is_unsent) matters to no caller: call again.
 pub async fn list_devices<T: Transport>(
     transport: &T,
     credentials: &Credentials,
@@ -184,6 +187,10 @@ pub enum Removal {
 /// the recovery key, that lacks the library's recovery key, or that does not list this device
 /// removed when it named itself, is [`Error::MalformedResponse`]; one that does not list this
 /// device not removed when it named another is [`Error::NotListed`].
+///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) means that the
+/// request to remove the device never left this device, as the transport reports it: the call
+/// reports it unsent only for that request, or a read before it, never once that request was sent.
 pub async fn remove_device<T: Transport>(
     transport: &T,
     credentials: &Credentials,

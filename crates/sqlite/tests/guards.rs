@@ -492,6 +492,40 @@ async fn drop_triggers(conn: &mut SqliteConnection, like: &str) {
     }
 }
 
+/// Both forms of `installed_state` name the collections whose capture is lost in name order,
+/// whatever order the registry declares them in.
+#[tokio::test]
+async fn both_installed_states_name_lost_collections_in_name_order() {
+    let world = World::new(67);
+    let mut c = world.connect(0).await;
+    for sql in [
+        "CREATE TABLE zines (id INTEGER PRIMARY KEY, title TEXT)",
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
+    ] {
+        run(&mut c, sql).await;
+    }
+    let replica = Replica::new(
+        Registry::new(vec![
+            Collection::minted("zines", "zines", "id").field("title"),
+            Collection::minted("books", "books", "id").field("title"),
+        ])
+        .unwrap(),
+    );
+    replica.install(&mut c).await.unwrap();
+    drop_triggers(&mut c, "fongo_zines_ai").await;
+    drop_triggers(&mut c, "fongo_books_ai").await;
+    let lost =
+        fongo_sync_sqlite::Installed::Suspended(fongo_sync_sqlite::Suspension::CaptureLost(vec![
+            "books".into(),
+            "zines".into(),
+        ]));
+    assert_eq!(replica.installed_state(&mut c).await.unwrap(), lost);
+    assert_eq!(
+        fongo_sync_sqlite::installed_state(&mut c).await.unwrap(),
+        lost
+    );
+}
+
 async fn laid(state: Laid) -> (SqliteConnection, Replica) {
     let world = World::new(7);
     if let Laid::Absent | Laid::ClientOnly = state {

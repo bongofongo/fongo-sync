@@ -535,6 +535,10 @@ pub struct SyncReport {
 ///   behind the cursor.
 /// - Nothing else about appends: storing an identical envelope only once is welcome but not
 ///   relied on, since a copy is applied idempotently.
+///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
+/// request that failed never left this device: an earlier request of the same call may have reached
+/// the server and been acted on. Treat it as any other transport failure.
 pub async fn sync<T: Transport>(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -568,6 +572,9 @@ pub async fn sync<T: Transport>(
 /// replica given no limit holds the row back too. Sends one unsigned request and changes nothing.
 ///
 /// Fails with [`Error::MaxBatchTooSmall`] where the limit is below any envelope, as a sync does.
+///
+/// The call changes nothing on the server, so whether an [`Error::Transport`]
+/// [`is_unsent`](crate::TransportError::is_unsent) matters to no caller: call again.
 pub async fn max_envelope<T: Transport>(transport: &T) -> Result<Option<u64>, Error> {
     let rpc = Rpc {
         transport,
@@ -777,6 +784,10 @@ impl Apply for () {}
 /// committed in one transaction with the changes it applied and the cursor past them, and with the
 /// client's other writes there; what [`Apply::caught_up`] and [`Apply::between`] write is committed
 /// on its own.
+///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
+/// request that failed never left this device: an earlier request of the same call may have reached
+/// the server and been acted on. Treat it as any other transport failure.
 pub async fn sync_with<T: Transport, A: Apply>(
     conn: &mut SqliteConnection,
     replica: &Replica,

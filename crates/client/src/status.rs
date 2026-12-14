@@ -18,6 +18,9 @@ use crate::transport::{Method, Transport};
 ///
 /// Signed by this device: refused [`crate::Standing::DeviceRemoved`] once it was removed. It
 /// changes nothing on the server, so it may be repeated freely.
+///
+/// The call changes nothing on the server, so whether an [`Error::Transport`]
+/// [`is_unsent`](crate::TransportError::is_unsent) matters to no caller: call again.
 pub async fn library_status<T: Transport>(
     transport: &T,
     credentials: &Credentials,
@@ -56,6 +59,10 @@ pub async fn library_status<T: Transport>(
 ///
 /// Fails with [`Error::NotOffered`]`(`[`Feature::LibraryStatus`]`)` as [`library_status`] does;
 /// a server that does not offer it takes a renewal only through its operator.
+///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) means that the
+/// request to present the token never left this device, as the transport reports it: the call
+/// reports it unsent only for that request, or a read before it, never once that request was sent.
 pub async fn present_entitlement<T: Transport>(
     transport: &T,
     credentials: &Credentials,

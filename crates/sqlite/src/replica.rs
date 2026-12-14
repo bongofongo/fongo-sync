@@ -1000,7 +1000,8 @@ pub enum Suspension {
     Recorded,
     /// None is recorded, but these collections of the registry lack a capture trigger on their
     /// tables: the application rebuilt a table, or renamed it away, without suspending first, or
-    /// a build that recorded no suspension dropped them.
+    /// a build that recorded no suspension dropped them. Named in name order, so both forms of
+    /// `installed_state` give one list.
     CaptureLost(Vec<String>),
 }
 
@@ -1012,10 +1013,13 @@ impl Replica {
         with_db(conn, |db| {
             db.reading(|db| {
                 Ok(installed_as(read(db)?, |kernel| {
-                    self.lost(kernel)
+                    let mut names: Vec<String> = self
+                        .lost(kernel)
                         .into_iter()
                         .map(|idx| self.collection(idx).name.clone())
-                        .collect()
+                        .collect();
+                    names.sort();
+                    names
                 }))
             })
         })

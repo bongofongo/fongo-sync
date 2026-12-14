@@ -11,8 +11,8 @@ use crate::transport::TransportError;
 #[non_exhaustive]
 pub enum Error {
     /// The transport had no response to give. Retry later. Whether the server acted on the
-    /// request is unknown, unless [`TransportError::is_unsent`]; only the calls that say so in
-    /// their documentation report it.
+    /// request is unknown, unless [`TransportError::is_unsent`], which speaks of the request that
+    /// failed, not of the call: each call that sends requests says what it means there.
     #[error("transport: {0}")]
     Transport(#[source] TransportError),
     /// The server refused the request. `code` is the one this client acts on: the code the server
