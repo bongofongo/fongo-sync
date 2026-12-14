@@ -367,6 +367,77 @@ async fn a_cut_set_write_is_held_together_across_a_page() {
     assert_eq!(report.applied.set_conflicts.len(), 1, "{report:?}");
 }
 
+/// An item whose `note` sits between two fields of the set, so a write to the set and to `note`
+/// interleaves them.
+const NOTED: &str = "CREATE TABLE noted (
+    id INTEGER PRIMARY KEY,
+    name TEXT,
+    value TEXT,
+    note TEXT,
+    source TEXT,
+    fetched_at INTEGER)";
+
+fn noted_registry() -> Registry {
+    let mut collections = support::registry().collections().to_vec();
+    collections.push(
+        Collection::minted("noted", "noted", "id")
+            .field("name")
+            .field_reporting_conflicts("value")
+            .field("note")
+            .field_reporting_conflicts("source")
+            .field("fetched_at")
+            .together(&SET),
+    );
+    Registry::new(collections).unwrap()
+}
+
+/// The count rule holds a cut set write as the page-end rule does: where what is held ends
+/// inside the set and the next envelope carries only the field between its parts, the write is
+/// held on, so it is one apply and one set conflict.
+#[tokio::test]
+async fn a_cut_set_write_is_held_on_across_a_field_between_its_parts() {
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut provider = Peer::new_over(made, &[NOTED], Replica::new(noted_registry())).await;
+    let mut reader = Peer::new_over(joined, &[NOTED], Replica::new(noted_registry())).await;
+    provider
+        .run("INSERT INTO noted (name, value, note, source, fetched_at) VALUES ('Middlemarch', 'base', 'n', 'shelf', 1)")
+        .await;
+    provider.sync(&server).await.unwrap();
+    reader.sync(&server).await.unwrap();
+    later();
+    reader
+        .run("UPDATE noted SET value = 'mine', source = 'reader', fetched_at = 2")
+        .await;
+    later();
+    let mut cut = Vec::new();
+    for name in ["Emma", "Mansfield Park"] {
+        provider
+            .run(&format!("UPDATE noted SET name = '{name}' WHERE id = 1"))
+            .await;
+        cut.extend(taken_out(&mut provider).await);
+        later();
+    }
+    provider
+        .run("UPDATE noted SET value = 'theirs', note = 'n2', source = 'provider', fetched_at = 3")
+        .await;
+    cut.extend(taken_out(&mut provider).await);
+    assert_eq!(
+        cut.iter().map(|c| c.field.as_str()).collect::<Vec<_>>(),
+        ["name", "name", "value", "note", "source", "fetched_at"]
+    );
+    append_one_by_one(&server, &provider.credentials, &cut);
+    // Three held when `note` comes: one more is past `Pace::apply`, and `note` is of no set.
+    let mut paced = Paced::new(3, 1_000);
+    let report = sync_paced(&mut reader, &server, &mut paced).await.unwrap();
+    assert_eq!(paced.applies, [6]);
+    assert!(report.applied.conflicts.is_empty(), "{report:?}");
+    assert_eq!(report.applied.set_conflicts.len(), 1, "{report:?}");
+}
+
 /// A provider whose registry draws the set without the fetch time writes value and source alone:
 /// a reader that draws it wider never holds the write whole, reports each field on its own, and
 /// holds nothing past twice `Pace::apply` waiting for the rest.

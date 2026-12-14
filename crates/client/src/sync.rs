@@ -1804,7 +1804,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                 && !pull.held.is_empty()
                 && pull.held.len() + changes.len() > steps.pace.apply
                 && !(pull.held.len() < held_at_most(steps.pace)
-                    && steps.replica.continues(&pull.held, changes))
+                    && steps.replica.write_goes_on(&pull.held, changes))
             {
                 pull.commit(conn, steps, library, report, false).await?;
             }

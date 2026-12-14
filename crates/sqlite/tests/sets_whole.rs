@@ -129,6 +129,15 @@ async fn a_write_goes_on_across_a_cut_only_inside_one_set() {
     assert!(!replica.continues(&at(&["value"]), &[change("source", 2, 7)]));
     assert!(!replica.continues(&at(&["value"]), &[change("source", 1, 8)]));
 
+    // A receiver holds on where the next envelope carries only the field between the set's parts.
+    assert!(!replica.continues(&at(&["value"]), &at(&["note"])));
+    assert!(replica.write_goes_on(&at(&["value"]), &at(&["note"])));
+    assert!(replica.write_goes_on(&at(&["value"]), &at(&["source"])));
+    assert!(!replica.write_goes_on(&at(&["value", "source", "fetched_at"]), &at(&["note"])));
+    assert!(!replica.write_goes_on(&at(&["value"]), &[change("note", 2, 7)]));
+    assert!(!replica.write_goes_on(&at(&["value"]), &[change("note", 1, 8)]));
+    assert!(!replica.write_goes_on(&at(&["title"]), &at(&["note"])));
+
     assert!(replica.ends_inside_set(&at(&["title", "value", "note"])));
     assert!(!replica.ends_inside_set(&at(&["value", "source", "fetched_at", "note"])));
     assert!(!replica.ends_inside_set(&at(&["title"])));

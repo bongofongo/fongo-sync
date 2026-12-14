@@ -1528,6 +1528,21 @@ impl Replica {
                 .any(|s| behind.contains(&s))
     }
 
+    /// Whether a receiver holding `held` holds `next` with it, as one write to a set goes on
+    /// across them: [`Replica::continues`], or `held` ends inside a set write
+    /// ([`Replica::ends_inside_set`]) and `next` begins with more of that write, though first with
+    /// a field of no set, which a write to a set and to other fields interleaves. A sender that
+    /// cuts every change apart puts such a field alone in an envelope between the set's parts.
+    pub fn write_goes_on(&self, held: &[Change], next: &[Change]) -> bool {
+        if self.continues(held, next) {
+            return true;
+        }
+        let (Some(last), Some(first)) = (held.last(), next.first()) else {
+            return false;
+        };
+        one_write(last, first) && self.ends_inside_set(held)
+    }
+
     /// Whether `changes` end inside a write to a set of fields that change together as this
     /// registry draws it: their last changes of one entity at one clock write some field of a
     /// set but not every field of it. False for a collection this registry lacks.
