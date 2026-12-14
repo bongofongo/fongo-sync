@@ -3450,7 +3450,8 @@ async fn a_content_kept_far_ahead_goes_up_while_the_look_is_behind() {
     a.sync(&server).await.unwrap();
     let library = a.credentials.library_id();
     for n in 0..25u8 {
-        a.write(&format!("Romola {n}"), "text", &bytes(n, 300)).await;
+        a.write(&format!("Romola {n}"), "text", &bytes(n, 300))
+            .await;
     }
     let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
     note_files(&mut a.conn, library, &collected.files, server.time())
@@ -3521,7 +3522,11 @@ async fn a_content_the_store_holds_after_the_look_asked_waits_for_its_next_quest
         b.sync(&server).await.unwrap();
         let before = queries(&server);
         b.upload(&server).await.unwrap();
-        assert_eq!(queries(&server) - before, 1, "asked while the store lacked it");
+        assert_eq!(
+            queries(&server) - before,
+            1,
+            "asked while the store lacked it"
+        );
         b.store.put(&data);
         if walk {
             sqlx::query("UPDATE fongo_client_state SET rescan = 1")

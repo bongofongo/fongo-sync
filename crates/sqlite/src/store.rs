@@ -876,7 +876,10 @@ impl Source for Facts<'_> {
 
     fn gids(&self) -> Vec<Gid> {
         self.db
-            .answer("SELECT DISTINCT gid FROM main.fongo_claims ORDER BY gid", &[])
+            .answer(
+                "SELECT DISTINCT gid FROM main.fongo_claims ORDER BY gid",
+                &[],
+            )
             .iter()
             .filter_map(|r| as_gid(&r[0]).ok())
             .collect()

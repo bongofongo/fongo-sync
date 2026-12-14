@@ -811,7 +811,10 @@ async fn gids_differ(conn: &mut SqliteConnection, replica: &Replica) -> Vec<Stri
                 .unwrap();
         let keys: Vec<&String> = listed.iter().map(|(k, _)| k).collect();
         if keys != mapped.iter().collect::<Vec<_>>() {
-            wrong.push(format!("{}: gids_in lists {keys:?}, the kernel maps {mapped:?}", c.name));
+            wrong.push(format!(
+                "{}: gids_in lists {keys:?}, the kernel maps {mapped:?}",
+                c.name
+            ));
         }
         for (key, gid) in &listed {
             let one = replica.gid_for_key(conn, &c.name, key).await.unwrap();

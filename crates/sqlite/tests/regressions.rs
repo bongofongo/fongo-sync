@@ -1358,7 +1358,9 @@ async fn a_tag_grouped_by_its_key_moved_to_a_dead_shelf_lends_its_note() {
         .await;
     let moved = peers[0].push(&mut hub).await;
     assert!(
-        moved.iter().all(|c| c.collection == "tags" && c.field == "shelf_id"),
+        moved
+            .iter()
+            .all(|c| c.collection == "tags" && c.field == "shelf_id"),
         "{moved:#?}"
     );
     peers[2].apply(&moved).await;

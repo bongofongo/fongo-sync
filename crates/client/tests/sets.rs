@@ -494,7 +494,13 @@ async fn a_set_conflict_moved_by_an_identity_merge_is_reported_once() {
         let second = taken_out(&mut maker).await;
         for (sender, changes) in [(&maker, &first), (&twin, &made_twice), (&maker, &second)] {
             let c = &sender.credentials;
-            let envelope = seal(changes, c.library(), c.epoch(), c.device(), random_nonce().unwrap());
+            let envelope = seal(
+                changes,
+                c.library(),
+                c.epoch(),
+                c.device(),
+                random_nonce().unwrap(),
+            );
             server.inject(c.library_id(), envelope);
         }
         let item = maker.replica.gid_of(&mut maker.conn, "shelved", 1).await;

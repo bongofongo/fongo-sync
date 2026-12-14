@@ -226,7 +226,10 @@ async fn a_list_without_this_device_or_listing_it_removed_says_so() {
     let (made, _) = two_devices(&server).await;
     server.with(|s| s.hidden = vec![made.device().verifying_key()]);
     let error = list_devices(&server, &made, now).await.unwrap_err();
-    assert!(matches!(error, Error::NotListed { removed: false }), "{error:?}");
+    assert!(
+        matches!(error, Error::NotListed { removed: false }),
+        "{error:?}"
+    );
     assert_eq!(error.standing(), Some(Standing::NotAMember));
     server.with(|s| s.hidden.clear());
     let mut listed = devices_of(&server, &made);
@@ -239,7 +242,10 @@ async fn a_list_without_this_device_or_listing_it_removed_says_so() {
         })
     });
     let error = list_devices(&server, &made, now).await.unwrap_err();
-    assert!(matches!(error, Error::NotListed { removed: true }), "{error:?}");
+    assert!(
+        matches!(error, Error::NotListed { removed: true }),
+        "{error:?}"
+    );
     assert_eq!(error.standing(), Some(Standing::DeviceRemoved));
 }
 
@@ -437,7 +443,10 @@ async fn removing_another_device_fails_when_the_answer_says_this_one_is_removed(
     let error = remove_device(&server, &made, joined.device_id(), now)
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::NotListed { removed: true }), "{error:?}");
+    assert!(
+        matches!(error, Error::NotListed { removed: true }),
+        "{error:?}"
+    );
     assert_eq!(error.standing(), Some(Standing::DeviceRemoved));
     answer_removal_with(&server, devices_of(&server, &made), |list| {
         list.devices
@@ -447,7 +456,10 @@ async fn removing_another_device_fails_when_the_answer_says_this_one_is_removed(
     let error = remove_device(&server, &made, joined.device_id(), now)
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::NotListed { removed: false }), "{error:?}");
+    assert!(
+        matches!(error, Error::NotListed { removed: false }),
+        "{error:?}"
+    );
     assert_eq!(error.standing(), Some(Standing::NotAMember));
     server.respond(|request| {
         request

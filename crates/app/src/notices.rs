@@ -702,11 +702,12 @@ pub(crate) async fn unseen(conn: &mut SqliteConnection) -> Result<Unseen, Notice
     let Some(version) = readable(conn).await? else {
         return Ok(Unseen::default());
     };
-    let count: i64 =
-        sqlx::query_scalar(&format!("SELECT count(*) FROM main.{NOTICES} WHERE seen < rev"))
-            .fetch_one(conn)
-            .await
-            .map_err(NoticesError::Database)?;
+    let count: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM main.{NOTICES} WHERE seen < rev"
+    ))
+    .fetch_one(conn)
+    .await
+    .map_err(NoticesError::Database)?;
     Ok(Unseen {
         version,
         count: usize::try_from(count).unwrap_or(0),

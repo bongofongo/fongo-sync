@@ -571,10 +571,12 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
         write(conn, steps, async |tx: &mut SqliteConnection| {
             // A server that begins to offer files again voids every retirement through its head.
             if offered == 1 && seen == Some(0) {
-                sqlx::query("UPDATE main.fongo_client_retiring SET sent_at = NULL WHERE library = ?")
-                    .bind(&library.0[..])
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE main.fongo_client_retiring SET sent_at = NULL WHERE library = ?",
+                )
+                .bind(&library.0[..])
+                .execute(&mut *tx)
+                .await?;
             }
             sqlx::query("UPDATE main.fongo_client_state SET blobs_seen = ? WHERE library = ?")
                 .bind(offered)

@@ -19,7 +19,10 @@ use crate::tables::{REMOVED, every_row, mark, minted_key, now, read_row, refuse_
 /// call reads this only once it has found the kernel's tables at this layout, or laid them.
 pub(crate) fn recorded(db: &Db) -> Result<bool> {
     Ok(!db
-        .query("SELECT 1 FROM main.fongo_found WHERE batch >= 0 LIMIT 1", &[])?
+        .query(
+            "SELECT 1 FROM main.fongo_found WHERE batch >= 0 LIMIT 1",
+            &[],
+        )?
         .is_empty())
 }
 
@@ -400,7 +403,10 @@ impl Replica {
         }
         if !recorded(db)? {
             db.exec("DELETE FROM main.fongo_found", &[])?;
-            db.exec("DELETE FROM main.fongo_meta WHERE key = 'found_registry'", &[])?;
+            db.exec(
+                "DELETE FROM main.fongo_meta WHERE key = 'found_registry'",
+                &[],
+            )?;
         }
         Ok(adopted)
     }

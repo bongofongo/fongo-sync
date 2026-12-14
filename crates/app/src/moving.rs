@@ -359,7 +359,8 @@ impl<H: Hooks> Library<H> {
             identity.create_sent = false;
             keep_next(store, &identity).await?;
         }
-        identity.registration = registered(store, transport, &identity, ask, marking, answer, now).await?;
+        identity.registration =
+            registered(store, transport, &identity, ask, marking, answer, now).await?;
         keep_next(store, &identity).await?;
         let replica = Replica::clone(self.replica()).with_max_envelope(max);
         // A move that committed and stopped before its switch left `from` for a library whose

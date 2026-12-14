@@ -4387,9 +4387,7 @@ impl Replica {
                 let mut out = Vec::with_capacity(rows.len());
                 for r in rows {
                     let gid = as_gid(&r[1])?;
-                    let canonical = session
-                        .target(collection, gid)
-                        .map_or(gid, |t| t.canonical);
+                    let canonical = session.target(collection, gid).map_or(gid, |t| t.canonical);
                     out.push((as_text(&r[0])?.to_string(), canonical));
                 }
                 db.check()?;

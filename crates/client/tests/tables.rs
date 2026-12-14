@@ -1336,8 +1336,7 @@ async fn temporary_tables_named_as_the_kernels_hide_nothing_from_it() {
             ["Middlemarch 1872"]
         );
         assert_eq!(
-            peer.lines("SELECT key || '=' || value FROM settings")
-                .await,
+            peer.lines("SELECT key || '=' || value FROM settings").await,
             ["theme=dark"]
         );
         for name in &shadows {

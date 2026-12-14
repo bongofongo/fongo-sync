@@ -449,9 +449,11 @@ async fn add_columns(
 ) -> Result<(), Error> {
     for (name, kind) in columns {
         if !has_column(conn, table, name).await? {
-            sqlx::query(&format!("ALTER TABLE main.{table} ADD COLUMN {name} {kind}"))
-                .execute(&mut *conn)
-                .await?;
+            sqlx::query(&format!(
+                "ALTER TABLE main.{table} ADD COLUMN {name} {kind}"
+            ))
+            .execute(&mut *conn)
+            .await?;
         }
     }
     Ok(())
@@ -785,10 +787,11 @@ pub(crate) async fn stored_position(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<(Option<u64>, u64), Error> {
-    let row = sqlx::query("SELECT anchor_seq, cursor FROM main.fongo_client_state WHERE library = ?")
-        .bind(&library.0[..])
-        .fetch_one(&mut *conn)
-        .await?;
+    let row =
+        sqlx::query("SELECT anchor_seq, cursor FROM main.fongo_client_state WHERE library = ?")
+            .bind(&library.0[..])
+            .fetch_one(&mut *conn)
+            .await?;
     let anchor_seq = row.try_get::<Option<i64>, _>(0)?.map(seq_of).transpose()?;
     Ok((anchor_seq, seq_of(row.try_get(1)?)?))
 }
@@ -1057,14 +1060,14 @@ pub(crate) async fn still_sending(
     library: LibraryId,
     envelope: &[u8],
 ) -> Result<bool, Error> {
-    Ok(
-        sqlx::query("SELECT 1 FROM main.fongo_client_state WHERE library = ? AND sending_envelope = ?")
-            .bind(&library.0[..])
-            .bind(envelope)
-            .fetch_optional(&mut *conn)
-            .await?
-            .is_some(),
+    Ok(sqlx::query(
+        "SELECT 1 FROM main.fongo_client_state WHERE library = ? AND sending_envelope = ?",
     )
+    .bind(&library.0[..])
+    .bind(envelope)
+    .fetch_optional(&mut *conn)
+    .await?
+    .is_some())
 }
 
 /// What the database knows of an envelope this device signed: where a sync appended it, or the
@@ -1321,10 +1324,11 @@ pub(crate) async fn read_chain(
         if !matches!(layout(&mut tx).await?, Layout::Current) {
             return Ok((0, chain_start(library)));
         }
-        let row = sqlx::query("SELECT chain_seq, chain FROM main.fongo_client_state WHERE library = ?")
-            .bind(&library.0[..])
-            .fetch_optional(&mut *tx)
-            .await?;
+        let row =
+            sqlx::query("SELECT chain_seq, chain FROM main.fongo_client_state WHERE library = ?")
+                .bind(&library.0[..])
+                .fetch_optional(&mut *tx)
+                .await?;
         match row {
             Some(row) => chain_of(library, row.try_get(0)?, row.try_get(1)?),
             None => Ok((0, chain_start(library))),
