@@ -204,6 +204,9 @@ async fn created_before<T: Transport, N: Fn() -> u64 + Sync>(
 /// credentials first, where that matters. It does not report whether the server kept the wrap
 /// key and membership proof ([`Registered`]). When the library was made but lists the device
 /// otherwise, the error, [`Error::RegisteredOtherwise`], carries the credentials.
+///
+/// An [`Error::Transport`] reports [`is_unsent`](crate::TransportError::is_unsent) as for
+/// [`create_library_with`].
 pub async fn create_library<T: Transport>(
     transport: &T,
     now: impl Fn() -> u64 + Sync,
@@ -234,6 +237,10 @@ pub async fn create_library<T: Transport>(
 /// Fails with [`Error::RegisteredOtherwise`] when the key is already listed with another wrap key
 /// or a membership proof other than the one these credentials make; the listing is then left as
 /// it was. A listing without a wrap key or proof is a success, reported in [`Registered`].
+///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) means that the
+/// request to add the device never left this device, as the transport reports it: the call reports
+/// it unsent only for that request, or a read before it, never once that request was sent.
 pub async fn join_library_with<T: Transport>(
     transport: &T,
     credentials: &Credentials,
@@ -264,6 +271,9 @@ pub async fn join_library_with<T: Transport>(
 /// where that matters. It does not report whether the server kept the wrap key and membership
 /// proof ([`Registered`]). When the device was added but is listed otherwise, the error,
 /// [`Error::RegisteredOtherwise`], carries the credentials.
+///
+/// An [`Error::Transport`] reports [`is_unsent`](crate::TransportError::is_unsent) as for
+/// [`join_library_with`].
 pub async fn join_library<T: Transport>(
     transport: &T,
     recovery_code: &str,
@@ -339,6 +349,10 @@ impl DeviceOffer {
 /// the protocol, the repeat brings the device back. [`Error::RegisteredOtherwise`] says the key
 /// is listed with another wrap key or proof.
 /// A listing without a wrap key or proof is a success, reported in [`Registered`].
+///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) means that the
+/// request to add the device never left this device, as the transport reports it: the call reports
+/// it unsent only for that request, or a read before it, never once that request was sent.
 pub async fn add_device<T: Transport>(
     transport: &T,
     credentials: &Credentials,

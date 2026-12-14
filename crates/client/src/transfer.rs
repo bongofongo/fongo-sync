@@ -400,6 +400,10 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 ///
 /// Run it on a connection of its own, beside [`crate::sync`]; a run dropped at any point is
 /// taken up again by a later one, once its hold on the file it was sending has run out.
+///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
+/// request that failed never left this device: an earlier request of the same call may have reached
+/// the server and been acted on. Treat it as any other transport failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
