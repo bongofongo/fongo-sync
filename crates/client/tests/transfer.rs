@@ -3505,6 +3505,42 @@ async fn an_upload_another_run_holds_stays_when_the_look_finds_its_content_up() 
     assert!(a.queue("fongo_client_uploads").await.is_empty());
 }
 
+/// A content the look asked about while the store lacked it, which the store then comes to hold,
+/// waits for the look's next question about it, a day after the last, whether or not a walk of
+/// the state's references runs between, as after a change of fetch modes: when the look asks
+/// follows the state alone, never what the store holds. Then it goes up.
+#[tokio::test]
+async fn a_content_the_store_holds_after_the_look_asked_waits_for_its_next_question() {
+    for walk in [false, true] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        b.download(&server).await.unwrap();
+        let data = bytes(172, 900);
+        let file = FileRef::of(&data);
+        a.book("Middlemarch", "text", file).await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        let before = queries(&server);
+        b.upload(&server).await.unwrap();
+        assert_eq!(queries(&server) - before, 1, "asked while the store lacked it");
+        b.store.put(&data);
+        if walk {
+            sqlx::query("UPDATE fongo_client_state SET rescan = 1")
+                .execute(&mut b.conn)
+                .await
+                .unwrap();
+        }
+        for _ in 0..3 {
+            server.advance(60);
+            b.upload(&server).await.unwrap();
+            assert!(!complete(&server, &b, &file), "walk {walk}");
+        }
+        assert_eq!(queries(&server) - before, 1, "walk {walk}");
+        server.advance(DAY);
+        b.upload(&server).await.unwrap();
+        assert!(complete(&server, &b, &file), "walk {walk}");
+    }
+}
+
 /// A content named anew while the look asks the server about it, as the state stopped referring
 /// to it and then referred to it again, is left due for the next run, which asks about it again,
 /// rather than taken as looked at for a day: named by a field fetched on demand, and by one
