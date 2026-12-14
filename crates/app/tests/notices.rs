@@ -1,0 +1,528 @@
+//! What syncs and the application tell, kept as notices in the library's database, on testkit's
+//! server.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use fongo_sync_app::{
+    Config, Library, NOTICES_KEPT_PER_KIND, Notice, NoticesError, SyncError, Synced, Told, Unseen,
+};
+use fongo_sync_client::Credentials;
+use fongo_sync_client::protocol::api::ErrorCode;
+use fongo_sync_client::sqlite::{Collection, Registry, Replica};
+use fongo_sync_testkit::{TestServer, join, new_library};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{ConnectOptions, Connection};
+
+fn registry() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id").field_reporting_conflicts("title"),
+    ])
+    .unwrap()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("notices-{name}-{}-{call}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+}
+
+/// One device's library, in a directory of its own.
+struct Shelf {
+    dir: PathBuf,
+    library: Library,
+    credentials: Credentials,
+}
+
+impl Shelf {
+    async fn conn(&self) -> SqliteConnection {
+        options(&self.dir.join("library.db"))
+            .connect()
+            .await
+            .unwrap()
+    }
+
+    async fn exec(&self, sql: &str) {
+        let mut conn = self.conn().await;
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+
+    async fn count(&self, sql: &str) -> i64 {
+        let mut conn = self.conn().await;
+        let n = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+        n
+    }
+
+    async fn sync(&self, server: &TestServer) -> Result<Synced, SyncError> {
+        self.library
+            .sync(server, &self.credentials, || server.time(), &mut ())
+            .await
+    }
+
+    async fn notices(&self) -> Vec<Notice> {
+        self.library.notices().await.unwrap()
+    }
+
+    async fn unseen(&self) -> usize {
+        self.library.unseen().await.unwrap().count
+    }
+}
+
+async fn open(dir: PathBuf, credentials: Credentials) -> Shelf {
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir.clone());
+    let library = Library::open(config, (), &()).await.unwrap().library;
+    Shelf {
+        dir,
+        library,
+        credentials,
+    }
+}
+
+/// A database with the books table and the kernel installed, opened as a library.
+async fn shelf(name: &str, credentials: Credentials) -> Shelf {
+    let dir = scratch(name);
+    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+    sqlx::query("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    Replica::new(registry()).install(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    open(dir, credentials).await
+}
+
+/// Two devices of one library, both holding `books` books, synced.
+async fn two_shelves(name: &str, books: usize) -> (TestServer, Shelf, Shelf) {
+    let server = TestServer::new();
+    let a = shelf(&format!("{name}-a"), new_library(&server).await.unwrap()).await;
+    a.exec(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {books})
+         INSERT INTO books (title) SELECT 'Middlemarch ' || i FROM n"
+    ))
+    .await;
+    a.sync(&server).await.unwrap();
+    let b = shelf(
+        &format!("{name}-b"),
+        join(&server, &a.credentials).await.unwrap(),
+    )
+    .await;
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.count("SELECT count(*) FROM books").await, books as i64);
+    (server, a, b)
+}
+
+fn conflicts(notices: &[Notice]) -> usize {
+    notices
+        .iter()
+        .filter(|n| matches!(n.told, Told::Conflict { .. }))
+        .count()
+}
+
+/// A conflict an apply met is kept with the apply: a round that fails after it, as when the send
+/// is refused, loses none, and the round that then succeeds tells it no second time.
+#[tokio::test]
+async fn an_applys_conflicts_outlive_a_round_that_fails_after_it() {
+    let (server, a, b) = two_shelves("kept", 1).await;
+    b.exec("UPDATE books SET title = 'Romola'").await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Silas Marner'").await;
+    server.refuse_appends(Some(ErrorCode::Internal));
+    assert!(a.sync(&server).await.is_err());
+    let notices = a.notices().await;
+    let [notice] = &notices[..] else {
+        panic!("{notices:?}")
+    };
+    assert!(
+        matches!(&notice.told, Told::Conflict { collection, key: Some(_), field, .. }
+            if collection == "books" && field == "title"),
+        "{notice:?}"
+    );
+    assert!(!notice.seen);
+    server.refuse_appends(None);
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.notices().await, notices);
+}
+
+/// A conflict met again on the same field, after the first was seen, is told again, once.
+#[tokio::test]
+async fn a_conflict_met_again_is_told_again() {
+    let (server, a, b) = two_shelves("met-again", 1).await;
+    b.exec("UPDATE books SET title = 'Romola'").await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Silas Marner'").await;
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    let [first] = &notices[..] else {
+        panic!("{notices:?}")
+    };
+    a.library.mark_seen(&[first.shown()]).await.unwrap();
+    b.exec("UPDATE books SET title = 'Adam Bede'").await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Felix Holt'").await;
+    let version = a.library.unseen().await.unwrap().version;
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    let [again] = &notices[..] else {
+        panic!("{notices:?}")
+    };
+    assert_eq!((again.id, &again.told), (first.id, &first.told));
+    assert!(!again.seen);
+    assert_eq!(again.rev, version + 1, "told once by the sync");
+    assert_eq!(a.library.unseen().await.unwrap().version, version + 1);
+}
+
+/// A notice marked seen as it was shown, then told again, is unseen: a mark never covers what
+/// was told after the listing it came from. Marking all seen up to a telling leaves later ones.
+#[tokio::test]
+async fn a_notice_told_again_after_it_was_shown_stays_unseen() {
+    let server = TestServer::new();
+    let a = shelf("again", new_library(&server).await.unwrap()).await;
+    let mut changed = a.library.notices_changed();
+    let first = a
+        .library
+        .tell("unwritten", "Middlemarch.md", "the disk is full")
+        .await
+        .unwrap();
+    assert!(changed.has_changed().unwrap());
+    assert_eq!(changed.borrow_and_update().count, 1);
+    let again = a
+        .library
+        .tell("unwritten", "Middlemarch.md", "read-only")
+        .await
+        .unwrap();
+    assert_eq!(again.id, first.id);
+    assert!(again.rev > first.rev);
+    a.library.mark_seen(&[first]).await.unwrap();
+    let notices = a.notices().await;
+    assert_eq!(notices.len(), 1);
+    assert!(!notices[0].seen, "told again since it was shown");
+    assert_eq!(
+        notices[0].told,
+        Told::Application {
+            kind: "unwritten".into(),
+            key: "Middlemarch.md".into(),
+            data: "read-only".into(),
+        }
+    );
+    let version = a.library.unseen().await.unwrap().version;
+    a.library.mark_seen(&[again]).await.unwrap();
+    assert!(a.notices().await[0].seen);
+    assert!(a.library.unseen().await.unwrap().version > version);
+    assert_eq!(changed.borrow_and_update().count, 0);
+    assert_eq!(a.unseen().await, 0);
+
+    let romola = a
+        .library
+        .tell("unwritten", "Romola.md", "the disk is full")
+        .await
+        .unwrap();
+    let cover = a.library.tell("declined", "cover", "").await.unwrap();
+    a.library.mark_all_seen(romola.rev).await.unwrap();
+    let seen: Vec<_> = a
+        .notices()
+        .await
+        .into_iter()
+        .map(|n| (n.id, n.seen))
+        .collect();
+    assert_eq!(
+        seen,
+        [(cover.id, false), (romola.id, true), (again.id, true)]
+    );
+}
+
+fn keys(notices: &[Notice], of: &str) -> Vec<String> {
+    notices
+        .iter()
+        .filter_map(|n| match &n.told {
+            Told::Application { kind, key, .. } if kind == of => Some(key.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each kind keeps its newest [`NOTICES_KEPT_PER_KIND`]: past it the oldest seen go first, then
+/// the oldest unseen, and other kinds keep theirs.
+#[tokio::test]
+async fn each_kind_keeps_its_newest_the_seen_going_first() {
+    let server = TestServer::new();
+    let a = shelf("kept-per-kind", new_library(&server).await.unwrap()).await;
+    a.library.tell("other", "", "").await.unwrap();
+    let mut shown = Vec::new();
+    for i in 0..NOTICES_KEPT_PER_KIND {
+        shown.push(a.library.tell("many", &i.to_string(), "").await.unwrap());
+    }
+    a.library.mark_seen(&shown[100..102]).await.unwrap();
+    for i in 0..3 {
+        let key = (NOTICES_KEPT_PER_KIND + i).to_string();
+        a.library.tell("many", &key, "").await.unwrap();
+    }
+    let notices = a.notices().await;
+    let many = keys(&notices, "many");
+    assert_eq!(many.len(), NOTICES_KEPT_PER_KIND);
+    for gone in ["100", "101", "0"] {
+        assert!(!many.contains(&gone.to_string()), "{gone}");
+    }
+    for kept in ["1", "99", "102", "202"] {
+        assert!(many.contains(&kept.to_string()), "{kept}");
+    }
+    assert_eq!(keys(&notices, "other"), [""]);
+}
+
+/// An unseen conflict is never dropped for the bound: past it, only seen ones go.
+#[tokio::test]
+async fn an_unseen_conflict_is_never_dropped() {
+    let books = NOTICES_KEPT_PER_KIND + 1;
+    let (server, a, b) = two_shelves("unseen-conflicts", books).await;
+    b.exec("UPDATE books SET title = title || ' (Romola)'")
+        .await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = title || ' (Silas Marner)'")
+        .await;
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    assert_eq!(conflicts(&notices), books);
+    assert!(notices.iter().all(|n| !n.seen));
+
+    a.library.mark_all_seen(notices[0].rev).await.unwrap();
+    a.exec("INSERT INTO books (title) VALUES ('Adam Bede')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.exec("UPDATE books SET title = 'Felix Holt' WHERE title = 'Adam Bede'")
+        .await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Daniel Deronda' WHERE title = 'Adam Bede'")
+        .await;
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    assert_eq!(conflicts(&notices), NOTICES_KEPT_PER_KIND);
+    assert_eq!(a.unseen().await, 1);
+    assert!(!notices[0].seen, "the newest");
+}
+
+/// A row held back for its size is told while it stands, once: told again as it was, a notice
+/// seen stays seen; told otherwise, it is unseen again.
+#[tokio::test]
+async fn a_row_held_back_for_its_size_is_told_once_while_it_stands() {
+    let server = TestServer::new();
+    let a = shelf("too-large", new_library(&server).await.unwrap()).await;
+    server.max_batch_bytes(4096);
+    a.sync(&server).await.unwrap();
+    a.exec(&format!(
+        "INSERT INTO books (title) VALUES ('{}')",
+        "M".repeat(10_000)
+    ))
+    .await;
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    let [notice] = &notices[..] else {
+        panic!("{notices:?}")
+    };
+    let Told::TooLarge {
+        collection,
+        field,
+        bytes,
+        max,
+        ..
+    } = &notice.told
+    else {
+        panic!("{notice:?}")
+    };
+    assert_eq!(
+        (collection.as_str(), field.as_str(), *max),
+        ("books", "title", 4096)
+    );
+    let bytes = *bytes;
+    a.library.mark_seen(&[notice.shown()]).await.unwrap();
+    let version = a.library.unseen().await.unwrap().version;
+    a.sync(&server).await.unwrap();
+    assert_eq!(
+        a.library.unseen().await.unwrap(),
+        Unseen { version, count: 0 },
+        "told again as it was, which changes nothing"
+    );
+    a.exec(&format!(
+        "UPDATE books SET title = '{}'",
+        "M".repeat(20_000)
+    ))
+    .await;
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    assert!(
+        matches!(&notices[..], [Notice { told: Told::TooLarge { bytes: more, .. }, seen: false, .. }]
+            if *more > bytes),
+        "{notices:?}"
+    );
+}
+
+/// What the last round that succeeded found standing is kept for any process to read.
+#[tokio::test]
+async fn what_the_last_round_found_is_kept() {
+    let server = TestServer::new();
+    let a = shelf("found", new_library(&server).await.unwrap()).await;
+    assert_eq!(
+        a.count("SELECT count(*) FROM sqlite_master WHERE name LIKE 'fongo!_app!_%' ESCAPE '!'")
+            .await,
+        2,
+        "laid down by the open"
+    );
+    assert_eq!(a.library.found().await.unwrap(), None);
+    let before = i64::try_from(server.time()).unwrap();
+    a.sync(&server).await.unwrap();
+    let after = i64::try_from(server.time()).unwrap();
+    let found = a.library.found().await.unwrap().unwrap();
+    assert!((before..=after).contains(&found.at), "{found:?}");
+    assert!(!found.needs_update && !found.blocked);
+}
+
+/// A copy of this database syncing as this device is told.
+#[tokio::test]
+async fn a_copy_syncing_as_this_device_is_told() {
+    let server = TestServer::new();
+    let a = shelf("copied", new_library(&server).await.unwrap()).await;
+    a.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.sync(&server).await.unwrap();
+    let dir = scratch("copied-copy");
+    std::fs::copy(a.dir.join("library.db"), dir.join("library.db")).unwrap();
+    let copy = open(dir, a.credentials.clone()).await;
+    copy.exec("UPDATE books SET title = 'Romola'").await;
+    copy.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    assert!(
+        notices
+            .iter()
+            .any(|n| matches!(n.told, Told::Copied { here: true, .. })),
+        "{notices:?}"
+    );
+}
+
+/// Notices a newer build laid down are neither read nor changed, and syncs go on telling nothing.
+#[tokio::test]
+async fn notices_a_newer_build_laid_down_are_left_alone() {
+    let server = TestServer::new();
+    let a = shelf("newer", new_library(&server).await.unwrap()).await;
+    server.max_batch_bytes(4096);
+    a.sync(&server).await.unwrap();
+    let told = a
+        .library
+        .tell("unwritten", "Middlemarch.md", "")
+        .await
+        .unwrap();
+    a.exec("UPDATE fongo_app_meta SET value = 2 WHERE key = 'notices_layout'")
+        .await;
+    let newer = |e: NoticesError| matches!(e, NoticesError::Newer { found: 2 });
+    assert!(newer(a.library.notices().await.unwrap_err()));
+    assert!(newer(
+        a.library
+            .tell("unwritten", "Romola.md", "")
+            .await
+            .unwrap_err()
+    ));
+    assert!(newer(a.library.mark_seen(&[told]).await.unwrap_err()));
+    assert!(newer(a.library.unseen().await.unwrap_err()));
+    a.exec(&format!(
+        "INSERT INTO books (title) VALUES ('{}')",
+        "M".repeat(10_000)
+    ))
+    .await;
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.count("SELECT count(*) FROM fongo_app_notices").await, 1);
+    assert_eq!(
+        a.count("SELECT seen FROM fongo_app_notices").await,
+        0,
+        "nothing marked"
+    );
+}
+
+/// A leave forgets every notice and keeps the last telling's number, so that one told after it
+/// takes a later one, and a mark made before the leave, of one notice or of all up to a telling,
+/// marks none told after it.
+#[tokio::test]
+async fn a_mark_made_before_a_leave_marks_nothing_told_after_it() {
+    let server = TestServer::new();
+    let a = shelf("leave-marks", new_library(&server).await.unwrap()).await;
+    for i in 0..5 {
+        a.library
+            .tell("shelf", &format!("before {i}"), "Middlemarch")
+            .await
+            .unwrap();
+    }
+    let before = a.notices().await;
+    let up_to = before.iter().map(|n| n.rev).max().unwrap();
+    let first = before.iter().min_by_key(|n| n.id).unwrap().shown();
+    a.library
+        .leave(&fongo_sync_app::IdentityFile::new(&a.dir))
+        .await
+        .unwrap();
+    assert!(a.notices().await.is_empty());
+    for i in 0..3 {
+        a.library
+            .tell("shelf", &format!("after {i}"), "Middlemarch")
+            .await
+            .unwrap();
+    }
+    let after = a.notices().await;
+    assert!(after.iter().all(|n| n.rev > up_to), "{after:?}");
+    a.library.mark_seen(&[first]).await.unwrap();
+    a.library.mark_all_seen(up_to).await.unwrap();
+    assert_eq!(a.unseen().await, 3);
+}
+
+/// A leave while another connection tells drops the notices in one transaction with what it
+/// keeps of their numbering: each telling lands wholly before it or wholly after, and the
+/// numbering goes on across it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_while_another_connection_tells_keeps_the_numbering() {
+    let server = TestServer::new();
+    let a = shelf("leave-mid-tell", new_library(&server).await.unwrap()).await;
+    let teller = a.library.clone();
+    let telling = tokio::spawn(async move {
+        for i in 0..300 {
+            teller
+                .tell("shelf", &format!("telling {i}"), "Middlemarch")
+                .await
+                .unwrap();
+        }
+    });
+    while a.library.notices().await.unwrap().len() < 60 {
+        tokio::task::yield_now().await;
+    }
+    a.library
+        .leave(&fongo_sync_app::IdentityFile::new(&a.dir))
+        .await
+        .unwrap();
+    telling.await.unwrap();
+    let kept = a.notices().await;
+    let mut revs: Vec<i64> = kept.iter().map(|n| n.rev).collect();
+    revs.sort_unstable();
+    revs.dedup();
+    assert_eq!(revs.len(), kept.len(), "each telling its own number");
+    let version = a
+        .count("SELECT value FROM fongo_app_meta WHERE key = 'notices_version'")
+        .await;
+    assert_eq!(revs.last().copied(), Some(version));
+    assert_eq!(
+        a.count(
+            "SELECT count(*) FROM sqlite_master \
+             WHERE name IN ('fongo_app_notices', 'fongo_app_meta')"
+        )
+        .await,
+        2
+    );
+}

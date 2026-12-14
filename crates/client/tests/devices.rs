@@ -206,17 +206,47 @@ async fn a_server_that_keeps_no_proofs_lists_every_member_absent() {
 }
 
 #[tokio::test]
-async fn a_list_without_this_device_or_the_recovery_key_is_malformed() {
+async fn a_list_without_the_recovery_key_is_malformed() {
     let server = Server::new();
     let (made, _) = two_devices(&server).await;
     let recovery = made.library().recovery_signing_key().verifying_key();
-    for hidden in [made.device().verifying_key(), recovery] {
-        server.with(|s| s.hidden = vec![hidden]);
-        assert!(matches!(
-            list_devices(&server, &made, now).await,
-            Err(Error::MalformedResponse(_))
-        ));
-    }
+    server.with(|s| s.hidden = vec![recovery]);
+    assert!(matches!(
+        list_devices(&server, &made, now).await,
+        Err(Error::MalformedResponse(_))
+    ));
+}
+
+/// A list that lacks this device, or lists it removed, though the server answered this device,
+/// is told apart from other malformed lists, and read as the refusal a server that knew would
+/// have sent.
+#[tokio::test]
+async fn a_list_without_this_device_or_listing_it_removed_says_so() {
+    let server = Server::new();
+    let (made, _) = two_devices(&server).await;
+    server.with(|s| s.hidden = vec![made.device().verifying_key()]);
+    let error = list_devices(&server, &made, now).await.unwrap_err();
+    assert!(
+        matches!(error, Error::NotListed { removed: false }),
+        "{error:?}"
+    );
+    assert_eq!(error.standing(), Some(Standing::NotAMember));
+    server.with(|s| s.hidden.clear());
+    let mut listed = devices_of(&server, &made);
+    mark(&mut listed, made.device_id());
+    server.respond(move |request| {
+        (request.method == Method::Get && request.target.ends_with("/devices")).then(|| Response {
+            status: 200,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&listed).unwrap(),
+        })
+    });
+    let error = list_devices(&server, &made, now).await.unwrap_err();
+    assert!(
+        matches!(error, Error::NotListed { removed: true }),
+        "{error:?}"
+    );
+    assert_eq!(error.standing(), Some(Standing::DeviceRemoved));
 }
 
 /// A server that offers removal.
@@ -410,10 +440,27 @@ async fn removing_another_device_fails_when_the_answer_says_this_one_is_removed(
         mark(list, made.device_id());
         mark(list, joined.device_id());
     });
-    assert!(matches!(
-        remove_device(&server, &made, joined.device_id(), now).await,
-        Err(Error::MalformedResponse(_))
-    ));
+    let error = remove_device(&server, &made, joined.device_id(), now)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::NotListed { removed: true }),
+        "{error:?}"
+    );
+    assert_eq!(error.standing(), Some(Standing::DeviceRemoved));
+    answer_removal_with(&server, devices_of(&server, &made), |list| {
+        list.devices
+            .retain(|d| DeviceId::of(&d.public_key) != made.device_id());
+        mark(list, joined.device_id());
+    });
+    let error = remove_device(&server, &made, joined.device_id(), now)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::NotListed { removed: false }),
+        "{error:?}"
+    );
+    assert_eq!(error.standing(), Some(Standing::NotAMember));
     server.respond(|request| {
         request
             .target

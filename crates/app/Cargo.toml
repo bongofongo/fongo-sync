@@ -2,16 +2,40 @@
 name = "fongo-sync-app"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# `File::try_lock`, for the sync lock across processes.
+rust-version = "1.89"
 publish.workspace = true
 license.workspace = true
 
 [dependencies]
 fongo-sync-client = { path = "../client" }
 libsqlite3-sys.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "sync"] }
+tracing = "0.1"
+zeroize.workspace = true
+keyring-core = { version = "1", optional = true }
+
+[features]
+# `SystemKeychain`, the system's keychain through keyring-core: the Security framework's store
+# on macOS and the Secret Service over D-Bus, in pure Rust, on Linux. Without it nothing of
+# either is built.
+system-keychain = [
+    "dep:keyring-core",
+    "dep:apple-native-keyring-store",
+    "dep:zbus-secret-service-keyring-store",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"], optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["time", "test-util", "sync"] }
+fongo-sync-sqlite = { path = "../sqlite", features = ["testing"] }
+fongo-sync-testkit = { path = "../testkit" }
+tokio = { workspace = true, features = ["time", "test-util", "sync", "rt-multi-thread"] }

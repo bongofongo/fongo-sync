@@ -122,7 +122,7 @@ async fn claim(
         let found = sqlx::query(&format!(
             "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until,
                     retry_at
-               FROM fongo_client_downloads WHERE {KEY}"
+               FROM main.fongo_client_downloads WHERE {KEY}"
         ))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
@@ -150,7 +150,7 @@ async fn claim(
             stale => (fresh, 0, stale),
         };
         sqlx::query(&format!(
-            "UPDATE fongo_client_downloads
+            "UPDATE main.fongo_client_downloads
                 SET partial = ?4, chunks_done = ?5, lease_owner = ?6, lease_until = ?7
               WHERE {KEY}"
         ))
@@ -185,7 +185,7 @@ async fn progress<T: Transport, N: Fn() -> u64 + Sync>(
     chunks: u64,
 ) -> Result<bool, Error> {
     let updated = sqlx::query(&format!(
-        "UPDATE fongo_client_downloads SET chunks_done = ?4, lease_owner = ?5, lease_until = ?6
+        "UPDATE main.fongo_client_downloads SET chunks_done = ?4, lease_owner = ?5, lease_until = ?6
           WHERE {KEY} AND partial IS ?7 AND accepting = 0"
     ))
     .bind(&run.library.0[..])
@@ -216,7 +216,7 @@ async fn let_go<S: FileStore>(
         let mut named = 0;
         if let Some(added) = delete {
             named += sqlx::query(&format!(
-                "DELETE FROM fongo_client_downloads
+                "DELETE FROM main.fongo_client_downloads
                   WHERE {KEY} AND partial IS ?4 AND added = ?5"
             ))
             .bind(&library.0[..])
@@ -229,7 +229,7 @@ async fn let_go<S: FileStore>(
             .rows_affected();
         }
         named += sqlx::query(&format!(
-            "UPDATE fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
+            "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
               WHERE {KEY} AND partial IS ?4"
         ))
         .bind(&library.0[..])
@@ -275,7 +275,7 @@ async fn mark<T: Transport, N: Fn() -> u64 + Sync>(
     let (library, owner, until) = (run.library, run.token, run.now().saturating_add(LEASE_SECS));
     write(conn, async |tx: &mut SqliteConnection| {
         let requested: Option<bool> = sqlx::query_scalar(&format!(
-            "SELECT requested FROM fongo_client_downloads
+            "SELECT requested FROM main.fongo_client_downloads
               WHERE {KEY} AND partial IS ?4 AND accepting = 0"
         ))
         .bind(&library.0[..])
@@ -290,8 +290,8 @@ async fn mark<T: Transport, N: Fn() -> u64 + Sync>(
         let mode = run.replica.fetch_of(tx, &[file.hash]).await?[0];
         if !wanted(mode, requested) {
             for sql in [
-                "DELETE FROM fongo_client_downloads WHERE {KEY} AND partial IS ?4 AND added = ?5",
-                "UPDATE fongo_client_downloads SET partial = NULL, chunks_done = 0
+                "DELETE FROM main.fongo_client_downloads WHERE {KEY} AND partial IS ?4 AND added = ?5",
+                "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0
                   WHERE {KEY} AND partial IS ?4",
             ] {
                 sqlx::query(&sql.replace("{KEY}", KEY))
@@ -306,7 +306,7 @@ async fn mark<T: Transport, N: Fn() -> u64 + Sync>(
             return Ok(Marked::Unwanted);
         }
         sqlx::query(&format!(
-            "UPDATE fongo_client_downloads SET accepting = 1, lease_owner = ?5, lease_until = ?6
+            "UPDATE main.fongo_client_downloads SET accepting = 1, lease_owner = ?5, lease_until = ?6
               WHERE {KEY} AND partial IS ?4"
         ))
         .bind(&library.0[..])
@@ -333,8 +333,8 @@ async fn accepted<T: Transport, N: Fn() -> u64 + Sync>(
     let library = run.library;
     write(conn, async |tx: &mut SqliteConnection| {
         for sql in [
-            "DELETE FROM fongo_client_downloads WHERE {KEY} AND partial IS ?4 AND added = ?5",
-            "UPDATE fongo_client_downloads
+            "DELETE FROM main.fongo_client_downloads WHERE {KEY} AND partial IS ?4 AND added = ?5",
+            "UPDATE main.fongo_client_downloads
                 SET partial = NULL, chunks_done = 0, accepting = 0, lease_owner = NULL
               WHERE {KEY} AND partial IS ?4",
         ] {
@@ -763,7 +763,7 @@ pub async fn may_drop<T: Transport>(
         let mut queued = Vec::with_capacity(hashes.len());
         for hash in hashes {
             let found: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM fongo_client_uploads WHERE library = ? AND hash = ? LIMIT 1",
+                "SELECT 1 FROM main.fongo_client_uploads WHERE library = ? AND hash = ? LIMIT 1",
             )
             .bind(&library.0[..])
             .bind(&hash.0[..])
@@ -773,8 +773,8 @@ pub async fn may_drop<T: Transport>(
         }
         let sending: bool = sqlx::query_scalar(
             "SELECT sending_envelope IS NOT NULL
-                    OR EXISTS (SELECT 1 FROM fongo_client_unclaimed u WHERE u.library = s.library)
-               FROM fongo_client_state s WHERE s.library = ?",
+                    OR EXISTS (SELECT 1 FROM main.fongo_client_unclaimed u WHERE u.library = s.library)
+               FROM main.fongo_client_state s WHERE s.library = ?",
         )
         .bind(&library.0[..])
         .fetch_one(&mut *tx)

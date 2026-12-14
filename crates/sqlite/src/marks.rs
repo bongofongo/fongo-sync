@@ -65,7 +65,7 @@ pub(crate) fn examining(db: &Db, through: Option<&Place>) -> Result<()> {
         Some((seq, _, _)) => *seq,
     };
     db.exec(
-        "INSERT INTO fongo_meta (key, value) VALUES (?1, ?2)
+        "INSERT INTO main.fongo_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = CASE
             WHEN typeof(value) = 'integer' AND value >= excluded.value THEN value
             ELSE excluded.value END",
@@ -102,8 +102,10 @@ impl Replica {
     /// names, a row held beside its twin, and a found row a first install could not adopt yet.
     /// Writing the row again counts as a new write. Rows a first install found are not writes
     /// until a collect takes them, and a mark of another node (an uninstall since it was taken),
-    /// or past the count ([`Mark`]), counts every write since the install. A read that writes
-    /// nothing.
+    /// or past the count ([`Mark`]), counts every write since the install. A mark taken as a
+    /// sync starts leaves nothing out once that sync's collect has run, which took every write
+    /// counted before the mark but those held back: asked then, it answers as an earlier mark
+    /// would. A read that writes nothing.
     pub async fn unsent_since(
         &self,
         conn: &mut SqliteConnection,
@@ -115,7 +117,7 @@ impl Replica {
                 let written = written(db)?;
                 let after = after(db, since)?.max(examined(db, written)?);
                 let rows = db.query(
-                    "SELECT min(at), max(at) FROM fongo_dirty WHERE seq > ?1",
+                    "SELECT min(at), max(at) FROM main.fongo_dirty WHERE seq > ?1",
                     &[Value::Int(after)],
                 )?;
                 Ok(match rows.first().map(|r| (&r[0], &r[1])) {
@@ -140,7 +142,7 @@ impl Replica {
         with_db(conn, |db| {
             db.reading(|db| {
                 state(db)?.current()?;
-                let rows = db.query("SELECT min(clock), max(clock) FROM fongo_outbox", &[])?;
+                let rows = db.query("SELECT min(clock), max(clock) FROM main.fongo_outbox", &[])?;
                 let Some([first @ Value::Text(_), last @ Value::Text(_)]) =
                     rows.first().map(|r| [&r[0], &r[1]])
                 else {
@@ -170,7 +172,7 @@ impl Replica {
                 state(db)?.current()?;
                 let after = after(db, since)?;
                 db.exec(
-                    "UPDATE fongo_dirty SET at = ?1 WHERE seq > ?2",
+                    "UPDATE main.fongo_dirty SET at = ?1 WHERE seq > ?2",
                     &[Value::Int(at), Value::Int(after)],
                 )
             })

@@ -10,6 +10,8 @@
 //! - [`Device`], [`settle`] and [`assert_converged`] run several replicas of the application's
 //!   own schema and registry through one server, and check that they end up holding the same
 //!   rows and the same merged state.
+//! - [`seeded`] plays writes, syncs and delivery faults drawn from a seed against such replicas,
+//!   or against the application's own around them, then checks that they settled and converged.
 //! - [`http::serve`] answers HTTP on a loopback port with a closure, for the other services an
 //!   application talks to, such as a site it signs in through.
 //! - [`schema::left_out`] lists the tables outside the registry that name a synced table, whose
@@ -57,6 +59,7 @@
 mod devices;
 pub mod http;
 pub mod schema;
+pub mod seeded;
 mod server;
 
 pub use devices::{Device, assert_converged, join, new_library, settle};

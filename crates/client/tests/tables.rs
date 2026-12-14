@@ -1291,3 +1291,61 @@ async fn tables_of_layout_six_are_upgraded_in_place_and_walk_only_into_the_conte
         );
     }
 }
+
+/// Temporary tables named as every table of the kernel and its client, made like them but empty,
+/// hide none of theirs: syncs read and write the main database's, and leave the temporary ones
+/// as they were.
+#[tokio::test]
+async fn temporary_tables_named_as_the_kernels_hide_nothing_from_it() {
+    let server = Server::new();
+    let mut peers = pair(&server).await;
+    let mut shadows = Vec::new();
+    for peer in &mut peers {
+        peer.sync(&server).await.unwrap();
+        shadows = peer
+            .lines(
+                "SELECT name FROM main.sqlite_master WHERE type = 'table'
+                  AND name GLOB 'fongo_*' ORDER BY name",
+            )
+            .await;
+        assert!(
+            shadows.iter().any(|n| n == "fongo_meta") && shadows.iter().any(|n| n == "fongo_dirty"),
+            "{shadows:?}"
+        );
+        for name in &shadows {
+            peer.run(&format!(
+                "CREATE TEMP TABLE {name} AS SELECT * FROM main.{name} WHERE 0"
+            ))
+            .await;
+        }
+    }
+    peers[0]
+        .run("INSERT INTO books (title, year) VALUES ('Middlemarch', 1871)")
+        .await;
+    peers[0]
+        .run("INSERT INTO settings (key, value) VALUES ('theme', 'dark')")
+        .await;
+    peers[0].sync(&server).await.unwrap();
+    peers[1].sync(&server).await.unwrap();
+    peers[1].run("UPDATE books SET year = 1872").await;
+    peers[1].sync(&server).await.unwrap();
+    peers[0].sync(&server).await.unwrap();
+    for peer in &mut peers {
+        assert_eq!(
+            peer.lines("SELECT title || ' ' || year FROM books").await,
+            ["Middlemarch 1872"]
+        );
+        assert_eq!(
+            peer.lines("SELECT key || '=' || value FROM settings").await,
+            ["theme=dark"]
+        );
+        for name in &shadows {
+            assert_eq!(
+                peer.lines(&format!("SELECT CAST(count(*) AS TEXT) FROM temp.{name}"))
+                    .await,
+                ["0"],
+                "{name}"
+            );
+        }
+    }
+}

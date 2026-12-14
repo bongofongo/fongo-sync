@@ -796,10 +796,35 @@ pub fn without(view: &mut View, fields: &BTreeSet<(String, Gid, String)>) {
 }
 
 /// Where [`Replica::gids_of`] of every row of a minted collection, last first, an id no row
-/// holds and one id again, differs from [`Replica::gid_of`] of each.
+/// holds and one id again, differs from [`Replica::gid_of`] of each; and where
+/// [`Replica::gids_in`] of a collection lists other keys than the kernel maps, or answers for one
+/// otherwise than [`Replica::gid_for_key`].
 async fn gids_differ(conn: &mut SqliteConnection, replica: &Replica) -> Vec<String> {
     let mut wrong = Vec::new();
     for c in replica.registry().collections() {
+        let listed = replica.gids_in(conn, &c.name).await.unwrap();
+        let mapped: Vec<String> =
+            sqlx::query_scalar("SELECT key FROM fongo_ids WHERE collection = ?1 ORDER BY key")
+                .bind(&c.name)
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        let keys: Vec<&String> = listed.iter().map(|(k, _)| k).collect();
+        if keys != mapped.iter().collect::<Vec<_>>() {
+            wrong.push(format!(
+                "{}: gids_in lists {keys:?}, the kernel maps {mapped:?}",
+                c.name
+            ));
+        }
+        for (key, gid) in &listed {
+            let one = replica.gid_for_key(conn, &c.name, key).await.unwrap();
+            if one != Some(*gid) {
+                wrong.push(format!(
+                    "{} key {key}: gids_in answers {gid:?}, gid_for_key {one:?}",
+                    c.name
+                ));
+            }
+        }
         let Key::Minted { column } = &c.key else {
             continue;
         };

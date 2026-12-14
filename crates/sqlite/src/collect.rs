@@ -75,7 +75,7 @@ impl Names {
 /// left the key since.
 pub(crate) fn marked_at(db: &Db, collection: &str, key: &str) -> Result<Option<(i64, bool)>> {
     let rows = db.query(
-        "SELECT seq, gone FROM fongo_dirty WHERE collection = ?1 AND key = ?2",
+        "SELECT seq, gone FROM main.fongo_dirty WHERE collection = ?1 AND key = ?2",
         &[Value::Text(collection.into()), Value::Text(key.into())],
     )?;
     rows.first()
@@ -86,7 +86,7 @@ pub(crate) fn marked_at(db: &Db, collection: &str, key: &str) -> Result<Option<(
 /// When the clock read at the last write of the row marked at `place`, if it is marked.
 pub(crate) fn written_at(db: &Db, place: &Place) -> Result<Option<i64>> {
     let rows = db.query(
-        "SELECT at FROM fongo_dirty WHERE collection = ?1 AND key = ?2",
+        "SELECT at FROM main.fongo_dirty WHERE collection = ?1 AND key = ?2",
         &[Value::Text(place.1.clone()), Value::Text(place.2.clone())],
     )?;
     rows.first().map(|r| as_int(&r[0])).transpose()
@@ -95,9 +95,9 @@ pub(crate) fn written_at(db: &Db, place: &Place) -> Result<Option<i64>> {
 /// How many rows are marked up to `place`, or in all with `None`.
 pub(crate) fn marked_through(db: &Db, place: &Option<Place>) -> Result<i64> {
     let rows = match place {
-        None => db.query("SELECT count(*) FROM fongo_dirty", &[])?,
+        None => db.query("SELECT count(*) FROM main.fongo_dirty", &[])?,
         Some((seq, collection, key)) => db.query(
-            "SELECT count(*) FROM fongo_dirty WHERE (seq, collection, key) <= (?1, ?2, ?3)",
+            "SELECT count(*) FROM main.fongo_dirty WHERE (seq, collection, key) <= (?1, ?2, ?3)",
             &[
                 Value::Int(*seq),
                 Value::Text(collection.clone()),
@@ -111,7 +111,7 @@ pub(crate) fn marked_through(db: &Db, place: &Option<Place>) -> Result<i64> {
 /// The place of the last row of `collection` marked.
 fn last_of(db: &Db, collection: &str) -> Result<Option<Place>> {
     let rows = db.query(
-        "SELECT seq, collection, key FROM fongo_dirty WHERE collection = ?1
+        "SELECT seq, collection, key FROM main.fongo_dirty WHERE collection = ?1
           ORDER BY seq DESC, key DESC LIMIT 1",
         &[Value::Text(collection.into())],
     )?;
@@ -129,7 +129,7 @@ fn last_of(db: &Db, collection: &str) -> Result<Option<Place>> {
 /// take no number of a write, and come first.
 pub(crate) fn last_adopted(db: &Db) -> Result<Option<Place>> {
     let rows = db.query(
-        "SELECT seq, collection, key FROM fongo_dirty WHERE seq <= 0
+        "SELECT seq, collection, key FROM main.fongo_dirty WHERE seq <= 0
           ORDER BY seq DESC, collection DESC, key DESC LIMIT 1",
         &[],
     )?;
@@ -148,7 +148,7 @@ pub(crate) fn marked_past(db: &Db, place: &Place) -> Result<bool> {
     let (seq, collection, key) = place;
     Ok(!db
         .query(
-            "SELECT 1 FROM fongo_dirty WHERE (seq, collection, key) > (?1, ?2, ?3) LIMIT 1",
+            "SELECT 1 FROM main.fongo_dirty WHERE (seq, collection, key) > (?1, ?2, ?3) LIMIT 1",
             &[
                 Value::Int(*seq),
                 Value::Text(collection.clone()),
@@ -239,11 +239,11 @@ impl Replica {
         let marked = match through {
             _ if !records.is_empty() => Vec::new(),
             None => db.query(
-                "SELECT collection, CAST(key AS BLOB), at, gone, seq FROM fongo_dirty ORDER BY seq, collection, key",
+                "SELECT collection, CAST(key AS BLOB), at, gone, seq FROM main.fongo_dirty ORDER BY seq, collection, key",
                 &[],
             )?,
             Some((seq, collection, key)) => db.query(
-                "SELECT collection, CAST(key AS BLOB), at, gone, seq FROM fongo_dirty
+                "SELECT collection, CAST(key AS BLOB), at, gone, seq FROM main.fongo_dirty
                   WHERE (seq, collection, key) <= (?1, ?2, ?3) ORDER BY seq, collection, key",
                 &[
                     Value::Int(*seq),
@@ -268,7 +268,7 @@ impl Replica {
             let raw = as_blob(&r[1])?;
             let unmark = || {
                 db.exec(
-                    "DELETE FROM fongo_dirty WHERE collection = ?1 AND key = CAST(?2 AS TEXT)",
+                    "DELETE FROM main.fongo_dirty WHERE collection = ?1 AND key = CAST(?2 AS TEXT)",
                     &[r[0].clone(), r[1].clone()],
                 )
             };
@@ -638,11 +638,7 @@ impl Replica {
                         t.live.clone()
                     };
                     for ch in &recorded {
-                        let reports = c
-                            .fields
-                            .iter()
-                            .any(|f| f.name == ch.field && f.reports_conflicts);
-                        if reports {
+                        if c.remembers_edits(&ch.field) {
                             cx.bases.push(Base {
                                 collection: name.clone(),
                                 gid: base_holder(db, &name, &ch.field, t)?,
@@ -703,14 +699,14 @@ impl Replica {
                             let held = m.image.get(&f.name).unwrap_or(&Value::Null);
                             if !same(held, row.get(&f.name).unwrap_or(&Value::Null)) {
                                 db.exec(
-                                    "DELETE FROM fongo_pins WHERE collection = ?1 AND key = ?2 AND field = ?3",
+                                    "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2 AND field = ?3",
                                     &[at[0].clone(), at[1].clone(), Value::Text(f.name.clone())],
                                 )?;
                             }
                         }
                     } else {
                         db.exec(
-                            "DELETE FROM fongo_pins WHERE collection = ?1 AND key = ?2",
+                            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
                             &at,
                         )?;
                     }
@@ -722,7 +718,7 @@ impl Replica {
                     let doomed =
                         item.keeps.is_some() && item.mapped.as_ref().is_some_and(|m| m.doomed);
                     db.exec(
-                        "INSERT OR REPLACE INTO fongo_ids (collection, key, gid, local, image, doomed)
+                        "INSERT OR REPLACE INTO main.fongo_ids (collection, key, gid, local, image, doomed)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         &[
                             at[0].clone(),
@@ -736,11 +732,11 @@ impl Replica {
                 }
                 _ => {
                     db.exec(
-                        "DELETE FROM fongo_ids WHERE collection = ?1 AND key = ?2",
+                        "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
                         &at,
                     )?;
                     db.exec(
-                        "DELETE FROM fongo_pins WHERE collection = ?1 AND key = ?2",
+                        "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
                         &at,
                     )?;
                 }
@@ -748,12 +744,12 @@ impl Replica {
             if item.recorded.is_some() {
                 // Kept, adopted, while others are still to adopt: rows they name name it so.
                 db.exec(
-                    "UPDATE fongo_found SET batch = -1 WHERE collection = ?1 AND key = ?2",
+                    "UPDATE main.fongo_found SET batch = -1 WHERE collection = ?1 AND key = ?2",
                     &at,
                 )?;
             } else if !item.found {
                 db.exec(
-                    "DELETE FROM fongo_dirty WHERE collection = ?1 AND key = ?2",
+                    "DELETE FROM main.fongo_dirty WHERE collection = ?1 AND key = ?2",
                     &at,
                 )?;
             }
@@ -765,17 +761,17 @@ impl Replica {
                 Value::Text(item.key.clone()),
             ];
             db.exec(
-                "DELETE FROM fongo_found WHERE collection = ?1 AND key = ?2",
+                "DELETE FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
                 &at,
             )?;
             db.exec(
-                "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, 0, 0)",
+                "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, 0, 0)",
                 &at,
             )?;
         }
         for item in items.iter().filter(|i| i.waits && i.found) {
             db.exec(
-                "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
                 &[
                     Value::Text(self.collection(item.idx).name.clone()),
                     Value::Text(item.key.clone()),
@@ -814,12 +810,12 @@ impl Replica {
         loop {
             let marked = match &after {
                 None => db.query(
-                    "SELECT collection, CAST(key AS BLOB), seq, gone FROM fongo_dirty
+                    "SELECT collection, CAST(key AS BLOB), seq, gone FROM main.fongo_dirty
                       ORDER BY seq, collection, key LIMIT ?1",
                     &[Value::Int(chunk)],
                 )?,
                 Some(after) => db.query(
-                    "SELECT collection, CAST(key AS BLOB), seq, gone FROM fongo_dirty
+                    "SELECT collection, CAST(key AS BLOB), seq, gone FROM main.fongo_dirty
                       WHERE (seq, collection, key) > (?1, ?2, ?3)
                       ORDER BY seq, collection, key LIMIT ?4",
                     &[
@@ -940,38 +936,89 @@ impl Replica {
 
     /// Whether a change can leave members dead: a deletion, or a write to an owner field.
     pub(crate) fn kills(&self, change: &Change) -> bool {
-        change.field == DELETED && change.value == Value::Int(1)
-            || self.schema.collection(&change.collection).is_some_and(|c| {
-                c.fields
-                    .iter()
-                    .any(|f| f.name == change.field && matches!(f.kind, FieldKind::Owner(_)))
-            })
+        change.field == DELETED && change.value == Value::Int(1) || self.owns(change)
+    }
+
+    /// Whether a change writes an owner field.
+    fn owns(&self, change: &Change) -> bool {
+        self.schema.collection(&change.collection).is_some_and(|c| {
+            c.fields
+                .iter()
+                .any(|f| f.name == change.field && matches!(f.kind, FieldKind::Owner(_)))
+        })
+    }
+
+    /// Whether a change writes a field of an identity or a natural key.
+    fn keyed(&self, change: &Change) -> bool {
+        self.schema.collection(&change.collection).is_some_and(|c| {
+            c.identity_keys
+                .iter()
+                .any(|set| set.contains(&change.field))
+                || matches!(&c.identity, Identity::Natural(key) if key.contains(&change.field))
+        })
     }
 
     /// Whether a change can make a member live or move one into another group: a write of
     /// `$deleted`, which every new row carries, or of `$alias`, or of a field of an identity or a
     /// natural key. A write to an owner field is one that [`Replica::kills`] answers.
     fn revives(&self, change: &Change) -> bool {
-        change.field == DELETED
-            || change.field == ALIAS
-            || self.schema.collection(&change.collection).is_some_and(|c| {
-                c.identity_keys
+        change.field == DELETED || change.field == ALIAS || self.keyed(change)
+    }
+
+    /// Whether move-on-death looks at a batch for `change`: one that can kill a member, make one
+    /// live or move one into another group, unless it writes `$deleted` or an owner field, of no
+    /// identity or natural key, of an entity the facts hold nothing of. Such an entity held no
+    /// write to move, is in no group but its own, and owns nothing whose life it could change.
+    /// `unheard` keeps, by gid, whether the facts hold nothing of an entity.
+    fn may_move(
+        &self,
+        facts: &impl Source,
+        change: &Change,
+        unheard: &mut BTreeMap<Gid, bool>,
+    ) -> bool {
+        if !(self.kills(change) || self.revives(change)) {
+            return false;
+        }
+        if !(change.field == DELETED || self.owns(change)) || self.keyed(change) {
+            return true;
+        }
+        !*unheard
+            .entry(change.gid)
+            .or_insert_with(|| self.unheard_of(facts, change.gid))
+    }
+
+    /// Whether the facts hold nothing of `gid`: no claim, no alias, and no entry of an owner
+    /// field naming it.
+    fn unheard_of(&self, facts: &impl Source, gid: Gid) -> bool {
+        let named = Value::Ref(gid);
+        facts.claims(gid).is_empty()
+            && facts.aliases(gid).is_empty()
+            && self.schema.collections.iter().all(|c| {
+                c.fields
                     .iter()
-                    .any(|set| set.contains(&change.field))
-                    || matches!(&c.identity, Identity::Natural(key) if key.contains(&change.field))
+                    .filter(|f| matches!(f.kind, FieldKind::Owner(_)))
+                    .all(|f| {
+                        facts
+                            .holding(&c.name, &[(f.name.as_str(), &named)])
+                            .is_empty()
+                    })
             })
     }
 
     /// The writes that keep each group showing what its members killed by their owners held,
     /// each sent with its clock to every member live after `changes`, and the entities whose facts
     /// decided where; see [`fongo_sync_core::Rehomed`]. Nothing where no change can kill a member,
-    /// make one live or move one into another group.
+    /// make one live or move one into another group ([`Replica::may_move`]).
     pub(crate) fn rehomed(
         &self,
         facts: &impl Source,
         changes: &[Change],
     ) -> (Vec<Change>, Vec<(String, Gid)>) {
-        if !changes.iter().any(|ch| self.kills(ch) || self.revives(ch)) {
+        let mut unheard = BTreeMap::new();
+        if !changes
+            .iter()
+            .any(|ch| self.may_move(facts, ch, &mut unheard))
+        {
             return (Vec::new(), Vec::new());
         }
         let rehomed = self.evaluator().rehomed(facts, changes);
@@ -1077,8 +1124,8 @@ impl Replica {
             };
             let c = self.collection(idx);
             for r in db.query(
-                "SELECT d.seq, d.key, d.gone FROM fongo_ids AS i INDEXED BY fongo_ids_gid
-                   JOIN fongo_dirty AS d ON d.collection = i.collection AND d.key = i.key
+                "SELECT d.seq, d.key, d.gone FROM main.fongo_ids AS i INDEXED BY fongo_ids_gid
+                   JOIN main.fongo_dirty AS d ON d.collection = i.collection AND d.key = i.key
                   WHERE i.collection = ?1 AND i.gid = ?2",
                 &[Value::Text(collection.clone()), Value::Ref(*gid)],
             )? {
@@ -1173,7 +1220,8 @@ impl Replica {
         self.too_large_of(&c.name, &item.key, &found, max)
     }
 
-    /// The first of `found` that seals, alone, to an envelope longer than `max`.
+    /// The first of `found` that seals, alone, to an envelope longer than `max`, or failing
+    /// that the first set write in it that does.
     fn too_large_of(
         &self,
         collection: &str,
@@ -1182,7 +1230,7 @@ impl Replica {
         max: Option<u64>,
     ) -> Option<TooLarge> {
         let max = max?;
-        found.iter().find_map(|edit| {
+        let alone = found.iter().find_map(|edit| {
             let FieldEdit::Set(field, value) = edit else {
                 return None;
             };
@@ -1209,6 +1257,65 @@ impl Replica {
                 collection: collection.into(),
                 key: key.into(),
                 field: field.clone(),
+                bytes,
+                max,
+            })
+        });
+        alone.or_else(|| self.set_too_large(collection, key, found, max))
+    }
+
+    /// The first set of fields that change together, in the registry's order, that `found`
+    /// writes to an envelope longer than `max`, though each of its changes fits alone: the row
+    /// is held back whole as for a change too large, so that each set write is sent whole in
+    /// one envelope. It names the field of the set with the longest value, the first such in
+    /// the registry's order, and the length the set's write seals to.
+    fn set_too_large(
+        &self,
+        collection: &str,
+        key: &str,
+        found: &[FieldEdit],
+        max: u64,
+    ) -> Option<TooLarge> {
+        let c = self.collection(self.registry.index(collection)?);
+        let long = |value: &Value| match value {
+            Value::Text(t) => t.len(),
+            Value::Blob(b) => b.len(),
+            _ => 0,
+        };
+        c.together.iter().find_map(|set| {
+            let edits: Vec<(&String, &Value)> = found
+                .iter()
+                .filter_map(|edit| match edit {
+                    FieldEdit::Set(field, value) if set.contains(field) => Some((field, value)),
+                    _ => None,
+                })
+                .collect();
+            // Each change takes less than 80 bytes besides its names and value, and the rest of
+            // an envelope less than 300.
+            let bound: usize = edits
+                .iter()
+                .map(|(field, value)| long(value) + collection.len() + field.len() + 80)
+                .sum();
+            if (bound + 300) as u64 <= max {
+                return None;
+            }
+            let written: Vec<Change> = edits
+                .iter()
+                .map(|&(field, value)| Change {
+                    collection: collection.into(),
+                    gid: Gid([0; 16]),
+                    field: field.clone(),
+                    value: value.clone(),
+                    clock: Hlc::zero(Gid([0; 16])),
+                })
+                .collect();
+            let longest = written.iter().rev().max_by_key(|ch| long(&ch.value))?;
+            let bytes =
+                fongo_sync_protocol::sealed_len(fongo_sync_protocol::encode_batch(&written).len());
+            (bytes as u64 > max).then(|| TooLarge {
+                collection: collection.into(),
+                key: key.into(),
+                field: longest.field.clone(),
                 bytes,
                 max,
             })
@@ -1320,7 +1427,7 @@ impl Replica {
         if names.adopting
             && let Some(r) = db
                 .query(
-                    "SELECT gid FROM fongo_found WHERE collection = ?1 AND key = ?2 AND gid IS NOT NULL",
+                    "SELECT gid FROM main.fongo_found WHERE collection = ?1 AND key = ?2 AND gid IS NOT NULL",
                     &[Value::Text(c.name.clone()), Value::Text(key.clone())],
                 )?
                 .first()
@@ -1375,7 +1482,7 @@ impl Replica {
         };
         let gid = self.key_gid(db, c, fields, &values)?;
         let held = db.query(
-            "SELECT 1 FROM fongo_held WHERE collection = ?1 AND gid = ?2",
+            "SELECT 1 FROM main.fongo_held WHERE collection = ?1 AND gid = ?2",
             &[Value::Text(c.name.clone()), Value::Ref(gid)],
         )?;
         Ok((!held.is_empty()).then_some(gid))
@@ -1433,7 +1540,7 @@ fn base_holder(db: &Db, collection: &str, field: &str, t: &Target) -> Result<Gid
     for &m in &t.members {
         if !db
             .query(
-                "SELECT 1 FROM fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                "SELECT 1 FROM main.fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
                 &[
                     Value::Text(collection.to_string()),
                     Value::Ref(m),

@@ -37,34 +37,71 @@ pub struct Response {
 }
 
 /// The request did not complete: no connection, a timeout, a reset. Whether the server acted on
-/// it is unknown.
-pub struct TransportError(Box<dyn std::error::Error + Send + Sync>);
+/// it is unknown, unless the transport made it with [`TransportError::unsent`].
+pub struct TransportError {
+    error: Box<dyn std::error::Error + Send + Sync>,
+    unsent: bool,
+}
 
 impl TransportError {
+    /// A request that may have reached the server.
     pub fn new(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> TransportError {
-        TransportError(error.into())
+        TransportError {
+            error: error.into(),
+            unsent: false,
+        }
+    }
+
+    /// A request of which no byte left this device, as when the server's name did not resolve,
+    /// its port refused the connection, or the TLS handshake failed before the request was
+    /// written. Once any byte of a request has been written, part of it may have reached the
+    /// server, and the failure is [`TransportError::new`]: a caller that takes `unsent` for a
+    /// request the server acted on may act on that server twice.
+    pub fn unsent(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> TransportError {
+        TransportError {
+            error: error.into(),
+            unsent: true,
+        }
+    }
+
+    /// Whether the transport knows that the request never left this device
+    /// ([`TransportError::unsent`]). `false` says only that it may have.
+    pub fn is_unsent(&self) -> bool {
+        self.unsent
+    }
+
+    /// The same failure, no longer saying the request was unsent: for a call that reports it
+    /// after an earlier request of its own reached the server.
+    pub(crate) fn maybe_sent(self) -> TransportError {
+        TransportError {
+            unsent: false,
+            ..self
+        }
     }
 
     pub fn into_inner(self) -> Box<dyn std::error::Error + Send + Sync> {
-        self.0
+        self.error
     }
 }
 
 impl fmt::Debug for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("TransportError").field(&self.0).finish()
+        f.debug_struct("TransportError")
+            .field("error", &self.error)
+            .field("unsent", &self.unsent)
+            .finish()
     }
 }
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.error.fmt(f)
     }
 }
 
 impl std::error::Error for TransportError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.0)
+        Some(&*self.error)
     }
 }
 
@@ -72,7 +109,8 @@ impl std::error::Error for TransportError {
 ///
 /// Implement it with `async fn send(&self, request: Request) -> Result<Response, TransportError>`;
 /// the future must be `Send`. Any status is a response, not an error: a transport returns
-/// `TransportError` only when it has no response to give.
+/// `TransportError` only when it has no response to give, and [`TransportError::unsent`] only
+/// when it knows no byte of the request was written.
 pub trait Transport: Send + Sync {
     fn send(
         &self,

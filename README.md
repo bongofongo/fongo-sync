@@ -13,9 +13,9 @@ nothing about any particular application.
 | `fongo-sync-sqlite` | the storage adapter: change capture by trigger, the core's facts kept in SQLite, and every row written as the core plans it. |
 | `fongo-sync-protocol` | the wire protocol: batch encoding, keys, encrypted and signed batches, request signatures, recovery codes, the format of stored files and server messages. Builds for `wasm32-unknown-unknown`. |
 | `fongo-sync-client` | a device's side: creating and joining a library, and one sync round against a server, over a transport the application implements with its own HTTP client. |
-| `fongo-sync-app` | what an application around a synced library would otherwise write for itself. So far `Library::open`, which runs the application's migrations with change capture suspended around them, resumes capture an earlier open left suspended and installs the registry, then takes what is left in paced steps; and `Pacer`, the write-lock budget a library's sync shares with the application's own bulk writers, so that together they leave SQLite's write lock free as often as a sync alone does. |
+| `fongo-sync-app` | what an application around a synced library would otherwise write for itself. So far `Library::open`, which runs the application's migrations with change capture suspended around them, resumes capture an earlier open left suspended and installs the registry, then takes what is left in paced steps, and `Library::sync`, which syncs it round after round, one sync of it at a time across processes, trying again while the database is busy; `Library::create`, `join` and `leave`, which store the device's credentials, through the application's `CredentialStore`, before the server is asked, so that a lost answer is repeated without registering anything twice; `IdentityFile`, such a store in one file of the state directory, written whole and readable only by its owner, with the secrets in the system's keychain where it takes them (the `system-keychain` feature; without it, no D-Bus or Security framework crate is built) and in the file where it does not; `Library::notices`, what syncs told (conflicts, rows held back, copies of a database syncing as one device) and what the application tells, kept in the library's database in the transaction that found each, so that a round that fails later loses none, until there are too many of a kind, with what was shown marked seen; `Library::purge`, which clears the fields naming files of deleted rows in paced steps and notes the files they named as candidates to retire; `Pacer`, the write-lock budget a library's sync shares with the application's own bulk writers, so that together they leave SQLite's write lock free as often as a sync alone does; and `Scheduler`, when a library syncs on its own (at open, once local writes settle, on an interval, after a notification, backing off after failures, stopped by a refusal that stands), with the stream of its sync's health. |
 | `fongo-sync-http` | `HttpTransport`, the client's transport over HTTP (reqwest and rustls) for an application without an HTTP client of its own: only a server's root, `https://` but on this computer or a private network, no redirects or retries, every answer bounded, and nothing of a request's target, headers or body in an error or a log line. |
-| `fongo-sync-testkit` | for an application's tests: a server in memory that follows the protocol and can be told to fail as a real one does, served directly as a transport or on a loopback port; and several replicas of the application's own schema synced through it, with a check that they converge. |
+| `fongo-sync-testkit` | for an application's tests: a server in memory that follows the protocol and can be told to fail as a real one does, served directly as a transport or on a loopback port; several replicas of the application's own schema synced through it, with a check that they converge; and seeded schedules of writes, syncs, delivery faults and devices going away mid-sync, played against those replicas or the application's own, with a check that they settle. |
 
 An application declares its synced tables in a `Registry`, calls `Replica::install` when it opens
 its database, `Replica::collect` to turn local writes into changes, and `Replica::apply` to merge
@@ -282,6 +282,27 @@ itself, such as one derived from others or rewritten after a sync, records the p
 with it, and that write beats an edit to them made concurrently on another device. Keep such
 fields out of a set with fields a person edits: sync them as plain fields, or keep them out of
 the registry and derive them on each device.
+
+A write to a set travels whole. `fongo-sync-client` seals no envelope that ends one midway,
+carrying it a few changes past `Pace::seal` where it must; collecting holds back, and reports in
+`too_large`, a row whose set write seals to an envelope longer than the server accepts though each
+of its fields fits alone, naming the set's field with the longest value; and a receiving sync
+holds envelopes together a while longer where one ends inside a set write that the next goes on
+with, as a device of an earlier version cuts them, up to twice `Pace::apply`. The hold covers
+that device's envelopes where they follow one another in the log; where another device's envelope
+lands between two parts of the write, the parts are applied apart. Where a field of a
+set reports conflicts, a local write to the set and a remote one are reported once, in
+`Applied::set_conflicts` (`SetConflict`), with the base, local and remote value of every field of
+the set, those that report no conflicts included, and which write won the set.
+
+An application upgrading to this version must read `Applied::set_conflicts`: a field of such a
+set is no longer reported in `Applied::conflicts` when its set is reported. It is reported there,
+on its own as before, only where an apply holds part of the remote write (cut by a device of an
+earlier version and applied apart, or written by a device whose registry draws the set
+narrower), where the local edit was collected by an earlier version, which remembered nothing for
+the set's fields that report no conflicts, or, through the client, after a sync that failed past
+its pull: the next sync reports what that one kept of a set conflict field by field, without the
+fields that report no conflicts.
 
 Adding a field to an existing set, merging two sets, or grouping fields written apart changes
 what the set means. On upgrade each device records such a set again where its writes so far hold

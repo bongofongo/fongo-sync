@@ -3438,6 +3438,114 @@ async fn an_upload_the_look_queued_while_the_clock_ran_ahead_waits_for_the_look(
     assert!(complete(&server, &a, &file));
 }
 
+/// A content kept ten years ahead, as named while the clock ran so far ahead, goes up within a few
+/// runs of a look that is always behind: once its lists leave it out, it is kept as come due a day
+/// before the clock, before every content that comes due later, rather than after them all for
+/// good. Lists of one id, so four contents a run, runs every six hours, and 25 contents named:
+/// more than the look asks about in a day.
+#[tokio::test]
+async fn a_content_kept_far_ahead_goes_up_while_the_look_is_behind() {
+    let (server, [mut a, _b]) = blob_server().await;
+    server.with(|s| s.caps.max_query_ids = Some(1));
+    a.sync(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    for n in 0..25u8 {
+        a.write(&format!("Romola {n}"), "text", &bytes(n, 300))
+            .await;
+    }
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    note_files(&mut a.conn, library, &collected.files, server.time())
+        .await
+        .unwrap();
+    let file = a.write("Middlemarch", "text", &bytes(170, 900)).await;
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    note_files(
+        &mut a.conn,
+        library,
+        &collected.files,
+        server.time() + 3650 * DAY,
+    )
+    .await
+    .unwrap();
+    let mut runs = 0;
+    while !complete(&server, &a, &file) {
+        runs += 1;
+        assert!(runs <= 10, "not up after {} runs", runs - 1);
+        a.upload(&server).await.unwrap();
+        server.advance(6 * 3600);
+    }
+}
+
+/// An upload another run holds is left in the queue when the look finds the server holds its
+/// content complete, as uploaded by another device; it goes once that run's hold runs out.
+#[tokio::test]
+async fn an_upload_another_run_holds_stays_when_the_look_finds_its_content_up() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let data = bytes(171, 900);
+    let file = a.write("Middlemarch", "text", &data).await;
+    a.sync(&server).await.unwrap();
+    sqlx::query("UPDATE fongo_client_uploads SET lease_owner = ?, lease_until = ?")
+        .bind(&[9u8; 16][..])
+        .bind((server.time() + 600) as i64)
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    b.write("Middlemarch again", "text", &data).await;
+    b.sync(&server).await.unwrap();
+    b.upload(&server).await.unwrap();
+    assert!(complete(&server, &a, &file));
+    let before = queries(&server);
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(queries(&server) - before, 1, "the look asked about it");
+    assert_eq!(report.done, 0, "{report:?}");
+    let rows = a.queue("fongo_client_uploads").await;
+    assert_eq!(rows.len(), 1, "dropped while another run holds it");
+    assert!(rows[0].held);
+    server.advance(600);
+    a.upload(&server).await.unwrap();
+    assert!(a.queue("fongo_client_uploads").await.is_empty());
+}
+
+/// A content the look asked about while the store lacked it, which the store then comes to hold,
+/// waits for the look's next question about it, a day after the last, whether or not a walk of
+/// the state's references runs between, as after a change of fetch modes: when the look asks
+/// follows the state alone, never what the store holds. Then it goes up.
+#[tokio::test]
+async fn a_content_the_store_holds_after_the_look_asked_waits_for_its_next_question() {
+    for walk in [false, true] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        b.download(&server).await.unwrap();
+        let data = bytes(172, 900);
+        let file = FileRef::of(&data);
+        a.book("Middlemarch", "text", file).await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        let before = queries(&server);
+        b.upload(&server).await.unwrap();
+        assert_eq!(
+            queries(&server) - before,
+            1,
+            "asked while the store lacked it"
+        );
+        b.store.put(&data);
+        if walk {
+            sqlx::query("UPDATE fongo_client_state SET rescan = 1")
+                .execute(&mut b.conn)
+                .await
+                .unwrap();
+        }
+        for _ in 0..3 {
+            server.advance(60);
+            b.upload(&server).await.unwrap();
+            assert!(!complete(&server, &b, &file), "walk {walk}");
+        }
+        assert_eq!(queries(&server) - before, 1, "walk {walk}");
+        server.advance(DAY);
+        b.upload(&server).await.unwrap();
+        assert!(complete(&server, &b, &file), "walk {walk}");
+    }
+}
+
 /// A content named anew while the look asks the server about it, as the state stopped referring
 /// to it and then referred to it again, is left due for the next run, which asks about it again,
 /// rather than taken as looked at for a day: named by a field fetched on demand, and by one

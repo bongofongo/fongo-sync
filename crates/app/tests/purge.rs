@@ -1,0 +1,373 @@
+//! The fields naming files of deleted rows, cleared in paced steps, on testkit's server.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use fongo_sync_app::{Config, Library, Pacer, SyncError, Synced};
+use fongo_sync_client::protocol::FileRef;
+use fongo_sync_client::sqlite::{Collection, Registry, Replica};
+use fongo_sync_client::{Apply, Credentials, Error as ClientError};
+use fongo_sync_testkit::{TestServer, new_library};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{ConnectOptions, Connection};
+
+fn registry() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .file("cover"),
+    ])
+    .unwrap()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("purge-{name}-{}-{call}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+}
+
+/// One device's library, in a directory of its own.
+struct Shelf {
+    dir: PathBuf,
+    library: Library,
+    credentials: Credentials,
+}
+
+impl Shelf {
+    async fn conn(&self) -> SqliteConnection {
+        options(&self.dir.join("library.db"))
+            .connect()
+            .await
+            .unwrap()
+    }
+
+    async fn exec(&self, sql: &str) {
+        let mut conn = self.conn().await;
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+
+    async fn count(&self, sql: &str) -> i64 {
+        let mut conn = self.conn().await;
+        let n = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+        n
+    }
+
+    async fn sync(&self, server: &TestServer) -> Result<Synced, SyncError> {
+        self.library
+            .sync(server, &self.credentials, || server.time(), &mut ())
+            .await
+    }
+
+    async fn purge(&self, server: &TestServer, before: u64) -> Result<usize, SyncError> {
+        self.library
+            .purge(self.credentials.library_id(), before, || server.time())
+            .await
+    }
+
+    /// Books with a cover each, `Middlemarch 1` to `Middlemarch {books}`.
+    async fn shelve(&self, books: usize) {
+        let mut conn = self.conn().await;
+        for i in 1..=books {
+            sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
+                .bind(format!("Middlemarch {i}"))
+                .bind(FileRef::of(format!("cover {i}").as_bytes()).encode())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+}
+
+/// A database with the books table and the kernel installed, opened as a library.
+async fn shelf(name: &str, credentials: Credentials) -> Shelf {
+    shelf_with(name, credentials, Arc::new(Pacer::default())).await
+}
+
+async fn shelf_with(name: &str, credentials: Credentials, pacer: Arc<Pacer>) -> Shelf {
+    let dir = scratch(name);
+    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+    sqlx::query("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    Replica::new(registry()).install(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir.clone());
+    config.pacer = pacer;
+    let library = Library::open(config, (), &()).await.unwrap().library;
+    Shelf {
+        dir,
+        library,
+        credentials,
+    }
+}
+
+/// A purge clears the covers of books deleted and collected, over as many steps as it takes,
+/// notes the covers as candidates to retire, and leaves the clearings for the next sync to send;
+/// another purge finds nothing more.
+#[tokio::test]
+async fn a_purge_clears_the_files_of_deleted_rows_and_notes_them() {
+    let server = TestServer::new();
+    let a = shelf("cleared", new_library(&server).await.unwrap()).await;
+    a.shelve(450).await;
+    a.sync(&server).await.unwrap();
+    a.exec("DELETE FROM books WHERE id > 1").await;
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.purge(&server, u64::MAX).await.unwrap(), 449);
+    assert_eq!(
+        a.count("SELECT count(*) FROM fongo_client_retiring").await,
+        449,
+        "every cover the rows named, a candidate"
+    );
+    assert_eq!(a.count("SELECT count(*) FROM books").await, 1);
+    assert!(a.sync(&server).await.unwrap().sent() > 0);
+    assert_eq!(a.purge(&server, u64::MAX).await.unwrap(), 0);
+}
+
+/// Rows deleted after `before`, and rows whose deletion is not yet collected, keep their files.
+#[tokio::test]
+async fn a_purge_leaves_rows_deleted_later_or_not_yet_collected() {
+    let server = TestServer::new();
+    let a = shelf("later", new_library(&server).await.unwrap()).await;
+    a.shelve(2).await;
+    a.sync(&server).await.unwrap();
+    a.exec("DELETE FROM books WHERE id = 1").await;
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.purge(&server, 1).await.unwrap(), 0, "deleted after");
+    a.exec("DELETE FROM books WHERE id = 2").await;
+    assert_eq!(
+        a.purge(&server, u64::MAX).await.unwrap(),
+        1,
+        "the first only"
+    );
+}
+
+/// A database sync was never turned on for has nothing to purge.
+#[tokio::test]
+async fn a_purge_of_a_library_that_does_not_sync_is_refused() {
+    let dir = scratch("off");
+    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+    sqlx::query("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let config = Config::new(options(&dir.join("library.db")), registry());
+    let library: Library = Library::open(config, (), &()).await.unwrap().library;
+    let credentials = Credentials::for_new_library().unwrap();
+    let refused = library
+        .purge(credentials.library_id(), u64::MAX, || 0)
+        .await;
+    assert!(matches!(refused, Err(SyncError::Off)), "{refused:?}");
+}
+
+/// A purge keeps to the library's pacer: once its budget is spent, each step waits out the pause.
+#[tokio::test]
+async fn a_purge_leaves_the_write_lock_free_as_its_pacer_says() {
+    let server = TestServer::new();
+    let pause = Duration::from_millis(300);
+    let pacer = Arc::new(Pacer::new(Duration::from_nanos(1), pause));
+    let a = shelf_with("paced", new_library(&server).await.unwrap(), pacer).await;
+    a.shelve(450).await;
+    a.sync(&server).await.unwrap();
+    a.exec("DELETE FROM books").await;
+    a.sync(&server).await.unwrap();
+    let started = Instant::now();
+    assert_eq!(a.purge(&server, u64::MAX).await.unwrap(), 450);
+    assert!(
+        started.elapsed() >= pause * 3,
+        "three steps after the sync's, each after a pause: {:?}",
+        started.elapsed()
+    );
+}
+
+/// Holds up the first gap between a sync's transactions, with none of them open, and says when.
+struct Gap {
+    entered: Arc<tokio::sync::Notify>,
+    held: bool,
+}
+
+impl Apply for Gap {
+    async fn between(&mut self, _conn: &mut SqliteConnection) -> Result<(), ClientError> {
+        if !self.held {
+            self.held = true;
+            self.entered.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Ok(())
+    }
+}
+
+/// A purge waits for a sync of the library in this process to end, even where the sync holds no
+/// transaction open.
+#[tokio::test]
+async fn a_purge_waits_for_a_sync_under_way() {
+    let server = TestServer::new();
+    let a = shelf("turn", new_library(&server).await.unwrap()).await;
+    a.shelve(1).await;
+    a.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Romola'").await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let mut gap = Gap {
+        entered: entered.clone(),
+        held: false,
+    };
+    let sync = async {
+        let synced = a
+            .library
+            .sync(&server, &a.credentials, || server.time(), &mut gap)
+            .await;
+        (synced, Instant::now())
+    };
+    let purge = async {
+        entered.notified().await;
+        let purged = a.purge(&server, u64::MAX).await;
+        (purged, Instant::now())
+    };
+    let ((synced, synced_at), (purged, purged_at)) = tokio::join!(sync, purge);
+    synced.unwrap();
+    purged.unwrap();
+    assert!(purged_at > synced_at);
+}
+
+/// A purge waits out its pacer's pause between steps outside the library's turn: a sync asked
+/// meanwhile goes before the next step, rather than behind the pause and the step, and the next
+/// step waits out the pause after the sync.
+#[tokio::test]
+async fn a_sync_asked_between_a_purges_steps_goes_before_the_next() {
+    let server = TestServer::new();
+    let pause = Duration::from_millis(500);
+    let pacer = Arc::new(Pacer::new(Duration::from_nanos(1), pause));
+    let a = shelf_with("between", new_library(&server).await.unwrap(), pacer).await;
+    a.shelve(800).await;
+    a.sync(&server).await.unwrap();
+    a.exec("DELETE FROM books").await;
+    a.sync(&server).await.unwrap();
+    let noted = "SELECT count(*) FROM fongo_client_retiring";
+    let sync = async {
+        let mut asked = 0;
+        while asked == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            asked = a.count(noted).await;
+        }
+        a.sync(&server).await.unwrap();
+        let synced_at = Instant::now();
+        let synced = a.count(noted).await;
+        while a.count(noted).await == synced {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        (asked, synced, synced_at.elapsed())
+    };
+    let (purged, (asked, synced, next_step)) = tokio::join!(a.purge(&server, u64::MAX), sync);
+    assert_eq!(purged.unwrap(), 800);
+    assert!(asked < 800, "asked after the first step: {asked}");
+    assert_eq!(
+        synced, asked,
+        "no step between the sync's asking and its end"
+    );
+    assert!(
+        next_step >= pause.mul_f32(0.9),
+        "the next step after a pause from the sync's end: {next_step:?}"
+    );
+}
+
+/// `before` is in seconds, as `now` is: a purge before a day ago clears nothing deleted now, and
+/// one before a day ahead clears it. One more than a day ahead, as now in milliseconds is, is
+/// refused, clearing nothing.
+#[tokio::test]
+async fn a_purge_takes_its_time_in_seconds() {
+    let server = TestServer::new();
+    let a = shelf("seconds", new_library(&server).await.unwrap()).await;
+    a.shelve(3).await;
+    a.sync(&server).await.unwrap();
+    a.exec("DELETE FROM books").await;
+    a.sync(&server).await.unwrap();
+    let now = server.time();
+    let day = 24 * 60 * 60;
+    assert_eq!(a.purge(&server, now - day).await.unwrap(), 0);
+    for ahead in [now * 1000, now + day + 1] {
+        let refused = a.purge(&server, ahead).await;
+        assert!(
+            matches!(refused, Err(SyncError::PurgeAhead { before, now: at }) if before == ahead && at == now),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(a.purge(&server, now + day).await.unwrap(), 3);
+}
+
+/// A purge whose library was left between two of its steps, and another made, stops there: it
+/// clears nothing of the other library's deleted rows, and keeps no state of its own library in
+/// the database.
+#[tokio::test]
+async fn a_purge_stops_where_its_library_was_left_between_its_steps() {
+    let server = TestServer::new();
+    let pause = Duration::from_millis(1000);
+    let pacer = Arc::new(Pacer::new(Duration::from_nanos(1), pause));
+    let a = shelf_with("left-between", new_library(&server).await.unwrap(), pacer).await;
+    a.shelve(800).await;
+    a.sync(&server).await.unwrap();
+    a.exec("DELETE FROM books").await;
+    a.sync(&server).await.unwrap();
+    let left = a.credentials.library_id();
+    let other = new_library(&server).await.unwrap();
+    // Another program, whose pacer the purge's does not hold back.
+    let mut config = Config::new(options(&a.dir.join("library.db")), registry());
+    config.state_dir = Some(a.dir.clone());
+    let elsewhere: Library = Library::open(config, (), &()).await.unwrap().library;
+    let sync_other = || async {
+        elsewhere
+            .sync(&server, &other, || server.time(), &mut ())
+            .await
+    };
+    let leave_and_create = async {
+        while a.count("SELECT count(*) FROM fongo_client_retiring").await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let started = Instant::now();
+        let mut conn = a.conn().await;
+        let replica = Replica::new(registry());
+        replica.uninstall(&mut conn).await.unwrap();
+        replica.install(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+        a.shelve(10).await;
+        sync_other().await.unwrap();
+        a.exec("DELETE FROM books").await;
+        sync_other().await.unwrap();
+        assert!(started.elapsed() < pause, "done within the purge's pause");
+    };
+    let (purged, ()) = tokio::join!(a.purge(&server, u64::MAX), leave_and_create);
+    assert!(matches!(purged, Err(SyncError::Off)), "{purged:?}");
+    let mut conn = a.conn().await;
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_client_state WHERE library = ?")
+        .bind(&left.0[..])
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(kept, 0, "no state of the library left");
+    let cleared = elsewhere
+        .purge(other.library_id(), u64::MAX, || server.time())
+        .await
+        .unwrap();
+    assert_eq!(
+        cleared, 10,
+        "the other library's deleted rows were left to its own purge"
+    );
+}

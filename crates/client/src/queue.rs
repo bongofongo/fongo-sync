@@ -100,8 +100,8 @@ pub(crate) enum Queue {
 impl Queue {
     pub(crate) fn table(self) -> &'static str {
         match self {
-            Queue::Uploads => "fongo_client_uploads",
-            Queue::Downloads => "fongo_client_downloads",
+            Queue::Uploads => "main.fongo_client_uploads",
+            Queue::Downloads => "main.fongo_client_downloads",
         }
     }
 }
@@ -127,12 +127,12 @@ pub(crate) async fn add(
 ) -> Result<(), Error> {
     let sql = match queue {
         Queue::Uploads => {
-            "INSERT INTO fongo_client_uploads (library, hash, size, queued_at) VALUES (?, ?, ?, ?)
+            "INSERT INTO main.fongo_client_uploads (library, hash, size, queued_at) VALUES (?, ?, ?, ?)
              ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0,
                 heal = 0"
         }
         Queue::Downloads => {
-            "INSERT INTO fongo_client_downloads (library, hash, size, queued_at, requested)
+            "INSERT INTO main.fongo_client_downloads (library, hash, size, queued_at, requested)
              VALUES (?, ?, ?, ?, ?)
              ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0,
                 requested = max(requested, excluded.requested)"
@@ -163,7 +163,7 @@ pub(crate) async fn add_heals(
 ) -> Result<(), Error> {
     for file in files {
         sqlx::query(
-            "INSERT OR IGNORE INTO fongo_client_uploads (library, hash, size, queued_at, heal)
+            "INSERT OR IGNORE INTO main.fongo_client_uploads (library, hash, size, queued_at, heal)
              VALUES (?, ?, ?, ?, 1)",
         )
         .bind(&library.0[..])
@@ -327,9 +327,9 @@ pub(crate) async fn done(
     token: &[u8; 16],
 ) -> Result<(), Error> {
     for sql in [
-        "DELETE FROM fongo_client_uploads
+        "DELETE FROM main.fongo_client_uploads
           WHERE library = ?1 AND hash = ?2 AND size = ?3 AND added = ?4",
-        "UPDATE fongo_client_uploads SET lease_owner = NULL
+        "UPDATE main.fongo_client_uploads SET lease_owner = NULL
           WHERE library = ?1 AND hash = ?2 AND size = ?3 AND lease_owner IS ?5",
     ] {
         sqlx::query(sql)
@@ -353,7 +353,7 @@ pub(crate) async fn complete(
     now: u64,
 ) -> Result<bool, Error> {
     let done = sqlx::query(
-        "DELETE FROM fongo_client_uploads
+        "DELETE FROM main.fongo_client_uploads
           WHERE library = ? AND hash = ? AND size = ? AND (lease_owner IS NULL OR lease_until <= ?)",
     )
     .bind(&library.0[..])
@@ -376,9 +376,9 @@ pub(crate) async fn forget(
     token: &[u8; 16],
 ) -> Result<(), Error> {
     for sql in [
-        "DELETE FROM fongo_client_uploads
+        "DELETE FROM main.fongo_client_uploads
           WHERE library = ?1 AND hash = ?2 AND size = ?3 AND added = ?4 AND heal = 1",
-        "UPDATE fongo_client_uploads SET lease_owner = NULL
+        "UPDATE main.fongo_client_uploads SET lease_owner = NULL
           WHERE library = ?1 AND hash = ?2 AND size = ?3 AND lease_owner IS ?5",
     ] {
         sqlx::query(sql)
@@ -418,7 +418,7 @@ pub(crate) async fn lease(
     now: u64,
 ) -> Result<Leased, Error> {
     let taken = sqlx::query(
-        "UPDATE fongo_client_uploads SET lease_owner = ?1, lease_until = ?2
+        "UPDATE main.fongo_client_uploads SET lease_owner = ?1, lease_until = ?2
           WHERE library = ?3 AND hash = ?4 AND size = ?5
             AND (lease_owner IS ?1
                  OR ((lease_owner IS NULL OR lease_until <= ?6) AND retry_at <= ?6))",
@@ -436,7 +436,7 @@ pub(crate) async fn lease(
         return Ok(Leased::Mine);
     }
     let due: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM fongo_client_uploads
+        "SELECT 1 FROM main.fongo_client_uploads
           WHERE library = ?1 AND hash = ?2 AND size = ?3 AND retry_at <= ?4",
     )
     .bind(&library.0[..])
@@ -522,7 +522,7 @@ pub(crate) async fn note(
     token: &[u8; 16],
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE fongo_client_uploads SET refusal = ?, lease_owner = NULL
+        "UPDATE main.fongo_client_uploads SET refusal = ?, lease_owner = NULL
           WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
     )
     .bind(refusal.code())
@@ -557,7 +557,7 @@ pub async fn queued_uploads(
             return Ok(Vec::new());
         }
         let hashes: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT DISTINCT hash FROM fongo_client_uploads WHERE library = ? ORDER BY hash",
+            "SELECT DISTINCT hash FROM main.fongo_client_uploads WHERE library = ? ORDER BY hash",
         )
         .bind(&library.0[..])
         .fetch_all(&mut *tx)
@@ -591,7 +591,7 @@ pub async fn file_status(
             return Ok(vec![FileStatus::Idle; files.len()]);
         }
         let seen: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT blobs_seen FROM fongo_client_state WHERE library = ?")
+            sqlx::query_scalar("SELECT blobs_seen FROM main.fongo_client_state WHERE library = ?")
                 .bind(&library.0[..])
                 .fetch_optional(&mut *tx)
                 .await?;

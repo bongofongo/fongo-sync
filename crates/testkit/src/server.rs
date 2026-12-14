@@ -258,6 +258,7 @@ struct State {
     hold_on: Option<Endpoint>,
     lose_answer_at: Option<usize>,
     drop_at: Option<(Endpoint, usize)>,
+    unreachable_at: Option<(Endpoint, usize)>,
     reset_after: Option<(Endpoint, usize)>,
     refuse_appends: Option<ErrorCode>,
     refuse_adds: Option<ErrorCode>,
@@ -291,6 +292,7 @@ impl Default for State {
             hold_on: None,
             lose_answer_at: None,
             drop_at: None,
+            unreachable_at: None,
             reset_after: None,
             refuse_appends: None,
             refuse_adds: None,
@@ -439,6 +441,10 @@ impl TestServer {
         self.with(|s| s.page_batches = n.max(1));
     }
 
+    pub(crate) fn pages(&self) -> u32 {
+        self.with(|s| s.page_batches)
+    }
+
     /// Lets every library store at most `bytes` of files, or any amount.
     pub fn allowance(&self, bytes: Option<u64>) {
         self.with(|s| s.allowance = bytes);
@@ -518,6 +524,41 @@ impl TestServer {
                 .flat_map(|opened| opened.changes)
                 .collect()
         })
+    }
+
+    /// Every change that two different envelopes of a library's log carry, once each: changes
+    /// a device sealed again rather than send what it sealed before. An envelope stored twice,
+    /// byte for byte, counts once.
+    pub fn sealed_twice(&self, keys: &LibraryKeys) -> Vec<Change> {
+        let envelopes: BTreeSet<Vec<u8>> = self.log(keys.id).into_iter().collect();
+        let opened: Vec<Vec<u8>> = envelopes.into_iter().collect();
+        let mut seen = HashSet::new();
+        let mut twice = Vec::new();
+        for envelope in opened {
+            let changes = self.with(|s| {
+                let library = s.libraries.get(&keys.id)?;
+                let key_of = |id: DeviceId| {
+                    library
+                        .devices
+                        .iter()
+                        .find(|d| !d.recovery && DeviceId::of(&d.public_key) == id)
+                        .map(|d| d.public_key)
+                };
+                open(&envelope, keys, key_of).ok().map(|o| o.changes)
+            });
+            for change in changes.into_iter().flatten() {
+                let id = (
+                    change.collection.clone(),
+                    change.gid,
+                    change.field.clone(),
+                    change.clock,
+                );
+                if !seen.insert(id) {
+                    twice.push(change);
+                }
+            }
+        }
+        twice
     }
 
     /// Devices every library lists, recovery keys left out, removed devices included.
@@ -600,7 +641,9 @@ impl TestServer {
     }
 
     /// Reads see only the first `horizon` envelopes of each log, as from a replica of the
-    /// server that lags; or all of it.
+    /// server that lags; or all of it. The protocol has a server never show a log shorter than
+    /// one it has served, so a horizon short of what a device has read is, to that device, a log
+    /// that lost envelopes: it stops with `LogFault::Behind` until the application resolves it.
     pub fn lag_reads(&self, horizon: Option<usize>) {
         self.with(|s| s.horizon = horizon);
     }
@@ -625,6 +668,16 @@ impl TestServer {
         self.with(|s| {
             let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
             s.drop_at = Some((endpoint, seen + n));
+        });
+    }
+
+    /// The `n`-th request from now on to `endpoint`, counted from 1, never reaches the server,
+    /// and the transport knows it ([`TransportError::unsent`]), as when the connection is
+    /// refused.
+    pub fn unreachable_at(&self, endpoint: Endpoint, n: usize) {
+        self.with(|s| {
+            let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            s.unreachable_at = Some((endpoint, seen + n));
         });
     }
 
@@ -701,6 +754,7 @@ impl TestServer {
             s.hold_on = None;
             s.lose_answer_at = None;
             s.drop_at = None;
+            s.unreachable_at = None;
             s.reset_after = None;
             s.refuse_appends = None;
             s.refuse_adds = None;
@@ -781,6 +835,9 @@ impl Transport for TestServer {
             let nth = s.endpoints.iter().filter(|e| **e == endpoint).count();
             if s.drop_at == Some((endpoint, nth)) {
                 return Some(Err(TransportError::new("connection reset")));
+            }
+            if s.unreachable_at == Some((endpoint, nth)) {
+                return Some(Err(TransportError::unsent("connection refused")));
             }
             if s.hang_at == Some(s.requests) {
                 return None;

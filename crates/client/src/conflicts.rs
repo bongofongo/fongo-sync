@@ -2,11 +2,14 @@
 //! and a [`crate::sync_with`] whose [`crate::Apply::keeps_conflicts`] says so. Each apply's
 //! conflicts are written in the transaction of that apply, so a sync that fails after its pull, as
 //! when its send fails, keeps them for the next sync that returns `Ok`, which reports them before
-//! its own and then forgets them.
+//! its own and then forgets them. A set conflict is kept as the conflicts of its fields that
+//! report conflicts, each on its own; the sync that found it reports it whole, from memory.
+
+use std::collections::HashSet;
 
 use fongo_sync_protocol::LibraryId;
-use fongo_sync_sqlite::Conflict;
 use fongo_sync_sqlite::core::{Gid, Value};
+use fongo_sync_sqlite::{Conflict, Registry, SetConflict};
 use sqlx::{Row, SqliteConnection};
 
 use crate::error::Error;
@@ -44,19 +47,50 @@ fn decode(bytes: &[u8]) -> Result<Value, Error> {
     })
 }
 
-/// Keeps what one apply found, after every conflict kept before, in the caller's transaction.
+/// Keeps what one apply found, after every conflict kept before, in the caller's transaction:
+/// each conflict, and of each set conflict each field that reports conflicts, as a conflict of
+/// its own. Returns the ids of the rows kept for set conflicts, which the sync that keeps them
+/// reports as set conflicts and a later sync, after a failure, reports each on its own.
 pub(crate) async fn keep(
     conn: &mut SqliteConnection,
     library: LibraryId,
     conflicts: &[Conflict],
-) -> Result<(), Error> {
-    if conflicts.is_empty() {
-        return Ok(());
-    }
+    set_conflicts: &[SetConflict],
+    registry: &Registry,
+) -> Result<Vec<i64>, Error> {
+    let reports = |collection: &str, field: &str| {
+        registry
+            .collections()
+            .iter()
+            .find(|c| c.name == collection)
+            .and_then(|c| c.fields.iter().find(|f| f.name == field))
+            .is_some_and(|f| f.reports_conflicts)
+    };
+    let fields = set_conflicts.iter().flat_map(|s| {
+        s.fields
+            .iter()
+            .filter(|f| reports(&s.collection, &f.field))
+            .map(|f| Conflict {
+                collection: s.collection.clone(),
+                gid: s.gid,
+                key: s.key.clone(),
+                field: f.field.clone(),
+                base: f.base.clone(),
+                local: f.local.clone(),
+                remote: f.remote.clone(),
+                remote_won: s.remote_won,
+            })
+    });
+    let rows: Vec<(bool, Conflict)> = conflicts
+        .iter()
+        .map(|c| (false, c.clone()))
+        .chain(fields.map(|c| (true, c)))
+        .collect();
+    let mut of_sets = Vec::new();
     let mut batch: Option<i64> = None;
-    for c in conflicts {
+    for (of_set, c) in &rows {
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO fongo_client_conflicts
+            "INSERT INTO main.fongo_client_conflicts
                 (library, batch, collection, gid, key, field, base, local, remote, remote_won)
              VALUES (?1, coalesce(?2, (SELECT coalesce(max(seq), 0) + 1 FROM sqlite_sequence
                                         WHERE name = 'fongo_client_conflicts'), 1),
@@ -76,18 +110,23 @@ pub(crate) async fn keep(
         .fetch_one(&mut *conn)
         .await?;
         batch.get_or_insert(id);
+        if *of_set {
+            of_sets.push(id);
+        }
     }
-    Ok(())
+    Ok(of_sets)
 }
 
-/// Every conflict kept, by the apply that found it, in order, and the last id read.
+/// Every conflict kept but those with an id in `skip`, by the apply that found it, in order, and
+/// the last id read, skipped or not.
 pub(crate) async fn pending(
     conn: &mut SqliteConnection,
     library: LibraryId,
+    skip: &HashSet<i64>,
 ) -> Result<(Vec<Vec<Conflict>>, Option<i64>), Error> {
     let rows = sqlx::query(
         "SELECT batch, collection, gid, key, field, base, local, remote, remote_won, id
-           FROM fongo_client_conflicts WHERE library = ? ORDER BY id",
+           FROM main.fongo_client_conflicts WHERE library = ? ORDER BY id",
     )
     .bind(&library.0[..])
     .fetch_all(&mut *conn)
@@ -96,7 +135,11 @@ pub(crate) async fn pending(
     let mut last = None;
     let mut through = None;
     for r in rows {
-        through = Some(r.try_get::<i64, _>(9)?);
+        let id = r.try_get::<i64, _>(9)?;
+        through = Some(id);
+        if skip.contains(&id) {
+            continue;
+        }
         let batch: i64 = r.try_get(0)?;
         let gid: Vec<u8> = r.try_get(2)?;
         let base: Option<Vec<u8>> = r.try_get(5)?;
@@ -129,7 +172,7 @@ pub(crate) async fn forget(
     library: LibraryId,
     through: i64,
 ) -> Result<(), Error> {
-    sqlx::query("DELETE FROM fongo_client_conflicts WHERE library = ? AND id <= ?")
+    sqlx::query("DELETE FROM main.fongo_client_conflicts WHERE library = ? AND id <= ?")
         .bind(&library.0[..])
         .bind(through)
         .execute(&mut *conn)
@@ -184,18 +227,29 @@ mod tests {
                 remote: Value::Int(2),
                 remote_won: true,
             };
-            keep(&mut conn, lib, &[c("a"), c("b")]).await.unwrap();
-            keep(&mut conn, lib, &[c("c")]).await.unwrap();
+            let registry = fongo_sync_sqlite::Registry::new(vec![
+                fongo_sync_sqlite::Collection::minted("books", "books", "id").field("a"),
+            ])
+            .unwrap();
+            let none = HashSet::new();
+            keep(&mut conn, lib, &[c("a"), c("b")], &[], &registry)
+                .await
+                .unwrap();
+            keep(&mut conn, lib, &[c("c")], &[], &registry)
+                .await
+                .unwrap();
             // Two syncs on this database read the same kept conflicts.
-            let (_, through_x) = pending(&mut conn, lib).await.unwrap();
-            let (_, through_y) = pending(&mut conn, lib).await.unwrap();
+            let (_, through_x) = pending(&mut conn, lib, &none).await.unwrap();
+            let (_, through_y) = pending(&mut conn, lib, &none).await.unwrap();
             // X forgets them.
             forget(&mut conn, lib, through_x.unwrap()).await.unwrap();
             // A later sync's apply keeps a new conflict.
-            keep(&mut conn, lib, &[c("new")]).await.unwrap();
+            keep(&mut conn, lib, &[c("new")], &[], &registry)
+                .await
+                .unwrap();
             // Y, stalled until now, forgets through what it read.
             forget(&mut conn, lib, through_y.unwrap()).await.unwrap();
-            let (left, _) = pending(&mut conn, lib).await.unwrap();
+            let (left, _) = pending(&mut conn, lib, &none).await.unwrap();
             assert_eq!(
                 left.len(),
                 1,

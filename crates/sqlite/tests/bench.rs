@@ -181,7 +181,7 @@ async fn indexed(conn: &mut SqliteConnection, texts: &std::collections::BTreeSet
             .iter()
             .filter(|d| d.contains("SCAN") && d.contains("fongo_"))
             .filter(|d| !d.contains("fongo_dirty") && !d.contains("fongo_held"))
-            .filter(|_| !text.starts_with("SELECT 1 FROM fongo_pins LIMIT 1"))
+            .filter(|_| !text.starts_with("SELECT 1 FROM main.fongo_pins LIMIT 1"))
             .collect();
         assert!(
             scans.is_empty(),

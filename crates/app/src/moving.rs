@@ -1,0 +1,532 @@
+//! Moving a library to a synced library made anew, as when the server deleted the one it synced
+//! with: one device makes it ([`Library::remake`]), the others follow it ([`Library::follow`]).
+
+use fongo_sync_client::protocol::LibraryId;
+use fongo_sync_client::sqlite::{Installed, Replica};
+use fongo_sync_client::{Apply, Credentials, Error as ClientError, Standing, Transport};
+use sqlx::Connection;
+use sqlx::sqlite::SqliteConnection;
+
+use crate::hosted::Link;
+use crate::library::{Hooks, Library};
+use crate::membership::{
+    Ask, CredentialStore, Identity, MembershipError, Purpose, Registration, ask_server, drop_next,
+    keep_next, refused_for_good, registration_of,
+};
+use crate::notices::Told;
+use crate::round::{SyncError, Synced};
+
+/// A remake as its caller asked for it.
+#[derive(Debug, Clone, Copy)]
+pub struct Remake<'a> {
+    /// The library the caller saw this one sync with: where it syncs with another by the time the
+    /// move holds the sync lock, nothing is done ([`MembershipError::LibraryChanged`]).
+    pub seen: LibraryId,
+    /// The token for a server that creates a library only with one, as [`Library::create`] takes
+    /// it.
+    pub entitlement: Option<&'a str>,
+    /// Makes the library anew even where the server of the library this one syncs with still
+    /// serves it to this device.
+    pub force: bool,
+}
+
+/// What a move goes to.
+pub(crate) enum Going<'a> {
+    Made { entitlement: Option<&'a str> },
+    Following(Box<Credentials>),
+}
+
+impl<H: Hooks> Library<H> {
+    /// Makes a new library on the server `transport` reaches, called `server` in the store, from
+    /// this one, which syncs with a library its server deleted or that its devices leave for
+    /// another, and moves this one to it, keeping every row's identity; shows the user the new
+    /// library's [`Credentials::recovery_code`], with which each other device follows it
+    /// ([`Library::follow`]). Leaving and joining would give every row a new identity on each
+    /// device, and so a copy of each row from every device that held it; moved so, the devices
+    /// keep one copy of each. Everything here is sent to the new library by its first sync, what
+    /// the old library took and what it never did.
+    ///
+    /// Unless `asked.force`, the library this one syncs with is asked for its devices first,
+    /// through `from`, which reaches its server: the move goes ahead only where the server says
+    /// that the library was deleted or is not there, or that it removed this device or does not
+    /// know it. Where it answers, it still serves the library, and making it anew would move
+    /// this device away from the devices that sync with it, as a second remake would from those
+    /// that followed the first ([`MembershipError::StillServed`]).
+    ///
+    /// The new credentials are stored beside the device's own ([`CredentialStore::store_next`])
+    /// before the server is asked, and the database is moved ([`fongo_sync_client::move_to_library`])
+    /// only once the server registered them; then they become the device's own
+    /// ([`CredentialStore::switch_to_next`]). Until the move commits nothing syncs with the new
+    /// library: a sync of it before the move would send only what was never sent, and the rows
+    /// the old library took would never reach it. A call that stops part-way, as when an answer
+    /// is lost, is finished by calling again: it makes the same library and registers nothing
+    /// twice. Where it stops after the move committed and before the switch, a sync of the stored
+    /// identity finishes it ([`Library::sync_stored`]); a sync with the device's credentials
+    /// fails, with [`fongo_sync_client::Error::MovedAway`] or the old library's refusal, and
+    /// [`Library::finish_move`] finishes it.
+    ///
+    /// A library linked to a hosted site ([`Identity::link`]) is made anew only with a token, which
+    /// only the site gives: without one, [`MembershipError::EntitlementNeeded`] before anything is
+    /// asked or stored. Make it anew through its site instead ([`Library::start_remake_link`]).
+    ///
+    /// Credentials a remake stored stay while the library they made may exist, once a create went
+    /// out with them ([`Identity::create_sent`]): a follow, or a remake on another server, is
+    /// refused ([`MembershipError::RemakeUnfinished`]). Credentials stored for a create that never
+    /// went out, as when the transport could not connect, and those stored for a follow that a
+    /// remake does not take up, go. Where the server refuses for good (the new library deleted or
+    /// not there, this device removed or unknown to it, or a device list in the documented form
+    /// without this device), the credentials stored go, and calling again makes another library; a
+    /// list in any other form is an error, which keeps them. So do credentials whose first create
+    /// the server refused for want of an entitlement ([`MembershipError::EntitlementNeeded`],
+    /// [`MembershipError::EntitlementRefused`]); once an earlier create went out with them, that
+    /// refusal keeps them, since a repeat may meet the entitlement check before the server finds
+    /// the library the earlier one made.
+    ///
+    /// The library is moved in one transaction, which takes the write lock as it begins and holds
+    /// it while every change the replica keeps is put in its outbox. Takes the turn and the sync
+    /// lock as [`Library::sync`] does, and calls `store` under them. Start the schedule anew
+    /// ([`crate::Scheduler::anew`]) once it returns.
+    pub async fn remake<T: Transport, U: Transport, S: CredentialStore>(
+        &self,
+        transport: &T,
+        from: &U,
+        server: &str,
+        store: &S,
+        asked: Remake<'_>,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<Identity, MembershipError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        let current = self.moving_from(&mut conn, store, asked.seen).await?;
+        if current.link.is_some() && asked.entitlement.is_none() {
+            return Err(MembershipError::EntitlementNeeded);
+        }
+        if !asked.force {
+            still_served(from, &current, &now).await?;
+        }
+        let going = Going::Made {
+            entitlement: asked.entitlement,
+        };
+        self.move_to(&mut conn, transport, server, store, current, going, &now)
+            .await
+    }
+
+    /// Moves this library to the one `recovery_code` names, on the server `transport` reaches,
+    /// called `server` in the store, which another device made from the library both synced with
+    /// ([`Library::remake`]): every row keeps its identity, so the devices keep one copy of each.
+    /// Everything here is sent to the new library by its first sync, what the old library took
+    /// and what it never did. `seen` is the library the caller saw this one sync with, as
+    /// [`Remake::seen`]; [`MembershipError::AlreadyOn`] where it syncs with the one the code names.
+    ///
+    /// As [`Library::remake`]: the credentials are stored beside the device's own before the
+    /// server is asked, the database moves only once the server registered them, a call that
+    /// stops part-way is finished by calling again, and a stop after the move committed by
+    /// [`Library::finish_move`]. Start the schedule anew once it returns.
+    pub async fn follow<T: Transport, S: CredentialStore>(
+        &self,
+        transport: &T,
+        server: &str,
+        store: &S,
+        seen: LibraryId,
+        recovery_code: &str,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<Identity, MembershipError> {
+        let fresh =
+            Credentials::for_recovery_code(recovery_code).map_err(MembershipError::RecoveryCode)?;
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        let current = self.moving_from(&mut conn, store, seen).await?;
+        let going = Going::Following(Box::new(fresh));
+        self.move_to(&mut conn, transport, server, store, current, going, &now)
+            .await
+    }
+
+    /// Finishes a move that committed and stopped before its switch, which a sync with the
+    /// device's credentials says by failing with [`fongo_sync_client::Error::MovedAway`] naming
+    /// `to`: the credentials the move stored for `to` become the device's own, and are returned.
+    /// Where the database moved to another library, or the credentials stored name another, were
+    /// never registered or cannot be read, nothing changes ([`MembershipError::MoveUnfinished`]):
+    /// follow `to` with its recovery code, or make it anew again. Takes the turn and the sync lock
+    /// as [`Library::sync`] does. Start the schedule anew once it returns.
+    pub async fn finish_move<S: CredentialStore>(
+        &self,
+        store: &S,
+        to: LibraryId,
+    ) -> Result<Identity, MembershipError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        self.syncs(&mut conn).await?;
+        let current = store
+            .load()
+            .await
+            .map_err(MembershipError::Store)?
+            .ok_or(MembershipError::NoIdentity)?;
+        let from = current.credentials.library_id();
+        let next = store.load_next().await.map_err(MembershipError::Store)?;
+        let library = |identity: &Identity| identity.credentials.library_id();
+        if from == to {
+            if next.as_ref().is_some_and(|next| library(next) == to) {
+                drop_next(store).await?;
+            }
+            return Ok(current);
+        }
+        let Some(next) =
+            next.filter(|next| library(next) == to && next.registration != Registration::Pending)
+        else {
+            return Err(MembershipError::MoveUnfinished);
+        };
+        if self
+            .move_once(&mut conn, self.replica(), from, to)
+            .await?
+            .is_some()
+        {
+            return Err(MembershipError::MoveUnfinished);
+        }
+        self.switch(&mut conn, store, &next).await
+    }
+
+    /// [`Library::sync`] as the device's identity in `store`, whose server `transport` reaches;
+    /// for an application that keeps its identity in a [`CredentialStore`], so that a move
+    /// stopped before its switch is finished without it. Where the sync is refused with
+    /// [`ClientError::MovedAway`], or because the server no longer serves the library to this
+    /// device (deleted or not there, the device removed or unknown to it), while `store` holds
+    /// credentials registered for another library, the move to it is finished
+    /// ([`Library::finish_move`]) and the library moved to synced: [`Synced::moved_to`] names it.
+    /// Where those credentials are for another server, the move is finished and nothing more is
+    /// synced; where the sync of the library moved to fails, its error is returned, the move
+    /// finished all the same. Otherwise the refusal is the sync's. Reads `store` before and after
+    /// the sync, and finishes under the turn and the sync lock, which each step takes anew.
+    pub async fn sync_stored<T: Transport, S: CredentialStore, A: Apply>(
+        &self,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        apply: &mut A,
+    ) -> Result<Synced, SyncError> {
+        let identity = |e| SyncError::Identity(Box::new(e));
+        let current = store
+            .load()
+            .await
+            .map_err(|e| identity(MembershipError::Store(e)))?
+            .ok_or(identity(MembershipError::NoIdentity))?;
+        let refused = match self
+            .sync(transport, &current.credentials, &now, apply)
+            .await
+        {
+            Err(SyncError::Client(refused)) => refused,
+            synced => return synced,
+        };
+        let from = current.credentials.library_id();
+        let moved_to = match &refused {
+            ClientError::MovedAway { to } => Some(*to),
+            refused
+                if refused_for_good(refused)
+                    || refused.standing() == Some(Standing::DeviceRemoved) =>
+            {
+                None
+            }
+            _ => return Err(SyncError::Client(refused)),
+        };
+        let next = store.peek_next().await.ok().flatten().filter(|next| {
+            next.library != from
+                && next.registration != Registration::Pending
+                && moved_to.is_none_or(|to| to == next.library)
+        });
+        let Some(next) = next else {
+            return Err(SyncError::Client(refused));
+        };
+        let moved = self
+            .finish_move(store, next.library)
+            .await
+            .map_err(identity)?;
+        let mut synced = if moved.server == current.server {
+            self.sync(transport, &moved.credentials, &now, apply)
+                .await?
+        } else {
+            Synced::default()
+        };
+        synced.moved_to = Some(next.library);
+        Ok(synced)
+    }
+
+    /// The device's identity in the library this one syncs with, which must be `seen`.
+    pub(crate) async fn moving_from<S: CredentialStore>(
+        &self,
+        conn: &mut SqliteConnection,
+        store: &S,
+        seen: LibraryId,
+    ) -> Result<Identity, MembershipError> {
+        self.syncs(conn).await?;
+        let current = store
+            .load()
+            .await
+            .map_err(MembershipError::Store)?
+            .ok_or(MembershipError::NoIdentity)?;
+        if current.credentials.library_id() != seen {
+            return Err(MembershipError::LibraryChanged);
+        }
+        Ok(current)
+    }
+
+    async fn syncs(&self, conn: &mut SqliteConnection) -> Result<(), MembershipError> {
+        match self
+            .replica()
+            .installed_state(conn)
+            .await
+            .map_err(MembershipError::Kernel)?
+        {
+            Installed::Absent => Err(MembershipError::Off),
+            Installed::Newer(found) => Err(MembershipError::NewerKernel { found }),
+            _ => Ok(()),
+        }
+    }
+
+    /// The move from `current`'s library, under the turn and the sync lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn move_to<T: Transport, S: CredentialStore>(
+        &self,
+        conn: &mut SqliteConnection,
+        transport: &T,
+        server: &str,
+        store: &S,
+        current: Identity,
+        going: Going<'_>,
+        now: &(impl Fn() -> u64 + Sync),
+    ) -> Result<Identity, MembershipError> {
+        let from = current.credentials.library_id();
+        let mut stored = store.load_next().await.map_err(MembershipError::Store)?;
+        if stored
+            .as_ref()
+            .is_some_and(|stored| stored.credentials.library_id() == from)
+        {
+            drop_next(store).await?;
+            stored = None;
+        }
+        let (ask, fresh) = match going {
+            Going::Made { entitlement } => (Ask::Create { entitlement }, None),
+            Going::Following(fresh) => (Ask::Join, Some(fresh)),
+        };
+        let purpose = match ask {
+            Ask::Create { .. } => Purpose::Create,
+            Ask::Join => Purpose::Join,
+        };
+        let reused = stored.clone().filter(|stored| {
+            stored.purpose == purpose
+                && stored.server == server
+                && fresh
+                    .as_ref()
+                    .is_none_or(|fresh| stored.credentials.recovery_code() == fresh.recovery_code())
+        });
+        let reusing = reused.is_some();
+        let mut identity = match (reused, fresh) {
+            (Some(reused), _) => reused,
+            (None, Some(fresh)) => Identity::new(*fresh, server, purpose),
+            (None, None) => Identity::new(
+                Credentials::for_new_library().map_err(MembershipError::Client)?,
+                server,
+                purpose,
+            ),
+        };
+        let to = identity.credentials.library_id();
+        if to == from {
+            return Err(MembershipError::AlreadyOn);
+        }
+        if !reusing {
+            if stored.is_some_and(|stored| {
+                stored.purpose == Purpose::Create
+                    && (stored.create_sent || stored.registration != Registration::Pending)
+            }) {
+                return Err(MembershipError::RemakeUnfinished);
+            }
+            drop_next(store).await?;
+        }
+        let max = fongo_sync_client::max_envelope(transport)
+            .await
+            .map_err(MembershipError::Client)?;
+        keep_next(store, &identity).await?;
+        let marking = purpose == Purpose::Create && !identity.create_sent;
+        if marking {
+            identity.create_sent = true;
+            keep_next(store, &identity).await?;
+        }
+        let answer = ask_server(transport, &identity.credentials, ask, now).await;
+        // Only the mark this attempt set comes off: an earlier create with these credentials may
+        // have reached the server.
+        if marking && matches!(&answer, Err(ClientError::Transport(e)) if e.is_unsent()) {
+            identity.create_sent = false;
+            keep_next(store, &identity).await?;
+        }
+        identity.registration =
+            registered(store, transport, &identity, ask, marking, answer, now).await?;
+        keep_next(store, &identity).await?;
+        let replica = Replica::clone(self.replica()).with_max_envelope(max);
+        // A move that committed and stopped before its switch left `from` for a library whose
+        // credentials were lost; one more from there finishes it.
+        if let Some(left_for) = self.move_once(conn, &replica, from, to).await?
+            && self
+                .move_once(conn, &replica, left_for, to)
+                .await?
+                .is_some()
+        {
+            return Err(MembershipError::MoveUnfinished);
+        }
+        // The site's link covers only the library it was made for: the one moved to is linked
+        // again there.
+        if identity.link.is_none()
+            && let Some(link) = &current.link
+        {
+            identity.link = Some(Link::at(&link.site));
+            keep_next(store, &identity).await?;
+        }
+        self.switch(conn, store, &identity).await
+    }
+
+    /// The kernel's move of the database from `from` to `to`, in a transaction of its own; the
+    /// library the database left `from` for, with nothing changed, where that is another.
+    async fn move_once(
+        &self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        from: LibraryId,
+        to: LibraryId,
+    ) -> Result<Option<LibraryId>, MembershipError> {
+        self.pacer().ready().await;
+        let mut tx = conn
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(MembershipError::Database)?;
+        let hold = self.pacer().begin();
+        let moved = match fongo_sync_client::move_to_library(&mut tx, replica, from, to).await {
+            Ok(_) => tx
+                .commit()
+                .await
+                .map(|()| None)
+                .map_err(MembershipError::Database),
+            Err(ClientError::MovedAway { to: left_for }) => Ok(Some(left_for)),
+            Err(e) => Err(MembershipError::Move(e)),
+        };
+        hold.end();
+        moved
+    }
+
+    /// Makes `next`, which the store holds for a move that committed, the device's identity.
+    async fn switch<S: CredentialStore>(
+        &self,
+        conn: &mut SqliteConnection,
+        store: &S,
+        next: &Identity,
+    ) -> Result<Identity, MembershipError> {
+        store
+            .switch_to_next()
+            .await
+            .map_err(MembershipError::Store)?;
+        match store.load().await.map_err(MembershipError::Store)? {
+            Some(stored) if stored.same(next) => {}
+            _ => return Err(MembershipError::NotStored),
+        }
+        if store.secrets_in_file().await {
+            self.tell_quietly(conn, &Told::SecretsInFile).await;
+        }
+        Ok(next.clone())
+    }
+}
+
+/// Whether the server `from` reaches still serves the library `current` syncs with, as a remake
+/// asks before it makes another.
+pub(crate) async fn still_served<U: Transport>(
+    from: &U,
+    current: &Identity,
+    now: &(impl Fn() -> u64 + Sync),
+) -> Result<(), MembershipError> {
+    match fongo_sync_client::list_devices(from, &current.credentials, now).await {
+        Ok(_) => Err(MembershipError::StillServed),
+        Err(e)
+            if matches!(
+                e.standing(),
+                Some(
+                    Standing::LibraryDeleted
+                        | Standing::NoSuchLibrary
+                        | Standing::DeviceRemoved
+                        | Standing::NotAMember
+                )
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(MembershipError::NotAsked(e)),
+    }
+}
+
+/// What the server's answer to a move's registration says of the device. The credentials stored
+/// go where the server will never take them, so that the next move makes new ones rather than ask
+/// again: the device was removed, the library is deleted or not there, or its devices do not list
+/// this one; or `first`, the first create sent with them, was refused for want of an
+/// entitlement. A lapsed library keeps them, since it may be the one a create whose answer was
+/// lost made, and renewing restores it.
+async fn registered<T: Transport, S: CredentialStore>(
+    store: &S,
+    transport: &T,
+    identity: &Identity,
+    ask: Ask<'_>,
+    first: bool,
+    answer: Result<fongo_sync_client::Registered, ClientError>,
+    now: &(impl Fn() -> u64 + Sync),
+) -> Result<Registration, MembershipError> {
+    let refused = match registration_of(answer) {
+        Ok(registration) => return Ok(registration),
+        Err(refused) => refused,
+    };
+    if refused.standing() == Some(Standing::NotEntitled) {
+        // A repeat may meet the entitlement check before the server finds the library an earlier
+        // create made.
+        if first {
+            drop_next(store).await?;
+        }
+        return Err(match ask {
+            Ask::Create { entitlement: None } => MembershipError::EntitlementNeeded,
+            _ => MembershipError::EntitlementRefused(refused),
+        });
+    }
+    // A create answers `library_exists` both where the library's devices do not list this one
+    // and where they could not be read: the list tells the two apart.
+    let refused = match refused {
+        ClientError::Server {
+            code: fongo_sync_client::protocol::api::ErrorCode::LibraryExists,
+            ..
+        } => match fongo_sync_client::list_devices(transport, &identity.credentials, now).await {
+            Err(ClientError::NotListed { .. }) => {
+                drop_next(store).await?;
+                return Err(MembershipError::Refused(refused));
+            }
+            Err(read @ ClientError::MalformedResponse(_)) => read,
+            Err(read)
+                if matches!(
+                    read.standing(),
+                    Some(
+                        Standing::DeviceRemoved
+                            | Standing::NotAMember
+                            | Standing::NoSuchLibrary
+                            | Standing::LibraryDeleted
+                            | Standing::LibraryLapsed
+                    )
+                ) =>
+            {
+                read
+            }
+            _ => refused,
+        },
+        refused => refused,
+    };
+    if refused.standing() == Some(Standing::DeviceRemoved) {
+        drop_next(store).await?;
+        return Err(MembershipError::RemovedBeforeRegistering);
+    }
+    if refused_for_good(&refused) {
+        drop_next(store).await?;
+        return Err(MembershipError::Refused(refused));
+    }
+    Err(MembershipError::Client(refused))
+}

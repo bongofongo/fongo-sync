@@ -1170,7 +1170,7 @@ async fn a_prefix_that_must_grow_keeps_nothing_before_it_does() {
                 }
             }
         }
-        (statements.started("INSERT INTO fongo_shadow"), steps)
+        (statements.started("INSERT INTO main.fongo_shadow"), steps)
     }
     let (whole, _) = kept(None).await;
     let (stepped, steps) = kept(Some(1)).await;

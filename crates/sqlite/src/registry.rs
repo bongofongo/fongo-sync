@@ -261,6 +261,17 @@ impl Collection {
     /// mix the writes. The fields must be plain fields merged by clock, not references nor part
     /// of the key.
     ///
+    /// A write to a set travels whole. `fongo-sync-client` seals no envelope that ends one
+    /// midway ([`crate::Replica::continues`]), and collecting holds back the row of a set write
+    /// that seals to an envelope longer than the server accepts, as it holds back a row with a
+    /// change too long ([`crate::TooLarge`]). Where a field of the set reports conflicts, every
+    /// local edit to the set is remembered for every field of it, and a local write and a
+    /// remote one are reported once, with every field of the set ([`crate::SetConflict`]), when
+    /// one apply holds the remote write whole. A replica of an earlier version may cut a set
+    /// write between two envelopes; the client's sync holds those together a while, and an
+    /// apply that holds only part of a remote set write reports its fields' conflicts each on
+    /// its own.
+    ///
     /// A registry that draws a set anew (adds a field to one, merges two, or groups fields
     /// written apart) leaves the writes made before it holding only part of the new set. On
     /// install, each replica records such a set again for every entity whose set is not whole:
@@ -388,6 +399,21 @@ impl Collection {
         self.together
             .iter()
             .position(|set| set.iter().any(|f| f == field))
+    }
+
+    /// Whether a local edit to `field` is remembered to be compared with remote edits: it
+    /// reports conflicts, or is in a set with a field that does, which reports the set's every
+    /// field ([`crate::SetConflict`]).
+    pub(crate) fn remembers_edits(&self, field: &str) -> bool {
+        let reports = |name: &str| {
+            self.fields
+                .iter()
+                .any(|f| f.name == name && f.reports_conflicts)
+        };
+        reports(field)
+            || self
+                .together_of(field)
+                .is_some_and(|s| self.together[s].iter().any(|f| reports(f)))
     }
 }
 

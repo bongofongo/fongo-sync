@@ -34,7 +34,8 @@
 //!
 //! - completeness: every envelope the server answered with a sequence number is kept, and is
 //!   returned to every device that reads past the one before it. A device never receives an
-//!   envelope that is dropped or withheld from it.
+//!   envelope that is dropped or withheld from it. Reads never go back: a server whose storage
+//!   lags, as a replica of it may, still never shows a log shorter than one it has served.
 //! - one log: every device reads the same envelope at each sequence number. Devices shown
 //!   different logs can diverge for good.
 //! - honest sequence numbers: each library's envelopes are numbered 1, 2, 3 and so on without

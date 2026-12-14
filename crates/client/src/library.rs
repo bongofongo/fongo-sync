@@ -20,6 +20,10 @@ use crate::transport::{Method, Transport};
 /// with this recovery key counts as created. The server refuses a request without a timestamp
 /// near its clock, so a repeat must come with a current `now`.
 ///
+/// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) means that the
+/// request to create never left this device, as the transport reports it: this call reports it
+/// unsent only for that request, or a read before it, never once the create was sent.
+///
 /// Fails with [`Error::RegisteredOtherwise`] when the server lists the device with another wrap
 /// key, or with a membership proof other than the one these credentials make; a listing without
 /// either is a success, reported in [`Registered`].
@@ -88,8 +92,9 @@ pub async fn create_library_with<T: Transport>(
 /// - [`ErrorCode::LibraryLapsed`]: the library under this id exists and its subscription lapsed;
 ///   it may be this device's own, from a create whose answer was lost. Keep the credentials, with
 ///   their creation still pending, and call again once the subscription is renewed.
-/// - [`Error::Transport`]: whether the create took effect is unknown. Call again with the same
-///   credentials.
+/// - [`Error::Transport`]: whether the create took effect is unknown, unless it
+///   [`is_unsent`](crate::TransportError::is_unsent), as for [`create_library_with`]. Call again
+///   with the same credentials.
 pub async fn create_library_with_entitlement<T: Transport>(
     transport: &T,
     credentials: &Credentials,
@@ -138,7 +143,10 @@ async fn create<T: Transport>(
                 code: ErrorCode::LibraryExists | ErrorCode::NotEntitled,
                 ..
             },
-        ) => match created_before(&rpc, library, device, &recovery).await {
+        ) => match created_before(&rpc, library, device, &recovery)
+            .await
+            .map_err(Error::maybe_sent)
+        {
             Ok(Some(devices)) => devices,
             Err(error) if error.is_temporary() => return Err(error),
             Err(

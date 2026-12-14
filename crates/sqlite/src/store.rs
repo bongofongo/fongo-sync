@@ -92,34 +92,34 @@ use crate::tables::{KERNEL_VARIABLES, LEAVES};
 /// and every call but an install, a resume, a suspend, an uninstall or asking whether capture is
 /// suspended on layouts 3, 4, 5 and 6.
 pub(crate) const TABLES: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS fongo_meta (key TEXT PRIMARY KEY, value)",
+    "CREATE TABLE IF NOT EXISTS main.fongo_meta (key TEXT PRIMARY KEY, value)",
     // The smallest clock among a gid's facts in each collection.
-    "CREATE TABLE IF NOT EXISTS fongo_claims (
+    "CREATE TABLE IF NOT EXISTS main.fongo_claims (
         gid BLOB NOT NULL,
         collection TEXT NOT NULL,
         first TEXT NOT NULL,
         PRIMARY KEY (gid, collection)) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS fongo_claims_collection ON fongo_claims (collection, gid)",
+    "CREATE INDEX IF NOT EXISTS main.fongo_claims_collection ON fongo_claims (collection, gid)",
     // Every kept entry of every field: one for most fields, a few for a natural key's.
-    "CREATE TABLE IF NOT EXISTS fongo_shadow (
+    "CREATE TABLE IF NOT EXISTS main.fongo_shadow (
         collection TEXT NOT NULL,
         gid BLOB NOT NULL,
         field TEXT NOT NULL,
         value,
         is_ref INTEGER NOT NULL DEFAULT 0,
         clock TEXT NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS fongo_shadow_entity ON fongo_shadow (collection, gid, field)",
-    "CREATE INDEX IF NOT EXISTS fongo_shadow_value ON fongo_shadow (collection, field, value, is_ref, gid)",
-    "CREATE INDEX IF NOT EXISTS fongo_shadow_files ON fongo_shadow (value, collection, field)
+    "CREATE INDEX IF NOT EXISTS main.fongo_shadow_entity ON fongo_shadow (collection, gid, field)",
+    "CREATE INDEX IF NOT EXISTS main.fongo_shadow_value ON fongo_shadow (collection, field, value, is_ref, gid)",
+    "CREATE INDEX IF NOT EXISTS main.fongo_shadow_files ON fongo_shadow (value, collection, field)
         WHERE is_ref = 0 AND value >= x'01' AND value < x'02'",
-    "CREATE TABLE IF NOT EXISTS fongo_alias (
+    "CREATE TABLE IF NOT EXISTS main.fongo_alias (
         collection TEXT NOT NULL,
         a BLOB NOT NULL,
         b BLOB NOT NULL,
         PRIMARY KEY (a, b, collection)) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS fongo_alias_b ON fongo_alias (b)",
+    "CREATE INDEX IF NOT EXISTS main.fongo_alias_b ON fongo_alias (b)",
     // Changes to collections this registry does not have, kept for a registry that does.
-    "CREATE TABLE IF NOT EXISTS fongo_foreign (
+    "CREATE TABLE IF NOT EXISTS main.fongo_foreign (
         collection TEXT NOT NULL,
         gid BLOB NOT NULL,
         field TEXT NOT NULL,
@@ -127,10 +127,10 @@ pub(crate) const TABLES: &[&str] = &[
         is_ref INTEGER NOT NULL DEFAULT 0,
         clock TEXT NOT NULL,
         PRIMARY KEY (collection, gid, field, clock))",
-    "CREATE INDEX IF NOT EXISTS fongo_foreign_files ON fongo_foreign (value, collection, field)
+    "CREATE INDEX IF NOT EXISTS main.fongo_foreign_files ON fongo_foreign (value, collection, field)
         WHERE is_ref = 0 AND value >= x'01' AND value < x'02'",
     // Each local row: the entity it stands for, and its image. `local` is a minted row's id.
-    "CREATE TABLE IF NOT EXISTS fongo_ids (
+    "CREATE TABLE IF NOT EXISTS main.fongo_ids (
         collection TEXT NOT NULL,
         key TEXT NOT NULL,
         gid BLOB NOT NULL,
@@ -138,11 +138,11 @@ pub(crate) const TABLES: &[&str] = &[
         image BLOB NOT NULL,
         doomed INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (collection, key))",
-    "CREATE INDEX IF NOT EXISTS fongo_ids_gid ON fongo_ids (collection, gid)",
-    "CREATE INDEX IF NOT EXISTS fongo_ids_local ON fongo_ids (collection, local)",
+    "CREATE INDEX IF NOT EXISTS main.fongo_ids_gid ON fongo_ids (collection, gid)",
+    "CREATE INDEX IF NOT EXISTS main.fongo_ids_local ON fongo_ids (collection, local)",
     // A row marked as written since the last collect: when the clock read at its last write,
     // and `seq`, the number of that write (see [`WRITTEN`]); 0 for a row found at a first install.
-    "CREATE TABLE IF NOT EXISTS fongo_dirty (
+    "CREATE TABLE IF NOT EXISTS main.fongo_dirty (
         collection TEXT NOT NULL,
         key TEXT NOT NULL,
         at INTEGER NOT NULL,
@@ -150,8 +150,8 @@ pub(crate) const TABLES: &[&str] = &[
         seq INTEGER NOT NULL,
         PRIMARY KEY (collection, key))",
     // The order rows are collected in, so a bounded step reads only the rows it takes.
-    "CREATE INDEX IF NOT EXISTS fongo_dirty_order ON fongo_dirty (seq, collection, key)",
-    "CREATE TABLE IF NOT EXISTS fongo_outbox (
+    "CREATE INDEX IF NOT EXISTS main.fongo_dirty_order ON fongo_dirty (seq, collection, key)",
+    "CREATE TABLE IF NOT EXISTS main.fongo_outbox (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         collection TEXT NOT NULL,
         gid BLOB NOT NULL,
@@ -159,13 +159,13 @@ pub(crate) const TABLES: &[&str] = &[
         value,
         is_ref INTEGER NOT NULL DEFAULT 0,
         clock TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS fongo_held (
+    "CREATE TABLE IF NOT EXISTS main.fongo_held (
         collection TEXT NOT NULL,
         gid BLOB NOT NULL,
         PRIMARY KEY (collection, gid)) WITHOUT ROWID",
     // A field the application kept as this replica's own on resuming, and the merged value it
     // stands against.
-    "CREATE TABLE IF NOT EXISTS fongo_pins (
+    "CREATE TABLE IF NOT EXISTS main.fongo_pins (
         collection TEXT NOT NULL,
         key TEXT NOT NULL,
         field TEXT NOT NULL,
@@ -174,12 +174,12 @@ pub(crate) const TABLES: &[&str] = &[
         shown,
         PRIMARY KEY (collection, key, field))",
     // What a pinned field shows, where it may be a file reference.
-    "CREATE INDEX IF NOT EXISTS fongo_pins_files ON fongo_pins (shown, collection, field)
+    "CREATE INDEX IF NOT EXISTS main.fongo_pins_files ON fongo_pins (shown, collection, field)
         WHERE shown >= x'01' AND shown < x'02'",
     // A found row a first install in steps records: its batch (-1 once adopted, kept until
     // every one is), the gid and the counter of the adoption clock a whole install would give
     // it, and its values when the install began.
-    "CREATE TABLE IF NOT EXISTS fongo_found (
+    "CREATE TABLE IF NOT EXISTS main.fongo_found (
         collection TEXT NOT NULL,
         key TEXT NOT NULL,
         batch INTEGER NOT NULL,
@@ -187,8 +187,8 @@ pub(crate) const TABLES: &[&str] = &[
         seq INTEGER NOT NULL,
         image BLOB NOT NULL,
         PRIMARY KEY (collection, key))",
-    "CREATE INDEX IF NOT EXISTS fongo_found_batch ON fongo_found (batch, collection, key)",
-    "CREATE TABLE IF NOT EXISTS fongo_bases (
+    "CREATE INDEX IF NOT EXISTS main.fongo_found_batch ON fongo_found (batch, collection, key)",
+    "CREATE TABLE IF NOT EXISTS main.fongo_bases (
         collection TEXT NOT NULL,
         gid BLOB NOT NULL,
         field TEXT NOT NULL,
@@ -279,7 +279,7 @@ impl State {
 /// The tables [`TABLES`] makes.
 pub(crate) fn kernel_tables() -> impl Iterator<Item = &'static str> {
     TABLES.iter().filter_map(|sql| {
-        sql.strip_prefix("CREATE TABLE IF NOT EXISTS ")
+        sql.strip_prefix("CREATE TABLE IF NOT EXISTS main.")
             .and_then(|rest| rest.split([' ', '(']).next())
     })
 }
@@ -325,6 +325,21 @@ impl Kernel {
             && (moved || self.on(collection, table, false).len() < CAPTURE.len())
     }
 
+    /// The collections ever adopted that lack any capture trigger, judged without a registry, on
+    /// the table their insert trigger is on: [`Kernel::lost`] of each. A table renamed away with
+    /// its triggers keeps them, so it is not found here.
+    pub(crate) fn lost_by_triggers(&self) -> Vec<String> {
+        self.adopted
+            .iter()
+            .filter(|c| {
+                self.triggers
+                    .get(&format!("fongo_{c}_ai"))
+                    .is_none_or(|table| self.lost(c, table))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Whether the marks `collection`'s triggers left can be told from writes to another table:
     /// a suspend is recorded, which dropped every trigger while each was on its own table, or
     /// one of them is still on `table` and none elsewhere. Renaming a table moves its triggers
@@ -353,9 +368,9 @@ impl Kernel {
 pub(crate) fn read(db: &Db) -> Result<Kernel> {
     let rows = match db.query(
         &format!(
-            "SELECT 'meta', key, value, 0 FROM fongo_meta WHERE key IN ('layout', 'suspended')
+            "SELECT 'meta', key, value, 0 FROM main.fongo_meta WHERE key IN ('layout', 'suspended')
              UNION ALL
-             SELECT 'meta', key, value, 0 FROM fongo_meta
+             SELECT 'meta', key, value, 0 FROM main.fongo_meta
               WHERE key > 'adopted:' AND key < 'adopted;'
              UNION ALL
              SELECT type, name, tbl_name,
@@ -438,7 +453,7 @@ pub(crate) fn state(db: &Db) -> Result<State> {
     let names: Vec<String> = kernel_tables().map(|t| format!("'{t}'")).collect();
     let rows = db.query(
         &format!(
-            "SELECT 'meta', key, value FROM fongo_meta WHERE key IN ('layout', '{SUSPENDED}')
+            "SELECT 'meta', key, value FROM main.fongo_meta WHERE key IN ('layout', '{SUSPENDED}')
              UNION ALL
              SELECT 'table', name, NULL FROM {TABLE_LIST}
               WHERE schema = 'main' AND type <> 'view' AND name IN ({})",
@@ -516,7 +531,7 @@ pub(crate) struct Facts<'a> {
 impl Facts<'_> {
     fn entries_of(&self, collection: &str, gid: Gid, field: &str) -> Result<Vec<(Value, Hlc)>> {
         let rows = self.db.query(
-            "SELECT value, is_ref, clock FROM fongo_shadow
+            "SELECT value, is_ref, clock FROM main.fongo_shadow
               WHERE collection = ?1 AND gid = ?2 AND field = ?3",
             &[
                 Value::Text(collection.into()),
@@ -533,7 +548,7 @@ impl Facts<'_> {
     pub(crate) fn keep(&self, fact: &Fact) -> Result<Kept> {
         let collection = Value::Text(fact.collection.clone());
         let claimed = self.db.exec(
-            "INSERT INTO fongo_claims (gid, collection, first) VALUES (?1, ?2, ?3)
+            "INSERT INTO main.fongo_claims (gid, collection, first) VALUES (?1, ?2, ?3)
              ON CONFLICT (gid, collection) DO UPDATE SET first = excluded.first
               WHERE excluded.first < fongo_claims.first",
             &[
@@ -551,7 +566,7 @@ impl Facts<'_> {
         match &fact.body {
             Body::Alias { target } => {
                 let added = self.db.exec(
-                    "INSERT OR IGNORE INTO fongo_alias (collection, a, b) VALUES (?1, ?2, ?3)",
+                    "INSERT OR IGNORE INTO main.fongo_alias (collection, a, b) VALUES (?1, ?2, ?3)",
                     &[collection, Value::Ref(fact.gid), Value::Ref(*target)],
                 )? > 0;
                 kept.changed |= added;
@@ -573,13 +588,13 @@ impl Facts<'_> {
                         Value::Text(field.clone()),
                     ];
                     self.db.exec(
-                        "DELETE FROM fongo_shadow WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                        "DELETE FROM main.fongo_shadow WHERE collection = ?1 AND gid = ?2 AND field = ?3",
                         &at,
                     )?;
                     for (value, clock) in entries {
                         let (value, kind) = stored(&value);
                         self.db.exec(
-                            "INSERT INTO fongo_shadow (collection, gid, field, value, is_ref, clock)
+                            "INSERT INTO main.fongo_shadow (collection, gid, field, value, is_ref, clock)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                             &[at[0].clone(), at[1].clone(), at[2].clone(), value, kind, clock_text(&clock)],
                         )?;
@@ -593,7 +608,7 @@ impl Facts<'_> {
     /// Every collection with a fact about `gid`, with the clock of the first.
     pub(crate) fn claims_of(&self, gid: Gid) -> Result<Vec<Claim>> {
         let rows = self.db.query(
-            "SELECT collection, first FROM fongo_claims WHERE gid = ?1",
+            "SELECT collection, first FROM main.fongo_claims WHERE gid = ?1",
             &[Value::Ref(gid)],
         )?;
         rows.iter()
@@ -659,7 +674,7 @@ impl Source for Facts<'_> {
 
     fn entries(&self, collection: &str, gid: Gid) -> Vec<Entry> {
         let rows = self.db.answer(
-            "SELECT field, value, is_ref, clock FROM fongo_shadow
+            "SELECT field, value, is_ref, clock FROM main.fongo_shadow
               WHERE collection = ?1 AND gid = ?2",
             &[Value::Text(collection.into()), Value::Ref(gid)],
         );
@@ -679,8 +694,8 @@ impl Source for Facts<'_> {
 
     fn aliases(&self, gid: Gid) -> Vec<Alias> {
         let rows = self.db.answer(
-            "SELECT collection, a, b FROM fongo_alias WHERE a = ?1
-             UNION SELECT collection, a, b FROM fongo_alias WHERE b = ?1",
+            "SELECT collection, a, b FROM main.fongo_alias WHERE a = ?1
+             UNION SELECT collection, a, b FROM main.fongo_alias WHERE b = ?1",
             &[Value::Ref(gid)],
         );
         let mut out = Vec::with_capacity(rows.len());
@@ -701,7 +716,7 @@ impl Source for Facts<'_> {
         let mut params = vec![Value::Text(collection.into())];
         let mut sql = String::new();
         if fields.is_empty() {
-            sql.push_str("SELECT gid FROM fongo_claims WHERE collection = ?1");
+            sql.push_str("SELECT gid FROM main.fongo_claims WHERE collection = ?1");
         }
         // The rest are tested against each gid the first holds, so the first is the pair the
         // fewest entries hold, as far as a bounded count tells.
@@ -714,7 +729,7 @@ impl Source for Facts<'_> {
                     let n = self
                         .db
                         .answer(
-                            "SELECT count(*) FROM (SELECT 1 FROM fongo_shadow INDEXED BY fongo_shadow_value
+                            "SELECT count(*) FROM (SELECT 1 FROM main.fongo_shadow INDEXED BY fongo_shadow_value
                               WHERE collection = ?1 AND field = ?2 AND value IS ?3 AND is_ref = ?4
                               LIMIT 256)",
                             &[Value::Text(collection.into()), Value::Text(field.into()), value_, kind],
@@ -743,11 +758,11 @@ impl Source for Facts<'_> {
             );
             if i == 0 {
                 sql.push_str(&format!(
-                    "SELECT DISTINCT s0.gid FROM fongo_shadow s0 INDEXED BY fongo_shadow_value WHERE {test}"
+                    "SELECT DISTINCT s0.gid FROM main.fongo_shadow s0 INDEXED BY fongo_shadow_value WHERE {test}"
                 ));
             } else {
                 sql.push_str(&format!(
-                    " AND EXISTS (SELECT 1 FROM fongo_shadow s{i} INDEXED BY fongo_shadow_value
+                    " AND EXISTS (SELECT 1 FROM main.fongo_shadow s{i} INDEXED BY fongo_shadow_value
                        WHERE s{i}.gid = s0.gid AND {test})"
                 ));
             }
@@ -776,14 +791,14 @@ impl Source for Facts<'_> {
     ) -> (usize, Vec<Gid>) {
         // The holders of a value, kept in the collection as their claims in the declared
         // collections, bound as one value however many there are, say, and not deleted there.
-        const HOLDERS: &str = "SELECT DISTINCT s.gid FROM fongo_shadow s INDEXED BY fongo_shadow_value
-              JOIN fongo_claims h ON h.gid = s.gid AND h.collection = ?1
+        const HOLDERS: &str = "SELECT DISTINCT s.gid FROM main.fongo_shadow s INDEXED BY fongo_shadow_value
+              JOIN main.fongo_claims h ON h.gid = s.gid AND h.collection = ?1
              WHERE s.collection = ?1 AND s.field = ?2 AND s.value IS ?3 AND s.is_ref = ?4
-               AND NOT EXISTS (SELECT 1 FROM fongo_claims o
+               AND NOT EXISTS (SELECT 1 FROM main.fongo_claims o
                                 WHERE o.gid = s.gid
                                   AND (o.first < h.first OR (o.first = h.first AND o.collection < h.collection))
                                   AND o.collection IN (SELECT value FROM json_each(?5)))
-               AND NOT EXISTS (SELECT 1 FROM fongo_shadow d INDEXED BY fongo_shadow_entity
+               AND NOT EXISTS (SELECT 1 FROM main.fongo_shadow d INDEXED BY fongo_shadow_entity
                                 WHERE d.collection = ?1 AND d.gid = s.gid AND d.field = '$deleted'
                                   AND d.value = 1 AND d.is_ref = 0)";
         let declared = Value::Text(json_texts(
@@ -797,7 +812,7 @@ impl Source for Facts<'_> {
             let (value, kind) = stored(value);
             self.db
                 .answer(
-                    "SELECT count(*) FROM (SELECT 1 FROM fongo_shadow INDEXED BY fongo_shadow_value
+                    "SELECT count(*) FROM (SELECT 1 FROM main.fongo_shadow INDEXED BY fongo_shadow_value
                       WHERE collection = ?1 AND field = ?2 AND value IS ?3 AND is_ref = ?4
                       LIMIT ?5)",
                     &[
@@ -861,7 +876,10 @@ impl Source for Facts<'_> {
 
     fn gids(&self) -> Vec<Gid> {
         self.db
-            .answer("SELECT DISTINCT gid FROM fongo_claims ORDER BY gid", &[])
+            .answer(
+                "SELECT DISTINCT gid FROM main.fongo_claims ORDER BY gid",
+                &[],
+            )
             .iter()
             .filter_map(|r| as_gid(&r[0]).ok())
             .collect()
@@ -1332,7 +1350,7 @@ mod tests {
         let g = Gid([10; 16]);
         assert!(remembered.claims(g).is_empty());
         db.exec(
-            "INSERT INTO fongo_meta (key, value) VALUES ('beside', 1)",
+            "INSERT INTO main.fongo_meta (key, value) VALUES ('beside', 1)",
             &[],
         )
         .unwrap();

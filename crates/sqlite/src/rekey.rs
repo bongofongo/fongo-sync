@@ -43,20 +43,20 @@ pub(crate) fn upgraded(db: &Db) -> Result<()> {
     // Each table's collections are read from its primary key, one lookup each, not row by row.
     let each = |table: &str| {
         format!(
-            "{table}_c(c) AS (SELECT min(collection) FROM {table} UNION ALL
-                 SELECT (SELECT min(collection) FROM {table} WHERE collection > c)
+            "{table}_c(c) AS (SELECT min(collection) FROM main.{table} UNION ALL
+                 SELECT (SELECT min(collection) FROM main.{table} WHERE collection > c)
                    FROM {table}_c WHERE c IS NOT NULL)"
         )
     };
     db.exec(
         &format!(
             "WITH RECURSIVE {}, {}, {}
-             INSERT INTO fongo_meta (key, value)
+             INSERT INTO main.fongo_meta (key, value)
              SELECT ?1 || c, 1 FROM (
                  SELECT c FROM fongo_ids_c
                  UNION SELECT c FROM fongo_dirty_c
                  UNION SELECT c FROM fongo_found_c
-                 UNION SELECT substr(key, 9) FROM fongo_meta WHERE key GLOB 'adopted:*')
+                 UNION SELECT substr(key, 9) FROM main.fongo_meta WHERE key GLOB 'adopted:*')
              WHERE c IS NOT NULL
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             each("fongo_ids"),
@@ -84,7 +84,7 @@ pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<()> {
     let (read, written) = (marks_read(db)?, written(db)?);
     let mut unmoved = BTreeSet::new();
     for r in db.query(
-        "SELECT substr(key, length(?1) + 1) FROM fongo_meta WHERE key >= ?1 AND key < ?2",
+        "SELECT substr(key, length(?1) + 1) FROM main.fongo_meta WHERE key >= ?1 AND key < ?2",
         &[Value::Text(UNMOVED.into()), Value::Text(UNMOVED_END.into())],
     )? {
         unmoved.insert(as_text(&r[0])?.to_string());
@@ -103,7 +103,7 @@ pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<()> {
         if unmoved.contains(&c.name) {
             moved(db, replica, c)?;
             db.exec(
-                "DELETE FROM fongo_meta WHERE key = ?1",
+                "DELETE FROM main.fongo_meta WHERE key = ?1",
                 &[Value::Text(format!("{UNMOVED}{}", c.name))],
             )?;
         } else if written != read && may_hold_real(db, c)? {
@@ -171,7 +171,7 @@ fn read_through(db: &Db) -> Result<()> {
 fn records(db: &Db, replica: &Replica, c: &Collection, fields: &[String]) -> Result<()> {
     let held = db.query(
         &format!(
-            "SELECT key, image, gid FROM fongo_ids WHERE collection = ?1 AND {}",
+            "SELECT key, image, gid FROM main.fongo_ids WHERE collection = ?1 AND {}",
             holds_real("fongo_ids")
         ),
         &[Value::Text(c.name.clone())],
@@ -240,9 +240,9 @@ fn records(db: &Db, replica: &Replica, c: &Collection, fields: &[String]) -> Res
 fn lost(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     let held = db.query(
         &format!(
-            "SELECT key, image FROM fongo_ids WHERE collection = ?1 AND doomed = 0 AND {}
-             AND gid NOT IN (SELECT gid FROM fongo_held WHERE collection = ?1)
-             AND key NOT IN (SELECT key FROM fongo_dirty WHERE collection = ?1)",
+            "SELECT key, image FROM main.fongo_ids WHERE collection = ?1 AND doomed = 0 AND {}
+             AND gid NOT IN (SELECT gid FROM main.fongo_held WHERE collection = ?1)
+             AND key NOT IN (SELECT key FROM main.fongo_dirty WHERE collection = ?1)",
             holds_real("fongo_ids")
         ),
         &[Value::Text(c.name.clone())],
@@ -286,9 +286,9 @@ fn unrecorded(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     let unheld = db.query(
         &format!(
             "SELECT k FROM (SELECT json_array({}) AS k FROM {} WHERE ({}) AND NOT ({}))
-              WHERE NOT EXISTS (SELECT 1 FROM fongo_dirty WHERE collection = ?1 AND key = k)
-                AND NOT EXISTS (SELECT 1 FROM fongo_ids WHERE collection = ?1 AND key = k)
-                AND NOT EXISTS (SELECT 1 FROM fongo_found WHERE collection = ?1 AND key = k)",
+              WHERE NOT EXISTS (SELECT 1 FROM main.fongo_dirty WHERE collection = ?1 AND key = k)
+                AND NOT EXISTS (SELECT 1 FROM main.fongo_ids WHERE collection = ?1 AND key = k)
+                AND NOT EXISTS (SELECT 1 FROM main.fongo_found WHERE collection = ?1 AND key = k)",
             columns.join(", "),
             main_table(&c.table),
             real.join(" OR "),
@@ -307,7 +307,7 @@ fn unrecorded(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
 fn found(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
     let held = db.query(
         &format!(
-            "SELECT key, image FROM fongo_found WHERE collection = ?1 AND {}",
+            "SELECT key, image FROM main.fongo_found WHERE collection = ?1 AND {}",
             holds_real("fongo_found")
         ),
         &[Value::Text(c.name.clone())],
@@ -353,7 +353,7 @@ fn found(db: &Db, c: &Collection, fields: &[String]) -> Result<()> {
 fn marks(db: &Db, c: &Collection, since: i64) -> Result<()> {
     let held = db.query(
         &format!(
-            "SELECT key, at, gone, seq FROM fongo_dirty WHERE collection = ?1 AND seq > ?2 AND {}",
+            "SELECT key, at, gone, seq FROM main.fongo_dirty WHERE collection = ?1 AND seq > ?2 AND {}",
             holds_real("fongo_dirty")
         ),
         &[Value::Text(c.name.clone()), Value::Int(since)],
@@ -383,7 +383,7 @@ fn marks(db: &Db, c: &Collection, since: i64) -> Result<()> {
         }
         if key_text::write(&parts).is_some_and(|t| t != text) && !recorded(db, c, &text)? {
             db.exec(
-                "DELETE FROM fongo_dirty WHERE collection = ?1 AND key = ?2",
+                "DELETE FROM main.fongo_dirty WHERE collection = ?1 AND key = ?2",
                 &[Value::Text(c.name.clone()), Value::Text(text)],
             )?;
         }
@@ -575,7 +575,7 @@ fn spanned(parts: &[Value]) -> Option<Vec<Vec<Value>>> {
 fn held(db: &Db, c: &Collection, key: &str) -> Result<bool> {
     Ok(!db
         .query(
-            "SELECT 1 FROM fongo_ids WHERE collection = ?1 AND key = ?2 AND doomed = 0",
+            "SELECT 1 FROM main.fongo_ids WHERE collection = ?1 AND key = ?2 AND doomed = 0",
             &[Value::Text(c.name.clone()), Value::Text(key.into())],
         )?
         .is_empty())
@@ -586,7 +586,7 @@ fn held(db: &Db, c: &Collection, key: &str) -> Result<bool> {
 fn held_records(db: &Db, c: &Collection) -> Result<Vec<(String, Vec<Value>)>> {
     let rows = db.query(
         &format!(
-            "SELECT key FROM fongo_ids WHERE collection = ?1 AND doomed = 0 AND {}",
+            "SELECT key FROM main.fongo_ids WHERE collection = ?1 AND doomed = 0 AND {}",
             holds_real("fongo_ids")
         ),
         &[Value::Text(c.name.clone())],
@@ -645,7 +645,7 @@ fn vacant(db: &Db, c: &Collection, values: &[Value], gid: &Value) -> Result<Opti
 fn removed_at(db: &Db, c: &Collection, key: &str) -> Result<bool> {
     Ok(!db
         .query(
-            "SELECT 1 FROM fongo_dirty WHERE collection = ?1 AND key = ?2 AND gone = ?3",
+            "SELECT 1 FROM main.fongo_dirty WHERE collection = ?1 AND key = ?2 AND gone = ?3",
             &[
                 Value::Text(c.name.clone()),
                 Value::Text(key.into()),
@@ -662,7 +662,7 @@ fn recorded(db: &Db, c: &Collection, key: &str) -> Result<bool> {
 fn recorded_gid(db: &Db, c: &Collection, key: &str) -> Result<Option<Value>> {
     Ok(db
         .query(
-            "SELECT gid FROM fongo_ids WHERE collection = ?1 AND key = ?2",
+            "SELECT gid FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
             &[Value::Text(c.name.clone()), Value::Text(key.into())],
         )?
         .into_iter()
@@ -678,7 +678,7 @@ fn move_record(db: &Db, c: &Collection, from: &str, to: &str) -> Result<()> {
     ];
     for table in ["fongo_ids", "fongo_pins", "fongo_bases"] {
         db.exec(
-            &format!("UPDATE {table} SET key = ?3 WHERE collection = ?1 AND key = ?2"),
+            &format!("UPDATE main.{table} SET key = ?3 WHERE collection = ?1 AND key = ?2"),
             &at,
         )?;
     }
@@ -689,7 +689,7 @@ fn drop_record(db: &Db, c: &Collection, key: &str) -> Result<()> {
     let at = [Value::Text(c.name.clone()), Value::Text(key.into())];
     for table in ["fongo_ids", "fongo_pins"] {
         db.exec(
-            &format!("DELETE FROM {table} WHERE collection = ?1 AND key = ?2"),
+            &format!("DELETE FROM main.{table} WHERE collection = ?1 AND key = ?2"),
             &at,
         )?;
     }

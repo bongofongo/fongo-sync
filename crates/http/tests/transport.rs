@@ -421,6 +421,9 @@ fn a_failed_request_names_no_address_or_query_in_its_error_or_log() {
         .enable_all()
         .build()
         .unwrap();
+    // With one dispatcher alive, a request's event first met on another test's thread is asked of
+    // that thread's subscriber alone, none, and never reaches this one; with two, of every one.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let text = tracing::subscriber::with_default(subscriber, || runtime.block_on(fail_twice()));
     let lines = captured.0.lock().unwrap().clone();
     assert!(lines.len() >= 2, "{lines:?}");
@@ -465,4 +468,77 @@ async fn fail_twice() -> Vec<String> {
     );
 
     vec![timed_out_text, text]
+}
+
+/// An origin on a loopback port nothing listens on, so a connection to it is refused.
+fn refusing() -> Origin {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = Origin::parse(&format!("http://{}", closed.local_addr().unwrap())).unwrap();
+    drop(closed);
+    origin
+}
+
+fn create() -> Request {
+    post("/v1/libraries".into(), br#"{"library":"x"}"#.to_vec())
+}
+
+#[tokio::test]
+async fn a_request_no_connection_was_made_for_is_unsent() {
+    let refused = transport(&refusing()).send(create()).await.unwrap_err();
+    assert!(refused.is_unsent());
+    assert_eq!(failure(Err(refused)), Some(Failure::Connect));
+
+    let plain = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = Origin::parse(&format!("https://{}", plain.local_addr().unwrap())).unwrap();
+    let reading = std::thread::spawn(move || {
+        let (mut stream, _) = plain.accept().unwrap();
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")
+            .unwrap();
+        let mut read = Vec::new();
+        let _ = stream.read_to_end(&mut read);
+        read
+    });
+    let handshake = transport(&origin).send(create()).await.unwrap_err();
+    assert!(handshake.is_unsent());
+    let read = reading.join().unwrap();
+    assert!(!read.is_empty());
+    assert!(!read.windows(9).any(|w| w == b"libraries"));
+
+    let mut unbuildable = get("/v1/capabilities".into());
+    unbuildable
+        .headers
+        .push(("x-fongo-device", "d1\r\nx-other: 1".into()));
+    let server = Server::start(|_| Answer::Bytes(http(200, &[], b"{}")));
+    let unbuilt = transport(&server.origin)
+        .send(unbuildable)
+        .await
+        .unwrap_err();
+    assert!(unbuilt.is_unsent());
+    assert!(server.seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_the_server_read_is_never_unsent() {
+    let closing = Server::start(|_| Answer::Bytes(Vec::new()));
+    let lost = transport(&closing.origin).send(create()).await.unwrap_err();
+    assert!(!lost.is_unsent());
+    assert_eq!(closing.seen().len(), 1);
+
+    let truncated = Server::start(|_| Answer::Bytes(b"HTTP/1.1 200 OK\r\ncontent-le".to_vec()));
+    let cut = transport(&truncated.origin)
+        .send(create())
+        .await
+        .unwrap_err();
+    assert!(!cut.is_unsent());
+
+    let slow = Server::start(|_| Answer::Hang);
+    let timed_out =
+        HttpTransport::with_settings(slow.origin.clone(), &settings(Duration::from_millis(100)))
+            .unwrap()
+            .send(create())
+            .await
+            .unwrap_err();
+    assert!(!timed_out.is_unsent());
+    assert_eq!(slow.seen().len(), 1);
 }

@@ -19,14 +19,17 @@ use crate::tables::{REMOVED, every_row, mark, minted_key, now, read_row, refuse_
 /// call reads this only once it has found the kernel's tables at this layout, or laid them.
 pub(crate) fn recorded(db: &Db) -> Result<bool> {
     Ok(!db
-        .query("SELECT 1 FROM fongo_found WHERE batch >= 0 LIMIT 1", &[])?
+        .query(
+            "SELECT 1 FROM main.fongo_found WHERE batch >= 0 LIMIT 1",
+            &[],
+        )?
         .is_empty())
 }
 
 /// How many found rows wait to be adopted, counting at most `at_most`.
 pub(crate) fn recorded_rows(db: &Db, at_most: i64) -> Result<usize> {
     let rows = db.query(
-        "SELECT count(*) FROM (SELECT 1 FROM fongo_found WHERE batch >= 0 LIMIT ?1)",
+        "SELECT count(*) FROM (SELECT 1 FROM main.fongo_found WHERE batch >= 0 LIMIT ?1)",
         &[Value::Int(at_most)],
     )?;
     Ok(rows
@@ -73,7 +76,7 @@ impl Replica {
             let c = self.collection(idx);
             if !db
                 .query(
-                    "SELECT 1 FROM fongo_claims WHERE collection = ?1 LIMIT 1",
+                    "SELECT 1 FROM main.fongo_claims WHERE collection = ?1 LIMIT 1",
                     &[Value::Text(c.name.clone())],
                 )?
                 .is_empty()
@@ -82,7 +85,7 @@ impl Replica {
                     let c = self.collection(idx);
                     db.exec(
                         &format!(
-                            "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
+                            "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
                              SELECT ?1, {}, 0, 0 FROM {}",
                             crate::tables::key_json(c, ""),
                             crate::db::main_table(&c.table)
@@ -102,7 +105,7 @@ impl Replica {
             // every row, for a collect to hold.
             for raw in scanned.unsendable {
                 db.exec(
-                    "INSERT OR IGNORE INTO fongo_dirty (collection, key, at, seq)
+                    "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
                      VALUES (?1, CAST(?2 AS TEXT), 0, 0)",
                     &[
                         Value::Text(self.collection(idx).name.clone()),
@@ -146,7 +149,7 @@ impl Replica {
         for (i, (idx, key, row)) in found.iter().enumerate() {
             let seq = base.saturating_add(u32::try_from(i + 1).unwrap_or(u32::MAX));
             db.exec(
-                "INSERT INTO fongo_found (collection, key, batch, gid, seq, image)
+                "INSERT INTO main.fongo_found (collection, key, batch, gid, seq, image)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 &[
                     Value::Text(self.collection(*idx).name.clone()),
@@ -331,12 +334,12 @@ impl Replica {
         let db = cx.db;
         let mut rows = match want {
             None => db.query(
-                "SELECT collection, key, batch, gid, seq, image FROM fongo_found
+                "SELECT collection, key, batch, gid, seq, image FROM main.fongo_found
                   WHERE batch >= 0 ORDER BY batch, collection, key",
                 &[],
             )?,
             Some(want) => db.query(
-                "SELECT collection, key, batch, gid, seq, image FROM fongo_found
+                "SELECT collection, key, batch, gid, seq, image FROM main.fongo_found
                   WHERE batch >= 0 ORDER BY batch, collection, key LIMIT ?1",
                 &[Value::Int(i64::try_from(want.max(1)).unwrap_or(i64::MAX))],
             )?,
@@ -350,7 +353,7 @@ impl Replica {
                 .map(|r| Ok((as_text(&r[0])?.to_string(), as_text(&r[1])?.to_string())))
                 .collect::<Result<_>>()?;
             for r in db.query(
-                "SELECT collection, key, batch, gid, seq, image FROM fongo_found
+                "SELECT collection, key, batch, gid, seq, image FROM main.fongo_found
                   WHERE batch = ?1 ORDER BY collection, key",
                 &[last],
             )? {
@@ -364,7 +367,7 @@ impl Replica {
             let name = as_text(&r[0])?;
             let Some(idx) = self.registry.index(name) else {
                 db.exec(
-                    "DELETE FROM fongo_found WHERE collection = ?1 AND key = ?2",
+                    "DELETE FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
                     &[r[0].clone(), r[1].clone()],
                 )?;
                 continue;
@@ -399,8 +402,11 @@ impl Replica {
             cx.adopting = false;
         }
         if !recorded(db)? {
-            db.exec("DELETE FROM fongo_found", &[])?;
-            db.exec("DELETE FROM fongo_meta WHERE key = 'found_registry'", &[])?;
+            db.exec("DELETE FROM main.fongo_found", &[])?;
+            db.exec(
+                "DELETE FROM main.fongo_meta WHERE key = 'found_registry'",
+                &[],
+            )?;
         }
         Ok(adopted)
     }

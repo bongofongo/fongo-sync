@@ -10,8 +10,8 @@ use fongo_sync_client::protocol::{
     LibraryKeys, ListedMemberProof, MemberCheck, SigningKey, WrapKey, WrapSecret,
 };
 use fongo_sync_client::{
-    Credentials, Error, Method, Registered, Request, WrapListing, add_device, create_library,
-    create_library_with, join_library, join_library_with,
+    Credentials, Error, Method, Registered, Request, Response, Transport, TransportError,
+    WrapListing, add_device, create_library, create_library_with, join_library, join_library_with,
 };
 use support::{Peer, Server, assert_converged, now};
 
@@ -28,6 +28,29 @@ fn lose_first(server: &Server, pick: impl Fn(&Request) -> bool + Send + 'static)
 
 fn is_create(request: &Request) -> bool {
     request.method == Method::Post && request.target == LIBRARIES_PATH
+}
+
+fn is_capabilities(request: &Request) -> bool {
+    request.method == Method::Get && request.target.ends_with("/capabilities")
+}
+
+fn is_device_list(request: &Request) -> bool {
+    request.method == Method::Get && request.target.ends_with("/devices")
+}
+
+/// The server, but a request `pick` returns true for never leaves, and the transport knows it.
+struct Unreachable<'a> {
+    server: &'a Server,
+    pick: fn(&Request) -> bool,
+}
+
+impl Transport for Unreachable<'_> {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if (self.pick)(&request) {
+            return Err(TransportError::unsent("connection refused"));
+        }
+        self.server.send(request).await
+    }
 }
 
 fn is_add(request: &Request) -> bool {
@@ -101,6 +124,38 @@ async fn a_repeated_create_whose_check_is_rate_limited_fails_as_temporary() {
     server.behave();
     create_library_with(&server, &made, now).await.unwrap();
     assert_eq!(server.with(|s| s.libraries.len()), 1);
+}
+
+/// A create is reported unsent where it, or the read before it, never left; once it was sent, a
+/// check of what it made that never leaves is not.
+#[tokio::test]
+async fn a_create_is_reported_unsent_only_until_it_is_sent() {
+    let server = Server::new();
+    let made = Credentials::for_new_library().unwrap();
+    for pick in [is_capabilities, is_create] {
+        let unreachable = Unreachable {
+            server: &server,
+            pick,
+        };
+        let got = create_library_with(&unreachable, &made, now).await;
+        assert!(
+            matches!(&got, Err(Error::Transport(e)) if e.is_unsent()),
+            "{got:?}"
+        );
+    }
+    assert_eq!(server.with(|s| s.libraries.len()), 0);
+    create_library_with(&server, &made, now).await.unwrap();
+
+    let rival = Credentials::new(made.library().clone(), SigningKey::from_bytes(&[9; 32]), 0);
+    let unreachable = Unreachable {
+        server: &server,
+        pick: is_device_list,
+    };
+    let got = create_library_with(&unreachable, &rival, now).await;
+    assert!(
+        matches!(&got, Err(Error::Transport(e)) if !e.is_unsent()),
+        "{got:?}"
+    );
 }
 
 #[tokio::test]

@@ -1,0 +1,1464 @@
+//! Moving a library to one made anew, on testkit's server: the server deletes the library the
+//! devices sync with, one device makes it anew, the others follow.
+
+use std::collections::VecDeque;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use fongo_sync_app::{
+    BoxError, Config, CredentialStore, Identity, IdentityFile, Keychain, KeychainError, Library,
+    MembershipError, MemoryKeychain, NEXT_IDENTITY_FILE, Purpose, Registration, Remake, SyncError,
+};
+use fongo_sync_client::protocol::LibraryId;
+use fongo_sync_client::protocol::api::{Devices, ErrorBody, ErrorCode};
+use fongo_sync_client::sqlite::{Collection, Registry};
+use fongo_sync_client::{
+    Credentials, Error as ClientError, Request, Response, Transport, TransportError,
+};
+use fongo_sync_testkit::{Endpoint, TestServer};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{ConnectOptions, Connection};
+use zeroize::Zeroizing;
+
+const SCHEMA: [&str; 2] = [
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, \
+     book_id INTEGER REFERENCES books(id) ON DELETE CASCADE)",
+];
+
+const SERVER: &str = "https://sync.example.org";
+
+fn registry() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id").field("title"),
+        Collection::minted("notes", "notes", "id")
+            .owner("book_id", "books")
+            .field("body"),
+    ])
+    .unwrap()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("moving-{name}-{}-{call}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+}
+
+fn refusal(code: ErrorCode) -> Response {
+    Response {
+        status: code.status(),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(&ErrorBody::new(code)).unwrap(),
+    }
+}
+
+/// testkit's server, made to refuse every request naming a library, its create among them, as a
+/// server does once it deleted that library, and to change the device lists it answers.
+#[derive(Default)]
+struct Server {
+    inner: TestServer,
+    refused: Mutex<Vec<(LibraryId, ErrorCode)>>,
+    devices: Mutex<VecDeque<Answer>>,
+}
+
+/// How [`Server`] answers a device list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    AsIs,
+    /// Not JSON.
+    Garbled,
+    /// The list without its devices, the recovery key alone, as a server answering across a
+    /// removal might.
+    Unlisted,
+}
+
+impl Server {
+    /// Refuses with `code` every request naming `library` from now on.
+    fn refuse(&self, library: LibraryId, code: ErrorCode) {
+        let mut refused = self.refused.lock().unwrap();
+        refused.retain(|(l, _)| *l != library);
+        refused.push((library, code));
+    }
+
+    fn serve(&self, library: LibraryId) {
+        self.refused.lock().unwrap().retain(|(l, _)| *l != library);
+    }
+
+    /// The device lists the server answers from now on are answered as `answers` says, in order.
+    fn answer_devices(&self, answers: &[Answer]) {
+        *self.devices.lock().unwrap() = answers.iter().copied().collect();
+    }
+}
+
+impl Deref for Server {
+    type Target = TestServer;
+
+    fn deref(&self) -> &TestServer {
+        &self.inner
+    }
+}
+
+impl Transport for Server {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let endpoint = Endpoint::of(&request);
+        let names = |library: LibraryId| {
+            if endpoint == Endpoint::Create {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                body["library"] == serde_json::to_value(library).unwrap()
+            } else {
+                request
+                    .target
+                    .to_ascii_lowercase()
+                    .contains(&library.to_hex())
+            }
+        };
+        let refused = self
+            .refused
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(library, _)| names(*library))
+            .map(|(_, code)| *code);
+        if let Some(code) = refused {
+            return Ok(refusal(code));
+        }
+        let answer = match endpoint {
+            Endpoint::Devices => self.devices.lock().unwrap().pop_front(),
+            _ => None,
+        };
+        let mut response = self.inner.send(request).await?;
+        match answer {
+            Some(Answer::Garbled) => response.body = b"not a device list".to_vec(),
+            Some(Answer::Unlisted) if response.status == 200 => {
+                let mut devices: Devices = serde_json::from_slice(&response.body).unwrap();
+                devices.devices.retain(|device| device.recovery);
+                response.body = serde_json::to_vec(&devices).unwrap();
+            }
+            _ => {}
+        }
+        Ok(response)
+    }
+}
+
+/// A keychain in memory that can be made to refuse deletions alone.
+#[derive(Default)]
+struct Keys {
+    held: MemoryKeychain,
+    refuse_deletes: AtomicBool,
+}
+
+impl Keys {
+    fn names(&self) -> Vec<String> {
+        self.held.names()
+    }
+}
+
+impl Keychain for Keys {
+    fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+        self.held.get(name)
+    }
+
+    fn set(&self, name: &str, secret: &[u8]) -> Result<(), KeychainError> {
+        self.held.set(name, secret)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), KeychainError> {
+        if self.refuse_deletes.load(Ordering::SeqCst) {
+            return Err(KeychainError::Failed);
+        }
+        self.held.delete(name)
+    }
+}
+
+/// Where a move is made to stop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stop {
+    /// Once the credentials are stored, before they are marked as sent with a create.
+    Sending,
+    /// Once the server registered the credentials stored for it.
+    Registered,
+    /// Inside the kernel's move, which is undone.
+    InsideMove,
+    /// Once the move committed, before the switch.
+    Moved,
+}
+
+/// An [`IdentityFile`] that can be made to fail where a move is to stop.
+struct Stopping {
+    file: IdentityFile,
+    stop: Mutex<Option<Stop>>,
+}
+
+impl Stopping {
+    fn new(dir: &Path, keys: &Arc<Keys>) -> Stopping {
+        Stopping {
+            file: IdentityFile::new(dir).with_keychain(keys.clone()),
+            stop: Mutex::new(None),
+        }
+    }
+
+    fn stops(&self, at: Stop) -> bool {
+        *self.stop.lock().unwrap() == Some(at)
+    }
+}
+
+impl CredentialStore for Stopping {
+    async fn load(&self) -> Result<Option<Identity>, BoxError> {
+        self.file.load().await
+    }
+
+    async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
+        self.file.store(identity).await
+    }
+
+    async fn remove(&self) -> Result<(), BoxError> {
+        self.file.remove().await
+    }
+
+    async fn load_next(&self) -> Result<Option<Identity>, BoxError> {
+        self.file.load_next().await
+    }
+
+    async fn store_next(&self, identity: &Identity) -> Result<(), BoxError> {
+        if identity.create_sent
+            && identity.registration == Registration::Pending
+            && self.stops(Stop::Sending)
+        {
+            return Err("stopped before the create".into());
+        }
+        self.file.store_next(identity).await?;
+        if identity.registration != Registration::Pending && self.stops(Stop::Registered) {
+            return Err("stopped once registered".into());
+        }
+        Ok(())
+    }
+
+    async fn remove_next(&self) -> Result<(), BoxError> {
+        self.file.remove_next().await
+    }
+
+    async fn switch_to_next(&self) -> Result<(), BoxError> {
+        if self.stops(Stop::Moved) {
+            return Err("stopped before the switch".into());
+        }
+        self.file.switch_to_next().await
+    }
+
+    async fn secrets_in_file(&self) -> bool {
+        CredentialStore::secrets_in_file(&self.file).await
+    }
+}
+
+/// A credential store in memory that takes the default switch, whose removal of the identity a
+/// move goes to can be made to fail once that identity is the device's own too, as when the
+/// switch stops between its two steps.
+#[derive(Default)]
+struct Memory {
+    own: Mutex<Option<Identity>>,
+    next: Mutex<Option<Identity>>,
+    fail_next_removal: AtomicBool,
+}
+
+impl CredentialStore for Memory {
+    async fn load(&self) -> Result<Option<Identity>, BoxError> {
+        Ok(self.own.lock().unwrap().clone())
+    }
+
+    async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
+        *self.own.lock().unwrap() = Some(identity.clone());
+        Ok(())
+    }
+
+    async fn remove(&self) -> Result<(), BoxError> {
+        *self.own.lock().unwrap() = None;
+        Ok(())
+    }
+
+    async fn load_next(&self) -> Result<Option<Identity>, BoxError> {
+        Ok(self.next.lock().unwrap().clone())
+    }
+
+    async fn store_next(&self, identity: &Identity) -> Result<(), BoxError> {
+        *self.next.lock().unwrap() = Some(identity.clone());
+        Ok(())
+    }
+
+    async fn remove_next(&self) -> Result<(), BoxError> {
+        let mut next = self.next.lock().unwrap();
+        let switched = next.as_ref().is_some_and(|next| {
+            self.own
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|own| own.credentials.library_id())
+                == Some(next.credentials.library_id())
+        });
+        if switched && self.fail_next_removal.swap(false, Ordering::SeqCst) {
+            return Err("the removal failed".into());
+        }
+        *next = None;
+        Ok(())
+    }
+}
+
+/// One device's library, with its secrets in a keychain in memory.
+struct Shelf<S: CredentialStore = Stopping> {
+    dir: PathBuf,
+    library: Library,
+    store: S,
+    keys: Arc<Keys>,
+}
+
+async fn open(dir: &Path) -> Library {
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir.to_path_buf());
+    Library::open(config, (), &()).await.unwrap().library
+}
+
+async fn shelf_with<S: CredentialStore>(
+    name: &str,
+    titles: &[&str],
+    store: impl FnOnce(&Path, &Arc<Keys>) -> S,
+) -> Shelf<S> {
+    let dir = scratch(name);
+    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+    for sql in SCHEMA {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    for title in titles {
+        sqlx::query("INSERT INTO books (title) VALUES (?)")
+            .bind(title)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    conn.close().await.unwrap();
+    let keys = Arc::new(Keys::default());
+    Shelf {
+        library: open(&dir).await,
+        store: store(&dir, &keys),
+        dir,
+        keys,
+    }
+}
+
+async fn shelf(name: &str, titles: &[&str]) -> Shelf {
+    shelf_with(name, titles, Stopping::new).await
+}
+
+impl<S: CredentialStore> Shelf<S> {
+    async fn conn(&self) -> SqliteConnection {
+        options(&self.dir.join("library.db"))
+            .connect()
+            .await
+            .unwrap()
+    }
+
+    async fn exec(&self, sql: &str) {
+        let mut conn = self.conn().await;
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+
+    async fn rows(&self, sql: &str) -> Vec<String> {
+        let mut conn = self.conn().await;
+        sqlx::query_scalar(sql).fetch_all(&mut conn).await.unwrap()
+    }
+
+    async fn titles(&self) -> Vec<String> {
+        self.rows("SELECT title FROM books ORDER BY title").await
+    }
+
+    async fn notes(&self) -> Vec<String> {
+        self.rows("SELECT body FROM notes ORDER BY body").await
+    }
+
+    async fn add(&self, title: &str) {
+        let mut conn = self.conn().await;
+        sqlx::query("INSERT INTO books (title) VALUES (?)")
+            .bind(title)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    async fn identity(&self) -> Identity {
+        self.store.load().await.unwrap().expect("an identity")
+    }
+
+    /// The library the device syncs with.
+    async fn on(&self) -> LibraryId {
+        self.identity().await.credentials.library_id()
+    }
+
+    /// The library a move that stopped part-way stored for the device to go to.
+    async fn next(&self) -> Identity {
+        self.store
+            .load_next()
+            .await
+            .unwrap()
+            .expect("an identity stored for a move")
+    }
+
+    async fn create(&self, server: &Server) -> Identity {
+        self.library
+            .create(server, SERVER, &self.store, None, || server.time())
+            .await
+            .unwrap()
+    }
+
+    async fn join(&self, server: &Server, code: &str) {
+        self.library
+            .join(server, SERVER, &self.store, code, || server.time())
+            .await
+            .unwrap();
+    }
+
+    async fn sync(&self, server: &Server) -> Result<(), SyncError> {
+        let credentials = self.identity().await.credentials;
+        self.library
+            .sync(server, &credentials, || server.time(), &mut ())
+            .await
+            .map(drop)
+    }
+
+    /// Syncs, which the server refuses as it does a library it deleted.
+    async fn sync_deleted(&self, server: &Server) {
+        let got = self.sync(server).await;
+        assert!(
+            matches!(&got, Err(SyncError::Client(e)) if e.standing().is_some()),
+            "{got:?}"
+        );
+    }
+
+    /// Syncs, which the kernel refuses for a database that moved away; the library it moved to.
+    async fn moved_away(&self, server: &Server) -> LibraryId {
+        match self.sync(server).await {
+            Err(SyncError::Client(ClientError::MovedAway { to })) => to,
+            got => panic!("{got:?}"),
+        }
+    }
+
+    async fn remake_as(
+        &self,
+        server: &Server,
+        asked: Remake<'_>,
+    ) -> Result<Identity, MembershipError> {
+        self.library
+            .remake(server, server, SERVER, &self.store, asked, || server.time())
+            .await
+    }
+
+    async fn remade(&self, server: &Server) -> Result<Identity, MembershipError> {
+        let seen = self.on().await;
+        self.remake_as(server, asked(seen)).await
+    }
+
+    /// Makes the library anew; the new library's recovery code.
+    async fn remake(&self, server: &Server) -> String {
+        self.remade(server)
+            .await
+            .unwrap()
+            .credentials
+            .recovery_code()
+    }
+
+    async fn follow_from(
+        &self,
+        server: &Server,
+        seen: LibraryId,
+        code: &str,
+    ) -> Result<Identity, MembershipError> {
+        self.library
+            .follow(server, SERVER, &self.store, seen, code, || server.time())
+            .await
+    }
+
+    async fn followed(&self, server: &Server, code: &str) -> Result<Identity, MembershipError> {
+        let seen = self.on().await;
+        self.follow_from(server, seen, code).await
+    }
+
+    async fn follow(&self, server: &Server, code: &str) {
+        self.followed(server, code).await.unwrap();
+    }
+
+    async fn finish(&self, to: LibraryId) -> Result<Identity, MembershipError> {
+        self.library.finish_move(&self.store, to).await
+    }
+
+    fn next_file(&self) -> PathBuf {
+        self.dir.join(NEXT_IDENTITY_FILE)
+    }
+}
+
+impl Shelf {
+    /// The same device after a restart.
+    async fn reopen(self) -> Shelf {
+        drop(self.library);
+        Shelf {
+            library: open(&self.dir).await,
+            store: Stopping::new(&self.dir, &self.keys),
+            dir: self.dir,
+            keys: self.keys,
+        }
+    }
+
+    /// Makes the library anew, stopping at `stop`.
+    async fn stopped_at(&self, server: &Server, stop: Stop) {
+        if stop == Stop::InsideMove {
+            self.exec(
+                "CREATE TRIGGER stop_the_move BEFORE INSERT ON fongo_client_moved \
+                 BEGIN SELECT RAISE(ABORT, 'stopped inside the move'); END",
+            )
+            .await;
+        }
+        *self.store.stop.lock().unwrap() = Some(stop);
+        let stopped = self.remade(server).await;
+        *self.store.stop.lock().unwrap() = None;
+        if stop == Stop::InsideMove {
+            self.exec("DROP TRIGGER stop_the_move").await;
+        }
+        let expected = match stop {
+            Stop::InsideMove => matches!(stopped, Err(MembershipError::Move(_))),
+            Stop::Sending | Stop::Registered | Stop::Moved => {
+                matches!(stopped, Err(MembershipError::Store(_)))
+            }
+        };
+        assert!(expected, "{stop:?}: {stopped:?}");
+    }
+}
+
+fn asked(seen: LibraryId) -> Remake<'static> {
+    Remake {
+        seen,
+        entitlement: None,
+        force: false,
+    }
+}
+
+async fn converge<S: CredentialStore>(devices: &[&Shelf<S>], server: &Server) {
+    for _ in 0..3 {
+        for d in devices {
+            d.sync(server).await.unwrap();
+        }
+    }
+}
+
+/// The server deletes the library `d` syncs with.
+async fn delete<S: CredentialStore>(server: &Server, d: &Shelf<S>) {
+    server.refuse(d.on().await, ErrorCode::LibraryDeleted);
+}
+
+/// Two devices syncing a book and a note on it.
+async fn pair(server: &Server, name: &str) -> (Shelf, Shelf) {
+    let a = shelf(&format!("{name}-a"), &["Middlemarch"]).await;
+    a.exec("INSERT INTO notes (body, book_id) VALUES ('Dorothea reads Casaubon', 1)")
+        .await;
+    let b = shelf(&format!("{name}-b"), &[]).await;
+    let code = a.create(server).await.credentials.recovery_code();
+    b.join(server, &code).await;
+    converge(&[&a, &b], server).await;
+    (a, b)
+}
+
+/// The kernel moves `d`'s database to `to`, as a move whose credentials never reached the store
+/// would have.
+async fn moved_elsewhere(d: &Shelf, to: LibraryId) {
+    let from = d.on().await;
+    let mut conn = d.conn().await;
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    fongo_sync_client::move_to_library(&mut tx, d.library.replica(), from, to)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Devices that move to a library made anew keep one copy of each row, what the deleted library
+/// took and what it never did, and keep no identity for a move once it is done.
+#[tokio::test]
+async fn devices_that_move_to_a_library_made_anew_keep_one_copy_of_each_row() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "one-copy").await;
+    let from = a.on().await;
+    delete(&server, &a).await;
+    a.add("Felix Holt").await;
+    a.sync_deleted(&server).await;
+    b.add("Romola").await;
+    b.sync_deleted(&server).await;
+
+    let code = a.remake(&server).await;
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+
+    for d in [&a, &b] {
+        assert_ne!(d.on().await, from);
+        assert_eq!(d.on().await, a.on().await);
+        assert_eq!(d.titles().await, ["Felix Holt", "Middlemarch", "Romola"]);
+        assert_eq!(d.notes().await, ["Dorothea reads Casaubon"]);
+        assert!(!d.next_file().exists());
+        assert!(!d.store.file.keychain_items_left().unwrap());
+    }
+    assert_eq!(a.keys.names().len(), 1);
+}
+
+#[tokio::test]
+async fn three_devices_that_move_with_delivery_repeated_and_late_keep_one_copy_of_each_row() {
+    let server = Server::default();
+    let a = shelf("three-a", &["Middlemarch"]).await;
+    let (b, c) = (shelf("three-b", &[]).await, shelf("three-c", &[]).await);
+    let code = a.create(&server).await.credentials.recovery_code();
+    b.join(&server, &code).await;
+    c.join(&server, &code).await;
+    converge(&[&a, &b, &c], &server).await;
+    // a's book reaches the old library, which c never reads; b's and c's own never leave.
+    a.add("Adam Bede").await;
+    a.sync(&server).await.unwrap();
+    b.add("Romola").await;
+    c.exec("INSERT INTO notes (body, book_id) VALUES ('Gwendolen at the roulette table', 1)")
+        .await;
+    delete(&server, &a).await;
+
+    let code = a.remake(&server).await;
+    a.sync(&server).await.unwrap();
+    server.repeat_last(3);
+    // b's reads stop at a's first envelope, so its own lands after ones it has not read.
+    server.lag_reads(Some(1));
+    b.follow(&server, &code).await;
+    b.sync(&server).await.unwrap();
+    server.lag_reads(None);
+    server.repeat_last(2);
+    c.follow(&server, &code).await;
+    converge(&[&a, &b, &c], &server).await;
+
+    for d in [&a, &b, &c] {
+        assert_eq!(d.on().await, a.on().await);
+        assert_eq!(d.titles().await, ["Adam Bede", "Middlemarch", "Romola"]);
+        assert_eq!(d.notes().await, ["Gwendolen at the roulette table"]);
+    }
+}
+
+/// A move that stops before it commits leaves the device syncing with the library it moves from,
+/// so nothing reaches the new one; making it again finishes it with the same library, and the
+/// rows the old library took reach the device that follows.
+#[tokio::test]
+async fn a_move_stopped_before_it_commits_syncs_nothing_with_the_new_library() {
+    for stop in [Stop::Registered, Stop::InsideMove] {
+        let server = Server::default();
+        let (a, b) = pair(&server, "before-commit").await;
+        let from = a.on().await;
+        // The old library took this book from a, and b never read it.
+        a.add("Felix Holt").await;
+        a.sync(&server).await.unwrap();
+        delete(&server, &a).await;
+
+        a.stopped_at(&server, stop).await;
+        let to = a.next().await.credentials.library_id();
+        let a = a.reopen().await;
+        assert_eq!(a.on().await, from, "{stop:?}");
+        a.sync_deleted(&server).await;
+        assert!(
+            server.log(to).is_empty(),
+            "{stop:?}: the new library was synced"
+        );
+
+        let code = a.remake(&server).await;
+        assert_eq!(a.on().await, to, "{stop:?}");
+        b.follow(&server, &code).await;
+        converge(&[&a, &b], &server).await;
+        for d in [&a, &b] {
+            assert_eq!(d.titles().await, ["Felix Holt", "Middlemarch"], "{stop:?}");
+            assert_eq!(d.notes().await, ["Dorothea reads Casaubon"], "{stop:?}");
+        }
+    }
+}
+
+/// A move that committed and stopped before the switch leaves the old library refused by the
+/// kernel, naming the new one; finishing the move, after a restart, makes the credentials stored
+/// for it the device's own.
+#[tokio::test]
+async fn a_move_that_stopped_after_it_committed_is_finished() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "after-commit").await;
+    let from = a.on().await;
+    a.add("Felix Holt").await;
+    a.sync(&server).await.unwrap();
+    delete(&server, &a).await;
+
+    a.stopped_at(&server, Stop::Moved).await;
+    let to = a.next().await.credentials.library_id();
+    let a = a.reopen().await;
+    assert_eq!(a.on().await, from);
+    assert_eq!(a.moved_away(&server).await, to);
+    let finished = a.finish(to).await.unwrap();
+    assert_eq!(finished.credentials.library_id(), to);
+    assert_eq!(a.on().await, to);
+    assert!(!a.next_file().exists());
+    assert_eq!(a.finish(to).await.unwrap().credentials.library_id(), to);
+
+    a.sync(&server).await.unwrap();
+    let code = a.identity().await.credentials.recovery_code();
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(d.titles().await, ["Felix Holt", "Middlemarch"]);
+    }
+}
+
+#[tokio::test]
+async fn following_the_library_a_device_syncs_with_moves_nothing() {
+    let server = Server::default();
+    let a = shelf("already-on", &["Middlemarch"]).await;
+    let code = a.create(&server).await.credentials.recovery_code();
+    let got = a.followed(&server, &code).await;
+    assert!(matches!(got, Err(MembershipError::AlreadyOn)), "{got:?}");
+    assert!(!a.next_file().exists());
+
+    let off = shelf("off", &["Middlemarch"]).await;
+    let got = off.remake_as(&server, asked(LibraryId([1; 16]))).await;
+    assert!(matches!(got, Err(MembershipError::Off)), "{got:?}");
+    let got = off.follow_from(&server, LibraryId([1; 16]), &code).await;
+    assert!(matches!(got, Err(MembershipError::Off)), "{got:?}");
+}
+
+/// Credentials stored for a library other than the one the database moved to, unreadable ones,
+/// ones never registered and none at all are never taken up: nothing changes. Registered ones of
+/// the library the database moved to are.
+#[tokio::test]
+async fn a_move_is_finished_only_with_the_credentials_of_the_library_moved_to() {
+    let server = Server::default();
+    let (a, _b) = pair(&server, "finished-only").await;
+    let from = a.on().await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Registered).await;
+    let stored = a.next().await.credentials.library_id();
+    let a = a.reopen().await;
+    let elsewhere = Credentials::for_new_library().unwrap();
+    moved_elsewhere(&a, elsewhere.library_id()).await;
+    assert_eq!(a.moved_away(&server).await, elsewhere.library_id());
+
+    let unfinished = |got: Result<Identity, MembershipError>| {
+        assert!(
+            matches!(got, Err(MembershipError::MoveUnfinished)),
+            "{got:?}"
+        );
+    };
+    unfinished(a.finish(elsewhere.library_id()).await);
+    unfinished(a.finish(stored).await);
+    assert_eq!(a.on().await, from);
+    assert_eq!(a.next().await.credentials.library_id(), stored);
+    std::fs::write(a.next_file(), b"not an identity").unwrap();
+    unfinished(a.finish(elsewhere.library_id()).await);
+    std::fs::remove_file(a.next_file()).unwrap();
+    unfinished(a.finish(elsewhere.library_id()).await);
+    let mut pending = Identity::new(elsewhere, SERVER, Purpose::Join);
+    a.store.store_next(&pending).await.unwrap();
+    unfinished(a.finish(pending.credentials.library_id()).await);
+    assert_eq!(a.on().await, from);
+
+    pending.registration = Registration::Member;
+    a.store.store_next(&pending).await.unwrap();
+    let finished = a.finish(pending.credentials.library_id()).await.unwrap();
+    assert_eq!(a.on().await, finished.credentials.library_id());
+    assert!(!a.next_file().exists());
+}
+
+/// A move that committed and lost the credentials it stored is finished by following the new
+/// library with its recovery code.
+#[tokio::test]
+async fn a_move_that_lost_its_credentials_is_finished_by_following_the_new_library() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lost-follow").await;
+    a.add("Felix Holt").await;
+    a.sync(&server).await.unwrap();
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let next = a.next().await;
+    let (to, code) = (
+        next.credentials.library_id(),
+        next.credentials.recovery_code(),
+    );
+    std::fs::remove_file(a.next_file()).unwrap();
+    let a = a.reopen().await;
+    assert_eq!(a.moved_away(&server).await, to);
+    let got = a.finish(to).await;
+    assert!(
+        matches!(got, Err(MembershipError::MoveUnfinished)),
+        "{got:?}"
+    );
+
+    a.follow(&server, &code).await;
+    assert_eq!(a.on().await, to);
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(d.titles().await, ["Felix Holt", "Middlemarch"]);
+    }
+}
+
+/// Leaving drops the identity a stopped move stored, and so does a create or a join.
+#[tokio::test]
+async fn leaving_or_registering_drops_the_identity_a_stopped_move_stored() {
+    let server = Server::default();
+    let (a, _b) = pair(&server, "leave-drops").await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Registered).await;
+    assert!(a.next_file().exists());
+    a.library.leave(&a.store).await.unwrap();
+    assert!(!a.next_file().exists());
+    assert_eq!(a.keys.names(), Vec::<String>::new());
+
+    let left = Identity::new(
+        Credentials::for_new_library().unwrap(),
+        SERVER,
+        Purpose::Create,
+    );
+    a.store.store_next(&left).await.unwrap();
+    a.create(&server).await;
+    assert!(!a.next_file().exists());
+    assert_eq!(a.keys.names().len(), 1);
+}
+
+/// The keychain item of the library moved from that cannot be deleted stays, and the move
+/// succeeds all the same; it is told of as left over, and deleted once the keychain takes it.
+/// So is one a leave could not delete, which a later create deletes.
+#[tokio::test]
+async fn a_keychain_that_keeps_the_old_item_fails_no_move() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "keeps-old").await;
+    let old = a.keys.names();
+    assert_eq!(old.len(), 1);
+    delete(&server, &a).await;
+
+    a.stopped_at(&server, Stop::Moved).await;
+    a.keys.refuse_deletes.store(true, Ordering::SeqCst);
+    let to = a.moved_away(&server).await;
+    a.finish(to).await.unwrap();
+    a.sync(&server).await.unwrap();
+    let names = a.keys.names();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&old[0]));
+    assert!(
+        names.iter().any(|n| n.starts_with(&to.to_hex())),
+        "{names:?}"
+    );
+    assert!(a.store.file.keychain_items_left().unwrap());
+    assert!(!a.store.file.remove_keychain_items_left().await.unwrap());
+    a.keys.refuse_deletes.store(false, Ordering::SeqCst);
+    assert!(a.store.file.remove_keychain_items_left().await.unwrap());
+    assert!(!a.store.file.keychain_items_left().unwrap());
+    assert_eq!(a.keys.names().len(), 1);
+    let code = a.identity().await.credentials.recovery_code();
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(b.titles().await, ["Middlemarch"]);
+
+    a.keys.refuse_deletes.store(true, Ordering::SeqCst);
+    a.library.leave(&a.store).await.unwrap();
+    assert!(a.store.file.keychain_items_left().unwrap());
+    assert_eq!(a.keys.names().len(), 1);
+    a.keys.refuse_deletes.store(false, Ordering::SeqCst);
+    let created = a.create(&server).await;
+    assert!(!a.store.file.keychain_items_left().unwrap());
+    let names = a.keys.names();
+    assert_eq!(names.len(), 1);
+    assert!(
+        names[0].starts_with(&created.credentials.library_id().to_hex()),
+        "{names:?}"
+    );
+}
+
+/// Two moves asked of one library at once make one library, whether two programs share the
+/// directory or one is asked twice: the second finds the library changed, or the sync lock taken,
+/// and does nothing. A follow from a library the device no longer syncs with does nothing either.
+#[tokio::test]
+async fn moves_asked_at_once_make_one_library() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "at-once").await;
+    delete(&server, &a).await;
+    let one_done = |first: &Result<Identity, MembershipError>,
+                    second: &Result<Identity, MembershipError>| {
+        let refused = |r: &Result<Identity, MembershipError>| {
+            matches!(
+                r,
+                Err(MembershipError::LibraryChanged | MembershipError::Busy)
+            )
+        };
+        (first.is_ok() && refused(second)) || (refused(first) && second.is_ok())
+    };
+
+    let other = Shelf {
+        library: open(&a.dir).await,
+        store: Stopping::new(&a.dir, &a.keys),
+        dir: a.dir.clone(),
+        keys: a.keys.clone(),
+    };
+    let was = a.on().await;
+    let (first, second) = tokio::join!(
+        a.remake_as(&server, asked(was)),
+        other.remake_as(&server, asked(was))
+    );
+    assert!(one_done(&first, &second), "{first:?} {second:?}");
+    assert_eq!(server.libraries().len(), 2);
+    assert_ne!(a.on().await, was);
+    drop(other);
+
+    let was = a.on().await;
+    server.refuse(was, ErrorCode::LibraryDeleted);
+    let (first, second) = tokio::join!(
+        a.remake_as(&server, asked(was)),
+        a.remake_as(&server, asked(was))
+    );
+    assert!(one_done(&first, &second), "{first:?} {second:?}");
+    assert_eq!(server.libraries().len(), 3);
+    let code = a.identity().await.credentials.recovery_code();
+    let got = b.follow_from(&server, was, &code).await;
+    assert!(
+        matches!(got, Err(MembershipError::LibraryChanged)),
+        "{got:?}"
+    );
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(b.titles().await, ["Middlemarch"]);
+}
+
+/// Credentials stored for a library the server refuses for good go, and the next remake makes a
+/// library afresh rather than ask for that one again.
+#[tokio::test]
+async fn a_stored_library_the_server_refuses_for_good_is_made_afresh() {
+    for code in [
+        ErrorCode::LibraryDeleted,
+        ErrorCode::LibraryNotFound,
+        ErrorCode::DeviceRemoved,
+    ] {
+        let server = Server::default();
+        let (a, b) = pair(&server, "refused-for-good").await;
+        delete(&server, &a).await;
+        a.stopped_at(&server, Stop::Registered).await;
+        let stored = a.next().await.credentials.library_id();
+        server.refuse(stored, code);
+        let got = a.remade(&server).await;
+        assert!(
+            matches!(
+                got,
+                Err(MembershipError::Refused(_) | MembershipError::RemovedBeforeRegistering)
+            ),
+            "{code:?}: {got:?}"
+        );
+        assert!(!a.next_file().exists(), "{code:?}");
+
+        let recovery = a.remake(&server).await;
+        assert_ne!(a.on().await, stored, "{code:?}");
+        assert_eq!(server.libraries().len(), 3, "{code:?}");
+        b.follow(&server, &recovery).await;
+        converge(&[&a, &b], &server).await;
+        assert_eq!(b.titles().await, ["Middlemarch"], "{code:?}");
+    }
+}
+
+/// Stored credentials of a library whose devices do not list this one, as where other keys hold
+/// its id, go, and the next remake makes a library afresh; a device list that is not in the
+/// documented form keeps them.
+#[tokio::test]
+async fn stored_credentials_of_a_library_other_keys_hold_are_made_afresh() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "other-keys").await;
+    delete(&server, &a).await;
+    let held = b.remake(&server).await;
+    let others = Credentials::for_recovery_code(&held).unwrap();
+    let theirs = others.library_id();
+    a.store
+        .store_next(&Identity::new(others, SERVER, Purpose::Create))
+        .await
+        .unwrap();
+    // The create's own read of the list, then the move's.
+    server.answer_devices(&[Answer::AsIs, Answer::Garbled]);
+    let got = a.remade(&server).await;
+    assert!(matches!(got, Err(MembershipError::Client(_))), "{got:?}");
+    assert!(a.next_file().exists());
+    let got = a.remade(&server).await;
+    assert!(matches!(got, Err(MembershipError::Refused(_))), "{got:?}");
+    assert!(!a.next_file().exists());
+
+    a.remake(&server).await;
+    assert_ne!(a.on().await, theirs);
+    assert_eq!(server.libraries().len(), 3);
+}
+
+/// Credentials stored for a library the server says exists, as where the answer to their create
+/// was lost, go once the library's device list, in the documented form, lacks this device, and
+/// the next remake makes a library afresh; a list in any other form keeps them, and the next
+/// remake takes them up.
+#[tokio::test]
+async fn a_device_list_that_lacks_the_device_drops_the_credentials_it_was_read_with() {
+    for answer in [Answer::Unlisted, Answer::Garbled] {
+        let server = Server::default();
+        let (a, _b) = pair(&server, "unlisted").await;
+        delete(&server, &a).await;
+        server.reset_after(Endpoint::Create, 1);
+        assert!(a.remade(&server).await.is_err());
+        let made = a.next().await.credentials.library_id();
+        // The create's own read of the list, then the move's.
+        server.answer_devices(&[Answer::Unlisted, answer]);
+        let got = a.remade(&server).await;
+        let dropped = answer == Answer::Unlisted;
+        if dropped {
+            assert!(matches!(got, Err(MembershipError::Refused(_))), "{got:?}");
+        } else {
+            assert!(matches!(got, Err(MembershipError::Client(_))), "{got:?}");
+        }
+        assert_eq!(a.next_file().exists(), !dropped, "{answer:?}");
+
+        a.remake(&server).await;
+        assert_eq!(a.on().await == made, !dropped, "{answer:?}");
+        assert_eq!(server.libraries().len(), if dropped { 3 } else { 2 });
+    }
+}
+
+/// Credentials stored for a library the server finds lapsed are kept: it may be the one a create
+/// whose answer was lost made, and the lapse ends with a renewal. The next remake makes it.
+#[tokio::test]
+async fn a_stored_library_found_lapsed_keeps_its_credentials() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lapsed").await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Registered).await;
+    let stored = a.next().await.credentials.library_id();
+    server.refuse(stored, ErrorCode::LibraryLapsed);
+    let got = a.remade(&server).await;
+    assert!(matches!(got, Err(MembershipError::Client(_))), "{got:?}");
+    assert_eq!(a.next().await.credentials.library_id(), stored);
+
+    server.serve(stored);
+    let code = a.remake(&server).await;
+    assert_eq!(a.on().await, stored);
+    assert_eq!(server.libraries().len(), 2);
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(b.titles().await, ["Middlemarch"]);
+}
+
+/// Credentials a stopped move stored that no create went out with go, with their keychain item,
+/// when a later move does not take them up; another move is refused while a create went out with
+/// them, since the library it made may exist; leaving drops them all.
+#[tokio::test]
+async fn credentials_no_move_takes_up_leave_no_keychain_item() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "no-item").await;
+    delete(&server, &a).await;
+    let code = b.remake(&server).await;
+    *a.store.stop.lock().unwrap() = Some(Stop::Registered);
+    let got = a.followed(&server, &code).await;
+    *a.store.stop.lock().unwrap() = None;
+    assert!(matches!(got, Err(MembershipError::Store(_))), "{got:?}");
+    assert_eq!(a.keys.names().len(), 2);
+    a.remake(&server).await;
+    let names = a.keys.names();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].starts_with(&a.on().await.to_hex()), "{names:?}");
+
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Registered).await;
+    assert_eq!(a.keys.names().len(), 2);
+    let got = a.followed(&server, &code).await;
+    assert!(
+        matches!(got, Err(MembershipError::RemakeUnfinished)),
+        "{got:?}"
+    );
+    assert_eq!(a.keys.names().len(), 2);
+    a.library.leave(&a.store).await.unwrap();
+    assert_eq!(a.keys.names(), Vec::<String>::new());
+}
+
+/// A library this device made anew whose answer was lost stays reachable: another move is
+/// refused until making it anew again finds it, and the device then moves on to the library the
+/// others moved to, keeping one copy of each row.
+#[tokio::test]
+async fn a_remake_whose_answer_was_lost_is_found_by_the_next_remake() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "answer-lost").await;
+    delete(&server, &a).await;
+    let code = b.remake(&server).await;
+    server.reset_after(Endpoint::Create, 1);
+    let got = a.remade(&server).await;
+    assert!(matches!(got, Err(MembershipError::Client(_))), "{got:?}");
+    assert_eq!(server.libraries().len(), 3);
+    let made = a.next().await.credentials.library_id();
+    assert!(a.next().await.create_sent);
+    let got = a.followed(&server, &code).await;
+    assert!(
+        matches!(got, Err(MembershipError::RemakeUnfinished)),
+        "{got:?}"
+    );
+
+    a.remake(&server).await;
+    assert_eq!(a.on().await, made);
+    assert_eq!(server.libraries().len(), 3);
+    a.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(d.titles().await, ["Middlemarch"]);
+        assert_eq!(d.notes().await, ["Dorothea reads Casaubon"]);
+    }
+}
+
+/// Credentials a remake stored and never sent a create with go when the device follows the
+/// library another made: the follow goes ahead, and no library is made for them. Registered
+/// ones stay, however they were marked.
+#[tokio::test]
+async fn credentials_no_create_went_out_with_give_way_to_a_follow() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "never-sent").await;
+    delete(&server, &a).await;
+    let code = b.remake(&server).await;
+    let mut registered = Identity::new(
+        Credentials::for_new_library().unwrap(),
+        SERVER,
+        Purpose::Create,
+    );
+    registered.registration = Registration::Member;
+    a.store.store_next(&registered).await.unwrap();
+    let got = a.followed(&server, &code).await;
+    assert!(
+        matches!(got, Err(MembershipError::RemakeUnfinished)),
+        "{got:?}"
+    );
+    a.store.remove_next().await.unwrap();
+
+    let creates = server.count(Endpoint::Create);
+    a.stopped_at(&server, Stop::Sending).await;
+    let stored = a.next().await;
+    assert!(!stored.create_sent);
+    assert_eq!(stored.registration, Registration::Pending);
+    assert_eq!(server.count(Endpoint::Create), creates);
+    a.follow(&server, &code).await;
+    assert_eq!(a.on().await, b.on().await);
+    assert!(a.store.load_next().await.unwrap().is_none());
+    assert_eq!(server.count(Endpoint::Create), creates);
+    assert_eq!(server.libraries().len(), 2);
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(d.titles().await, ["Middlemarch"]);
+    }
+}
+
+/// A remake whose create the transport never sent, as when the server's port refused the
+/// connection, leaves its credentials unmarked, and they give way to a follow. Once a create
+/// with them may have gone out, they stay marked, a repeat that is never sent included.
+#[tokio::test]
+async fn credentials_whose_create_was_never_sent_give_way_to_a_follow() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "unsent").await;
+    delete(&server, &a).await;
+    let code = b.remake(&server).await;
+    let libraries = server.libraries().len();
+    server.unreachable_at(Endpoint::Create, 1);
+    let got = a.remade(&server).await;
+    assert!(
+        matches!(&got, Err(MembershipError::Client(ClientError::Transport(e))) if e.is_unsent()),
+        "{got:?}"
+    );
+    let stored = a.next().await;
+    assert!(!stored.create_sent);
+    assert_eq!(stored.registration, Registration::Pending);
+    a.follow(&server, &code).await;
+    assert_eq!(a.on().await, b.on().await);
+    assert!(a.store.load_next().await.unwrap().is_none());
+    assert_eq!(server.libraries().len(), libraries);
+
+    delete(&server, &a).await;
+    let code = b.remake(&server).await;
+    let libraries = server.libraries().len();
+    server.drop_at(Endpoint::Create, 1);
+    let got = a.remade(&server).await;
+    assert!(
+        matches!(&got, Err(MembershipError::Client(ClientError::Transport(e))) if !e.is_unsent()),
+        "{got:?}"
+    );
+    assert!(a.next().await.create_sent);
+    server.unreachable_at(Endpoint::Create, 1);
+    let got = a.remade(&server).await;
+    assert!(
+        matches!(&got, Err(MembershipError::Client(ClientError::Transport(e))) if e.is_unsent()),
+        "{got:?}"
+    );
+    assert!(a.next().await.create_sent);
+    let got = a.followed(&server, &code).await;
+    assert!(
+        matches!(got, Err(MembershipError::RemakeUnfinished)),
+        "{got:?}"
+    );
+    assert_eq!(server.libraries().len(), libraries);
+
+    a.remake(&server).await;
+    a.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(d.on().await, b.on().await);
+        assert_eq!(d.titles().await, ["Middlemarch"]);
+        assert_eq!(d.notes().await, ["Dorothea reads Casaubon"]);
+    }
+}
+
+/// A move finished while the keychain cannot be asked changes nothing, and is finished once it
+/// answers.
+#[tokio::test]
+async fn a_move_finished_while_the_keychain_cannot_be_asked_is_finished_later() {
+    let server = Server::default();
+    let (a, _b) = pair(&server, "keychain-unavailable").await;
+    let from = a.on().await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let to = a.next().await.credentials.library_id();
+    a.keys.held.fail(Some(KeychainError::Unavailable));
+    for _ in 0..2 {
+        let got = a.finish(to).await;
+        assert!(matches!(got, Err(MembershipError::Store(_))), "{got:?}");
+    }
+    a.keys.held.fail(None);
+    assert_eq!(a.on().await, from);
+    a.finish(to).await.unwrap();
+    assert_eq!(a.on().await, to);
+    a.sync(&server).await.unwrap();
+}
+
+/// A move that committed and lost the credentials it stored is finished by making the library
+/// anew again: the database moves on from the library it moved to, and every row reaches the
+/// newest, what the deleted library took and what it never did.
+#[tokio::test]
+async fn a_move_that_lost_its_credentials_is_finished_by_remaking_again() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lost-remake").await;
+    a.add("Felix Holt").await;
+    a.sync(&server).await.unwrap();
+    delete(&server, &a).await;
+    a.add("Romola").await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let lost = a.next().await.credentials.library_id();
+    std::fs::remove_file(a.next_file()).unwrap();
+    let a = a.reopen().await;
+    assert_eq!(a.moved_away(&server).await, lost);
+
+    let code = a.remake(&server).await;
+    assert_ne!(a.on().await, lost);
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(d.titles().await, ["Felix Holt", "Middlemarch", "Romola"]);
+        assert_eq!(d.notes().await, ["Dorothea reads Casaubon"]);
+    }
+}
+
+/// A server that creates a library only with an entitlement takes a remake with a token, and
+/// refuses one without before any library is made; the device that follows needs none.
+#[tokio::test]
+async fn a_remake_where_the_server_requires_an_entitlement_takes_a_token() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "entitlement").await;
+    server.require_entitlement("for any library");
+    delete(&server, &a).await;
+    let seen = a.on().await;
+    let with = |entitlement| {
+        a.remake_as(
+            &server,
+            Remake {
+                seen,
+                entitlement,
+                force: false,
+            },
+        )
+    };
+    let got = with(None).await;
+    assert!(
+        matches!(got, Err(MembershipError::EntitlementNeeded)),
+        "{got:?}"
+    );
+    let got = with(Some("not one")).await;
+    assert!(
+        matches!(got, Err(MembershipError::EntitlementRefused(_))),
+        "{got:?}"
+    );
+    assert_eq!(server.libraries().len(), 1);
+    let code = with(Some("for any library"))
+        .await
+        .unwrap()
+        .credentials
+        .recovery_code();
+    assert_eq!(server.libraries().len(), 2);
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(b.notes().await, ["Dorothea reads Casaubon"]);
+}
+
+/// Credentials whose first create the server refused for want of an entitlement go, so a follow
+/// goes ahead. Once a create may have gone out with them, the refusal keeps them, since the
+/// library it made may exist, and making it anew with a token finishes it.
+#[tokio::test]
+async fn credentials_whose_first_create_wanted_an_entitlement_give_way_to_a_follow() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "unentitled").await;
+    delete(&server, &a).await;
+    let code = b.remake(&server).await;
+    server.require_entitlement("for any library");
+    let seen = a.on().await;
+    let with = |entitlement| {
+        a.remake_as(
+            &server,
+            Remake {
+                seen,
+                entitlement,
+                force: false,
+            },
+        )
+    };
+    let libraries = server.libraries().len();
+    let got = with(None).await;
+    assert!(
+        matches!(got, Err(MembershipError::EntitlementNeeded)),
+        "{got:?}"
+    );
+    assert!(a.store.load_next().await.unwrap().is_none());
+    let got = with(Some("not one")).await;
+    assert!(
+        matches!(got, Err(MembershipError::EntitlementRefused(_))),
+        "{got:?}"
+    );
+    assert!(a.store.load_next().await.unwrap().is_none());
+
+    server.drop_at(Endpoint::Create, 1);
+    let got = with(Some("not one")).await;
+    assert!(matches!(got, Err(MembershipError::Client(_))), "{got:?}");
+    let marked = a.next().await;
+    assert!(marked.create_sent);
+    let got = with(Some("not one")).await;
+    assert!(
+        matches!(got, Err(MembershipError::EntitlementRefused(_))),
+        "{got:?}"
+    );
+    let kept = a.next().await;
+    assert!(kept.create_sent);
+    assert_eq!(
+        kept.credentials.library_id(),
+        marked.credentials.library_id()
+    );
+    let got = a.followed(&server, &code).await;
+    assert!(
+        matches!(got, Err(MembershipError::RemakeUnfinished)),
+        "{got:?}"
+    );
+    assert_eq!(server.libraries().len(), libraries);
+
+    with(Some("for any library")).await.unwrap();
+    assert_eq!(a.on().await, marked.credentials.library_id());
+    assert_eq!(server.libraries().len(), libraries + 1);
+    a.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(d.on().await, b.on().await);
+        assert_eq!(d.notes().await, ["Dorothea reads Casaubon"]);
+    }
+}
+
+/// A remake is refused while the server still serves the library this device syncs with, or
+/// cannot be asked, unless forced; it asks only once it knows the library it asks of is the one
+/// the caller saw.
+#[tokio::test]
+async fn a_remake_of_a_library_still_served_is_refused_unless_forced() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "still-served").await;
+    let got = a.remade(&server).await;
+    assert!(matches!(got, Err(MembershipError::StillServed)), "{got:?}");
+    server.drop_at(Endpoint::Devices, 1);
+    let got = a.remade(&server).await;
+    assert!(matches!(got, Err(MembershipError::NotAsked(_))), "{got:?}");
+    let asked_before = server.count(Endpoint::Devices);
+    let got = a.remake_as(&server, asked(LibraryId([1; 16]))).await;
+    assert!(
+        matches!(got, Err(MembershipError::LibraryChanged)),
+        "{got:?}"
+    );
+    assert_eq!(server.count(Endpoint::Devices), asked_before);
+    assert_eq!(server.libraries().len(), 1);
+    assert!(!a.next_file().exists());
+
+    let seen = a.on().await;
+    let forced = Remake {
+        seen,
+        entitlement: None,
+        force: true,
+    };
+    let code = a
+        .remake_as(&server, forced)
+        .await
+        .unwrap()
+        .credentials
+        .recovery_code();
+    assert_ne!(a.on().await, seen);
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(b.titles().await, ["Middlemarch"]);
+}
+
+/// A remake goes ahead where the server says that the library was deleted or is not there, or
+/// that it removed this device or does not know it.
+#[tokio::test]
+async fn a_remake_goes_ahead_where_the_library_is_not_served_to_this_device() {
+    for code in [
+        ErrorCode::LibraryDeleted,
+        ErrorCode::LibraryNotFound,
+        ErrorCode::DeviceRemoved,
+        ErrorCode::UnknownDevice,
+    ] {
+        let server = Server::default();
+        let (a, _b) = pair(&server, "not-served").await;
+        let from = a.on().await;
+        server.refuse(from, code);
+        a.remade(&server).await.unwrap();
+        assert_ne!(a.on().await, from, "{code:?}");
+    }
+    let server = Server::default();
+    let (a, _b) = pair(&server, "lapsed-served").await;
+    server.refuse(a.on().await, ErrorCode::LibraryLapsed);
+    let got = a.remade(&server).await;
+    assert!(matches!(got, Err(MembershipError::NotAsked(_))), "{got:?}");
+}
+
+/// A store whose switch stops between storing the identity a move went to and removing it keeps
+/// both of one library; finishing the move removes the one kept for the move, and so does the
+/// next move from that library, which makes a library afresh rather than take it up.
+#[tokio::test]
+async fn a_default_switch_that_stops_part_way_is_finished() {
+    for finished in [true, false] {
+        let server = Server::default();
+        let a = shelf_with("default-switch", &["Middlemarch"], |_, _| Memory::default()).await;
+        a.create(&server).await;
+        a.sync(&server).await.unwrap();
+        delete(&server, &a).await;
+        a.store.fail_next_removal.store(true, Ordering::SeqCst);
+        let got = a.remade(&server).await;
+        assert!(matches!(got, Err(MembershipError::Store(_))), "{got:?}");
+        let to = a.on().await;
+        assert_eq!(a.next().await.credentials.library_id(), to);
+        if finished {
+            a.finish(to).await.unwrap();
+        } else {
+            delete(&server, &a).await;
+            a.remake(&server).await;
+            assert_ne!(a.on().await, to);
+        }
+        assert!(a.store.load_next().await.unwrap().is_none());
+        a.sync(&server).await.unwrap();
+    }
+}
