@@ -1403,15 +1403,19 @@ impl Replica {
     /// stamp the row holds, keeping the counter and node of its clock; one with no stamp kept as
     /// adopted rows are, at its own clock where that is an adoption clock already. A change to a
     /// stamp itself takes the stamp kept of it, so that what the stamp holds and what it dates
-    /// agree on every replica. A stamp is kept against the device's wall time for the operation,
-    /// not the clock's reading, which a change dated ahead moves on: a replica that takes a kept
-    /// stamp for a reading would otherwise carry the bound a day further with each write it
-    /// relays. Only where the wall time reads 0 is the reading taken; see [`kept_stamp`].
+    /// agree on every replica. A stamp is kept against the device's wall time at the row's last
+    /// write, `written`, so that collecting the row whole, in steps or later keeps it alike; where
+    /// the row has no time of writing (0), as rows an install adopts, against the wall time for
+    /// the operation. Never against the clock's reading, which a change dated ahead moves on: a
+    /// replica that takes a kept stamp for a reading would otherwise carry the bound a day further
+    /// with each write it relays. Only where the wall time reads 0 is the reading taken; see
+    /// [`kept_stamp`].
     pub(crate) fn date_by_stamps(
         &self,
         cx: &mut Ctx,
         c: &Collection,
         row: &Row,
+        written: u64,
         changes: &mut [Change],
     ) -> Result<()> {
         if c.fields.iter().all(|f| f.stamp.is_none()) {
@@ -1420,10 +1424,11 @@ impl Replica {
         let last = cx.clock.last().wall_ms;
         let mut adopted = None;
         for change in changes.iter_mut() {
-            let wall = match (cx.wall, change.clock.wall_ms) {
-                (0, 0) => last,
-                (0, reading) => reading,
-                (wall, _) => wall,
+            let wall = match (written, cx.wall, change.clock.wall_ms) {
+                (0, 0, 0) => last,
+                (0, 0, reading) => reading,
+                (0, wall, _) => wall,
+                (written, ..) => written,
             };
             if c.fields
                 .iter()
@@ -2364,7 +2369,7 @@ impl Replica {
             let clock = cx.adoption_clock()?;
             let mut recorded =
                 plan::record(&self.schema, &c.name, &found, Some(&target), None, clock);
-            self.date_by_stamps(cx, c, &row, &mut recorded)?;
+            self.date_by_stamps(cx, c, &row, 0, &mut recorded)?;
             changes.extend(recorded);
             set.insert((c.name.clone(), gid));
         }

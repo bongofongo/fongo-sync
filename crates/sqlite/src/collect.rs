@@ -619,7 +619,8 @@ impl Replica {
                 let mut recorded =
                     plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
                 if let Some(row) = &after {
-                    self.date_by_stamps(cx, c, row, &mut recorded)?;
+                    let written = u64::try_from(item.at).unwrap_or(0);
+                    self.date_by_stamps(cx, c, row, written, &mut recorded)?;
                 }
                 if let Some(t) = &old
                     && t.members.len() > 1

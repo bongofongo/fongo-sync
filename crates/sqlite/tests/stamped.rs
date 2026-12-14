@@ -197,11 +197,11 @@ async fn a_write_with_no_stamp_loses_to_every_stamped_write_and_keeps_no_stamp()
     assert_eq!(same_everywhere(&mut peers, ROWS).await, rows);
 }
 
-/// A stamp more than a day past the wall time of the device that collects it is kept as a day
-/// past it, both where it dates the write and in the stamp itself, so it does not hold the field
+/// A stamp more than a day past the wall time at which the device that collects it wrote it is
+/// kept as a day past it, both where it dates the write and in the stamp itself, so it does not hold the field
 /// for longer than a day: a write collected later with a stamp as far ahead wins over it.
 #[tokio::test]
-async fn a_stamp_far_ahead_is_kept_a_day_past_the_time_it_is_collected() {
+async fn a_stamp_far_ahead_is_kept_a_day_past_the_time_it_is_written() {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     let now = || {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -604,8 +604,8 @@ async fn rows_found_before_the_registry_changed_are_dated_by_their_stamps() {
     );
 }
 
-/// A stamp far ahead is kept a day past the wall time of the device that collects it, not past its
-/// clock's reading: a replica that declares the field without stamping it takes each kept stamp
+/// A stamp far ahead is kept a day past the wall time at which the device that collects it wrote
+/// it, not past its clock's reading: a replica that declares the field without stamping it takes each kept stamp
 /// for a reading and dates its own next write by it, and the collecting replica observes that
 /// write, but the stamps it keeps after it are no further ahead.
 #[tokio::test]
@@ -620,6 +620,10 @@ async fn far_stamps_relayed_by_a_replica_that_does_not_stamp_them_stay_a_day_ahe
         let mut hub = Vec::new();
         for round in 0..6 {
             world.later(1000);
+            let wall = peers[0]
+                .int("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)")
+                .await;
+            let wall = u64::try_from(wall).unwrap();
             peers[0]
                 .run(&format!(
                     "INSERT INTO choices (provider, enabled, at)
@@ -628,10 +632,6 @@ async fn far_stamps_relayed_by_a_replica_that_does_not_stamp_them_stay_a_day_ahe
                      DO UPDATE SET enabled = excluded.enabled, at = excluded.at"
                 ))
                 .await;
-            let wall = peers[0]
-                .int("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)")
-                .await;
-            let wall = u64::try_from(wall).unwrap();
             let sent = peers[0].push(&mut hub).await;
             let enabled = to("enabled", &sent);
             assert_eq!(enabled.len(), 1, "{sent:?}");
@@ -726,4 +726,43 @@ async fn rows_marked_with_no_time_keep_their_stamps_against_the_wall_in_steps() 
         same_everywhere(&mut peers, rows).await;
     }
     assert!(kept.iter().all(|k| *k == kept[0]), "{kept:?}");
+}
+
+/// A stamp is kept a day past the wall time at its row's last write on the device that collects
+/// it, not the time it is collected, so one collect of it, whole an hour later or in steps on a
+/// copy of the database, keeps it alike.
+#[tokio::test]
+async fn a_stamp_is_kept_against_the_time_its_row_was_written_however_it_is_collected() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let world = World::new(10);
+    let mut peer = Peer::in_world(&world, 0, SCHEMA, registry()).await;
+    world.hold(true);
+    peer.run(
+        "INSERT INTO choices (provider, enabled, at) VALUES ('crossref', 1, 9000000000000000)",
+    )
+    .await;
+    let written = peer
+        .int("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)")
+        .await;
+    world.hold(false);
+    world.later(60 * 60 * 1000);
+    peer.run("INSERT INTO choices (provider, enabled, at) VALUES ('arxiv', 1, 1000)")
+        .await;
+    let mut copy = peer.copy(&world, 1).await;
+    let kept = written + DAY as i64;
+    for (how, sent) in [
+        ("whole", peer.push(&mut Vec::new()).await),
+        ("in steps", copy.push_in_steps(&mut Vec::new(), 1).await),
+    ] {
+        let at: Vec<Value> = to("at", &sent).into_iter().map(|c| c.value).collect();
+        assert!(
+            at.contains(&Value::Int(kept)),
+            "{how}: {at:?}, written at {written}"
+        );
+        let enabled = to("enabled", &sent);
+        assert!(
+            enabled.iter().any(|c| c.clock.wall_ms == kept as u64),
+            "{how}: {enabled:?}"
+        );
+    }
 }
