@@ -3438,6 +3438,43 @@ async fn an_upload_the_look_queued_while_the_clock_ran_ahead_waits_for_the_look(
     assert!(complete(&server, &a, &file));
 }
 
+/// A content kept ten years ahead, as named while the clock ran so far ahead, goes up within a few
+/// runs of a look that is always behind: once its lists leave it out, it is kept as come due a day
+/// before the clock, before every content that comes due later, rather than after them all for
+/// good. Lists of one id, so four contents a run, runs every six hours, and 25 contents named:
+/// more than the look asks about in a day.
+#[tokio::test]
+async fn a_content_kept_far_ahead_goes_up_while_the_look_is_behind() {
+    let (server, [mut a, _b]) = blob_server().await;
+    server.with(|s| s.caps.max_query_ids = Some(1));
+    a.sync(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    for n in 0..25u8 {
+        a.write(&format!("Romola {n}"), "text", &bytes(n, 300)).await;
+    }
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    note_files(&mut a.conn, library, &collected.files, server.time())
+        .await
+        .unwrap();
+    let file = a.write("Middlemarch", "text", &bytes(170, 900)).await;
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    note_files(
+        &mut a.conn,
+        library,
+        &collected.files,
+        server.time() + 3650 * DAY,
+    )
+    .await
+    .unwrap();
+    let mut runs = 0;
+    while !complete(&server, &a, &file) {
+        runs += 1;
+        assert!(runs <= 10, "not up after {} runs", runs - 1);
+        a.upload(&server).await.unwrap();
+        server.advance(6 * 3600);
+    }
+}
+
 /// A content named anew while the look asks the server about it, as the state stopped referring
 /// to it and then referred to it again, is left due for the next run, which asks about it again,
 /// rather than taken as looked at for a day: named by a field fetched on demand, and by one

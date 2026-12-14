@@ -522,7 +522,9 @@ pub async fn upload<T: Transport, S: FileStore>(
 /// and how many uploads it dropped as done. Takes up to [`NAMED_LISTS`] lists of the contents due,
 /// in the order they came due: one named anew comes due as it is named, one asked about a day after
 /// it was asked, and one kept with a time past the clock, as it ran ahead then, at once, after
-/// those due already. It forgets those the state no longer refers to; asks the server about the
+/// those due already; one of those the lists leave out is kept as come due a day before the clock,
+/// so that it keeps its place before those that come due later. It forgets those the state no
+/// longer refers to; asks the server about the
 /// rest; queues for upload, as only this look does, those it lacks that no upload covers and that
 /// the store holds or cannot answer for now or at all, unless the state stopped referring to them
 /// meanwhile; and drops each upload, no other run holding it, of a content the server holds, as an
@@ -554,7 +556,7 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
                  SELECT * FROM (SELECT hash, size, checked_at FROM main.fongo_client_named
                                  WHERE library = ?1 AND checked_at > ?3
                                  ORDER BY checked_at, hash, size LIMIT ?4)) n
-          ORDER BY checked_at, hash, size LIMIT ?4",
+          ORDER BY checked_at, hash, size",
     )
     .bind(&library.0[..])
     .bind(queue::at(clock.saturating_sub(DAY)))
@@ -569,6 +571,13 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     for (hash, size, checked_at, queued) in rows {
         named.push((queue::file_of(hash, size)?, checked_at, queued));
     }
+    // Past the lists, only those kept with a time past the clock: placed after every content due,
+    // they would wait for good while the look is behind.
+    let ahead: Vec<(FileRef, i64)> = named
+        .split_off(named.len().min(limit))
+        .into_iter()
+        .map(|(file, checked_at, _)| (file, checked_at))
+        .collect();
     let hashes: Vec<ContentHash> = named.iter().map(|(f, ..)| f.hash).collect();
     let referred = run.replica.refers(conn, &hashes).await?;
     let (mut gone, mut looked) = (Vec::new(), Vec::new());
@@ -630,6 +639,19 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             .filter_map(|(hash, referred)| (!referred).then_some(*hash))
             .collect();
         files::add_candidates(tx, library, &gone, now).await?;
+        for (file, checked_at) in &ahead {
+            sqlx::query(
+                "UPDATE main.fongo_client_named SET checked_at = ?
+                  WHERE library = ? AND hash = ? AND size = ? AND checked_at = ?",
+            )
+            .bind(queue::at(clock.saturating_sub(DAY)))
+            .bind(&library.0[..])
+            .bind(&file.hash.0[..])
+            .bind(queue::size_of(file)?)
+            .bind(checked_at)
+            .execute(&mut *tx)
+            .await?;
+        }
         // Left due where an operation named it anew since the read, which moves its time, unless
         // one dropped it and named it anew in the very second it was named before, or a day to
         // the second after it was last asked about.
