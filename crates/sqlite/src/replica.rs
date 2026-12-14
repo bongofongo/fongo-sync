@@ -1011,30 +1011,44 @@ impl Replica {
     pub async fn installed_state(&self, conn: &mut SqliteConnection) -> Result<Installed> {
         with_db(conn, |db| {
             db.reading(|db| {
-                let kernel = read(db)?;
-                let running = matches!(kernel.state, State::Current { .. } | State::Older(_));
-                let lost = if running {
-                    self.lost(&kernel)
-                } else {
-                    BTreeSet::new()
-                };
-                Ok(match kernel.state {
-                    _ if running && kernel.flagged => Installed::Suspended(Suspension::Recorded),
-                    _ if !lost.is_empty() => Installed::Suspended(Suspension::CaptureLost(
-                        lost.into_iter()
-                            .map(|idx| self.collection(idx).name.clone())
-                            .collect(),
-                    )),
-                    State::Absent => Installed::Absent,
-                    State::Current { .. } => Installed::Current,
-                    State::Older(found) => Installed::Older(found),
-                    State::Newer(found) => Installed::Newer(found),
-                    State::Unknown(found) => Installed::Unknown(found),
-                    State::Partial => Installed::Partial,
-                })
+                Ok(installed_as(read(db)?, |kernel| {
+                    self.lost(kernel)
+                        .into_iter()
+                        .map(|idx| self.collection(idx).name.clone())
+                        .collect()
+                }))
             })
         })
         .await
+    }
+}
+
+/// [`Replica::installed_state`] without a registry, for an application that asks before it holds
+/// one, or often: the same answer, but that [`Suspension::CaptureLost`] names every collection
+/// ever adopted that lacks a capture trigger, as the triggers left show it. So it names a
+/// collection that the registry last installed leaves out, and misses one whose table was
+/// renamed away with its triggers and another made in its place. A read that writes nothing.
+pub async fn installed_state(conn: &mut SqliteConnection) -> Result<Installed> {
+    with_db(conn, |db| {
+        db.reading(|db| Ok(installed_as(read(db)?, Kernel::lost_by_triggers)))
+    })
+    .await
+}
+
+/// What `kernel` is, with the collections whose capture is lost as `lost` finds them while
+/// capture runs.
+fn installed_as(kernel: Kernel, lost: impl FnOnce(&Kernel) -> Vec<String>) -> Installed {
+    let running = matches!(kernel.state, State::Current { .. } | State::Older(_));
+    let lost = if running { lost(&kernel) } else { Vec::new() };
+    match kernel.state {
+        _ if running && kernel.flagged => Installed::Suspended(Suspension::Recorded),
+        _ if !lost.is_empty() => Installed::Suspended(Suspension::CaptureLost(lost)),
+        State::Absent => Installed::Absent,
+        State::Current { .. } => Installed::Current,
+        State::Older(found) => Installed::Older(found),
+        State::Newer(found) => Installed::Newer(found),
+        State::Unknown(found) => Installed::Unknown(found),
+        State::Partial => Installed::Partial,
     }
 }
 

@@ -325,6 +325,21 @@ impl Kernel {
             && (moved || self.on(collection, table, false).len() < CAPTURE.len())
     }
 
+    /// The collections ever adopted that lack any capture trigger, judged without a registry, on
+    /// the table their insert trigger is on: [`Kernel::lost`] of each. A table renamed away with
+    /// its triggers keeps them, so it is not found here.
+    pub(crate) fn lost_by_triggers(&self) -> Vec<String> {
+        self.adopted
+            .iter()
+            .filter(|c| {
+                self.triggers
+                    .get(&format!("fongo_{c}_ai"))
+                    .is_none_or(|table| self.lost(c, table))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Whether the marks `collection`'s triggers left can be told from writes to another table:
     /// a suspend is recorded, which dropped every trigger while each was on its own table, or
     /// one of them is still on `table` and none elsewhere. Renaming a table moves its triggers

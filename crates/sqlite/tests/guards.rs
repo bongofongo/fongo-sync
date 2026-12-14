@@ -296,6 +296,8 @@ enum Call {
     NothingPending,
     PurgeStep,
     InstalledState,
+    /// [`fongo_sync_sqlite::installed_state`], which takes no registry.
+    InstalledStateUnregistered,
     Mark,
     UnsentSince,
     Undelivered,
@@ -332,6 +334,7 @@ const CALLS: &[Call] = &[
     Call::NothingPending,
     Call::PurgeStep,
     Call::InstalledState,
+    Call::InstalledStateUnregistered,
     Call::Mark,
     Call::UnsentSince,
     Call::Undelivered,
@@ -414,6 +417,9 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .map(|_| String::new()),
         Call::InstalledState => replica
             .installed_state(conn)
+            .await
+            .map(|v| format!("{v:?}")),
+        Call::InstalledStateUnregistered => fongo_sync_sqlite::installed_state(conn)
             .await
             .map(|v| format!("{v:?}")),
         Call::Mark => replica.mark(conn).await.map(|_| String::new()),
@@ -567,7 +573,7 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             | UnsentSince
             | Undelivered
     );
-    if call == InstalledState {
+    if call == InstalledState || call == InstalledStateUnregistered {
         let found = match state {
             Laid::Installed => "Current",
             Laid::Suspended | Laid::OddFlag => "Suspended(Recorded)",
@@ -1164,6 +1170,13 @@ async fn a_table_renamed_away_and_kept_is_resumed() {
                 assert_eq!(sent_times(&out, "title", "MIDDLEMARCH"), 0, "{out:?}");
                 assert!(pinned(&inspection, "title"), "{inspection:?}");
             }
+        }
+        if how == Resume::Send {
+            // Without a registry, triggers kept on the table renamed away are not seen as lost.
+            assert_eq!(
+                fongo_sync_sqlite::installed_state(&mut c).await.unwrap(),
+                fongo_sync_sqlite::Installed::Current
+            );
         }
         run(&mut c, "UPDATE books_old SET title = 'stale'").await;
         replica.collect(&mut c).await.unwrap();
