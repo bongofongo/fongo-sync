@@ -3475,6 +3475,36 @@ async fn a_content_kept_far_ahead_goes_up_while_the_look_is_behind() {
     }
 }
 
+/// An upload another run holds is left in the queue when the look finds the server holds its
+/// content complete, as uploaded by another device; it goes once that run's hold runs out.
+#[tokio::test]
+async fn an_upload_another_run_holds_stays_when_the_look_finds_its_content_up() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let data = bytes(171, 900);
+    let file = a.write("Middlemarch", "text", &data).await;
+    a.sync(&server).await.unwrap();
+    sqlx::query("UPDATE fongo_client_uploads SET lease_owner = ?, lease_until = ?")
+        .bind(&[9u8; 16][..])
+        .bind((server.time() + 600) as i64)
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    b.write("Middlemarch again", "text", &data).await;
+    b.sync(&server).await.unwrap();
+    b.upload(&server).await.unwrap();
+    assert!(complete(&server, &a, &file));
+    let before = queries(&server);
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(queries(&server) - before, 1, "the look asked about it");
+    assert_eq!(report.done, 0, "{report:?}");
+    let rows = a.queue("fongo_client_uploads").await;
+    assert_eq!(rows.len(), 1, "dropped while another run holds it");
+    assert!(rows[0].held);
+    server.advance(600);
+    a.upload(&server).await.unwrap();
+    assert!(a.queue("fongo_client_uploads").await.is_empty());
+}
+
 /// A content named anew while the look asks the server about it, as the state stopped referring
 /// to it and then referred to it again, is left due for the next run, which asks about it again,
 /// rather than taken as looked at for a day: named by a field fetched on demand, and by one
