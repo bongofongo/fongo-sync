@@ -2,46 +2,46 @@
   "rows": 1000,
   "scenarios": {
     "a write, until another device holds it": {
-      "pages": 784,
+      "pages": 790,
       "scanned": 631,
       "statements": 398,
-      "steps": 19816
+      "steps": 19738
     },
     "an identity declared, in steps": {
-      "pages": 67250,
+      "pages": 67158,
       "scanned": 505,
-      "statements": 16500,
-      "steps": 534937
+      "statements": 16470,
+      "steps": 487993
     },
     "apply": {
-      "pages": 111983,
+      "pages": 112126,
       "scanned": 94,
       "statements": 39550,
-      "steps": 849057
+      "steps": 797063
     },
     "apply, under one owner": {
-      "pages": 160980,
+      "pages": 160859,
       "scanned": 82,
       "statements": 55059,
-      "steps": 1237677
+      "steps": 1185612
     },
     "collect": {
-      "pages": 132025,
+      "pages": 132151,
       "scanned": 1301,
       "statements": 43559,
-      "steps": 951795
+      "steps": 912801
     },
     "collect, under one owner": {
-      "pages": 171529,
+      "pages": 171420,
       "scanned": 1295,
       "statements": 53059,
-      "steps": 1332556
+      "steps": 1293517
     },
     "join from the log": {
-      "pages": 94921,
+      "pages": 94887,
       "scanned": 840,
       "statements": 39670,
-      "steps": 852970
+      "steps": 800970
     },
     "open 50 libraries at once": {
       "pages": 23550,
@@ -50,10 +50,10 @@
       "steps": 351100
     },
     "send to the server": {
-      "pages": 118635,
+      "pages": 118575,
       "scanned": 7152,
       "statements": 43961,
-      "steps": 1031296
+      "steps": 992296
     },
     "sync 50 idle libraries": {
       "pages": 10600,

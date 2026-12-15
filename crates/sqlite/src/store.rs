@@ -693,9 +693,11 @@ impl Source for Facts<'_> {
     }
 
     fn aliases(&self, gid: Gid) -> Vec<Alias> {
+        // Both probes use an index. UNION builds a temporary index even on the common
+        // path where neither probe finds anything. Order just the aliases we found.
         let rows = self.db.answer(
             "SELECT collection, a, b FROM main.fongo_alias WHERE a = ?1
-             UNION SELECT collection, a, b FROM main.fongo_alias WHERE b = ?1",
+             UNION ALL SELECT collection, a, b FROM main.fongo_alias WHERE b = ?1",
             &[Value::Ref(gid)],
         );
         let mut out = Vec::with_capacity(rows.len());
@@ -709,6 +711,10 @@ impl Source for Facts<'_> {
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => self.db.fail(e),
             }
         }
+        // Alias orders by (collection, from, to). The primary key is unique, so
+        // only a stored self-alias can occur in both results.
+        out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -1274,6 +1280,49 @@ mod tests {
             facts.keep(&admit(&schema, &c).unwrap()).unwrap();
             assert_eq!(facts.holders(&schema, name, &[("p", &one)]), (0, vec![g]));
         }
+        db.check().unwrap();
+    }
+
+    #[test]
+    fn aliases_at_either_end_are_ordered_and_distinct() {
+        let db = open();
+        let facts = Facts { db: &db };
+        let [a, b, c] = [1, 2, 3].map(numbered);
+        let alias = |collection: &str, from, to| Alias {
+            collection: collection.into(),
+            from,
+            to,
+        };
+        // A self-alias is refused on input. Query one already stored at both ends.
+        for (collection, from, to) in [
+            ("y", b, a),
+            ("x", b, a),
+            ("x", b, b),
+            ("x", a, b),
+            ("x", c, b),
+            ("x", a, c),
+        ] {
+            db.exec(
+                "INSERT INTO main.fongo_alias (collection, a, b) VALUES (?1, ?2, ?3)",
+                &[
+                    Value::Text(collection.into()),
+                    Value::Ref(from),
+                    Value::Ref(to),
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            facts.aliases(b),
+            [
+                alias("x", a, b),
+                alias("x", b, a),
+                alias("x", b, b),
+                alias("x", c, b),
+                alias("y", b, a),
+            ]
+        );
+        assert!(facts.aliases(numbered(4)).is_empty());
         db.check().unwrap();
     }
 
