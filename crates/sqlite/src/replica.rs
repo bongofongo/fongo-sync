@@ -3195,14 +3195,18 @@ impl Replica {
     /// What the steps send, hold and show is what some placing of ordinary collects among the
     /// same writes gives: a step leaves the rows past it, and all that collecting them reads, as
     /// they were, and an alias it finds is stamped with the time of the last row it took, or with
-    /// the wall clock where that has been set back below it. It is
-    /// not, in general, what collects made at those times give: a row written again after a step
-    /// is sent as last written, not as it stood. In every case the tests try, once the last step
-    /// is done it is also what one
-    /// collect of the same rows gives, the same changes in the same order, entities, conflict
-    /// bases, rows and images, but for aliases: entities found to be one across two steps are
-    /// joined by other pairs of aliases, stamped by their steps, and a reference to one of them
-    /// may name another member of the group they join.
+    /// the wall clock where that has been set back below it. A row written again after a step
+    /// is sent as last written, so ordinary collects made at those times can give other results.
+    ///
+    /// In the cases tested, collecting the same rows in one call gives the same changes, entities,
+    /// conflict bases, rows and images. Two details can vary.
+    ///
+    /// - Outbox order can differ. A step that removes an owner can queue copies of its member's
+    ///   writes before a later step records an unrelated deletion. One collect can queue both
+    ///   deletions before the copies.
+    /// - Entities found to be one across two steps can be joined by other pairs of aliases,
+    ///   stamped by their steps. This can shift later clocks. A reference can name another
+    ///   member of the group they join.
     ///
     /// A step takes more than `rows` where rows it takes depend on later ones: a row naming
     /// one made since, made again, or removed, and written again later; rows naming a row the

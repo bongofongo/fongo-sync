@@ -78,8 +78,11 @@ six orders of those deletions and an unrelated deletion. In each, the two
 related deletions commit together and only the third member receives copies.
 In two controls just one related owner disappears. Both survivors receive a
 copy while the unrelated deletion still waits. The test checks the outbox
-after each step, compares all changes and clocks with a whole collect and
-checks the ledger's predictions using only the ends of the loop.
+after each step and checks the ledger's predictions using only the ends
+of the loop. It compares all changes and clocks with a whole collect,
+allowing for a difference in outbox order. In the controls a whole collect
+can queue both deletions before the copies. With one-row steps the copies
+precede the unrelated deletion.
 
 These are bounded implementation checks. The Lean laws do not prove which
 transfers the adapter generates. The ledger still observes a collect loop
