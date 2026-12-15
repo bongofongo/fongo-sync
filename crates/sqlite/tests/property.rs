@@ -1274,7 +1274,7 @@ async fn collected_whole(conn: &mut SqliteConnection, replica: &Replica) -> Left
             rows.push(format!("{table} {row:?}"));
         }
     }
-    let inspection = replica.inspect(conn).await.unwrap();
+    let mut inspection = replica.inspect(conn).await.unwrap();
     // A reference is held as the group it names: see `same_as_whole`.
     let canonical: BTreeMap<Gid, _> = inspection
         .aliases
@@ -1309,6 +1309,13 @@ async fn collected_whole(conn: &mut SqliteConnection, replica: &Replica) -> Left
             }
         }
     }
+    // Inspection orders registers by the stored gid. Deriving a tag from another
+    // member of the same book group can put it on the other side of a second tag.
+    // Compare in derived order. The stable sort keeps every member's fields together
+    // and preserves their order and multiplicity when several gids map to one.
+    inspection
+        .registers
+        .sort_by_key(|(_, g, _, _, _)| *natural.get(g).unwrap_or(g));
     Left {
         outbox: replica.outbox(conn, 1_000_000).await.unwrap().changes,
         rows,
@@ -4500,13 +4507,12 @@ fn series_resent_are_shown_alike_by_a_replica_holding_what_was_taken() {
     run_resending(4916653822197892091, 0, 0, &script).unwrap();
 }
 
-/// Found by a long run (seed 8301947). A replica holds a book from elsewhere with no
-/// row, of which only the ISBN has arrived; the application makes a book with that ISBN and, a
-/// millisecond later, a tag on it. One collect derives the tag's key from the new book's own
-/// entity, steps from the entity of the group the first step joined it to: one tag, which the
-/// test compares by the key it derives with the book read as its group.
+/// Only the ISBN of a remote book has arrived. The application adds a book with that
+/// ISBN and then three tags. One collect derives their keys from the local book, while
+/// steps use the group joined in the first step. The raw gids sort the tags differently.
+/// Both paths must agree on each tag when reading its book as the group.
 #[tokio::test]
-async fn a_tag_on_a_book_found_to_be_one_is_one_tag_in_steps() {
+async fn tags_on_a_book_found_to_be_one_agree_in_steps() {
     let world = World::new(3);
     world.hold(true);
     let replica = Replica::new(registry(false));
@@ -4543,7 +4549,7 @@ async fn a_tag_on_a_book_found_to_be_one_is_one_tag_in_steps() {
         sqlx::query(sql).execute(&mut a).await.unwrap();
     }
     world.later(1);
-    sqlx::query("INSERT INTO tags (book_id, tag) VALUES (1, 'tag0')")
+    sqlx::query("INSERT INTO tags (book_id, tag) VALUES (1, 'tag0'), (1, 'tag1'), (1, 'tag2')")
         .execute(&mut a)
         .await
         .unwrap();
@@ -4566,6 +4572,8 @@ async fn a_tag_on_a_book_found_to_be_one_is_one_tag_in_steps() {
             .map(|c| c.gid)
             .collect()
     };
+    assert_eq!(tags(&whole).len(), 3);
+    assert_eq!(tags(&stepped).len(), 3);
     assert_ne!(
         tags(&whole),
         tags(&stepped),
