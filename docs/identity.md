@@ -98,9 +98,20 @@ must receive the same field, value and clock. A later edit can reach only
 the survivors here. The test adds a send to the dead member at that later
 clock and checks that the ledger rejects it.
 
-An extra send at a different clock can escape this check if the ledger
-selects a different bundle. The test also checks the entire outbox after
-each step, so it catches edits split across clocks.
+Two clocks on one field can be legitimate. Suppose the application sets
+the score to 7 and deletes the owner of the maximum, 9. All three members
+receive 7 at the edit clock. Both survivors also receive 9 at its original
+clock. The [regression test](../crates/sqlite/tests/generated.rs) accepts
+this history and rejects changes to the copied clock or value. It also
+rejects a title edit split across two clocks.
+
+After assigning clocks to local acts, the ledger checks extra sends of
+fields edited in the same group. At an unclaimed clock, another member
+must have supplied that field with the same value and clock. The ledger
+looks in prior changes and the incoming batch. New sends cannot vouch for
+one another. This check establishes a possible source. It does not decide
+whether the copy was due or detect extras at a clock claimed by another
+act. The directed tests also compare entire outboxes.
 
 These are bounded implementation checks. The Lean laws do not prove which
 transfers the adapter generates. The ledger still observes a collect loop

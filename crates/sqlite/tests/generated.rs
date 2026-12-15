@@ -64,6 +64,7 @@ use drawn::render;
 use drawn::run::Node;
 use drawn::spec::{self, Mistake, Profile, Spec, Stage};
 use drawn::tally::Tally;
+use fongo_sync_sqlite::core::{Change, Gid};
 use fongo_sync_sqlite::{Error, Replica};
 use proptest::prelude::*;
 use support::Counted;
@@ -574,7 +575,7 @@ async fn two_replicas(
 /// taken all that was sent, and none has anything left to send.
 async fn exchange(
     nodes: &mut [Node],
-    hub: &mut Vec<fongo_sync_sqlite::core::Change>,
+    hub: &mut Vec<Change>,
     tally: &mut Tally,
 ) -> Result<(), String> {
     for _ in 0..40 {
@@ -1162,13 +1163,144 @@ fn owned_members() -> Spec {
     }
 }
 
+async fn merged_members() -> (Vec<Node>, Vec<Change>, Vec<Gid>) {
+    let spec = owned_members();
+    let clocks = Clocks::new(
+        1,
+        &[0, 1000, 2000].map(|skew| Setup {
+            behaviour: Behaviour::Steady { every: 1 },
+            skew,
+        }),
+    );
+    let mut tally = Tally::default();
+    let mut hub = Vec::new();
+    let mut nodes = Vec::new();
+    for i in 0..3 {
+        let mut n = Node::new(clocks.connect(i).await, &spec).await.unwrap();
+        n.book.node = i;
+        n.install().await.unwrap();
+        if i == 0 {
+            n.run("INSERT INTO c0 VALUES (1, 1), (2, 2), (3, 3), (4, 4)")
+                .await;
+            n.push(&mut hub, None, &mut tally).await.unwrap();
+        } else {
+            n.pull(&hub, None, &mut tally).await.unwrap();
+        }
+        nodes.push(n);
+    }
+    // Each replica makes its own member before learning of the others.
+    // Member 1 supplies f2, member 2 the maximum f3 and member 3 the owner.
+    let mut members = Vec::new();
+    for (i, n) in nodes.iter_mut().enumerate() {
+        let fields = ["6, 1", "NULL, 9", "NULL, 3"][i];
+        n.run(&format!(
+            "INSERT INTO c1 SELECT 1, id, 5, {fields} FROM c0 WHERE f0 = {}",
+            i + 1
+        ))
+        .await;
+        let start = hub.len();
+        n.push(&mut hub, None, &mut tally).await.unwrap();
+        members.push(hub[start].gid);
+    }
+    exchange(&mut nodes, &mut hub, &mut tally).await.unwrap();
+    (nodes, hub, members)
+}
+
+/// An edit goes to all three live members at one clock. An older maximum
+/// can also reach the survivors in this batch, at its own clock.
+#[tokio::test]
+async fn the_ledger_distinguishes_a_split_edit_from_a_transferred_maximum() {
+    use fongo_sync_sqlite::core::Value;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        Valid,
+        CopyClock,
+        CopyValue,
+        SplitEdit,
+    }
+
+    for case in [
+        Case::Valid,
+        Case::SplitEdit,
+        Case::CopyClock,
+        Case::CopyValue,
+    ] {
+        let (mut nodes, hub, members) = merged_members().await;
+        let n = &mut nodes[2];
+        let split = case == Case::SplitEdit;
+        let (field, value, owner) = if split { ("f2", 8, 1) } else { ("f3", 7, 2) };
+        n.run(&format!("UPDATE c1 SET {field} = {value}")).await;
+        n.run(&format!("DELETE FROM c0 WHERE f0 = {owner}")).await;
+        n.book
+            .before(&mut n.conn, &n.replica, &n.taken)
+            .await
+            .unwrap();
+        n.replica.collect_reported(&mut n.conn).await.unwrap();
+        let mut out = n
+            .replica
+            .outbox(&mut n.conn, u32::MAX)
+            .await
+            .unwrap()
+            .changes;
+        let edit = out
+            .iter()
+            .find(|c| c.field == field && c.value == Value::Int(value))
+            .unwrap()
+            .clone();
+        assert!(hub.iter().all(|c| c.clock < edit.clock));
+        assert_eq!(out.len(), if split { 4 } else { 6 });
+        // Tamper only with the ledger input. In the split case the ledger
+        // selects the survivors' bundle, leaving the dying member's send unclaimed.
+        for &gid in &members {
+            let expected = Change {
+                gid,
+                ..edit.clone()
+            };
+            let ch = out.iter_mut().find(|c| **c == expected).unwrap();
+            if split && gid != members[0] {
+                ch.clock.counter += 1;
+            }
+        }
+        if !split {
+            let source = hub
+                .iter()
+                .find(|c| c.gid == members[1] && c.field == "f3")
+                .unwrap();
+            assert_eq!(source.value, Value::Int(9));
+            for gid in [members[0], members[2]] {
+                let copy = out
+                    .iter_mut()
+                    .find(|c| c.gid == gid && c.field == "f3" && c.clock == source.clock)
+                    .unwrap();
+                assert_eq!(copy.value, source.value);
+                match case {
+                    Case::CopyClock => copy.clock.counter += 1,
+                    Case::CopyValue => copy.value = Value::Int(10),
+                    _ => {}
+                }
+            }
+        }
+        let verdict = n
+            .book
+            .sent(&mut n.conn, &n.replica, &n.taken, &out, hub.len())
+            .await;
+        if case == Case::Valid {
+            verdict.unwrap();
+        } else {
+            let err = verdict.err().unwrap_or_else(|| panic!("accepted {case:?}"));
+            assert!(err.contains("unattributed write"), "{case:?} {err}");
+        }
+    }
+}
+
 /// Two different members hold the winning fields. A step that loses either
 /// owner must take the other pending loss into account before copying to any
 /// survivor. An edit to the visible row competes with one of those writes.
 /// Owner 4 is unrelated and can be collected separately.
 #[tokio::test]
 async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
-    use fongo_sync_sqlite::core::{Change, DELETED, Gid, Value};
+    use fongo_sync_sqlite::core::{DELETED, Value};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Edit {
@@ -1229,45 +1361,7 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
 
     async fn collect(losses: &[usize], edit: Edit, bounded: bool) -> Vec<Change> {
         let editing = edit != Edit::Absent;
-        let spec = owned_members();
-        let clocks = Clocks::new(
-            1,
-            &[0, 1000, 2000].map(|skew| Setup {
-                behaviour: Behaviour::Steady { every: 1 },
-                skew,
-            }),
-        );
-        let mut tally = Tally::default();
-        let mut hub = Vec::new();
-        let mut nodes = Vec::new();
-        for i in 0..3 {
-            let mut n = Node::new(clocks.connect(i).await, &spec).await.unwrap();
-            n.book.node = i;
-            n.install().await.unwrap();
-            if i == 0 {
-                n.run("INSERT INTO c0 VALUES (1, 1), (2, 2), (3, 3), (4, 4)")
-                    .await;
-                n.push(&mut hub, None, &mut tally).await.unwrap();
-            } else {
-                n.pull(&hub, None, &mut tally).await.unwrap();
-            }
-            nodes.push(n);
-        }
-        // Each replica makes its own member before learning of the others.
-        // Member 1 supplies f2, member 2 the maximum f3 and member 3 the owner.
-        let mut members = Vec::new();
-        for (i, n) in nodes.iter_mut().enumerate() {
-            let fields = ["6, 1", "NULL, 9", "NULL, 3"][i];
-            n.run(&format!(
-                "INSERT INTO c1 SELECT 1, id, 5, {fields} FROM c0 WHERE f0 = {}",
-                i + 1
-            ))
-            .await;
-            let start = hub.len();
-            n.push(&mut hub, None, &mut tally).await.unwrap();
-            members.push(hub[start].gid);
-        }
-        exchange(&mut nodes, &mut hub, &mut tally).await.unwrap();
+        let (mut nodes, hub, members) = merged_members().await;
         // A copy must match its source exactly, except for the destination.
         let mut due = Vec::new();
         for (owner, field) in [(1, "f2"), (2, "f3")] {
@@ -1596,7 +1690,7 @@ async fn the_ledger_distinguishes_owner_loss_from_deletion_in_a_merged_group() {
             let acts = [a.book.entries.clone(), b.book.entries.clone()].concat();
             let copies = ledger::transfers(&schema, &acts, [&a.book, &b.book]);
             for ch in &due {
-                assert!(hub[start..].contains(&fongo_sync_sqlite::core::Change {
+                assert!(hub[start..].contains(&Change {
                     gid: third,
                     ..ch.clone()
                 }));

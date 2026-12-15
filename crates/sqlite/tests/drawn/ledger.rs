@@ -599,6 +599,7 @@ impl Book {
         let local = model::merge(&schema, &held);
         let mut view: Option<View> = None;
         // Clocks of the bundles acts already took, and each act's place in the order of writing.
+        let first_entry = self.entries.len();
         let mut bundles: BTreeSet<Hlc> = BTreeSet::new();
         // A collect dates a write no earlier than the capture triggers read the clock: no earlier
         // than the reading before it, less what a step back can hide, or, once the clock shows
@@ -1080,6 +1081,17 @@ impl Book {
                 });
             }
         }
+        // Past changes and incoming writes can supply copies. Exclude every
+        // new send so two copies cannot stand as evidence for one another.
+        let inputs = &seen[..seen.len() - sent.len()];
+        if let Some(ch) =
+            unattributed_edit(&merge, &self.entries[first_entry..], &bundles, inputs, sent)
+        {
+            return Err(format!(
+                "ledger: replica {} unattributed write to an edited field: {ch:?}",
+                self.node
+            ));
+        }
         // Of two acts of one step on one group whose order decides what it shows (fields they
         // both write, a together set counting as one, or a deletion), the one the application
         // wrote later carries the later clock.
@@ -1254,6 +1266,39 @@ impl Book {
         }
         Ok(())
     }
+}
+
+/// An edited field may also travel at another clock. Once every act has
+/// claimed its bundle, an extra send of that field needs a possible source
+/// on another member. The transfer ledger separately predicts which copies are due.
+fn unattributed_edit<'a>(
+    merge: &Merge,
+    acts: &[Entry],
+    bundles: &BTreeSet<Hlc>,
+    inputs: &[Change],
+    sent: &'a [Change],
+) -> Option<&'a Change> {
+    let group = |g: Gid| merge.entities.get(&g).map_or(g, |e| e.canonical);
+    for ch in sent.iter().filter(|ch| !bundles.contains(&ch.clock)) {
+        let edited = acts.iter().any(|e| {
+            e.collection == ch.collection
+                && matches!(&e.act, Act::Set(fields) if fields.contains(&ch.field))
+                && group(e.gid) == group(ch.gid)
+        });
+        if edited
+            && !inputs.iter().any(|source| {
+                source.clock == ch.clock
+                    && source.collection == ch.collection
+                    && source.field == ch.field
+                    && source.value.total_cmp(&ch.value).is_eq()
+                    && source.gid != ch.gid
+                    && group(source.gid) == group(ch.gid)
+            })
+        {
+            return Some(ch);
+        }
+    }
+    None
 }
 
 fn referent(value: &Value) -> Option<Gid> {
