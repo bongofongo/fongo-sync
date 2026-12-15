@@ -35,6 +35,18 @@ impl History {
             .filter_map(move |(&g, e)| (e.canonical == canonical).then_some(g))
     }
 
+    /// Did both members belong to this edit's live group before collection?
+    pub(super) fn were_live_together(&self, a: Gid, b: Gid) -> bool {
+        let live_group = |g| {
+            self.previous
+                .entities
+                .get(&g)
+                .filter(|e| e.live)
+                .map(|e| e.canonical)
+        };
+        matches!((live_group(a), live_group(b)), (Some(x), Some(y)) if x == y)
+    }
+
     pub(super) fn step(&mut self, hub_len: usize, prior: &[Change], after: Merge, seen: &[Change]) {
         let before = std::mem::replace(&mut self.previous, after);
         let after = &self.previous;

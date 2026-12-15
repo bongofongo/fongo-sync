@@ -1164,12 +1164,59 @@ fn owned_members() -> Spec {
 
 /// Two different members hold the winning fields. A step that loses either
 /// owner must take the other pending loss into account before copying to any
-/// survivor. Losing unrelated owner 4 can safely wait for another step.
+/// survivor. An edit to the visible row competes with one of those writes.
+/// Owner 4 is unrelated and can be collected separately.
 #[tokio::test]
 async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
-    use fongo_sync_sqlite::core::{Change, DELETED, Value};
+    use fongo_sync_sqlite::core::{Change, DELETED, Gid, Value};
 
-    async fn collect(losses: &[usize], bounded: bool) -> Vec<Change> {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Edit {
+        Absent,
+        BeforeLoss,
+        AfterLoss,
+    }
+
+    // Add a spurious destination to the ledger input alone. The member
+    // that just lost its owner must be excluded from a later edit.
+    async fn reject_late_send(n: &mut Node, dead: Gid, sent: &[Change], hub_len: usize) {
+        n.run("UPDATE c1 SET f2 = 10").await;
+        n.book
+            .before(&mut n.conn, &n.replica, &n.taken)
+            .await
+            .unwrap();
+        n.replica.collect_reported(&mut n.conn).await.unwrap();
+        let mut out = n
+            .replica
+            .outbox(&mut n.conn, u32::MAX)
+            .await
+            .unwrap()
+            .changes;
+        assert!(out.starts_with(sent));
+        let later = &out[sent.len()..];
+        assert_eq!(later.len(), 2);
+        assert!(
+            later
+                .iter()
+                .all(|c| c.gid != dead && c.field == "f2" && c.value == Value::Int(10))
+        );
+        out.push(Change {
+            gid: dead,
+            ..later[0].clone()
+        });
+        let err = n
+            .book
+            .sent(&mut n.conn, &n.replica, &n.taken, &out, hub_len)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("a member of its group that is not live"),
+            "{err}"
+        );
+    }
+
+    async fn collect(losses: &[usize], edit: Edit, bounded: bool) -> Vec<Change> {
+        let editing = edit != Edit::Absent;
         let spec = owned_members();
         let clocks = Clocks::new(
             1,
@@ -1212,7 +1259,8 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
         // A copy must match its source exactly, except for the destination.
         let mut due = Vec::new();
         for (owner, field) in [(1, "f2"), (2, "f3")] {
-            if !losses.contains(&owner) {
+            // An edit on the survivors supersedes the old f2, never the maximum f3.
+            if !losses.contains(&owner) || (field == "f2" && editing) {
                 continue;
             }
             let source = hub
@@ -1243,8 +1291,16 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
             .collect();
 
         let n = &mut nodes[2];
+        let related = losses.iter().position(|&owner| owner != 4).unwrap();
+        let update = "UPDATE c1 SET f2 = 8";
         for owner in losses {
+            if *owner != 4 && edit == Edit::BeforeLoss {
+                n.run(update).await;
+            }
             n.run(&format!("DELETE FROM c0 WHERE f0 = {owner}")).await;
+            if *owner != 4 && edit == Edit::AfterLoss {
+                n.run(update).await;
+            }
         }
         // Observe the ledger only at the two ends of the loop, as Node::push does.
         n.book
@@ -1253,7 +1309,8 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
             .unwrap();
         let mut taken = 0;
         let mut sent = Vec::new();
-        while taken < losses.len() {
+        let total = losses.len() + usize::from(editing);
+        while taken < total {
             let step = if bounded {
                 n.replica.collect_step(&mut n.conn, 1).await.unwrap()
             } else {
@@ -1268,14 +1325,35 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
             assert!(step.rows > 0);
             assert_eq!(sent.len() + step.produced, out.len());
             assert!(out.starts_with(&sent));
-            if bounded && losses.len() == 2 && taken == 0 {
-                assert!(step.more, "control must expose an intermediate outbox");
+            if bounded && losses.len() == 2 && taken == 0 && (!editing || related == 1) {
+                assert_eq!(step.rows, 1, "control must expose an intermediate outbox");
             }
             taken += step.rows;
-            assert_eq!(step.more, taken < losses.len());
-            // In these histories the two related losses commit together. Their
-            // copies are already due even when the unrelated deletion still waits.
-            let prefix = &losses[..taken];
+            assert_eq!(step.more, taken < total);
+            // The edit and the related loss commit together. All members live
+            // at the start receive the edit at one fresh clock.
+            let edited = editing && taken > related;
+            if edited {
+                assert!(taken >= related + 2, "{losses:?} split from {edit:?}");
+                let change = out.iter().find(|c| c.field == "f2").unwrap();
+                assert_eq!(change.collection, "c1");
+                assert_eq!(change.value, Value::Int(8));
+                assert!(hub.iter().all(|c| c.clock < change.clock));
+                for &gid in &members {
+                    assert!(out.contains(&Change {
+                        gid,
+                        ..change.clone()
+                    }));
+                }
+                let loss = out.iter().find(|c| c.gid == parents[related]).unwrap();
+                assert!(match edit {
+                    Edit::BeforeLoss => change.clock < loss.clock,
+                    Edit::AfterLoss => change.clock > loss.clock,
+                    Edit::Absent => unreachable!(),
+                });
+            }
+            // In deletion-only histories the two related losses also commit together.
+            let prefix = &losses[..taken - usize::from(edited)];
             if losses.len() == 3 {
                 assert_eq!(
                     prefix.contains(&1),
@@ -1286,10 +1364,10 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
             let copies = if prefix == [4] { &[][..] } else { &due[..] };
             assert_eq!(
                 out.len(),
-                taken + copies.len(),
+                prefix.len() + copies.len() + if edited { members.len() } else { 0 },
                 "{losses:?} after {prefix:?}: {out:?}"
             );
-            for gid in &parents[..taken] {
+            for gid in &parents[..prefix.len()] {
                 assert!(out.iter().any(|c| c.collection == "c0"
                     && c.gid == *gid
                     && c.field == DELETED
@@ -1303,7 +1381,7 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
             }
             sent = out;
         }
-        assert_eq!(taken, losses.len());
+        assert_eq!(taken, total);
         n.book
             .sent(&mut n.conn, &n.replica, &n.taken, &sent, hub.len())
             .await
@@ -1314,7 +1392,7 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
                 .fetch_all(&mut n.conn)
                 .await
                 .unwrap();
-        assert_eq!(rows, [(3, 6, 9)]);
+        assert_eq!(rows, [(3, if editing { 8 } else { 6 }, 9)]);
         let acts: Vec<_> = nodes
             .iter()
             .flat_map(|n| n.book.entries.iter().cloned())
@@ -1332,6 +1410,10 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
                 "{losses:?} ledger missed {ch:?}: {predicted:?}"
             );
         }
+        if editing {
+            let dead = members[losses[related] - 1];
+            reject_late_send(&mut nodes[2], dead, &sent, hub.len()).await;
+        }
         sent.sort_by_key(|ch| (ch.gid, ch.field.clone()));
         sent
     }
@@ -1347,10 +1429,19 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
         &[4, 2, 1],
     ] {
         assert_eq!(
-            collect(losses, false).await,
-            collect(losses, true).await,
+            collect(losses, Edit::Absent, false).await,
+            collect(losses, Edit::Absent, true).await,
             "{losses:?}"
         );
+    }
+    for losses in [&[1, 4], &[2, 4], &[4, 1], &[4, 2]] {
+        for edit in [Edit::BeforeLoss, Edit::AfterLoss] {
+            assert_eq!(
+                collect(losses, edit, false).await,
+                collect(losses, edit, true).await,
+                "{losses:?} {edit:?}"
+            );
+        }
     }
 }
 

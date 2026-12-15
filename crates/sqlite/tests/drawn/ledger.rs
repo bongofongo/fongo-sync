@@ -593,11 +593,10 @@ impl Book {
         seen.extend(outbox.iter().cloned());
         self.justify(&schema, &seen, sent)?;
         let merge = model::merge(&schema, &seen);
-        // What the replica held when the step recorded its edits: what it had taken in before
-        // the step, and what it sent.
+        // State after the local sends, before any incoming changes in this step.
         let mut held = taken[..self.taken_before.min(taken.len())].to_vec();
         held.extend(outbox.iter().cloned());
-        let before = model::merge(&schema, &held);
+        let local = model::merge(&schema, &held);
         let mut view: Option<View> = None;
         // Clocks of the bundles acts already took, and each act's place in the order of writing.
         let mut bundles: BTreeSet<Hlc> = BTreeSet::new();
@@ -920,29 +919,37 @@ impl Book {
                 ));
             }
             if let Act::Set(_) = &p.act {
-                // An edit of a group with live members is written to live members, but for an
-                // owner field, which goes to every member (`plan::record`).
+                // An owner field goes to every member. Other edits go to the members live
+                // when recording starts (`plan::record`). A local owner loss can leave one of
+                // those targets dead. Require the same edit on a surviving peer in that case.
                 let owner = |f: &str| {
                     c.fields
                         .iter()
                         .any(|x| x.name == f && matches!(x.kind, Kind::Ref { owned: true, .. }))
                 };
-                let only_owners = |g: &Gid| {
-                    sent.iter()
-                        .filter(|ch| ch.collection == p.collection && ch.clock == clock)
-                        .filter(|ch| ch.gid == *g)
-                        .all(|ch| owner(&ch.field))
-                };
-                let live = |g: &Gid| before.entities.get(g).is_some_and(|e| e.live);
-                let group = before.entities.get(&gid).map_or(gid, |e| e.canonical);
-                let any_live = before
+                let live = |g: &Gid| local.entities.get(g).is_some_and(|e| e.live);
+                let group = local.entities.get(&gid).map_or(gid, |e| e.canonical);
+                let any_live = local
                     .entities
-                    .iter()
-                    .any(|(g, e)| e.collection == p.collection && e.canonical == group && live(g));
-                if let Some(dead) = targets
-                    .iter()
-                    .find(|g| any_live && !live(g) && !only_owners(g))
-                {
+                    .values()
+                    .any(|e| e.collection == p.collection && e.canonical == group && e.live);
+                let reached_survivor = |ch: &Change| {
+                    sent.iter().any(|peer| {
+                        peer.collection == ch.collection
+                            && peer.clock == clock
+                            && peer.field == ch.field
+                            && peer.value == ch.value
+                            && live(&peer.gid)
+                            && self.history.were_live_together(ch.gid, peer.gid)
+                    })
+                };
+                if let Some(dead) = targets.iter().filter(|g| any_live && !live(g)).find(|&&g| {
+                    sent.iter()
+                        .filter(|ch| {
+                            ch.collection == p.collection && ch.clock == clock && ch.gid == g
+                        })
+                        .any(|ch| !owner(&ch.field) && !reached_survivor(ch))
+                }) {
                     return Err(format!(
                         "ledger: replica {} {} row {}: the application {:?} is sent to {dead:?}, \
                          a member of its group that is not live",
