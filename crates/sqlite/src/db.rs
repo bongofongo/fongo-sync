@@ -157,7 +157,7 @@ impl Db {
         }
     }
 
-    fn run(&self, sql: &str, params: &[Value], mut row: impl FnMut(&[Value])) -> Result<()> {
+    fn run(&self, sql: &str, params: &[Value], mut row: impl FnMut(Vec<Value>)) -> Result<()> {
         if let Some(e) = self.failed.borrow().as_ref() {
             return Err(Error::Corrupt(format!("an earlier read failed: {e}")));
         }
@@ -166,13 +166,12 @@ impl Db {
         let outcome = self.bind(stmt, params).and_then(|()| {
             // SAFETY: the statement is prepared and bound.
             let width = unsafe { ffi::sqlite3_column_count(s) };
-            let mut values = Vec::with_capacity(width as usize);
             loop {
                 match unsafe { ffi::sqlite3_step(s) } {
                     ffi::SQLITE_ROW => {
-                        values.clear();
-                        values.extend((0..width).map(|i| self.column(s, i)));
-                        row(&values);
+                        // column owns its text and blobs before the next step. Give the
+                        // caller that row directly so it needn't copy those bytes again.
+                        row((0..width).map(|i| self.column(s, i)).collect());
                     }
                     ffi::SQLITE_DONE => return Ok(()),
                     _ => return Err(self.failure()),
@@ -193,7 +192,7 @@ impl Db {
     /// The rows `sql` returns.
     pub(crate) fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
         let mut out = Vec::new();
-        self.run(sql, params, |row| out.push(row.to_vec()))?;
+        self.run(sql, params, |row| out.push(row))?;
         Ok(out)
     }
 
@@ -207,7 +206,7 @@ impl Db {
         let mut before = self.altered.get();
         self.run(sql, params, |row| {
             let now = self.altered.get();
-            out.push((row.to_vec(), now != before));
+            out.push((row, now != before));
             before = now;
         })?;
         Ok(out)
@@ -440,8 +439,13 @@ pub(crate) fn stored(value: &Value) -> (Value, Value) {
 }
 
 pub(crate) fn loaded(value: &Value, kind: &Value) -> Result<Value> {
-    match (kind, value) {
-        (Value::Int(0), v) => Ok(v.clone()),
+    decode(Cow::Borrowed(value), kind)
+}
+
+/// Keep an owned payload where the caller is consuming the row, as in the outbox.
+pub(crate) fn decode(value: Cow<'_, Value>, kind: &Value) -> Result<Value> {
+    match (kind, value.as_ref()) {
+        (Value::Int(0), _) => Ok(value.into_owned()),
         (Value::Int(1), Value::Blob(bytes)) => Gid::from_slice(bytes)
             .map(Value::Ref)
             .ok_or_else(|| Error::Corrupt("a reference is not 16 bytes".into())),

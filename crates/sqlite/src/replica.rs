@@ -7,6 +7,7 @@
 //! (`fongo_ids`); the rows the application wrote since the last collect (`fongo_dirty`, filled by
 //! triggers); and the entities whose rows wait (`fongo_held`).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +22,7 @@ use crate::adopt;
 use crate::collect::{
     Edits, Minted, Place, last_adopted, marked_at, marked_past, marked_through, written_at,
 };
-use crate::db::{Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored};
+use crate::db::{Db, as_gid, as_int, as_text, decode, loaded, main_table, quoted, stored};
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
@@ -513,16 +514,24 @@ fn base_of(
     Ok(Some((base, loaded(&r[2], &r[3])?, as_clock(&r[4])?)))
 }
 
-/// A change as the outbox stores it: collection, gid, field, value, whether it is a reference,
-/// and clock.
-fn outboxed(r: &[Value]) -> Result<Change> {
-    Ok(Change {
-        collection: as_text(&r[0])?.to_string(),
-        gid: as_gid(&r[1])?,
-        field: as_text(&r[2])?.to_string(),
-        value: loaded(&r[3], &r[4])?,
-        clock: as_clock(&r[5])?,
-    })
+/// Consume the selected row so the change keeps its strings and payload.
+fn outboxed(row: Vec<Value>) -> Result<(i64, Change)> {
+    let [seq, collection, gid, field, value, kind, clock]: [Value; 7] = row
+        .try_into()
+        .map_err(|_| Error::Corrupt("expected seven outbox columns".into()))?;
+    let (Value::Text(collection), Value::Text(field)) = (collection, field) else {
+        return Err(Error::Corrupt("expected text".into()));
+    };
+    Ok((
+        as_int(&seq)?,
+        Change {
+            collection,
+            gid: as_gid(&gid)?,
+            field,
+            value: decode(Cow::Owned(value), &kind)?,
+            clock: as_clock(&clock)?,
+        },
+    ))
 }
 
 /// Whether two changes are of one entity at one clock: of one write, where they write a set.
@@ -3305,9 +3314,11 @@ impl Replica {
                 )?;
                 let mut outbox = Outbox::default();
                 let plain = recorded_plain(db)?;
+                outbox.changes.reserve(rows.len());
                 for r in rows {
-                    outbox.through = as_int(&r[0])?;
-                    outbox.changes.push(outboxed(&r[1..])?);
+                    let (through, change) = outboxed(r)?;
+                    outbox.through = through;
+                    outbox.changes.push(change);
                 }
                 outbox.files = files_set(&plain, &outbox.changes);
                 self.cuts(db, &mut outbox, limit)?;
@@ -4435,7 +4446,8 @@ impl Replica {
     ///
     /// Use this to remember which entity a local record referred to. A row retained after
     /// a merge can still have its own id where [`Replica::gids_of`] gives the group's id.
-    /// The mapping reflects the kernel's last observation. A pending insertion can have no
+    /// A merge can also replace a mapping, even if both rows remain. Save any original
+    /// ids you need before merging. A pending insertion can have no
     /// mapping yet, and a pending deletion or reuse of an id can still have the old one.
     /// Collect first if the caller needs those changes reflected.
     pub async fn mapped_gids(
@@ -4780,5 +4792,40 @@ fn resent_alias_clock(collection: &str, from: Gid, to: Gid, first: Hlc) -> Hlc {
     match first.counter.checked_add(1) {
         Some(counter) => at(first.wall_ms, counter),
         None => at(first.wall_ms.saturating_add(1), 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbox_changes_keep_the_decoded_text_and_blob_buffers() {
+        let clock = Hlc {
+            wall_ms: 1,
+            counter: 2,
+            node: Gid([3; 16]),
+        };
+        let bytes = |v: &Value| match v {
+            Value::Text(t) => t.as_ptr(),
+            Value::Blob(b) => b.as_ptr(),
+            _ => panic!("expected text or a blob"),
+        };
+        for payload in [Value::Text("a\0b".into()), Value::Blob(vec![0, 255, 0])] {
+            let original = bytes(&payload);
+            let (through, change) = outboxed(vec![
+                Value::Int(7),
+                Value::Text("items".into()),
+                Value::Blob(vec![4; 16]),
+                Value::Text("data".into()),
+                payload,
+                Value::Int(0),
+                Value::Text(clock.encode()),
+            ])
+            .unwrap();
+            assert_eq!(through, 7);
+            assert_eq!(change.clock, clock);
+            assert_eq!(bytes(&change.value), original);
+        }
     }
 }

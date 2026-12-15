@@ -158,9 +158,10 @@ collections, and 28% more the first time.
 
 When a local record refers to a minted row, choose which identity it needs. Use
 `Replica::gids_of` to compare records by the group they belong to. Use
-`Replica::mapped_gids` to remember the entity recorded for each local id, even when two
-merged rows remain in the table because another table references both. Both return one
-optional id per input, in order, from one snapshot. A mapping can lag a local insert,
+`Replica::mapped_gids` for the entity currently recorded for each local id. A merge can
+change that mapping, even if a foreign key keeps both rows in the table. If you need the
+original ids, save them before merging. Both calls return one optional id per input,
+in order, from one snapshot. A mapping can lag a local insert,
 deletion or reuse until collection. Read it in the same transaction as the record that
 will use it, and check that the record still refers to that row.
 
