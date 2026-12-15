@@ -145,6 +145,60 @@ async fn changes_not_acknowledged_are_undelivered_until_they_are() {
     assert_eq!(r.undelivered(&mut c).await.unwrap(), None);
 }
 
+/// The caller can lose an acknowledgement on rollback or repeat it after a restart.
+/// Only the prefix it delivered may disappear, even if the outbox was empty in between.
+#[tokio::test]
+async fn a_retried_acknowledgement_cannot_take_a_later_edit() {
+    let options = SqliteConnectOptions::new()
+        .filename(scratch("retry").join("local.db"))
+        .create_if_missing(true);
+    let r = replica();
+    let mut c = options.connect().await.unwrap();
+    run(&mut c, SCHEMA).await;
+    r.install(&mut c).await.unwrap();
+    let before = r.mark(&mut c).await.unwrap();
+    let mut tx = c.begin().await.unwrap();
+    run(&mut tx, "INSERT INTO books VALUES (1, 'aborted', NULL)").await;
+    assert!(r.mark(&mut tx).await.unwrap() > before);
+    tx.rollback().await.unwrap();
+    assert_eq!(r.mark(&mut c).await.unwrap(), before);
+
+    run(&mut c, "INSERT INTO books VALUES (1, 'first', NULL)").await;
+    r.collect(&mut c).await.unwrap();
+    let sent = r.outbox(&mut c, 100).await.unwrap();
+    assert!(!sent.changes.is_empty());
+    let mut other = memory().await;
+    r.install(&mut other).await.unwrap();
+    r.apply(&mut other, &sent.changes).await.unwrap();
+
+    let mut tx = c.begin().await.unwrap();
+    r.acknowledge(&mut tx, sent.through).await.unwrap();
+    assert!(r.undelivered(&mut tx).await.unwrap().is_none());
+    tx.rollback().await.unwrap();
+    c.close().await.unwrap();
+
+    let mut c = options.connect().await.unwrap();
+    let retry = r.outbox(&mut c, 100).await.unwrap();
+    assert_eq!(retry.changes, sent.changes);
+    assert_eq!(retry.through, sent.through);
+    let repeated = r.apply(&mut other, &retry.changes).await.unwrap();
+    assert!(repeated.touched.is_empty());
+    r.acknowledge(&mut c, retry.through).await.unwrap();
+    assert!(r.undelivered(&mut c).await.unwrap().is_none());
+
+    run(&mut c, "UPDATE books SET title = 'second'").await;
+    r.collect(&mut c).await.unwrap();
+    r.acknowledge(&mut c, sent.through).await.unwrap();
+    let next = r.outbox(&mut c, 100).await.unwrap();
+    assert!(next.through > sent.through);
+    r.apply(&mut other, &next.changes).await.unwrap();
+    let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books")
+        .fetch_all(&mut other)
+        .await
+        .unwrap();
+    assert_eq!(titles, ["second"]);
+}
+
 #[tokio::test]
 async fn a_row_held_back_is_left_out_until_it_is_written_again() {
     for steps in [false, true] {

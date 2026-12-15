@@ -3500,6 +3500,13 @@ impl Replica {
         .await
     }
 
+    /// Removes the outbox prefix ending at [`Outbox::through`]. Pass the value from the
+    /// batch actually delivered, only after every change in it is safe on the server.
+    /// Repeating it on the same installed database leaves later changes pending, even if
+    /// the outbox emptied in between. Discard outstanding acknowledgements when replacing
+    /// the database, restoring a backup or uninstalling the replica.
+    ///
+    /// Conflict bases have a separate lifetime. See [`Replica::release_bases`].
     pub async fn acknowledge(&self, conn: &mut SqliteConnection, through: i64) -> Result<()> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {

@@ -943,6 +943,9 @@ so a run is repeatable; `make deep` passes a new seed each time and prints it.
 
 ## Verification
 
+Follow [one write through a retry and recovery](docs/recovery.md) for the guarantees at
+each transaction boundary, the evidence for them and what a custom sync loop must do.
+
 One chain, each link checked against the one above it:
 
 1. **Laws, in [Lean 4](https://lean-lang.org).** `lean/` restates the core: clocks, registers
