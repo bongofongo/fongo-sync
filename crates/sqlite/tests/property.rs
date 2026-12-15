@@ -248,6 +248,26 @@ struct Peer {
     judged_at: Option<model::Merge>,
 }
 
+/// A copy made while merging a batch. The original must still be identifiable on a
+/// member of this group lost with its owner. A fresh clock or a changed value is an edit.
+fn moved_on_apply(ch: &Change, taken: &[Change], now: &model::Merge) -> bool {
+    let Some(to) = now.entities.get(&ch.gid).filter(|m| m.live) else {
+        return false;
+    };
+    taken.iter().any(|from| {
+        from.collection == ch.collection
+            && from.gid != ch.gid
+            && from.clock == ch.clock
+            && from.field == ch.field
+            && from.value == ch.value
+            && now.entities.get(&from.gid).is_some_and(|m| {
+                m.canonical == to.canonical
+                    && !m.live
+                    && !matches!(m.registers.get(DELETED), Some((Value::Int(1), _)))
+            })
+    })
+}
+
 impl Peer {
     /// A replica whose tables hold `rows` before the kernel is installed.
     /// `step` is the rows each step collects, `None` to collect whole; left out, the world picks.
@@ -530,7 +550,9 @@ impl Peer {
     /// group of which that member is one, as an edit goes to every live member. A write to an
     /// owner field goes to every member, and one to an entity the bundle makes to it. What the
     /// application writes between two steps is collected as by a later collect, so the writes
-    /// collected before it are judged before it.
+    /// collected before it are judged before it. An apply collects local edits first, then
+    /// merges its incoming batch. A write moved by that merge needs a destination live
+    /// after the batch, which can revive a member or change its group.
     async fn living(&mut self) -> Result<(), String> {
         let before = self.held_before.take();
         let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
@@ -543,12 +565,14 @@ impl Peer {
             return Ok(());
         }
         let schema = self.replica.registry().model_schema();
+        let applying = before.is_some();
         let mut held = match before {
             Some(held) => held,
             None => self.holding().await,
         };
         held.extend(fresh.iter().map(|ch| (*ch).clone()));
         let merge = model::merge(&schema, &held);
+        let mut after = None;
         let owner = |ch: &Change| {
             schema.collection(&ch.collection).is_some_and(|c| {
                 c.fields
@@ -584,6 +608,18 @@ impl Peer {
                         .is_some_and(|m| m.live && m.canonical == e.canonical)
             });
             if !e.live && shown && !made && !reached && !owner(ch) {
+                if applying {
+                    // Require evidence of the original write on another member. A new
+                    // local edit still has to reach a member live at collection time.
+                    let now = after.get_or_insert_with(|| {
+                        let mut seen = self.taken.clone();
+                        seen.extend(outbox.changes.iter().cloned());
+                        model::merge(&schema, &seen)
+                    });
+                    if moved_on_apply(ch, &self.taken, now) {
+                        continue;
+                    }
+                }
                 return Err(format!(
                     "{} {:?}.{} = {:?} at {:?} went to a member that is not live, where its \
                      group has one that is",
@@ -3230,6 +3266,64 @@ fn a_reference_sent_while_its_row_waits_on_a_later_write_counts_as_sent() {
         (3, SetTitle(0, 0)),
     ];
     run(9069292581118449834, &script).unwrap();
+}
+
+/// A and B are one book. A's shelf is gone. One apply revives that shelf, deletes B's
+/// shelf and joins C, whose shelf is also gone. C's title moves to A at its original
+/// clock. A is the only live destination after the apply and was dead before it.
+#[tokio::test]
+async fn an_apply_moves_an_incoming_title_to_the_member_it_revives() {
+    let world = World::stepping_back(1, 0, 0);
+    let mut peer = Peer::new(&world, 0, SCHEMA, &[], 1, Some(Some(1))).await;
+    peer.judging = true;
+    let [a, b, c, x, y, z] = [1, 2, 3, 4, 5, 6].map(|n| Gid([n; 16]));
+    let change = |collection: &str, gid, field: &str, value, wall_ms| Change {
+        collection: collection.into(),
+        gid,
+        field: field.into(),
+        value,
+        clock: Hlc {
+            wall_ms,
+            counter: 0,
+            node: Gid([9; 16]),
+        },
+    };
+    peer.apply(&[
+        change("shelves", x, DELETED, Value::Int(1), 1),
+        change("shelves", y, DELETED, Value::Int(0), 2),
+        change("books", a, DELETED, Value::Int(0), 3),
+        change("books", a, "shelf_id", Value::Ref(x), 3),
+        change("books", b, DELETED, Value::Int(0), 4),
+        change("books", b, "shelf_id", Value::Ref(y), 4),
+        change("books", b, ALIAS, Value::Ref(a), 5),
+    ])
+    .await
+    .unwrap();
+    let title = change("books", c, "title", Value::Text("new".into()), 10);
+    peer.apply(&[
+        change("shelves", x, DELETED, Value::Int(0), 6),
+        change("shelves", y, DELETED, Value::Int(1), 7),
+        change("shelves", z, DELETED, Value::Int(1), 8),
+        change("books", c, DELETED, Value::Int(0), 9),
+        change("books", c, "shelf_id", Value::Ref(z), 9),
+        title.clone(),
+        change("books", c, ALIAS, Value::Ref(a), 11),
+    ])
+    .await
+    .unwrap();
+    let out = peer.replica.outbox(&mut peer.conn, u32::MAX).await.unwrap();
+    let mut copy = Change { gid: a, ..title };
+    assert_eq!(out.changes, [copy.clone()]);
+    let now = model::merge(
+        &peer.replica.registry().model_schema(),
+        &peer.holding().await,
+    );
+    assert!(moved_on_apply(&copy, &peer.taken, &now));
+    copy.clock.counter += 1;
+    assert!(!moved_on_apply(&copy, &peer.taken, &now));
+    copy.clock.counter -= 1;
+    copy.value = Value::Text("edited".into());
+    assert!(!moved_on_apply(&copy, &peer.taken, &now));
 }
 
 /// Found at 4,000 cases with seed 20261119. The application changes a book's author while the
