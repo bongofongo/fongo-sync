@@ -55,7 +55,7 @@ pub fn runtime() -> tokio::runtime::Runtime {
 /// Runs each statement, failing on the first error.
 pub async fn execute(conn: &mut SqliteConnection, statements: &[String]) -> Result<(), String> {
     for sql in statements {
-        sqlx::query(sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
             .execute(&mut *conn)
             .await
             .map_err(|e| format!("{sql}: {e}"))?;

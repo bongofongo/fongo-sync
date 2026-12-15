@@ -39,7 +39,10 @@ fn registry() -> Registry {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(conn)
+        .await
+        .unwrap();
 }
 
 async fn database(world: &World, n: u64) -> SqliteConnection {

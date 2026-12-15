@@ -63,7 +63,7 @@ async fn tables(conn: &mut SqliteConnection) -> Vec<Vec<Vec<Value>>> {
 async fn database(world: &World, n: u64) -> SqliteConnection {
     let mut conn = world.connect(n).await;
     for sql in library::SCHEMA {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     conn
 }
@@ -116,7 +116,10 @@ async fn finish_migrated(
     .await;
     let mut other = database(world, 7).await;
     for sql in migration {
-        sqlx::query(sql).execute(&mut other).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&mut other)
+            .await
+            .unwrap();
     }
     replica.install(&mut other).await.unwrap();
     replica.apply(&mut other, &outbox).await.unwrap();
@@ -665,11 +668,15 @@ fn layouts_three_to_six_are_upgraded_in_place() {
                 replica.inspect(&mut a).await.unwrap(),
             );
             // As layout 4, or 3, laid its tables down.
-            let set = format!("UPDATE fongo_meta SET value = {layout} WHERE key = 'layout'");
             if layout < 6 {
                 support::unnumbered_marks(&mut a).await;
             }
-            let mut downgrade = vec![set.as_str()];
+            sqlx::query("UPDATE fongo_meta SET value = ? WHERE key = 'layout'")
+                .bind(layout)
+                .execute(&mut a)
+                .await
+                .unwrap();
+            let mut downgrade = Vec::new();
             if layout < 5 {
                 downgrade.extend([
                     "DROP INDEX fongo_shadow_files",
@@ -1033,7 +1040,7 @@ fn a_migration_while_records_wait() {
                 before.suspend(conn).await.unwrap();
                 w.later(1);
                 for sql in migration {
-                    sqlx::query(sql).execute(&mut *conn).await.unwrap();
+                    sqlx::query(*sql).execute(&mut *conn).await.unwrap();
                 }
                 after
                     .resume(conn, fongo_sync_sqlite::Resume::Baseline)

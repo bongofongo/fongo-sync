@@ -449,9 +449,9 @@ async fn add_columns(
 ) -> Result<(), Error> {
     for (name, kind) in columns {
         if !has_column(conn, table, name).await? {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER TABLE main.{table} ADD COLUMN {name} {kind}"
-            ))
+            )))
             .execute(&mut *conn)
             .await?;
         }
@@ -1372,10 +1372,12 @@ pub(crate) async fn resend_all(
         "fongo_client_passed",
         "fongo_client_retiring",
     ] {
-        sqlx::query(&format!("DELETE FROM main.{table} WHERE library = ?"))
-            .bind(&library.0[..])
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM main.{table} WHERE library = ?"
+        )))
+        .bind(&library.0[..])
+        .execute(&mut *tx)
+        .await?;
     }
     let sent = replica.resend(&mut tx).await?;
     tx.commit().await?;
@@ -1448,10 +1450,12 @@ pub(crate) async fn move_library(
         "fongo_client_downloads",
         "fongo_client_named",
     ] {
-        sqlx::query(&format!("DELETE FROM main.{table} WHERE library = ?"))
-            .bind(from)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM main.{table} WHERE library = ?"
+        )))
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
     }
     // The state now holds changes from outside `to`'s log, so it is never judged by that log.
     sqlx::query("DELETE FROM main.fongo_client_retiring WHERE library = ?")

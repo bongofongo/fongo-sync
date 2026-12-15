@@ -77,7 +77,10 @@ impl<H: Hooks> Shelf<H> {
 
     async fn exec(&self, sql: &str) {
         let mut conn = self.conn().await;
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
     }
 

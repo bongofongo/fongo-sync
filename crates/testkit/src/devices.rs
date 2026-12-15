@@ -34,7 +34,7 @@ impl Device {
     }
 
     /// A database in memory, with foreign keys enforced, in which each statement of `schema` is
-    /// run in turn before `replica` is installed over it.
+    /// run in turn before `replica` is installed over it. Supply trusted test SQL.
     pub async fn in_memory(
         schema: &[&str],
         replica: Replica,
@@ -46,8 +46,8 @@ impl Device {
             .connect()
             .await
             .map_err(sql)?;
-        for statement in schema {
-            sqlx::query(statement)
+        for &statement in schema {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
                 .execute(&mut conn)
                 .await
                 .map_err(sql)?;
@@ -55,9 +55,9 @@ impl Device {
         Device::install(conn, replica, credentials).await
     }
 
-    /// Runs one statement, as the application would write.
+    /// Runs one trusted SQL statement from the test fixture.
     pub async fn execute(&mut self, statement: &str) -> Result<u64, Error> {
-        let done = sqlx::query(statement)
+        let done = sqlx::query(sqlx::AssertSqlSafe(statement))
             .execute(&mut self.conn)
             .await
             .map_err(sql)?;
@@ -126,7 +126,7 @@ impl Device {
                 });
             }
             let query = format!("SELECT {} FROM {}", columns.join(", "), quoted(&c.table));
-            let rows: Vec<SqliteRow> = sqlx::query(&query)
+            let rows: Vec<SqliteRow> = sqlx::query(sqlx::AssertSqlSafe(query))
                 .fetch_all(&mut self.conn)
                 .await
                 .map_err(sql)?;

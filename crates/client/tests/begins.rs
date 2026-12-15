@@ -16,11 +16,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("begin.rs", "Ok(conn.begin().await?)", "`reading`"),
     (
         "sync.rs",
-        "let _ = sqlx::query(\"BEGIN\").execute(&mut *tx).await;",
-        "`abandon` opens a transaction only for the rollback sqlx makes on drop to end",
-    ),
-    (
-        "sync.rs",
         "\"SAVEPOINT fongo_client_watch\",",
         "`begin_watch` marks a step inside a sync's own transaction, which began writing",
     ),

@@ -369,12 +369,18 @@ impl<S: CredentialStore> Shelf<S> {
 
     async fn exec(&self, sql: &str) {
         let mut conn = self.conn().await;
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
 
     async fn rows(&self, sql: &str) -> Vec<String> {
         let mut conn = self.conn().await;
-        sqlx::query_scalar(sql).fetch_all(&mut conn).await.unwrap()
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&mut conn)
+            .await
+            .unwrap()
     }
 
     async fn titles(&self) -> Vec<String> {

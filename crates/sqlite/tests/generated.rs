@@ -957,7 +957,10 @@ async fn peer_on(
 ) -> support::peer::Peer {
     let mut conn = clocks.connect(n).await;
     for sql in schema {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
     let mut peer = support::peer::Peer {
         conn,

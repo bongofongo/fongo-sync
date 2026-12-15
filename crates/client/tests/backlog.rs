@@ -130,7 +130,10 @@ async fn write_books(conn: &mut SqliteConnection, books: u64) {
                      INSERT INTO notes (id, book_id, body) SELECT i, i, 'a note on book ' || i FROM n"
                 )
             };
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -274,7 +277,10 @@ async fn script(conn: &mut SqliteConnection, books: u64) {
         "UPDATE books SET year = 1871 WHERE id % 11 = 0".to_string(),
     ] {
         std::thread::sleep(Duration::from_millis(3));
-        sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
     }
 }
 
@@ -461,7 +467,10 @@ async fn chained_writes(conn: &mut SqliteConnection, rows: u64, shape: &str) {
     }
     sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
     for sql in writes {
-        sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
     }
     commit(conn).await;
 }
@@ -491,7 +500,10 @@ async fn mixed_writes(conn: &mut SqliteConnection, rows: u64, round: u64) {
                         i, i, i, i, i * 0.5, i * 0.25 FROM n"
             ),
         ] {
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -580,7 +592,9 @@ fn every_20_ms(
             let (mut n, mut failed, mut worst) = (0, 0, Duration::ZERO);
             let mut due = Instant::now();
             while !stop.load(Ordering::Relaxed) {
-                let done = sqlx::query(sql).execute(&mut conn).await;
+                let done = sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(&mut conn)
+                    .await;
                 n += 1;
                 failed += usize::from(done.is_err());
                 worst = worst.max(due.elapsed());
@@ -759,19 +773,21 @@ async fn measure_backlog() {
         .connect()
         .await
         .unwrap();
-    sqlx::query(&format!("PRAGMA journal_mode = {journal}"))
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA journal_mode = {journal}"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "PRAGMA busy_timeout = {}",
         busy.as_millis().max(5_000)
-    ))
+    )))
     .execute(&mut conn)
     .await
     .unwrap();
     for sql in MIXED {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     let replica = Replica::new(mixed());
     replica.install(&mut conn).await.unwrap();
@@ -1056,12 +1072,14 @@ async fn measure_first_install() {
         .connect()
         .await
         .unwrap();
-    sqlx::query(&format!("PRAGMA journal_mode = {journal}"))
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA journal_mode = {journal}"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     for sql in LIBRARY {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     let seq = format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {books})"
@@ -1080,7 +1098,10 @@ async fn measure_first_install() {
         ),
         "UPDATE highlights SET reading_id = id WHERE id % 3 = 0".into(),
     ] {
-        sqlx::query(&sql).execute(&mut conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
     let began = Instant::now();
     sqlx::query("BEGIN IMMEDIATE")
@@ -1092,10 +1113,10 @@ async fn measure_first_install() {
         ("highlights", "book_id, text, pos"),
         ("notes", "book_id, body"),
     ] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TEMP TABLE copy_{table} AS
              SELECT json_array(id) AS key, json_array({columns}) AS image FROM {table}"
-        ))
+        )))
         .execute(&mut conn)
         .await
         .unwrap();
@@ -1166,11 +1187,11 @@ impl Apply for Busy {
     async fn between(&mut self, conn: &mut SqliteConnection) -> Result<(), Error> {
         let from = self.next;
         self.next += 150;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH RECURSIVE n(i) AS (SELECT {from} UNION ALL SELECT i + 1 FROM n WHERE i < {})
              INSERT INTO settings SELECT 'key ' || i, 'v' FROM n",
             from + 149
-        ))
+        )))
         .execute(conn)
         .await?;
         Ok(())

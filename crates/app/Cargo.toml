@@ -2,8 +2,7 @@
 name = "fongo-sync-app"
 version.workspace = true
 edition.workspace = true
-# `File::try_lock`, for the sync lock across processes.
-rust-version = "1.89"
+rust-version = "1.94"
 publish.workspace = true
 license.workspace = true
 

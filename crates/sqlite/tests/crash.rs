@@ -49,7 +49,10 @@ fn upgraded() -> Registry {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(conn)
+        .await
+        .unwrap();
 }
 
 /// Every object in the schema and every row of every table, the kernel's included.
@@ -647,7 +650,7 @@ async fn no_transaction_left(conn: &mut SqliteConnection) -> Result<(), String> 
         .await
         .map_err(|e| format!("BEGIN: {e}"))?;
     for savepoint in ["fongo", "fongo_step"] {
-        if sqlx::query(&format!("RELEASE {savepoint}"))
+        if sqlx::query(sqlx::AssertSqlSafe(format!("RELEASE {savepoint}")))
             .execute(&mut *conn)
             .await
             .is_ok()
@@ -685,7 +688,7 @@ async fn a_step_stopped_at_any_statement_leaves_no_transaction_open() {
         statements.stop_at(0);
         for savepoint in ["fongo", "fongo_step"] {
             assert!(
-                sqlx::query(&format!("RELEASE {savepoint}"))
+                sqlx::query(sqlx::AssertSqlSafe(format!("RELEASE {savepoint}")))
                     .execute(&mut conn)
                     .await
                     .is_err(),

@@ -73,13 +73,16 @@ async fn database() -> SqliteConnection {
         .await
         .unwrap();
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     conn
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(conn)
+        .await
+        .unwrap();
 }
 
 async fn drain(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {

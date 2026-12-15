@@ -223,7 +223,7 @@ pub fn possible(spec: &Spec) -> Vec<WriteKind> {
 /// Reads rows, failing on any error.
 pub async fn read(conn: &mut SqliteConnection, sql: &str) -> Result<Vec<Vec<Value>>, String> {
     use sqlx::{Row as _, ValueRef};
-    let found = sqlx::query(sql)
+    let found = sqlx::query(sqlx::AssertSqlSafe(sql))
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| format!("{sql}: {e}"))?;

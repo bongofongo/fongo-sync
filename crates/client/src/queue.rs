@@ -259,7 +259,9 @@ pub(crate) async fn due(
         columns(queue),
         queue.table()
     );
-    let mut q = sqlx::query(&sql).bind(&library.0[..]).bind(at(now));
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&library.0[..])
+        .bind(at(now));
     if let Some(row) = after {
         q = match queue {
             Queue::Uploads => q
@@ -287,10 +289,10 @@ pub(crate) async fn count_due(
     library: LibraryId,
     now: u64,
 ) -> Result<usize, Error> {
-    let n: i64 = sqlx::query_scalar(&format!(
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {} WHERE library = ? AND retry_at <= ?",
         queue.table()
-    ))
+    )))
     .bind(&library.0[..])
     .bind(at(now))
     .fetch_one(&mut *conn)
@@ -305,11 +307,11 @@ pub(crate) async fn row(
     library: LibraryId,
     file: &FileRef,
 ) -> Result<Option<Queued>, Error> {
-    let found = sqlx::query(&format!(
+    let found = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM {} WHERE library = ? AND hash = ? AND size = ?",
         columns(queue),
         queue.table()
-    ))
+    )))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -460,11 +462,11 @@ pub(crate) async fn release(
     file: &FileRef,
     token: &[u8; 16],
 ) -> Result<(), Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET lease_owner = NULL
           WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
         queue.table()
-    ))
+    )))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -494,12 +496,12 @@ pub(crate) async fn park(
     retry_at: u64,
     token: &[u8; 16],
 ) -> Result<(), Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET refusal = ?, tries = tries + 1,
             retry_at = CASE WHEN added = ? THEN ? ELSE retry_at END, lease_owner = NULL
          WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
         queue.table()
-    ))
+    )))
     .bind(refusal.and_then(FileRefusal::code))
     .bind(row.added)
     .bind(at(retry_at))

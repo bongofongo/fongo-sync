@@ -84,12 +84,14 @@ impl Dev {
 
     /// Writes a book whose `field` names `file`.
     async fn book(&mut self, title: &str, field: &str, file: FileRef) {
-        sqlx::query(&format!("INSERT INTO books (title, {field}) VALUES (?, ?)"))
-            .bind(title)
-            .bind(file.encode())
-            .execute(&mut self.conn)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO books (title, {field}) VALUES (?, ?)"
+        )))
+        .bind(title)
+        .bind(file.encode())
+        .execute(&mut self.conn)
+        .await
+        .unwrap();
     }
 
     async fn upload(&mut self, server: &Server) -> Result<TransferReport, Error> {
@@ -144,10 +146,10 @@ impl Dev {
             "fongo_client_uploads" => ("queued_at, hash, size", "0"),
             _ => ("requested DESC, size, queued_at, hash", "chunks_done"),
         };
-        let rows: Vec<RawRow> = sqlx::query_as(&format!(
+        let rows: Vec<RawRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT hash, size, tries, retry_at, refusal, {progress}, lease_owner IS NOT NULL
                FROM {table} ORDER BY {order}"
-        ))
+        )))
         .fetch_all(&mut self.conn)
         .await
         .unwrap();
@@ -2235,9 +2237,9 @@ async fn layout_of(dev: &mut Dev) -> i64 {
 
 /// Every row of `table`, as text, in order.
 async fn rows_of(dev: &mut Dev, table: &str) -> Vec<String> {
-    let columns: Vec<String> = sqlx::query_scalar(&format!(
+    let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
-    ))
+    )))
     .fetch_all(&mut dev.conn)
     .await
     .unwrap();
@@ -2246,10 +2248,12 @@ async fn rows_of(dev: &mut Dev, table: &str) -> Vec<String> {
         .map(|c| format!("coalesce(quote({c}), 'NULL')"))
         .collect::<Vec<_>>()
         .join(" || ',' || ");
-    sqlx::query_scalar(&format!("SELECT {row} FROM {table} ORDER BY 1"))
-        .fetch_all(&mut dev.conn)
-        .await
-        .unwrap()
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {row} FROM {table} ORDER BY 1"
+    )))
+    .fetch_all(&mut dev.conn)
+    .await
+    .unwrap()
 }
 
 /// Tables a build of layout 5 wrote, which queued no downloads and kept no partial file's token,
@@ -2453,7 +2457,7 @@ async fn a_row_set_aside_or_finished_after_the_queue_was_read_is_passed_over() {
                     ),
                     _ => "SELECT ?".to_owned(),
                 };
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
                     .bind(&file(2).hash.0[..])
                     .execute(&mut other)
                     .await
@@ -3590,7 +3594,7 @@ async fn named_anew_while_the_look_asks(field: &str) {
     let (report, ()) = tokio::join!(b.upload(&server), async {
         hold.reached().await;
         for value in [None, Some(file.encode())] {
-            sqlx::query(&format!("UPDATE books SET {field} = ?"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE books SET {field} = ?")))
                 .bind(value)
                 .execute(&mut other)
                 .await

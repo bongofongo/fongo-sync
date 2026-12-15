@@ -119,11 +119,11 @@ async fn claim(
     let fresh = PartialToken(random_request_nonce().map_err(|_| Error::Randomness)?);
     let size = size_of(file)?;
     write(conn, async |tx: &mut SqliteConnection| {
-        let found = sqlx::query(&format!(
+        let found = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until,
                     retry_at
                FROM main.fongo_client_downloads WHERE {KEY}"
-        ))
+        )))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size)
@@ -149,11 +149,11 @@ async fn claim(
             Some(token) if accepting || !other => (token, chunks_done, None),
             stale => (fresh, 0, stale),
         };
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE main.fongo_client_downloads
                 SET partial = ?4, chunks_done = ?5, lease_owner = ?6, lease_until = ?7
               WHERE {KEY}"
-        ))
+        )))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size)
@@ -184,10 +184,10 @@ async fn progress<T: Transport, N: Fn() -> u64 + Sync>(
     token: &PartialToken,
     chunks: u64,
 ) -> Result<bool, Error> {
-    let updated = sqlx::query(&format!(
+    let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE main.fongo_client_downloads SET chunks_done = ?4, lease_owner = ?5, lease_until = ?6
           WHERE {KEY} AND partial IS ?7 AND accepting = 0"
-    ))
+    )))
     .bind(&run.library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -215,10 +215,10 @@ async fn let_go<S: FileStore>(
     let named = write(conn, async |tx: &mut SqliteConnection| {
         let mut named = 0;
         if let Some(added) = delete {
-            named += sqlx::query(&format!(
+            named += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM main.fongo_client_downloads
                   WHERE {KEY} AND partial IS ?4 AND added = ?5"
-            ))
+            )))
             .bind(&library.0[..])
             .bind(&file.hash.0[..])
             .bind(size_of(file)?)
@@ -228,10 +228,10 @@ async fn let_go<S: FileStore>(
             .await?
             .rows_affected();
         }
-        named += sqlx::query(&format!(
+        named += sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
               WHERE {KEY} AND partial IS ?4"
-        ))
+        )))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size_of(file)?)
@@ -274,10 +274,10 @@ async fn mark<T: Transport, N: Fn() -> u64 + Sync>(
 ) -> Result<Marked, Error> {
     let (library, owner, until) = (run.library, run.token, run.now().saturating_add(LEASE_SECS));
     write(conn, async |tx: &mut SqliteConnection| {
-        let requested: Option<bool> = sqlx::query_scalar(&format!(
+        let requested: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT requested FROM main.fongo_client_downloads
               WHERE {KEY} AND partial IS ?4 AND accepting = 0"
-        ))
+        )))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size_of(file)?)
@@ -294,7 +294,7 @@ async fn mark<T: Transport, N: Fn() -> u64 + Sync>(
                 "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0
                   WHERE {KEY} AND partial IS ?4",
             ] {
-                sqlx::query(&sql.replace("{KEY}", KEY))
+                sqlx::query(sqlx::AssertSqlSafe(sql.replace("{KEY}", KEY)))
                     .bind(&library.0[..])
                     .bind(&file.hash.0[..])
                     .bind(size_of(file)?)
@@ -305,10 +305,10 @@ async fn mark<T: Transport, N: Fn() -> u64 + Sync>(
             }
             return Ok(Marked::Unwanted);
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE main.fongo_client_downloads SET accepting = 1, lease_owner = ?5, lease_until = ?6
               WHERE {KEY} AND partial IS ?4"
-        ))
+        )))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size_of(file)?)
@@ -338,7 +338,7 @@ async fn accepted<T: Transport, N: Fn() -> u64 + Sync>(
                 SET partial = NULL, chunks_done = 0, accepting = 0, lease_owner = NULL
               WHERE {KEY} AND partial IS ?4",
         ] {
-            sqlx::query(&sql.replace("{KEY}", KEY))
+            sqlx::query(sqlx::AssertSqlSafe(sql.replace("{KEY}", KEY)))
                 .bind(&library.0[..])
                 .bind(&file.hash.0[..])
                 .bind(size_of(file)?)

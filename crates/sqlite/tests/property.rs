@@ -274,7 +274,10 @@ impl Peer {
     ) -> Peer {
         let mut conn = world.connect(n).await;
         for sql in schema.iter().chain(rows) {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         }
         let mut peer = Peer {
             conn,
@@ -708,18 +711,20 @@ impl Peer {
 
     /// Runs the application's own write, which a constraint may refuse.
     async fn run(&mut self, sql: &str) {
-        let _ = sqlx::query(sql).execute(&mut self.conn).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut self.conn)
+            .await;
     }
 
     async fn lines(&mut self, sql: &str) -> Vec<String> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap()
     }
 
     async fn one(&mut self, sql: &str) -> Option<i64> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .fetch_optional(&mut self.conn)
             .await
             .unwrap()
@@ -727,10 +732,12 @@ impl Peer {
     }
 
     async fn pick(&mut self, table: &str, n: usize) -> Option<i64> {
-        let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT rowid FROM {table} ORDER BY 1"))
-            .fetch_all(&mut self.conn)
-            .await
-            .unwrap();
+        let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT rowid FROM {table} ORDER BY 1"
+        )))
+        .fetch_all(&mut self.conn)
+        .await
+        .unwrap();
         (!ids.is_empty()).then(|| ids[n % ids.len()])
     }
 
@@ -972,10 +979,12 @@ impl Peer {
 
     async fn declare(&mut self, which: usize, n: usize, m: usize) -> Result<(), String> {
         let collection = ["shelves", "authors", "books", "notes", "series"][which % 5];
-        let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM {collection} ORDER BY 1"))
-            .fetch_all(&mut self.conn)
-            .await
-            .unwrap();
+        let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM {collection} ORDER BY 1"
+        )))
+        .fetch_all(&mut self.conn)
+        .await
+        .unwrap();
         if ids.len() < 2 {
             return Ok(());
         }
@@ -2409,9 +2418,9 @@ async fn resent_shows_the_same(
     // as many changes as it keeps entries, of collections the registry has or lacks.
     let mut kept: std::collections::BTreeMap<(String, Gid, String), i64> = Default::default();
     for table in ["fongo_shadow", "fongo_foreign"] {
-        let rows: Vec<(String, Vec<u8>, String, i64)> = sqlx::query_as(&format!(
+        let rows: Vec<(String, Vec<u8>, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT collection, gid, field, count(*) FROM {table} GROUP BY collection, gid, field"
-        ))
+        )))
         .fetch_all(&mut from.conn)
         .await
         .unwrap();
@@ -2536,7 +2545,10 @@ async fn resent_shows_the_same(
     *databases += 1;
     let mut old = from.world.connect(*databases).await;
     for sql in schema {
-        sqlx::query(sql).execute(&mut old).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&mut old)
+            .await
+            .unwrap();
     }
     let older = Replica::new(older_registry());
     older.install(&mut old).await.unwrap();
@@ -3683,8 +3695,8 @@ async fn two_series_made_with_one_code_reach_another_replica_as_one() {
             let mut a = world.connect(2).await;
             let mut c = world.connect(0).await;
             for sql in SCHEMA {
-                sqlx::query(sql).execute(&mut a).await.unwrap();
-                sqlx::query(sql).execute(&mut c).await.unwrap();
+                sqlx::query(*sql).execute(&mut a).await.unwrap();
+                sqlx::query(*sql).execute(&mut c).await.unwrap();
             }
             let (before, after) = (Replica::new(registry(false)), Replica::new(registry(true)));
             before.install(&mut a).await.unwrap();
@@ -4408,7 +4420,7 @@ async fn a_tag_on_a_book_found_to_be_one_is_one_tag_in_steps() {
     let mut b = world.connect(1).await;
     for conn in [&mut a, &mut b] {
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut *conn).await.unwrap();
         }
         replica.install(&mut *conn).await.unwrap();
     }

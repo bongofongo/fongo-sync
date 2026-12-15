@@ -241,7 +241,7 @@ impl Peer {
     async fn new(world: &World, n: u64, step: Option<usize>) -> Peer {
         let mut conn = world.connect(n).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
         }
         let replica = Replica::new(registry());
         replica.install(&mut conn).await.unwrap();
@@ -390,7 +390,9 @@ async fn run(
     let mut batches: Vec<Vec<Change>> = Vec::new();
     if copied {
         for sql in Write::MakeShelf.sql(0) {
-            let _ = sqlx::query(&sql).execute(&mut peers[0].conn).await;
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut peers[0].conn)
+                .await;
         }
         peers[0].send(&mut batches).await?;
         peers[0].has = vec![true];
@@ -411,7 +413,9 @@ async fn run(
         let done = match *op {
             Op::Write(r, w) => {
                 for sql in w.sql(r) {
-                    let _ = sqlx::query(&sql).execute(&mut peers[r].conn).await;
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                        .execute(&mut peers[r].conn)
+                        .await;
                 }
                 if w == Write::Fold
                     && let Err(e) = peers[r].fold().await

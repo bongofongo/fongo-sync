@@ -17,6 +17,11 @@ nothing about any particular application.
 | `fongo-sync-http` | `HttpTransport`, the client's transport over HTTP (reqwest and rustls) for an application without an HTTP client of its own: only a server's root, `https://` but on this computer or a private network, no redirects or retries, every answer bounded, and nothing of a request's target, headers or body in an error or a log line. |
 | `fongo-sync-testkit` | for an application's tests: a server in memory that follows the protocol and can be told to fail as a real one does, served directly as a transport or on a loopback port; several replicas of the application's own schema synced through it, with a check that they converge; and seeded schedules of writes, syncs, delivery faults and devices going away mid-sync, played against those replicas or the application's own, with a check that they settle. |
 
+The SQLite adapter and crates that depend on it require Rust 1.94 and sqlx 0.9.1 or later
+in the 0.9 series. Applications sharing a connection must use the same sqlx version. The
+workspace pins `libsqlite3-sys` to 0.39.1 so the adapter uses the same SQLite handle as sqlx.
+Check other SQLite bindings when upgrading. The core and protocol do not depend on sqlx.
+
 An application declares its synced tables in a `Registry`, calls `Replica::install` when it opens
 its database, `Replica::collect` to turn local writes into changes, and `Replica::apply` to merge
 changes from elsewhere. Its schema is left as it is; the kernel keeps its state in tables prefixed
@@ -187,9 +192,10 @@ reads, once in a process, how the SQLite linked writes a few hundred reals that 
 apart, and under one that writes them otherwise an install refuses a registry keying a
 collection by a column of `REAL` affinity (declared `REAL`, `FLOAT` or `DOUBLE`, say), and every
 call refuses where it meets a real in a natural key, all with `Error::RealKeys` and before
-changing anything; the bundled SQLite of this workspace is such a release, so its own tests of
-real keys check the refusal, and `make test-sqlite SQLITE_SRC=<dir>` runs them under another. No
-key is read back through SQLite's JSON for its reals.
+changing anything. This workspace bundles SQLite 3.54.1 and tests real keys by default.
+Run `make test-sqlite SQLITE_SRC=<dir>` with an older amalgamation such as 3.46 to test refusal.
+`make test-sqlite-pair SQLITE_SRC=<dir>` alternates the bundled and older releases on the same
+database files to check refusal and recovery. No key is read back through SQLite's JSON for its reals.
 
 A database kept under a release writing fifteen digits, by an earlier build or by the capture
 triggers while this one refused, holds records and marks under that text, and two rows it writes

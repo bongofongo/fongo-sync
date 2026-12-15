@@ -54,12 +54,15 @@ fn file(n: u8) -> FileRef {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(conn)
+        .await
+        .unwrap();
 }
 
 /// Runs `sql` with `?1` bound to the encoded reference of `f`.
 async fn with_file(conn: &mut SqliteConnection, sql: &str, f: FileRef) {
-    sqlx::query(sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(f.encode())
         .execute(conn)
         .await
@@ -1304,7 +1307,11 @@ fn lookalikes() -> Registry {
 
 /// Runs `sql` with `?1` bound to `bytes`.
 async fn with_blob(conn: &mut SqliteConnection, sql: &str, bytes: Vec<u8>) {
-    sqlx::query(sql).bind(bytes).execute(conn).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(bytes)
+        .execute(conn)
+        .await
+        .unwrap();
 }
 
 /// Pages through `files` `limit` at a time, requiring every page's cursor to move on and the
@@ -1487,9 +1494,9 @@ async fn every_page_moves_on_whatever_the_sources_hold() {
             .await
             .unwrap()
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE books SET {field} = ?1 WHERE json_array(id) = '{id}'"
-        ))
+        )))
         .bind(value.clone())
         .execute(&mut b)
         .await

@@ -413,7 +413,9 @@ impl Node {
             {
                 later();
             }
-            let result = sqlx::query(sql).execute(&mut self.conn).await;
+            let result = sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut self.conn)
+                .await;
             let outcome = tally::classify(result, sql)?;
             any |= outcome == Outcome::Done;
             tally.statement(kind, outcome);
@@ -423,7 +425,10 @@ impl Node {
 
     /// Runs statements of a directed case, failing on any error.
     pub async fn run(&mut self, sql: &str) {
-        sqlx::raw_sql(sql).execute(&mut self.conn).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
     }
 
     pub async fn write(&mut self, spec: &Spec, w: &Write, tally: &mut Tally) -> Result<(), String> {

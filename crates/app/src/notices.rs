@@ -481,12 +481,13 @@ pub(crate) fn found_of(report: &SyncReport, at: i64) -> Found {
 
 /// Lays down the notices' tables where they are not.
 pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
+    // Only module constants and fixed SQL clauses enter formatted queries. Bind all notice data.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS main.{META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
-    ))
+    )))
     .execute(&mut *conn)
     .await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS main.{NOTICES} (
            id INTEGER PRIMARY KEY,
            kind TEXT NOT NULL,
@@ -497,12 +498,12 @@ pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
            data TEXT NOT NULL,
            UNIQUE (kind, key)
          )"
-    ))
+    )))
     .execute(&mut *conn)
     .await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT OR IGNORE INTO main.{META} (key, value) VALUES (?1, ?2), (?3, 0)"
-    ))
+    )))
     .bind(LAYOUT_KEY)
     .bind(LAYOUT)
     .bind(VERSION_KEY)
@@ -524,9 +525,9 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
             .await?;
     let version: Option<i64> = if meta > 0 {
         Some(
-            sqlx::query_scalar(&format!(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM main.{META} WHERE key = ?), 0)"
-            ))
+            )))
             .bind(VERSION_KEY)
             .fetch_one(&mut *tx)
             .await?,
@@ -535,19 +536,21 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
         None
     };
     for table in [NOTICES, META] {
-        sqlx::query(&format!("DROP TABLE IF EXISTS main.{table}"))
-            .execute(&mut *tx)
-            .await?;
-    }
-    if let Some(version) = version {
-        sqlx::query(&format!(
-            "CREATE TABLE main.{META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
-        ))
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE IF EXISTS main.{table}"
+        )))
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+    }
+    if let Some(version) = version {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE main.{META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO main.{META} (key, value) VALUES (?1, ?2), (?3, ?4)"
-        ))
+        )))
         .bind(LAYOUT_KEY)
         .bind(LAYOUT)
         .bind(VERSION_KEY)
@@ -574,9 +577,9 @@ async fn standing(conn: &mut SqliteConnection) -> Result<Option<(i64, i64)>, sql
     if !present(conn).await? {
         return Ok(None);
     }
-    let row: (Option<i64>, Option<i64>) = sqlx::query_as(&format!(
+    let row: (Option<i64>, Option<i64>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (SELECT value FROM main.{META} WHERE key = ?1), (SELECT value FROM main.{META} WHERE key = ?2)"
-    ))
+    )))
     .bind(LAYOUT_KEY)
     .bind(VERSION_KEY)
     .fetch_one(&mut *conn)
@@ -604,12 +607,14 @@ async fn writable(conn: &mut SqliteConnection) -> Result<i64, NoticesError> {
 }
 
 async fn set_version(conn: &mut SqliteConnection, version: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!("UPDATE main.{META} SET value = ?2 WHERE key = ?1"))
-        .bind(VERSION_KEY)
-        .bind(version)
-        .execute(conn)
-        .await
-        .map(drop)
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE main.{META} SET value = ?2 WHERE key = ?1"
+    )))
+    .bind(VERSION_KEY)
+    .bind(version)
+    .execute(conn)
+    .await
+    .map(drop)
 }
 
 /// Keeps `tellings`, at `at`, in the transaction open on `conn`, all with one new telling; where
@@ -637,11 +642,11 @@ pub(crate) async fn keep(
             Again::Retell => "",
             Again::Keep => "WHERE data IS NOT excluded.data",
         };
-        changed += sqlx::query(&format!(
+        changed += sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO main.{NOTICES} (kind, key, rev, seen, at, data) VALUES (?1, ?2, ?3, 0, ?4, ?5)
              ON CONFLICT (kind, key) DO UPDATE
              SET rev = excluded.rev, at = excluded.at, data = excluded.data {only_changed}"
-        ))
+        )))
         .bind(&t.kind)
         .bind(&t.key)
         .bind(rev)
@@ -662,13 +667,13 @@ pub(crate) async fn keep(
         .await
         .map_err(NoticesError::Database)?;
     for kind in kinds {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM main.{NOTICES} WHERE id IN (
                SELECT id FROM main.{NOTICES}
                 WHERE kind = ?1 AND (seen >= rev OR kind <> 'conflict')
                 ORDER BY seen >= rev DESC, rev, id
                 LIMIT max(0, (SELECT count(*) FROM main.{NOTICES} WHERE kind = ?1) - ?2))"
-        ))
+        )))
         .bind(kind)
         .bind(i64::try_from(NOTICES_KEPT_PER_KIND).unwrap_or(i64::MAX))
         .execute(&mut *conn)
@@ -686,10 +691,10 @@ pub(crate) async fn keep_found(
     if let Err(NoticesError::Newer { .. }) = writable(conn).await {
         return Ok(());
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO main.{META} (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value"
-    ))
+    )))
     .bind(FOUND_KEY)
     .bind(serde_json::to_string(found).unwrap_or_default())
     .execute(conn)
@@ -702,9 +707,9 @@ pub(crate) async fn unseen(conn: &mut SqliteConnection) -> Result<Unseen, Notice
     let Some(version) = readable(conn).await? else {
         return Ok(Unseen::default());
     };
-    let count: i64 = sqlx::query_scalar(&format!(
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM main.{NOTICES} WHERE seen < rev"
-    ))
+    )))
     .fetch_one(conn)
     .await
     .map_err(NoticesError::Database)?;
@@ -836,9 +841,9 @@ async fn list(conn: &mut SqliteConnection) -> Result<Vec<Notice>, NoticesError> 
     if readable(conn).await?.is_none() {
         return Ok(Vec::new());
     }
-    let rows: Vec<(i64, i64, i64, i64, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(i64, i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, rev, seen, at, data FROM main.{NOTICES} ORDER BY rev DESC, id DESC"
-    ))
+    )))
     .fetch_all(conn)
     .await
     .map_err(NoticesError::Database)?;
@@ -864,9 +869,9 @@ async fn tell_on(conn: &mut SqliteConnection, telling: &Telling) -> Result<Shown
         .map_err(NoticesError::Database)?;
     readable(&mut tx).await?;
     keep(&mut tx, std::slice::from_ref(telling), now()).await?;
-    let shown: (i64, i64) = sqlx::query_as(&format!(
+    let shown: (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, rev FROM main.{NOTICES} WHERE kind = ?1 AND key = ?2"
-    ))
+    )))
     .bind(&telling.kind)
     .bind(&telling.key)
     .fetch_one(&mut *tx)
@@ -891,9 +896,9 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
     match mark {
         Mark::These(shown) => {
             for s in shown {
-                changed += sqlx::query(&format!(
+                changed += sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE main.{NOTICES} SET seen = ?2 WHERE id = ?1 AND seen < ?2 AND ?2 = rev"
-                ))
+                )))
                 .bind(s.id)
                 .bind(s.rev)
                 .execute(&mut *tx)
@@ -903,9 +908,9 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
             }
         }
         Mark::UpTo(up_to) => {
-            changed += sqlx::query(&format!(
+            changed += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE main.{NOTICES} SET seen = rev WHERE rev <= ?1 AND seen < rev"
-            ))
+            )))
             .bind(up_to)
             .execute(&mut *tx)
             .await
@@ -925,11 +930,12 @@ async fn found_on(conn: &mut SqliteConnection) -> Result<Option<Found>, NoticesE
     if readable(conn).await?.is_none() {
         return Ok(None);
     }
-    let value: Option<String> =
-        sqlx::query_scalar(&format!("SELECT value FROM main.{META} WHERE key = ?1"))
-            .bind(FOUND_KEY)
-            .fetch_optional(conn)
-            .await
-            .map_err(NoticesError::Database)?;
+    let value: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT value FROM main.{META} WHERE key = ?1"
+    )))
+    .bind(FOUND_KEY)
+    .fetch_optional(conn)
+    .await
+    .map_err(NoticesError::Database)?;
     Ok(value.and_then(|v| serde_json::from_str(&v).ok()))
 }

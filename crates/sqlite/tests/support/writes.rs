@@ -249,7 +249,10 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
                 quoted(&c.table)
             ),
         ] {
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
         }
     }
 }
@@ -511,14 +514,16 @@ impl Writes {
             .await
             {
                 if !kept.contains(&(text(&row[1]), text(&row[2]))) {
-                    sqlx::query(&format!("DELETE FROM {table} WHERE rowid = ?1"))
-                        .bind(match row[0] {
-                            Value::Int(id) => id,
-                            _ => unreachable!(),
-                        })
-                        .execute(&mut *conn)
-                        .await
-                        .unwrap();
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DELETE FROM {table} WHERE rowid = ?1"
+                    )))
+                    .bind(match row[0] {
+                        Value::Int(id) => id,
+                        _ => unreachable!(),
+                    })
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
                 }
             }
         }

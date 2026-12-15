@@ -80,7 +80,10 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
             .replace(", seq)", ")");
         assert!(!old.contains("seq") && !old.contains("written"), "{old}");
         for sql in [format!("DROP TRIGGER \"{name}\""), old] {
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
         }
     }
     for sql in [
@@ -147,7 +150,10 @@ async fn one_update_trigger(conn: &mut SqliteConnection) {
             format!("DROP TRIGGER \"{plain}\""),
             old,
         ] {
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
         }
     }
 }
@@ -178,7 +184,7 @@ pub(crate) async fn rows(
     params: &[Value],
 ) -> Vec<Vec<Value>> {
     use sqlx::{Row as _, ValueRef};
-    let mut query = sqlx::query(sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for p in params {
         query = match p {
             Value::Null => query.bind(None::<i64>),
@@ -417,10 +423,11 @@ pub async fn most_steps(conn: &mut SqliteConnection) -> usize {
         .await
         .unwrap();
         if there == 1 {
-            let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-                .fetch_one(&mut *conn)
-                .await
-                .unwrap();
+            let n: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
             rows += usize::try_from(n).unwrap();
         }
     }
@@ -828,11 +835,11 @@ async fn gids_differ(conn: &mut SqliteConnection, replica: &Replica) -> Vec<Stri
         let Key::Minted { column } = &c.key else {
             continue;
         };
-        let mut ids: Vec<i64> = sqlx::query_scalar(&format!(
+        let mut ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT {} FROM {} ORDER BY 1 DESC",
             quoted(column),
             quoted(&c.table)
-        ))
+        )))
         .fetch_all(&mut *conn)
         .await
         .unwrap();

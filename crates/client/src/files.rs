@@ -45,7 +45,7 @@ use crate::error::Error;
 use crate::queue::{self, Queue};
 use crate::rpc::{Body, Rpc, json};
 use crate::state::{self, as_i64, seq_of};
-use crate::sync::{Apply, Steps, abandon};
+use crate::sync::{Apply, Steps};
 use crate::transfer::DAY;
 use crate::transport::{Method, Transport};
 
@@ -524,9 +524,7 @@ where
     F: AsyncFnOnce(&mut SqliteConnection) -> Result<(), Error>,
 {
     let (mut tx, began) = steps.begin(conn).await?;
-    if let Err(error) = write(&mut tx).await {
-        return Err(abandon(tx, error).await);
-    }
+    write(&mut tx).await?;
     tx.commit().await?;
     steps.committed(began);
     Ok(())

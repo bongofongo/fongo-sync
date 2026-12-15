@@ -1,8 +1,8 @@
 //! Reals in natural keys. The kernel keys a row by the text SQLite 3.54.1 writes for its key's
 //! values, made and read without the SQLite linked; the capture triggers write it with the SQLite
-//! linked. Where that writes a real otherwise, as the SQLite this workspace bundles does (15
-//! significant digits), a store keyed by reals is refused, and these tests check the refusal;
-//! under a SQLite that writes reals as 3.54.1 does (`make test-sqlite`), they check the rest.
+//! linked. Where that writes a real otherwise, as SQLite 3.46 does (15 significant
+//! digits), a store keyed by reals is refused. Use `make test-sqlite` with that release to
+//! check refusal. The bundled SQLite 3.54.1 exercises the full real-key path.
 
 mod support;
 
@@ -39,14 +39,17 @@ async fn alike(conn: &mut SqliteConnection) -> bool {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(conn)
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
 async fn lines(conn: &mut SqliteConnection, sql: &str) -> Vec<String> {
-    sqlx::query_scalar(sql).fetch_all(conn).await.unwrap()
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_all(conn)
+        .await
+        .unwrap()
 }
 
 async fn kernel_objects(conn: &mut SqliteConnection) -> Vec<String> {

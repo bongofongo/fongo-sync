@@ -1,6 +1,6 @@
-//! One set of database files, keyed by reals, passed between a SQLite that writes reals as
-//! SQLite 3.54.1 does and the bundled one, which writes fifteen digits: `make test-sqlite-pair`
-//! runs the stages in turn, the odd ones under the other SQLite. `FONGO_RELEASES_DIR` holds the
+//! One set of database files, keyed by reals, passed between the bundled SQLite and
+//! one that writes fifteen digits. `make test-sqlite-pair` runs the stages in turn, the
+//! odd ones under the bundled SQLite. `FONGO_RELEASES_DIR` holds the
 //! files and `FONGO_RELEASES_STAGE` names the stage.
 //!
 //! 1. Two devices make rows keyed by reals, among them pairs fifteen digits write alike, and
@@ -59,7 +59,7 @@ impl Device {
             .connect()
             .await
             .unwrap();
-        for sql in SCHEMA {
+        for &sql in SCHEMA {
             sqlx::query(sql).execute(&mut conn).await.unwrap();
         }
         Device {
@@ -69,14 +69,14 @@ impl Device {
     }
 
     async fn run(&mut self, sql: &str) {
-        sqlx::query(sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(&mut self.conn)
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
     async fn lines(&mut self, sql: &str) -> Vec<String> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap()

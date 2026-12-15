@@ -450,7 +450,7 @@ async fn rows_found_at_install_are_adopted_without_a_report_whole_or_in_steps() 
         for n in 0..2 {
             let mut conn = world.connect(n).await;
             for sql in SCHEMA {
-                sqlx::query(sql).execute(&mut conn).await.unwrap();
+                sqlx::query(*sql).execute(&mut conn).await.unwrap();
             }
             for sql in [
                 "INSERT INTO books (id, title, pages) VALUES (1, 'found', 3)",

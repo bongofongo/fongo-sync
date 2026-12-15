@@ -36,9 +36,8 @@ test:
 
 # The adapter's and the client's tests against another SQLite than the one the build bundles:
 # `make test-sqlite SQLITE_SRC=dir`, for a directory holding that release's amalgamation
-# (sqlite3.c and sqlite3.h), which is compiled into target/sqlite. The bundled release writes a
-# real as other text than the kernel keys rows by, so tests of reals in natural keys check only
-# the refusal under it; under a release that writes reals as SQLite 3.54.1 does, they run whole.
+# (sqlite3.c and sqlite3.h), which is compiled into target/sqlite. The bundled release supports
+# real keys. Use an older SQLite that writes fifteen digits (e.g. 3.46) to check refusal.
 SQLITE_OUT := $(CURDIR)/target/sqlite
 SQLITE_FLAGS := -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_API_ARMOR \
 	-DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_FTS3 \
@@ -62,12 +61,12 @@ test-sqlite: $(SQLITE_OUT)/lib/libsqlite3.a
 	$(SQLITE_OTHER) cargo nextest run -p fongo-sync-sqlite -p fongo-sync-client --all-features --locked
 
 # One set of database files passed between the bundled SQLite and the other, a stage under each
-# in turn, starting with the other: tests/sqlite_releases.rs.
+# in turn, starting with the bundled release: tests/sqlite_releases.rs.
 STAGE := cargo test --quiet --locked -p fongo-sync-sqlite --test sqlite_releases -- --ignored
 test-sqlite-pair: $(SQLITE_OUT)/lib/libsqlite3.a
 	@set -e; dir=$$(mktemp -d); export FONGO_RELEASES_DIR=$$dir; echo "in $$dir"; \
 	for stage in 1 2 3 4; do \
-		if [ $$(( stage % 2 )) = 1 ]; then FONGO_RELEASES_STAGE=$$stage $(SQLITE_OTHER) $(STAGE); \
+		if [ $$(( stage % 2 )) = 0 ]; then FONGO_RELEASES_STAGE=$$stage $(SQLITE_OTHER) $(STAGE); \
 		else FONGO_RELEASES_STAGE=$$stage $(STAGE); fi; \
 	done
 

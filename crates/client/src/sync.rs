@@ -472,16 +472,19 @@ pub struct SyncReport {
 /// [`Error::Database`] carrying the kernel's refusal, such as
 /// [`fongo_sync_sqlite::Error::Suspended`] after a suspend that no resume has ended.
 ///
-/// A sync that returns `Ok`, or any error other than [`Error::ConnectionUnsound`], leaves the
-/// connection sound. [`Error::ConnectionUnsound`] means it cannot be trusted: sqlx may count a
-/// transaction SQLite has ended, or SQLite may hold one nothing will end, and what is written on
-/// it then may never reach the file. Close it, awaiting the close, before writing anything more,
-/// and open a fresh one: a connection only dropped, or left open, can keep its write transaction
-/// on the file, and the fresh one then finds the database locked. A pooled connection is detached
-/// and closed rather than given back.
+/// After a statement rolls back a transaction, sqlx 0.9.1 reconciles its transaction count
+/// when it processes the dropped transaction's rollback. A rejected commit that SQLite rolls
+/// back also resets the count. In either case a sound connection can sync again, and the client
+/// reports the original error if the sync failed.
 ///
-/// A sync that panicked or was dropped can leave the connection unsound too, and returns nothing to
-/// say so; the next sync reports it, before reading or writing anything.
+/// A hook can still leave an open transaction or a stale count, for example by forgetting a
+/// savepoint. After a panic or cancellation, use [`check_connection`] before writing again.
+/// The next sync also checks. On [`Error::ConnectionUnsound`], finish any transaction you
+/// opened. Otherwise detach a pooled connection and await the close of the connection before
+/// opening a fresh one. An unclosed transaction can keep the database locked.
+///
+/// A sync that returns `Ok`, or any error other than [`Error::ConnectionUnsound`], leaves the
+/// connection sound.
 ///
 /// # Refusals of this device's standing
 ///
@@ -835,10 +838,8 @@ async fn store_fault(
     ))
 }
 
-/// Returns a sync's result, unless it is an error that left the connection unsound: a step that
-/// left a savepoint of its own behind, or ended the transaction inside one, or a commit that ended
-/// its own transaction. Then the connection cannot be trusted, and the error says so, carrying the
-/// original as its source.
+/// Keep the original error as the cause if the connection still fails its check, for
+/// example when a step forgot a savepoint and the outer transaction remains open.
 async fn finish(
     conn: &mut SqliteConnection,
     result: Result<SyncReport, Error>,
@@ -954,12 +955,9 @@ async fn run<T: Transport, A: Apply>(
         && replica.recorded_max_envelope(conn).await? != caps.max_batch_bytes
     {
         let (mut tx, _) = steps.begin(conn).await?;
-        if let Err(error) = replica
+        replica
             .record_max_envelope(&mut tx, caps.max_batch_bytes)
-            .await
-        {
-            return Err(abandon(tx, error.into()).await);
-        }
+            .await?;
         tx.commit().await?;
     }
     // An envelope recorded by an earlier layout carries no record of its claims, and may be
@@ -967,14 +965,8 @@ async fn run<T: Transport, A: Apply>(
     if let Some(sending) = pull.sending.as_mut().filter(|s| s.claims.is_none()) {
         let claims = files::envelope_claims(credentials, &sending.envelope)?;
         let (mut tx, began) = steps.begin(conn).await?;
-        let written = async {
-            files::add_unclaimed(&mut tx, library, &claims).await?;
-            state::record_claims(&mut tx, library, &sending.envelope, &claims).await
-        }
-        .await;
-        if let Err(error) = written {
-            return Err(abandon(tx, error).await);
-        }
+        files::add_unclaimed(&mut tx, library, &claims).await?;
+        state::record_claims(&mut tx, library, &sending.envelope, &claims).await?;
         tx.commit().await?;
         steps.committed(began);
         sending.claims = Some(claims);
@@ -1016,25 +1008,17 @@ async fn run<T: Transport, A: Apply>(
     if settles && report.blocked.is_none() && report.newer.is_none() && !report.more {
         let (mut tx, began) = steps.begin(conn).await?;
         let mut of_sets = Vec::new();
-        let settled = async {
-            begin_watch(&mut tx).await?;
-            let settled = steps.apply.caught_up(&mut tx, replica).await?;
-            end_watch(&mut tx).await?;
-            if let Some(settled) = &settled {
-                files::take(&mut tx, library, &settled.files, started).await?;
-                if steps.keeps_conflicts {
-                    let (found, sets) = (&settled.conflicts, &settled.set_conflicts);
-                    let registry = replica.registry();
-                    of_sets = conflicts::keep(&mut tx, library, found, sets, registry).await?;
-                }
+        begin_watch(&mut tx).await?;
+        let settled = steps.apply.caught_up(&mut tx, replica).await?;
+        end_watch(&mut tx).await?;
+        if let Some(settled) = &settled {
+            files::take(&mut tx, library, &settled.files, started).await?;
+            if steps.keeps_conflicts {
+                let (found, sets) = (&settled.conflicts, &settled.set_conflicts);
+                let registry = replica.registry();
+                of_sets = conflicts::keep(&mut tx, library, found, sets, registry).await?;
             }
-            Ok(settled)
         }
-        .await;
-        let settled = match settled {
-            Ok(settled) => settled,
-            Err(error) => return Err(abandon(tx, error).await),
-        };
         tx.commit().await?;
         steps.committed(began);
         steps.of_sets.extend(of_sets);
@@ -1121,11 +1105,7 @@ async fn run<T: Transport, A: Apply>(
             break;
         }
         let (mut tx, began) = steps.begin(conn).await?;
-        let claimed = sealing.claim(&mut tx, report.head).await;
-        let claimed = match claimed {
-            Ok(claimed) => claimed,
-            Err(error) => return Err(abandon(tx, error).await),
-        };
+        let claimed = sealing.claim(&mut tx, report.head).await?;
         tx.commit().await?;
         steps.committed(began);
         let (sending, count) = match claimed {
@@ -1225,7 +1205,7 @@ async fn run<T: Transport, A: Apply>(
                 steps.committed(began);
             }
             Err(error) => {
-                let error = abandon(tx, error).await;
+                drop(tx);
                 if matches!(error, Error::ConnectionUnsound { .. })
                     || check_connection(conn).await.is_err()
                 {
@@ -1247,9 +1227,7 @@ async fn clear_sending<A: Apply>(
     envelope: &[u8],
 ) -> Result<(), Error> {
     let (mut tx, began) = steps.begin(conn).await?;
-    if let Err(error) = state::clear_sending(&mut tx, library, envelope).await {
-        return Err(abandon(tx, error).await);
-    }
+    state::clear_sending(&mut tx, library, envelope).await?;
     tx.commit().await?;
     steps.committed(began);
     Ok(())
@@ -1421,9 +1399,7 @@ impl<A: Apply> Steps<'_, A> {
         self.turn(conn).await?;
         let began = Instant::now();
         let mut tx = writing(conn).await?;
-        if let Err(error) = state::check_turn(&mut tx, self.library, self.resets).await {
-            return Err(abandon(tx, error).await);
-        }
+        state::check_turn(&mut tx, self.library, self.resets).await?;
         Ok((tx, began))
     }
 
@@ -1447,18 +1423,10 @@ impl<A: Apply> Steps<'_, A> {
         let mut left = replica.uncollected_rows(conn, usize::MAX).await?;
         while left >= rows && replica.uncollected_rows(conn, rows).await? >= rows {
             let (mut tx, began) = self.begin(conn).await?;
-            let collected = async {
-                begin_watch(&mut tx).await?;
-                let collected = self.apply.collect(&mut tx, replica, rows).await?;
-                end_watch(&mut tx).await?;
-                files::take(&mut tx, self.library, &collected.files, self.now).await?;
-                Ok(collected)
-            }
-            .await;
-            let collected = match collected {
-                Ok(collected) => collected,
-                Err(error) => return Err(abandon(tx, error).await),
-            };
+            begin_watch(&mut tx).await?;
+            let collected = self.apply.collect(&mut tx, replica, rows).await?;
+            end_watch(&mut tx).await?;
+            files::take(&mut tx, self.library, &collected.files, self.now).await?;
             tx.commit().await?;
             self.committed(began);
             left = left.saturating_sub(collected.rows.max(1));
@@ -1535,17 +1503,6 @@ async fn end_watch(conn: &mut SqliteConnection) -> Result<(), Error> {
             .map_err(|_| Error::TransactionEnded)?;
     }
     Ok(())
-}
-
-/// Returns `error` once `tx`, which failed, is dropped with a transaction for its rollback to end.
-/// A statement that ended SQLite's transaction would leave the rollback sqlx makes on drop with
-/// none, and sqlx would then go on counting the transaction open, so that every later one on the
-/// connection was a savepoint that never reached the file. `BEGIN` opens one when SQLite has none,
-/// and fails, changing nothing, when it has.
-pub(crate) async fn abandon(mut tx: Transaction<'_, Sqlite>, error: Error) -> Error {
-    let _ = sqlx::query("BEGIN").execute(&mut *tx).await;
-    drop(tx);
-    error
 }
 
 /// Whether SQLite has a transaction open on `conn`: SQLite refuses a change of safety level inside
@@ -1629,67 +1586,51 @@ impl Pull {
         }
         let (mut tx, began) = steps.begin(conn).await?;
         // Stored with its evidence, before anything is applied, so a crash cannot lose it.
-        let diverged = state::diverges(&mut tx, library, self.read, self.anchor, self.chain).await;
-        match diverged {
-            Ok(None) => {}
-            Ok(Some(fault)) => {
-                let stored = state::record_fault_in(&mut tx, library, steps.resets, fault).await;
-                return match stored {
-                    Ok(stored) => {
-                        tx.commit().await?;
-                        steps.committed(began);
-                        Err(stored.map_or(Error::ResolvedMeanwhile, Error::LogFault))
-                    }
-                    Err(error) => Err(abandon(tx, error).await),
-                };
-            }
-            Err(error) => return Err(abandon(tx, error).await),
+        if let Some(fault) =
+            state::diverges(&mut tx, library, self.read, self.anchor, self.chain).await?
+        {
+            let stored = state::record_fault_in(&mut tx, library, steps.resets, fault).await?;
+            tx.commit().await?;
+            steps.committed(began);
+            return Err(stored.map_or(Error::ResolvedMeanwhile, Error::LogFault));
         }
         let mut of_sets = Vec::new();
-        let written = async {
-            let applied = if collect || !self.held.is_empty() {
-                begin_watch(&mut tx).await?;
-                let applied = steps.apply.apply(&mut tx, replica, &self.held).await?;
-                end_watch(&mut tx).await?;
-                Some(applied)
-            } else {
-                None
-            };
-            if let Some(seq) = self.skipped.filter(|&seq| seq <= self.read) {
-                files::record_skipped(&mut tx, library, seq).await?;
-            }
-            if let Some(applied) = &applied {
-                files::take(&mut tx, library, &applied.files, steps.now).await?;
-                if steps.keeps_conflicts {
-                    let (found, sets) = (&applied.conflicts, &applied.set_conflicts);
-                    let registry = replica.registry();
-                    of_sets = conflicts::keep(&mut tx, library, found, sets, registry).await?;
-                }
-            }
-            state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
-            if let Some((through, envelope)) = &self.landed {
-                replica.acknowledge(&mut tx, *through).await?;
-                state::clear_sending(&mut tx, library, envelope).await?;
-                let digest = state::digest(envelope);
-                state::record_appended(&mut tx, library, self.read, *through, digest).await?;
-            }
-            for &(digest, seq) in &self.moved {
-                state::land_at(&mut tx, library, digest, seq).await?;
-            }
-            state::record_stop(&mut tx, library, self.stopped).await?;
-            if self.passing.is_some_and(|(seq, _)| seq <= self.read) {
-                state::clear_passing(&mut tx, library, self.read).await?;
-            }
-            if let Some(through) = state::read_past(&mut tx, library, self.read).await? {
-                replica.release_bases(&mut tx, through).await?;
-            }
-            Ok(applied)
-        }
-        .await;
-        let applied = match written {
-            Ok(applied) => applied,
-            Err(error) => return Err(abandon(tx, error).await),
+        let applied = if collect || !self.held.is_empty() {
+            begin_watch(&mut tx).await?;
+            let applied = steps.apply.apply(&mut tx, replica, &self.held).await?;
+            end_watch(&mut tx).await?;
+            Some(applied)
+        } else {
+            None
         };
+        if let Some(seq) = self.skipped.filter(|&seq| seq <= self.read) {
+            files::record_skipped(&mut tx, library, seq).await?;
+        }
+        if let Some(applied) = &applied {
+            files::take(&mut tx, library, &applied.files, steps.now).await?;
+            if steps.keeps_conflicts {
+                let (found, sets) = (&applied.conflicts, &applied.set_conflicts);
+                let registry = replica.registry();
+                of_sets = conflicts::keep(&mut tx, library, found, sets, registry).await?;
+            }
+        }
+        state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
+        if let Some((through, envelope)) = &self.landed {
+            replica.acknowledge(&mut tx, *through).await?;
+            state::clear_sending(&mut tx, library, envelope).await?;
+            let digest = state::digest(envelope);
+            state::record_appended(&mut tx, library, self.read, *through, digest).await?;
+        }
+        for &(digest, seq) in &self.moved {
+            state::land_at(&mut tx, library, digest, seq).await?;
+        }
+        state::record_stop(&mut tx, library, self.stopped).await?;
+        if self.passing.is_some_and(|(seq, _)| seq <= self.read) {
+            state::clear_passing(&mut tx, library, self.read).await?;
+        }
+        if let Some(through) = state::read_past(&mut tx, library, self.read).await? {
+            replica.release_bases(&mut tx, through).await?;
+        }
         tx.commit().await?;
         steps.committed(began);
         steps.of_sets.extend(of_sets);
@@ -1961,10 +1902,7 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         }
         let anchor = if done { last } else { None };
         let (mut tx, began) = steps.begin(conn).await?;
-        let stored = state::record_chain(&mut tx, steps.library, before, at, chain, anchor).await;
-        if let Err(error) = stored {
-            return Err(abandon(tx, error).await);
-        }
+        state::record_chain(&mut tx, steps.library, before, at, chain, anchor).await?;
         tx.commit().await?;
         steps.committed(began);
     }
@@ -2290,9 +2228,7 @@ async fn deliver<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     if !unclaimed {
         let (mut tx, began) = steps.begin(conn).await?;
         let library = credentials.library_id();
-        if let Err(error) = files::add_unclaimed(&mut tx, library, &claims).await {
-            return Err(abandon(tx, error).await);
-        }
+        files::add_unclaimed(&mut tx, library, &claims).await?;
         tx.commit().await?;
         steps.committed(began);
     }
@@ -2322,44 +2258,32 @@ async fn acknowledge<A: Apply>(
     let through = sending.through;
     let digest = state::digest(&sending.envelope);
     let (mut tx, began) = steps.begin(conn).await?;
-    let written = async {
-        if !verified && let Some(fault) = state::reused(&mut tx, library, seq, digest).await? {
-            return Ok(Some(fault));
-        }
-        // An append follows only this build's own position, where that is the cursor too.
-        let (position, cursor) = state::stored_position(&mut tx, library).await?;
-        let follows = Some(seq) == cursor.checked_add(1) && position.is_none_or(|at| at == cursor);
-        replica.acknowledge(&mut tx, through).await?;
-        state::clear_sending(&mut tx, library, &sending.envelope).await?;
-        state::record_appended(&mut tx, library, seq, through, digest).await?;
-        if follows {
-            let (chain_seq, chain) = state::stored_chain(&mut tx, library).await?;
-            let chain = (chain_seq == cursor).then(|| state::chain_step(chain, seq, digest));
-            state::advance(&mut tx, library, seq, Some(digest), chain).await?;
-        }
-        // What this build has read, which is short of the cursor where an older build moved it.
-        let read = match follows {
-            true => seq,
-            false => position.map_or(cursor, |at| at.min(cursor)),
-        };
-        if let Some(through) = state::read_past(&mut tx, library, read).await? {
-            replica.release_bases(&mut tx, through).await?;
-        }
-        Ok(None)
+    if !verified && let Some(fault) = state::reused(&mut tx, library, seq, digest).await? {
+        tx.rollback().await?;
+        return Ok(Some(fault));
     }
-    .await;
-    match written {
-        Err(error) => Err(abandon(tx, error).await),
-        Ok(Some(unproven)) => {
-            tx.rollback().await?;
-            Ok(Some(unproven))
-        }
-        Ok(None) => {
-            tx.commit().await?;
-            steps.committed(began);
-            Ok(None)
-        }
+    // An append follows only this build's own position, where that is the cursor too.
+    let (position, cursor) = state::stored_position(&mut tx, library).await?;
+    let follows = Some(seq) == cursor.checked_add(1) && position.is_none_or(|at| at == cursor);
+    replica.acknowledge(&mut tx, through).await?;
+    state::clear_sending(&mut tx, library, &sending.envelope).await?;
+    state::record_appended(&mut tx, library, seq, through, digest).await?;
+    if follows {
+        let (chain_seq, chain) = state::stored_chain(&mut tx, library).await?;
+        let chain = (chain_seq == cursor).then(|| state::chain_step(chain, seq, digest));
+        state::advance(&mut tx, library, seq, Some(digest), chain).await?;
     }
+    // What this build has read, which is short of the cursor where an older build moved it.
+    let read = match follows {
+        true => seq,
+        false => position.map_or(cursor, |at| at.min(cursor)),
+    };
+    if let Some(through) = state::read_past(&mut tx, library, read).await? {
+        replica.release_bases(&mut tx, through).await?;
+    }
+    tx.commit().await?;
+    steps.committed(began);
+    Ok(None)
 }
 
 /// [`acknowledge`], reading the envelope back at `seq` first when the answer is at or before what
@@ -2603,7 +2527,7 @@ mod tests {
 
     /// An outbox of replica over a table whose `note` sits between the two fields of a set, after
     /// `writes`, each collected on its own; what the first `sent` collected is acknowledged.
-    async fn outbox_after(writes: &[&str], sent: usize) -> Outbox {
+    async fn outbox_after(writes: &[&'static str], sent: usize) -> Outbox {
         use fongo_sync_sqlite::{Collection, Registry};
         let registry = Registry::new(vec![
             Collection::minted("items", "items", "id")
@@ -2620,7 +2544,7 @@ mod tests {
             id INTEGER PRIMARY KEY, title TEXT, value TEXT, note TEXT, source TEXT)";
         sqlx::query(table).execute(&mut conn).await.unwrap();
         replica.install(&mut conn).await.unwrap();
-        for (n, write) in writes.iter().enumerate() {
+        for (n, &write) in writes.iter().enumerate() {
             sqlx::query(write).execute(&mut conn).await.unwrap();
             replica.collect(&mut conn).await.unwrap();
             if n + 1 == sent {

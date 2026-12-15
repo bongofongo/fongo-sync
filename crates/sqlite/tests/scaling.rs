@@ -76,7 +76,10 @@ async fn database() -> SqliteConnection {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(conn)
+        .await
+        .unwrap();
 }
 
 /// Writes `books` books, from the `from`th, each with an isbn of its own, a note and a tag.

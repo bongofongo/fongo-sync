@@ -59,7 +59,7 @@ fn options(path: &Path) -> SqliteConnectOptions {
 async fn database(name: &str, synced: Option<Registry>) -> (PathBuf, SqliteConnection) {
     let path = scratch(name);
     let mut conn = options(&path).connect().await.unwrap();
-    for sql in SCHEMA {
+    for &sql in SCHEMA {
         sqlx::query(sql).execute(&mut conn).await.unwrap();
     }
     if let Some(registry) = synced {
@@ -78,7 +78,10 @@ async fn open<H: Hooks>(
 }
 
 async fn exec(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(conn)
+        .await
+        .unwrap();
 }
 
 async fn exists(conn: &mut SqliteConnection, kind: &str, name: &str) -> bool {
@@ -1397,7 +1400,7 @@ impl Migrations for Misbehaves {
             .execute(&mut *conn)
             .await?;
         let mut first = None;
-        for sql in self.statements {
+        for &sql in self.statements {
             if let Err(e) = sqlx::query(sql).execute(&mut *conn).await {
                 first.get_or_insert(e);
             }

@@ -36,8 +36,11 @@ fn loan(column: &str, collection: &str) -> LeftOut {
 }
 
 async fn run(conn: &mut SqliteConnection, statements: &[&str]) {
-    for statement in statements {
-        sqlx::query(statement).execute(&mut *conn).await.unwrap();
+    for &statement in statements {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
     }
 }
 

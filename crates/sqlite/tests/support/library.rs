@@ -176,7 +176,9 @@ pub fn registry() -> Registry {
 }
 
 pub async fn run(conn: &mut SqliteConnection, sql: &str) {
-    let _ = sqlx::query(sql).execute(&mut *conn).await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *conn)
+        .await;
 }
 
 /// A library of `books` books, each with a highlight, a note on it with its body, a tag and,

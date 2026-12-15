@@ -714,16 +714,16 @@ impl World {
         };
         let mut away = None;
         if faults && rng.one_in(4) {
-            let synced: Option<i64> = sqlx::query_scalar(&format!(
+            let synced: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '{table}'"
-            ))
+            )))
             .fetch_optional(&mut device.conn)
             .await
             .unwrap();
             let queued: Vec<QueuedRow> = match synced {
-                Some(_) => sqlx::query_as(&format!(
+                Some(_) => sqlx::query_as(sqlx::AssertSqlSafe(format!(
                     "SELECT hash, size, tries, retry_at, refusal, added FROM {table}"
-                ))
+                )))
                 .fetch_all(&mut device.conn)
                 .await
                 .unwrap(),
@@ -908,9 +908,9 @@ impl World {
             // Left as it was, unless done without the store, as a file the server holds is; a run
             // that walked the state's references, as one after a change of fetch modes does,
             // queued it again, due at once, as a new addition.
-            let after: Option<(i64, i64, Option<i64>, i64)> = sqlx::query_as(&format!(
+            let after: Option<(i64, i64, Option<i64>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT tries, retry_at, refusal, added FROM {table} WHERE hash = ? AND size = ?"
-            ))
+            )))
             .bind(&file.hash.0[..])
             .bind(file.size as i64)
             .fetch_optional(&mut device.conn)
@@ -1191,9 +1191,9 @@ impl World {
         };
         let conn = &mut self.devices[d].conn;
         if books.is_empty() || rng.one_in(4) {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO books (title, {field}) VALUES ('Middlemarch', ?)"
-            ))
+            )))
             .bind(value)
             .execute(conn)
             .await
@@ -1207,12 +1207,14 @@ impl World {
                 .unwrap();
         } else {
             let id = books[rng.below(books.len() as u64) as usize];
-            sqlx::query(&format!("UPDATE books SET {field} = ? WHERE id = ?"))
-                .bind(value)
-                .bind(id)
-                .execute(conn)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE books SET {field} = ? WHERE id = ?"
+            )))
+            .bind(value)
+            .bind(id)
+            .execute(conn)
+            .await
+            .unwrap();
         }
     }
 
@@ -2130,7 +2132,7 @@ impl Device {
     }
 
     async fn run(&mut self, sql: &str, value: Option<FileRef>) {
-        sqlx::query(sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(value.map(|f| f.encode()))
             .execute(&mut self.conn)
             .await
@@ -2696,7 +2698,10 @@ impl Transport for Hooked {
         if request.target.ends_with(self.at)
             && let Some((mut conn, sql)) = self.sql.lock().await.take()
         {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         }
         self.server.send(request).await
     }
