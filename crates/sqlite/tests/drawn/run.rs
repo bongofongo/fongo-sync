@@ -93,7 +93,13 @@ impl Node {
             self.replica.outbox(&mut self.conn, u32::MAX).await,
         )?;
         self.book
-            .sent(&mut self.conn, &self.replica, &self.taken, &outbox.changes)
+            .sent(
+                &mut self.conn,
+                &self.replica,
+                &self.taken,
+                &outbox.changes,
+                0,
+            )
             .await
     }
 
@@ -330,7 +336,13 @@ impl Node {
             return Err(unwritten.join("\n"));
         }
         self.book
-            .sent(&mut self.conn, &self.replica, &self.taken, &outbox.changes)
+            .sent(
+                &mut self.conn,
+                &self.replica,
+                &self.taken,
+                &outbox.changes,
+                hub.len(),
+            )
             .await?;
         self.moved(&before, tally).await?;
         if outbox.changes.iter().any(|c| c.field == "$alias") {
@@ -377,7 +389,13 @@ impl Node {
             self.replica.outbox(&mut self.conn, u32::MAX).await,
         )?;
         self.book
-            .sent(&mut self.conn, &self.replica, &self.taken, &outbox.changes)
+            .sent(
+                &mut self.conn,
+                &self.replica,
+                &self.taken,
+                &outbox.changes,
+                hub.len(),
+            )
             .await?;
         if !applied.shared.is_empty() {
             return Err(format!(

@@ -7,8 +7,11 @@
 //! then stood), or deleted a row (with the members of its group the replica knew live). Each act
 //! is named by entity once the step that sends it has run, and ordered by the clock its send
 //! carried. Once everything is exchanged, [`check`] requires every replica's rows to be what those
-//! acts call for, whatever was sent: the model is not consulted for what is live or what a field
-//! holds, only for which entities make one group.
+//! acts call for. The model identifies groups and their live members at each step, including
+//! which members a deletion names. Final liveness and field values are judged from the acts.
+
+mod history;
+pub use history::transfers;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,6 +118,7 @@ pub struct Book {
     gids: BTreeMap<(String, String), Gid>,
     pending: Vec<Pending>,
     pub entries: Vec<Entry>,
+    history: history::History,
     /// How many acts this replica has named.
     seq: usize,
     /// How much of the outbox earlier steps since the last acknowledgement put there.
@@ -523,6 +527,7 @@ impl Book {
         replica: &Replica,
         taken: &[Change],
         outbox: &[Change],
+        hub_len: usize,
     ) -> Result<(), String> {
         // What this step put in the outbox, after what earlier steps left there unsent.
         let sent = &outbox[self.processed.min(outbox.len())..];
@@ -1073,6 +1078,25 @@ impl Book {
                 }
             }
         }
+        // A pull collects local edits before taking the incoming batch. Records from
+        // earlier steps that are still in the outbox belong to the initial state.
+        let mut start = held.len() - sent.len();
+        // Count only new local acts as inputs. A transfer with an earlier clock
+        // cannot supply its own evidence.
+        held.truncate(start);
+        held.extend(
+            sent.iter()
+                .filter(|ch| bundles.contains(&ch.clock))
+                .cloned(),
+        );
+        let incoming = &taken[self.taken_before..];
+        if !bundles.is_empty() && !incoming.is_empty() {
+            let local = model::merge(&schema, &held);
+            self.history.step(hub_len, &held[..start], local, &held);
+            start = held.len();
+        }
+        held.extend_from_slice(incoming);
+        self.history.step(hub_len, &held[..start], merge, &held);
         self.rows = now;
         self.gids = gids;
         super::execute(conn, &["DELETE FROM ledger_made".to_string()]).await
@@ -1187,7 +1211,7 @@ fn same(merge: &Merge, cell: &Cell, value: &Value) -> bool {
     }
 }
 
-/// What every replica must show once everything is exchanged, from the acts alone, compared with
+/// What every replica must show once everything is exchanged, from acts and transfers, compared with
 /// `view` (rows by canonical gid, references as canonical gids). `merge` only says which
 /// entities make one group.
 pub fn check(
@@ -1280,23 +1304,7 @@ pub fn check(
             .copied()
             .filter(|e| live_members.contains(&e.gid))
             .collect();
-        let mut expected = expected_row(c, &live_acts);
-        // A member lost with its owner can pass the group's winning writes on to a
-        // survivor at their original clocks. Keep owners and key fields on the live
-        // members. Members deleted in their own right do not lend. Derive the winners
-        // from the applications' acts, without looking for copies in the outbox.
-        if !owned_away.is_empty() {
-            let contributors: Vec<_> = acts
-                .iter()
-                .copied()
-                .filter(|e| live_members.contains(&e.gid) || owned_away.contains(&e.gid))
-                .collect();
-            for (field, value) in expected_row(c, &contributors) {
-                if !c.stays(&field) {
-                    expected.insert(field, value);
-                }
-            }
-        }
+        let expected = expected_row(c, &live_acts);
         for f in &c.fields {
             let want = expected.get(&f.name);
             let have = row.get(&f.name).unwrap_or(&Value::Null);
@@ -1365,6 +1373,18 @@ pub fn check(
 /// greatest-value field the greatest; a set written together taken whole from its latest write.
 /// A row made writes the fields it holds non-NULL, and a set if any field of it is.
 fn expected_row(c: &model::Collection, acts: &[&Entry]) -> BTreeMap<String, Cell> {
+    winners(c, acts, |_, _| true)
+        .into_iter()
+        .filter_map(|(name, e)| Some((name.clone(), e.row.get(&name)?.clone())))
+        .collect()
+}
+
+/// Look only at the writes that had reached the replica at the boundary being judged.
+fn winners<'a>(
+    c: &model::Collection,
+    acts: &[&'a Entry],
+    arrived: impl Fn(&Entry, &str) -> bool,
+) -> BTreeMap<String, &'a Entry> {
     let writes = |e: &Entry, f: &str| match &e.act {
         Act::Made => {
             // A row made again for a known entity writes NULL to every field not merged by
@@ -1385,25 +1405,21 @@ fn expected_row(c: &model::Collection, acts: &[&Entry]) -> BTreeMap<String, Cell
             .iter()
             .find(|s| s.contains(&f.name))
             .map_or_else(|| vec![&f.name], |s| s.iter().collect());
-        let candidates: Vec<&&Entry> = acts
+        let candidates = acts
             .iter()
-            .filter(|e| set.iter().any(|g| writes(e, g)))
-            .collect();
+            .copied()
+            .filter(|e| set.iter().any(|g| arrived(e, g)) && set.iter().any(|g| writes(e, g)));
         let chosen = if f.strategy == Strategy::Max {
             candidates
-                .iter()
-                .filter_map(|e| e.row.get(&f.name).map(|v| (v, e.order())))
-                .max_by(|a, b| cell_cmp(a.0, b.0).then(a.1.cmp(&b.1)))
-                .map(|(v, _)| v.clone())
+                .filter_map(|e| e.row.get(&f.name).map(|v| (v, e)))
+                .max_by(|a, b| cell_cmp(a.0, b.0).then(a.1.order().cmp(&b.1.order())))
+                .map(|(_, e)| e)
         } else {
             // Two acts at one clock are one replica's, in its own order.
-            candidates
-                .iter()
-                .max_by_key(|e| e.order())
-                .and_then(|e| e.row.get(&f.name).cloned())
+            candidates.max_by_key(|e| e.order())
         };
-        if let Some(v) = chosen {
-            out.insert(f.name.clone(), v);
+        if let Some(e) = chosen {
+            out.insert(f.name.clone(), e);
         }
     }
     out

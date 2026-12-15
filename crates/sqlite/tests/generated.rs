@@ -16,7 +16,7 @@
 //!   clock holds) and skewed from the other, write, collect and apply in any order, agree with
 //!   the model after every step, and show exactly its view once they have exchanged everything.
 //! - In both, once everything is exchanged, every replica's rows must be what the applications
-//!   did, by a ledger of their acts that does not consult what was sent (`drawn::ledger`).
+//!   did, by a ledger of their acts and the transfers those acts require (`drawn::ledger`).
 //!
 //! What these tests do not cover:
 //! - conflict reports: `Applied::conflicts` is counted as a path reached, never compared with
@@ -378,9 +378,14 @@ async fn intent(nodes: &mut [Node], tally: &mut Tally) -> Result<(), String> {
     }) {
         tally.reach("a deleted entity was made again");
     }
+    let schema = nodes[0].replica.registry().model_schema();
+    entries.extend(ledger::transfers(
+        &schema,
+        &entries,
+        nodes.iter().map(|n| &n.book),
+    ));
     for (n, node) in nodes.iter_mut().enumerate() {
         let seen = support::seen(&mut node.conn, &node.replica, &node.taken).await;
-        let schema = node.replica.registry().model_schema();
         let merge = fongo_sync_sqlite::core::model::merge(&schema, &seen);
         let view = support::read(&mut node.conn, &node.replica).await.view;
         let mut counts = ledger::Counts::new();
@@ -1134,7 +1139,8 @@ fn minted_collection(
 
 /// Two rows share an identity. The first is the only one with a value in f2 and holds the
 /// greatest f3. The second supplies the owner the merged row shows. Losing the first owner
-/// preserves both values on the survivor. Deleting the first row itself lends neither.
+/// preserves both values on the survivor. A direct deletion first prevents the transfer,
+/// but a later deletion cannot retract it, even when the same pull collects the owner loss.
 #[tokio::test]
 async fn the_ledger_distinguishes_owner_loss_from_deletion_in_a_merged_group() {
     let mut greatest = plain_field("f3", None);
@@ -1159,7 +1165,26 @@ async fn the_ledger_distinguishes_owner_loss_from_deletion_in_a_merged_group() {
         foreign_keys: true,
         focused: false,
     };
-    for direct in [true, false] {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Order {
+        DirectOnly,
+        OwnerOnly,
+        OwnerFirst,
+        DirectFirst,
+        SameBatch,
+        PassAgain,
+        CollectBeforeApply,
+    }
+    use Order::*;
+    for order in [
+        DirectOnly,
+        OwnerOnly,
+        OwnerFirst,
+        DirectFirst,
+        SameBatch,
+        PassAgain,
+        CollectBeforeApply,
+    ] {
         let steady = Setup {
             behaviour: Behaviour::Steady { every: 1 },
             skew: 0,
@@ -1189,12 +1214,100 @@ async fn the_ledger_distinguishes_owner_loss_from_deletion_in_a_merged_group() {
         b.run("INSERT INTO c1 SELECT 7, id, 5, NULL, 3 FROM c0 WHERE f0 = 2")
             .await;
         b.pull(&hub, None, &mut tally).await.unwrap();
-        if direct {
+        let mut due: Vec<_> = hub
+            .iter()
+            .filter(|ch| ch.collection == "c1" && matches!(ch.field.as_str(), "f2" | "f3"))
+            .cloned()
+            .collect();
+        assert_eq!(due.len(), 2);
+        b.push(&mut hub, None, &mut tally).await.unwrap();
+        let survivor = b
+            .book
+            .entries
+            .iter()
+            .find(|e| e.collection == "c1" && e.act == ledger::Act::Made)
+            .unwrap()
+            .gid;
+        let start = hub.len();
+        let lends = matches!(
+            order,
+            OwnerOnly | OwnerFirst | CollectBeforeApply | PassAgain
+        );
+        // A still knows only its own member. B already sees the merged row.
+        if lends {
+            b.run("DELETE FROM c0 WHERE f0 = 1").await;
+            if order != CollectBeforeApply {
+                b.push(&mut hub, None, &mut tally).await.unwrap();
+            }
+        }
+        if order != OwnerOnly {
             a.run("DELETE FROM c1").await;
+            if order == SameBatch {
+                a.run("DELETE FROM c0 WHERE f0 = 1").await;
+            }
             a.push(&mut hub, None, &mut tally).await.unwrap();
             b.pull(&hub, None, &mut tally).await.unwrap();
-        } else {
+        }
+        if order == DirectFirst {
             b.run("DELETE FROM c0 WHERE f0 = 1").await;
+        }
+        b.push(&mut hub, None, &mut tally).await.unwrap();
+        // Compare every child field after the merge, including its original clock.
+        if !lends {
+            due.clear();
+        }
+        for ch in &mut due {
+            ch.gid = survivor;
+        }
+        let mut sent: Vec<_> = hub[start..]
+            .iter()
+            .filter(|ch| ch.collection == "c1" && ch.field != fongo_sync_sqlite::core::DELETED)
+            .cloned()
+            .collect();
+        due.sort_by_key(|ch| ch.field.clone());
+        sent.sort_by_key(|ch| ch.field.clone());
+        assert_eq!(sent, due, "{order:?}");
+        if order == PassAgain {
+            // A makes a third member before seeing the second. It receives the
+            // copies on the second, then itself kills the second member's owner.
+            // The third member must supply the shown owner, or deleting the
+            // second owner would cascade to the application row itself.
+            clocks.set(
+                0,
+                hub.iter().map(|ch| ch.clock.wall_ms).max().unwrap() as i64 + 1,
+            );
+            a.run("INSERT INTO c0 VALUES (3, 3)").await;
+            a.run("INSERT INTO c1 VALUES (3, 3, 5, NULL, 1)").await;
+            a.push(&mut hub, None, &mut tally).await.unwrap();
+            let third = a
+                .book
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.collection == "c1" && e.act == ledger::Act::Made)
+                .unwrap()
+                .gid;
+            a.pull(&hub, None, &mut tally).await.unwrap();
+            let start = hub.len();
+            a.run("DELETE FROM c0 WHERE f0 = 2").await;
+            a.push(&mut hub, None, &mut tally).await.unwrap();
+
+            // Check before B has any opportunity to generate the same copies.
+            let schema = a.replica.registry().model_schema();
+            let acts = [a.book.entries.clone(), b.book.entries.clone()].concat();
+            let copies = ledger::transfers(&schema, &acts, [&a.book, &b.book]);
+            for ch in &due {
+                assert!(hub[start..].contains(&fongo_sync_sqlite::core::Change {
+                    gid: third,
+                    ..ch.clone()
+                }));
+                assert!(
+                    copies.iter().any(|e| e.gid == third
+                        && e.clock == ch.clock
+                        && e.row.get(&ch.field) == Some(&ledger::Cell::Plain(ch.value.clone()))),
+                    "missing {ch:?} on {third:?}: {copies:?}"
+                );
+            }
         }
         let mut nodes = [a, b];
         exchange(&mut nodes, &mut hub, &mut tally).await.unwrap();
@@ -1204,12 +1317,12 @@ async fn the_ledger_distinguishes_owner_loss_from_deletion_in_a_merged_group() {
                     .fetch_all(&mut n.conn)
                     .await
                     .unwrap();
-            let want = if direct {
-                (2, None, 3)
-            } else {
-                (2, Some(6), 9)
+            let want = match order {
+                PassAgain => (3, Some(6), 9),
+                _ if lends => (2, Some(6), 9),
+                _ => (2, None, 3),
             };
-            assert_eq!(got, [want], "direct deletion: {direct}");
+            assert_eq!(got, [want], "{order:?}");
         }
         intent(&mut nodes, &mut tally).await.unwrap();
     }
