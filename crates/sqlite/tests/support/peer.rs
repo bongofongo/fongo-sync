@@ -231,7 +231,10 @@ impl Peer {
         self.writes
             .before(&mut self.conn, &self.replica, &self.taken)
             .await;
-        self.replica.collect(&mut self.conn).await.unwrap();
+        let collected = self.replica.collect_reported(&mut self.conn).await.unwrap();
+        // A newly made row can disappear into a merge in this same collect. Its
+        // local key may have stood for a different group the last time we saw it.
+        self.writes.touched(&collected.touched);
         self.writes.after(&mut self.conn, &self.replica).await;
         self.send(log).await
     }

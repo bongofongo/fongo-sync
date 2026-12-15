@@ -610,3 +610,31 @@ async fn mapped_gids_reject_ambiguous_or_malformed_mappings() {
         ));
     }
 }
+/// A new series and its volume are collected together. The series joins an existing
+/// row and its local id is reused. The next series made there joins a different row in
+/// the same collect that records its own volume. Each volume must keep its own owner.
+#[tokio::test]
+async fn a_volume_names_the_series_that_just_reused_a_merged_rows_id() {
+    let world = World::new(16387382525199330939);
+    let mut a = Peer::in_world(&world, 0, SCHEMA, registry(false)).await;
+    let b = Peer::in_world(&world, 1, SCHEMA, registry(true)).await;
+    let mut hub = Vec::new();
+    a.run("INSERT INTO series VALUES (1, 'a', 'one'), (2, 'b', 'two')")
+        .await;
+    a.push(&mut hub).await;
+    a.run("INSERT INTO series VALUES (3, 'a', 'one')").await;
+    a.run("INSERT INTO volumes VALUES (1, 3, 'first')").await;
+    a.upgrade_in_steps(registry(true), 2).await;
+    assert_eq!(
+        a.lines("SELECT CAST(id AS TEXT) FROM series ORDER BY id")
+            .await,
+        ["1", "2"]
+    );
+    a.run("INSERT INTO series VALUES (3, 'b', 'two')").await;
+    a.run("INSERT INTO volumes VALUES (2, 3, 'second')").await;
+    a.push(&mut hub).await;
+    let mut peers = [a, b];
+    settle(&mut peers, &mut hub).await;
+    let rows = same_everywhere(&mut peers, ROWS).await;
+    assert_eq!(rows, ["a one:first", "b two:second"]);
+}
