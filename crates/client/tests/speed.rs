@@ -10,9 +10,9 @@
 //! `ABOVE` per cent over its baseline fails; so does one more than `BELOW` per cent under it, until
 //! `make speed SPEED_RECORD=1` records the gain, so that the baseline follows every gain and a
 //! later loss shows. Counts answer the same on any machine and at any load; times do not, so they
-//! are printed and never checked. The ids the kernel mints are random, and move a count by up to
-//! half a per cent from run to run, and the few hundred pages of the smallest scenario by up to one
-//! per cent: well inside `ABOVE`. `make speed-bench` prints the table at 1,000 and 20,000 rows in a
+//! are printed and never checked. Random ids move the counts slightly. The single write in
+//! [`sight`] can cross the page budget just from where its id lands, so it uses a fixed seed.
+//! `make speed-bench` prints the table at 1,000 and 20,000 rows in a
 //! release build, with the machine and its load.
 
 #[allow(dead_code)]
@@ -306,9 +306,19 @@ async fn send_and_join(table: &mut Table) {
 /// A write on one device until a second device holds it: the first device's sync, then the
 /// second's, in a library both hold.
 async fn sight(table: &mut Table) {
+    use std::sync::{Arc, Mutex};
+    use support::seeded::{Wall, control};
+
     let server = server();
     let (made, joined) = library(&server).await;
     let (mut a, mut b) = (Peer::new(made).await, Peer::new(joined).await);
+    // Fix the existing index layout as well as the id added by the timed insert.
+    let wall = Arc::new(Mutex::new(Wall {
+        ms: support::NOW * 1000,
+        rng: 0,
+    }));
+    control(&mut a.conn, &wall, 0).await;
+    control(&mut b.conn, &wall, u64::MAX).await;
     write_books(&mut a.conn, 1, table.rows).await;
     a.sync(&server).await.unwrap();
     b.sync(&server).await.unwrap();
