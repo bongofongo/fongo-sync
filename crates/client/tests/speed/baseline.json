@@ -2,76 +2,76 @@
   "rows": 1000,
   "scenarios": {
     "a write, until another device holds it": {
-      "pages": 810,
+      "pages": 784,
       "scanned": 631,
-      "statements": 400,
-      "steps": 19676
+      "statements": 398,
+      "steps": 19816
     },
     "an identity declared, in steps": {
-      "pages": 67271,
+      "pages": 67250,
       "scanned": 505,
-      "statements": 16496,
-      "steps": 499778
+      "statements": 16500,
+      "steps": 534937
     },
     "apply": {
-      "pages": 135932,
+      "pages": 111983,
       "scanned": 94,
-      "statements": 51547,
-      "steps": 948015
+      "statements": 39550,
+      "steps": 849057
     },
     "apply, under one owner": {
-      "pages": 160687,
+      "pages": 160980,
       "scanned": 82,
-      "statements": 55053,
-      "steps": 1202545
+      "statements": 55059,
+      "steps": 1237677
     },
     "collect": {
-      "pages": 135991,
+      "pages": 132025,
       "scanned": 1301,
-      "statements": 45550,
-      "steps": 950450
+      "statements": 43559,
+      "steps": 951795
     },
     "collect, under one owner": {
-      "pages": 171243,
+      "pages": 171529,
       "scanned": 1295,
-      "statements": 53054,
-      "steps": 1306457
+      "statements": 53059,
+      "steps": 1332556
     },
     "join from the log": {
-      "pages": 107851,
+      "pages": 94921,
       "scanned": 840,
-      "statements": 51667,
-      "steps": 952059
+      "statements": 39670,
+      "steps": 852970
     },
     "open 50 libraries at once": {
-      "pages": 23050,
+      "pages": 23550,
       "scanned": 53400,
-      "statements": 9400,
-      "steps": 347100
+      "statements": 9750,
+      "steps": 351100
     },
     "send to the server": {
-      "pages": 120534,
+      "pages": 118635,
       "scanned": 7152,
-      "statements": 45949,
-      "steps": 1030249
+      "statements": 43961,
+      "steps": 1031296
     },
     "sync 50 idle libraries": {
-      "pages": 10350,
+      "pages": 10600,
       "scanned": 12950,
-      "statements": 5950,
-      "steps": 340000
+      "statements": 6100,
+      "steps": 337650
     },
     "writes, captured": {
       "pages": 47914,
       "scanned": 998,
       "statements": 4,
-      "steps": 435568
+      "steps": 434568
     },
     "writes, untracked": {
       "pages": 5305,
       "scanned": 998,
       "statements": 4,
-      "steps": 60055
+      "steps": 59055
     }
   }
 }
