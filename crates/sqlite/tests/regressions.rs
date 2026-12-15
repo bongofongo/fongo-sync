@@ -1,8 +1,10 @@
 //! Ways replicas once parted or lost what was live, each in the smallest setting that showed it.
-//! Every apply and collect is checked against the reference model, and every settled replica
-//! must show its view.
+//! Most cases check each apply and collect against the reference model and every settled
+//! replica against its view. The transfer schedules predict the outbox and rows directly.
 
 mod support;
+#[path = "regressions/transfers.rs"]
+mod transfers;
 
 use std::collections::BTreeSet;
 

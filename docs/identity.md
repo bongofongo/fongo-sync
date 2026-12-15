@@ -1,0 +1,68 @@
+# Which writes survive an identity merge?
+
+Suppose two devices independently add a book with the same ISBN on different
+shelves. Once a replica joins the two records, it shows one row. Each member still
+has its own id, owner and writes. The row can show the title from one member and
+the shelf from the other.
+
+Call the member with the winning title A and the other B. Assume B stays live,
+neither title changes, and only A holds the winning title. A device that has yet
+to learn about B can still delete A alone.
+
+| What a replica holding the merged row receives | What it sends for the title |
+| --- | --- |
+| A direct deletion of A, then loss of A's shelf | Nothing |
+| Both deletions in the same incoming batch | Nothing |
+| Loss of A's shelf while A still holds the shown title, then a direct deletion of A | A copy on B at the original clock, made at the first step |
+
+The copy is a write on B. Deleting A later cannot retract it. Deleting B too
+leaves no row. Replaying the copy cannot make B live again. A deletion made on
+a replica that knows both members as live can name both from the start.
+
+A replica [collects local edits before applying an incoming batch](../crates/sqlite/src/replica.rs).
+If it collects the loss of the shelf and then applies the direct deletion in a
+single call, those are two steps in the table above.
+
+## What to exchange
+
+Keep sending changes the replica produces while applying incoming changes.
+A receiver that saw both deletions at once may have no copy of its own. It
+learns the title when the write on B reaches it. The [replay laws](recovery.md#what-replay-proves)
+apply to the same complete set of changes, including these writes. Different
+batch boundaries can produce different sets from the same application edits.
+
+[Transfer rules](../crates/core/src/rehome.rs) compare the previous winning
+write with what the survivors already hold. A higher score can win even at an
+older clock on a greatest-value field. Fields written together retain their
+common clock, including explicit NULLs. Owners and natural key fields stay
+on their original members. Several survivors can each need a copy.
+
+## What checks this
+
+- The [two-device test](../crates/sqlite/tests/generated.rs) starts with SQL
+  inserts and lets the kernel discover the identity. The [ledger](../crates/sqlite/tests/drawn/ledger/history.rs)
+  records group membership at each step and which fields of each write had
+  arrived. It chooses values from application acts without requiring a copy
+  to appear in that step's outbox. The Rust model supplies membership and
+  liveness at these boundaries. One case follows a copy through another
+  owner loss on the receiving device. The ledger orders steps by the length
+  of the shared log, preserving local order between sends. A peer can only
+  receive a new copy after its sender has appended it.
+- The [three-member test](../crates/sqlite/tests/regressions/transfers.rs)
+  starts with known aliases. It tries the 24 orders and eight batch partitions
+  per order of shelf loss, source deletion, a competing title and deletion of
+  the competitor. A separate calculation predicts the exact outgoing changes
+  and visible row after each batch. It checks duplicate delivery, a late
+  receiver and replay after deleting the last survivor.
+
+These are bounded implementation checks. The Lean laws do not prove which
+transfers the adapter generates. The ledger observes a bounded collect loop
+as one step. A transfer inside that loop can depend on an intermediate
+state the ledger never observes.
+
+Run from the workspace root.
+
+```sh
+cargo test --locked -p fongo-sync-sqlite --test generated the_ledger_distinguishes
+cargo test --locked -p fongo-sync-sqlite --test regressions transferred_writes_across
+```
