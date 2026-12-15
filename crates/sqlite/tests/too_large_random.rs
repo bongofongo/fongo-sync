@@ -82,40 +82,106 @@ fn text(rng: &mut Rng, me: usize, seq: &mut u64, long: u64) -> String {
     }
 }
 
-/// Collects and sends what `p` has; no long value leaves, nor any value a row holding a long one
-/// showed before the collect that the log does not hold already.
+/// A value already in the log can appear on both a held row and another row of the
+/// same identity. An edit of the other half of the set on the latter sends it again.
+/// Require both values from one sendable row at one clock on the same destination.
+fn carries_pair(ch: &Change, sent: &[Change], pairs: &[(Value, Value)]) -> bool {
+    if ch.collection != "t" || !matches!(ch.field.as_str(), "b" | "c") {
+        return false;
+    }
+    sent.iter().any(|other| {
+        if other.collection != ch.collection || other.gid != ch.gid || other.clock != ch.clock {
+            return false;
+        }
+        let (b, c) = match (ch.field.as_str(), other.field.as_str()) {
+            ("b", "c") => (ch, other),
+            ("c", "b") => (other, ch),
+            _ => return false,
+        };
+        pairs.iter().any(|(x, y)| x == &b.value && y == &c.value)
+    })
+}
+
+#[test]
+fn a_repeated_value_needs_its_partner_from_the_same_write_and_row() {
+    use fongo_sync_sqlite::core::Hlc;
+    let b = Change {
+        collection: "t".into(),
+        gid: Gid([1; 16]),
+        field: "b".into(),
+        value: Value::Text("old".into()),
+        clock: Hlc {
+            wall_ms: 1,
+            counter: 0,
+            node: Gid([2; 16]),
+        },
+    };
+    let mut c = Change {
+        field: "c".into(),
+        value: Value::Text("edited".into()),
+        ..b.clone()
+    };
+    let pairs = [(b.value.clone(), c.value.clone())];
+    let paired = |c: &Change| carries_pair(&b, std::slice::from_ref(c), &pairs);
+    assert!(paired(&c));
+    assert!(carries_pair(&c, std::slice::from_ref(&b), &pairs));
+    assert!(!carries_pair(&b, &[], &pairs));
+    assert!(!carries_pair(&b, std::slice::from_ref(&c), &[]));
+    c.clock.counter += 1;
+    assert!(!paired(&c));
+    c.clock = b.clock;
+    c.gid = Gid([3; 16]);
+    assert!(!paired(&c));
+    c.gid = b.gid;
+    c.value = Value::Text("other".into());
+    assert!(!paired(&c));
+}
+
+/// No long value or new part of a held row leaves the replica.
 async fn push(p: &mut Peer, me: usize, hub: &mut Vec<Change>, log: &mut Log) {
-    let held = p
-        .lines(
-            "SELECT a || char(9) || b || char(9) || c || char(9) || n FROM (
-                SELECT COALESCE(a, '') AS a, COALESCE(b, '') AS b, COALESCE(c, '') AS c,
-                       COALESCE(n, '') AS n FROM t
-                 WHERE length(a) > 300 OR length(b) > 300 OR length(c) > 300 OR length(n) > 300)",
-        )
+    type Row = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as("SELECT a, b, c, n FROM t")
+        .fetch_all(&mut p.conn)
         .await
-        .join("\t");
-    let held: Vec<&str> = held.split('\t').filter(|v| !v.is_empty()).collect();
-    let logged: std::collections::BTreeSet<String> = hub
-        .iter()
-        .filter_map(|ch| match &ch.value {
-            Value::Text(t) => Some(t.clone()),
-            _ => None,
-        })
-        .collect();
+        .unwrap();
+    let mut held = std::collections::BTreeSet::new();
+    let mut pairs = Vec::new();
+    for (a, b, c, n) in rows {
+        if [&a, &b, &c, &n]
+            .into_iter()
+            .flatten()
+            .any(|s| s.len() > 300)
+        {
+            held.extend([a, b, c].into_iter().flatten());
+        } else {
+            pairs.push((
+                b.map_or(Value::Null, Value::Text),
+                c.map_or(Value::Null, Value::Text),
+            ));
+        }
+    }
+    let previous = hub.len();
     let sent = p.push(hub).await;
     log.0.push(format!("r{me} sent {}", sent.len()));
-    let mine = format!("r{me}:");
     for ch in &sent {
         assert!(!is_long(&ch.value), "long value sent: {}", ch.field);
-        // Every value written to `a`, `b` and `c` is unique and names its writer, so a value
-        // another peer wrote that the log holds was received, and a row of the same identity may
-        // send it again with its own set; any other value a held row showed is its own write.
+        // Generated values in a, b and c are unique at the time of writing, even
+        // when a merge later lets several rows show the same value.
         if let Value::Text(t) = &ch.value
             && ch.field != "n"
-            && !(logged.contains(t) && !t.starts_with(&mine))
+            && held.contains(t)
         {
             assert!(
-                !held.contains(&t.as_str()),
+                hub[..previous].iter().any(|old| {
+                    old.collection == ch.collection
+                        && old.field == ch.field
+                        && old.value == ch.value
+                }) && carries_pair(ch, &sent, &pairs),
                 "part of a held row sent: {ch:?}"
             );
         }
@@ -419,6 +485,13 @@ fn env(name: &str, default: u64) -> u64 {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(default)
+}
+
+/// A held row and another row of the same identity both show a value of b previously
+/// sent here. Editing c on the other row sends that b again on both members.
+#[tokio::test]
+async fn editing_the_sendable_row_can_repeat_a_value_the_held_row_shows() {
+    case(15132040, 120).await;
 }
 
 #[tokio::test]
