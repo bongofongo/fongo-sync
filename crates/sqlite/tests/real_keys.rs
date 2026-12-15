@@ -426,6 +426,46 @@ async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
+/// A layout upgrade can require a move even when no write followed the last
+/// collect. The key must change without changing the entity or sending an edit.
+#[tokio::test]
+async fn upgrading_with_no_new_writes_still_moves_keys() {
+    let world = World::new(40);
+    let mut conn = world.connect(0).await;
+    if !alike(&mut conn).await {
+        return;
+    }
+    run(&mut conn, POINTS).await;
+    let full = Replica::new(points());
+    full.install(&mut conn).await.unwrap();
+    run(&mut conn, "INSERT INTO p VALUES (0.1 + 0.2, 'point')").await;
+    full.collect(&mut conn).await.unwrap();
+    let before = full.gids_in(&mut conn, "p").await.unwrap();
+    let sent = full.outbox(&mut conn, 100).await.unwrap();
+    full.acknowledge(&mut conn, sent.through).await.unwrap();
+    run(&mut conn, &records_under_fifteen()).await;
+    let keys = "SELECT key FROM fongo_ids WHERE collection = 'p'";
+    assert_eq!(lines(&mut conn, keys).await, ["[0.3]"]);
+    let counts = lines(
+        &mut conn,
+        "SELECT CAST(value AS TEXT) FROM fongo_meta
+        WHERE key IN ('written', 'keys_marks_read')",
+    )
+    .await;
+    assert_eq!(counts.len(), 2);
+    assert_eq!(counts[0], counts[1]);
+    full.install(&mut conn).await.unwrap();
+    assert_eq!(lines(&mut conn, keys).await, ["[0.30000000000000004]"]);
+    assert_eq!(full.gids_in(&mut conn, "p").await.unwrap(), before);
+    assert!(
+        full.outbox(&mut conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+}
+
 /// A build before this one, under a SQLite writing fifteen digits, collected the mark of a row's
 /// removal as the mark of another row those digits write alike, and the removal went unsent. The
 /// next install under a SQLite writing reals as the kernel sends it.

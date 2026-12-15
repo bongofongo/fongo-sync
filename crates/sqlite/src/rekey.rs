@@ -81,13 +81,30 @@ pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<()> {
     if !key_text::alike(db)? {
         return Ok(());
     }
-    let (read, written) = (marks_read(db)?, written(db)?);
+    // Two point lookups and one prefix range, in one statement even on an idle
+    // replica. A registry can still owe a move when the two counts agree.
+    let (mut read, mut written) = (i64::MIN, 0);
     let mut unmoved = BTreeSet::new();
     for r in db.query(
-        "SELECT substr(key, length(?1) + 1) FROM main.fongo_meta WHERE key >= ?1 AND key < ?2",
-        &[Value::Text(UNMOVED.into()), Value::Text(UNMOVED_END.into())],
+        "SELECT key, value FROM main.fongo_meta WHERE key = ?1
+         UNION ALL SELECT key, value FROM main.fongo_meta WHERE key = ?2
+         UNION ALL SELECT key, NULL FROM main.fongo_meta WHERE key >= ?3 AND key < ?4",
+        &[
+            Value::Text(MARKS_READ.into()),
+            Value::Text(WRITTEN.into()),
+            Value::Text(UNMOVED.into()),
+            Value::Text(UNMOVED_END.into()),
+        ],
     )? {
-        unmoved.insert(as_text(&r[0])?.to_string());
+        match (as_text(&r[0])?, &r[1]) {
+            (MARKS_READ, Value::Int(n)) => read = *n,
+            (WRITTEN, Value::Int(n)) => written = *n,
+            (key, _) => {
+                if let Some(name) = key.strip_prefix(UNMOVED) {
+                    unmoved.insert(name.to_string());
+                }
+            }
+        }
     }
     if written == read
         && !registry
@@ -135,14 +152,6 @@ fn moved(db: &Db, replica: &Replica, c: &Collection) -> Result<()> {
         unrecorded(db, c, fields)?;
     }
     Ok(())
-}
-
-/// The number of the last write whose mark was read.
-fn marks_read(db: &Db) -> Result<i64> {
-    Ok(match meta_get(db, MARKS_READ)? {
-        Some(Value::Int(n)) => n,
-        _ => i64::MIN,
-    })
 }
 
 /// The number of the last write counted.
