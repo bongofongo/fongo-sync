@@ -1132,6 +1132,89 @@ fn minted_collection(
     }
 }
 
+/// Two rows share an identity. The first is the only one with a value in f2 and holds the
+/// greatest f3. The second supplies the owner the merged row shows. Losing the first owner
+/// preserves both values on the survivor. Deleting the first row itself lends neither.
+#[tokio::test]
+async fn the_ledger_distinguishes_owner_loss_from_deletion_in_a_merged_group() {
+    let mut greatest = plain_field("f3", None);
+    greatest.max = true;
+    let spec = Spec {
+        collections: vec![
+            minted_collection("c0", vec![plain_field("f0", None)], vec![]),
+            minted_collection(
+                "c1",
+                vec![
+                    plain_field("f0", Some((0, true))),
+                    plain_field("f1", None),
+                    plain_field("f2", None),
+                    greatest,
+                ],
+                vec![spec::IdSpec {
+                    fields: vec![1],
+                    unique_index: true,
+                }],
+            ),
+        ],
+        foreign_keys: true,
+        focused: false,
+    };
+    for direct in [true, false] {
+        let steady = Setup {
+            behaviour: Behaviour::Steady { every: 1 },
+            skew: 0,
+        };
+        let clocks = Clocks::new(
+            1,
+            &[
+                steady,
+                Setup {
+                    skew: 1000,
+                    ..steady
+                },
+            ],
+        );
+        let mut tally = Tally::default();
+        let mut a = Node::new(clocks.connect(0).await, &spec).await.unwrap();
+        let mut b = Node::new(clocks.connect(1).await, &spec).await.unwrap();
+        b.book.node = 1;
+        a.install().await.unwrap();
+        b.install().await.unwrap();
+        let mut hub = Vec::new();
+        a.run("INSERT INTO c0 VALUES (1, 1), (2, 2)").await;
+        a.push(&mut hub, None, &mut tally).await.unwrap();
+        b.pull(&hub, None, &mut tally).await.unwrap();
+        a.run("INSERT INTO c1 VALUES (1, 1, 5, 6, 9)").await;
+        a.push(&mut hub, None, &mut tally).await.unwrap();
+        b.run("INSERT INTO c1 SELECT 7, id, 5, NULL, 3 FROM c0 WHERE f0 = 2")
+            .await;
+        b.pull(&hub, None, &mut tally).await.unwrap();
+        if direct {
+            a.run("DELETE FROM c1").await;
+            a.push(&mut hub, None, &mut tally).await.unwrap();
+            b.pull(&hub, None, &mut tally).await.unwrap();
+        } else {
+            b.run("DELETE FROM c0 WHERE f0 = 1").await;
+        }
+        let mut nodes = [a, b];
+        exchange(&mut nodes, &mut hub, &mut tally).await.unwrap();
+        for n in &mut nodes {
+            let got: Vec<(i64, Option<i64>, i64)> =
+                sqlx::query_as("SELECT c0.f0, c1.f2, c1.f3 FROM c1 JOIN c0 ON c0.id = c1.f0")
+                    .fetch_all(&mut n.conn)
+                    .await
+                    .unwrap();
+            let want = if direct {
+                (2, None, 3)
+            } else {
+                (2, Some(6), 9)
+            };
+            assert_eq!(got, [want], "direct deletion: {direct}");
+        }
+        intent(&mut nodes, &mut tally).await.unwrap();
+    }
+}
+
 /// Two rows an identity joins, one on each replica; the first replica deletes its row before it
 /// takes the other's, so the group has a member deleted and a member live. An edit of the owner
 /// field of the live row goes to every member, the deleted one too (`plan::record`), and the

@@ -1219,7 +1219,7 @@ pub fn check(
         // that named it, and every owner its own acts last gave it is shown.
         let members: BTreeSet<Gid> = acts.iter().map(|e| e.gid).collect();
         let mut live_members = BTreeSet::new();
-        let mut owned_away = false;
+        let mut owned_away = BTreeSet::new();
         for m in &members {
             let made = acts
                 .iter()
@@ -1249,7 +1249,7 @@ pub fn check(
                     _ => false,
                 });
             if owner_gone {
-                owned_away = true;
+                owned_away.insert(*m);
             } else {
                 live_members.insert(*m);
             }
@@ -1262,7 +1262,7 @@ pub fn check(
                      an application after its last deletion, with its owners shown: {}",
                     story(acts)
                 ));
-            } else if owned_away {
+            } else if !owned_away.is_empty() {
                 bump(counts, "a row made live is gone with the row that owns it");
             }
             continue;
@@ -1280,7 +1280,23 @@ pub fn check(
             .copied()
             .filter(|e| live_members.contains(&e.gid))
             .collect();
-        let expected = expected_row(c, &live_acts);
+        let mut expected = expected_row(c, &live_acts);
+        // A member lost with its owner can pass the group's winning writes on to a
+        // survivor at their original clocks. Keep owners and key fields on the live
+        // members. Members deleted in their own right do not lend. Derive the winners
+        // from the applications' acts, without looking for copies in the outbox.
+        if !owned_away.is_empty() {
+            let contributors: Vec<_> = acts
+                .iter()
+                .copied()
+                .filter(|e| live_members.contains(&e.gid) || owned_away.contains(&e.gid))
+                .collect();
+            for (field, value) in expected_row(c, &contributors) {
+                if !c.stays(&field) {
+                    expected.insert(field, value);
+                }
+            }
+        }
         for f in &c.fields {
             let want = expected.get(&f.name);
             let have = row.get(&f.name).unwrap_or(&Value::Null);
