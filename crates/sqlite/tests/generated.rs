@@ -1137,15 +1137,10 @@ fn minted_collection(
     }
 }
 
-/// Two rows share an identity. The first is the only one with a value in f2 and holds the
-/// greatest f3. The second supplies the owner the merged row shows. Losing the first owner
-/// preserves both values on the survivor. A direct deletion first prevents the transfer,
-/// but a later deletion cannot retract it, even when the same pull collects the owner loss.
-#[tokio::test]
-async fn the_ledger_distinguishes_owner_loss_from_deletion_in_a_merged_group() {
+fn owned_members() -> Spec {
     let mut greatest = plain_field("f3", None);
     greatest.max = true;
-    let spec = Spec {
+    Spec {
         collections: vec![
             minted_collection("c0", vec![plain_field("f0", None)], vec![]),
             minted_collection(
@@ -1164,7 +1159,208 @@ async fn the_ledger_distinguishes_owner_loss_from_deletion_in_a_merged_group() {
         ],
         foreign_keys: true,
         focused: false,
-    };
+    }
+}
+
+/// Two different members hold the winning fields. A step that loses either
+/// owner must take the other pending loss into account before copying to any
+/// survivor. Losing unrelated owner 4 can safely wait for another step.
+#[tokio::test]
+async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
+    use fongo_sync_sqlite::core::{Change, DELETED, Value};
+
+    async fn collect(losses: &[usize], bounded: bool) -> Vec<Change> {
+        let spec = owned_members();
+        let clocks = Clocks::new(
+            1,
+            &[0, 1000, 2000].map(|skew| Setup {
+                behaviour: Behaviour::Steady { every: 1 },
+                skew,
+            }),
+        );
+        let mut tally = Tally::default();
+        let mut hub = Vec::new();
+        let mut nodes = Vec::new();
+        for i in 0..3 {
+            let mut n = Node::new(clocks.connect(i).await, &spec).await.unwrap();
+            n.book.node = i;
+            n.install().await.unwrap();
+            if i == 0 {
+                n.run("INSERT INTO c0 VALUES (1, 1), (2, 2), (3, 3), (4, 4)")
+                    .await;
+                n.push(&mut hub, None, &mut tally).await.unwrap();
+            } else {
+                n.pull(&hub, None, &mut tally).await.unwrap();
+            }
+            nodes.push(n);
+        }
+        // Each replica makes its own member before learning of the others.
+        // Member 1 supplies f2, member 2 the maximum f3 and member 3 the owner.
+        let mut members = Vec::new();
+        for (i, n) in nodes.iter_mut().enumerate() {
+            let fields = ["6, 1", "NULL, 9", "NULL, 3"][i];
+            n.run(&format!(
+                "INSERT INTO c1 SELECT 1, id, 5, {fields} FROM c0 WHERE f0 = {}",
+                i + 1
+            ))
+            .await;
+            let start = hub.len();
+            n.push(&mut hub, None, &mut tally).await.unwrap();
+            members.push(hub[start].gid);
+        }
+        exchange(&mut nodes, &mut hub, &mut tally).await.unwrap();
+        // A copy must match its source exactly, except for the destination.
+        let mut due = Vec::new();
+        for (owner, field) in [(1, "f2"), (2, "f3")] {
+            if !losses.contains(&owner) {
+                continue;
+            }
+            let source = hub
+                .iter()
+                .find(|c| c.gid == members[owner - 1] && c.field == field)
+                .unwrap();
+            for (i, &gid) in members.iter().enumerate() {
+                if !losses.contains(&(i + 1)) {
+                    due.push(Change {
+                        gid,
+                        ..source.clone()
+                    });
+                }
+            }
+        }
+        let parents: Vec<_> = losses
+            .iter()
+            .map(|&owner| {
+                hub.iter()
+                    .find(|c| {
+                        c.collection == "c0"
+                            && c.field == "f0"
+                            && c.value == Value::Int(owner as i64)
+                    })
+                    .unwrap()
+                    .gid
+            })
+            .collect();
+
+        let n = &mut nodes[2];
+        for owner in losses {
+            n.run(&format!("DELETE FROM c0 WHERE f0 = {owner}")).await;
+        }
+        // Observe the ledger only at the two ends of the loop, as Node::push does.
+        n.book
+            .before(&mut n.conn, &n.replica, &n.taken)
+            .await
+            .unwrap();
+        let mut taken = 0;
+        let mut sent = Vec::new();
+        while taken < losses.len() {
+            let step = if bounded {
+                n.replica.collect_step(&mut n.conn, 1).await.unwrap()
+            } else {
+                n.replica.collect_reported(&mut n.conn).await.unwrap()
+            };
+            let out = n
+                .replica
+                .outbox(&mut n.conn, u32::MAX)
+                .await
+                .unwrap()
+                .changes;
+            assert!(step.rows > 0);
+            assert_eq!(sent.len() + step.produced, out.len());
+            assert!(out.starts_with(&sent));
+            if bounded && losses.len() == 2 && taken == 0 {
+                assert!(step.more, "control must expose an intermediate outbox");
+            }
+            taken += step.rows;
+            assert_eq!(step.more, taken < losses.len());
+            // In these histories the two related losses commit together. Their
+            // copies are already due even when the unrelated deletion still waits.
+            let prefix = &losses[..taken];
+            if losses.len() == 3 {
+                assert_eq!(
+                    prefix.contains(&1),
+                    prefix.contains(&2),
+                    "{losses:?} split at {prefix:?}"
+                );
+            }
+            let copies = if prefix == [4] { &[][..] } else { &due[..] };
+            assert_eq!(
+                out.len(),
+                taken + copies.len(),
+                "{losses:?} after {prefix:?}: {out:?}"
+            );
+            for gid in &parents[..taken] {
+                assert!(out.iter().any(|c| c.collection == "c0"
+                    && c.gid == *gid
+                    && c.field == DELETED
+                    && c.value == Value::Int(1)));
+            }
+            for ch in copies {
+                assert!(
+                    out.contains(ch),
+                    "{losses:?} after {prefix:?} missing {ch:?}: {out:?}"
+                );
+            }
+            sent = out;
+        }
+        assert_eq!(taken, losses.len());
+        n.book
+            .sent(&mut n.conn, &n.replica, &n.taken, &sent, hub.len())
+            .await
+            .unwrap();
+        let schema = n.replica.registry().model_schema();
+        let rows: Vec<(i64, i64, i64)> =
+            sqlx::query_as("SELECT c0.f0, c1.f2, c1.f3 FROM c1 JOIN c0 ON c0.id = c1.f0")
+                .fetch_all(&mut n.conn)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(3, 6, 9)]);
+        let acts: Vec<_> = nodes
+            .iter()
+            .flat_map(|n| n.book.entries.iter().cloned())
+            .collect();
+        let predicted = ledger::transfers(&schema, &acts, [&nodes[2].book]);
+        assert_eq!(
+            predicted.iter().map(|e| e.row.len()).sum::<usize>(),
+            due.len()
+        );
+        for ch in &due {
+            assert!(
+                predicted.iter().any(|e| e.gid == ch.gid
+                    && e.clock == ch.clock
+                    && e.row.get(&ch.field) == Some(&ledger::Cell::Plain(ch.value.clone()))),
+                "{losses:?} ledger missed {ch:?}: {predicted:?}"
+            );
+        }
+        sent.sort_by_key(|ch| (ch.gid, ch.field.clone()));
+        sent
+    }
+    // Two controls, then all six orders with both related owners removed.
+    for losses in [
+        &[1, 4][..],
+        &[2, 4],
+        &[1, 2, 4],
+        &[2, 1, 4],
+        &[1, 4, 2],
+        &[2, 4, 1],
+        &[4, 1, 2],
+        &[4, 2, 1],
+    ] {
+        assert_eq!(
+            collect(losses, false).await,
+            collect(losses, true).await,
+            "{losses:?}"
+        );
+    }
+}
+
+/// Two rows share an identity. The first is the only one with a value in f2 and holds the
+/// greatest f3. The second supplies the owner the merged row shows. Losing the first owner
+/// preserves both values on the survivor. A direct deletion first prevents the transfer,
+/// but a later deletion cannot retract it, even when the same pull collects the owner loss.
+#[tokio::test]
+async fn the_ledger_distinguishes_owner_loss_from_deletion_in_a_merged_group() {
+    let spec = owned_members();
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Order {
         DirectOnly,

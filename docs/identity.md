@@ -65,15 +65,32 @@ on their original members. Several survivors can each need a copy.
   and visible row after each batch. It checks duplicate delivery, a late
   receiver and replay after deleting the last survivor.
 
+## Collecting pending deletions in steps
+
+A request to collect one row can [include later rows](../crates/sqlite/src/replica.rs)
+when they decide which members survive. Suppose three members have different
+owners. The first holds the winning title, the second the highest score and
+the third the owner the row shows. Delete the first two owners before
+collecting. Copying the title to the second member would waste a write.
+
+The [bounded collection test](../crates/sqlite/tests/generated.rs) tries all
+six orders of those deletions and an unrelated deletion. In each, the two
+related deletions commit together and only the third member receives copies.
+In two controls just one related owner disappears. Both survivors receive a
+copy while the unrelated deletion still waits. The test checks the outbox
+after each step, compares all changes and clocks with a whole collect and
+checks the ledger's predictions using only the ends of the loop.
+
 These are bounded implementation checks. The Lean laws do not prove which
-transfers the adapter generates. The ledger observes a bounded collect loop
-as one step. A transfer inside that loop can depend on an intermediate
-state the ledger never observes.
+transfers the adapter generates. The ledger still observes a collect loop
+as one step. These cases cover pending deletions with no intervening edits
+or incoming changes.
 
 Run from the workspace root.
 
 ```sh
 cargo test --locked -p fongo-sync-sqlite --test generated the_ledger_distinguishes
 cargo test --locked -p fongo-sync-sqlite --test generated replacing_a_natural_row
+cargo test --locked -p fongo-sync-sqlite --test generated bounded_owner_losses
 cargo test --locked -p fongo-sync-sqlite --test regressions transferred_writes_across
 ```
