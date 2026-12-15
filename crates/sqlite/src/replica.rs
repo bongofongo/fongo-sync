@@ -171,15 +171,16 @@ pub struct Outbox {
     /// For each count of changes from the front, from 0 through all of `changes`, whether a cut
     /// there ends a write to a set of fields that change together midway.
     splits: Vec<bool>,
-    /// How many changes after `changes` the write such a cut at their end ends midway goes on
-    /// for.
+    /// Distance from the end of the returned changes to the first safe cut.
     finishing: usize,
 }
 
 impl Outbox {
-    /// The most changes from the front, at most `n`, that end no write to a set of fields that
-    /// change together midway, as [`Replica::continues`] tells: 0 when the first such write is
-    /// longer than `n`. An envelope of so many carries each set write it carries whole.
+    /// The longest prefix of at most `n` changes that leaves no set write split, as
+    /// [`Replica::continues`] judges with the rest of the outbox in view. Returns zero
+    /// when the first write to a set starts at the front and cannot fit. For a shorter
+    /// prefix, read again with the smaller limit to get its own `through` and `files`.
+    /// Acknowledging this batch's `through` would discard the unsent tail.
     pub fn whole(&self, n: usize) -> usize {
         let n = n.min(self.changes.len());
         (1..=n)
@@ -188,8 +189,9 @@ impl Outbox {
             .unwrap_or(0)
     }
 
-    /// How many changes after `changes` a set write they end inside goes on for: 0 when they end
-    /// none. An outbox read with that many more ends with the write whole.
+    /// How many more changes to read to finish any set writes in progress at the end of
+    /// this batch. Zero means the batch already ends between writes to sets. Read again
+    /// from the same snapshot with the limit increased by this count.
     pub fn finishing(&self) -> usize {
         self.finishing
     }
@@ -3289,9 +3291,9 @@ impl Replica {
         .await
     }
 
-    /// The first `limit` changes in the outbox, oldest first. [`Outbox::whole`] tells where they
-    /// can be cut without ending a write to a set of fields that change together midway, and
-    /// [`Outbox::finishing`] how many more end such a write the last of them is inside.
+    /// The first `limit` changes in the outbox, oldest first. To keep sets of fields together,
+    /// shorten the batch using [`Outbox::whole`] or extend it using [`Outbox::finishing`].
+    /// The lookup can read metadata past the limit to locate the end of a write.
     pub async fn outbox(&self, conn: &mut SqliteConnection, limit: u32) -> Result<Outbox> {
         with_db(conn, |db| {
             db.reading(|db| {
@@ -3308,59 +3310,106 @@ impl Replica {
                     outbox.changes.push(outboxed(&r[1..])?);
                 }
                 outbox.files = files_set(&plain, &outbox.changes);
-                let changes = &outbox.changes;
-                outbox.splits = (0..changes.len())
-                    .map(|at| self.continues(&changes[..at], &changes[at..]))
-                    .collect();
-                outbox.finishing = self.finishing(db, changes, outbox.through)?;
-                outbox.splits.push(outbox.finishing > 0);
+                self.cuts(db, &mut outbox, limit)?;
                 Ok(outbox)
             })
         })
         .await
     }
 
-    /// How many changes the outbox holds after `changes`, which end at its sequence `through`,
-    /// that the set write they end inside goes on for.
-    fn finishing(&self, db: &Db, changes: &[Change], through: i64) -> Result<usize> {
-        const READ: usize = 64;
-        let Some(last) = changes.last() else {
-            return Ok(0);
-        };
-        let mut run: Vec<Change> = changes
-            .iter()
-            .rev()
-            .take_while(|ch| one_write(ch, last))
-            .cloned()
-            .collect();
-        run.reverse();
-        let known = self
-            .registry
-            .index(&last.collection)
-            .map(|i| self.collection(i));
-        if known.is_some_and(|c| !run.iter().any(|ch| c.together_of(&ch.field).is_some())) {
-            return Ok(0);
+    /// A cut splits a set if it falls after its first field and before or at its last,
+    /// within one contiguous run of changes to an entity at one clock. Calculate the
+    /// spans once per run. In particular a field between two members of a set need
+    /// not itself belong to any set.
+    fn cuts(&self, db: &Db, outbox: &mut Outbox, limit: u32) -> Result<()> {
+        let len = outbox.changes.len();
+        outbox.splits.resize(len + 1, false);
+        let mut end = 0;
+        for run in outbox.changes.chunk_by(one_write) {
+            let first = &run[0];
+            let start = end;
+            end += run.len();
+            let collection = self
+                .registry
+                .index(&first.collection)
+                .map(|i| self.collection(i));
+            if collection.is_some_and(|c| c.together.is_empty()) {
+                continue;
+            }
+            // Without the collection's declaration, keep the entire run together.
+            let set = |field: &str| match collection {
+                Some(c) => c.together_of(field),
+                None => Some(0),
+            };
+            let mut spans = BTreeMap::new();
+            for (i, change) in run.iter().enumerate() {
+                if let Some(s) = set(&change.field) {
+                    let pos = start + i;
+                    spans.entry(s).or_insert((pos, pos)).1 = pos;
+                }
+            }
+            if spans.is_empty() {
+                continue;
+            }
+            if end == len && len == limit as usize {
+                // A page boundary says nothing about a write boundary. Read the rest of
+                // this run, without fetching values or adding anything to the return batch.
+                Self::rest_of_write(db, first, outbox.through, len, |pos, field| {
+                    if let Some(s) = set(field) {
+                        spans.entry(s).or_insert((pos, pos)).1 = pos;
+                    }
+                })?;
+            }
+            // In first-field order, extending a span can reach another set which starts
+            // beyond the requested limit. Adjacent spans still admit a cut between them.
+            let mut spans: Vec<_> = spans.into_values().collect();
+            spans.sort_unstable();
+            let mut finish = len;
+            let mut marked = 0;
+            for (first, last) in spans {
+                if first >= finish {
+                    break;
+                }
+                finish = finish.max(last + 1);
+                let from = (first + 1).max(marked);
+                let to = (last + 1).min(len + 1);
+                if from < to {
+                    outbox.splits[from..to].fill(true);
+                    marked = to;
+                }
+            }
+            outbox.finishing = finish - len;
         }
-        let end = run.len();
-        let (mut cut, mut after) = (end, through);
+        Ok(())
+    }
+
+    fn rest_of_write(
+        db: &Db,
+        first: &Change,
+        mut after: i64,
+        mut pos: usize,
+        mut visit: impl FnMut(usize, &str),
+    ) -> Result<()> {
+        const READ: usize = 64;
         loop {
             let rows = db.query(
-                "SELECT seq, collection, gid, field, value, is_ref, clock
+                "SELECT seq, collection, gid, field, clock
                  FROM main.fongo_outbox WHERE seq > ?1 ORDER BY seq LIMIT ?2",
                 &[Value::Int(after), Value::Int(READ as i64)],
             )?;
             for r in &rows {
-                after = as_int(&r[0])?;
-                run.push(outboxed(&r[1..])?);
-            }
-            while cut < run.len() {
-                if !self.continues(&run[..cut], &run[cut..]) {
-                    return Ok(cut - end);
+                if as_text(&r[1])? != first.collection
+                    || as_gid(&r[2])? != first.gid
+                    || as_clock(&r[4])? != first.clock
+                {
+                    return Ok(());
                 }
-                cut += 1;
+                after = as_int(&r[0])?;
+                visit(pos, as_text(&r[3])?);
+                pos += 1;
             }
             if rows.len() < READ {
-                return Ok(cut - end);
+                return Ok(());
             }
         }
     }

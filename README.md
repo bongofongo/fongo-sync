@@ -297,12 +297,15 @@ with it, and that write beats an edit to them made concurrently on another devic
 fields out of a set with fields a person edits: sync them as plain fields, or keep them out of
 the registry and derive them on each device.
 
-A write to a set travels whole. `fongo-sync-client` seals no envelope that ends one midway,
-carrying it a few changes past `Pace::seal` where it must; collecting holds back, and reports in
-`too_large`, a row whose set write seals to an envelope longer than the server accepts though each
-of its fields fits alone, naming the set's field with the longest value; and a receiving sync
-holds envelopes together a while longer where one ends inside a set write that the next goes on
-with, as a device of an earlier version cuts them, up to twice `Pace::apply`. The hold covers
+`Pace::seal` is a target. If change 200 starts a nine-field set, a target of 200 lets
+`fongo-sync-client` send 208 changes to finish the write. Server limits on bytes and file
+claims still apply. The client moves a write to the next envelope when necessary. It can split
+a queued write that cannot fit even on its own, for example after a limit falls. Collecting
+holds back a row whose set write exceeds the known envelope size limit even if each field fits
+alone. It reports the field with the longest value in `too_large`.
+
+When consecutive envelopes carry parts of one set write, as an older sender can produce,
+a receiving sync holds them together up to twice `Pace::apply`. The hold covers
 that device's envelopes where they follow one another in the log; where another device's envelope
 lands between two parts of the write, the parts are applied apart. Where a field of a
 set reports conflicts, a local write to the set and a remote one are reported once, in

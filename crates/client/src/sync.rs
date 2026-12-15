@@ -85,13 +85,16 @@ pub struct Pace {
     /// This field is new: code that builds a `Pace` naming every field must name it too, or
     /// start from `..Pace::default()`.
     pub collect: usize,
-    /// Most changes this device seals into one envelope, so a receiver's single apply of it stays
-    /// short; the server's maximum envelope size can make envelopes smaller still. No envelope
-    /// ends a write to a set of fields that change together midway: one this count would cut is
-    /// carried whole, past it, and one the size would cut goes to the next envelope. 0 counts as 1.
-    /// Default 1,000. It also bounds how long a sync holds the write lock to read and seal an
-    /// envelope and record it as being sent: on the order of a millisecond for 50 changes and
-    /// several milliseconds for 1,000.
+    /// Target number of changes per envelope. Default 1,000. Zero counts as one.
+    /// A cut inside a write to fields declared together moves forward to finish the write.
+    /// For example, a target of 200 can send 208 if change 200 starts a nine-field set.
+    ///
+    /// The server's byte and file claim limits take precedence. A write that would cross
+    /// either limit moves to the next envelope if possible. A write already in the outbox
+    /// that cannot fit even on its own can be split to make progress.
+    ///
+    /// Smaller envelopes usually shorten the write lock held while sealing and recording
+    /// them. Allow for reading ahead to find where a set write ends.
     pub seal: u32,
     /// How long the sync holds the write lock, summed over its transactions, before it pauses.
     /// Default 250 ms.
@@ -444,9 +447,9 @@ pub struct SyncReport {
 /// apply takes at most [`Pace::apply`] received changes unless one envelope holds more, and
 /// collects the rows written while the steps before it ran, which nothing bounds, with fewer
 /// than [`Pace::collect`] left over besides; [`Apply::caught_up`] holds what the application
-/// makes it hold; sealing and recording an envelope reads and seals at most [`Pace::seal`]
-/// changes, and an acknowledgment is small. Nothing here bounds what the application does outside
-/// a sync: [`Replica::resume`], a first [`Replica::install`] over rows
+/// makes it hold. Sealing targets [`Pace::seal`] changes and can read ahead and carry extra
+/// changes to finish a set write. An acknowledgment is small. Nothing here bounds what the
+/// application does outside a sync. [`Replica::resume`], a first [`Replica::install`] over rows
 /// already in its tables, and a plain [`Replica::install`] or [`Replica::collect`] each hold the
 /// lock for everything they do. A first [`Replica::install_step`] records the rows it finds in
 /// one transaction and leaves adopting them to steps, which a sync takes as steps of collecting
@@ -1086,13 +1089,13 @@ async fn run<T: Transport, A: Apply>(
     }
 
     let max = caps.max_batch_bytes;
-    let seal_at_most = steps.pace.seal.max(1);
+    let seal_target = steps.pace.seal.max(1);
     let sealing = Sealing {
         replica,
         credentials,
         library,
         max,
-        seal_at_most,
+        seal_target,
         blobs: caps.blobs,
         now: started,
         max_ids: caps
@@ -1249,7 +1252,7 @@ struct Sealing<'a> {
     credentials: &'a Credentials,
     library: fongo_sync_protocol::LibraryId,
     max: Option<u64>,
-    seal_at_most: u32,
+    seal_target: u32,
     /// The server offers files: an envelope is to be appended with its claims.
     blobs: bool,
     /// The unix time in seconds when the sync began.
@@ -1267,10 +1270,10 @@ impl Sealing<'_> {
         if state::sending(conn, self.library).await? {
             return Ok(Claim::Elsewhere);
         }
-        let mut full = self.replica.outbox(conn, self.seal_at_most).await?;
+        let mut full = self.replica.outbox(conn, self.seal_target).await?;
         if full.finishing() > 0 {
             let more = u32::try_from(full.finishing()).unwrap_or(u32::MAX);
-            let limit = self.seal_at_most.saturating_add(more);
+            let limit = self.seal_target.saturating_add(more);
             full = self.replica.outbox(conn, limit).await?;
         }
         let Some(first) = full.changes.first() else {

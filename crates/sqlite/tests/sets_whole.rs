@@ -99,6 +99,9 @@ async fn the_outbox_is_cut_only_between_writes_to_a_set() {
     for limit in 1..changes.len() {
         let front = replica.outbox(&mut a.conn, limit as u32).await.unwrap();
         assert_eq!(front.changes, changes[..limit]);
+        for n in 0..=limit {
+            assert_eq!(front.whole(n), all.whole(n), "limit {limit}, cut {n}");
+        }
         let finish = (limit..=changes.len())
             .find(|&at| !splits(changes, at))
             .unwrap();
@@ -403,4 +406,90 @@ async fn a_set_written_narrower_elsewhere_reports_each_field_on_its_own() {
     let mut fields: Vec<&str> = applied.conflicts.iter().map(|c| c.field.as_str()).collect();
     fields.sort();
     assert_eq!(fields, ["source", "value"]);
+}
+
+/// A set's two fields can be separated by more than one page of unrelated fields. A cut
+/// anywhere between them must remember both, even if the outbox returned only the first.
+#[tokio::test]
+async fn cuts_see_the_rest_of_a_set_across_multiple_read_pages() {
+    let fields: Vec<_> = (0..132).map(|i| format!("v{i:03}")).collect();
+    let mut items = Collection::minted("wide", "wide", "id");
+    for f in &fields {
+        items = items.field(f);
+    }
+    let registry = Registry::new(vec![items.together(&["v001", "v130"])]).unwrap();
+    let columns = fields
+        .iter()
+        .map(|f| format!("{f} INTEGER"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut a = Peer::new(
+        &[&format!(
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, {columns})"
+        )],
+        registry,
+    )
+    .await;
+    a.run(&format!(
+        "INSERT INTO wide VALUES (1, {})",
+        vec!["1"; fields.len()].join(", ")
+    ))
+    .await;
+    a.replica.collect(&mut a.conn).await.unwrap();
+    let all = outbox(&a.replica, &mut a.conn).await;
+    let at = |name| all.changes.iter().position(|ch| ch.field == name).unwrap();
+    let (begin, end) = (at("v001"), at("v130") + 1);
+    assert_eq!(end - begin, 130);
+    for limit in [
+        begin + 1,
+        begin + 2,
+        end - 65,
+        end - 64,
+        end - 1,
+        end,
+        end + 1,
+    ] {
+        let front = a.replica.outbox(&mut a.conn, limit as u32).await.unwrap();
+        assert_eq!(front.changes, all.changes[..limit]);
+        assert_eq!(
+            front.finishing(),
+            end.saturating_sub(limit),
+            "limit {limit}"
+        );
+        for n in 0..=limit {
+            assert_eq!(front.whole(n), all.whole(n), "limit {limit}, cut {n}");
+        }
+    }
+}
+
+/// The two sets are disjoint, but their fields interleave. Finishing one starts the other.
+#[tokio::test]
+async fn finishing_a_set_can_require_another_set_that_starts_after_the_limit() {
+    let c = Collection::minted("items", "items", "id")
+        .field("title")
+        .field("value")
+        .field("note")
+        .field("source")
+        .field("fetched_at")
+        .together(&["title", "note"])
+        .together(&["value", "source"]);
+    let mut a = Peer::new(SCHEMA, Registry::new(vec![c]).unwrap()).await;
+    a.run("INSERT INTO items VALUES (1, 'a', 'b', 'c', 'd', 1), (2, 'z', 'y', 'x', 'w', 2)")
+        .await;
+    a.replica.collect(&mut a.conn).await.unwrap();
+    let all = outbox(&a.replica, &mut a.conn).await;
+    let changes = &all.changes;
+    let cuts: Vec<_> = (0..=changes.len())
+        .filter(|&n| !a.replica.continues(&changes[..n], &changes[n..]))
+        .collect();
+    assert!(cuts.windows(2).any(|p| p[1] - p[0] == 4));
+    for n in 0..=changes.len() {
+        let front = a.replica.outbox(&mut a.conn, n as u32).await.unwrap();
+        let finish = *cuts.iter().find(|&&k| k >= n).unwrap();
+        assert_eq!(front.finishing(), finish - n, "limit {n}");
+        for pos in 0..=n {
+            let at = *cuts.iter().rev().find(|&&k| k <= pos).unwrap();
+            assert_eq!(front.whole(pos), at, "limit {n}, cut {pos}");
+        }
+    }
 }

@@ -555,6 +555,39 @@ async fn a_set_drawn_narrower_by_the_sender_is_reported_field_by_field_within_th
     assert!(paced.applies.iter().all(|&n| n <= 2), "{:?}", paced.applies);
 }
 
+/// Each insert produces a presence change and twelve fields. Change 200 starts the last
+/// nine-field set. The sender finishes it, then starts the next row in a new envelope.
+#[tokio::test]
+async fn a_target_of_two_hundred_carries_two_hundred_and_eight_to_finish_a_set() {
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let fields = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    let mut items = Collection::minted("items", "items", "id");
+    for field in fields {
+        items = items.field(field);
+    }
+    let registry = Registry::new(vec![items.together(&fields[3..])]).unwrap();
+    let schema = format!(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, {})",
+        fields.join(", ")
+    );
+    let mut sender = Peer::new_over(made, &[&schema], Replica::new(registry)).await;
+    sender
+        .run(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<17)
+              INSERT INTO items SELECT i,i,i,i,i,i,i,i,i,i,i,i,i FROM n",
+        )
+        .await;
+    sync_paced(&mut sender, &server, &mut Paced::new(200, 200))
+        .await
+        .unwrap();
+    let log = envelopes(&server, &[&sender]);
+    let lengths: Vec<_> = log.iter().map(|(_, changes)| changes.len()).collect();
+    assert_eq!(lengths, [208, 13]);
+    let last: Vec<_> = log[0].1[199..].iter().map(|c| c.field.as_str()).collect();
+    assert_eq!(last, fields[3..]);
+}
+
 /// The length of the envelope a set write seals to alone.
 fn sealed_alone(changes: &[Change]) -> usize {
     sealed_len(encode_batch(changes).len())
