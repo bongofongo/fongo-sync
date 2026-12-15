@@ -114,7 +114,7 @@ or a new collection. An install under a registry that declares an identity the l
 reconciles every row of that collection in its one transaction, so rows that already share the
 identity become one; an install in steps does so within its steps. A database that recorded no
 shape does not say which identities it knew, so the install that first records one reconciles
-every collection that declares any, once. The reads `outbox`, `gid_of`, `gids_of`, `inspect`
+every collection that declares any, once. The reads `outbox`, `gid_of`, `gids_of`, `mapped_gids`, `inspect`
 and `suspended` check neither the fields nor the shape recorded: they answer under any registry.
 The database also records how each field merges, by clock or by greatest value, at each install
 by a build that does, and the same operations refuse, with `Error::Registry`, a registry under
@@ -155,6 +155,14 @@ names key columns without changing them (`SET k = k, n = n + 1`, a write of ever
 `SET rowid = rowid`) costs 5% more on a natural collection and 10% more on a minted one; a
 minted key moved costs 8% more; and an install costs 43% more at each open, for 40
 collections, and 28% more the first time.
+
+When a local record refers to a minted row, choose which identity it needs. Use
+`Replica::gids_of` to compare records by the group they belong to. Use
+`Replica::mapped_gids` to remember the entity recorded for each local id, even when two
+merged rows remain in the table because another table references both. Both return one
+optional id per input, in order, from one snapshot. A mapping can lag a local insert,
+deletion or reuse until collection. Read it in the same transaction as the record that
+will use it, and check that the record still refers to that row.
 
 An application edits a row with an upsert (`INSERT … ON CONFLICT DO UPDATE`) or an `UPDATE`, not
 with `REPLACE`. The rule for `REPLACE` is stated for `PRAGMA recursive_triggers` off, SQLite's

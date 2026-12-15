@@ -414,3 +414,37 @@ async fn idle_work_costs_the_same_however_many_rows_a_library_holds() {
         large.busiest(8)
     );
 }
+
+/// Asking for the same small batch should not visit every mapping or resolve any alias group.
+async fn mapped(books: u32) -> Tally {
+    let replica = Replica::new(registry(true));
+    let mut conn = database().await;
+    replica.install(&mut conn).await.unwrap();
+    write_books(&mut conn, 1, books).await;
+    collect_in_steps(&replica, &mut conn).await;
+    let visits = Visits::watch(&mut conn).await;
+    let result = replica
+        .mapped_gids(&mut conn, "books", &[1, i64::from(books), 1, -1])
+        .await
+        .unwrap();
+    assert!(result[0].is_some() && result[1].is_some());
+    assert_eq!(result[0], result[2]);
+    assert_eq!(result[3], None);
+    visits.take()
+}
+
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn mapped_gids_cost_depends_on_the_requested_rows() {
+    let small = mapped(N).await;
+    let large = mapped(N * 10).await;
+    let (s, l) = (small.total(), large.total());
+    eprintln!("four mappings: {s}; with ten times the rows, {l}");
+    assert!(
+        l.statements <= s.statements && l.steps <= s.steps + s.steps / 10 && l.scanned <= s.scanned,
+        "work grew from {s} to {l}: {}",
+        large.busiest(8)
+    );
+    // Four lookups plus the savepoint and layout check.
+    assert!(l.statements <= 8, "{}", large.busiest(8));
+}

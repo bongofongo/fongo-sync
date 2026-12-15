@@ -388,6 +388,12 @@ async fn a_series_left_standing_by_the_upgrade_names_its_group_among_others() {
     .await;
     peer.push(&mut Vec::new()).await;
     peer.run("INSERT INTO shelf VALUES (1), (2)").await;
+    let order = [2, 1, 3, 2, 99];
+    let original = peer
+        .replica
+        .gids_of(&mut peer.conn, "series", &order)
+        .await
+        .unwrap();
     peer.upgrade(registry(true)).await;
     let mut alone = Vec::new();
     for id in 1..=3 {
@@ -399,6 +405,15 @@ async fn a_series_left_standing_by_the_upgrade_names_its_group_among_others() {
         .int("SELECT count(DISTINCT gid) FROM fongo_ids WHERE collection = 'series'")
         .await;
     assert_eq!(mapped, 3, "each row still holds an id of its own");
+    assert_ne!(original[0], original[1]);
+    assert_eq!(
+        peer.replica
+            .mapped_gids(&mut peer.conn, "series", &order)
+            .await
+            .unwrap(),
+        original,
+        "a retained row still names its own entity, even when its group has another id"
+    );
     for order in [
         [1, 2, 3],
         [1, 3, 2],
@@ -478,5 +493,120 @@ async fn a_series_the_upgrade_joins_to_one_found_at_install_was_made_by_no_repli
         for gid in [found, since] {
             assert_eq!(made(peer, gid).await, Some(Made::Adopted));
         }
+    }
+}
+
+#[tokio::test]
+async fn mapped_gids_follow_collection_and_the_callers_transaction() {
+    use fongo_sync_sqlite::{Error, Replica};
+    use sqlx::Connection;
+
+    let mut peer = Peer::bare(SCHEMA, registry(false)).await;
+    let replica = peer.replica.clone();
+    let conn = &mut peer.conn;
+    assert!(matches!(
+        replica.mapped_gids(conn, "series", &[]).await,
+        Err(Error::NotInstalled)
+    ));
+    replica.install(conn).await.unwrap();
+    let ids = [-1, 0, i64::MAX, -1];
+    sqlx::query(
+        "INSERT INTO series (id, name) VALUES (-1, 'a'), (0, 'b'), (9223372036854775807, 'c')",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        replica.mapped_gids(conn, "series", &ids).await.unwrap(),
+        [None; 4]
+    );
+    replica.collect(conn).await.unwrap();
+    let original = replica.gids_of(conn, "series", &ids).await.unwrap();
+    assert!(original.iter().all(Option::is_some));
+    assert_eq!(
+        replica.mapped_gids(conn, "series", &ids).await.unwrap(),
+        original
+    );
+    assert!(
+        replica
+            .mapped_gids(conn, "series", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        replica.mapped_gids(conn, "unknown", &ids).await.unwrap(),
+        [None; 4]
+    );
+    assert_eq!(
+        replica.mapped_gids(conn, "volumes", &ids).await.unwrap(),
+        [None; 4]
+    );
+    let natural = Replica::new(
+        Registry::new(vec![
+            Collection::natural("series", "series", &["id"]).field("id"),
+        ])
+        .unwrap(),
+    );
+    assert_eq!(
+        natural.mapped_gids(conn, "series", &ids).await.unwrap(),
+        [None; 4]
+    );
+
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query("DELETE FROM series WHERE id = -1")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        replica.mapped_gids(&mut tx, "series", &ids).await.unwrap(),
+        original
+    );
+    replica.collect(&mut tx).await.unwrap();
+    assert_eq!(
+        replica.mapped_gids(&mut tx, "series", &ids).await.unwrap(),
+        [None, original[1], original[2], None]
+    );
+    sqlx::query("INSERT INTO series (id, name) VALUES (-1, 'replacement')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    replica.collect(&mut tx).await.unwrap();
+    let replacement = replica.mapped_gids(&mut tx, "series", &[-1]).await.unwrap()[0];
+    assert!(replacement.is_some() && replacement != original[0]);
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        replica.mapped_gids(conn, "series", &ids).await.unwrap(),
+        original
+    );
+}
+
+#[tokio::test]
+async fn mapped_gids_reject_ambiguous_or_malformed_mappings() {
+    use fongo_sync_sqlite::Error;
+    let mut peer = Peer::new(SCHEMA, registry(false)).await;
+    peer.run("INSERT INTO series (name) VALUES ('one'), ('two')")
+        .await;
+    peer.push(&mut Vec::new()).await;
+    let id = peer.gid("series", 1).await;
+    peer.run("CREATE TEMP TABLE fongo_ids (x)").await;
+    assert_eq!(
+        peer.replica
+            .mapped_gids(&mut peer.conn, "series", &[1])
+            .await
+            .unwrap(),
+        [Some(id)]
+    );
+    for sql in [
+        "UPDATE main.fongo_ids SET gid = x'01' WHERE local = 2",
+        "UPDATE main.fongo_ids SET local = 1, gid = zeroblob(16) WHERE local = 2",
+    ] {
+        peer.run(sql).await;
+        assert!(matches!(
+            peer.replica
+                .mapped_gids(&mut peer.conn, "series", &[1, 2])
+                .await,
+            Err(Error::Corrupt(_))
+        ));
     }
 }

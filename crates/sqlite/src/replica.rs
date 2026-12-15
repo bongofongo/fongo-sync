@@ -4317,6 +4317,7 @@ impl Replica {
     }
 
     /// The global id of a row in a minted collection, once it has been collected or applied.
+    /// A merged row names its group. For the row's own mapping see [`Replica::mapped_gids`].
     pub async fn gid_of(
         &self,
         conn: &mut SqliteConnection,
@@ -4360,6 +4361,50 @@ impl Replica {
                     out.push(gid);
                 }
                 db.check()?;
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// The entity recorded for each local id in a minted collection, in input order,
+    /// including duplicates. Reads one snapshot within the caller's transaction, if any.
+    /// Unknown collections, natural collections and ids without a mapping give `None`.
+    ///
+    /// Use this to remember which entity a local record referred to. A row retained after
+    /// a merge can still have its own id where [`Replica::gids_of`] gives the group's id.
+    /// The mapping reflects the kernel's last observation. A pending insertion can have no
+    /// mapping yet, and a pending deletion or reuse of an id can still have the old one.
+    /// Collect first if the caller needs those changes reflected.
+    pub async fn mapped_gids(
+        &self,
+        conn: &mut SqliteConnection,
+        collection: &str,
+        local_ids: &[i64],
+    ) -> Result<Vec<Option<Gid>>> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                state(db)?.current()?;
+                let minted = self.registry.collections().iter().any(|c| {
+                    c.name == collection && matches!(c.key, Key::Minted { .. })
+                });
+                if !minted {
+                    return Ok(vec![None; local_ids.len()]);
+                }
+                let mut params = [Value::Text(collection.into()), Value::Null];
+                let mut out = Vec::with_capacity(local_ids.len());
+                for &id in local_ids {
+                    params[1] = Value::Int(id);
+                    let rows = db.query(
+                        "SELECT gid FROM main.fongo_ids WHERE collection = ?1 AND local = ?2 LIMIT 2",
+                        &params,
+                    )?;
+                    out.push(match rows.as_slice() {
+                        [] => None,
+                        [row] => Some(as_gid(&row[0])?),
+                        _ => return Err(Error::Corrupt("multiple mappings for one local id".into())),
+                    });
+                }
                 Ok(out)
             })
         })
