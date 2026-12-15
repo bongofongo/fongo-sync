@@ -938,7 +938,7 @@ impl Book {
                         peer.collection == ch.collection
                             && peer.clock == clock
                             && peer.field == ch.field
-                            && peer.value == ch.value
+                            && peer.value.total_cmp(&ch.value).is_eq()
                             && live(&peer.gid)
                             && self.history.were_live_together(ch.gid, peer.gid)
                     })

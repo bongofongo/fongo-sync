@@ -1179,7 +1179,13 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
 
     // Add a spurious destination to the ledger input alone. The member
     // that just lost its owner must be excluded from a later edit.
-    async fn reject_late_send(n: &mut Node, dead: Gid, sent: &[Change], hub_len: usize) {
+    async fn reject_late_send(
+        n: &mut Node,
+        members: &[Gid],
+        dead: Gid,
+        sent: &[Change],
+        hub_len: usize,
+    ) {
         n.run("UPDATE c1 SET f2 = 10").await;
         n.book
             .before(&mut n.conn, &n.replica, &n.taken)
@@ -1195,11 +1201,17 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
         assert!(out.starts_with(sent));
         let later = &out[sent.len()..];
         assert_eq!(later.len(), 2);
-        assert!(
-            later
-                .iter()
-                .all(|c| c.gid != dead && c.field == "f2" && c.value == Value::Int(10))
-        );
+        let clock = later[0].clock;
+        assert!(sent.iter().all(|c| c.clock < clock));
+        for &gid in members.iter().filter(|&&g| g != dead) {
+            assert!(later.contains(&Change {
+                collection: "c1".into(),
+                gid,
+                field: "f2".into(),
+                value: Value::Int(10),
+                clock,
+            }));
+        }
         out.push(Change {
             gid: dead,
             ..later[0].clone()
@@ -1412,7 +1424,7 @@ async fn bounded_owner_losses_send_only_the_copies_due_at_the_end() {
         }
         if editing {
             let dead = members[losses[related] - 1];
-            reject_late_send(&mut nodes[2], dead, &sent, hub.len()).await;
+            reject_late_send(&mut nodes[2], &members, dead, &sent, hub.len()).await;
         }
         sent.sort_by_key(|ch| (ch.gid, ch.field.clone()));
         sent
