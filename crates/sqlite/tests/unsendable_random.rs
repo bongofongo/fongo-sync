@@ -435,6 +435,36 @@ async fn case(seed: u64, ops: usize) {
     .await;
 }
 
+/// A repair can restore exactly what was collected before a period with invalid text.
+/// The row clears its mark without needing another write, even on a second repair.
+#[tokio::test]
+async fn repairing_text_back_to_the_recorded_value_owes_no_change() {
+    for steps in [false, true] {
+        let mut p = Peer::new(SCHEMA, registry(false)).await;
+        let mut hub = Vec::new();
+        let mut log = Log(Vec::new());
+        p.run("INSERT INTO u VALUES ('k', 'old')").await;
+        push(&mut p, 0, &mut hub, &mut log, steps).await;
+        for (repair, sent) in [("first", 1), ("first", 0), ("second", 1)] {
+            let at = hub.len();
+            p.run("UPDATE u SET v = CAST(x'ff41' AS TEXT)").await;
+            push(&mut p, 0, &mut hub, &mut log, steps).await;
+            assert_eq!(hub.len(), at);
+            p.run(&format!("UPDATE u SET v = '{repair}'")).await;
+            push(&mut p, 0, &mut hub, &mut log, steps).await;
+            assert_eq!(hub.len() - at, sent);
+            if sent == 1 {
+                assert_eq!(hub[at].field, "v");
+                assert_eq!(hub[at].value, Value::Text(repair.into()));
+            }
+            assert_eq!(
+                p.replica.uncollected_rows(&mut p.conn, 10).await.unwrap(),
+                0
+            );
+        }
+    }
+}
+
 fn env(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()

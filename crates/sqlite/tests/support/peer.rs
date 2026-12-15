@@ -235,7 +235,8 @@ impl Peer {
         // A newly made row can disappear into a merge in this same collect. Its
         // local key may have stood for a different group the last time we saw it.
         self.writes.touched(&collected.touched);
-        self.writes.after(&mut self.conn, &self.replica).await;
+        self.after_collection(!collected.unsendable.is_empty())
+            .await;
         self.send(log).await
     }
 
@@ -258,7 +259,7 @@ impl Peer {
             steps += 1;
             self.writes.touched(&step.touched);
             if !step.more {
-                self.writes.after(&mut self.conn, &self.replica).await;
+                self.after_collection(!step.unsendable.is_empty()).await;
                 break;
             }
             assert!(
@@ -298,9 +299,19 @@ impl Peer {
             .await;
         let applied = self.replica.apply(&mut self.conn, changes).await.unwrap();
         self.writes.touched(&applied.touched);
-        self.writes.after(&mut self.conn, &self.replica).await;
+        self.after_collection(!applied.unsendable.is_empty()).await;
         self.midway().await;
         applied
+    }
+
+    /// A step can finish while a row still waits for valid text. Compare its next
+    /// edit with the last collected values, just as between bounded steps.
+    async fn after_collection(&mut self, unsendable: bool) {
+        if unsendable {
+            self.writes.after_step(&mut self.conn, &self.replica).await;
+        } else {
+            self.writes.after(&mut self.conn, &self.replica).await;
+        }
     }
 
     /// Declares the rows `keep` and `fold` of `collection` one record. A refusal leaves what the
