@@ -91,11 +91,16 @@ three members live at the start, sharing one fresh clock. If the first
 owner disappears, the old title needs no copy. If the second disappears,
 both survivors receive the highest score at its original clock.
 
-The [ledger](../crates/sqlite/tests/drawn/ledger.rs) checks an edit sent to
-a member that lost its owner during collection. A peer that was live in the
-same group and survived must have received the same field, value and clock.
-A later edit can reach only the survivors here. The test fabricates a send to the
-dead member in the ledger input and checks that the ledger rejects it.
+The [ledger](../crates/sqlite/tests/drawn/ledger.rs) checks the bundle it
+attributes to the edit. If that bundle reaches a member that lost its
+owner during collection, a surviving peer from the original live group
+must receive the same field, value and clock. A later edit can reach only
+the survivors here. The test adds a send to the dead member at that later
+clock and checks that the ledger rejects it.
+
+An extra send at a different clock can escape this check if the ledger
+selects a different bundle. The test also checks the entire outbox after
+each step, so it catches edits split across clocks.
 
 These are bounded implementation checks. The Lean laws do not prove which
 transfers the adapter generates. The ledger still observes a collect loop
