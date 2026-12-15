@@ -2409,6 +2409,8 @@ fn same_rows(
 /// them, each show `peer`'s rows and hold back nothing it does not, but rows that name what it holds
 /// back, which wait on them; the new one, when it holds back nothing, is settled. The last is
 /// compared with `peer` once `peer` has what that replica wrote on finding entities to be one.
+/// A fresh replica can move writes to survivors as it takes the resend. Check those copies,
+/// give them back to the sender before comparing, and return them to the caller.
 async fn resent_shows_the_same(
     peer: &mut Peer,
     schema: &[&str],
@@ -2416,11 +2418,11 @@ async fn resent_shows_the_same(
     copied: bool,
     aliased_twice: bool,
     databases: &mut u64,
-) -> Result<(), String> {
+) -> Result<Vec<Change>, String> {
     *databases += 1;
     let mut from = peer.copy(*databases).await;
     if from.replica.suspended(&mut from.conn).await.unwrap() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     from.replica.collect(&mut from.conn).await.unwrap();
     let before = from.replica.outbox(&mut from.conn, u32::MAX).await.unwrap();
@@ -2577,8 +2579,40 @@ async fn resent_shows_the_same(
         .unwrap();
     no_shared(&applied, "a new replica")?;
     let got = apart(shown(&mut fresh.conn, &fresh.replica).await);
-    same_rows(&want, &got, "a new replica")?;
-    same_facts(&mut from, &mut fresh, &want, &got).await?;
+    let moved = fresh
+        .replica
+        .outbox(&mut fresh.conn, u32::MAX)
+        .await
+        .unwrap()
+        .changes;
+    if moved.is_empty() {
+        same_rows(&want, &got, "a new replica")?;
+        same_facts(&mut from, &mut fresh, &want, &got).await?;
+    } else {
+        // A member arriving dead with its owner can lend a field the sender's old
+        // registry never showed. Require its original value and clock in the resend.
+        let schema = fresh.replica.registry().model_schema();
+        let incoming = model::merge(&schema, &outbox.changes);
+        for ch in &moved {
+            if schema
+                .collection(&ch.collection)
+                .is_none_or(|c| c.stays(&ch.field))
+                || !moved_on_apply(ch, &outbox.changes, &incoming)
+            {
+                return Err(format!("a new replica sent an unexplained change: {ch:?}"));
+            }
+        }
+        *databases += 1;
+        let mut sender = from.copy(*databases).await;
+        sender
+            .replica
+            .apply(&mut sender.conn, &moved)
+            .await
+            .unwrap();
+        let reconciled = apart(shown(&mut sender.conn, &sender.replica).await);
+        same_rows(&reconciled, &got, "a new replica")?;
+        same_facts(&mut sender, &mut fresh, &reconciled, &got).await?;
+    }
     if got.1.is_empty() {
         support::settled(&mut fresh.conn, &fresh.replica, &outbox.changes)
             .await
@@ -2666,7 +2700,7 @@ async fn resent_shows_the_same(
         &apart(shown(&mut holding.conn, &holding.replica).await),
         "a replica holding what was taken",
     )?;
-    Ok(())
+    Ok(moved)
 }
 
 /// `got` keeps what `want` keeps: the winning entry of every field, the groups of entities found to
@@ -2828,6 +2862,7 @@ fn run_resending(seed: u64, every: u64, back: u64, script: &[(usize, Op)]) -> Re
         }
         resent_shows_the_same(&mut peers[1], SCHEMA, seed, false, true, &mut databases)
             .await
+            .map(|_| ())
             .map_err(|e| format!("peer 1 resending what it holds: {e}\n\nseed {seed}, every {every}, back {back}, script {script:?}"))
     })
 }
@@ -4241,6 +4276,49 @@ fn a_replica_rebuilt_from_a_resend_holds_back_what_the_sender_holds_back() {
         (4, DeleteBook(0)),
     ];
     run_resending(3009233078926608, 3, 1, &script).unwrap();
+}
+
+/// An older registry keeps an unknown field on a member that disappears with its
+/// shelf. A new receiver knows that field and moves it to the live twin on arrival.
+#[tokio::test]
+async fn a_resend_can_recover_a_field_the_senders_old_registry_never_showed() {
+    let world = World::new(1);
+    let mut peer = Peer::new_on(&world, 0, SCHEMA, &[], 1, Some(None), older_registry()).await;
+    let [a, b, x, y] = [1, 2, 3, 4].map(|n| Gid([n; 16]));
+    let change = |collection: &str, gid, field: &str, value, wall_ms| Change {
+        collection: collection.into(),
+        gid,
+        field: field.into(),
+        value,
+        clock: Hlc {
+            wall_ms,
+            counter: 0,
+            node: Gid([9; 16]),
+        },
+    };
+    peer.apply(&[
+        change("shelves", x, DELETED, Value::Int(0), 1),
+        change("shelves", y, DELETED, Value::Int(0), 2),
+        change("books", a, DELETED, Value::Int(0), 3),
+        change("books", a, "shelf_id", Value::Ref(x), 3),
+        change("books", a, "extra", Value::Text("kept".into()), 3),
+        change("books", b, DELETED, Value::Int(0), 4),
+        change("books", b, "shelf_id", Value::Ref(y), 4),
+        change("books", b, ALIAS, Value::Ref(a), 5),
+    ])
+    .await
+    .unwrap();
+    peer.apply(&[change("shelves", x, DELETED, Value::Int(1), 6)])
+        .await
+        .unwrap();
+    let mut databases = 1;
+    let moved = resent_shows_the_same(&mut peer, SCHEMA, 1, false, false, &mut databases)
+        .await
+        .unwrap();
+    assert_eq!(
+        moved,
+        [change("books", b, "extra", Value::Text("kept".into()), 3)]
+    );
 }
 
 /// A replica of the older version rates a book, a field its registry lacks: its upgrade, made

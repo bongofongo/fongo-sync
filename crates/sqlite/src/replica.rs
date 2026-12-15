@@ -3448,6 +3448,12 @@ impl Replica {
     /// one, which ids minted apart never have. Values the application kept as this replica's own
     /// when resuming, and rows held back for a clash, are this replica's alone and were never
     /// sent.
+    ///
+    /// Exchange changes in both directions before comparing rows. A new replica can send
+    /// changes of its own as it applies the resend. For example, an older registry kept a
+    /// field it did not know on a member that disappeared with its owner. A receiver that
+    /// knows the field can copy its value, at its original clock, to a surviving member of
+    /// the group. The sender needs that copy too, even if it has since upgraded.
     pub async fn resend(&self, conn: &mut SqliteConnection) -> Result<usize> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {

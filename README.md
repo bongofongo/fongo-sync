@@ -586,11 +586,13 @@ nothing, until the application resolves it. A server must never change bytes it 
 position, not even to repair damaged storage, as it cannot know that no device has read past them:
 a device stopped at damaged bytes reads what is put there later as any envelope, and one that read
 past them reports other bytes at its cursor as a rewrite. `resend_all` puts everything the device
-holds in its outbox again, which entities are one included, and reads the log from its start, so
-that once it has synced the server's log again holds every change the device had, and a new
-device, of its version or an older one later upgraded to it, shows its rows, but for rows the
-device holds back for a clash and values it kept as its own on resuming; applying a change twice
-changes nothing. Near the library's storage limit the server refuses part of it, and each sync
+holds in its outbox again, including which entities are one, and resets its cursor. Once the outbox
+has been sent, the log again holds the changes the device kept. Applying a change twice changes
+nothing. A new device can itself send changes while rebuilding from that log or upgrading. For
+example, a field unknown to the sender's old registry can reach a surviving member of a group
+when the new device takes the resend. Sync those changes back before comparing rows. Rows held
+back for a clash and values kept as a device's own on resuming stay local.
+Near the library's storage limit the server refuses part of it, and each sync
 fails with that refusal, losing nothing, until it has room. The device can instead be rebuilt from
 the server, or left stopped. A row whose pending write holds a change that alone
 seals to an envelope larger than the server's largest, such as a very long text value, is held
