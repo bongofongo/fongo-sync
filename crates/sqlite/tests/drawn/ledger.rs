@@ -92,7 +92,8 @@ struct Pending {
     collection: String,
     key: String,
     act: Act,
-    /// For a deletion, the entity the row held.
+    /// The entity the row held before this act. A natural row replaced at the
+    /// same local key can derive a different gid after its parents merge.
     gid: Option<Gid>,
     row: BTreeMap<String, Value>,
     /// The latest clock the replica had taken or sent when the act was seen, that the act's own
@@ -440,7 +441,7 @@ impl Book {
                         collection: at.0.clone(),
                         key: at.1.clone(),
                         act: Act::Made,
-                        gid: None,
+                        gid: self.gids.get(at).copied().filter(|_| !minted(&at.0)),
                         row: row.clone(),
                         floor: self.floor,
                         mark: marks.get(at).copied(),
@@ -516,6 +517,49 @@ impl Book {
             }
             (None, _) => self.pending.push(p),
         }
+    }
+
+    /// Replacing a natural row removes the old group except the gid created at
+    /// this key. Unlike a minted replacement these acts share a clock. Require
+    /// the tombstones even if the new row hides the loss.
+    fn replaced(
+        &mut self,
+        p: &Pending,
+        old: Gid,
+        gid: Gid,
+        clock: Hlc,
+        sent: &[Change],
+    ) -> Result<(), String> {
+        let removed: BTreeSet<_> = self.history.group(old).filter(|g| *g != gid).collect();
+        if let Some(&first) = removed.first() {
+            for g in &removed {
+                if !sent.iter().any(|ch| {
+                    ch.collection == p.collection
+                        && ch.gid == *g
+                        && ch.clock == clock
+                        && ch.field == DELETED
+                        && ch.value == Value::Int(1)
+                }) {
+                    return Err(format!(
+                        "ledger: replacing {} row {} with {gid:?} at {clock:?} left {g:?} without its deletion",
+                        p.collection, p.key
+                    ));
+                }
+            }
+            self.seq += 1;
+            self.entries.push(Entry {
+                node: self.node,
+                collection: p.collection.clone(),
+                key: p.key.clone(),
+                gid: first,
+                act: Act::Deleted(removed),
+                row: BTreeMap::new(),
+                clock,
+                seq: self.seq,
+                known: true,
+            });
+        }
+        Ok(())
     }
 
     /// After a step that collected everything written before it, with what it put in the
@@ -729,7 +773,15 @@ impl Book {
                     .filter(|ch| ch.field == DELETED && ch.value == Value::Int(0))
                     .map(|ch| ch.clock)
                     .min()
-                    .or_else(|| sent.iter().filter(of).map(|ch| ch.clock).min())
+                    // A natural row's mapping names the canonical member. That
+                    // member's tombstone cannot name the replacement.
+                    .or_else(|| {
+                        sent.iter()
+                            .filter(of)
+                            .filter(|ch| ch.field != DELETED)
+                            .map(|ch| ch.clock)
+                            .min()
+                    })
                     .map(|k| (k, vec![gid]))
                     // A natural row whose key names a row is an entity its key derives now,
                     // of the group the mapping still names.
@@ -906,6 +958,11 @@ impl Book {
                          not after {:?}, a clock the replica had already taken or sent",
                         self.node, p.collection, p.key, p.act, p.floor
                     ));
+                }
+                if p.act == Act::Made
+                    && let Some(old) = p.gid
+                {
+                    self.replaced(&p, old, gid, clock, sent)?;
                 }
                 let known = self.known.contains(&gid);
                 self.seq += 1;

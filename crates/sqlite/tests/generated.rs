@@ -1637,3 +1637,102 @@ async fn a_row_made_in_the_last_millisecond_and_deleted_elsewhere_stays_deleted(
     let rows = support::peer::same_everywhere(&mut peers, "SELECT v FROM t").await;
     assert!(rows.is_empty(), "{rows:?}");
 }
+
+/// A natural key is a reference. Once its parents merge, inserting a new row
+/// at the same local key can derive a different gid from the canonical parent.
+#[tokio::test]
+async fn replacing_a_natural_row_after_its_parents_merge() {
+    use fongo_sync_sqlite::core::{DELETED, Value};
+    let mut parent = plain_field("f0", Some((0, false)));
+    parent.not_null = true;
+    let mut child = minted_collection("c1", vec![parent, plain_field("f1", None)], vec![]);
+    child.key = spec::KeySpec::Natural(vec![0]);
+    let spec = Spec {
+        collections: vec![
+            minted_collection(
+                "c0",
+                vec![plain_field("f0", None)],
+                vec![spec::IdSpec {
+                    fields: vec![0],
+                    unique_index: true,
+                }],
+            ),
+            child,
+        ],
+        foreign_keys: true,
+        focused: false,
+    };
+    let steady = Setup {
+        behaviour: Behaviour::Steady { every: 1 },
+        skew: 0,
+    };
+    let mut order = std::collections::BTreeSet::new();
+    for known in [false, true] {
+        for seed in 1..=4 {
+            let clocks = Clocks::new(seed, &[steady, steady]);
+            let mut tally = Tally::default();
+            let mut hub = Vec::new();
+            let mut nodes = Vec::new();
+            for i in 0..2 {
+                let mut n = Node::new(clocks.connect(i).await, &spec).await.unwrap();
+                n.book.node = i;
+                n.install().await.unwrap();
+                n.run("INSERT INTO c0 VALUES (1, 5)").await;
+                n.push(&mut hub, None, &mut tally).await.unwrap();
+                nodes.push(n);
+            }
+            nodes.sort_by_key(|n| n.book.entries[0].gid);
+            let [a, b] = nodes.as_mut_slice() else {
+                unreachable!()
+            };
+            b.run("INSERT INTO c1 VALUES (1, 6)").await;
+            b.push(&mut hub, None, &mut tally).await.unwrap();
+            let old = hub.iter().find(|ch| ch.collection == "c1").unwrap().gid;
+            // The smaller parent determines the new key. In one history its
+            // child already exists, so the replacement must explicitly clear f1.
+            if known {
+                a.run("INSERT INTO c1 VALUES (1, 7)").await;
+                a.push(&mut hub, None, &mut tally).await.unwrap();
+            }
+            b.pull(&hub, None, &mut tally).await.unwrap();
+            b.run("DELETE FROM c1").await;
+            b.run("INSERT INTO c1 SELECT id, NULL FROM c0").await;
+            let start = hub.len();
+            b.push(&mut hub, None, &mut tally).await.unwrap();
+            let sent = &hub[start..];
+            let made = sent
+                .iter()
+                .find(|ch| {
+                    ch.collection == "c1" && ch.field == DELETED && ch.value == Value::Int(0)
+                })
+                .unwrap();
+            assert_ne!(made.gid, old, "{sent:?}");
+            order.insert((known, made.gid < old));
+            assert_eq!(
+                sent.iter().any(|ch| ch.gid == made.gid
+                    && ch.field == "f1"
+                    && ch.value == Value::Null
+                    && ch.clock == made.clock),
+                known
+            );
+            assert!(sent.iter().any(|ch| ch.gid == old
+                && ch.field == DELETED
+                && ch.value == Value::Int(1)
+                && ch.clock == made.clock));
+            exchange(&mut nodes, &mut hub, &mut tally).await.unwrap();
+            for n in &mut nodes {
+                let values: Vec<Option<i64>> = sqlx::query_scalar("SELECT f1 FROM c1")
+                    .fetch_all(&mut n.conn)
+                    .await
+                    .unwrap();
+                assert_eq!(values, [None]);
+            }
+            intent(&mut nodes, &mut tally).await.unwrap();
+        }
+    }
+    assert_eq!(
+        order.len(),
+        4,
+        "both canonical members for both new and known keys"
+    );
+}

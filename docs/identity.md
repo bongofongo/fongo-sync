@@ -23,6 +23,16 @@ A replica [collects local edits before applying an incoming batch](../crates/sql
 If it collects the loss of the shelf and then applies the direct deletion in a
 single call, those are two steps in the table above.
 
+## Replacing a row whose key references a parent
+
+A natural key can contain a reference. If two parents merge, deleting and
+reinserting their child at the same local key can derive a different global
+id. [Recording the replacement](../crates/core/src/plan.rs) deletes the other
+members of the old group at the creation clock. For an ordinary field left
+NULL, a fresh id has no previous value to clear. A known id needs an explicit
+NULL so its previous value stays gone. The natural-key test below checks
+both cases with either child id sorting first.
+
 ## What to exchange
 
 Keep sending changes the replica produces while applying incoming changes.
@@ -64,5 +74,6 @@ Run from the workspace root.
 
 ```sh
 cargo test --locked -p fongo-sync-sqlite --test generated the_ledger_distinguishes
+cargo test --locked -p fongo-sync-sqlite --test generated replacing_a_natural_row
 cargo test --locked -p fongo-sync-sqlite --test regressions transferred_writes_across
 ```

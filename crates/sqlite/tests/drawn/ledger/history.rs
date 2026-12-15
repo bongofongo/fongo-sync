@@ -27,6 +27,14 @@ pub(super) struct History {
 }
 
 impl History {
+    /// All members at this key before the step, including any no longer live.
+    pub(super) fn group(&self, canonical: Gid) -> impl Iterator<Item = Gid> + '_ {
+        self.previous
+            .entities
+            .iter()
+            .filter_map(move |(&g, e)| (e.canonical == canonical).then_some(g))
+    }
+
     pub(super) fn step(&mut self, hub_len: usize, prior: &[Change], after: Merge, seen: &[Change]) {
         let before = std::mem::replace(&mut self.previous, after);
         let after = &self.previous;
