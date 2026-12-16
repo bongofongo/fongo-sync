@@ -1305,8 +1305,8 @@ impl Drop for Run {
                     notices: self.notices,
                 };
                 let work = Once(Some(move || run.record(ended, &Lock::wait(file, wait))));
-                // A pool that cannot make a thread panics, dropping the work, which is then done
-                // here.
+                // A pool that cannot make a thread panics but keeps the work queued: a later thread
+                // does it, or, if the pool never gets one, the end is not recorded.
                 let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     drop(runtime.spawn_blocking(move || work.call()));
                 }));

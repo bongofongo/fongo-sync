@@ -123,9 +123,9 @@ impl Blocking {
     /// blocking pool to end. Work they have begun is finished; work handed to the pool and not
     /// begun may be dropped unrun, as tokio drops it, but a [`Scheduler`](crate::Scheduler)'s
     /// change, such as a run's end waiting for another process's lock, is then made by the
-    /// thread that drops it. Dropping does the same. Where a tokio runtime is current, it drops
-    /// the tasks, leaves the pool to end on its own and fails with
-    /// [`BlockingError::InsideRuntime`].
+    /// thread that drops it. If the system refused the pool a thread, that change may be lost.
+    /// Dropping does the same. Where a tokio runtime is current, it drops the tasks, leaves the
+    /// pool to end on its own and fails with [`BlockingError::InsideRuntime`].
     pub fn close(mut self) -> Result<(), BlockingError> {
         self.shut_down()
     }
