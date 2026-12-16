@@ -7,8 +7,11 @@ on each other through NOT NULL columns, what an application's own trigger writes
 applies a change, and, with foreign keys off, a reference to an id taken again. The kernel knows
 nothing about any particular application.
 
-[Run the two-device sightings example](docs/sightings.md) to see how a phone
-recovers after the server accepts a write but the reply is lost.
+Choose where to start.
+
+- [Managed `Library`](docs/layers.md#managed-library) for migrations, device registration and paced sync.
+- [Custom client](docs/layers.md#custom-client) for scheduling your own sync rounds.
+- [Direct `Replica`](docs/layers.md#direct-replica) for local capture and merge with your own delivery protocol.
 
 | crate | holds |
 |---|---|
