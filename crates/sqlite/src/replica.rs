@@ -1162,13 +1162,27 @@ pub(crate) struct Ctx<'d> {
     pub sequence: Option<bool>,
 }
 
-/// What a bounded try must not leave a later write to: the entities whose rows a merge may
-/// change (only `merge_unless` names these), and every row settle looked at, some of which may
-/// stand for no entity yet.
+/// A bounded try watches the entities a merge may change and the rows settle looked at.
+/// For a key used only as a written reference, only a possible change of entity matters.
 #[derive(Default)]
 pub(crate) struct Watch {
     pub entities: BTreeSet<(String, Gid)>,
-    pub keys: BTreeSet<(String, String)>,
+    keys: BTreeMap<(String, String), KeyWatch>,
+}
+
+enum KeyWatch {
+    AnyEdit,
+    Reference(usize),
+}
+
+impl Watch {
+    /// A written reference depends only on the target's identity. Never weaken a watch
+    /// already taken on the row itself or on a reference in the previous image.
+    pub(crate) fn reference(&mut self, idx: usize, collection: &str, key: &str) {
+        self.keys
+            .entry((collection.to_string(), key.to_string()))
+            .or_insert(KeyWatch::Reference(idx));
+    }
 }
 
 /// What a try of a bounded step changed in its [`Ctx`], to put back when the try is undone.
@@ -1320,7 +1334,9 @@ impl<'d> Ctx<'d> {
     /// Notes a row a bounded step looked at.
     pub(crate) fn looked_at(&mut self, collection: &str, key: &str) {
         if let Some(watch) = &mut self.watch {
-            watch.keys.insert((collection.to_string(), key.to_string()));
+            watch
+                .keys
+                .insert((collection.to_string(), key.to_string()), KeyWatch::AnyEdit);
         }
     }
 
@@ -1778,7 +1794,7 @@ impl Replica {
                     Ok(set) => set.clone(),
                     Err(_) => ev.everything(&facts),
                 },
-                keys: BTreeSet::new(),
+                keys: BTreeMap::new(),
             };
             if let Some(past) = self.marked_beyond(cx.db, &named, place)? {
                 return Ok(Err(past));
@@ -2039,8 +2055,7 @@ impl Replica {
         }
     }
 
-    /// The latest place past `place` of a marked row that `watch` names, or that stands for an
-    /// entity it names.
+    /// The latest mark past `place` that requires the bounded try to grow.
     pub(crate) fn marked_beyond(
         &self,
         db: &Db,
@@ -2067,10 +2082,18 @@ impl Replica {
                 ));
             }
         }
-        for (collection, key) in &watch.keys {
-            if let Some((seq, _)) = marked_at(db, collection, key)? {
-                see((seq, collection.clone(), key.clone()));
+        for ((collection, key), kind) in &watch.keys {
+            let Some((seq, gone)) = marked_at(db, collection, key)? else {
+                continue;
+            };
+            let found = (seq, collection.clone(), key.clone());
+            if let KeyWatch::Reference(idx) = kind
+                && (found <= *place
+                    || !crate::collect::may_change_entity(db, self.collection(*idx), key, gone)?)
+            {
+                continue;
             }
+            see(found);
         }
         Ok(beyond)
     }

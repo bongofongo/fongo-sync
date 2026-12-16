@@ -30,7 +30,7 @@ use crate::error::Result;
 use crate::image;
 use crate::key_text;
 use crate::marks;
-use crate::registry::{Key, Kind};
+use crate::registry::{Collection, Key, Kind};
 use crate::replica::{
     Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
 };
@@ -81,6 +81,11 @@ pub(crate) fn marked_at(db: &Db, collection: &str, key: &str) -> Result<Option<(
     rows.first()
         .map(|r| Ok((as_int(&r[0])?, as_int(&r[1])? > 0)))
         .transpose()
+}
+
+/// Whether collecting a marked reference target could change which entity its key names.
+pub(crate) fn may_change_entity(db: &Db, c: &Collection, key: &str, gone: bool) -> Result<bool> {
+    Ok(gone || mapping(db, &c.name, key)?.is_none() || read_row(db, c, key)?.is_none())
 }
 
 /// When the clock read at the last write of the row marked at `place`, if it is marked.
@@ -908,10 +913,7 @@ impl Replica {
             if place <= *to {
                 continue;
             }
-            if gone
-                || mapping(db, &tc.name, &place.2)?.is_none()
-                || read_row(db, tc, &place.2)?.is_none()
-            {
+            if may_change_entity(db, tc, &place.2, gone)? {
                 *to = place;
             }
         }

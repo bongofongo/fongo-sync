@@ -497,7 +497,7 @@ impl Replica {
     /// A planned row's values as the table takes them: each reference as the local id of the
     /// row it names. `None` if one names a row that is not there, or is a NaN, which SQLite
     /// would store as NULL.
-    fn to_local(&self, rows: &Rows, idx: usize, row: &Row) -> Option<Row> {
+    fn to_local(&self, cx: &mut Ctx, rows: &Rows, idx: usize, row: &Row) -> Option<Row> {
         let c = self.collection(idx);
         let mut out = row.clone();
         for (f, value) in row {
@@ -506,7 +506,14 @@ impl Replica {
             }
             if let (Some(_), Value::Ref(g)) = (self.target_of(c, f), value) {
                 let s = &rows.slots[slot_of(*g)?];
-                out.insert(f.clone(), Value::Int(local_of(s.key.as_ref()?)?));
+                let key = s.key.as_ref()?;
+                let local = local_of(key)?;
+                // A later mark may give this id to another entity. Watch the reference
+                // being written even when the previous image held NULL.
+                if let Some(watch) = &mut cx.watch {
+                    watch.reference(s.idx, &self.collection(s.idx).name, key);
+                }
+                out.insert(f.clone(), Value::Int(local));
             }
         }
         Some(out)
@@ -609,7 +616,7 @@ impl Replica {
         let db = cx.db;
         let idx = rows.slots[i].idx;
         let c = self.collection(idx);
-        let Some(values) = self.to_local(rows, idx, row) else {
+        let Some(values) = self.to_local(cx, rows, idx, row) else {
             return Ok(false);
         };
         let mut names = Vec::new();
@@ -714,9 +721,10 @@ impl Replica {
         let db = cx.db;
         let idx = rows.slots[i].idx;
         let c = self.collection(idx);
-        let (Some(values), Some(key)) =
-            (self.to_local(rows, idx, fields), rows.slots[i].key.clone())
-        else {
+        let (Some(values), Some(key)) = (
+            self.to_local(cx, rows, idx, fields),
+            rows.slots[i].key.clone(),
+        ) else {
             return Ok(false);
         };
         let mut image = rows.slots[i].image.clone().unwrap_or_default();

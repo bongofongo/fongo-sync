@@ -879,49 +879,130 @@ async fn a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_re
     support::peer::same_everywhere(&mut peers, "SELECT count(*) FROM t").await;
 }
 
-/// Found by the intent ledger. A greatest-value reference
-/// names a row that is then deleted, which sets the reference to NULL, and made again at the
-/// same id. Collected in steps, the first step writes the old target's local id back into the
-/// referring row, which now names the row made again, and a later step sends that reference,
-/// which the application never made. A whole collect, or a last-writer-wins reference, is right.
-#[tokio::test]
-#[ignore = "known fault: a collect in steps writes a greatest-value reference back to a deleted row's id, now another row"]
-async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
-    let mut c = fongo_sync_sqlite::Collection::minted("t", "t", "id");
-    let mut r = fongo_sync_sqlite::Field::new(
-        "r",
-        fongo_sync_sqlite::Kind::Ref {
-            collection: "t".into(),
-            owned: false,
-        },
-    );
-    r.strategy = fongo_sync_sqlite::core::Strategy::Max;
-    c.fields.push(r);
+fn with_greatest_value_reference(table: &str, target: &str) -> fongo_sync_sqlite::Collection {
+    let mut c = fongo_sync_sqlite::Collection::minted(table, table, "id").reference("r", target);
+    c.fields[0].strategy = fongo_sync_sqlite::core::Strategy::Max;
+    c
+}
+
+async fn greatest_value_reference() -> support::peer::Peer {
+    let c = with_greatest_value_reference("t", "t");
     let registry = fongo_sync_sqlite::Registry::new(vec![c]).unwrap();
     let schema =
         ["CREATE TABLE t (id INTEGER PRIMARY KEY, r INTEGER REFERENCES t(id) ON DELETE SET NULL)"];
     let mut peer = steady_one(&schema, registry).await;
     peer.run("INSERT INTO t (id, r) VALUES (3, NULL), (6, 3)")
         .await;
-    let mut log = Vec::new();
-    peer.push(&mut log).await;
+    peer.push(&mut Vec::new()).await;
+    peer
+}
+
+#[tokio::test]
+async fn a_greatest_value_reference_to_a_live_row_beats_null_in_steps() {
+    let mut peer = greatest_value_reference().await;
+    peer.run("UPDATE t SET r = NULL WHERE id = 6").await;
+    // Leave an unrelated mark after the edit so the first step has a bounded prefix.
+    peer.run("INSERT INTO t (id, r) VALUES (9, NULL)").await;
+    peer.push_in_steps(&mut Vec::new(), 1).await;
+    assert_eq!(peer.int("SELECT r FROM t WHERE id = 6").await, 3);
+}
+
+#[tokio::test]
+async fn restoring_a_greatest_value_reference_leaves_a_later_target_edit_for_another_step() {
+    let mut peer = greatest_value_reference().await;
+    peer.run("UPDATE t SET r = NULL WHERE id = 6").await;
+    peer.run("INSERT INTO t (id, r) VALUES (9, NULL)").await;
+    peer.run("UPDATE t SET r = 9 WHERE id = 3").await;
+
+    let step = peer
+        .replica
+        .collect_step(&mut peer.conn, 1)
+        .await
+        .counted()
+        .unwrap();
+    assert_eq!((step.rows, step.abandoned, step.more), (1, 0, true));
+    assert_eq!(peer.int("SELECT r FROM t WHERE id = 6").await, 3);
+}
+
+/// Found by the intent ledger. A step used to restore the deleted target's local id,
+/// causing a later step to send a reference the application never made.
+#[tokio::test]
+async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
+    let mut peer = greatest_value_reference().await;
+    let original = peer.gid("t", 3).await;
     peer.run("DELETE FROM t WHERE id = 3").await;
     peer.run("INSERT INTO t (id, r) VALUES (3, NULL)").await;
-    loop {
+    check_replacement(&mut peer, original, "t", "t", &["3:null", "6:null"]).await;
+}
+
+#[tokio::test]
+async fn a_greatest_value_reference_stays_null_across_unrelated_marks_in_steps() {
+    use fongo_sync_sqlite::core::{DELETED, Value};
+    use fongo_sync_sqlite::{Collection, Registry};
+
+    let schema = [
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY, label TEXT)",
+        "CREATE TABLE child (id INTEGER PRIMARY KEY, r INTEGER REFERENCES parent(id) ON DELETE SET NULL)",
+    ];
+    let registry = Registry::new(vec![
+        Collection::minted("parent", "parent", "id").field("label"),
+        with_greatest_value_reference("child", "parent"),
+    ])
+    .unwrap();
+    let mut peer = steady_one(&schema, registry).await;
+    peer.run("INSERT INTO parent VALUES (3, 'old')").await;
+    peer.run("INSERT INTO child VALUES (6, 3)").await;
+    peer.push(&mut Vec::new()).await;
+    let original = peer.gid("parent", 3).await;
+
+    peer.run("DELETE FROM parent WHERE id = 3").await;
+    peer.run("INSERT INTO parent VALUES (7, 'first'), (8, 'second')")
+        .await;
+    peer.run("INSERT INTO parent VALUES (3, 'new')").await;
+    let changes = check_replacement(&mut peer, original, "parent", "child", &["6:null"]).await;
+    for id in [7, 8] {
+        let gid = peer.gid("parent", id).await;
+        assert!(changes.iter().any(|c| c.collection == "parent"
+            && c.gid == gid
+            && c.field == DELETED
+            && c.value == Value::Int(0)));
+    }
+}
+
+async fn check_replacement(
+    peer: &mut support::peer::Peer,
+    original: Gid,
+    parent: &str,
+    child: &str,
+    expected: &[&str],
+) -> Vec<Change> {
+    use fongo_sync_sqlite::core::Value;
+
+    let sql = format!("SELECT id || ':' || ifnull(r, 'null') FROM {child} ORDER BY id");
+    let most = support::most_steps(&mut peer.conn).await;
+    for n in 1..=most {
         let step = peer
             .replica
             .collect_step(&mut peer.conn, 1)
             .await
             .counted()
             .unwrap();
-        let rows = peer
-            .lines("SELECT id || ':' || ifnull(r, 'null') FROM t ORDER BY id")
-            .await;
-        assert_eq!(rows, ["3:null", "6:null"]);
+        assert_eq!(peer.lines(&sql).await, expected);
         if !step.more {
             break;
         }
+        assert!(n < most, "collect did not finish in {most} steps");
     }
+    let replacement = peer.gid(parent, 3).await;
+    assert_ne!(replacement, original);
+    let outbox = peer.replica.outbox(&mut peer.conn, u32::MAX).await.unwrap();
+    assert!(
+        !outbox
+            .changes
+            .iter()
+            .any(|c| c.field == "r" && c.value == Value::Ref(replacement))
+    );
+    outbox.changes
 }
 
 fn merging() -> fongo_sync_sqlite::Registry {

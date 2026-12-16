@@ -590,9 +590,9 @@ pub fn arb_spec(profile: Profile) -> impl Strategy<Value = Spec> {
 
 /// A shape drawn in a third of cases, for the paths a spread of schemas reaches seldom: rows of
 /// one collection found to be one by an identity no index enforces, each with its own greatest
-/// value and greatest-value reference; rows of another whose set written together refuses NULL,
-/// naming rows of the first while they merge; and natural rows on two keys. Domains are given
-/// as pool positions, as drawn.
+/// value and, with several replicas, a greatest-value reference. Rows of another have a set
+/// written together that refuses NULL and name rows of the first while they merge. Natural
+/// rows have two keys. Domains are given as pool positions, as drawn.
 fn focus(profile: Profile) -> Vec<CollSpec> {
     let field = |name: &str, affinity, picks: &[i64], max, reference| FieldSpec {
         name: name.into(),
@@ -610,9 +610,8 @@ fn focus(profile: Profile) -> Vec<CollSpec> {
         field("f1", Affinity::Integer, &[0, 1, 3], true, None),
         field("f2", Affinity::Text, &[1, 2], false, None),
     ];
-    // A greatest-value reference, with several replicas only: a replica holding one collects
-    // whole, and one replica's stepped collects need the shape too. A first pick of 0 keeps it
-    // one (see `repair`).
+    // Keep the single-replica seed mapping stable. Random schemas still exercise greatest-value
+    // references in steps. A first pick of 0 keeps this one greatest-value (see `repair`).
     if profile.replicas > 1 {
         held.fields
             .push(field("f3", Affinity::Integer, &[0], true, Some((1, false))));
