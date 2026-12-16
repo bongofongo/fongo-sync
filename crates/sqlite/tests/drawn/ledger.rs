@@ -1084,9 +1084,7 @@ impl Book {
         // Past changes and incoming writes can supply copies. Exclude every
         // new send so two copies cannot stand as evidence for one another.
         let inputs = &seen[..seen.len() - sent.len()];
-        if let Some(ch) =
-            unattributed_edit(&merge, &self.entries[first_entry..], &bundles, inputs, sent)
-        {
+        if let Some(ch) = unattributed_edit(&merge, &self.entries[first_entry..], inputs, sent) {
             return Err(format!(
                 "ledger: replica {} unattributed write to an edited field: {ch:?}",
                 self.node
@@ -1274,16 +1272,28 @@ impl Book {
 fn unattributed_edit<'a>(
     merge: &Merge,
     acts: &[Entry],
-    bundles: &BTreeSet<Hlc>,
     inputs: &[Change],
     sent: &'a [Change],
 ) -> Option<&'a Change> {
+    if !acts.iter().any(|e| matches!(e.act, Act::Set(_))) {
+        return None;
+    }
     let group = |g: Gid| merge.entities.get(&g).map_or(g, |e| e.canonical);
-    for ch in sent.iter().filter(|ch| !bundles.contains(&ch.clock)) {
+    // An act only accounts for sends in its own group. All members of
+    // a merged row can share the edit clock.
+    let claims: BTreeSet<_> = acts
+        .iter()
+        .map(|e| (e.collection.as_str(), group(e.gid), e.clock))
+        .collect();
+    for ch in sent {
+        let target = group(ch.gid);
+        if claims.contains(&(ch.collection.as_str(), target, ch.clock)) {
+            continue;
+        }
         let edited = acts.iter().any(|e| {
             e.collection == ch.collection
                 && matches!(&e.act, Act::Set(fields) if fields.contains(&ch.field))
-                && group(e.gid) == group(ch.gid)
+                && group(e.gid) == target
         });
         if edited
             && !inputs.iter().any(|source| {
@@ -1292,7 +1302,7 @@ fn unattributed_edit<'a>(
                     && source.field == ch.field
                     && source.value.total_cmp(&ch.value).is_eq()
                     && source.gid != ch.gid
-                    && group(source.gid) == group(ch.gid)
+                    && group(source.gid) == target
             })
         {
             return Some(ch);

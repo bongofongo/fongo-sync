@@ -105,13 +105,18 @@ clock. The [regression test](../crates/sqlite/tests/generated.rs) accepts
 this history and rejects changes to the copied clock or value. It also
 rejects a title edit split across two clocks.
 
-After assigning clocks to local acts, the ledger checks extra sends of
-fields edited in the same group. At an unclaimed clock, another member
-must have supplied that field with the same value and clock. The ledger
-looks in prior changes and the incoming batch. New sends cannot vouch for
-one another. This check establishes a possible source. It does not decide
-whether the copy was due or detect extras at a clock claimed by another
-act. The directed tests also compare entire outboxes.
+The ledger checks which local acts can account for a send of an edited
+field. A clock counts only in the collection and merged group of the act
+that used it. The test keeps both legitimate copies of 9 and adds a third
+send at the clock of the owner's deletion or the creation of an unrelated
+record in the same collection as the score. The ledger rejects both.
+
+If no local act in the group used the clock, another member must have
+supplied the same field, value and clock in prior changes or the incoming
+batch. New sends cannot vouch for one another. This check establishes a
+possible source. It does not decide whether a copy was due or detect all
+extras at a clock used within the same group. The directed tests also
+compare entire outboxes.
 
 These are bounded implementation checks. The Lean laws do not prove which
 transfers the adapter generates. The ledger still observes a collect loop

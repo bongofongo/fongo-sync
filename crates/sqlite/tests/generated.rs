@@ -1210,21 +1210,27 @@ async fn merged_members() -> (Vec<Node>, Vec<Change>, Vec<Gid>) {
 /// can also reach the survivors in this batch, at its own clock.
 #[tokio::test]
 async fn the_ledger_distinguishes_a_split_edit_from_a_transferred_maximum() {
-    use fongo_sync_sqlite::core::Value;
+    use fongo_sync_sqlite::core::{DELETED, Value};
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Case {
         Valid,
+        ValidWithOtherGroup,
         CopyClock,
         CopyValue,
+        DeletionClock,
+        OtherGroupClock,
         SplitEdit,
     }
 
     for case in [
         Case::Valid,
+        Case::ValidWithOtherGroup,
         Case::SplitEdit,
         Case::CopyClock,
         Case::CopyValue,
+        Case::OtherGroupClock,
+        Case::DeletionClock,
     ] {
         let (mut nodes, hub, members) = merged_members().await;
         let n = &mut nodes[2];
@@ -1232,6 +1238,11 @@ async fn the_ledger_distinguishes_a_split_edit_from_a_transferred_maximum() {
         let (field, value, owner) = if split { ("f2", 8, 1) } else { ("f3", 7, 2) };
         n.run(&format!("UPDATE c1 SET {field} = {value}")).await;
         n.run(&format!("DELETE FROM c0 WHERE f0 = {owner}")).await;
+        let other = matches!(case, Case::ValidWithOtherGroup | Case::OtherGroupClock);
+        if other {
+            n.run("INSERT INTO c1 SELECT 20, id, 17, 13, 6 FROM c0 WHERE f0 = 3")
+                .await;
+        }
         n.book
             .before(&mut n.conn, &n.replica, &n.taken)
             .await
@@ -1249,7 +1260,9 @@ async fn the_ledger_distinguishes_a_split_edit_from_a_transferred_maximum() {
             .unwrap()
             .clone();
         assert!(hub.iter().all(|c| c.clock < edit.clock));
-        assert_eq!(out.len(), if split { 4 } else { 6 });
+        // The unrelated row adds a creation marker and four fields.
+        let expected = if split { 4 } else { 6 };
+        assert_eq!(out.len(), expected + if other { 5 } else { 0 });
         // Tamper only with the ledger input. In the split case the ledger
         // selects the survivors' bundle, leaving the dying member's send unclaimed.
         for &gid in &members {
@@ -1280,12 +1293,32 @@ async fn the_ledger_distinguishes_a_split_edit_from_a_transferred_maximum() {
                     _ => {}
                 }
             }
+            // Neither the owner's deletion nor another group's creation
+            // can account for an extra score at that act's clock.
+            if matches!(case, Case::DeletionClock | Case::OtherGroupClock) {
+                let (collection, marker) = if other { ("c1", 0) } else { ("c0", 1) };
+                let unrelated = out
+                    .iter()
+                    .find(|c| {
+                        c.collection == collection
+                            && c.field == DELETED
+                            && c.value == Value::Int(marker)
+                    })
+                    .unwrap();
+                assert!(!members.contains(&unrelated.gid));
+                assert!(unrelated.clock > edit.clock);
+                out.push(Change {
+                    gid: members[2],
+                    clock: unrelated.clock,
+                    ..source.clone()
+                });
+            }
         }
         let verdict = n
             .book
             .sent(&mut n.conn, &n.replica, &n.taken, &out, hub.len())
             .await;
-        if case == Case::Valid {
+        if matches!(case, Case::Valid | Case::ValidWithOtherGroup) {
             verdict.unwrap();
         } else {
             let err = verdict.err().unwrap_or_else(|| panic!("accepted {case:?}"));
