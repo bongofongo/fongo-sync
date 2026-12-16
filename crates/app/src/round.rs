@@ -250,6 +250,9 @@ impl<H: Hooks> Library<H> {
     /// that finds the database locked is made again after a wait doubling from
     /// [`Rounds::busy_backoff`], up to [`Rounds::busy_retries`] times, as is one the client
     /// reports [`ClientError::ResolvedMeanwhile`] for.
+    ///
+    /// Dropped part-way, a sync keeps what its transactions committed, and the one under way is
+    /// rolled back as its connection closes; the next sync goes on from there.
     pub async fn sync<T: Transport, A: Apply>(
         &self,
         transport: &T,

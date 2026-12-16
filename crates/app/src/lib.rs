@@ -21,12 +21,15 @@
 //! - [`Pacer`]: the write-lock budget a library's sync shares with the application's own bulk
 //!   writers.
 //! - [`Scheduler`]: when a library syncs on its own, and the stream of its sync's [`Health`].
+//! - [`Blocking`]: a runtime of its own that runs any of these calls to completion on the calling
+//!   thread, stoppable from another, for an application with no async code of its own.
 //!
 //! Nothing here is held once per process: an application can have many libraries open at once,
 //! each with its own database, pacer and hooks, and open each only when it is first used.
 //!
 //! This crate uses tokio's timer.
 
+mod blocking;
 mod fence;
 mod hosted;
 mod identity;
@@ -40,6 +43,7 @@ mod purge;
 mod round;
 mod schedule;
 
+pub use blocking::{Blocking, BlockingError};
 pub use fence::Refused;
 pub use hosted::{
     Grant, HostedSite, Link, LinkAbandoned, LinkPolled, LinkSeen, LinkStage, LinkStarted,
