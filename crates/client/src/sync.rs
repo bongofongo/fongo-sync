@@ -966,7 +966,23 @@ async fn run<T: Transport, A: Apply>(
     // An envelope recorded by an earlier layout carries no record of its claims, and may be
     // found landed, plainly, without being sent again: its ids are kept to claim first.
     if let Some(sending) = pull.sending.as_mut().filter(|s| s.claims.is_none()) {
-        let claims = files::envelope_claims(credentials, &sending.envelope)?;
+        // A restored database may still hold an envelope signed by the previous device.
+        let device = match Envelope::decode(&sending.envelope) {
+            Ok(envelope) if envelope.library == library => envelope.device,
+            _ => return Err(state::corrupt("invalid pending envelope for this library")),
+        };
+        let key = match keys.signer(&rpc, device).await? {
+            Signer::Key(key) => key,
+            Signer::Refused(_) => {
+                return Err(state::corrupt("pending envelope names the recovery key"));
+            }
+            Signer::Unlisted => {
+                return Err(Error::MalformedResponse(
+                    "the device list lacks the pending envelope's signer; retry with the complete list including removed devices",
+                ));
+            }
+        };
+        let claims = files::envelope_claims(credentials, &sending.envelope, key)?;
         let (mut tx, began) = steps.begin(conn).await?;
         files::add_unclaimed(&mut tx, library, &claims).await?;
         state::record_claims(&mut tx, library, &sending.envelope, &claims).await?;
@@ -2199,7 +2215,11 @@ async fn deliver<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 ) -> Result<u64, Error> {
     let claims = match &sending.claims {
         Some(claims) => claims.clone(),
-        None => files::envelope_claims(credentials, &sending.envelope)?,
+        None => files::envelope_claims(
+            credentials,
+            &sending.envelope,
+            credentials.device().verifying_key(),
+        )?,
     };
     if claims.is_empty() {
         return append(rpc, credentials, sending.envelope.clone()).await;

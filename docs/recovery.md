@@ -82,3 +82,44 @@ clock a new receiver sends back after a registry upgrade.
 cargo test --locked -p fongo-sync-sqlite --test marks a_retried_acknowledgement
 cargo test --locked -p fongo-sync-sqlite --test property a_resend_can_recover
 ```
+
+## Restore a backup with a pending send
+
+A restart keeps one database and its device key together. A restored copy needs
+its own key. Otherwise the server can take a settled position from one copy as
+permission to delete a file still needed by the other.
+
+1. Pause background work. Restore a consistent SQLite snapshot, including the
+   sync tables, and recover the associated file store separately. Protect both
+   as local data. Keep a trusted record of the server and library ID with the
+   backup. Resolve any unfinished move before following this procedure.
+2. Use `Credentials::for_recovery_code` to make fresh credentials. Check the
+   library ID against that record and route the transport to the recorded
+   server. Stop on a mismatch. A successful login alone cannot establish
+   that a database belongs to this library.
+3. Store the new credentials durably before calling
+   [`join_library_with`](../crates/client/src/library.rs). If the answer
+   is lost, retry with those same credentials. Check the registration result
+   and handle missing wrap keys or membership proofs. Require user
+   authorisation to rejoin after removal. Retire the previous key once no
+   database uses it. Removal cannot erase secrets or copies already held.
+4. Resume `Library::sync` or client `sync` with the replacement credentials.
+   Keep the installed replica and its outbox intact. `Library::join` is for
+   databases with sync off. Leaving first discards the delivery history.
+   Keep scheduling rounds and file transfers, and inspect held rows, shared
+   node warnings and log faults. A fresh device key does not give a cloned
+   database a new replica clock history.
+
+An older backup can contain a signed send without a list of the files it
+references. The client looks up the original signing key, including removed
+devices, verifies the envelope and recovers its claims before settlement.
+If the server omits that key, keep the backup and retry with a complete
+device list. A damaged envelope also stops recovery. A send found in the
+log can be acknowledged directly. An unsent edit can be sealed afresh.
+This does not guarantee exactly one append across arbitrary failures or
+recover file bytes missing from every copy.
+
+Run the [upgrade](../crates/client/tests/tables.rs),
+[signer](../crates/client/tests/client.rs) and
+[file claim](../crates/client/tests/files.rs) checks with
+`cargo test --locked -p fongo-sync-client --test tables --test client --test files restored_legacy_`.

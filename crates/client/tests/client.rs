@@ -1138,6 +1138,98 @@ async fn a_sync_cut_short_at_any_request_loses_and_repeats_nothing() {
 }
 
 #[tokio::test]
+async fn restored_legacy_send_waits_for_a_verified_original_before_appending() {
+    let server = Server::new();
+    let [mut a, b] = pair(&server).await;
+    let keys = a.credentials.library().clone();
+    let id = keys.id;
+    let signer = a.credentials.device().verifying_key();
+    a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
+    server.fail_if(is_append);
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+    a.credentials = b.credentials;
+    a.run("UPDATE fongo_client_state SET sending_claims = NULL")
+        .await;
+
+    async fn pending(a: &mut Peer) -> (Vec<u8>, i64, Option<i64>) {
+        sqlx::query_as(
+            "SELECT sending_envelope, sending_through, sending_after FROM fongo_client_state
+             WHERE sending_claims IS NULL AND sending_envelope IS NOT NULL",
+        )
+        .fetch_one(&mut a.conn)
+        .await
+        .unwrap()
+    }
+
+    let (original, through, after) = pending(&mut a).await;
+    let outbox = a.replica.outbox(&mut a.conn, 100).await.unwrap();
+    assert!(!outbox.changes.is_empty());
+    let appends = || server.count(Method::Post, &batches_path(id));
+    let before = appends();
+    let recovery = sealed_by(&setting("mine", 1), &keys, &keys.recovery_signing_key());
+    let mut damaged = original.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+
+    let check = async |a: &mut Peer, envelope: &[u8]| {
+        assert_eq!(pending(a).await, (envelope.to_vec(), through, after));
+        let queued = a.replica.outbox(&mut a.conn, 100).await.unwrap();
+        assert_eq!(queued.through, outbox.through);
+        assert_eq!(queued.changes, outbox.changes);
+        assert_eq!(appends(), before);
+        assert!(server.log(id).is_empty());
+    };
+    server.fail_if(move |r| r.method == Method::Get && r.target.starts_with(&devices_path(id)));
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    check(&mut a, &original).await;
+    server.behave();
+    server.with(|s| s.hidden.push(signer));
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(Error::MalformedResponse(_))
+    ));
+    check(&mut a, &original).await;
+    server.behave();
+
+    async fn replace(a: &mut Peer, envelope: &[u8]) {
+        sqlx::query("UPDATE fongo_client_state SET sending_envelope = ?")
+            .bind(envelope)
+            .execute(&mut a.conn)
+            .await
+            .unwrap();
+    }
+    for envelope in [&recovery, &damaged] {
+        replace(&mut a, envelope).await;
+        assert!(matches!(a.sync(&server).await, Err(Error::Database(_))));
+        check(&mut a, envelope).await;
+    }
+    replace(&mut a, &original).await;
+    a.sync(&server).await.unwrap();
+    assert_eq!(appends(), before + 1);
+    let log = server.log(id);
+    assert_eq!(log.len(), 1);
+    let opened = fongo_sync_client::protocol::open(&log[0], &keys, |_| {
+        Some(a.credentials.device().verifying_key())
+    })
+    .unwrap();
+    assert_eq!(opened.device, a.credentials.device_id());
+    assert_eq!(opened.changes, outbox.changes);
+    assert!(
+        a.replica
+            .outbox(&mut a.conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    assert_eq!(
+        a.lines("SELECT 'clear' FROM fongo_client_state WHERE sending_envelope IS NULL")
+            .await,
+        ["clear"]
+    );
+}
+
+#[tokio::test]
 async fn a_lost_append_found_in_the_log_is_not_sent_again() {
     let server = Server::new();
     let [mut a, mut b] = crash_scene(&server).await;

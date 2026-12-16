@@ -2796,6 +2796,102 @@ async fn an_earlier_layouts_envelope_found_landed_has_its_files_claimed() {
     );
 }
 
+/// A backup can hold a plain append signed by a device that has since been removed.
+/// Neither its claims nor a separate list of files to claim survived from the old layout.
+async fn restore_plain_append(landed: bool) {
+    let mut w = library(None, if landed { 1117 } else { 1118 }).await;
+    let server = w.server.clone();
+    server.with(|s| s.caps.device_removal = true);
+    server.set_blobs(false);
+    let id = w.keys.id;
+    let cover = w.keys.file_name_key().blob_id(&content(3).hash);
+    let other = w.devices[1].credentials.clone();
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(3)),
+    )
+    .await;
+    let append = |r: &Request| r.method == Method::Post && r.target.ends_with("/batches");
+    if landed {
+        server.lose_if(append);
+    } else {
+        server.fail_if(append);
+    }
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+    assert_eq!(server.log(id).len(), usize::from(landed));
+    let pending = sqlx::query(
+        "UPDATE fongo_client_state SET sending_claims = NULL WHERE sending_envelope IS NOT NULL",
+    )
+    .execute(&mut a.conn)
+    .await
+    .unwrap();
+    assert_eq!(pending.rows_affected(), 1);
+    sqlx::query("DELETE FROM fongo_client_unclaimed")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    let backup = a.path.with_file_name("backup.db");
+    sqlx::query("VACUUM INTO ?")
+        .bind(backup.to_str().unwrap())
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    a.conn = connect(&backup).await;
+    a.path = backup;
+
+    let old = a.credentials.device_id();
+    a.credentials = Credentials::for_new_device(w.keys.clone()).unwrap();
+    a.wire.me = a.credentials.device_id();
+    let clock = || server.time();
+    add_device(
+        &*server,
+        &other,
+        &a.credentials.device_offer().unwrap(),
+        clock,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        remove_device(&*server, &other, old, clock).await.unwrap(),
+        fongo_sync_client::Removal::Removed(_)
+    ));
+    server.set_blobs(true);
+    assert!(!server.files(id).claims.contains_key(&cover));
+
+    // Inspect the claim at the first settled request, before the server accepts it.
+    let hold = server.hold_if(|r| r.target.ends_with("/settled"), false);
+    let report = {
+        let mut syncing = pin!(a.sync(&server));
+        tokio::select! {
+            result = &mut syncing => panic!("sync ended before settling: {result:?}"),
+            () = hold.reached() => {}
+        }
+        assert_eq!(server.log(id).len(), 1);
+        assert_eq!(server.files(id).claims.get(&cover).map(|c| c.0), Some(1));
+        hold.release();
+        syncing.await.unwrap()
+    };
+    assert_eq!(report.files.settled, Some(1));
+    assert_eq!(server.files(id).settled.get(&a.wire.me), Some(&1));
+    assert!(a.unsent().await.is_empty());
+    assert_eq!(a.sync(&server).await.unwrap().sent, 0);
+    w.devices[1].sync(&server).await.unwrap();
+    assert_eq!(w.devices[1].shown().await, [content(3)]);
+    assert_eq!(server.log(id).len(), 1);
+}
+
+#[tokio::test]
+async fn restored_legacy_landed_append_claims_the_cover_before_settling() {
+    restore_plain_append(true).await;
+}
+
+#[tokio::test]
+async fn restored_legacy_unsent_append_claims_the_cover_before_settling() {
+    restore_plain_append(false).await;
+}
+
 /// An envelope recorded with more ids than the server now takes in one list is sealed again
 /// under the new limit, every part with its claims, not appended without them.
 #[tokio::test]

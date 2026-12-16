@@ -266,6 +266,90 @@ async fn tables_of_layout_three_are_upgraded_in_place_and_count_as_having_skippe
     assert!(!b.sync(&server).await.unwrap().files.skipped);
 }
 
+/// Layout 3 saved the signed envelope but no claims. Only the restored database survives.
+async fn restore_layout_three(landed: bool) {
+    let server = Server::new();
+    server.with(|s| s.caps.device_removal = true);
+    let dir = support::scratch("restore-layout-three");
+    let [made, mut b] = pair(&server).await;
+    let mut a = Peer::new_at(&dir.join("live.db"), made.credentials).await;
+    let id = a.credentials.library_id();
+    let old = a.credentials.device_id();
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    let append =
+        |r: &fongo_sync_client::Request| r.method == Method::Post && r.target.ends_with("/batches");
+    if landed {
+        server.lose_if(append);
+    } else {
+        server.fail_if(append);
+    }
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+    let before = server.log(id);
+    assert_eq!(before.len(), usize::from(landed));
+    as_layout_three(&mut a).await;
+    let backup = dir.join("backup.db");
+    a.back_up(&backup).await;
+    drop(a);
+
+    let fresh = join_library(&server, &b.credentials.recovery_code(), now)
+        .await
+        .unwrap();
+    assert_ne!(fresh.device_id(), old);
+    assert!(matches!(
+        fongo_sync_client::remove_device(&server, &b.credentials, old, now)
+            .await
+            .unwrap(),
+        fongo_sync_client::Removal::Removed(_)
+    ));
+    let mut restored = Peer::open(&backup, fresh).await;
+    assert_eq!(layout_of(&mut restored).await, ["3"]);
+    assert_eq!(
+        restored
+            .lines("SELECT 'pending' FROM fongo_client_state WHERE sending_envelope IS NOT NULL")
+            .await,
+        ["pending"]
+    );
+    restored.sync(&server).await.unwrap();
+    assert_eq!(layout_of(&mut restored).await, ["7"]);
+    assert_eq!(restored.cursor().await, 1);
+    assert_eq!(
+        restored
+            .lines(
+                "SELECT 'clear' FROM fongo_client_state
+                 WHERE sending_envelope IS NULL AND sending_through IS NULL AND sending_claims IS NULL"
+            )
+            .await,
+        ["clear"]
+    );
+    assert!(
+        restored
+            .replica
+            .outbox(&mut restored.conn, 1)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.settings().await, ["theme=dark"]);
+    assert_eq!(restored.sync(&server).await.unwrap().sent, 0);
+    assert_eq!(server.log(id).len(), 1);
+    if landed {
+        assert_eq!(server.log(id), before);
+    }
+}
+
+#[tokio::test]
+async fn restored_legacy_unsent_envelope_reaches_another_device_after_upgrade() {
+    restore_layout_three(false).await;
+}
+
+#[tokio::test]
+async fn restored_legacy_landed_envelope_is_not_appended_again_after_upgrade() {
+    restore_layout_three(true).await;
+}
+
 async fn layout_of(peer: &mut Peer) -> Vec<String> {
     peer.lines("SELECT CAST(layout AS TEXT) FROM fongo_client_meta")
         .await

@@ -34,7 +34,7 @@ use fongo_sync_protocol::api::{
     Appended, BlobIds, Capabilities, ClaimingAppend, CompleteBlobs, ErrorCode, MissingBlobs,
     RetireBlobs, Route, Settled,
 };
-use fongo_sync_protocol::{BlobId, ContentHash, FileRef, LibraryId, open};
+use fongo_sync_protocol::{BlobId, ContentHash, FileRef, LibraryId, VerifyingKey, open};
 use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{FileChanges, Replica};
 use sqlx::{Row, SqliteConnection};
@@ -134,11 +134,9 @@ pub(crate) fn claim_cut(
 pub(crate) fn envelope_claims(
     credentials: &Credentials,
     envelope: &[u8],
+    signer: VerifyingKey,
 ) -> Result<Vec<BlobId>, Error> {
-    let opened = open(envelope, credentials.library(), |_| {
-        Some(credentials.device().verifying_key())
-    })
-    .map_err(|_| {
+    let opened = open(envelope, credentials.library(), |_| Some(signer)).map_err(|_| {
         state::corrupt(
             "the envelope recorded as being sent does not open, so its files are unknown",
         )
