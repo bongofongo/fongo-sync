@@ -96,7 +96,9 @@ permission to delete a file still needed by the other.
 2. Use `Credentials::for_recovery_code` to make fresh credentials. Check the
    library ID against that record and route the transport to the recorded
    server. Stop on a mismatch. A successful login alone cannot establish
-   that a database belongs to this library.
+   that a database belongs to this library. The client refuses another
+   library with `LibraryMismatch` once the database has synced. A snapshot
+   taken before its first sync carries no such record.
 3. Store the new credentials durably before calling
    [`join_library_with`](../crates/client/src/library.rs). If the answer
    is lost, retry with those same credentials. Check the registration result
@@ -115,7 +117,10 @@ references. The client looks up the original signing key, including removed
 devices, verifies the envelope and recovers its claims before settlement.
 If the server omits that key, keep the backup and retry with a complete
 device list. A damaged envelope also stops recovery. A send found in the
-log can be acknowledged directly. An unsent edit can be sealed afresh.
+log can be acknowledged directly. An unsent edit can be sealed afresh. A
+recorded send signed by the previous key is sealed again under the replacement
+key unless the round reads the original in the log. Should the original turn up
+there later, both carry the same changes and applying the second changes nothing.
 This does not guarantee exactly one append across arbitrary failures or
 recover file bytes missing from every copy.
 

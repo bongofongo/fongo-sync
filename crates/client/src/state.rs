@@ -304,7 +304,8 @@ pub(crate) struct State {
     /// An envelope the application chose to step past.
     pub(crate) passing: Option<(u64, Digest32)>,
     pub(crate) fault: Option<LogFault>,
-    /// How many times a fault was resolved; a sync that loaded another count writes nothing.
+    /// How many times a fault was resolved or the database moved, counted on across moves and
+    /// never back; a sync that loaded another count writes nothing.
     pub(crate) resets: i64,
 }
 
@@ -407,36 +408,47 @@ pub(crate) async fn check(conn: &mut SqliteConnection) -> Result<(), Error> {
     layout(conn).await.map(|_| ())
 }
 
-/// Makes the client's tables of [`LAYOUT`] if they are of another, and a row for `library`;
-/// refuses a library the database moved from, making no row for it.
+/// Makes the client's tables current and binds the replica to its first library. Even a row
+/// at cursor zero owns the shared outbox. Only [`crate::move_to_library`] switches libraries.
 pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> Result<(), Error> {
     if !matches!(layout(conn).await?, Layout::Current) {
         prepare(conn).await?;
     }
-    // One statement, so that a move committing on another connection comes wholly before or after
-    // it, even outside a transaction: a row the move dropped is never made again.
+    // Test and insert in one statement, so concurrent first uses cannot both bind the replica
+    // and a move on another connection cannot leave us recreating the row it dropped.
     sqlx::query(
-        "INSERT OR IGNORE INTO main.fongo_client_state (library)
-         SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
+        "INSERT INTO main.fongo_client_state (library)
+         SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_state)
+                     AND NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
     )
     .bind(&library.0[..])
     .execute(&mut *conn)
     .await?;
-    check_moved(conn, library).await
+    // Older builds could leave several active rows. Even a matching row cannot tell us
+    // which history the outbox belongs to.
+    if check_moved(conn, library).await? {
+        return Err(Error::LibraryMismatch);
+    }
+    Ok(())
 }
 
-/// Refuses a library this database moved from, reading only the current layout.
+/// Refuses a library this database moved from, otherwise reports whether another library is
+/// active. The offline download hint only needs the refusal, since it can query an unused id.
 pub(crate) async fn check_moved(
     conn: &mut SqliteConnection,
     library: LibraryId,
-) -> Result<(), Error> {
-    let moved: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT moved_to FROM main.fongo_client_moved WHERE library = ?")
-            .bind(&library.0[..])
-            .fetch_optional(&mut *conn)
-            .await?;
+) -> Result<bool, Error> {
+    let (moved, other): (Option<Vec<u8>>, bool) = sqlx::query_as(
+        "SELECT (SELECT moved_to FROM main.fongo_client_moved WHERE library = ?1),
+                EXISTS (SELECT 1 FROM main.fongo_client_state AS s
+                        WHERE s.library IS NOT ?1 AND NOT EXISTS (
+                            SELECT 1 FROM main.fongo_client_moved WHERE library = s.library))",
+    )
+    .bind(&library.0[..])
+    .fetch_one(&mut *conn)
+    .await?;
     match moved {
-        None => Ok(()),
+        None => Ok(other),
         Some(to) => Err(moved_away(to)?),
     }
 }
@@ -1423,15 +1435,15 @@ pub(crate) async fn move_library(
             refused => Err(refused),
         };
     }
-    let kept = sqlx::query("SELECT 1 FROM main.fongo_client_state WHERE library = ?")
-        .bind(from)
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_some();
-    if !kept {
+    let resets: Option<i64> =
+        sqlx::query_scalar("SELECT resets FROM main.fongo_client_state WHERE library = ?")
+            .bind(from)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(resets) = resets else {
         tx.rollback().await?;
         return Ok(0);
-    }
+    };
     sqlx::query("UPDATE main.fongo_client_conflicts SET library = ?1 WHERE library = ?2")
         .bind(to)
         .bind(from)
@@ -1490,12 +1502,15 @@ pub(crate) async fn move_library(
         .bind(to)
         .execute(&mut *tx)
         .await?;
+    // The count goes on from the row deleted above: started over, it could come back to what a
+    // sync loaded before the database left `to`, and that sync would go on.
     sqlx::query(
         "UPDATE main.fongo_client_state SET
-            rescan = 1, skipped = coalesce(skipped, 0), resets = resets + 1
-         WHERE library = ?",
+            rescan = 1, skipped = coalesce(skipped, 0), resets = max(resets, ?2) + 1
+         WHERE library = ?1",
     )
     .bind(to)
+    .bind(resets)
     .execute(&mut *tx)
     .await?;
     let sent = replica.resend(&mut tx).await?;

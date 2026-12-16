@@ -115,6 +115,13 @@ pub enum Error {
     /// it moved to from there, or on to since; sync that one instead.
     #[error("the database moved from this library to another")]
     MovedAway { to: fongo_sync_protocol::LibraryId },
+    /// The database belongs to another library, or an earlier build synced it with several and
+    /// what its outbox holds cannot be told apart. Refused before anything reaches the server or
+    /// is written. Use the database and credentials that go together. To carry what the database
+    /// holds to another library on purpose, or to keep one of several, call
+    /// [`crate::move_to_library`] from each of the others to it.
+    #[error("the database belongs to another library; check the database and credentials")]
+    LibraryMismatch,
     /// [`crate::resend_all`] was called with no fault stored. Nothing changed.
     #[error("no fault in the server's log is stored to resolve")]
     NoLogFault,

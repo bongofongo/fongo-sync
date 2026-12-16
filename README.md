@@ -676,6 +676,13 @@ later sync and transfer of it, so that rows the devices shared arrive once from 
 keeps one copy, and the outbox goes to the new library alone. The new library's first sync reads
 its log from the start, its next transfers walk the state's references into its queues, and the
 device never retires a file there, its state holding changes from outside that log.
+A database belongs to the first library it syncs, transfers files for or notes files under, even
+before anything is sent: calls with the credentials of another fail with `LibraryMismatch` before
+they reach the server, since the outbox would otherwise carry one library's rows into the other.
+Nothing can tell which library a database that never synced was meant for, so the application
+checks that before its first sync. A database that an earlier build synced with two libraries
+without a move is refused under both until `move_to_library` is called from each of the others to
+the one it is to keep.
 `list_devices` lists the library's devices, and `remove_device` removes one, such as a lost phone,
 or this device as it leaves: the server refuses every request of the removed device, closes its
 notification channel, which `channel_closed` says not to open again, and stops waiting for it

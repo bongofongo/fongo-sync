@@ -46,6 +46,11 @@ cargo run --locked -p fongo-sync-testkit --example jobs
   [`client::sync`](../crates/client/src/sync.rs) runs one round. The client
   records the encrypted envelope before sending, handles acknowledgement
   and commits incoming changes with the log cursor.
+- Check the library ID and server before the first sync. That sync, a file
+  transfer or `note_files` ties the database to its library. Credentials for
+  another library then fail with `LibraryMismatch` before any request. To
+  change libraries on purpose, use
+  [`move_to_library`](../crates/client/src/moving.rs).
 - Schedule another round for `more` or `sending_elsewhere`. Back off on
   temporary failures. Surface persistent refusals, unknown signers and
   protocol version stops. Review `SyncReport::applied` for conflicts, waiting

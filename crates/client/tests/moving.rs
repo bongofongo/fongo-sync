@@ -717,6 +717,158 @@ async fn a_move_made_again_or_to_its_own_library_changes_nothing() {
     assert!(tables.is_empty(), "{tables:?}");
 }
 
+/// Every entry point must refuse before touching the server, file store or replica.
+async fn assert_library_mismatch(dev: &mut Dev, server: &Server, cover: FileRef, text: FileRef) {
+    let library = dev.library();
+    let requests = server.with(|s| s.requests.len());
+    let ops = dev.store.with(|s| s.ops);
+    let tables = dev.tables().await;
+    let rows = dev.rows().await;
+    let replica = dev.replica.inspect(&mut dev.conn).await.unwrap();
+
+    macro_rules! refused {
+        ($call:expr) => {{
+            let result = $call.await;
+            assert!(
+                matches!(result, Err(Error::LibraryMismatch)),
+                "{}: {result:?}",
+                stringify!($call)
+            );
+            assert_eq!(server.with(|s| s.requests.len()), requests);
+            assert_eq!(dev.store.with(|s| s.ops), ops);
+            assert_eq!(dev.tables().await, tables);
+            assert_eq!(dev.rows().await, rows);
+            assert_eq!(dev.replica.inspect(&mut dev.conn).await.unwrap(), replica);
+        }};
+    }
+
+    refused!(dev.sync(server));
+    refused!(dev.upload(server));
+    refused!(dev.download(server));
+    refused!(dev.fetch(server, text));
+    refused!(may_drop(
+        &mut dev.conn,
+        &dev.replica,
+        server,
+        &dev.credentials,
+        || server.time(),
+        &[text.hash]
+    ));
+    let mut changes = FileChanges::default();
+    changes.automatic.push(cover);
+    refused!(note_files(&mut dev.conn, library, &changes, now()));
+}
+
+#[tokio::test]
+async fn another_library_cannot_take_pending_edits_or_transfers() {
+    let server = Server::new();
+    server.set_blobs(true);
+    let made = create_library(&server, now).await.unwrap();
+    let id = made.library_id();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut peer = Dev::new(joined).await;
+    let (cover, text) = peer.book("Middlemarch", 1).await;
+    peer.sync(&server).await.unwrap();
+    assert_eq!(peer.upload(&server).await.unwrap().done, 2);
+
+    let mut dev = Dev::new(made.clone()).await;
+    dev.book("Romola", 2).await;
+    dev.sync(&server).await.unwrap();
+    assert!(cursor(&mut dev.conn, id).await.unwrap() > 0);
+    dev.run("INSERT INTO settings VALUES ('theme', 'dark')")
+        .await;
+    dev.credentials = create_library(&server, now).await.unwrap();
+    assert_library_mismatch(&mut dev, &server, cover, text).await;
+
+    dev.credentials = made;
+    let mut changes = FileChanges::default();
+    changes.automatic.push(cover);
+    note_files(&mut dev.conn, id, &changes, now())
+        .await
+        .unwrap();
+    assert!(dev.sync(&server).await.unwrap().sent > 0);
+    assert_eq!(dev.upload(&server).await.unwrap().done, 2);
+    dev.download(&server).await.unwrap();
+    assert!(dev.store.holds(&cover));
+    assert!(!dev.store.holds(&text));
+    assert_eq!(dev.fetch(&server, text).await.unwrap(), FileStatus::Idle);
+    assert!(dev.store.holds(&text));
+    assert_eq!(
+        may_drop(
+            &mut dev.conn,
+            &dev.replica,
+            &server,
+            &dev.credentials,
+            || server.time(),
+            &[cover.hash, text.hash]
+        )
+        .await
+        .unwrap(),
+        [false, true]
+    );
+    peer.sync(&server).await.unwrap();
+    assert_eq!(peer.rows().await, dev.rows().await);
+    assert_eq!(
+        peer.column("SELECT key || value FROM settings").await,
+        ["themedark"]
+    );
+}
+
+#[tokio::test]
+async fn cursor_zero_binds_the_outbox_and_two_active_rows_require_an_explicit_move() {
+    let server = Server::new();
+    server.set_blobs(true);
+    let one = create_library(&server, now).await.unwrap();
+    let two = create_library(&server, now).await.unwrap();
+    let mut dev = Dev::new(one.clone()).await;
+    dev.sync(&server).await.unwrap();
+    assert_eq!(
+        dev.column("SELECT hex(library) || ' ' || cursor FROM fongo_client_state")
+            .await,
+        [format!("{} 0", hex(&one.library_id().0).to_uppercase())]
+    );
+    let (cover, text) = dev.book("Middlemarch", 1).await;
+    dev.replica.collect(&mut dev.conn).await.unwrap();
+    assert!(
+        !dev.column("SELECT 'row' FROM fongo_outbox")
+            .await
+            .is_empty()
+    );
+    dev.credentials = two.clone();
+    assert_library_mismatch(&mut dev, &server, cover, text).await;
+    dev.credentials = one.clone();
+    assert!(dev.sync(&server).await.unwrap().sent > 0);
+
+    // Older clients could bind a second library without moving the shared outbox.
+    sqlx::query("INSERT INTO fongo_client_state (library) VALUES (?)")
+        .bind(&two.library_id().0[..])
+        .execute(&mut dev.conn)
+        .await
+        .unwrap();
+    dev.run("UPDATE notes SET body = 'not sent'").await;
+    dev.replica.collect(&mut dev.conn).await.unwrap();
+    for credentials in [&two, &one] {
+        dev.credentials = credentials.clone();
+        assert_library_mismatch(&mut dev, &server, cover, text).await;
+    }
+    assert!(dev.move_to(two.clone()).await > 0);
+    assert_eq!(
+        dev.column("SELECT hex(library) FROM fongo_client_state")
+            .await,
+        [hex(&two.library_id().0).to_uppercase()]
+    );
+    assert!(dev.sync(&server).await.unwrap().sent > 0);
+    let joined = join_library(&server, &two.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut peer = Dev::new(joined).await;
+    peer.sync(&server).await.unwrap();
+    assert_eq!(peer.rows().await, dev.rows().await);
+    assert_eq!(peer.column("SELECT body FROM notes").await, ["not sent"]);
+}
+
 /// Pauses a sync between two of its steps once it has caught up, until told to go on.
 struct Park {
     armed: bool,
@@ -745,23 +897,44 @@ impl Apply for Park {
     }
 }
 
-/// A sync on one connection while the database moves on another writes nothing more: one of the
-/// old library appends nothing there, one of the new library appends nothing before the move's
-/// own record, and what either would have sent goes to the new library with the rest.
-async fn synced_while_moving(of_new: bool) {
+enum Movement {
+    Leave,
+    Return,
+    RepeatedReturn,
+}
+
+/// A sync parked across a move must not write after resuming, even if the database
+/// returns to the same library. The next sync sends all pending edits.
+async fn synced_while_moving(movement: Movement) {
     let dir = scratch("moved-meanwhile");
     let path = dir.join("x.db");
     let path = path.to_str().unwrap();
     let server = Server::new();
     let made = create_library(&server, now).await.unwrap();
+    let other = create_library(&server, now).await.unwrap();
     let mut x = Dev::at(path, made.clone()).await;
-    let mut y = Dev::at(path, made.clone()).await;
     x.book("Middlemarch", 1).await;
     x.sync(&server).await.unwrap();
+    let (new, away) = match movement {
+        Movement::Leave => (other, None),
+        Movement::Return => (made, Some(other)),
+        Movement::RepeatedReturn => {
+            // Start the parked sync after a real move into its library. A later
+            // round trip can recreate the same positive reset count.
+            assert!(x.move_to(other.clone()).await > 0);
+            x.sync(&server).await.unwrap();
+            (other, Some(made))
+        }
+    };
+    let mut y = Dev::at(path, x.credentials.clone()).await;
     x.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
-    let new = create_library(&server, now).await.unwrap();
-    if of_new {
-        x.credentials = new.clone();
+    let resets: i64 = sqlx::query_scalar("SELECT resets FROM fongo_client_state")
+        .fetch_one(&mut x.conn)
+        .await
+        .unwrap();
+    match movement {
+        Movement::RepeatedReturn => assert!(resets > 0),
+        Movement::Leave | Movement::Return => assert_eq!(resets, 0),
     }
     let synced = x.library();
     let logged = server.log(synced).len();
@@ -772,18 +945,29 @@ async fn synced_while_moving(of_new: bool) {
         parked: Some(parked_tx),
         go: Some(go_rx),
     };
-    let first = x.sync_with(&server, &mut park);
+    // Drop the sender if sync returns early, so the other connection cannot hang.
+    let first = async {
+        let result = x.sync_with(&server, &mut park).await;
+        drop(park);
+        result
+    };
     let second = async {
         parked.await.unwrap();
+        if let Some(other) = away {
+            assert!(y.move_to(other).await > 0);
+        }
         assert!(y.move_to(new.clone()).await > 0);
+        let tables = y.tables().await;
         go.send(()).unwrap();
+        tables
     };
-    let (first, ()) = tokio::join!(first, second);
-    if of_new {
+    let (first, tables) = tokio::join!(first, second);
+    if !matches!(movement, Movement::Leave) {
         assert!(matches!(first, Err(Error::ResolvedMeanwhile)), "{first:?}");
     } else {
         assert!(matches!(first, Err(Error::MovedMeanwhile)), "{first:?}");
     }
+    assert_eq!(y.tables().await, tables);
     assert_eq!(server.log(synced).len(), logged);
     let report = y.sync(&server).await.unwrap();
     assert!(report.sent > 0, "{report:?}");
@@ -793,6 +977,8 @@ async fn synced_while_moving(of_new: bool) {
     let mut b = Dev::new(joined).await;
     b.sync(&server).await.unwrap();
     assert_eq!(b.rows().await, y.rows().await);
+    assert_eq!(b.column("SELECT title FROM books").await, ["Middlemarch"]);
+    assert_eq!(b.column("SELECT body FROM notes").await, ["on Middlemarch"]);
     assert_eq!(
         b.column("SELECT key || value FROM settings").await,
         ["themedark"]
@@ -801,12 +987,17 @@ async fn synced_while_moving(of_new: bool) {
 
 #[tokio::test]
 async fn a_sync_of_the_old_library_while_the_database_moves_writes_nothing_more() {
-    synced_while_moving(false).await;
+    synced_while_moving(Movement::Leave).await;
 }
 
 #[tokio::test]
 async fn a_sync_of_the_new_library_while_the_database_moves_into_it_writes_nothing_more() {
-    synced_while_moving(true).await;
+    synced_while_moving(Movement::Return).await;
+}
+
+#[tokio::test]
+async fn repeated_return_to_the_destination_invalidates_a_parked_sync() {
+    synced_while_moving(Movement::RepeatedReturn).await;
 }
 
 /// Keeps the conflicts a sync finds, as `sync` does when told to.

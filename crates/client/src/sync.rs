@@ -409,11 +409,13 @@ pub struct SyncReport {
 /// appended; an append recorded by a build whose tables were of layout 1 carries no digest, so a
 /// copy such a build left in the log can still have a remote change between the copies reported
 /// once as a conflict with this device's edit. Changes are not re-sealed
-/// into a second, different envelope, with one exception: when the server refuses the recorded
-/// envelope itself, as too large or not one it accepts, the record is dropped and its changes,
+/// into a second, different envelope, with two exceptions. An envelope recorded under another
+/// device key, as in a restored database given new credentials, is dropped unless the pull found
+/// it in the log, and its changes are sealed under this device's key. And when the server refuses
+/// the recorded envelope itself, as too large or not one it accepts, the record is dropped and its changes,
 /// still in the outbox because they were never acknowledged, are sealed afresh under the server's
-/// current limits. Should the server in fact hold the earlier envelope, its changes then arrive
-/// twice, which every device applies idempotently; but this device knows only where the second
+/// current limits. Should the server in fact hold the earlier envelope in either case, its changes
+/// then arrive twice, which every device applies idempotently; but this device knows only where the second
 /// landed, so a remote change between the two that edits a field reporting conflicts is reported
 /// as a conflict with this device's edit, though it may have been made knowing it.
 ///
