@@ -30,8 +30,9 @@ cargo run --locked -p fongo-sync-app --example sightings
   seen. The library keeps a limited number per kind.
 - Without async code of your own, run each call through
   [`Blocking`](../crates/app/src/blocking.rs), which owns a runtime:
-  `blocking.run(library.sync_stored(..))`. Another thread can stop a call
-  with `Blocking::stop`. Inside an async runtime it refuses instead.
+  `blocking.run(library.sync_stored(..))`. `Blocking::stop` from another
+  thread stops every call running on it. Inside an async runtime it refuses
+  instead.
 
 ## Custom client
 

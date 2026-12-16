@@ -2,15 +2,19 @@
 //! application writes through a plain SQLite connection, as one using rusqlite would.
 
 use std::ffi::{CStr, CString};
+use std::fs::File;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use fongo_sync_app::{
-    Blocking, BlockingError, BoxError, Config, Hooks, Library, SyncError, Synced,
+    Blocking, BlockingError, BoxError, Config, Hooks, Library, Run, SCHEDULE_LOCK_FILE, Scheduler,
+    Status, SyncError, Synced,
 };
 use fongo_sync_client::Credentials;
 use fongo_sync_client::sqlite::{Collected, Collection, Registry, Replica};
@@ -531,7 +535,7 @@ fn open_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Close drops what the runtime spawned, among it a connection to the database, and waits for
-/// its blocking pool; then nothing holds the database, which can be removed and made anew.
+/// the work its blocking pool began; then nothing holds the database, which can be removed and made anew.
 #[test]
 fn close_ends_the_runtimes_work_and_lets_the_database_go() {
     let blocking = Blocking::new().unwrap();
@@ -546,10 +550,13 @@ fn close_ends_the_runtimes_work_and_lets_the_database_go() {
     blocking
         .run(async {
             let done = done.clone();
+            let (began, beginning) = tokio::sync::oneshot::channel();
             drop(tokio::task::spawn_blocking(move || {
+                began.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(300));
                 done.store(true, Ordering::SeqCst);
             }));
+            beginning.await.unwrap();
             let (connected, open) = tokio::sync::oneshot::channel();
             drop(tokio::spawn(async move {
                 let conn = options(&database).connect().await.unwrap();
@@ -588,5 +595,209 @@ fn close_ends_the_runtimes_work_and_lets_the_database_go() {
     assert_eq!(
         raw.exec("INSERT INTO books (title) VALUES ('Romola')"),
         ffi::SQLITE_OK
+    );
+}
+
+#[test]
+fn a_stop_made_while_the_future_is_polled_stops_it_before_it_is_polled_again() {
+    let blocking = Arc::new(Blocking::new().unwrap());
+    let polled = Arc::new(AtomicUsize::new(0));
+    let (stopper, count) = (blocking.clone(), polled.clone());
+    let answered = blocking.run(std::future::poll_fn(move |cx| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            stopper.stop();
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(())
+    }));
+    assert_eq!(answered, Err(BlockingError::Stopped));
+    assert_eq!(polled.load(Ordering::SeqCst), 1);
+}
+
+/// The future becomes ready and the call is stopped between two polls: it is not polled again.
+/// The stop comes from another thread a moment after the first poll, which a stop only checked
+/// after polling the future would miss unless that thread is held up as long.
+#[test]
+fn a_call_stopped_when_its_future_could_finish_is_stopped() {
+    let blocking = Arc::new(Blocking::new().unwrap());
+    let polled = Arc::new(AtomicUsize::new(0));
+    let ready = Arc::new(AtomicBool::new(false));
+    let (stopper, count, done) = (blocking.clone(), polled.clone(), ready.clone());
+    let answered = blocking.run(std::future::poll_fn(move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            let (stopper, done) = (stopper.clone(), done.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                done.store(true, Ordering::SeqCst);
+                stopper.stop();
+            });
+            return Poll::Pending;
+        }
+        if done.load(Ordering::SeqCst) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }));
+    assert_eq!(answered, Err(BlockingError::Stopped));
+    assert_eq!(polled.load(Ordering::SeqCst), 1);
+}
+
+/// Says, when dropped, whether a tokio runtime was current.
+struct DroppedInside(Arc<AtomicBool>);
+
+impl Drop for DroppedInside {
+    fn drop(&mut self) {
+        let inside = tokio::runtime::Handle::try_current().is_ok();
+        self.0.store(inside, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_stopped_future_is_dropped_inside_the_runtime() {
+    let blocking = Arc::new(Blocking::new().unwrap());
+    let inside = Arc::new(AtomicBool::new(false));
+    let (held, stopper) = (DroppedInside(inside.clone()), blocking.clone());
+    let answered = blocking.run(async move {
+        let _held = held;
+        stopper.stop();
+        std::future::pending::<()>().await;
+    });
+    assert_eq!(answered, Err(BlockingError::Stopped));
+    assert!(inside.load(Ordering::SeqCst));
+}
+
+#[test]
+fn timers_and_sockets_work_in_a_call() {
+    let blocking = Blocking::new().unwrap();
+    blocking
+        .run(async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            let (accepted, connected) =
+                tokio::join!(listener.accept(), tokio::net::TcpStream::connect(at));
+            accepted.unwrap();
+            connected.unwrap();
+        })
+        .unwrap();
+}
+
+/// A device's scheduler, in a directory of its own beside the database, which waits briefly for
+/// a lock another process holds.
+fn scheduler(device: &Device) -> Scheduler {
+    let dir = device.dir.join("schedule");
+    std::fs::create_dir_all(&dir).unwrap();
+    Scheduler::new(dir, device.credentials.library_id(), "1")
+        .with_lock_wait(Duration::from_millis(100))
+}
+
+/// The schedule's lock, held as by another process.
+fn hold_schedule_lock(device: &Device) -> File {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(device.dir.join("schedule").join(SCHEDULE_LOCK_FILE))
+        .unwrap();
+    file.lock().unwrap();
+    file
+}
+
+async fn begun(device: &Device, scheduler: &Scheduler) -> Run {
+    let mut conn = device.library.connect().await.unwrap();
+    let run = scheduler
+        .begin(&mut conn, device.library.replica())
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    run
+}
+
+/// Polls a run's end once, as a caller that then drops it does.
+fn end_once(run: Run) {
+    let result: Result<(), SyncError> = Ok(());
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut end = pin!(run.end(&result));
+        let _ = end.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    }));
+}
+
+/// Two runs begun on a runtime that then ended, one dropped and one ended where that runtime is
+/// still current, while another process holds their schedules' lock: the blocking pool takes no
+/// more work, as it drops work it has not begun when the runtime ends, and each end is still
+/// recorded, so neither scheduler goes on answering that a sync runs.
+fn ends_after_the_runtime(
+    handle: tokio::runtime::Handle,
+    ended: impl FnOnce(),
+    runs: [(Run, &Scheduler); 2],
+    devices: [&Device; 2],
+) {
+    let held = devices.map(hold_schedule_lock);
+    ended();
+    let [(dropped, first), (ending, second)] = runs;
+    {
+        let _context = handle.enter();
+        drop(dropped);
+        end_once(ending);
+    }
+    for (scheduler, run) in [(first, "dropped"), (second, "ended")] {
+        assert_ne!(
+            scheduler.health().borrow().status,
+            Status::Syncing,
+            "the end of the run {run} was lost"
+        );
+    }
+    drop(held);
+    let blocking = Blocking::new().unwrap();
+    for (device, scheduler) in devices.into_iter().zip([first, second]) {
+        let run = blocking.run(begun(device, scheduler)).unwrap();
+        blocking.run(run.end(&Ok::<(), SyncError>(()))).unwrap();
+    }
+}
+
+#[test]
+fn a_runs_end_left_to_a_closed_blocking_is_recorded() {
+    let blocking = Blocking::new().unwrap();
+    let server = TestServer::new();
+    let (first, second) = two(&blocking, &server);
+    let a = device(&blocking, first, ());
+    let b = device(&blocking, second, ());
+    let (sa, sb) = (scheduler(&a), scheduler(&b));
+    let ra = blocking.run(begun(&a, &sa)).unwrap();
+    let rb = blocking.run(begun(&b, &sb)).unwrap();
+    let handle = blocking
+        .run(async { tokio::runtime::Handle::current() })
+        .unwrap();
+    ends_after_the_runtime(
+        handle,
+        move || blocking.close().unwrap(),
+        [(ra, &sa), (rb, &sb)],
+        [&a, &b],
+    );
+}
+
+#[test]
+fn a_runs_end_left_to_an_ended_async_runtime_is_recorded() {
+    let setup = Blocking::new().unwrap();
+    let server = TestServer::new();
+    let (first, second) = two(&setup, &server);
+    let a = device(&setup, first, ());
+    let b = device(&setup, second, ());
+    let (sa, sb) = (scheduler(&a), scheduler(&b));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ra = runtime.block_on(begun(&a, &sa));
+    let rb = runtime.block_on(begun(&b, &sb));
+    let handle = runtime.handle().clone();
+    ends_after_the_runtime(
+        handle,
+        move || drop(runtime),
+        [(ra, &sa), (rb, &sb)],
+        [&a, &b],
     );
 }

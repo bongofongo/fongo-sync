@@ -49,9 +49,10 @@ pub enum BlockingError {
     /// [`Blocking::stop`] was called while the call ran; its future was dropped.
     #[error("the call was stopped")]
     Stopped,
-    /// The call was made on a thread inside a tokio runtime, as in a task or in one of the
-    /// library's hooks, where waiting would block the runtime: nothing was run. From
-    /// [`Blocking::close`], it could not wait; see there.
+    /// The call was made on a thread where a tokio runtime is current: nothing was run. There
+    /// waiting would block the runtime, as in a task or in one of the library's hooks; or would
+    /// not, as in `spawn_blocking` or after `Handle::enter`, which cannot be told apart from the
+    /// first and are refused too. From [`Blocking::close`], it did not wait; see there.
     #[error("a blocking call was made inside an async runtime")]
     InsideRuntime,
 }
@@ -83,8 +84,11 @@ impl Blocking {
         })
     }
 
-    /// Runs `future` to completion on this thread, or until [`Blocking::stop`]. Inside a tokio
-    /// runtime it runs nothing and fails with [`BlockingError::InsideRuntime`].
+    /// Runs `future` to completion on this thread, or until [`Blocking::stop`]. Where a tokio
+    /// runtime is current it runs nothing and fails with [`BlockingError::InsideRuntime`].
+    ///
+    /// The future is dropped inside this runtime however the call ends, so that what it drops
+    /// can still hand work to the runtime, as a [`Run`](crate::Run) dropped without its end does.
     pub fn run<F: Future>(&self, future: F) -> Result<F::Output, BlockingError> {
         if Handle::try_current().is_ok() {
             return Err(BlockingError::InsideRuntime);
@@ -106,17 +110,21 @@ impl Blocking {
         }))
     }
 
-    /// Stops every call running now, on any thread: each drops its future and returns
-    /// [`BlockingError::Stopped`]. A call that begins after it runs as usual.
+    /// Stops every call of this [`Blocking`] running now, on any thread, not one: each polls its
+    /// future no more, even where it would finish, drops it and returns
+    /// [`BlockingError::Stopped`]. A stop made while a call polls its future stops that call too.
+    /// A call that begins after it runs as usual.
     pub fn stop(&self) {
         self.stops
             .send_modify(|stops| *stops = stops.wrapping_add(1));
     }
 
-    /// Ends the runtime: tasks it spawned are dropped, and it waits for work handed to its
-    /// blocking pool, as a [`Scheduler`](crate::Scheduler) change waiting for another process's
-    /// lock, to end. Dropping does the same. Inside a tokio runtime, where it may not wait, it
-    /// drops the tasks, leaves that work to end on its own and fails with
+    /// Ends the runtime: tasks it spawned are dropped, and it waits for the threads of its
+    /// blocking pool to end. Work they have begun is finished; work handed to the pool and not
+    /// begun may be dropped unrun, as tokio drops it, but a [`Scheduler`](crate::Scheduler)'s
+    /// change, such as a run's end waiting for another process's lock, is then made by the
+    /// thread that drops it. Dropping does the same. Where a tokio runtime is current, it drops
+    /// the tasks, leaves the pool to end on its own and fails with
     /// [`BlockingError::InsideRuntime`].
     pub fn close(mut self) -> Result<(), BlockingError> {
         self.shut_down()
@@ -127,7 +135,7 @@ impl Blocking {
             return Ok(());
         };
         if Handle::try_current().is_ok() {
-            // Dropping a runtime here would panic: it waits, and a runtime's thread may not.
+            // Dropping a runtime here would panic where waiting is not allowed.
             runtime.shutdown_background();
             return Err(BlockingError::InsideRuntime);
         }

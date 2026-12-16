@@ -22,11 +22,14 @@
 //! Every call that changes the schedule is async. Where another process holds the lock, the wait
 //! for it, and the change, are made in a blocking task of the runtime, which keeps the lock no
 //! longer than the change however the caller's future goes: dropped or left unpolled, the change
-//! is made all the same, unless the process ends first, as on `std::process::exit`, which waits
-//! for no blocking task. Without a runtime the calling thread waits.
+//! is made all the same. A runtime that ends meanwhile may drop the task unstarted; the change is
+//! then made by the thread that drops it, which a runtime ending waits for unless it ends in the
+//! background. It is lost only where the process ends first, as on `std::process::exit`, which
+//! waits for no blocking task. Without a runtime the calling thread waits.
 
 use std::fs::TryLockError;
 use std::io::Write;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -733,8 +736,9 @@ impl Scheduler {
     /// Makes `change` under the lock beside [`SCHEDULE_FILE`], taken first: at once where the lock
     /// is free; where another process holds it, in a blocking task that waits for it and holds it
     /// until the change is made, so that the runtime's threads never wait for another process,
-    /// and a caller that drops the future or stops polling it keeps the lock no longer. Without a
-    /// runtime the calling thread waits.
+    /// and a caller that drops the future or stops polling it keeps the lock no longer. A task the
+    /// runtime drops unstarted makes the change as it is dropped. Without a runtime the calling
+    /// thread waits.
     async fn locked<R: Send + 'static>(
         &self,
         change: impl FnOnce(&Scheduler, &Lock) -> R + Send + 'static,
@@ -747,10 +751,21 @@ impl Scheduler {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 let scheduler = self.handle();
-                runtime
-                    .spawn_blocking(move || change(&scheduler, &Lock::wait(file, wait)))
-                    .await
-                    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+                let made = Arc::new(Mutex::new(None));
+                let work = Once(Some({
+                    let made = made.clone();
+                    move || {
+                        let changed = change(&scheduler, &Lock::wait(file, wait));
+                        *made.lock().unwrap_or_else(PoisonError::into_inner) = Some(changed);
+                    }
+                }));
+                if let Err(error) = runtime.spawn_blocking(move || work.call()).await
+                    && error.is_panic()
+                {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+                let made = made.lock().unwrap_or_else(PoisonError::into_inner).take();
+                made.unwrap_or_else(|| panic!("a change of the schedule panicked"))
             }
             Err(_) => change(self, &Lock::wait(file, wait)),
         }
@@ -1211,13 +1226,11 @@ impl Run {
     ) -> impl Future<Output = ()> + Send + use<T, E> {
         let ended = ended(result);
         async move {
-            let scheduler = self.scheduler.handle();
+            let mut run = self;
+            run.ended = true;
+            let scheduler = run.scheduler.handle();
             scheduler
-                .locked(move |_, lock| {
-                    let mut run = self;
-                    run.ended = true;
-                    run.record(ended, lock);
-                })
+                .locked(move |_, lock| run.record(ended, lock))
                 .await;
         }
     }
@@ -1262,7 +1275,8 @@ impl Run {
 }
 
 /// A run dropped without its end: where the lock is busy and a runtime is there, it is recorded
-/// in a blocking task, and the run counts as running until then.
+/// in a blocking task, or by the thread that drops that task unstarted, and the run counts as
+/// running until then.
 impl Drop for Run {
     fn drop(&mut self) {
         if self.ended {
@@ -1290,9 +1304,35 @@ impl Drop for Run {
                     stops: self.stops,
                     notices: self.notices,
                 };
-                drop(runtime.spawn_blocking(move || run.record(ended, &Lock::wait(file, wait))));
+                let work = Once(Some(move || run.record(ended, &Lock::wait(file, wait))));
+                // A pool that cannot make a thread panics, dropping the work, which is then done
+                // here.
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    drop(runtime.spawn_blocking(move || work.call()));
+                }));
             }
             Err(_) => self.record(ended, &Lock::wait(file, wait)),
+        }
+    }
+}
+
+/// Work done exactly once: when called, or else when dropped, as a runtime that ends drops a
+/// blocking task it has not started; then on the dropping thread.
+struct Once<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Once<F> {
+    fn call(mut self) {
+        if let Some(work) = self.0.take() {
+            work();
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for Once<F> {
+    fn drop(&mut self) {
+        if let Some(work) = self.0.take() {
+            // A panic out of a drop, as during another panic's unwinding, would end the process.
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(work));
         }
     }
 }
