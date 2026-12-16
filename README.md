@@ -23,13 +23,12 @@ Choose where to start.
 | `fongo-sync-http` | `HttpTransport`, the client's transport over HTTP (reqwest and rustls) for an application without an HTTP client of its own: only a server's root, `https://` but on this computer or a private network, no redirects or retries, every answer bounded, and nothing of a request's target, headers or body in an error or a log line. |
 | `fongo-sync-testkit` | for an application's tests: a server in memory that follows the protocol and can be told to fail as a real one does, served directly as a transport or on a loopback port; several replicas of the application's own schema synced through it, with a check that they converge; and seeded schedules of writes, syncs, delivery faults and devices going away mid-sync, played against those replicas or the application's own, with a check that they settle. |
 
-The SQLite adapter and crates that depend on it require Rust 1.94 and sqlx 0.9.1 or later
-in the 0.9 series. Applications sharing a connection must use the same sqlx version. The
-workspace accepts `libsqlite3-sys` 0.39.1 up to, not including, 0.41.0 (the range sqlx-sqlite 0.9.1
-allows, from the first release that bundles SQLite 3.54.1), so the adapter uses the same SQLite
-handle as sqlx. Only one crate may link `sqlite3`, so an application that also uses rusqlite needs
-one whose `libsqlite3-sys` requirement falls in that range: rusqlite 0.42 and 0.43 (0.40.x) do;
-0.41 (0.39) does; 0.44 (0.41) does not. Check other SQLite bindings when upgrading. The core and protocol do not depend on sqlx.
+The SQLite adapter and crates that depend on it require Rust 1.94 and sqlx 0.9.1 or later in the 0.9
+series. Applications sharing a connection must use the same sqlx version. A build links one
+`libsqlite3-sys`, and the adapter accepts 0.39.1 up to, not including, 0.41.0: 0.39.1 and 0.40.0
+bundle the same SQLite, 3.54.1, and sqlx-sqlite 0.9.1 accepts nothing later. An application that
+also uses rusqlite, on connections of its own to the same file, needs a version within that range:
+0.41 to 0.43, not 0.44. The core and protocol do not depend on sqlx.
 
 An application declares its synced tables in a `Registry`, calls `Replica::install` when it opens
 its database, `Replica::collect` to turn local writes into changes, and `Replica::apply` to merge
