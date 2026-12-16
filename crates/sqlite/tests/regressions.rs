@@ -4055,3 +4055,62 @@ async fn rows_naming_themselves_arrive_however_delivered() {
         );
     }
 }
+
+/// A row that names another of its table is moved to name a new row before the row it named is
+/// removed, and a replica takes the move and the removal without the new row. A nullable
+/// reference shows NULL meanwhile, so the removal goes at once. One that cannot be NULL leaves
+/// the moved row held still naming the removed row, which stays until the new row arrives: a row
+/// naming itself is the only one of its table that lets its removal go ahead.
+#[tokio::test]
+async fn a_row_moved_to_name_a_row_not_yet_arrived_keeps_the_row_it_named_if_it_must() {
+    let rows = "SELECT v || ' ' || coalesce((SELECT p.v FROM t AS p WHERE p.id = t.r), '-')
+                  FROM t ORDER BY 1";
+    for (reference, itself) in [
+        ("r INTEGER REFERENCES t(id) ON DELETE SET NULL", false),
+        ("r INTEGER REFERENCES t(id) ON DELETE SET NULL", true),
+        (
+            "r INTEGER NOT NULL REFERENCES t(id) ON DELETE CASCADE",
+            true,
+        ),
+        (
+            "r INTEGER NOT NULL REFERENCES t(id) ON DELETE RESTRICT",
+            true,
+        ),
+        ("r INTEGER NOT NULL REFERENCES t(id)", true),
+    ] {
+        let (schema, registry) = self_referring(reference, false);
+        let schema: Vec<&str> = schema.iter().map(String::as_str).collect();
+        let mut peers = make(3, &schema, || registry.clone()).await;
+        let mut hub = Vec::new();
+        let own = if itself { "1" } else { "NULL" };
+        peers[0]
+            .run(&format!(
+                "INSERT INTO t (id, v, r) VALUES (1, 'm', {own}), (2, 'x', 1)"
+            ))
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[0]
+            .run("INSERT INTO t (id, v, r) VALUES (3, 'n', 3)")
+            .await;
+        peers[0].run("UPDATE t SET r = 3 WHERE v = 'x'").await;
+        peers[0].run("DELETE FROM t WHERE v = 'm'").await;
+        let made = peers[0].push(&mut hub).await;
+        let n = peers[0].gid("t", 3).await;
+        let without_n: Vec<Change> = made.iter().filter(|c| c.gid != n).cloned().collect();
+        let applied = peers[1].apply(&without_n).await;
+        let (waiting, held) = if reference.contains("NOT NULL") {
+            (vec!["m m", "x m"], 2)
+        } else {
+            (vec!["x -"], 0)
+        };
+        assert_eq!(peers[1].lines(rows).await, waiting, "{reference}");
+        assert_eq!(applied.held.len(), held, "{reference}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            ["n n", "x n"],
+            "{reference}, itself {itself}"
+        );
+    }
+}
