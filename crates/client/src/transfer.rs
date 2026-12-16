@@ -322,6 +322,12 @@ pub async fn next_download_at(
     read
 }
 
+async fn data_version(conn: &mut SqliteConnection) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar("PRAGMA main.data_version")
+        .fetch_one(conn)
+        .await?)
+}
+
 /// Walks the state's references into the contents the state refers to and the download queue
 /// while the tables say to: after an upgrade from a layout that kept no queues, and whenever the
 /// registry's fetch modes differ from those of the last walk. A file fetched automatically that
@@ -360,11 +366,9 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             return Ok(None);
         }
         // Modes can change away and back, restarting a walk with the same digest and
-        // kind. Compare data_version on this connection inside both write transactions.
+        // kind. Compare data_version on this connection inside each write transaction.
         // Our own page commits leave it unchanged, and store I/O needs no database lock.
-        let version: i64 = sqlx::query_scalar("PRAGMA main.data_version")
-            .fetch_one(&mut *tx)
-            .await?;
+        let version = data_version(tx).await?;
         Ok(Some((rescan, version, modes_changed)))
     })
     .await?;
@@ -396,7 +400,10 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         let now = run.now();
         write(conn, async |tx: &mut SqliteConnection| {
             files::add_named(tx, library, &files, false, now).await?;
-            if modes_changed {
+            // Another connection may have recorded a fresh refusal since the mode change.
+            // Even an unrelated commit makes us preserve an old backoff on this and later
+            // pages, so a newly automatic file may have to wait until its retry deadline.
+            if modes_changed && !down.is_empty() && data_version(tx).await? == version {
                 queue::add(tx, Queue::Downloads, library, &down, now, false).await
             } else {
                 queue::rediscover_downloads(tx, library, &down, now).await
@@ -411,10 +418,7 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     write(conn, async |tx: &mut SqliteConnection| {
         // Even an unrelated commit from another connection can force a full retry
         // next run. Continuous writes can keep the walk pending indefinitely.
-        let current: i64 = sqlx::query_scalar("PRAGMA main.data_version")
-            .fetch_one(&mut *tx)
-            .await?;
-        if current != version {
+        if data_version(tx).await? != version {
             return Ok(());
         }
         sqlx::query(

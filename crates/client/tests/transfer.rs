@@ -1563,6 +1563,81 @@ async fn another_reader(path: &std::path::Path, old: &Dev, replica: Replica) -> 
 }
 
 #[tokio::test]
+async fn overlapping_first_walks_keep_a_new_refusal() {
+    let (server, [mut sender, joined]) = blob_server().await;
+    let path = support::scratch("overlapping-first-walks").join("receiver.db");
+    let mut old = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+    let cover = sender.write("Middlemarch", "cover", b"cover").await;
+    sender.sync(&server).await.unwrap();
+    old.sync(&server).await.unwrap();
+    let mut new = another_reader(&path, &old, Replica::new(registry(Fetch::Automatic))).await;
+
+    let store = old.store.clone();
+    store.with(|s| {
+        s.opened.clear();
+        s.stop_at_open = Some(1);
+    });
+    let gate = store.gate(Step::Open);
+    let mut run = std::pin::pin!(old.download(&server));
+    tokio::select! {
+        () = gate.reached() => {}
+        result = &mut run => panic!("old walk ended before opening cover: {result:?}"),
+    }
+    assert_eq!(new.download(&server).await.unwrap().parked, 1);
+    let deadline = server.time() + 3_600;
+    assert_eq!(new.next_download().await, Some(deadline));
+    let before = server.with(|s| s.requests.len());
+
+    gate.release();
+    let report = run.await.unwrap();
+    assert_eq!((report.done, report.parked), (0, 0));
+    server.with(|s| {
+        assert!(
+            s.requests[before..]
+                .iter()
+                .all(|(_, path)| !path.contains("/blobs/"))
+        );
+    });
+    assert_eq!(new.next_download().await, Some(deadline));
+    assert_eq!(
+        new.status(&[cover]).await,
+        [to_download(false, Some(FileRefusal::NotOnServer))]
+    );
+
+    sender.upload(&server).await.unwrap();
+    server.advance(3_599);
+    assert_eq!(new.download(&server).await.unwrap().done, 0);
+    server.advance(1);
+    assert_eq!(server.time(), deadline);
+    assert_eq!(new.download(&server).await.unwrap().done, 1);
+    assert_eq!(store.get(&cover), Some(b"cover".to_vec()));
+    assert_eq!(new.next_download().await, None);
+}
+
+#[tokio::test]
+async fn turning_an_on_demand_field_automatic_clears_its_backoff() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let text = a.write("Middlemarch", "text", b"text").await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.download(&server).await.unwrap();
+    assert_eq!(
+        b.fetch(&server, text).await.unwrap(),
+        to_download(true, Some(FileRefusal::NotOnServer))
+    );
+    let deadline = server.time() + 3_600;
+    assert_eq!(b.next_download().await, Some(deadline));
+    a.upload(&server).await.unwrap();
+
+    b.replica = automatic_books();
+    b.replica.install(&mut b.conn).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(server.time() < deadline);
+    assert_eq!(b.store.get(&text), Some(b"text".to_vec()));
+    assert_eq!(b.next_download().await, None);
+}
+
+#[tokio::test]
 async fn stale_walk_cannot_finish_a_cancelled_walk_under_new_fetch_modes() {
     overlapping_walks(true).await;
 }
