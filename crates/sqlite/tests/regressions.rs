@@ -3913,3 +3913,145 @@ async fn two_identity_keys_match_the_values_the_group_still_shows() {
         }
     }
 }
+
+/// A table referring to its own rows, as a tree whose root names itself does, with an identity
+/// and rows of another table owned by its rows: the reference as each declaration takes it, and
+/// merged by clock or by greatest value.
+fn self_referring(reference: &str, greatest: bool) -> (Vec<String>, Registry) {
+    let schema = vec![
+        format!("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER UNIQUE, v TEXT, {reference})"),
+        "CREATE TABLE d (
+            id INTEGER PRIMARY KEY,
+            t_id INTEGER NOT NULL REFERENCES t(id) ON DELETE CASCADE,
+            body TEXT)"
+            .into(),
+    ];
+    let mut t = Collection::minted("t", "t", "id")
+        .field("n")
+        .field("v")
+        .reference("r", "t")
+        .identity(&["n"]);
+    if greatest {
+        let r = t.fields.iter_mut().find(|f| f.name == "r").unwrap();
+        r.strategy = fongo_sync_sqlite::core::Strategy::Max;
+    }
+    let d = Collection::minted("d", "d", "id")
+        .owner("t_id", "t")
+        .field("body");
+    (schema, Registry::new(vec![t, d]).unwrap())
+}
+
+/// Rows naming themselves arrive on every replica, with the rows that refer to them, however
+/// their changes are delivered: reordered, one at a time, twice, collected in steps, at local
+/// ids that differ between replicas. So does a reference that comes to name its own group by an
+/// identity merge, an update that makes a row name itself, and the removal of such rows.
+#[tokio::test]
+async fn rows_naming_themselves_arrive_however_delivered() {
+    let rows = "SELECT 't ' || v || ' under ' || coalesce((SELECT p.v FROM t AS p WHERE p.id = t.r), '-')
+                  FROM t
+                UNION ALL SELECT 'd ' || body || ' on ' || (SELECT v FROM t WHERE t.id = d.t_id) FROM d
+                ORDER BY 1";
+    for (reference, greatest) in [
+        ("r INTEGER REFERENCES t(id) ON DELETE SET NULL", false),
+        (
+            "r INTEGER REFERENCES t(id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED",
+            false,
+        ),
+        ("r INTEGER NOT NULL REFERENCES t(id)", false),
+        ("r INTEGER REFERENCES t(id) ON DELETE SET NULL", true),
+    ] {
+        let (schema, registry) = self_referring(reference, greatest);
+        let schema: Vec<&str> = schema.iter().map(String::as_str).collect();
+        let mut peers = make(3, &schema, || registry.clone()).await;
+        let mut hub = Vec::new();
+
+        // The third replica's own row takes the ids the first gives its rows.
+        peers[2]
+            .run("INSERT INTO t (id, v, r) VALUES (1, 'other', 1)")
+            .await;
+        peers[2].push(&mut hub).await;
+        later();
+        peers[0]
+            .run(
+                "INSERT INTO t (id, n, v, r) VALUES (1, 1, 'root', 1), (2, NULL, 'mid', 1),
+                                                    (3, NULL, 'leaf', 2)",
+            )
+            .await;
+        peers[0]
+            .run("INSERT INTO d (t_id, body) VALUES (1, 'on root'), (3, 'on leaf')")
+            .await;
+        let made = peers[0].push_in_steps(&mut hub, 1).await;
+        let all: Vec<Change> = hub.iter().rev().cloned().collect();
+        peers[1].apply(&all).await;
+        for c in made.iter().rev() {
+            peers[2].apply(std::slice::from_ref(c)).await;
+        }
+        peers[2].apply(&made).await;
+        peers[1].cursor = hub.len();
+        peers[2].cursor = hub.len();
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            [
+                "d on leaf on leaf",
+                "d on root on root",
+                "t leaf under mid",
+                "t mid under root",
+                "t other under other",
+                "t root under root",
+            ],
+            "{reference}"
+        );
+
+        // A row comes to share its identity with a row naming it: the group names itself.
+        later();
+        peers[1]
+            .run("INSERT INTO t (id, v, r) VALUES (50, 'x', 50)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[2]
+            .run("INSERT INTO t (n, v, r) SELECT 3, 'y', id FROM t WHERE v = 'x'")
+            .await;
+        let named = peers[2].push(&mut hub).await;
+        later();
+        peers[1].run("UPDATE t SET n = 3 WHERE v = 'x'").await;
+        let joined = peers[1].push(&mut hub).await;
+        peers[0].apply(&joined).await;
+        peers[0].apply(&named).await;
+        peers[0].cursor = hub.len();
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(
+                &mut peers,
+                "SELECT 'merged ' || count(*) FROM t WHERE n = 3 AND r = id"
+            )
+            .await,
+            ["merged 1"],
+            "{reference}"
+        );
+
+        // A row made to name itself, then removed with the merged row.
+        later();
+        peers[0].run("UPDATE t SET r = id WHERE v = 'leaf'").await;
+        peers[1]
+            .run("INSERT INTO d (t_id, body) SELECT id, 'too' FROM t WHERE v = 'leaf'")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        same_everywhere(&mut peers, rows).await;
+        later();
+        peers[2].run("DELETE FROM t WHERE v = 'leaf'").await;
+        peers[1].run("DELETE FROM t WHERE n = 3").await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            [
+                "d on root on root",
+                "t mid under root",
+                "t other under other",
+                "t root under root",
+            ],
+            "{reference}"
+        );
+    }
+}

@@ -49,7 +49,10 @@ use support::Counted;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
-    "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE authors (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        mentor_id INTEGER REFERENCES authors(id) ON DELETE SET NULL)",
     "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
     "CREATE TABLE books (
         id INTEGER PRIMARY KEY,
@@ -69,7 +72,9 @@ const NOT_NULL: &[(&str, &str)] = &[("books", "shelf_id"), ("tags", "book_id"), 
 /// In name order, the order the sim mints gids in within one collect.
 fn registry() -> Registry {
     Registry::new(vec![
-        Collection::minted("authors", "authors", "id").field("name"),
+        Collection::minted("authors", "authors", "id")
+            .field("name")
+            .reference("mentor_id", "authors"),
         Collection::minted("books", "books", "id")
             .owner("shelf_id", "shelves")
             .field("title")

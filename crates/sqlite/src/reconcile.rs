@@ -495,9 +495,16 @@ impl Replica {
     }
 
     /// A planned row's values as the table takes them: each reference as the local id of the
-    /// row it names. `None` if one names a row that is not there, or is a NaN, which SQLite
-    /// would store as NULL.
-    fn to_local(&self, cx: &mut Ctx, rows: &Rows, idx: usize, row: &Row) -> Option<Row> {
+    /// row it names, except one to row `own`, which is left as it is. `None` if one names a row
+    /// that is not there, or is a NaN, which SQLite would store as NULL.
+    fn to_local(
+        &self,
+        cx: &mut Ctx,
+        rows: &Rows,
+        idx: usize,
+        row: &Row,
+        own: Option<usize>,
+    ) -> Option<Row> {
         let c = self.collection(idx);
         let mut out = row.clone();
         for (f, value) in row {
@@ -505,7 +512,11 @@ impl Replica {
                 return None;
             }
             if let (Some(_), Value::Ref(g)) = (self.target_of(c, f), value) {
-                let s = &rows.slots[slot_of(*g)?];
+                let at = slot_of(*g)?;
+                if Some(at) == own {
+                    continue;
+                }
+                let s = &rows.slots[at];
                 let key = s.key.as_ref()?;
                 let local = local_of(key)?;
                 // A later mark may give this id to another entity. Watch the reference
@@ -616,7 +627,9 @@ impl Replica {
         let db = cx.db;
         let idx = rows.slots[i].idx;
         let c = self.collection(idx);
-        let Some(values) = self.to_local(cx, rows, idx, row) else {
+        // A reference to the row itself takes the id chosen below.
+        let own = matches!(c.key, Key::Minted { .. }).then_some(i);
+        let Some(mut values) = self.to_local(cx, rows, idx, row, own) else {
             return Ok(false);
         };
         let mut names = Vec::new();
@@ -644,6 +657,11 @@ impl Replica {
                 let Some(local) = self.free_id(db, &mut cx.sequence, c, column)? else {
                     return Ok(false);
                 };
+                for v in values.values_mut() {
+                    if matches!(v, Value::Ref(g) if slot_of(*g) == Some(i)) {
+                        *v = Value::Int(local);
+                    }
+                }
                 names.push(quoted(column));
                 marks.push(format!("?{}", params.len() + 1));
                 params.push(Value::Int(local));
@@ -722,7 +740,7 @@ impl Replica {
         let idx = rows.slots[i].idx;
         let c = self.collection(idx);
         let (Some(values), Some(key)) = (
-            self.to_local(cx, rows, idx, fields),
+            self.to_local(cx, rows, idx, fields, None),
             rows.slots[i].key.clone(),
         ) else {
             return Ok(false);
@@ -866,7 +884,8 @@ impl Replica {
         // remove or change, behind the kernel, a row whose own write was refused.
         if let (Some(local), Key::Minted { .. }) = (local_of(&key), &c.key) {
             for (referrer, field) in self.referring(idx) {
-                if !tables::rows_naming(db, self.collection(referrer), &field, local)?.is_empty() {
+                let naming = tables::rows_naming(db, self.collection(referrer), &field, local)?;
+                if naming.iter().any(|k| referrer != idx || *k != key) {
                     return Ok(false);
                 }
             }

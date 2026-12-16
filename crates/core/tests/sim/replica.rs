@@ -190,6 +190,7 @@ impl<'s> Replica<'s> {
             match row.get(&f) {
                 None | Some(Value::Null) => {}
                 Some(Value::Int(k)) if self.tables[&t].contains_key(k) => {}
+                Some(Value::Int(k)) if t == collection && *k == key => {}
                 Some(_) => return false,
             }
         }
@@ -219,9 +220,10 @@ impl<'s> Replica<'s> {
         self.schema.collections.iter().any(|c| {
             self.refs(&c.name).iter().any(|(f, t, _)| {
                 t == collection
-                    && self.tables[&c.name]
-                        .values()
-                        .any(|r| r.get(f).is_some_and(|v| same(v, &Value::Int(key))))
+                    && self.tables[&c.name].iter().any(|(k, r)| {
+                        (c.name != collection || *k != key)
+                            && r.get(f).is_some_and(|v| same(v, &Value::Int(key)))
+                    })
             })
         })
     }

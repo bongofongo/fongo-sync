@@ -794,10 +794,9 @@ async fn a_row_replace_makes_at_its_own_key_with_recursive_triggers_is_an_edit()
 }
 
 /// Found by `two_replicas_on_clocks_of_their_own_match_the_model` at the default seed: a row
-/// whose reference names the row itself. The replica that takes it holds it back for good, and
-/// with it every row that refers to it, while the model shows both.
+/// whose reference names the row itself. The replica that takes it inserts it naming the id it
+/// gives the row; it once held the row back for good, and with it every row that refers to it.
 #[tokio::test]
-#[ignore = "known fault: a row whose reference names itself never arrives on another replica"]
 async fn a_row_referring_to_itself_arrives_on_another_replica() {
     let schema =
         ["CREATE TABLE t (id INTEGER PRIMARY KEY, r INTEGER REFERENCES t(id) ON DELETE SET NULL)"];
@@ -812,7 +811,8 @@ async fn a_row_referring_to_itself_arrives_on_another_replica() {
     peers[0].run("UPDATE t SET r = 1 WHERE id = 1").await;
     let mut hub = Vec::new();
     support::peer::settle(&mut peers, &mut hub).await;
-    support::peer::same_everywhere(&mut peers, "SELECT id = r FROM t").await;
+    let rows = support::peer::same_everywhere(&mut peers, "SELECT 'r ' || (id = r) FROM t").await;
+    assert_eq!(rows, ["r 1"]);
 }
 
 /// Found by `one_replica_over_drawn_schemas_matches_the_model` at `GEN_SEED=424242`,
@@ -854,9 +854,8 @@ async fn a_natural_row_moved_into_a_key_another_left_is_made_again() {
 /// Found by `two_replicas_on_clocks_of_their_own_match_the_model` at `GEN_SEED=424242`,
 /// `GEN_CASES=2000`: a row refers to another, and the two are found to be one entity by their
 /// identity, so the reference comes to name its own group. As with a row naming itself, the
-/// replica that takes it holds it back for good.
+/// replica that takes it once held it back for good.
 #[tokio::test]
-#[ignore = "known fault: a reference that comes to name its own group by an identity merge never arrives on another replica"]
 async fn a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_replica() {
     let schema = [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, r INTEGER REFERENCES t(id) ON DELETE SET NULL)",
@@ -876,7 +875,8 @@ async fn a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_re
         .await;
     let mut hub = Vec::new();
     support::peer::settle(&mut peers, &mut hub).await;
-    support::peer::same_everywhere(&mut peers, "SELECT count(*) FROM t").await;
+    let rows = support::peer::same_everywhere(&mut peers, "SELECT 'r ' || (id = r) FROM t").await;
+    assert_eq!(rows, ["r 1"]);
 }
 
 fn with_greatest_value_reference(table: &str, target: &str) -> fongo_sync_sqlite::Collection {

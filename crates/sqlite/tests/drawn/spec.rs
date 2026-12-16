@@ -63,11 +63,6 @@ pub const NEGATIVE_IDENTITY_VALUES: bool = false;
 /// collection that has both an identity no index enforces and a set written together.
 pub const UNINDEXED_IDENTITY_WITH_SETS: bool = false;
 
-/// A row whose reference names its own group, as one does once an identity merges it with the
-/// row it refers to, never arrives on another replica: a collection that refers to itself has no
-/// identity (`a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_replica`).
-pub const SELF_REFERENCES_WITH_IDENTITIES: bool = false;
-
 /// A limit of the harness, not of the kernel. `support::writes::Writes` takes a reference to a
 /// row remade at its id as naming only the
 /// entities earlier rows at that id held, so when a collect merges the remade row away by an
@@ -949,13 +944,6 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
                     f.not_null = false;
                 }
             }
-        }
-        let refers_to_itself = c
-            .fields
-            .iter()
-            .any(|f| f.reference.is_some_and(|(t, _)| t == i));
-        if refers_to_itself && !SELF_REFERENCES_WITH_IDENTITIES {
-            c.identities.clear();
         }
     }
     if !UNINDEXED_IDENTITY_ON_REFERENCED && !spec.focused {

@@ -32,6 +32,8 @@
 //! - Remove the row of an entity whose target is not shown; it cannot be edited until the
 //!   entity is shown again.
 //! - Alias the groups [`clashes`] reports before writing rows.
+//! - Write a reference an insert makes to the row it inserts as that row's own key: [`order`]
+//!   treats a row naming itself as a database does, which checks the row once it is written.
 //! - Write in the order [`order`] gives, with [`Columns`] from its table definitions. Hold the
 //!   rows [`Plan::stuck`] names (they get no step) and every entity whose write the database
 //!   refuses, under the gid the row stands for; leave row and image as they were, and retry them

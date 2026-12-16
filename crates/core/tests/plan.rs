@@ -1666,6 +1666,51 @@ fn a_row_that_could_not_be_parked_is_tried_again_once_what_it_waited_on_is_parke
     assert_eq!(parked_rows(&plan), vec![gid(1), gid(4), gid(2)]);
 }
 
+/// A row naming itself waits on nothing, as a database checks a reference once the row is
+/// written: inserted, made to name itself, or deleted, it takes one step, parked never, even
+/// where the reference refuses NULL. Rows that name it wait for its insert alone.
+#[test]
+fn a_row_naming_itself_is_written_in_one_step() {
+    let (schema, columns) = linked();
+    let planned = [
+        inserted(3, &[("x", 1)]),
+        inserted(1, &[("x", 1), ("y", 1)]),
+        inserted(2, &[("x", 1), ("z", 2)]),
+    ];
+    let plan = order(&schema, &columns, &planned);
+    assert!(plan.stuck.is_empty(), "{plan:#?}");
+    let order_of: Vec<Gid> = plan.steps.iter().map(|s| s.gid).collect();
+    assert_eq!(order_of, vec![gid(1), gid(2), gid(3)]);
+    assert!(parked_rows(&plan).is_empty(), "{plan:#?}");
+    for (n, action) in [
+        (1, plan.steps[0].action.clone()),
+        (2, plan.steps[1].action.clone()),
+    ] {
+        assert_eq!(action, planned[n].action, "{plan:#?}");
+    }
+
+    let named = row(&[("x", Value::Ref(gid(1))), ("y", Value::Ref(gid(1)))]);
+    let planned = [
+        update(
+            "a",
+            2,
+            row(&[("x", Value::Ref(gid(1)))]),
+            row(&[("x", Value::Ref(gid(2)))]),
+        ),
+        Planned {
+            collection: "a".into(),
+            gid: gid(1),
+            image: Some(named),
+            action: RowAction::Delete,
+        },
+    ];
+    let plan = order(&schema, &columns, &planned);
+    assert!(plan.stuck.is_empty(), "{plan:#?}");
+    assert!(parked_rows(&plan).is_empty(), "{plan:#?}");
+    let order_of: Vec<Gid> = plan.steps.iter().map(|s| s.gid).collect();
+    assert_eq!(order_of, vec![gid(2), gid(1)]);
+}
+
 /// From one table of `n` rows referring to each other at random to another, with `x` refusing
 /// NULL or not: every step keeps the constraints, every row not stuck ends as it should, and
 /// where every field accepts NULL nothing is stuck. This holds for sets of rows too large for the
