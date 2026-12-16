@@ -144,8 +144,9 @@
 //! A device moves to another library, as when the server deleted this one, with
 //! [`move_to_library`]: it keeps its replica and entity ids and sends everything it holds there, so
 //! that rows the devices shared arrive once, and it syncs the old library no more. Without a move
-//! a database stays with the first library it syncs, transfers files for or notes files under:
-//! the credentials of another are refused with [`Error::LibraryMismatch`] before any request.
+//! a database stays with the first library it syncs, transfers files for, notes files under or
+//! asks [`may_drop`] about: the credentials of another are refused with [`Error::LibraryMismatch`]
+//! before any request.
 //!
 //! # Devices and removal
 //!

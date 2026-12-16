@@ -97,8 +97,9 @@ permission to delete a file still needed by the other.
    library ID against that record and route the transport to the recorded
    server. Stop on a mismatch. A successful login alone cannot establish
    that a database belongs to this library. The client refuses another
-   library with `LibraryMismatch` once the database has synced. A snapshot
-   taken before its first sync carries no such record.
+   library with `LibraryMismatch` once the database has synced, begun a file
+   transfer, noted file changes or asked which files it may drop under a
+   library. A snapshot taken before any of these carries no such record.
 3. Store the new credentials durably before calling
    [`join_library_with`](../crates/client/src/library.rs). If the answer
    is lost, retry with those same credentials. Check the registration result

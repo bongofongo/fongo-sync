@@ -16,7 +16,8 @@ use fongo_sync_client::{
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, SqliteConnection};
-use support::store::MemStore;
+use std::time::Duration;
+use support::store::{MemStore, Step};
 use support::{Server, is_append, now, scratch};
 use tokio::sync::oneshot;
 
@@ -998,6 +999,97 @@ async fn a_sync_of_the_new_library_while_the_database_moves_into_it_writes_nothi
 #[tokio::test]
 async fn repeated_return_to_the_destination_invalidates_a_parked_sync() {
     synced_while_moving(Movement::RepeatedReturn).await;
+}
+
+/// An upload parked at its first open of a file, as its walk of the state's references asks
+/// the store whether it holds the cover, while another connection moves the database away, or
+/// away and back. The run goes on in the library it began with: it sends both files there and
+/// adds only that library's record of the contents the state refers to, a record the move left
+/// out for a library moved from, and nothing else of what the move left changes. An upload of
+/// the library moved to then sends both files there, or, back in the first library, finds both
+/// held.
+async fn uploaded_while_moving(back: bool) {
+    let dir = scratch("uploaded-meanwhile");
+    let path = dir.join("x.db");
+    let path = path.to_str().unwrap();
+    let server = Server::new();
+    server.set_blobs(true);
+    let made = create_library(&server, now).await.unwrap();
+    let other = create_library(&server, now).await.unwrap();
+    let mut x = Dev::at(path, made.clone()).await;
+    let (cover, text) = x.book("Middlemarch", 1).await;
+    x.sync(&server).await.unwrap();
+    let mut y = Dev::at(path, made.clone()).await;
+    y.store = x.store.clone();
+    let store = x.store.clone();
+    let first = store.with(|s| {
+        s.stop_at_open = Some(s.opened.len() + 1);
+        s.opened.len()
+    });
+    let gate = store.gate(Step::Open);
+    let (run, tables) = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut run = std::pin::pin!(x.upload(&server));
+        tokio::select! {
+            () = gate.reached() => {}
+            result = &mut run => panic!("the upload ended before opening a file: {result:?}"),
+        }
+        assert!(y.move_to(other.clone()).await > 0);
+        if back {
+            assert!(y.move_to(made.clone()).await > 0);
+        }
+        let tables = y.tables().await;
+        gate.release();
+        (run.await, tables)
+    })
+    .await
+    .expect("the parked upload never ended");
+    assert_eq!(store.with(|s| s.opened[first]), cover);
+    assert_eq!(run.unwrap().done, 2);
+    let held = |c: &Credentials| {
+        let key = c.library().file_name_key();
+        let files = server.files(c.library_id());
+        [cover, text].map(|f| files.is_complete(&key.blob_id(&f.hash)))
+    };
+    assert_eq!(held(&made), [true, true]);
+    assert_eq!(held(&other), [false, false]);
+    let after = y.tables().await;
+    assert!(tables.iter().all(|row| after.contains(row)), "{after:#?}");
+    let mut added: Vec<&String> = after.iter().filter(|row| !tables.contains(row)).collect();
+    added.sort();
+    let mut named: Vec<String> = [cover, text]
+        .iter()
+        .map(|f| {
+            format!(
+                "fongo_client_named X'{}' X'{}' {} ",
+                hex(&made.library_id().0).to_uppercase(),
+                hex(&f.hash.0).to_uppercase(),
+                f.size
+            )
+        })
+        .collect();
+    named.sort();
+    assert_eq!(added.len(), 2, "{added:#?}");
+    for (row, start) in added.iter().zip(&named) {
+        assert!(row.starts_with(start.as_str()), "{row} is not {start}");
+    }
+    let fresh = y.upload(&server).await.unwrap();
+    if back {
+        assert_eq!(fresh.done, 0);
+    } else {
+        assert_eq!(fresh.done, 2);
+        assert_eq!(held(&other), [true, true]);
+    }
+    assert_eq!(held(&made), [true, true]);
+}
+
+#[tokio::test]
+async fn an_upload_parked_while_the_database_moves_away_goes_on_in_the_old_library() {
+    uploaded_while_moving(false).await;
+}
+
+#[tokio::test]
+async fn an_upload_parked_while_the_database_moves_away_and_back_goes_on_in_it() {
+    uploaded_while_moving(true).await;
 }
 
 /// Keeps the conflicts a sync finds, as `sync` does when told to.
