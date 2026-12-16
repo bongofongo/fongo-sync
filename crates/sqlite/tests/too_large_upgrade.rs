@@ -6,7 +6,7 @@
 mod support;
 
 use fongo_sync_sqlite::core::{Change, Value};
-use fongo_sync_sqlite::{Collection, Registry, Replica};
+use fongo_sync_sqlite::{Collection, Registry, Replica, Resume};
 use sqlx::SqliteConnection;
 use support::peer::{Peer, later, same_everywhere, settle};
 use support::statements::Statements;
@@ -475,6 +475,311 @@ async fn three_devices_upgrading_over_long_values_end_as_over_short_ones() {
                     "{case:?}"
                 );
             }
+        }
+    }
+}
+
+const DRAWN: &[&str] =
+    &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT, year TEXT, pages TEXT)"];
+
+/// `isbn`, `year` and `pages` declared at 2, and drawn into one set that changes together at 3.
+fn drawn(version: u8) -> Registry {
+    let mut books = Collection::minted("books", "books", "id").field("title");
+    if version >= 2 {
+        books = books.field("isbn").field("year").field("pages");
+    }
+    if version >= 3 {
+        books = books.together(&["isbn", "year", "pages"]);
+    }
+    Registry::new(vec![books]).unwrap()
+}
+
+const DRAWN_ROW: &str = "SELECT title || ' ' || CASE WHEN isbn IS NULL THEN '-'
+    WHEN length(isbn) > 400 THEN 'long' ELSE isbn END || ' ' || COALESCE(year, '-') || ' '
+    || COALESCE(pages, '-') FROM books";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Release {
+    Raise,
+    Shorten,
+}
+
+/// Three devices under `drawn(1)`, with a limit and the row Middlemarch everywhere; A has written
+/// a long `isbn` and the year 1871 in it, which `drawn(2)` will find.
+async fn three_with_a_long_isbn() -> (Vec<Peer>, Vec<Change>) {
+    let mut peers = Vec::new();
+    for _ in 0..3 {
+        let mut p = Peer::new(DRAWN, drawn(1)).await;
+        p.checking = false;
+        p.replica
+            .record_max_envelope(&mut p.conn, Some(MAX))
+            .await
+            .unwrap();
+        peers.push(p);
+    }
+    let mut hub = Vec::new();
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[0]
+        .run(&format!(
+            "UPDATE books SET isbn = 'isbn-a-{}', year = '1871', pages = '800'",
+            "x".repeat(500)
+        ))
+        .await;
+    (peers, hub)
+}
+
+async fn upgrade(p: &mut Peer, version: u8, stepped: bool) {
+    if stepped {
+        p.upgrade_in_steps(drawn(version), 1).await;
+    } else {
+        p.upgrade(drawn(version)).await;
+    }
+}
+
+async fn release(p: &mut Peer, how: Release) {
+    match how {
+        Release::Raise => {
+            p.replica
+                .record_max_envelope(&mut p.conn, Some(1_000_000))
+                .await
+                .unwrap();
+        }
+        Release::Shorten => {
+            p.run("UPDATE books SET isbn = 'isbn-a' WHERE length(isbn) > 400")
+                .await
+        }
+    }
+}
+
+async fn rows(peers: &mut [Peer]) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in peers.iter_mut() {
+        out.extend(p.lines(DRAWN_ROW).await);
+    }
+    out
+}
+
+/// A's long `isbn` waits from `drawn(2)` on, its year and pages sent; B then edits pages, and
+/// `drawn(3)` draws the three into one set. A's own upgrade waits with the set rather than
+/// record its `isbn` as NULL. Another device that upgrades without having seen the value
+/// completes the set with NULL just past its latest write, which then beats A's found value,
+/// as it beats one short enough to have been sent and not yet delivered.
+#[tokio::test]
+async fn a_held_value_drawn_into_a_set_is_not_completed_as_null_by_its_own_device() {
+    for a_first in [true, false] {
+        for stepped in [false, true] {
+            for how in [Release::Raise, Release::Shorten] {
+                let case = format!("a_first {a_first} stepped {stepped} {how:?}");
+                let (mut peers, mut hub) = three_with_a_long_isbn().await;
+                for p in peers.iter_mut() {
+                    upgrade(p, 2, stepped).await;
+                }
+                settle(&mut peers, &mut hub).await;
+                later();
+                peers[1].run("UPDATE books SET pages = '900'").await;
+                settle(&mut peers, &mut hub).await;
+                later();
+                let mid;
+                if a_first {
+                    upgrade(&mut peers[0], 3, stepped).await;
+                    settle(&mut peers, &mut hub).await;
+                    mid = rows(&mut peers).await;
+                    later();
+                    release(&mut peers[0], how).await;
+                    settle(&mut peers, &mut hub).await;
+                    upgrade(&mut peers[1], 3, stepped).await;
+                    upgrade(&mut peers[2], 3, stepped).await;
+                } else {
+                    upgrade(&mut peers[1], 3, stepped).await;
+                    upgrade(&mut peers[2], 3, stepped).await;
+                    settle(&mut peers, &mut hub).await;
+                    upgrade(&mut peers[0], 3, stepped).await;
+                    settle(&mut peers, &mut hub).await;
+                    mid = rows(&mut peers).await;
+                    later();
+                    release(&mut peers[0], how).await;
+                }
+                settle(&mut peers, &mut hub).await;
+                assert_eq!(
+                    mid,
+                    [
+                        "Middlemarch long 1871 900",
+                        "Middlemarch - 1871 900",
+                        "Middlemarch - 1871 900"
+                    ],
+                    "{case}"
+                );
+                let end = match (how, a_first) {
+                    (Release::Shorten, _) => "Middlemarch isbn-a 1871 900",
+                    (Release::Raise, true) => "Middlemarch long 1871 900",
+                    (Release::Raise, false) => "Middlemarch - 1871 900",
+                };
+                assert_eq!(rows(&mut peers).await, [end; 3], "{case}");
+            }
+        }
+    }
+}
+
+/// A writes the year of a row whose found `isbn` waits while capture is suspended, after B's
+/// edit to it arrived. Resumed to send, the write is dated at the resume and wins over B's; as a
+/// baseline it stays on A, and the found value still goes as the oldest write once it fits.
+#[tokio::test]
+async fn a_write_while_suspended_to_a_row_holding_a_found_value_is_a_write() {
+    for mode in [Resume::Send, Resume::Baseline] {
+        for a_first in [true, false] {
+            for stepped in [false, true] {
+                let case = format!("{mode:?} a_first {a_first} stepped {stepped}");
+                let (mut peers, mut hub) = three_with_a_long_isbn().await;
+                let order = if a_first { [0, 1, 2] } else { [1, 2, 0] };
+                for i in order {
+                    upgrade(&mut peers[i], 2, stepped).await;
+                    later();
+                }
+                settle(&mut peers, &mut hub).await;
+                later();
+                peers[1].run("UPDATE books SET year = '1872'").await;
+                settle(&mut peers, &mut hub).await;
+                later();
+                peers[0].suspend().await;
+                peers[0].run("UPDATE books SET year = 'y-a'").await;
+                peers[0].resume(mode).await;
+                settle(&mut peers, &mut hub).await;
+                let mid = rows(&mut peers).await;
+                later();
+                release(&mut peers[0], Release::Raise).await;
+                settle(&mut peers, &mut hub).await;
+                assert_eq!(
+                    mid,
+                    [
+                        "Middlemarch long y-a 800",
+                        "Middlemarch - 1872 800",
+                        "Middlemarch - 1872 800"
+                    ],
+                    "{case}"
+                );
+                let elsewhere = match mode {
+                    Resume::Send => "Middlemarch long y-a 800",
+                    _ => "Middlemarch long 1872 800",
+                };
+                assert_eq!(
+                    rows(&mut peers).await,
+                    ["Middlemarch long y-a 800", elsewhere, elsewhere],
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// B writes `isbn` while A's found one waits; once the limit rises, B's write, made later than
+/// A's found value, wins everywhere.
+#[tokio::test]
+async fn an_edit_elsewhere_to_a_held_found_value_wins_once_it_fits() {
+    for stepped in [false, true] {
+        let (mut peers, mut hub) = three_with_a_long_isbn().await;
+        for p in peers.iter_mut() {
+            upgrade(p, 2, stepped).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[1].run("UPDATE books SET isbn = 'isbn-b'").await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            rows(&mut peers).await,
+            [
+                "Middlemarch long 1871 800",
+                "Middlemarch isbn-b 1871 800",
+                "Middlemarch isbn-b 1871 800"
+            ],
+            "stepped {stepped}"
+        );
+        later();
+        release(&mut peers[0], Release::Raise).await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            rows(&mut peers).await,
+            ["Middlemarch isbn-b 1871 800"; 3],
+            "stepped {stepped}"
+        );
+    }
+}
+
+/// `year` and `pages` declared at 2, and `isbn` added at 3 in one set with both.
+fn added_to_a_set(version: u8) -> Registry {
+    let mut books = Collection::minted("books", "books", "id")
+        .field("title")
+        .field("year")
+        .field("pages");
+    if version >= 3 {
+        books = books.field("isbn").together(&["isbn", "year", "pages"]);
+    }
+    Registry::new(vec![books]).unwrap()
+}
+
+/// Each of A's found year and B's later pages fits alone, but not the two in one write. Drawn into
+/// a set with a found `isbn`, a value of A's own, A holds the set back with it, whichever of the
+/// set is longest, rather than record a write that cannot be sent; with no found value in the
+/// set, the set is completed from what was sent, as an upgrade always has.
+#[tokio::test]
+async fn a_set_too_long_with_a_found_value_waits_with_it() {
+    for found in [true, false] {
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let mut p = Peer::new(DRAWN, added_to_a_set(1)).await;
+            p.checking = false;
+            p.replica
+                .record_max_envelope(&mut p.conn, Some(MAX))
+                .await
+                .unwrap();
+            peers.push(p);
+        }
+        let mut hub = Vec::new();
+        peers[0]
+            .run("INSERT INTO books (title) VALUES ('Middlemarch')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        peers[0]
+            .run(&format!("UPDATE books SET year = '{}'", "y".repeat(120)))
+            .await;
+        for p in peers.iter_mut() {
+            p.upgrade(added_to_a_set(2)).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[1]
+            .run(&format!("UPDATE books SET pages = '{}'", "p".repeat(120)))
+            .await;
+        settle(&mut peers, &mut hub).await;
+        let lengths = "SELECT COALESCE(isbn, '-') || ' ' || length(year) || ' ' || length(pages)
+            FROM books";
+        assert_eq!(peers[1].lines(lengths).await, ["- 120 120"]);
+        later();
+        if found {
+            peers[0].run("UPDATE books SET isbn = 'isbn-a'").await;
+        }
+        let sent = hub.len();
+        let a = &mut peers[0];
+        a.replica = Replica::new(added_to_a_set(3));
+        let installed = a.replica.install_reported(&mut a.conn).await.unwrap();
+        if !found {
+            peers[1].upgrade(added_to_a_set(3)).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        let fields: Vec<&str> = hub[sent..].iter().map(|ch| ch.field.as_str()).collect();
+        if found {
+            assert_eq!(installed.too_large.len(), 1);
+            assert_eq!(installed.too_large[0].field, "year");
+            assert!(!fields.contains(&"isbn"), "{fields:?}");
+            assert_eq!(uncollected(&mut peers[0]).await, 1);
+            assert_eq!(peers[0].lines(lengths).await, ["isbn-a 120 120"]);
+        } else {
+            assert!(installed.too_large.is_empty());
+            assert!(fields.contains(&"year"), "{fields:?}");
+            assert_eq!(peers[0].lines(lengths).await, ["- 120 120"]);
+            assert_eq!(peers[1].lines(lengths).await, ["- 120 120"]);
         }
     }
 }

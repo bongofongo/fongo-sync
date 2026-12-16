@@ -101,9 +101,10 @@ pub struct Collected {
 /// registry upgrade finds in a column it newly declares is held the same way, with the values found
 /// in its set of fields that change together, which go with the write that releases it, while the
 /// row's other found values are sent as the oldest writes; until the application writes the row
-/// again it is sent as found, as the oldest write, once it fits. A natural row moved to another key
-/// is two rows here: the removal at the old key is
-/// collected, and only the row at the new key is held.
+/// again it is sent as found, as the oldest write, once it fits. A write made while capture is
+/// suspended counts ([`Resume`]), and a later upgrade that draws the value into a set of fields
+/// that change together holds the set back with it. A natural row moved to another key is two
+/// rows here: the removal at the old key is collected, and only the row at the new key is held.
 ///
 /// While a row is held the database has a write not yet sent, so the device never settles: no
 /// file retired anywhere in the library is deleted, and `fongo-sync-client`'s `may_drop`
@@ -2716,6 +2717,19 @@ impl Replica {
             } else {
                 target.live.clone()
             };
+            // A value an earlier upgrade holds back is still found: the set takes it from the row,
+            // as a field just added, and waits with it rather than recording NULL over it.
+            let waiting = match marked_at(db, &c.name, &key)? {
+                Some((0, false)) => mapping(db, &c.name, &key)?.map(|m| m.image),
+                _ => None,
+            };
+            let found_here = |f: &String| {
+                added.contains(f)
+                    || waiting.as_ref().is_some_and(|image| {
+                        image.get(f).is_none_or(|v| *v == Value::Null)
+                            && row.get(f).is_some_and(|v| *v != Value::Null)
+                    })
+            };
             for &s in drawn {
                 let fields = &c.together[s];
                 let mut found = Vec::new();
@@ -2732,7 +2746,7 @@ impl Replica {
                             latest = Some(latest.map_or(clock, |l| l.max(clock)));
                             value
                         }
-                        None if added.contains(f) => {
+                        None if found_here(f) => {
                             let value = row.get(f).cloned().unwrap_or(Value::Null);
                             if value != Value::Null {
                                 from_row.push(f.clone());
@@ -2750,12 +2764,17 @@ impl Replica {
                 if empty || (whole && !fills) {
                     continue;
                 }
-                if let Some(too) = self.too_large_of(&c.name, &key, &found, max)
-                    && from_row.contains(&too.field)
+                // Only a write with a found value can wait: one of values already sent is
+                // recorded, as before the limit was known. The whole set waits in the row, or a
+                // settle would show the set's latest write over the values sent with it.
+                if !from_row.is_empty()
+                    && self.too_large_of(&c.name, &key, &found, max).is_some()
                     && let Some(mut m) = mapping(db, &c.name, &key)?
                 {
-                    for f in &from_row {
-                        m.image.insert(f.clone(), Value::Null);
+                    for f in fields {
+                        if row.get(f).is_some_and(|v| *v != Value::Null) {
+                            m.image.insert(f.clone(), Value::Null);
+                        }
                     }
                     self.write_image(db, &c.name, &key, &m.image)?;
                     hold_found(db, &c.name, &key)?;
@@ -2781,6 +2800,37 @@ impl Replica {
         }
         db.check()?;
         Ok((changes, set))
+    }
+
+    /// The fields of a row marked as found that still hold back a value an upgrade found: each
+    /// whose image is NULL and whose value is too large to send, alone or with its set of fields
+    /// that change together. One that fits by now, as after the limit rose, cannot be told from
+    /// a write and counts as one.
+    fn held_found(
+        &self,
+        db: &Db,
+        c: &Collection,
+        key: &str,
+        row: &Row,
+        image: &Row,
+    ) -> Result<BTreeSet<String>> {
+        let max = self.envelope_limit(db)?;
+        let set = |f: &str| FieldEdit::Set(f.to_string(), row[f].clone());
+        let mut held = BTreeSet::new();
+        for f in &c.fields {
+            let name = f.name.as_str();
+            if row[name] == Value::Null || !image.get(name).is_none_or(|v| *v == Value::Null) {
+                continue;
+            }
+            let edits: Vec<FieldEdit> = match c.together_of(name) {
+                Some(s) => c.together[s].iter().map(|g| set(g)).collect(),
+                None => vec![set(name)],
+            };
+            if self.too_large_of(&c.name, key, &edits, max).is_some() {
+                held.insert(f.name.clone());
+            }
+        }
+        Ok(held)
     }
 
     /// Marks a row that holds text read altered, whose values no change may carry, for a
@@ -3118,9 +3168,39 @@ impl Replica {
                 if changed.is_empty() {
                     continue;
                 }
+                let marked = marked_at(db, &c.name, &key)?;
+                // A row marked as found holds back a value an upgrade found, which differs from
+                // the image and is no write made meanwhile.
+                let found = marked.is_some_and(|(seq, gone)| seq == 0 && !gone);
+                let changed = if found {
+                    let waiting = self.held_found(db, c, &key, row, &image)?;
+                    let changed: Vec<&str> = changed
+                        .into_iter()
+                        .filter(|f| !waiting.contains(*f))
+                        .collect();
+                    if changed.is_empty() {
+                        continue;
+                    }
+                    changed
+                } else {
+                    changed
+                };
                 // A marked row holds an edit the triggers captured, which no baseline takes.
-                let captured = marked_at(db, &c.name, &key)?.is_some();
+                let captured = marked.is_some() && !found;
                 match how {
+                    Resume::Send if found => {
+                        db.exec(
+                            &format!(
+                                "UPDATE main.fongo_dirty SET at = {NOW}, seq = ?3
+                                  WHERE collection = ?1 AND key = ?2"
+                            ),
+                            &[
+                                Value::Text(c.name.clone()),
+                                Value::Text(key.clone()),
+                                written.clone(),
+                            ],
+                        )?;
+                    }
                     Resume::Send => {
                         mark(&c.name, &key, false)?;
                     }
