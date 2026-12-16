@@ -97,10 +97,11 @@ pub struct Collected {
 /// wrote to them as it keeps the held row's write; a row naming one that was sent before is
 /// collected as usual. A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
 /// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
-/// reported in [`Applied::held`], until the write fits; a delete then removes the row. A field a
-/// registry upgrade declares over a column already holding such a value does not hold the row
-/// back: the upgrade adopts the value into the outbox, where it stops the device's sync (see
-/// `fongo-sync-client`'s `ChangeTooLarge`). A natural row moved to another key is two rows here: the removal at the old key is
+/// reported in [`Applied::held`], until the write fits; a delete then removes the row. A value
+/// a registry upgrade finds in a column it newly declares is held the same way, with the values
+/// found in its set of fields that change together, which go with the write that releases it, while the row's other found values are sent as the oldest
+/// writes; until the application writes the row again it is sent as found, as the oldest write,
+/// once it fits. A natural row moved to another key is two rows here: the removal at the old key is
 /// collected, and only the row at the new key is held.
 ///
 /// While a row is held the database has a write not yet sent, so the device never settles: no
@@ -686,6 +687,18 @@ fn declared_before(db: &Db, collection: &str) -> Result<(BTreeSet<String>, BTree
             .filter(|f| !files.contains(f)),
     );
     Ok((files, other))
+}
+
+/// Marks a row whose found value an upgrade could not send, unless a write marked it already.
+/// The image lacks the value, so the next collect finds it as the row's edit and holds the row
+/// back for its size; marked as found, the value keeps the adoption clock until the
+/// application writes the row again.
+fn hold_found(db: &Db, collection: &str, key: &str) -> Result<()> {
+    db.exec(
+        "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, 0, 0)",
+        &[Value::Text(collection.into()), Value::Text(key.into())],
+    )?;
+    Ok(())
 }
 
 /// Where `fongo_meta` keeps how each field of `collection` merged under the registries this
@@ -1436,8 +1449,8 @@ impl Replica {
 
     /// This replica, with every collect it makes holding back whole each row whose pending
     /// write includes a change that seals, alone, to an envelope longer than `max` bytes, as
-    /// [`fongo_sync_protocol::sealed_len`] counts it, though not a value a registry upgrade
-    /// adopts from a column it newly declares. Every collect, by any replica, also holds
+    /// [`fongo_sync_protocol::sealed_len`] counts it, a value a registry upgrade finds in a column
+    /// it newly declares included. Every collect, by any replica, also holds
     /// rows back by the limit recorded in the database ([`Replica::record_max_envelope`]), and
     /// takes the smaller of the two. With `None`, the default, this replica sets no limit of its
     /// own. An application that knows its server's limit before it first syncs, as at a first
@@ -1462,8 +1475,8 @@ impl Replica {
     /// already in the tables, a resume, a suspend, a collect or a step of one, an apply, a
     /// declaration), holds back whole each row whose pending write includes a change that seals,
     /// alone, to a longer envelope ([`TooLarge`]), taking the smaller of this and the replica's
-    /// own [`Replica::with_max_envelope`]. A registry upgrade declaring a field over a column
-    /// already holding such a value holds no row back: it adopts the value into the outbox. Kept in the kernel's tables, it lasts across opens
+    /// own [`Replica::with_max_envelope`], a value a registry upgrade finds in a column it newly
+    /// declares included. Kept in the kernel's tables, it lasts across opens
     /// until recorded again; uninstalling forgets it. `fongo-sync-client`'s sync records the
     /// server's limit as it begins, before it collects anything. Returns whether the record
     /// changed; a record already right is only read, taking no write lock. Refused, changing
@@ -2569,12 +2582,14 @@ impl Replica {
 
     /// Records the values rows hold for fields new to an adopted collection, as the oldest
     /// possible writes, so they fill gaps but never overwrite what any replica wrote. Entities
-    /// that hold values for those fields from elsewhere are brought up to date too.
+    /// that hold values for those fields from elsewhere are brought up to date too. A value too
+    /// large to send is left out of the row's image and the row marked as found ([`hold_found`]).
     fn adopt_fields(&self, cx: &mut Ctx, idx: usize, added: &[String]) -> Result<Recorded> {
         let c = self.collection(idx);
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
+        let max = self.envelope_limit(db)?;
         let mut changes = Vec::new();
         let mut set = BTreeSet::new();
         let mapped = db.query(
@@ -2595,6 +2610,7 @@ impl Replica {
             }
             let mut found = Vec::new();
             let mut grouped = false;
+            let mut held = false;
             for f in added {
                 let value = row.get(f).cloned().unwrap_or(Value::Null);
                 m.image.insert(f.clone(), value.clone());
@@ -2604,11 +2620,23 @@ impl Replica {
                 // A field in a set is recorded with its set, never alone.
                 if c.together_of(f).is_some() {
                     grouped = true;
+                    continue;
+                }
+                let edit = FieldEdit::Set(f.clone(), self.shared(db, c, f, &value)?);
+                if self
+                    .too_large_of(&c.name, &key, std::slice::from_ref(&edit), max)
+                    .is_some()
+                {
+                    m.image.insert(f.clone(), Value::Null);
+                    held = true;
                 } else {
-                    found.push(FieldEdit::Set(f.clone(), self.shared(db, c, f, &value)?));
+                    found.push(edit);
                 }
             }
             self.write_image(db, &c.name, &key, &m.image)?;
+            if held {
+                hold_found(db, &c.name, &key)?;
+            }
             if grouped {
                 set.insert((c.name.clone(), gid));
             }
@@ -2656,6 +2684,7 @@ impl Replica {
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
+        let max = self.envelope_limit(db)?;
         let mut changes = Vec::new();
         let mut set = BTreeSet::new();
         let mut done = BTreeSet::new();
@@ -2692,6 +2721,7 @@ impl Replica {
                 let mut latest: Option<Hlc> = None;
                 let mut whole = true;
                 let mut fills = false;
+                let mut from_row = Vec::new();
                 for f in fields {
                     let held = facts.register(&self.schema, &c.name, &members, f)?;
                     let unheld = held.is_none();
@@ -2703,6 +2733,9 @@ impl Replica {
                         }
                         None if added.contains(f) => {
                             let value = row.get(f).cloned().unwrap_or(Value::Null);
+                            if value != Value::Null {
+                                from_row.push(f.clone());
+                            }
                             self.shared(db, c, f, &value)?
                         }
                         None => Value::Null,
@@ -2714,6 +2747,17 @@ impl Replica {
                     .iter()
                     .all(|e| matches!(e, FieldEdit::Set(_, Value::Null)));
                 if empty || (whole && !fills) {
+                    continue;
+                }
+                if let Some(too) = self.too_large_of(&c.name, &key, &found, max)
+                    && from_row.contains(&too.field)
+                    && let Some(mut m) = mapping(db, &c.name, &key)?
+                {
+                    for f in &from_row {
+                        m.image.insert(f.clone(), Value::Null);
+                    }
+                    self.write_image(db, &c.name, &key, &m.image)?;
+                    hold_found(db, &c.name, &key)?;
                     continue;
                 }
                 let clock = match latest {

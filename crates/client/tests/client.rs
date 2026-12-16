@@ -2544,11 +2544,10 @@ async fn a_first_install_given_the_limit_holds_a_long_row_back_through_a_reopen(
 }
 
 /// The application's next version declares `notes.body`, whose column already holds a value too
-/// long to send: the upgrade adopts the value found, as the oldest write, without regard to the
-/// limit, so every sync then stops with `ChangeTooLarge` naming the note, shortened or not, and
-/// loses nothing: this device keeps its rows and goes on applying, and the other goes on syncing.
+/// long to send: the upgrade holds the note back and reports it, every sync succeeds, reporting
+/// it, while everything else is sent and received both ways, and shortening the value sends it.
 #[tokio::test]
-async fn an_upgrade_declaring_a_field_over_a_long_value_stops_the_sync_and_loses_nothing() {
+async fn an_upgrade_declaring_a_field_over_a_long_value_holds_it_until_shortened() {
     use fongo_sync_client::sqlite::{Collection, Registry};
     let without_body = || {
         Registry::new(vec![
@@ -2581,41 +2580,38 @@ async fn an_upgrade_declaring_a_field_over_a_long_value_stops_the_sync_and_loses
     b.sync(&server).await.unwrap();
     a.replica = Replica::new(registry());
     let installed = a.replica.install_reported(&mut a.conn).await.unwrap();
-    assert!(installed.too_large.is_empty());
+    let held = |too_large: &[fongo_sync_client::sqlite::TooLarge]| {
+        too_large
+            .iter()
+            .map(|t| (t.collection.clone(), t.key.clone(), t.field.clone()))
+            .collect::<Vec<_>>()
+    };
+    let note = vec![("notes".to_string(), "[1]".to_string(), "body".to_string())];
+    assert_eq!(held(&installed.too_large), note);
     for _ in 0..2 {
-        match a.sync(&server).await {
-            Err(Error::ChangeTooLarge {
-                collection, key, ..
-            }) => assert_eq!(
-                (collection.as_str(), key.as_deref()),
-                ("notes", Some("[1]"))
-            ),
-            other => panic!("{other:?}"),
-        }
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(held(&report.applied.too_large), note);
     }
     a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
     b.run("UPDATE books SET year = 1871").await;
     b.sync(&server).await.unwrap();
-    assert!(a.sync(&server).await.is_err());
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
     assert_eq!(
         a.lines("SELECT title || ' ' || year || ' ' || length(n.body) FROM books JOIN notes n")
             .await,
         ["Middlemarch 1871 500"]
     );
-    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
-
-    // The change is already in the outbox: shortening the value does not clear it.
-    a.run("UPDATE notes SET body = 'short'").await;
-    assert!(matches!(
-        a.sync(&server).await,
-        Err(Error::ChangeTooLarge { .. })
-    ));
-    assert_eq!(a.lines("SELECT body FROM notes").await, ["short"]);
-    assert_eq!(a.settings().await, ["theme=dark"]);
+    assert_eq!(b.settings().await, ["theme=dark"]);
     assert_eq!(
         b.lines("SELECT COALESCE(body, '-') FROM notes").await,
         ["-"]
     );
+
+    a.run("UPDATE notes SET body = 'short'").await;
+    assert!(a.sync(&server).await.unwrap().applied.too_large.is_empty());
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT body FROM notes").await, ["short"]);
 }
 
 /// A change stamped one millisecond short of the last the clock's text form holds, with its
