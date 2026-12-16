@@ -7,6 +7,9 @@ on each other through NOT NULL columns, what an application's own trigger writes
 applies a change, and, with foreign keys off, a reference to an id taken again. The kernel knows
 nothing about any particular application.
 
+[Run the two-device sightings example](docs/sightings.md) to see how a phone
+recovers after the server accepts a write but the reply is lost.
+
 | crate | holds |
 |---|---|
 | `fongo-sync-core` | identities, hybrid logical clocks, change records and merge rules; `model`, the reference model of what replicas converge to; the evaluator and row planner that make every merge decision. No I/O. |
