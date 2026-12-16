@@ -20,7 +20,7 @@ impl Method {
 /// One request to the server. `target` is the path and query, which the transport appends to the
 /// server's origin unchanged: requests are signed over the target exactly as written, so a
 /// transport that rewrites it, or a server mounted under a further path prefix, fails to verify.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub method: Method,
     pub target: String,
@@ -28,12 +28,28 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .finish()
+    }
+}
+
 /// The server's answer, whatever its status.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .finish()
+    }
 }
 
 /// The request did not complete: no connection, a timeout, a reset. Whether the server acted on
@@ -111,9 +127,46 @@ impl std::error::Error for TransportError {
 /// the future must be `Send`. Any status is a response, not an error: a transport returns
 /// `TransportError` only when it has no response to give, and [`TransportError::unsent`] only
 /// when it knows no byte of the request was written.
+///
+/// Request and response `Debug` output shows only the method or status. Custom transports
+/// must keep targets, headers and bodies out of logs, including HTTP tracing. Sanitize
+/// errors before wrapping or logging them. [`TransportError`] exposes the underlying
+/// error through `Debug`, `Display` and the error source chain.
 pub trait Transport: Send + Sync {
     fn send(
         &self,
         request: Request,
     ) -> impl Future<Output = Result<Response, TransportError>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_only_method_or_status() {
+        for (target, name, value, bytes) in [
+            ("/one?q=1", "x-one", "first", [0, 17, 255]),
+            ("/two?q=2", "x-two", "other", [1, 23, 254]),
+        ] {
+            let request = Request {
+                method: Method::Post,
+                target: target.into(),
+                headers: vec![(name, value.into())],
+                body: bytes.to_vec(),
+            };
+            let response = Response {
+                status: 403,
+                headers: vec![(name.into(), value.into())],
+                body: bytes.to_vec(),
+            };
+            assert!(format!("{request:?}") == "Request { method: Post }");
+            assert!(format!("{request:#?}") == "Request {\n    method: Post,\n}");
+            assert!(format!("{response:?}") == "Response { status: 403 }");
+            assert!(format!("{response:#?}") == "Response {\n    status: 403,\n}");
+            assert!(request.target == target && request.body == bytes);
+            assert!(request.headers == [(name, value.into())]);
+            assert!(response.headers == [(name.into(), value.into())] && response.body == bytes);
+        }
+    }
 }

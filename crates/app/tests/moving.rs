@@ -547,6 +547,19 @@ impl Shelf {
     }
 }
 
+#[test]
+fn remake_debug_hides_library_and_entitlement() {
+    for (seed, token) in [(1, "first"), (2, "other")] {
+        let remake = Remake {
+            entitlement: Some(token),
+            ..asked(LibraryId([seed; 16]))
+        };
+        assert!(format!("{remake:?}") == "Remake");
+        assert!(format!("{remake:#?}") == "Remake");
+        assert!(remake.seen == LibraryId([seed; 16]) && remake.entitlement == Some(token));
+    }
+}
+
 fn asked(seen: LibraryId) -> Remake<'static> {
     Remake {
         seen,

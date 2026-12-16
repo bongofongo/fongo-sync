@@ -471,6 +471,8 @@ mod error;
 mod notify;
 mod route;
 
+use std::fmt;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -647,7 +649,7 @@ impl Capabilities {
 /// A device that repeats a create whose answer it lost is refused the id; it learns that its
 /// first create took effect by reading the device list with its own key, and that the library was
 /// deleted since by that read's [`ErrorCode::LibraryDeleted`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawCreateLibrary")]
 pub struct CreateLibrary {
     pub library: LibraryId,
@@ -672,6 +674,12 @@ pub struct CreateLibrary {
     /// present it, as with [`Entitlement`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entitlement: Option<String>,
+}
+
+impl fmt::Debug for CreateLibrary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CreateLibrary")
+    }
 }
 
 impl CreateLibrary {
@@ -1149,6 +1157,32 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn debug_hides_create_identities_proofs_and_tokens() {
+        for (seed, token) in [(1, "first"), (2, "other")] {
+            let mut create = CreateLibrary::with_wrap_key(
+                LibraryId([seed; 16]),
+                &SigningKey::from_bytes(&[seed + 2; 32]),
+                SigningKey::from_bytes(&[seed + 4; 32]).verifying_key(),
+                WrapKey([seed + 6; 32]),
+            );
+            create.entitlement = Some(token.into());
+            let entitlement = Entitlement {
+                entitlement: token.into(),
+            };
+            assert!(format!("{create:?}") == "CreateLibrary");
+            assert!(format!("{create:#?}") == "CreateLibrary");
+            assert!(format!("{entitlement:?}") == "Entitlement");
+            assert!(format!("{entitlement:#?}") == "Entitlement");
+
+            let wire = serde_json::to_value(&create).unwrap();
+            assert!(wire["entitlement"] == token);
+            let back: CreateLibrary = serde_json::from_value(wire).unwrap();
+            assert!(back == create && back.verify());
+            assert!(serde_json::to_value(&entitlement).unwrap() == json!({"entitlement": token}));
+        }
+    }
 
     #[test]
     fn create_library_proves_the_device_key_and_survives_json() {

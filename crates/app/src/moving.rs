@@ -1,6 +1,8 @@
 //! Moving a library to a synced library made anew, as when the server deleted the one it synced
 //! with: one device makes it ([`Library::remake`]), the others follow it ([`Library::follow`]).
 
+use std::fmt;
+
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::{Installed, Replica};
 use fongo_sync_client::{Apply, Credentials, Error as ClientError, Standing, Transport};
@@ -17,7 +19,7 @@ use crate::notices::Told;
 use crate::round::{SyncError, Synced};
 
 /// A remake as its caller asked for it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Remake<'a> {
     /// The library the caller saw this one sync with: where it syncs with another by the time the
     /// move holds the sync lock, nothing is done ([`MembershipError::LibraryChanged`]).
@@ -28,6 +30,12 @@ pub struct Remake<'a> {
     /// Makes the library anew even where the server of the library this one syncs with still
     /// serves it to this device.
     pub force: bool,
+}
+
+impl fmt::Debug for Remake<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Remake")
+    }
 }
 
 /// What a move goes to.
