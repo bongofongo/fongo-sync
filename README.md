@@ -823,6 +823,21 @@ and clock adjustments. Keep syncing to discover new work. Space out retries
 when a file is leased or a run makes no progress. The hint never contacts
 the server. Call `download` directly to check what the server offers.
 
+When changing fetch modes, switch all workers to the new registry. A queue
+run stops taking files once a transfer has recorded different modes. An
+explicit fetch can still take a requested file. Work already claimed may
+finish. Switching a field to on demand does not erase any local copy.
+
+A scan interrupted by a mode change or cancellation can run again. To catch
+modes changing away and back, the client compares SQLite’s
+[`data_version`](https://sqlite.org/pragma.html#pragma_data_version) on the
+same connection at the start and end of the scan. Even an unrelated commit
+on another connection can leave the scan pending. Give it a quiet interval
+to finish on a busy database. A repeat scan under unchanged modes preserves
+the retry time of a parked file. File enumeration spans pages, so concurrent
+edits to references can still make a scan miss a file. Use `fetch` to request
+a missing file directly.
+
 The client moves files' bytes through two durable queues, filled by the envelopes it seals, by
 the files each operation makes an automatic field name (`FileChanges::automatic`), by the files
 a claim finds missing, by `fetch`, by a walk of the state's references after an upgrade or a

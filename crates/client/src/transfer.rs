@@ -332,14 +332,17 @@ pub async fn next_download_at(
 /// walked into the contents alone, without opening a file. A walk cut short begins again. The
 /// listing is not a snapshot, so a file referred to throughout can be missed in a narrow race; it
 /// is then moved only once an operation reports it or a claim finds it missing.
+///
+/// Returns the fetch digest even when no walk was needed. A concurrent mode change can
+/// supersede the walk during store I/O. Only clear the kind of walk begun under this digest.
 pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
-) -> Result<(), Error> {
+) -> Result<Vec<u8>, Error> {
     let (library, digest) = (run.library, fetch_digest(run.replica));
-    let walk = write(conn, async |tx: &mut SqliteConnection| {
-        sqlx::query(
+    let pending = write(conn, async |tx: &mut SqliteConnection| {
+        let update = sqlx::query(
             "UPDATE main.fongo_client_state SET rescan = 1, fetch_digest = ?1
               WHERE library = ?2 AND fetch_digest IS NOT ?1",
         )
@@ -347,17 +350,27 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         .bind(&library.0[..])
         .execute(&mut *tx)
         .await?;
+        let modes_changed = update.rows_affected() != 0;
         let rescan: i64 =
             sqlx::query_scalar("SELECT rescan FROM main.fongo_client_state WHERE library = ?")
                 .bind(&library.0[..])
                 .fetch_one(&mut *tx)
                 .await?;
-        Ok(rescan)
+        if rescan == 0 {
+            return Ok(None);
+        }
+        // Modes can change away and back, restarting a walk with the same digest and
+        // kind. Compare data_version on this connection inside both write transactions.
+        // Our own page commits leave it unchanged, and store I/O needs no database lock.
+        let version: i64 = sqlx::query_scalar("PRAGMA main.data_version")
+            .fetch_one(&mut *tx)
+            .await?;
+        Ok(Some((rescan, version, modes_changed)))
     })
     .await?;
-    if walk == 0 {
-        return Ok(());
-    }
+    let Some((walk, version, modes_changed)) = pending else {
+        return Ok(digest);
+    };
     let queues = walk == 1;
     let mut from = None;
     loop {
@@ -383,7 +396,11 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         let now = run.now();
         write(conn, async |tx: &mut SqliteConnection| {
             files::add_named(tx, library, &files, false, now).await?;
-            queue::add(tx, Queue::Downloads, library, &down, now, false).await
+            if modes_changed {
+                queue::add(tx, Queue::Downloads, library, &down, now, false).await
+            } else {
+                queue::rediscover_downloads(tx, library, &down, now).await
+            }
         })
         .await?;
         match page.next {
@@ -392,13 +409,27 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         }
     }
     write(conn, async |tx: &mut SqliteConnection| {
-        sqlx::query("UPDATE main.fongo_client_state SET rescan = 0 WHERE library = ?")
-            .bind(&library.0[..])
-            .execute(&mut *tx)
+        // Even an unrelated commit from another connection can force a full retry
+        // next run. Continuous writes can keep the walk pending indefinitely.
+        let current: i64 = sqlx::query_scalar("PRAGMA main.data_version")
+            .fetch_one(&mut *tx)
             .await?;
+        if current != version {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE main.fongo_client_state SET rescan = 0
+              WHERE library = ? AND fetch_digest IS ? AND rescan = ?",
+        )
+        .bind(&library.0[..])
+        .bind(&digest[..])
+        .bind(walk)
+        .execute(&mut *tx)
+        .await?;
         Ok(())
     })
-    .await
+    .await?;
+    Ok(digest)
 }
 
 /// Uploads, from `store`, up to `max_files` of the files due in the upload queue, oldest first:

@@ -5,7 +5,8 @@
 mod support;
 
 use fongo_sync_client::protocol::api::{
-    BlobDigest, BlobIds, BlobInfo, BlobState, CompleteBlob, ErrorBody, ErrorCode, HaveChunk,
+    BlobDigest, BlobIds, BlobInfo, BlobState, CAPABILITIES_PATH, CompleteBlob, ErrorBody,
+    ErrorCode, HaveChunk,
 };
 use fongo_sync_client::protocol::{
     BlobId, ContentHash, DeviceId, FILE_CHUNK_LEN, FileRef, SEALED_CHUNK_LEN, random_request_nonce,
@@ -1252,6 +1253,73 @@ async fn a_download_resumes_after_the_last_durable_chunk() {
     assert!(b.accepted().iter().all(|(_, right)| *right));
 }
 
+#[tokio::test]
+async fn retry_after_interrupted_walk_preserves_damaged_file_backoff() {
+    let (server, [mut a, joined]) = blob_server().await;
+    let path = support::scratch("retry-after-interrupted-walk").join("receiver.db");
+    let mut b = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+    let mut other = another_reader(&path, &b, Replica::new(registry(Fetch::Automatic))).await;
+    let data = bytes(26, 900);
+    let cover = a.write("Middlemarch", "cover", &data).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+
+    let chunk = format!(
+        "/v1/libraries/{}/blobs/{}/chunks/0",
+        a.credentials.library_id().to_hex(),
+        id_of(&a, &cover).to_hex()
+    );
+    server.tamper_chunk(|_, _, mut c| {
+        c[50] ^= 1;
+        c
+    });
+    let deadline = server.time() + 3_600;
+    let store = b.store.clone();
+    store.with(|s| s.stop_at_open = Some(1));
+    let gate = store.gate(Step::Open);
+    let report = {
+        let mut run = std::pin::pin!(b.download(&server));
+        tokio::select! {
+            () = gate.reached() => {}
+            result = &mut run => panic!("walk ended before opening cover: {result:?}"),
+        }
+        // Change main.data_version during the full walk without changing any file references.
+        sqlx::query("INSERT INTO books (title) VALUES ('Romola')")
+            .execute(&mut other.conn)
+            .await
+            .unwrap();
+        gate.release();
+        run.await.unwrap()
+    };
+    let damaged = [to_download(false, Some(FileRefusal::Damaged))];
+    assert_eq!((report.done, report.parked), (0, 1));
+    assert_eq!(b.status(&[cover]).await, damaged);
+    assert_eq!(server.count(Method::Get, &chunk), 2);
+    assert_eq!(b.next_download().await, Some(0), "walk still pending");
+
+    let parked = b.queue("fongo_client_downloads").await;
+    server.behave();
+    for elapsed in [0, 3_599] {
+        server.advance(elapsed);
+        let report = b.download(&server).await.unwrap();
+        assert_eq!(server.count(Method::Get, &chunk), 2, "early chunk retry");
+        assert_eq!((report.done, report.parked), (0, 0));
+        assert_eq!(b.next_download().await, Some(deadline));
+        assert_eq!(b.queue("fongo_client_downloads").await, parked);
+        assert_eq!(b.status(&[cover]).await, damaged);
+        assert_eq!(store.get(&cover), None);
+    }
+
+    server.advance(1);
+    assert_eq!(server.time(), deadline);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(server.count(Method::Get, &chunk), 3);
+    assert_eq!(b.next_download().await, None);
+    assert_eq!(b.status(&[cover]).await, [FileStatus::Idle]);
+    assert_eq!(store.get(&cover), Some(data));
+}
+
 /// Chunks served damaged in any way are never accepted: the file waits as damaged, its row kept,
 /// a download run waits out the backoff, and a fetch tries at once.
 #[tokio::test]
@@ -1466,6 +1534,219 @@ async fn a_field_turned_automatic_has_its_files_downloaded() {
     assert_eq!(b.download(&server).await.unwrap().done, 1);
     assert!(b.store.holds(&text));
     assert_eq!(b.next_download().await, None);
+}
+
+fn automatic_books() -> Replica {
+    Replica::new(
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .file("cover")
+                .file("text"),
+        ])
+        .unwrap(),
+    )
+}
+
+async fn another_reader(path: &std::path::Path, old: &Dev, replica: Replica) -> Dev {
+    Dev {
+        conn: SqliteConnectOptions::new()
+            .filename(path)
+            .foreign_keys(true)
+            .connect()
+            .await
+            .unwrap(),
+        replica,
+        credentials: old.credentials.clone(),
+        store: old.store.clone(),
+    }
+}
+
+#[tokio::test]
+async fn stale_walk_cannot_finish_a_cancelled_walk_under_new_fetch_modes() {
+    overlapping_walks(true).await;
+}
+
+#[tokio::test]
+async fn stale_walk_cannot_drop_a_download_queued_under_new_fetch_modes() {
+    overlapping_walks(false).await;
+}
+
+async fn overlapping_walks(cancel_new: bool) {
+    let (server, [mut sender, joined]) = blob_server().await;
+    let path = support::scratch(&format!("stale-walk-{cancel_new}")).join("receiver.db");
+    let mut old = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+    let cover = sender.write("Middlemarch", "cover", b"cover").await;
+    let text = sender.write("Middlemarch", "text", b"text").await;
+    sender.sync(&server).await.unwrap();
+    assert_eq!(sender.upload(&server).await.unwrap().done, 2);
+    old.sync(&server).await.unwrap();
+    assert_eq!(old.download(&server).await.unwrap().done, 1);
+    assert_eq!(old.status(&[cover, text]).await, [FileStatus::Idle; 2]);
+    assert!(old.queue("fongo_client_downloads").await.is_empty());
+    assert_eq!(old.store.get(&cover), Some(b"cover".to_vec()));
+    assert_eq!(old.store.get(&text), None);
+
+    // Switching the cover back to automatic starts the older walk.
+    old.replica = Replica::new(registry(Fetch::OnDemand));
+    old.replica.install(&mut old.conn).await.unwrap();
+    old.download_up_to(&server, 0).await.unwrap();
+    old.replica = Replica::new(registry(Fetch::Automatic));
+    old.replica.install(&mut old.conn).await.unwrap();
+    let mut new = another_reader(&path, &old, automatic_books()).await;
+    let store = old.store.clone();
+    let first_open = || {
+        store.with(|s| {
+            s.opened.clear();
+            s.stop_at_open = Some(1);
+        });
+        store.gate(Step::Open)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let gate = first_open();
+        let budget = if cancel_new { 0 } else { 1 };
+        let mut stale = std::pin::pin!(old.download_up_to(&server, budget));
+        tokio::select! {
+            () = gate.reached() => {}
+            result = &mut stale => panic!("old walk ended before opening cover: {result:?}"),
+        }
+        store.with(|s| assert_eq!(s.opened, [cover]));
+        new.replica.install(&mut new.conn).await.unwrap();
+        if cancel_new {
+            // Drop the future before the first page can queue anything.
+            let page = first_open();
+            tokio::select! {
+                () = page.reached() => {}
+                result = new.download(&server) => panic!("new walk ended before opening a file: {result:?}"),
+            }
+            assert_eq!(new.status(&[text]).await, [FileStatus::Idle]);
+        } else {
+            assert_eq!(new.download_up_to(&server, 0).await.unwrap().done, 0);
+            assert_eq!(new.status(&[text]).await, [to_download(false, None)]);
+        }
+        assert_eq!(store.get(&text), None);
+        gate.release();
+        stale.await.unwrap();
+    }).await.expect("overlapping walks timed out");
+
+    assert_eq!(store.get(&text), None);
+    assert_eq!(new.download(&server).await.unwrap().done, 1);
+    assert_eq!(new.status(&[cover, text]).await, [FileStatus::Idle; 2]);
+    assert_eq!(store.get(&cover), Some(b"cover".to_vec()));
+    assert_eq!(store.get(&text), Some(b"text".to_vec()));
+}
+
+#[tokio::test]
+async fn stale_walk_cannot_finish_a_restarted_walk_with_the_same_fetch_modes() {
+    let (server, [mut sender, joined]) = blob_server().await;
+    let path = support::scratch("restarted-walk").join("receiver.db");
+    let mut current = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+
+    // The walk orders encoded references. Put the missing text on its own first page.
+    let mut contents = [b"first", b"other"];
+    contents.sort_by_key(|bytes| FileRef::of(*bytes).encode());
+    let [body, image] = contents;
+    let text = sender.write("Middlemarch", "text", body).await;
+    let cover = sender.write("Middlemarch", "cover", image).await;
+    sender.sync(&server).await.unwrap();
+    assert_eq!(sender.upload(&server).await.unwrap().done, 2);
+    current.sync(&server).await.unwrap();
+    assert_eq!(current.download(&server).await.unwrap().done, 1);
+    assert_eq!(current.store.get(&cover), Some(image.to_vec()));
+    assert_eq!(current.store.get(&text), None);
+    assert_eq!(current.status(&[text]).await, [FileStatus::Idle]);
+
+    server.with(|s| s.caps.max_query_ids = Some(1));
+    let mut old = another_reader(&path, &current, automatic_books()).await;
+    old.replica.install(&mut old.conn).await.unwrap();
+    let store = current.store.clone();
+    let stop_at = |number| {
+        store.with(|s| {
+            s.opened.clear();
+            s.stop_at_open = Some(number);
+        });
+        store.gate(Step::Open)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let gate = stop_at(2);
+        let mut stale = std::pin::pin!(old.download_up_to(&server, 0));
+        tokio::select! {
+            () = gate.reached() => {}
+            result = &mut stale => panic!("old walk ended before opening cover: {result:?}"),
+        }
+        store.with(|s| assert_eq!(s.opened, [text, cover]));
+        assert_eq!(current.status(&[text]).await, [to_download(false, None)]);
+
+        // The on-demand reader discards the first page's automatic download.
+        current.replica.install(&mut current.conn).await.unwrap();
+        current.download(&server).await.unwrap();
+        assert_eq!(current.status(&[text]).await, [FileStatus::Idle]);
+        assert_eq!(store.get(&text), None);
+
+        // Return to the original modes but cancel before the first page commits.
+        current.replica = automatic_books();
+        current.replica.install(&mut current.conn).await.unwrap();
+        let restart = stop_at(1);
+        tokio::select! {
+            () = restart.reached() => {}
+            result = current.download(&server) => panic!("restart ended before opening text: {result:?}"),
+        }
+        store.with(|s| assert_eq!(s.opened, [text]));
+        assert_eq!(current.status(&[text]).await, [FileStatus::Idle]);
+        gate.release();
+        assert_eq!(stale.await.unwrap().done, 0);
+    }).await.expect("restarted walk timed out");
+
+    assert_eq!(current.download(&server).await.unwrap().done, 1);
+    assert_eq!(store.get(&text), Some(body.to_vec()));
+    assert_eq!(current.status(&[text]).await, [FileStatus::Idle]);
+}
+
+#[tokio::test]
+async fn stale_fetch_cannot_drop_an_automatic_download_after_eviction() {
+    let (server, [mut sender, joined]) = blob_server().await;
+    let path = support::scratch("stale-fetch").join("receiver.db");
+    let mut slow = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+    let text = sender.write("Middlemarch", "text", b"text").await;
+    sender.sync(&server).await.unwrap();
+    assert_eq!(sender.upload(&server).await.unwrap().done, 1);
+    slow.sync(&server).await.unwrap();
+    assert_eq!(slow.download(&server).await.unwrap().done, 0);
+    assert_eq!(slow.status(&[text]).await, [FileStatus::Idle]);
+    let mut current = another_reader(&path, &slow, Replica::new(registry(Fetch::Automatic))).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let gate = server.hold_if(|request| request.target == CAPABILITIES_PATH, true);
+        let mut delayed = std::pin::pin!(slow.fetch(&server, text));
+        tokio::select! {
+            () = gate.reached() => {}
+            result = &mut delayed => panic!("fetch ended before capabilities: {result:?}"),
+        }
+        assert_eq!(current.status(&[text]).await, [to_download(true, None)]);
+        assert_eq!(
+            current.fetch(&server, text).await.unwrap(),
+            FileStatus::Idle
+        );
+        assert_eq!(current.store.get(&text), Some(b"text".to_vec()));
+        assert_eq!(current.may_drop(&server, &[text]).await, [true]);
+        current.store.evict(&text);
+        assert_eq!(current.status(&[text]).await, [FileStatus::Idle]);
+
+        current.replica = automatic_books();
+        current.replica.install(&mut current.conn).await.unwrap();
+        current.download_up_to(&server, 0).await.unwrap();
+        assert_eq!(current.status(&[text]).await, [to_download(false, None)]);
+        gate.release();
+        delayed.await.unwrap();
+    })
+    .await
+    .expect("overlapping fetches timed out");
+
+    assert_eq!(current.status(&[text]).await, [to_download(false, None)]);
+    assert_eq!(current.store.get(&text), None);
+    assert_eq!(current.download(&server).await.unwrap().done, 1);
+    assert_eq!(current.store.get(&text), Some(b"text".to_vec()));
+    assert_eq!(current.status(&[text]).await, [FileStatus::Idle]);
 }
 
 /// A store that cannot open one file: the walk of the state's references after the tables were

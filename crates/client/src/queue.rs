@@ -152,6 +152,32 @@ pub(crate) async fn add(
     Ok(())
 }
 
+/// A repeated walk under unchanged modes leaves an existing download alone, including
+/// its backoff. Only a run that already holds the row could settle the addition with
+/// an earlier claim. Queue it anew in that case, just as `add` does.
+pub(crate) async fn rediscover_downloads(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    files: &[FileRef],
+    now: u64,
+) -> Result<(), Error> {
+    for file in files {
+        sqlx::query(
+            "INSERT INTO main.fongo_client_downloads (library, hash, size, queued_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0
+             WHERE lease_owner IS NOT NULL",
+        )
+        .bind(&library.0[..])
+        .bind(&file.hash.0[..])
+        .bind(size_of(file)?)
+        .bind(at(now))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Queues for upload, as only the look at the contents the state refers to does, those of `files`
 /// not queued already, in the caller's transaction: a row queued already keeps its wait, its
 /// refusal and its mark.

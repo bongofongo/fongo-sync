@@ -85,6 +85,8 @@ struct Claim {
 }
 
 enum Claimed {
+    /// Another run recorded different fetch modes.
+    Superseded,
     /// No row, or one no longer due where only a due row is taken: another run or connection
     /// finished it or set it aside.
     Gone,
@@ -114,26 +116,39 @@ async fn claim(
     file: &FileRef,
     owner: &[u8; 16],
     now: u64,
-    due_only: bool,
+    queue_digest: Option<&[u8]>,
 ) -> Result<Claimed, Error> {
     let fresh = PartialToken(random_request_nonce().map_err(|_| Error::Randomness)?);
     let size = size_of(file)?;
     write(conn, async |tx: &mut SqliteConnection| {
         let found = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until,
-                    retry_at
+                    retry_at, CASE WHEN ?4 IS NULL THEN 1 ELSE EXISTS (
+                        SELECT 1 FROM main.fongo_client_state
+                         WHERE library = ?1 AND fetch_digest IS ?4
+                    ) END AS modes_match
                FROM main.fongo_client_downloads WHERE {KEY}"
         )))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size)
+        .bind(queue_digest)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(r) = found else {
             return Ok(Claimed::Gone);
         };
+        if !r.try_get::<bool, _>("modes_match")? {
+            return Ok(Claimed::Superseded);
+        }
+        // While an explicit fetch waited, another run may have fulfilled the request
+        // and queued a new automatic download for the same file after eviction.
+        let requested: bool = r.try_get(1)?;
+        if queue_digest.is_none() && !requested {
+            return Ok(Claimed::Gone);
+        }
         let retry_at: i64 = r.try_get(7)?;
-        if due_only && retry_at > at(now) {
+        if queue_digest.is_some() && retry_at > at(now) {
             return Ok(Claimed::Gone);
         }
         let chunks_done = queue::count_of(r.try_get(2)?)?;
@@ -168,7 +183,7 @@ async fn claim(
             accepting,
             chunks_done,
             added: r.try_get(0)?,
-            requested: r.try_get(1)?,
+            requested,
             stale,
         }))
     })
@@ -402,7 +417,7 @@ pub async fn download<T: Transport, S: FileStore>(
     if !run.caps.blobs {
         return Ok(report);
     }
-    rescan(&run, conn, store).await?;
+    let digest = rescan(&run, conn, store).await?;
     let (mut taken, mut after, mut read) = (0, None, max_files);
     'run: while taken < max_files {
         let rows = queue::due(
@@ -420,8 +435,12 @@ pub async fn download<T: Transport, S: FileStore>(
                 break 'run;
             }
             let away = report.away;
-            let came = download_row(&run, conn, store, row, &mut report, true).await?;
-            if !matches!(came, Came::Gone) && report.away == away {
+            match download_row(&run, conn, store, row, &mut report, Some(&digest)).await? {
+                Came::Superseded => break 'run,
+                Came::Gone => continue,
+                Came::Busy(_) | Came::Worked => {}
+            }
+            if report.away == away {
                 taken += 1;
             }
         }
@@ -479,7 +498,7 @@ pub async fn fetch<T: Transport, S: FileStore>(
             store,
             &row,
             &mut TransferReport::default(),
-            false,
+            None,
         )
         .await?
     {
@@ -496,6 +515,8 @@ pub async fn fetch<T: Transport, S: FileStore>(
 
 /// What a run that came to a row did.
 enum Came {
+    /// Stop taking rows under the old fetch modes.
+    Superseded,
     /// Nothing: the row was gone, or no longer due where only a due row is taken.
     Gone,
     /// Nothing: another run holds the row, having made this progress.
@@ -504,17 +525,20 @@ enum Came {
     Worked,
 }
 
-/// Works on one row, where it is due or `due_only` is false.
+/// Queue runs claim only due rows under the digest returned by their rescan. Checking
+/// inside the claim protects newly queued work even if modes changed after listing it.
+/// Explicit fetch passes `None` and bypasses backoff only while the row is still requested.
 async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
     row: &Queued,
     report: &mut TransferReport,
-    due_only: bool,
+    queue_digest: Option<&[u8]>,
 ) -> Result<Came, Error> {
     let (library, owner) = (run.library, &run.token);
-    let claim = match claim(conn, library, &row.file, owner, run.now(), due_only).await? {
+    let claim = match claim(conn, library, &row.file, owner, run.now(), queue_digest).await? {
+        Claimed::Superseded => return Ok(Came::Superseded),
         Claimed::Gone => return Ok(Came::Gone),
         Claimed::Busy { chunks_done } => return Ok(Came::Busy(chunks_done)),
         Claimed::Mine(claim) => claim,
