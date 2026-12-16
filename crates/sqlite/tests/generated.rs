@@ -1327,6 +1327,109 @@ async fn the_ledger_distinguishes_a_split_edit_from_a_transferred_maximum() {
     }
 }
 
+/// Losing the only holder of a maximum requires a copy on each survivor,
+/// even if the application edited the score after deleting the owner.
+#[tokio::test]
+async fn the_ledger_distinguishes_missing_copies_from_an_already_held_maximum() {
+    use fongo_sync_sqlite::core::Value;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        Complete,
+        MissingFirst,
+        MissingLast,
+        MissingBoth,
+        AlreadyHeld,
+        HigherEdit,
+    }
+
+    for case in [
+        Case::Complete,
+        Case::MissingFirst,
+        Case::MissingLast,
+        Case::MissingBoth,
+        Case::AlreadyHeld,
+        Case::HigherEdit,
+    ] {
+        let (mut nodes, mut hub, members) = merged_members().await;
+        let mut tally = Tally::default();
+        nodes[0]
+            .run("INSERT INTO c1 SELECT 20, id, 17, 13, 6 FROM c0 WHERE f0 = 3")
+            .await;
+        nodes[0].push(&mut hub, None, &mut tally).await.unwrap();
+        exchange(&mut nodes, &mut hub, &mut tally).await.unwrap();
+
+        let source = hub
+            .iter()
+            .find(|c| c.gid == members[1] && c.field == "f3")
+            .unwrap()
+            .clone();
+        assert_eq!(source.value, Value::Int(9));
+        let copies = [members[0], members[2]].map(|gid| Change {
+            gid,
+            ..source.clone()
+        });
+        let n = &mut nodes[2];
+        if case == Case::AlreadyHeld {
+            // Deliver the winning write to just one survivor before the loss.
+            hub.push(copies[0].clone());
+            n.pull(&hub, None, &mut tally).await.unwrap();
+        }
+        let score = if case == Case::HigherEdit { 10 } else { 7 };
+        n.run("DELETE FROM c0 WHERE f0 = 2").await;
+        n.run(&format!("UPDATE c1 SET f3 = {score} WHERE f1 = 5"))
+            .await;
+        n.book
+            .before(&mut n.conn, &n.replica, &n.taken)
+            .await
+            .unwrap();
+        n.replica.collect_reported(&mut n.conn).await.unwrap();
+        let mut out = n
+            .replica
+            .outbox(&mut n.conn, u32::MAX)
+            .await
+            .unwrap()
+            .changes;
+        let due = !matches!(case, Case::AlreadyHeld | Case::HigherEdit);
+        assert_eq!(out.len(), if due { 6 } else { 4 }, "{case:?}");
+        let edit = out
+            .iter()
+            .find(|c| c.field == "f3" && c.value == Value::Int(score))
+            .unwrap()
+            .clone();
+        for &gid in &members {
+            assert!(out.contains(&Change {
+                gid,
+                ..edit.clone()
+            }));
+        }
+        for copy in &copies {
+            assert_eq!(out.contains(copy), due, "{case:?}");
+        }
+
+        // Remove only the specified transfers from the ledger input.
+        match case {
+            Case::MissingFirst => out.retain(|c| c != &copies[0]),
+            Case::MissingLast => out.retain(|c| c != &copies[1]),
+            Case::MissingBoth => out.retain(|c| !copies.contains(c)),
+            _ => {}
+        }
+        let verdict = n
+            .book
+            .sent(&mut n.conn, &n.replica, &n.taken, &out, hub.len())
+            .await;
+        if matches!(
+            case,
+            Case::MissingFirst | Case::MissingLast | Case::MissingBoth
+        ) {
+            let err = verdict.unwrap_err();
+            assert!(err.contains("missing copy"), "{case:?} {err}");
+        } else {
+            verdict.unwrap_or_else(|e| panic!("{case:?} {e}"));
+        }
+    }
+}
+
 /// Two different members hold the winning fields. A step that loses either
 /// owner must take the other pending loss into account before copying to any
 /// survivor. An edit to the visible row competes with one of those writes.

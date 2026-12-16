@@ -1164,6 +1164,20 @@ impl Book {
                 .cloned(),
         );
         let incoming = &taken[self.taken_before..];
+        if incoming.is_empty()
+            && let Some(copy) = missing_max_copy(
+                &schema,
+                &self.entries[first_entry..],
+                &held[..start],
+                &held,
+                sent,
+            )
+        {
+            return Err(format!(
+                "ledger: replica {} missing copy: {copy:?}",
+                self.node
+            ));
+        }
         if !bundles.is_empty() && !incoming.is_empty() {
             let local = model::merge(&schema, &held);
             self.history.step(hub_len, &held[..start], local, &held);
@@ -1306,6 +1320,99 @@ fn unattributed_edit<'a>(
             })
         {
             return Some(ch);
+        }
+    }
+    None
+}
+
+/// A local deletion can take the sole holder of an edited maximum out
+/// of a group. Reconstruct both ends without any of the candidate copies.
+fn missing_max_copy(
+    schema: &Schema,
+    acts: &[Entry],
+    prior: &[Change],
+    local: &[Change],
+    sent: &[Change],
+) -> Option<Change> {
+    if !acts.iter().any(|e| matches!(e.act, Act::Deleted(_))) {
+        return None;
+    }
+    let mut states = None;
+    let mut checked = BTreeSet::new();
+    for edit in acts {
+        let Act::Set(fields) = &edit.act else {
+            continue;
+        };
+        let c = schema.collection(&edit.collection).unwrap();
+        for f in &c.fields {
+            let field = &f.name;
+            if !fields.contains(field)
+                || f.strategy != Strategy::Max
+                || f.kind != FieldKind::Plain
+                || c.stays(field)
+                || c.together.iter().any(|set| set.contains(field))
+            {
+                continue;
+            }
+            let (before, after) = states
+                .get_or_insert_with(|| (model::merge(schema, prior), model::merge(schema, local)));
+            let Some(old) = before.entities.get(&edit.gid).filter(|e| e.live) else {
+                continue;
+            };
+            let group = old.canonical;
+            if !checked.insert((group, field)) {
+                continue;
+            }
+            // Restrict the check to a stable group with one owner loss.
+            let members = |state: &Merge| {
+                state
+                    .entities
+                    .iter()
+                    .filter_map(|(&g, e)| (e.live && e.canonical == group).then_some(g))
+                    .collect::<BTreeSet<_>>()
+            };
+            let was = members(before);
+            let live = members(after);
+            if live.is_empty() || !live.is_subset(&was) || was.len() != live.len() + 1 {
+                continue;
+            }
+            let dead = *was.difference(&live).next().unwrap();
+            let lost = &after.entities[&dead];
+            if lost.canonical != group
+                || matches!(lost.registers.get(DELETED), Some((Value::Int(1), _)))
+            {
+                continue;
+            }
+            let Some((value, clock)) = before.entities[&dead].registers.get(field) else {
+                continue;
+            };
+            // A surviving holder of the same write suppresses the transfer
+            // for the whole group, as does a better value or a later tie.
+            if live.iter().any(|g| {
+                after.entities[g]
+                    .registers
+                    .get(field)
+                    .is_some_and(|(v, k)| v.total_cmp(value).then_with(|| k.cmp(clock)).is_ge())
+            }) {
+                continue;
+            }
+            for gid in live {
+                if !sent.iter().any(|ch| {
+                    ch.collection == edit.collection
+                        && ch.gid == gid
+                        && ch.field == *field
+                        && ch.clock == *clock
+                        && ch.value.total_cmp(value).is_eq()
+                }) {
+                    return Some(Change {
+                        collection: edit.collection.clone(),
+                        gid,
+                        field: field.clone(),
+                        clock: *clock,
+                        value: value.clone(),
+                    });
+                }
+            }
         }
     }
     None

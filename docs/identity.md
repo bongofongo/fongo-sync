@@ -118,6 +118,16 @@ possible source. It does not decide whether a copy was due or detect all
 extras at a clock used within the same group. The directed tests also
 compare entire outboxes.
 
+The ledger also checks for missing copies of an edited maximum on a local
+collect with a deletion and no incoming batch. It reconstructs the live
+group from prior changes and local acts, excluding the transfers under
+test. When one member loses its owner and the rest of the group stays
+together, its old maximum must reach every survivor at the original clock
+if it still beats every survivor's register. If even one survivor already
+holds that write, or the new edit wins, no transfer is required. The test
+removes either copy and then both from the ledger input. This check covers
+plain maximum fields outside together sets that can move between members.
+
 These are bounded implementation checks. The Lean laws do not prove which
 transfers the adapter generates. The ledger still observes a collect loop
 as one step. These cases leave the database alone between calls and take
