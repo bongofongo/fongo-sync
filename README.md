@@ -25,8 +25,11 @@ Choose where to start.
 
 The SQLite adapter and crates that depend on it require Rust 1.94 and sqlx 0.9.1 or later
 in the 0.9 series. Applications sharing a connection must use the same sqlx version. The
-workspace pins `libsqlite3-sys` to 0.39.1 so the adapter uses the same SQLite handle as sqlx.
-Check other SQLite bindings when upgrading. The core and protocol do not depend on sqlx.
+workspace accepts `libsqlite3-sys` 0.39.1 up to, not including, 0.41.0 (the range sqlx-sqlite 0.9.1
+allows, from the first release that bundles SQLite 3.54.1), so the adapter uses the same SQLite
+handle as sqlx. Only one crate may link `sqlite3`, so an application that also uses rusqlite needs
+one whose `libsqlite3-sys` requirement falls in that range: rusqlite 0.42 and 0.43 (0.40.x) do;
+0.41 (0.39) does; 0.44 (0.41) does not. Check other SQLite bindings when upgrading. The core and protocol do not depend on sqlx.
 
 An application declares its synced tables in a `Registry`, calls `Replica::install` when it opens
 its database, `Replica::collect` to turn local writes into changes, and `Replica::apply` to merge
