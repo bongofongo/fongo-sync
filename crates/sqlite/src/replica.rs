@@ -97,11 +97,12 @@ pub struct Collected {
 /// wrote to them as it keeps the held row's write; a row naming one that was sent before is
 /// collected as usual. A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
 /// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
-/// reported in [`Applied::held`], until the write fits; a delete then removes the row. A value
-/// a registry upgrade finds in a column it newly declares is held the same way, with the values
-/// found in its set of fields that change together, which go with the write that releases it, while the row's other found values are sent as the oldest
-/// writes; until the application writes the row again it is sent as found, as the oldest write,
-/// once it fits. A natural row moved to another key is two rows here: the removal at the old key is
+/// reported in [`Applied::held`], until the write fits; a delete then removes the row. A value a
+/// registry upgrade finds in a column it newly declares is held the same way, with the values found
+/// in its set of fields that change together, which go with the write that releases it, while the
+/// row's other found values are sent as the oldest writes; until the application writes the row
+/// again it is sent as found, as the oldest write, once it fits. A natural row moved to another key
+/// is two rows here: the removal at the old key is
 /// collected, and only the row at the new key is held.
 ///
 /// While a row is held the database has a write not yet sent, so the device never settles: no

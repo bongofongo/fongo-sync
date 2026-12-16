@@ -634,10 +634,11 @@ retired anywhere in the library is deleted, and `may_drop` answers no on that de
 value is shortened.
 
 Before any sync has recorded a limit, a collect knows only the replica's own, none by default:
-a first install over rows already in the tables, or any collect made before the first sync,
-collects a long value into the outbox, as does a registry upgrade that declares a field over a
-column holding one. Such a change, one collected before the server lowered its limit, and one put in the outbox again by `resend_all` after the server lowered it (a value
-of this device's or one it received, sent while the limit was higher), stops the device from
+a first install over rows already in the tables, or any collect made before the first sync, collects
+a long value into the outbox, as does a registry upgrade that declares a field over a column holding
+one. Such a change, one collected before the server lowered its limit, and one put in the outbox
+again by `resend_all` after the server lowered it (a value of this device's or one it received, sent
+while the limit was higher), stops the device from
 sending: every sync fails with `ChangeTooLarge`, naming the
 collection, field, entity and local row, and goes on applying what it receives. It cannot be
 taken back to wait in its row, because collecting made it this replica's own: merged into what
