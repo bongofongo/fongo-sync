@@ -3796,3 +3796,120 @@ async fn a_row_still_named_by_a_row_whose_write_was_refused_is_not_removed() {
         ["first on Middlemarch"]
     );
 }
+
+/// B matches A on one key and C on another. After B and C merge, only their
+/// winning values can match A. An alias already made survives either winner.
+#[tokio::test]
+async fn two_identity_keys_match_the_values_the_group_still_shows() {
+    const A: Gid = Gid([1; 16]);
+    const B: Gid = Gid([2; 16]);
+    const C: Gid = Gid([3; 16]);
+    const ROWS: &str = "SELECT k1 || k2 FROM items ORDER BY k1, k2";
+
+    async fn items() -> Peer {
+        let schema =
+            &["CREATE TABLE items (id INTEGER PRIMARY KEY, k1 TEXT UNIQUE, k2 TEXT UNIQUE)"];
+        let registry = Registry::new(vec![
+            Collection::minted("items", "items", "id")
+                .field("k1")
+                .field("k2")
+                .identity(&["k1"])
+                .identity(&["k2"]),
+        ])
+        .unwrap();
+        let mut p = Peer::bare(schema, registry).await;
+        p.replica.install(&mut p.conn).await.unwrap();
+        p
+    }
+
+    fn item(gid: Gid, first: &str, second: &str, at: u64) -> [Change; 3] {
+        [
+            change("items", gid, DELETED, Value::Int(0), at),
+            change("items", gid, "k1", Value::Text(first.into()), at),
+            change("items", gid, "k2", Value::Text(second.into()), at),
+        ]
+    }
+
+    async fn apply(p: &mut Peer, changes: &[Change]) {
+        let applied = p.replica.apply(&mut p.conn, changes).await.unwrap();
+        assert_eq!(applied.waiting, 0, "{applied:#?}");
+    }
+
+    async fn aliases(p: &mut Peer, expected: &[(Gid, Gid)]) -> Vec<Change> {
+        let out = p.replica.outbox(&mut p.conn, u32::MAX).await.unwrap();
+        let mut pairs = Vec::new();
+        for c in &out.changes {
+            assert_eq!(c.collection, "items");
+            assert_eq!(c.field, ALIAS);
+            let Value::Ref(to) = &c.value else {
+                panic!("expected an alias, got {c:?}");
+            };
+            pairs.push((c.gid, *to));
+        }
+        pairs.sort_unstable();
+        assert_eq!(pairs, expected);
+        out.changes
+    }
+
+    for (b_at, c_at, winner) in [(20, 30, "yb"), (30, 20, "xb")] {
+        let mut whole = items().await;
+        let mut split = items().await;
+        let mut writes = item(B, "x", "b", b_at).to_vec();
+        writes.extend(item(C, "y", "b", c_at));
+        let cut = writes.len();
+        writes.extend(item(A, "x", "a", 10));
+
+        apply(&mut whole, &writes).await;
+        assert_eq!(whole.lines(ROWS).await, [winner]);
+        let both = [(B, A), (C, B)];
+        let from_whole = aliases(&mut whole, &both).await;
+
+        apply(&mut split, &writes[..cut]).await;
+        assert_eq!(split.lines(ROWS).await, [winner]);
+        let bc = aliases(&mut split, &[(C, B)]).await;
+        apply(&mut split, &writes[cut..]).await;
+        let from_split = if c_at > b_at {
+            assert_eq!(split.lines(ROWS).await, ["xa", "yb"]);
+            // A declaration cannot override a disagreement on a populated identity.
+            let (_, a) = split
+                .replica
+                .group_of(&mut split.conn, "items", A)
+                .await
+                .unwrap();
+            let (_, b) = split
+                .replica
+                .group_of(&mut split.conn, "items", B)
+                .await
+                .unwrap();
+            let result = split
+                .replica
+                .declare_same(&mut split.conn, "items", &a.unwrap(), &b.unwrap())
+                .await;
+            assert!(matches!(
+                result,
+                Err(fongo_sync_sqlite::Error::Refused(
+                    fongo_sync_sqlite::Refusal::Identity { .. }
+                ))
+            ));
+            assert_eq!(split.lines(ROWS).await, ["xa", "yb"]);
+            let sent = aliases(&mut split, &[(C, B)]).await;
+            assert_eq!(sent, bc);
+            sent
+        } else {
+            // Control: B still supplies x, so A joins even on the second apply.
+            assert_eq!(split.lines(ROWS).await, ["xb"]);
+            aliases(&mut split, &both).await
+        };
+
+        apply(&mut whole, &from_split).await;
+        apply(&mut split, &from_whole).await;
+        for p in [&mut whole, &mut split] {
+            assert_eq!(p.lines(ROWS).await, [winner]);
+            for gid in [A, B, C] {
+                let (group, key) = p.replica.group_of(&mut p.conn, "items", gid).await.unwrap();
+                assert_eq!(group, A);
+                assert!(key.is_some());
+            }
+        }
+    }
+}

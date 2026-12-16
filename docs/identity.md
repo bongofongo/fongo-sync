@@ -33,6 +33,24 @@ NULL, a fresh id has no previous value to clear. A known id needs an explicit
 NULL so its previous value stays gone. The natural-key test below checks
 both cases with either child id sorting first.
 
+## When two identity keys overlap
+
+Suppose items have two separate identity keys. With A = (x, a),
+B = (x, b) and C = (y, b) in one apply, the replica sees both matches at
+once. It emits aliases joining A to B on x and B to C on b.
+
+Now apply B and C first, then A, keeping A's writes oldest. If C wrote
+last, the merged row shows (y, b). The group has relinquished x, so A
+stays separate. If B wrote last, the row still shows (x, b) and A joins.
+The [SQLite test](../crates/sqlite/tests/regressions.rs) checks both clock
+orders and exchanges the aliases. Both replicas then show one row.
+
+An alias is irreversible, even when the matching value changes. A historical
+value alone reserves no key. In the split case with two rows, both keys
+are populated and disagree. Calling `declare_same` then returns
+`Refusal::Identity` and leaves both rows intact. Applications that need
+historical identifiers must preserve that evidence separately.
+
 ## What to exchange
 
 Keep sending changes the replica produces while applying incoming changes.
