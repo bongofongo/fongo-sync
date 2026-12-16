@@ -224,5 +224,5 @@ pub use sync::{
     Apply, Blocked, Newer, Pace, Refusal, Refused, SyncReport, Unknown, check_connection,
     max_envelope, merge_applied, sync, sync_with,
 };
-pub use transfer::{TransferReport, upload};
+pub use transfer::{TransferReport, next_download_at, upload};
 pub use transport::{Method, Request, Response, Transport, TransportError};

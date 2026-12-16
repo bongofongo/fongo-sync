@@ -15,8 +15,8 @@ use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
     StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
-    file_status, join_library, library_status, list_devices, may_drop, note_files, queued_uploads,
-    remove_device, sync, upload,
+    file_status, join_library, library_status, list_devices, may_drop, next_download_at,
+    note_files, queued_uploads, remove_device, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -116,6 +116,12 @@ impl Dev {
         let file = self.store.put(bytes);
         self.book(title, field, file).await;
         file
+    }
+
+    async fn next_download(&mut self) -> Option<u64> {
+        next_download_at(&mut self.conn, &self.replica, self.credentials.library_id())
+            .await
+            .unwrap()
     }
 
     async fn download(&mut self, server: &Server) -> Result<TransferReport, Error> {
@@ -1093,6 +1099,74 @@ async fn answers_with_fields_from_a_later_version_are_understood() {
     );
 }
 
+#[tokio::test]
+async fn the_earliest_retry_counts_even_while_leased_and_before_a_requested_file() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let cover = a.write("Middlemarch", "cover", &bytes(21, 900)).await;
+    let text = a.write("Romola", "text", &bytes(22, 400)).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.download_up_to(&server, 0).await.unwrap();
+    assert_eq!(b.next_download().await, Some(0));
+    let first = server.time() + 3_600;
+    assert_eq!(b.download(&server).await.unwrap().parked, 1);
+    server.advance(10);
+    b.fetch(&server, text).await.unwrap();
+    sqlx::query("UPDATE fongo_client_downloads SET lease_owner = zeroblob(16), lease_until = ? WHERE hash = ?")
+        .bind((first + 100) as i64)
+        .bind(&cover.hash.0[..])
+        .execute(&mut b.conn)
+        .await
+        .unwrap();
+    assert_eq!(b.next_download().await, Some(first));
+    a.upload(&server).await.unwrap();
+    server.advance(3_600);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(b.store.holds(&text));
+    assert_eq!(b.next_download().await, Some(first));
+    server.advance(100);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(b.next_download().await, None);
+}
+
+#[tokio::test]
+async fn checking_for_a_walk_never_creates_or_upgrades_tables() {
+    let (server, [mut a, _]) = blob_server().await;
+    sqlx::query("PRAGMA query_only = ON")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(a.next_download().await, Some(0));
+    sqlx::query("PRAGMA query_only = OFF")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    a.download(&server).await.unwrap();
+    assert_eq!(a.next_download().await, None);
+    let other = fongo_sync_client::protocol::LibraryId([9; 16]);
+    assert_eq!(
+        next_download_at(&mut a.conn, &a.replica, other)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    for sql in [
+        "UPDATE fongo_client_state SET rescan = 2",
+        "UPDATE fongo_client_state SET rescan = 0, fetch_digest = NULL",
+    ] {
+        sqlx::query(sql).execute(&mut a.conn).await.unwrap();
+        assert_eq!(a.next_download().await, Some(0));
+    }
+    a.download(&server).await.unwrap();
+    as_layout_six(&mut a).await;
+    sqlx::query("PRAGMA query_only = ON")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(a.next_download().await, Some(0));
+}
+
 /// A file asked for before it is on the server waits as not on the server, with the request
 /// kept; once uploaded, a later download run fetches it, whatever its mode.
 #[tokio::test]
@@ -1377,6 +1451,7 @@ async fn a_field_turned_automatic_has_its_files_downloaded() {
     b.sync(&server).await.unwrap();
     assert_eq!(b.download(&server).await.unwrap().done, 0);
     assert!(!b.store.holds(&text));
+    assert_eq!(b.next_download().await, None);
     b.replica = Replica::new(
         Registry::new(vec![
             Collection::minted("books", "books", "id")
@@ -1387,8 +1462,10 @@ async fn a_field_turned_automatic_has_its_files_downloaded() {
         .unwrap(),
     );
     b.replica.install(&mut b.conn).await.unwrap();
+    assert_eq!(b.next_download().await, Some(0));
     assert_eq!(b.download(&server).await.unwrap().done, 1);
     assert!(b.store.holds(&text));
+    assert_eq!(b.next_download().await, None);
 }
 
 /// A store that cannot open one file: the walk of the state's references after the tables were

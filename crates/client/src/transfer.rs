@@ -272,6 +272,56 @@ fn fetch_digest(replica: &Replica) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
+/// When to check [`crate::download`] again for `library`, in Unix seconds. Reads one local
+/// snapshot without creating or upgrading tables, opening files or contacting the server.
+///
+/// Returns the earliest queued retry time, including files leased by another run. `Some(0)`
+/// means check on the next turn, including when the client tables need initialising or
+/// upgrading, the library has no state yet, a rescan is pending or the fetch modes have
+/// changed or never been recorded. `None` means no queued download or rescan in this snapshot.
+///
+/// Recheck after writes (including on other connections), syncs, transfers, configuration
+/// changes and clock adjustments. Keep scheduling sync separately to discover new work.
+/// This offline hint cannot tell whether the server currently offers files. A due file may
+/// still be leased or the store unavailable. If a run makes no progress, wait for a change
+/// or use a retry delay to avoid a busy loop.
+pub async fn next_download_at(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    library: LibraryId,
+) -> Result<Option<u64>, Error> {
+    let mut tx = crate::begin::reading(conn).await?;
+    let read = async {
+        if !state::current(&mut tx).await? {
+            return Ok(Some(0));
+        }
+        state::check_moved(&mut tx, library).await?;
+        // Only a completed walk with these fetch modes lets us rely on the queue alone.
+        let walked = sqlx::query(
+            "SELECT 1 FROM main.fongo_client_state
+              WHERE library = ? AND rescan = 0 AND fetch_digest IS ?",
+        )
+        .bind(&library.0[..])
+        .bind(fetch_digest(replica))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if walked.is_none() {
+            return Ok(Some(0));
+        }
+        let first: Option<i64> = sqlx::query_scalar(
+            "SELECT retry_at FROM main.fongo_client_downloads
+              WHERE library = ? ORDER BY retry_at LIMIT 1",
+        )
+        .bind(&library.0[..])
+        .fetch_optional(&mut *tx)
+        .await?;
+        Ok(first.map(|at| u64::try_from(at).unwrap_or(0)))
+    }
+    .await;
+    tx.rollback().await?;
+    read
+}
+
 /// Walks the state's references into the contents the state refers to and the download queue
 /// while the tables say to: after an upgrade from a layout that kept no queues, and whenever the
 /// registry's fetch modes differ from those of the last walk. A file fetched automatically that

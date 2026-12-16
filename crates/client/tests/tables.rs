@@ -141,6 +141,15 @@ async fn tables_of_a_later_layout_are_refused_before_reaching_the_server() {
         fongo_sync_client::cursor(&mut a.conn, id).await,
         Err(Error::NewerClientTables { .. })
     ));
+    assert!(matches!(
+        fongo_sync_client::next_download_at(&mut a.conn, &a.replica, id).await,
+        Err(Error::NewerClientTables { .. })
+    ));
+    a.run("INSERT INTO fongo_client_meta VALUES (7)").await;
+    assert!(matches!(
+        fongo_sync_client::next_download_at(&mut a.conn, &a.replica, id).await,
+        Err(Error::Database(fongo_sync_sqlite::Error::Corrupt(_)))
+    ));
 }
 
 /// The tables as a build of layout 2 makes them, and its record of their layout.

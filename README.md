@@ -815,6 +815,14 @@ any value held names it, at any size.
 Values that may be file references are indexed in the kernel's tables, so each of these is a
 few indexed lookups per file and a read of the rows held back, never a scan of the library.
 
+To schedule downloads locally, call `next_download_at(conn, replica, library)`.
+A timestamp in Unix seconds tells you when the earliest queued file is due.
+Zero also covers a pending scan or setup. With no work in this snapshot you get
+`None`. Recheck after sync, local changes, transfers, changes to fetch modes
+and clock adjustments. Keep syncing to discover new work. Space out retries
+when a file is leased or a run makes no progress. The hint never contacts
+the server. Call `download` directly to check what the server offers.
+
 The client moves files' bytes through two durable queues, filled by the envelopes it seals, by
 the files each operation makes an automatic field name (`FileChanges::automatic`), by the files
 a claim finds missing, by `fetch`, by a walk of the state's references after an upgrade or a

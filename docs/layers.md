@@ -15,8 +15,11 @@ cargo run --locked -p fongo-sync-app --example sightings
 ```
 
 - Supply a registry and migrations. [`Library::open`](../crates/app/src/library.rs)
-  suspends capture around migrations on a synced database, resumes capture
-  and installs the registry. Check `Opened::problem` before proceeding.
+  runs migrations alone until sync is enabled. Registration enables capture.
+  On a synced database, open suspends capture around migrations and resumes
+  with the registry. Check `Opened::problem` and any pre-migration collection
+  issue in `collect_before`. When `more` is set, call `Library::settle` or
+  let the next sync continue the work.
 - Supply a protected `CredentialStore`. The library saves credentials before
   asking the server to create or join. If the reply is lost while sync is
   still off, repeat the operation with the same store and server. For a join,

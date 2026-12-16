@@ -422,6 +422,14 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
     .bind(&library.0[..])
     .execute(&mut *conn)
     .await?;
+    check_moved(conn, library).await
+}
+
+/// Refuses a library this database moved from, reading only the current layout.
+pub(crate) async fn check_moved(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<(), Error> {
     let moved: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT moved_to FROM main.fongo_client_moved WHERE library = ?")
             .bind(&library.0[..])
