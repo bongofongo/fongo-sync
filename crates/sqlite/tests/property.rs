@@ -647,6 +647,10 @@ impl Peer {
         }
         let schema = self.replica.registry().model_schema();
         let now = model::merge(&schema, &self.holding().await);
+        self.judge_snapshot(&schema, now)
+    }
+
+    fn judge_snapshot(&mut self, schema: &model::Schema, now: model::Merge) -> Result<(), String> {
         let Some(was) = self.judged_at.replace(now.clone()) else {
             return Ok(());
         };
@@ -787,6 +791,66 @@ impl Peer {
         )
     }
 
+    /// Observe the collect inside a single apply. Facts::keep attempts one claim even for
+    /// duplicates. merge_unless keeps a whole batch before sending every local change.
+    /// Thus the counts balance at the end of collect. Incoming facts are never sent,
+    /// so later local batches (rehomes and settle aliases) cannot restore that balance.
+    /// This relies on that ordering, admitted local writes and storable property inputs.
+    async fn watch_collect(&mut self) {
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE apply_counts (kept INTEGER, sent INTEGER, prefix INTEGER);
+             INSERT INTO apply_counts VALUES (0, 0, 0);
+             CREATE TEMP TRIGGER count_kept BEFORE INSERT ON main.fongo_claims BEGIN
+                 UPDATE apply_counts SET kept = kept + 1;
+             END;
+             CREATE TEMP TRIGGER count_sent AFTER INSERT ON main.fongo_outbox BEGIN
+                 UPDATE apply_counts SET sent = sent + 1,
+                     prefix = CASE WHEN sent + 1 = kept THEN kept ELSE prefix END;
+             END;",
+        )
+        .execute(&mut self.conn)
+        .await
+        .unwrap();
+    }
+
+    async fn judge_collect(&mut self, batch: &[Change], sent: &[Change]) -> Result<(), String> {
+        let (kept, appended, prefix): (i64, i64, i64) =
+            sqlx::query_as("SELECT kept, sent, prefix FROM temp.apply_counts")
+                .fetch_one(&mut self.conn)
+                .await
+                .unwrap();
+        sqlx::raw_sql(
+            "DROP TRIGGER temp.count_kept;
+             DROP TRIGGER temp.count_sent;
+             DROP TABLE temp.apply_counts;",
+        )
+        .execute(&mut self.conn)
+        .await
+        .unwrap();
+
+        let schema = self.replica.registry().model_schema();
+        let admitted = batch
+            .iter()
+            .filter(|ch| fongo_sync_sqlite::core::source::admit(&schema, ch).is_some())
+            .count();
+        assert_eq!(appended as usize, sent.len());
+        assert_eq!(kept as usize, sent.len() + admitted);
+        assert!((0..=appended).contains(&prefix));
+        let held = self.held_before.as_ref().unwrap();
+        if self.judged_at.is_none() {
+            self.judged_at = Some(model::merge(&schema, held));
+        }
+        // With no admitted input there is no distinct incoming transition. The final
+        // snapshot in midway judges the entire balanced prefix in that case.
+        if admitted == 0 {
+            assert_eq!(prefix, appended);
+            return Ok(());
+        }
+        let mut held = held.clone();
+        held.extend_from_slice(&sent[..prefix as usize]);
+        self.judge_snapshot(&schema, model::merge(&schema, &held))
+    }
+
     async fn apply(&mut self, batch: &[Change]) -> Result<(), String> {
         self.living().await?;
         self.held_before = Some(self.holding().await);
@@ -802,7 +866,15 @@ impl Peer {
         self.writes
             .before(&mut self.conn, &self.replica, &self.taken)
             .await;
+        if self.judging {
+            self.watch_collect().await;
+        }
         let applied = self.replica.apply(&mut self.conn, batch).await.unwrap();
+        let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
+        if self.judging {
+            self.judge_collect(batch, &outbox.changes[waiting..])
+                .await?;
+        }
         self.writes.touched(&applied.touched);
         self.writes.after(&mut self.conn, &self.replica).await;
         if !self.world.shared() && !applied.shared.is_empty() {
@@ -812,7 +884,6 @@ impl Peer {
             ));
         }
         self.midway().await?;
-        let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
         let mut brought = support::files::carried(batch);
         brought.extend(support::files::carried(&outbox.changes[waiting..]));
         support::files::reported(&before, &self.files, &applied.files, Some(&brought))
@@ -3308,6 +3379,105 @@ fn a_reference_sent_while_its_row_waits_on_a_later_write_counts_as_sent() {
         (3, SetTitle(0, 0)),
     ];
     run(9069292581118449834, &script).unwrap();
+}
+
+/// Collect loses holders of the winning ISBN with their shelf. Another live member
+/// still holds that exact write until the incoming batch deletes it directly.
+#[test]
+fn a_surviving_isbn_holder_is_deleted_by_the_incoming_batch() {
+    use Op::*;
+    let script = vec![
+        (0, Sync),
+        (1, WrittenAsItDies(4, 0, 1, true, true)),
+        (0, WrittenAsItDies(0, 2, 0, true, true)),
+        (1, WrittenAsItDies(4, 1, 1, false, true)),
+        (0, AddBook(0, 1, 3)),
+        (1, WrittenAsItDies(4, 1, 1, true, true)),
+        (0, AddBook(1, 0, 1)),
+        (0, AddBook(4, 0, 3)),
+        (0, WrittenAsItDies(2, 1, 0, true, true)),
+        (1, Sync),
+        (0, WrittenAsItDies(5, 2, 0, true, true)),
+        (0, Push),
+        (1, WrittenAsItDies(0, 0, 1, false, true)),
+        (1, AddBook(1, 2, 3)),
+        (1, Sync),
+        (0, AddNote(4, 2)),
+        (0, Sync),
+        (1, AddShelf(0)),
+        (1, WrittenAsItDies(1, 0, 0, true, true)),
+        (1, WrittenAsItDies(1, 2, 0, true, true)),
+        (1, DeleteBook(5)),
+        (1, AddBook(4, 1, 2)),
+        (1, WrittenAsItDies(4, 0, 0, false, true)),
+        (0, WrittenAsItDies(3, 0, 1, true, true)),
+        (1, AddTag(3, 1)),
+        (0, Push),
+        (1, Sync),
+        (0, WrittenAsItDies(2, 1, 0, false, true)),
+        (1, Deliver(5169893435321542547, false, true)),
+        (0, Deliver(14988220302001848473, true, false)),
+    ];
+    run_dying(true, 3801354108219273113, 40, 0, &script).unwrap();
+}
+
+/// Only B holds the ISBN when its shelf goes away. A must receive the original
+/// write during collect, even though the incoming batch deletes B directly.
+#[tokio::test]
+async fn the_last_isbn_holder_lends_before_its_direct_deletion() {
+    let world = World::stepping_back(1, 0, 0);
+    let mut peer = Peer::new(&world, 0, SCHEMA, &[], 1, Some(Some(1))).await;
+    peer.judging = true;
+    let [a, b, x, y] = [1, 2, 3, 4].map(|n| Gid([n; 16]));
+    let change = |collection: &str, gid, field: &str, value, wall_ms| Change {
+        collection: collection.into(),
+        gid,
+        field: field.into(),
+        value,
+        clock: Hlc {
+            wall_ms,
+            counter: 0,
+            node: Gid([9; 16]),
+        },
+    };
+    let isbn = change("books", b, "isbn", Value::Text("i0".into()), 4);
+    peer.apply(&[
+        change("shelves", x, DELETED, Value::Int(0), 1),
+        change("shelves", y, DELETED, Value::Int(0), 2),
+        change("shelves", y, "name", Value::Text("lost".into()), 2),
+        change("books", a, DELETED, Value::Int(0), 5),
+        change("books", a, "shelf_id", Value::Ref(x), 5),
+        change("books", b, DELETED, Value::Int(0), 4),
+        change("books", b, "shelf_id", Value::Ref(y), 4),
+        isbn.clone(),
+        change("books", b, ALIAS, Value::Ref(a), 6),
+    ])
+    .await
+    .unwrap();
+
+    let schema = peer.replica.registry().model_schema();
+    let mut missing = peer.holding().await;
+    missing.push(change("shelves", y, DELETED, Value::Int(1), 6));
+    let before = peer.judged_at.clone();
+    let error = peer
+        .judge_snapshot(&schema, model::merge(&schema, &missing))
+        .unwrap_err();
+    assert!(
+        error.contains(".isbn") && error.contains("died with its member"),
+        "{error}"
+    );
+    peer.judged_at = before;
+
+    let deleted = sqlx::query("DELETE FROM shelves WHERE name = 'lost'")
+        .execute(&mut peer.conn)
+        .await
+        .unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    peer.apply(&[change("books", b, DELETED, Value::Int(1), 7)])
+        .await
+        .unwrap();
+    let out = peer.replica.outbox(&mut peer.conn, u32::MAX).await.unwrap();
+    assert!(out.changes.contains(&Change { gid: a, ..isbn }));
 }
 
 /// A and B are one book. A's shelf is gone. One apply revives that shelf, deletes B's
