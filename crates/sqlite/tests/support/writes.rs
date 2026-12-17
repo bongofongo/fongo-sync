@@ -62,6 +62,8 @@ pub struct Writes {
     /// before a kernel step left them in place. Their keys may since have gone to other rows,
     /// so each answers for one deletion sent that no row here accounts for.
     vanished: BTreeMap<String, usize>,
+    /// Natural rows made and removed between steps, each good for one deletion by the next send.
+    vanished_natural: BTreeSet<(String, Gid)>,
     /// Rows the application deleted since the last send, by collection and key, with the
     /// members of the entity's group marked live when it did.
     removed: BTreeMap<(String, String), BTreeSet<Gid>>,
@@ -285,16 +287,27 @@ impl Writes {
         self.removed.retain(|at, _| {
             !(natural(&at.0) && current.contains_key(at) && !self.after.contains_key(at))
         });
-        let remade: BTreeSet<(String, String)> = rows(
+        let mut remade = BTreeSet::new();
+        for row in rows(
             conn,
-            "SELECT collection, key FROM witness_made
-              WHERE moved OR (collection, key) IN (SELECT collection, key FROM witness_left)",
+            "SELECT collection, key,
+                    (collection, key) IN (SELECT collection, key FROM witness_left) AS departed
+               FROM witness_made WHERE moved OR departed",
             &[],
         )
         .await
-        .iter()
-        .map(|row| (text(&row[0]), text(&row[1])))
-        .collect();
+        {
+            let at = (text(&row[0]), text(&row[1]));
+            // Neither snapshot saw the row, but its key can name an entity held without a row.
+            if row[2] == Value::Int(1)
+                && !self.after.contains_key(&at)
+                && !current.contains_key(&at)
+                && let Some(gid) = Self::natural_gid(conn, replica, &at.0, &at.1).await
+            {
+                self.vanished_natural.insert((at.0.clone(), gid));
+            }
+            remade.insert(at);
+        }
         let mut set: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for row in rows(conn, "SELECT collection, key, field FROM witness_set", &[]).await {
             set.entry((text(&row[0]), text(&row[1])))
@@ -602,18 +615,31 @@ impl Writes {
             self.latest.insert(at.clone(), gid);
             self.gids.entry(at.clone()).or_default().insert(gid);
         }
-        // A natural row's writes go to the gid its key derives, with references read as the
-        // rows they name here, which may be another member of the entity's group.
-        let Some(c) = replica
+        let Some(derived) = Self::natural_gid(conn, replica, collection, key).await else {
+            return;
+        };
+        // A row no collect has mapped, such as one held, stands for the entity its key derives.
+        if matches!(mapped, Ok(None)) {
+            self.latest.insert(at.clone(), derived);
+        }
+        self.gids.entry(at).or_default().insert(derived);
+    }
+
+    /// A natural row's writes go to the gid its key derives, with references read as the
+    /// rows they name here, which may be another member of the entity's group.
+    async fn natural_gid(
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        collection: &str,
+        key: &str,
+    ) -> Option<Gid> {
+        let c = replica
             .registry()
             .collections()
             .iter()
-            .find(|c| c.name == collection)
-        else {
-            return;
-        };
+            .find(|c| c.name == collection)?;
         let Key::Natural { fields } = &c.key else {
-            return;
+            return None;
         };
         let mut values = Vec::new();
         for (i, name) in fields.iter().enumerate() {
@@ -630,19 +656,14 @@ impl Writes {
                 (Some(Kind::Ref { collection, .. }), Value::Int(local)) => {
                     match replica.gid_of(conn, collection, local).await {
                         Ok(Some(gid)) => Value::Ref(gid),
-                        _ => return,
+                        _ => return None,
                     }
                 }
                 (_, part) => part,
             };
             values.push(value);
         }
-        let derived = Gid::derive(collection, &values);
-        // A row no collect has mapped, such as one held, stands for the entity its key derives.
-        if matches!(mapped, Ok(None)) {
-            self.latest.insert(at.clone(), derived);
-        }
-        self.gids.entry(at).or_default().insert(derived);
+        Some(Gid::derive(collection, &values))
     }
 
     /// Changes the kernel made at the application's asking that no row of the application's
@@ -1043,6 +1064,9 @@ impl Writes {
                         change.field.clone(),
                     ))
                 });
+            if !wrote && change.field == DELETED && change.value == Value::Int(1) {
+                wrote = self.vanished_natural.remove(&at);
+            }
             if !wrote
                 && change.field == DELETED
                 && let Some(left) = self.vanished.get_mut(&change.collection)
@@ -1267,6 +1291,7 @@ impl Writes {
         self.removed.retain(|at, _| uncollected.contains(at));
         self.made.retain(|at| uncollected.contains(at));
         self.vanished.clear();
+        self.vanished_natural.clear();
         self.adopted.clear();
         wrong
     }

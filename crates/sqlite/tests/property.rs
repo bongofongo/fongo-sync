@@ -4106,6 +4106,24 @@ fn rows_a_first_install_in_steps_adopts_after_it_are_its_adoptions() {
     run_found(8319302663633078794, &[]).unwrap();
 }
 
+/// A partial delivery leaves a setting held without a row. The application creates and
+/// deletes that key before the next step, so the deletion of the held entity is its own.
+#[test]
+fn a_setting_made_and_deleted_between_steps_deletes_the_held_setting() {
+    use Op::*;
+    let script = vec![
+        (4, AddShelf(2)),
+        (4, SetSetting(1, 1)),
+        (4, SetSetting(0, 2)),
+        (4, Sync),
+        (0, Deliver(8551406365037404552, true, false)),
+        (0, SetSetting(0, 0)),
+        (0, DeleteSetting(0)),
+        (0, Sync),
+    ];
+    run_back(SCHEMA, false, 16042966509073174662, 0, 0, &script, None).unwrap();
+}
+
 /// An upgrade redraws the books' set while the latest write to it, from another replica, has
 /// arrived only in part: the record holds the status that arrived and NULL for the finish date
 /// still on its way, which it replaces for good.
