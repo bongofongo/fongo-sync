@@ -40,7 +40,11 @@ use crate::tables::{self, NOW, every_row, read_row};
 /// row written. In a row holding back a found value too large to send ([`TooLarge`]), a field
 /// still too large, alone or with its set of fields that change together, is the value found,
 /// even one written in its place, which then stays found; and one that fits only because the
-/// limit rose while suspended is taken for a write. Either way a removal is a removal.
+/// limit rose while suspended is taken for a write. Either way a removal is a removal. A natural
+/// row holding back such a value, which a delete from elsewhere waits on, deleted and made again
+/// at its key while suspended is taken for a write to the row the delete waits on: once its
+/// values fit, the delete removes the row made again on every device, the writing one included,
+/// where the same writes captured bring the row back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resume {
     /// They are the application's edits, sent like any other.

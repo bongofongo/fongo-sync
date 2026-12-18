@@ -627,20 +627,23 @@ that change together, which wait with it and are sent with the write that releas
 of the application's write: an edit to them from elsewhere meanwhile is not shown in the row, and
 the application's write beats it. Until the application writes the row again the value
 waits as found, so a later limit large enough sends it as the oldest write; a write to the row
-makes it the application's, one made while capture is suspended too: a resume that sends it dates it
-at the resume, a removal included, and one that keeps it as a baseline keeps it on this device
-unsent while the found value still waits as found. Nothing records the value found, so a resume goes
-by the row: a value still too large to send, alone or with its set, is the one found, even one
-written in its place while suspended, which is then dated as found; and one that fits only because
-the limit rose while suspended is taken for a write (`Library` resumes before any sync records a
-limit). A later upgrade that draws the value into a set of fields that change together holds the set
-back with it rather than complete the set without it; a replica that completes the set without
-having seen the value records it as NULL just past the set's latest write, which beats the found
-value, as it beats one short enough to have been sent but not yet delivered. A row of a natural
-collection moved to another key is two rows to the kernel: the removal at the old key is sent, and
-only the row at the new key is held. While any row is held the device has a write it has not sent,
-so it never settles: no file retired anywhere in the library is deleted, and `may_drop` answers no
-on that device, until the value is shortened.
+makes it the application's, one made while capture is suspended too: a resume that sends it dates
+it at the resume, a removal included, and one that keeps it as a baseline keeps it on this device
+unsent while the found value still waits as found. Nothing records the value found, so a resume
+goes by the row: a value still too large to send, alone or with its set, is the one found, even
+one written in its place while suspended, which is then dated as found; and one that fits only
+because the limit rose while suspended is taken for a write (`Library` resumes before any sync
+records a limit). A natural row holding such a value, which a delete from elsewhere waits on,
+deleted and made again at its key while suspended is taken for a write to the row the delete
+waits on: once its values fit, the delete removes the row made again on every device, the writing
+device included, where the same writes captured bring the row back. A later upgrade that draws the
+value into a set of fields that change together holds the set back with it rather than complete the
+set without it; a replica that completes the set without having seen the value records it as NULL
+just past the set's latest write, which beats the found value, as it beats one short enough to have
+been sent but not yet delivered. A row of a natural collection moved to another key is two rows to
+the kernel: the removal at the old key is sent, and only the row at the new key is held. While any
+row is held the device has a write it has not sent, so it never settles: no file retired anywhere in
+the library is deleted, and `may_drop` answers no on that device, until the value is shortened.
 
 Before any sync has recorded a limit, a collect knows only the replica's own, none by default:
 a first install over rows already in the tables, or any collect made before the first sync, collects
