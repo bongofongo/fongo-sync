@@ -37,4 +37,9 @@ zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-cr
 [dev-dependencies]
 fongo-sync-sqlite = { path = "../sqlite", features = ["testing"] }
 fongo-sync-testkit = { path = "../testkit" }
+rusqlite = { version = "0.41", default-features = false }
 tokio = { workspace = true, features = ["time", "test-util", "sync", "rt-multi-thread"] }
+
+[[example]]
+name = "reading_list"
+test = true
