@@ -115,6 +115,16 @@ impl Device {
         let scheduler = blocking
             .run(identity.load())??
             .map(|stored| scheduler(dir, &stored.credentials));
+        if let Some(scheduler) = &scheduler {
+            // Until a sync begins or the schedule is asked for, health says the status is unknown.
+            let library = &opened.library;
+            blocking.run(async {
+                let mut conn = library.connect().await?;
+                let schedule = scheduler.schedule(&mut conn, library.replica()).await?;
+                conn.close().await?;
+                Ok::<_, BoxError>(schedule)
+            })??;
+        }
         let db = rusqlite::Connection::open(&file)?;
         // Every sync takes SQLite's write lock in short turns: the application's writes wait them out.
         db.busy_timeout(Duration::from_secs(10))?;
@@ -152,22 +162,21 @@ impl Device {
         Ok(())
     }
 
-    /// A sync the reader asked for. It goes through the scheduler like an automatic one, so
+    /// A sync the reader asked for. [`Library::sync_now`] runs it through the scheduler, so
     /// that [`Health`] and the back-off count it.
     fn try_sync(&self, server: &TestServer) -> Result<Result<Synced, SyncError>, BoxError> {
         let scheduler = self.scheduler.as_ref().ok_or("not a member of a library")?;
-        let library = &self.library;
-        self.blocking.run(async {
-            let mut conn = library.connect().await?;
-            let run = scheduler.begin(&mut conn, library.replica()).await;
-            conn.close().await?;
-            let run = run.ok_or("a sync is already running")?;
-            let result = library
-                .sync_stored(server, &self.identity, || server.time(), &mut ())
-                .await;
-            run.end(&result).await;
-            Ok::<_, BoxError>(result)
-        })?
+        match self.blocking.run(self.library.sync_now(
+            scheduler,
+            server,
+            &self.identity,
+            || server.time(),
+            &mut (),
+        ))? {
+            Ok(Some(synced)) => Ok(Ok(synced)),
+            Ok(None) => Err("a sync is already running".into()),
+            Err(error) => Ok(Err(error)),
+        }
     }
 
     fn sync(&self, server: &TestServer) -> Result<(), BoxError> {
@@ -175,22 +184,10 @@ impl Device {
         Ok(())
     }
 
-    /// What the application's status line shows. Asking for the schedule first is what makes
-    /// the scheduler look at the database: until something does, [`Health`] says
-    /// [`Status::Unknown`], however many syncs ended through [`Scheduler::begin`].
-    fn health(&self) -> Result<Option<Health>, BoxError> {
-        let Some(scheduler) = &self.scheduler else {
-            return Ok(None);
-        };
-        self.blocking.run(async {
-            let mut conn = self.library.connect().await?;
-            scheduler
-                .schedule(&mut conn, self.library.replica())
-                .await?;
-            conn.close().await?;
-            Ok::<_, BoxError>(())
-        })??;
-        Ok(Some(scheduler.health().borrow().clone()))
+    /// What the application's status line shows.
+    fn health(&self) -> Option<Health> {
+        let scheduler = self.scheduler.as_ref()?;
+        Some(scheduler.health().borrow().clone())
     }
 
     /// The notices not yet shown, worded for the reader, each marked seen once shown.
@@ -284,7 +281,7 @@ fn run(root: &Path) -> Result<Vec<String>, BoxError> {
     let mut phone = Device::open(&phone_dir)?;
     let mut laptop = Device::open(&root.join("laptop"))?;
     assert!(
-        phone.health()?.is_none(),
+        phone.health().is_none(),
         "a device of no library has no schedule"
     );
 
@@ -334,7 +331,7 @@ fn run(root: &Path) -> Result<Vec<String>, BoxError> {
     server.reset_after(Endpoint::Append, 1);
     let failed = phone.try_sync(&server)?;
     assert!(matches!(failed, Err(SyncError::Client(_))), "{failed:?}");
-    let health = phone.health()?.ok_or("no schedule")?;
+    let health = phone.health().ok_or("no schedule")?;
     assert!(matches!(
         health.status,
         Status::Failing(Backoff { failures: 1, .. })
@@ -342,7 +339,7 @@ fn run(root: &Path) -> Result<Vec<String>, BoxError> {
     log.push(format!("Phone: {}.", describe_health(&health)));
     phone.sync(&server)?;
     assert_eq!(
-        describe_health(&phone.health()?.ok_or("no schedule")?),
+        describe_health(&phone.health().ok_or("no schedule")?),
         "Up to date"
     );
     laptop.sync(&server)?;
@@ -358,7 +355,7 @@ fn run(root: &Path) -> Result<Vec<String>, BoxError> {
     let phone = Device::open(&phone_dir)?;
     assert_eq!(phone.books()?, three);
     assert_eq!(
-        describe_health(&phone.health()?.ok_or("the identity was not kept")?),
+        describe_health(&phone.health().ok_or("the identity was not kept")?),
         "Up to date",
         "the last sync's end is kept across a restart"
     );

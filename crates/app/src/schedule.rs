@@ -260,7 +260,8 @@ pub struct Health {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Status {
-    /// The scheduler has not looked at the database yet: nothing has asked it anything.
+    /// The scheduler has not looked at the database yet: nothing has begun a sync through it
+    /// or asked it anything.
     Unknown,
     /// The database holds no kernel tables.
     Off,
@@ -309,8 +310,9 @@ pub enum FileState {
 
 /// One library's schedule. Make one when the library opens, and give it every sync the
 /// application runs, automatic or asked for, through [`Scheduler::begin`] and [`Run::end`]
-/// ([`Scheduler::sync_if_due`] does both): a sync the application asks for ends a stop and resets
-/// the back-off when it succeeds, as an automatic one does.
+/// ([`Scheduler::sync_if_due`] does both, and [`Library::sync_now`](crate::Library::sync_now)
+/// for a sync the reader asks for): a sync the application asks for ends a stop and resets the
+/// back-off when it succeeds, as an automatic one does.
 ///
 /// A process holds one schedule per state directory: a second scheduler made on the directory
 /// while the first lives shares the first's, runs included, so that neither writes over what the
@@ -542,9 +544,13 @@ impl Scheduler {
 
     /// Begins a sync, automatic or asked for: `None` while one begun through the library's
     /// scheduler runs. Give the run how the sync ended ([`Run::end`]); a run dropped without it,
-    /// as when its sync is dropped part-way, counts as failed.
+    /// as when its sync is dropped part-way, counts as failed. Looks at the database as
+    /// [`Scheduler::sync_if_due`] does, so that [`Health`] tells of syncs begun here alone.
     pub async fn begin(&self, conn: &mut SqliteConnection, replica: &Replica) -> Option<Run> {
         self.locked(|s, lock| s.refresh(lock)).await;
+        if let Err(error) = self.installed(conn, replica).await {
+            tracing::warn!(%error, "could not read whether the database holds the kernel's tables");
+        }
         let run = {
             let mut state = self.state();
             if state.running {

@@ -58,12 +58,14 @@ is a restart.
 - **The application's connection needs a busy timeout.** A sync takes SQLite's write lock in
   short turns. The example sets ten seconds. Make the timeout longer than the application's
   longest migration.
-- **Every sync goes through the scheduler.** That includes syncs the reader asks for. Use
-  `Scheduler::begin`, then `Run::end`, or `Scheduler::sync_if_due` for automatic syncs. Then
-  `Health` and the back-off count every sync.
-- **Ask for the schedule before showing `Health`.** `Scheduler::schedule` or
-  `Scheduler::sync_if_due` makes the scheduler look at the database. Until one of them does,
-  `Health` reports `Status::Unknown`, even after syncs that went through `Scheduler::begin`.
+- **Every sync goes through the scheduler.** That includes syncs the reader asks for:
+  `Library::sync_now` runs one with the stored credentials, even during a back-off. Automatic
+  syncs use `Scheduler::sync_if_due`, and any other sync `Scheduler::begin`, then `Run::end`.
+  Then `Health` and the back-off count every sync. `Library::sync_now` returns `None`, and
+  starts nothing, while another sync through the scheduler runs.
+- **A process starts with `Health` unknown.** Until a sync begins or the schedule is asked for,
+  `Health` reports `Status::Unknown`, even where the state directory holds the last sync's end.
+  The example asks for the schedule when a device opens.
 - **Notices outlive failures.** They are kept in the database by the sync that found them, so
   read `Library::notices` after a failed sync too.
 

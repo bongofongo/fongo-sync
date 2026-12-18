@@ -17,6 +17,7 @@ use crate::membership::{
 };
 use crate::notices::Told;
 use crate::round::{SyncError, Synced};
+use crate::schedule::Scheduler;
 
 /// A remake as its caller asked for it.
 #[derive(Clone, Copy)]
@@ -258,6 +259,36 @@ impl<H: Hooks> Library<H> {
         };
         synced.moved_to = Some(next.library);
         Ok(synced)
+    }
+
+    /// The sync a reader asks for: [`Library::sync_stored`] as a run of `scheduler`
+    /// ([`Scheduler::begin`], [`Run::end`]), so that [`Health`] and the back-off count it.
+    /// `None` where a sync begun through the library's scheduler runs: nothing was started, and
+    /// that sync's end is what health will show. It runs through a back-off or a stop, and with
+    /// automatic sync off, since the reader asked; a success resets the back-off and ends the
+    /// stop, and a failure counts as an automatic one's does. Dropped part-way, it counts as
+    /// failed. Where [`Synced::moved_to`] names a library, start `scheduler` anew
+    /// ([`Scheduler::anew`]).
+    ///
+    /// [`Run::end`]: crate::Run::end
+    /// [`Health`]: crate::Health
+    pub async fn sync_now<T: Transport, S: CredentialStore, A: Apply>(
+        &self,
+        scheduler: &Scheduler,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        apply: &mut A,
+    ) -> Result<Option<Synced>, SyncError> {
+        let mut conn = self.connect().await.map_err(SyncError::Database)?;
+        let run = scheduler.begin(&mut conn, self.replica()).await;
+        drop(conn);
+        let Some(run) = run else {
+            return Ok(None);
+        };
+        let result = self.sync_stored(transport, store, now, apply).await;
+        run.end(&result).await;
+        result.map(Some)
     }
 
     /// The device's identity in the library this one syncs with, which must be `seen`.
