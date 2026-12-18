@@ -3143,6 +3143,139 @@ proptest! {
     }
 }
 
+/// A book at [2] is collected with its cover, and an apply removes it. Before the next send the
+/// application adds a book that takes [2] again, and the upgrade's install collects it and merges
+/// it into another book's row. The cover is carried by the first book's entity, the second book's
+/// title and shelf by the entity the install made: neither carries all three.
+#[test]
+fn a_book_given_a_removed_books_key_and_merged_away_by_the_install_owes_only_its_own_writes() {
+    use Op::*;
+    let script = vec![
+        (3, Push),
+        (2, AddSeries(0, 1)),
+        (2, AddBook(3, 1, 3)),
+        (2, Sync),
+        (1, Deliver(1111642578832597222, false, true)),
+        (4, AddShelf(2)),
+        (0, AddTag(2, 1)),
+        (2, DeleteShelf(1)),
+        (2, AddTag(2, 1)),
+        (3, SetSetting(1, 1)),
+        (0, Sync),
+        (1, WrittenAsItDies(0, 0, 0, true, false)),
+        (0, Declare(2, 2, 4)),
+        (1, AddBook(0, 0, 3)),
+        (3, Push),
+        (2, Sync),
+        (1, SetCover(3, 1)),
+        (4, Sync),
+        (0, Push),
+        (1, Deliver(4136010409375044651, true, true)),
+        (1, Log(1, true)),
+        (1, AddBook(3, 2, 3)),
+    ];
+    run_back(SCHEMA, true, 11315329130622221183, 0, 0, &script, None).unwrap();
+}
+
+/// Notes declared one record are merged into one row, and the application soon writes notes at
+/// the keys they left. What a merged note owes is its own entity's, and its book reference may
+/// name any entity the book's id has stood for, as for any reference, since books here die and
+/// their ids are taken again.
+#[test]
+fn a_note_merged_away_before_its_key_is_taken_again_is_carried_by_its_own_entity() {
+    use Op::*;
+    let script = vec![
+        (1, Sync),
+        (1, AddNote(1, 0)),
+        (1, Sync),
+        (1, WrittenAsItDies(3, 2, 2, false, true)),
+        (1, WrittenAsItDies(5, 0, 1, false, true)),
+        (1, WrittenAsItDies(5, 0, 1, true, true)),
+        (1, WrittenAsItDies(5, 2, 1, true, true)),
+        (0, AddBook(3, 1, 0)),
+        (1, AddBook(4, 0, 1)),
+        (0, Push),
+        (0, AddNote(1, 0)),
+        (1, WrittenAsItDies(1, 0, 1, false, true)),
+        (1, AddBook(0, 0, 3)),
+        (1, Push),
+        (0, AddNote(1, 0)),
+        (1, Deliver(14290980368205080483, true, true)),
+        (0, AddNote(2, 0)),
+        (0, AddBook(4, 1, 3)),
+        (0, Push),
+        (0, WrittenAsItDies(3, 2, 1, false, true)),
+        (1, AddTag(0, 1)),
+        (1, Sync),
+        (0, WrittenAsItDies(4, 1, 2, true, true)),
+        (1, DeleteBook(0)),
+        (0, Sync),
+        (0, SetTitle(5, 2)),
+        (0, WrittenAsItDies(3, 0, 2, false, true)),
+        (0, Push),
+        (0, SetTitle(1, 1)),
+        (0, Push),
+        (1, Push),
+        (1, Deliver(4584907472354677974, true, true)),
+        (1, AddBook(0, 2, 3)),
+        (1, DeleteShelf(1)),
+        (0, Push),
+        (1, AddShelf(2)),
+        (1, AddNote(0, 0)),
+        (1, WrittenAsItDies(4, 1, 1, true, true)),
+        (0, Push),
+        (0, Sync),
+        (1, AddBook(4, 0, 0)),
+        (1, SetIsbn(3, 2)),
+        (1, WrittenAsItDies(4, 2, 0, true, true)),
+        (0, Upgrade),
+        (0, WrittenAsItDies(5, 0, 1, false, true)),
+        (1, Sync),
+        (1, SetTitle(4, 1)),
+        (0, AddNote(3, 1)),
+        (1, Sync),
+        (1, WrittenAsItDies(4, 0, 2, true, true)),
+        (0, SetTitle(5, 2)),
+        (1, AddShelf(1)),
+        (1, WrittenAsItDies(2, 1, 1, true, true)),
+        (1, AddShelf(0)),
+        (1, AddTag(3, 1)),
+        (0, WrittenAsItDies(2, 0, 1, true, true)),
+        (0, Upgrade),
+        (0, WrittenAsItDies(4, 2, 1, false, true)),
+        (1, Sync),
+        (0, Push),
+        (1, AddBook(2, 1, 1)),
+        (1, Deliver(8229804237805173805, true, true)),
+        (1, WrittenAsItDies(3, 2, 0, false, true)),
+        (0, WrittenAsItDies(3, 1, 0, false, true)),
+        (1, AddBook(4, 0, 3)),
+        (1, AddBook(2, 2, 0)),
+        (1, Push),
+        (1, SetTitle(2, 2)),
+        (0, AddNote(0, 1)),
+        (0, Deliver(11470241314745583040, false, true)),
+        (1, AddShelf(0)),
+        (0, WrittenAsItDies(2, 2, 2, false, true)),
+        (0, Upgrade),
+        (0, DeleteBook(4)),
+        (0, AddTag(5, 1)),
+        (1, SetTitle(5, 2)),
+        (1, AddBook(4, 0, 3)),
+        (0, AddShelf(2)),
+        (0, AddBook(0, 2, 1)),
+        (0, AddBook(4, 0, 1)),
+        (0, Push),
+        (1, WrittenAsItDies(2, 2, 2, true, true)),
+        (0, AddNote(2, 1)),
+        (0, AddBook(3, 2, 3)),
+        (1, AddNote(2, 0)),
+        (0, WrittenAsItDies(2, 2, 1, false, true)),
+        (0, Sync),
+    ];
+    run_dying(true, 7240268054682464199, 1, 2, &script).unwrap();
+}
+
 /// Two books on one shelf both take a status, and an unrelated edit to one of them on a replica
 /// that holds only half of a status write must not send the half it holds.
 #[test]

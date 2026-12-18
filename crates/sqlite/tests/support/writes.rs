@@ -30,6 +30,36 @@ type Rows = BTreeMap<(String, String), BTreeMap<String, Value>>;
 /// Changes by collection, field and clock.
 type ByClock<'a> = BTreeMap<(&'a str, &'a str, Hlc), Vec<&'a Change>>;
 
+/// What was owed of a row that left its key before the next send, while the key may go to
+/// another row: one entity carries all of it, within `batch` of what is sent.
+#[derive(Clone, Debug)]
+struct ClosedRow {
+    at: (String, String),
+    carrier: Carrier,
+    batch: std::ops::Range<usize>,
+    cells: Vec<(String, OwedValue)>,
+    /// Whether the application removed the row, which may then be sent deleted instead.
+    removed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Carrier {
+    /// The entity the row stood for when last seen, or when a kernel step removed it; a member
+    /// of its group will do.
+    Previous(Option<Gid>),
+    /// An entity the install made that no row here was seen with, the row having been merged
+    /// into another's before anything here saw it.
+    Installed,
+}
+
+#[derive(Clone, Debug)]
+enum OwedValue {
+    Plain(Value),
+    /// A reference to the row at a local id, with the entity that row stood for when written,
+    /// if known.
+    Reference(String, i64, Option<Gid>),
+}
+
 /// What [`Writes::suspending`] read.
 #[derive(Clone)]
 pub struct Quiet {
@@ -51,6 +81,9 @@ pub struct Writes {
     gids: BTreeMap<(String, String), BTreeSet<Gid>>,
     /// The entity each row held when last looked at.
     latest: BTreeMap<(String, String), Gid>,
+    /// The entity a row stood for when a kernel step removed it, as the step reported, until
+    /// a row at its key is seen with an entity again.
+    left: BTreeMap<(String, String), Gid>,
     /// Fields the application wrote since the last send, by collection, key and field;
     /// `$deleted` for a row made or removed.
     written: BTreeSet<(String, String, String)>,
@@ -75,10 +108,9 @@ pub struct Writes {
     owed: BTreeMap<(String, String, String), Value>,
     /// For a reference among them, the entity the row it names stood for when it was written.
     named: BTreeMap<(String, String, String), Gid>,
-    /// Cells owed of rows an install collected and removed, merging the entity it minted for
-    /// each into another's row, before anything here saw that entity. Their keys may be given to
-    /// other rows before the next send, so they are looked for by value, see [`Writes::unwritten`].
-    merged: BTreeMap<(String, String, String), Value>,
+    /// What was owed of rows that left their keys since the last send, by the row: a key given
+    /// to another row would otherwise mix two rows' writes.
+    closed: Vec<ClosedRow>,
     /// Every write the application made, as the change that carried it: each must be in the
     /// merged state once everything is exchanged.
     pub expected: Vec<Change>,
@@ -288,18 +320,23 @@ impl Writes {
             !(natural(&at.0) && current.contains_key(at) && !self.after.contains_key(at))
         });
         let mut remade = BTreeSet::new();
+        let mut inserted = BTreeSet::new();
         for row in rows(
             conn,
-            "SELECT collection, key,
+            "SELECT collection, key, moved,
                     (collection, key) IN (SELECT collection, key FROM witness_left) AS departed
-               FROM witness_made WHERE moved OR departed",
+               FROM witness_made",
             &[],
         )
         .await
         {
             let at = (text(&row[0]), text(&row[1]));
+            inserted.insert(at.clone());
+            if row[2] == Value::Int(0) && row[3] == Value::Int(0) {
+                continue;
+            }
             // Neither snapshot saw the row, but its key can name an entity held without a row.
-            if row[2] == Value::Int(1)
+            if row[3] == Value::Int(1)
                 && !self.after.contains_key(&at)
                 && !current.contains_key(&at)
                 && let Some(gid) = Self::natural_gid(conn, replica, &at.0, &at.1).await
@@ -320,6 +357,23 @@ impl Writes {
             .keys()
             .filter(|at| !self.after.contains_key(*at) || remade.contains(*at))
             .collect();
+        // A row made at a key whose earlier row still owes writes: what that row owes is its
+        // own, set apart before this row's writes replace it. A natural key names one entity
+        // whichever row holds it.
+        let replaced: BTreeSet<_> = self
+            .owed
+            .keys()
+            .map(|(c, k, _)| (c.clone(), k.clone()))
+            .filter(|at| inserted.contains(at) && fresh.contains(at) && !natural(&at.0))
+            .collect();
+        if !replaced.is_empty() {
+            let end = replica.outbox(conn, u32::MAX).await.unwrap().changes.len();
+            for at in replaced {
+                let stood = self.left.get(&at).or(self.latest.get(&at)).copied();
+                let removed = self.after.contains_key(&at);
+                self.close_row(replica, &at, Carrier::Previous(stood), 0..end, removed);
+            }
+        }
         self.earlier = fresh
             .iter()
             .map(|at| {
@@ -565,6 +619,14 @@ impl Writes {
                 .insert((t.collection.clone(), t.key.clone()), t.gid);
         }
         for t in touched {
+            let at = (t.collection.clone(), t.key.clone());
+            if t.deleted {
+                self.left.insert(at, t.gid);
+            } else {
+                self.left.remove(&at);
+            }
+        }
+        for t in touched {
             self.gids
                 .entry((t.collection.clone(), t.key.clone()))
                 .or_default()
@@ -612,6 +674,7 @@ impl Writes {
     ) {
         let at = (collection.to_string(), key.to_string());
         if let Ok(Some(gid)) = mapped {
+            self.left.remove(&at);
             self.latest.insert(at.clone(), gid);
             self.gids.entry(at.clone()).or_default().insert(gid);
         }
@@ -804,10 +867,11 @@ impl Writes {
         waiting: usize,
     ) {
         let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
+        let batch = waiting..outbox.changes.len();
         self.vouched(replica, outbox.changes.into_iter().skip(waiting).collect());
         self.after(conn, replica).await;
         self.kept_quietly(conn, replica).await;
-        self.gone_with_install();
+        self.gone_with_install(replica, batch);
     }
 
     /// Before a suspend: the rows as they stand, and those holding a write the triggers
@@ -853,29 +917,64 @@ impl Writes {
         }
     }
 
+    /// Sets apart what is owed of the row at `at`, to be carried as `carrier` says.
+    fn close_row(
+        &mut self,
+        replica: &Replica,
+        at: &(String, String),
+        carrier: Carrier,
+        batch: std::ops::Range<usize>,
+        removed: bool,
+    ) {
+        let collection = replica
+            .registry()
+            .collections()
+            .iter()
+            .find(|c| c.name == at.0);
+        let mut cells = Vec::new();
+        self.owed.retain(|cell @ (c, k, f), value| {
+            if c != &at.0 || k != &at.1 {
+                return true;
+            }
+            let named = self.named.remove(cell);
+            let kind = collection
+                .and_then(|c| c.fields.iter().find(|x| x.name == *f))
+                .map(|x| &x.kind);
+            let target = match (kind, &*value) {
+                (Some(Kind::Ref { collection, .. }), Value::Int(local)) => {
+                    OwedValue::Reference(collection.clone(), *local, named)
+                }
+                _ => OwedValue::Plain(value.clone()),
+            };
+            cells.push((f.clone(), target));
+            false
+        });
+        self.closed.push(ClosedRow {
+            at: at.clone(),
+            carrier,
+            batch,
+            cells,
+            removed,
+        });
+    }
+
     /// What was owed of a row the install collected and then removed, merging its entity into
-    /// another's row, before anything here saw the entity: owed still, but by value, since the
-    /// row's key could be given to another entity before the next send. A row made since the
-    /// last step may sit at a key earlier rows held: their entities are not its own.
-    fn gone_with_install(&mut self) {
-        let gone = |at: &(String, String)| {
-            !self.after.contains_key(at)
-                && self.gids.get(at).is_none_or(|held| {
-                    held.iter()
-                        .all(|g| self.earlier.get(at).is_some_and(|e| e.contains(g)))
-                })
-        };
-        let cells: Vec<(String, String, String)> = self
+    /// another's row, before anything here saw the entity.
+    fn gone_with_install(&mut self, replica: &Replica, batch: std::ops::Range<usize>) {
+        let gone: BTreeSet<_> = self
             .owed
             .keys()
-            .filter(|(c, k, _)| gone(&(c.clone(), k.clone())))
-            .cloned()
+            .map(|(c, k, _)| (c.clone(), k.clone()))
+            .filter(|at| {
+                !self.after.contains_key(at)
+                    && self.gids.get(at).is_none_or(|held| {
+                        held.iter()
+                            .all(|g| self.earlier.get(at).is_some_and(|e| e.contains(g)))
+                    })
+            })
             .collect();
-        for cell in cells {
-            if let Some(value) = self.owed.remove(&cell) {
-                self.merged.insert(cell.clone(), value);
-            }
-            self.named.remove(&cell);
+        for at in gone {
+            self.close_row(replica, &at, Carrier::Installed, batch.clone(), false);
         }
     }
 
@@ -888,9 +987,10 @@ impl Writes {
         waiting: usize,
     ) {
         let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
+        let batch = waiting..outbox.changes.len();
         self.vouched(replica, outbox.changes.into_iter().skip(waiting).collect());
         self.after_step(conn, replica).await;
-        self.gone_with_install();
+        self.gone_with_install(replica, batch);
     }
 
     /// The changes about to be sent that the application did not write, and rows it removed
@@ -933,61 +1033,15 @@ impl Writes {
         }
         // Every entity some row here has held, and the entities this send makes that none has.
         let seen_gids: BTreeSet<Gid> = self.gids.values().flatten().copied().collect();
-        let made_unseen: BTreeSet<(&str, Gid)> = sent
+        let mut made_unseen: BTreeSet<(String, Gid)> = sent
             .iter()
             .filter(|ch| ch.field == DELETED && ch.value == Value::Int(0))
             .filter(|ch| !seen_gids.contains(&ch.gid))
-            .map(|ch| (ch.collection.as_str(), ch.gid))
+            .map(|ch| (ch.collection.clone(), ch.gid))
             .collect();
-        // Whether `ch` carries `value`; a local id stands for whichever entity the row named.
-        let carries = |ch: &Change, value: &Value| match (&ch.value, value) {
-            (Value::Ref(_), Value::Int(_)) => true,
-            (a, b) => a.total_cmp(b) == std::cmp::Ordering::Equal,
-        };
-        // A row the kernel removed, merging it into another's, before anything here saw the
-        // entity it minted for the row: that entity, made by this send, carries every field the
-        // application wrote to the row.
-        let mut merged_rows: BTreeMap<(String, String), Vec<(String, Value)>> = BTreeMap::new();
-        for ((c, key, field), value) in std::mem::take(&mut self.merged) {
-            merged_rows
-                .entry((c, key))
-                .or_default()
-                .push((field, value));
-        }
-        // The entity that carried each row merged away, which references to the row name.
-        let mut carriers: BTreeMap<(String, String), Gid> = BTreeMap::new();
-        for ((c, key), cells) in merged_rows {
-            let carrier = made_unseen
-                .iter()
-                .filter(|(mc, _)| *mc == c)
-                .find(|(_, g)| {
-                    cells.iter().all(|(field, value)| {
-                        sent.iter().any(|ch| {
-                            ch.collection == c
-                                && ch.gid == *g
-                                && ch.field == *field
-                                && carries(ch, value)
-                        })
-                    })
-                });
-            match carrier {
-                Some((_, g)) => {
-                    self.expected.extend(
-                        sent.iter()
-                            .filter(|ch| {
-                                ch.collection == c
-                                    && ch.gid == *g
-                                    && cells.iter().any(|(field, _)| *field == ch.field)
-                            })
-                            .cloned(),
-                    );
-                    carriers.insert((c.clone(), key.clone()), *g);
-                }
-                None => wrong.push(format!(
-                    "the application wrote {c} row {key} as {cells:?}, the install merged the row away, and no entity it made carries it"
-                )),
-            }
-        }
+        let mut all = seen.to_vec();
+        all.extend(sent.iter().cloned());
+        let after = model::merge(&replica.registry().model_schema(), &all);
         // The fields written to rows that are gone and were made by the application or never
         // held an entity, by collection and field.
         let mut unheld: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
@@ -1115,9 +1169,6 @@ impl Writes {
         let leftover: BTreeSet<(String, String)> = inspection.leftover.into_iter().collect();
         let uncollected: BTreeSet<(String, String)> =
             inspection.uncollected.iter().cloned().collect();
-        let mut all = seen.to_vec();
-        all.extend(sent.iter().cloned());
-        let after = model::merge(&replica.registry().model_schema(), &all);
         for (at, members) in &self.removed {
             let Some(gid) = self.latest.get(at) else {
                 continue;
@@ -1168,7 +1219,7 @@ impl Writes {
         // Every value the application wrote is carried by a change sent to its entity.
         let registry = replica.registry();
         let named = std::mem::take(&mut self.named);
-        let referred = self
+        let mut referred: BTreeSet<(String, i64)> = self
             .owed
             .iter()
             .filter_map(|((c, _, field), value)| {
@@ -1182,7 +1233,113 @@ impl Writes {
                 }
             })
             .collect();
+        for row in &self.closed {
+            for (_, value) in &row.cells {
+                if let OwedValue::Reference(t, local, _) = value {
+                    referred.insert((t.clone(), *local));
+                }
+            }
+        }
         let holding = gids_of(conn, replica, referred).await.unwrap();
+        // A reference names an entity the row at that local id has stood for: when written, now,
+        // or meanwhile, since a row that waited may be collected after the id was given to
+        // another. A row that has since gone with a merge, and was never seen with an entity, is
+        // known by none, and then any entity carried will do.
+        let names = |carriers: &BTreeMap<(String, String), Gid>,
+                     t: &str,
+                     local: i64,
+                     named: Option<Gid>| {
+            let held = (t.to_string(), format!("[{local}]"));
+            let mut names: BTreeSet<Gid> = named.map(|g| canonical(t, g)).into_iter().collect();
+            names.extend(carriers.get(&held).map(|g| canonical(t, *g)));
+            names.extend(
+                self.gids
+                    .get(&held)
+                    .into_iter()
+                    .flatten()
+                    .map(|g| canonical(t, *g)),
+            );
+            names.extend(holding[&(t.to_string(), local)].map(|g| canonical(t, g)));
+            names
+        };
+        let mut carriers = BTreeMap::new();
+        for row in std::mem::take(&mut self.closed) {
+            let (c, key) = &row.at;
+            let batch = sent.get(row.batch.clone()).unwrap_or_default();
+            let mut candidates = BTreeSet::new();
+            if let Carrier::Previous(stood) = row.carrier {
+                // Never seen with an entity: nothing says which entity carries it.
+                candidates.extend(stood.map(|g| canonical(c, g)));
+            } else {
+                for ch in batch {
+                    if ch.collection == *c
+                        && ch.field == DELETED
+                        && ch.value == Value::Int(0)
+                        && made_unseen.contains(&(c.clone(), ch.gid))
+                        && !sent
+                            .get(..row.batch.start)
+                            .unwrap_or_default()
+                            .iter()
+                            .chain(seen)
+                            .any(|old| old.gid == ch.gid)
+                    {
+                        candidates.insert(ch.gid);
+                    }
+                }
+            }
+            let matched = candidates.into_iter().find_map(|gid| {
+                let mut changes = Vec::new();
+                for (field, value) in &row.cells {
+                    let change = batch.iter().find(|ch| {
+                        ch.collection == *c
+                            && match row.carrier {
+                                Carrier::Previous(_) => canonical(c, ch.gid) == gid,
+                                Carrier::Installed => ch.gid == gid,
+                            }
+                            && ch.field == *field
+                            && match (value, &ch.value) {
+                                (OwedValue::Plain(v), actual) => same(v, actual),
+                                (OwedValue::Reference(t, local, named), Value::Ref(g)) => {
+                                    let names = names(&carriers, t, *local, *named);
+                                    names.is_empty() || names.contains(&canonical(t, *g))
+                                }
+                                (OwedValue::Reference(..), _) => false,
+                            }
+                    })?;
+                    changes.push(change);
+                }
+                Some((gid, changes))
+            });
+            match matched {
+                Some((gid, changes)) => {
+                    self.expected.extend(changes.into_iter().cloned());
+                    if matches!(row.carrier, Carrier::Installed) {
+                        made_unseen.remove(&(c.clone(), gid));
+                        carriers.insert(row.at, gid);
+                    }
+                }
+                // As for a row gone after a step: owed nothing once the application removed it,
+                // or once no member of the group of the entity it stood for is live.
+                None if matches!(row.carrier, Carrier::Previous(stood) if row.removed
+                    || stood.and_then(|g| after.entities.get(&g)).is_some_and(|e| {
+                        !after.entities.values().any(|m| {
+                            m.collection == e.collection && m.canonical == e.canonical && m.live
+                        })
+                    })) => {}
+                None => wrong.push(match row.carrier {
+                    Carrier::Previous(stood) => format!(
+                        "the application wrote {c} row {key} as {:?}, another row took the key, and \
+                         the entity the row stood for, {stood:?}, does not carry it",
+                        row.cells
+                    ),
+                    Carrier::Installed => format!(
+                        "the application wrote {c} row {key} as {:?}, the install merged the row \
+                         away, and no entity it made carries it",
+                        row.cells
+                    ),
+                }),
+            }
+        }
         for ((c, key, field), value) in std::mem::take(&mut self.owed) {
             let at = (c.clone(), key.clone());
             let cell = (c.clone(), key.clone(), field.clone());
@@ -1214,26 +1371,12 @@ impl Writes {
                 .iter()
                 .find(|f| f.name == field)
                 .map(|f| &f.kind);
-            // A reference names an entity the row at that local id has stood for: when written,
-            // now, or meanwhile, since a row that waited may be collected after the id was given
-            // to another. A row that has since gone with a merge, and was never seen with an
-            // entity, is known by none, and then any entity carried will do.
-            let mut names: BTreeSet<Gid> = BTreeSet::new();
-            if let (Some(Kind::Ref { collection: t, .. }), Value::Int(local)) = (kind, &value) {
-                names.extend(named.get(&cell).map(|g| canonical(t, *g)));
-                let held = (t.clone(), format!("[{local}]"));
-                names.extend(carriers.get(&held).map(|g| canonical(t, *g)));
-                names.extend(
-                    self.gids
-                        .get(&held)
-                        .into_iter()
-                        .flatten()
-                        .map(|g| canonical(t, *g)),
-                );
-                if let Some(g) = holding[&(t.clone(), *local)] {
-                    names.insert(canonical(t, g));
+            let names = match (kind, &value) {
+                (Some(Kind::Ref { collection: t, .. }), Value::Int(local)) => {
+                    names(&carriers, t, *local, named.get(&cell).copied())
                 }
-            }
+                _ => BTreeSet::new(),
+            };
             let mut group: BTreeSet<Gid> = self
                 .gids
                 .get(&at)
@@ -1262,7 +1405,7 @@ impl Writes {
                 ch.collection == c
                     && ch.field == field
                     && (group.contains(&canonical(&c, ch.gid))
-                        || (unseen && made_unseen.contains(&(c.as_str(), ch.gid))))
+                        || (unseen && made_unseen.contains(&(c.clone(), ch.gid))))
                     && match (&ch.value, &value, kind) {
                         (Value::Ref(a), Value::Int(_), Some(Kind::Ref { collection: t, .. })) => {
                             names.is_empty() || names.contains(&canonical(t, *a))
