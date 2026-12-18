@@ -759,7 +759,8 @@ envelope is in flight sends nothing and says so in its report, and should be run
 that starts while another's envelope is in flight cannot tell it from one a crash left, and
 appends the same bytes again.
 
-Not yet here: a server and an HTTP transport.
+`fongo-sync-http` is the client's HTTP transport. The only server here is the testkit's, for
+tests: in memory, or on a loopback port.
 
 ```
 make check
