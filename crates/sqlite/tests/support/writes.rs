@@ -42,11 +42,12 @@ struct ClosedRow {
     removed: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Carrier {
-    /// The entity the row stood for when last seen, or when a kernel step removed it; a member
-    /// of its group will do.
-    Previous(Option<Gid>),
+    /// An entity rows at the key had stood for when another row took it, or a member of its
+    /// group: kernel steps may have passed the key between entities, so the last one seen at the
+    /// key need not be this row's.
+    Previous(BTreeSet<Gid>),
     /// An entity the install made that no row here was seen with, the row having been merged
     /// into another's before anything here saw it.
     Installed,
@@ -81,9 +82,6 @@ pub struct Writes {
     gids: BTreeMap<(String, String), BTreeSet<Gid>>,
     /// The entity each row held when last looked at.
     latest: BTreeMap<(String, String), Gid>,
-    /// The entity a row stood for when a kernel step removed it, as the step reported, until
-    /// a row at its key is seen with an entity again.
-    left: BTreeMap<(String, String), Gid>,
     /// Fields the application wrote since the last send, by collection, key and field;
     /// `$deleted` for a row made or removed.
     written: BTreeSet<(String, String, String)>,
@@ -369,9 +367,10 @@ impl Writes {
         if !replaced.is_empty() {
             let end = replica.outbox(conn, u32::MAX).await.unwrap().changes.len();
             for at in replaced {
-                let stood = self.left.get(&at).or(self.latest.get(&at)).copied();
+                let mut held = self.gids.get(&at).cloned().unwrap_or_default();
+                held.extend(self.latest.get(&at));
                 let removed = self.after.contains_key(&at);
-                self.close_row(replica, &at, Carrier::Previous(stood), 0..end, removed);
+                self.close_row(replica, &at, Carrier::Previous(held), 0..end, removed);
             }
         }
         self.earlier = fresh
@@ -619,14 +618,6 @@ impl Writes {
                 .insert((t.collection.clone(), t.key.clone()), t.gid);
         }
         for t in touched {
-            let at = (t.collection.clone(), t.key.clone());
-            if t.deleted {
-                self.left.insert(at, t.gid);
-            } else {
-                self.left.remove(&at);
-            }
-        }
-        for t in touched {
             self.gids
                 .entry((t.collection.clone(), t.key.clone()))
                 .or_default()
@@ -674,7 +665,6 @@ impl Writes {
     ) {
         let at = (collection.to_string(), key.to_string());
         if let Ok(Some(gid)) = mapped {
-            self.left.remove(&at);
             self.latest.insert(at.clone(), gid);
             self.gids.entry(at.clone()).or_default().insert(gid);
         }
@@ -1267,9 +1257,8 @@ impl Writes {
             let (c, key) = &row.at;
             let batch = sent.get(row.batch.clone()).unwrap_or_default();
             let mut candidates = BTreeSet::new();
-            if let Carrier::Previous(stood) = row.carrier {
-                // Never seen with an entity: nothing says which entity carries it.
-                candidates.extend(stood.map(|g| canonical(c, g)));
+            if let Carrier::Previous(held) = &row.carrier {
+                candidates.extend(held.iter().map(|g| canonical(c, *g)));
             } else {
                 for ch in batch {
                     if ch.collection == *c
@@ -1319,17 +1308,21 @@ impl Writes {
                     }
                 }
                 // As for a row gone after a step: owed nothing once the application removed it,
-                // or once no member of the group of the entity it stood for is live.
-                None if matches!(row.carrier, Carrier::Previous(stood) if row.removed
-                    || stood.and_then(|g| after.entities.get(&g)).is_some_and(|e| {
-                        !after.entities.values().any(|m| {
-                            m.collection == e.collection && m.canonical == e.canonical && m.live
+                // or once no member of the group of any entity it may have stood for is live.
+                None if matches!(&row.carrier, Carrier::Previous(held) if row.removed
+                    || !held.is_empty() && held.iter().all(|g| {
+                        after.entities.get(g).is_none_or(|e| {
+                            !after.entities.values().any(|m| {
+                                m.collection == e.collection
+                                    && m.canonical == e.canonical
+                                    && m.live
+                            })
                         })
                     })) => {}
-                None => wrong.push(match row.carrier {
-                    Carrier::Previous(stood) => format!(
+                None => wrong.push(match &row.carrier {
+                    Carrier::Previous(held) => format!(
                         "the application wrote {c} row {key} as {:?}, another row took the key, and \
-                         the entity the row stood for, {stood:?}, does not carry it",
+                         no entity rows at the key stood for, {held:?}, carries it",
                         row.cells
                     ),
                     Carrier::Installed => format!(
