@@ -118,6 +118,50 @@ async fn now(conn: &mut SqliteConnection, replica: &Replica) -> Rows {
     out
 }
 
+/// Whether `change` is one a replica sends of itself when a value arrives that a set's
+/// latest write is noted not to have seen: a note naming its own clock, or a field of the set
+/// just past a write so noted, with a value some write to it no later than that one holds.
+fn refilled<'a>(
+    replica: &Replica,
+    writes: impl Iterator<Item = &'a Change> + Clone,
+    of_group: impl Fn(&Change) -> bool,
+    change: &Change,
+) -> bool {
+    if change.field.starts_with("$unseen.") {
+        return change.value == Value::Text(change.clock.encode());
+    }
+    let Some(set) = replica
+        .registry()
+        .collections()
+        .iter()
+        .find(|c| c.name == change.collection)
+        .and_then(|c| c.together.iter().find(|s| s.contains(&change.field)))
+    else {
+        return false;
+    };
+    let notes: Vec<String> = set.iter().map(|f| format!("$unseen.{f}")).collect();
+    let group = |w: &&Change| w.collection == change.collection && of_group(w);
+    writes
+        .clone()
+        .filter(group)
+        .filter(|w| notes.contains(&w.field))
+        .filter_map(|w| match &w.value {
+            Value::Text(at) => Hlc::decode(at),
+            _ => None,
+        })
+        .any(|at| {
+            let next = match at.counter.checked_add(1) {
+                Some(_) if at.wall_ms == 0 => (1, 0),
+                Some(counter) => (at.wall_ms, counter),
+                None => (at.wall_ms + 1, 0),
+            };
+            next == (change.clock.wall_ms, change.clock.counter)
+                && writes.clone().filter(group).any(|w| {
+                    w.field == change.field && w.clock <= at && same(&w.value, &change.value)
+                })
+        })
+}
+
 /// The local id a minted key names: `gid_of` of it asks for that key.
 fn local_of(key: &str) -> Option<i64> {
     let local: i64 = key.strip_prefix('[')?.strip_suffix(']')?.parse().ok()?;
@@ -1100,6 +1144,14 @@ impl Writes {
                             && w.value == change.value
                             && canonical(&w.collection, w.gid) == target
                     });
+            }
+            if !wrote {
+                wrote = refilled(
+                    replica,
+                    seen.iter().chain(sent),
+                    |w| canonical(&w.collection, w.gid) == target,
+                    change,
+                );
             }
             if !wrote {
                 wrong.push(format!(

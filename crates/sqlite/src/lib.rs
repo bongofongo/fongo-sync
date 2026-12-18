@@ -82,6 +82,10 @@
 //! refuse a trigger of the application's named as a capture trigger they would make
 //! ([`Error::Reserved`]).
 //!
+//! Field names beginning `$` are the kernel's own, sent beside the application's: `$deleted`,
+//! `$alias`, and `$unseen.<field>` ([`fongo_sync_core::unseen`]). A registry declaring one is
+//! refused, as is any name that is not a plain identifier.
+//!
 //! Keys of `fongo_meta` that begin `app:` are left to the application and the crates built on
 //! the kernel: the kernel writes none, and removes them only with the table, which `uninstall`
 //! drops.

@@ -279,12 +279,26 @@ impl Collection {
     /// declared that nothing holds yet, the value in the row, at the clock just past the latest
     /// write to the set this replica holds, carrying its own id; a set no change holds anything
     /// of takes the clock of a found row. A held-back row's values and an edit not yet collected
-    /// are never sent this way: the edit is collected afterwards, as an edit. So an edit to the
-    /// set made elsewhere and not yet received still wins, unless it was made in the same
-    /// millisecond as that latest write, as is any part of that write still on its way, or it is
-    /// older than that write and wrote a field of the new set that the write did not. Such an
-    /// edit is lost for good: the record replaces it in the merge, so it does not come back when
-    /// the set is later narrowed. Replicas that do this apart agree on one of their values. Sets
+    /// are never sent this way: the edit is collected afterwards, as an edit.
+    ///
+    /// A field this replica has seen no value of is left out, and a note saying so goes with the
+    /// set ([`fongo_sync_core::unseen`]). Any replica that holds the note and an older value of
+    /// the field, the noted write still being the set's latest, records the set once more just
+    /// past it with the value. Of two such values the first to meet the note is recorded and
+    /// beats the other, whichever is later. A value that would make the set too long to send is
+    /// kept and not shown, until the entity is next written or received there under a limit that
+    /// allows it. Only a live row's value is recorded so: one held only by a row that
+    /// has disappeared with its owner, of several found to be the same, is not. The value is lost
+    /// where the application writes the set before it
+    /// arrives, as that write records NULL for it, and where a version from before the note draws
+    /// the set, as that records NULL too.
+    ///
+    /// Where this replica held an older value of a field, an edit to that field made elsewhere and
+    /// not yet received still wins, unless it was made in the same millisecond as that latest
+    /// write, as is any part of that write still on its way, or it is older than that write and
+    /// wrote a field of the new set that the write did not. Such an edit is lost for good: the
+    /// record replaces it in the merge, so it does not come back when the set is later narrowed.
+    /// Replicas that do this apart agree on one of their values. Sets
     /// removed, narrowed or reordered send nothing; a field that leaves a set shows its own
     /// latest write that the merge still holds, which the install writes into the rows: it
     /// writes every row of the collection again, in its one transaction. A replica with an edit
@@ -980,6 +994,20 @@ mod tests {
     fn names_that_could_break_out_of_sql_are_refused() {
         let c = Collection::minted("books", "books\"; DROP TABLE x; --", "id");
         assert!(Registry::new(vec![c]).is_err());
+    }
+
+    #[test]
+    fn a_field_named_as_the_kernels_own_is_refused() {
+        for name in ["$deleted", "$alias", "$unseen.isbn", "$unseen."] {
+            let c = Collection::minted("books", "books", "id").field(name);
+            let Err(Error::Registry(why)) = Registry::new(vec![c]) else {
+                panic!("{name} is taken");
+            };
+            assert_eq!(
+                why,
+                format!("`{name}` in `books` is not a plain identifier")
+            );
+        }
     }
 
     #[test]

@@ -898,6 +898,17 @@ fn views_compare_reals_by_their_total_order() {
 // --- The schema -----------------------------------------------------------------------------
 
 #[test]
+fn a_field_named_as_a_note_is_refused() {
+    let note = fongo_sync_core::unseen::unseen("isbn");
+    assert_eq!(note, "$unseen.isbn");
+    let schema = Schema::new(vec![Collection::minted("books").plain(&note, Merge::Lww)]);
+    assert_eq!(
+        schema.check(),
+        Err("books.$unseen.isbn uses a reserved name".into())
+    );
+}
+
+#[test]
 fn the_schema_check_refuses_what_the_model_cannot_answer() {
     let bad = [
         Schema::new(vec![

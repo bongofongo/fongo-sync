@@ -564,9 +564,8 @@ async fn rows(peers: &mut [Peer]) -> Vec<String> {
 
 /// A's long `isbn` waits from `drawn(2)` on, its year and pages sent; B then edits pages, and
 /// `drawn(3)` draws the three into one set. A's own upgrade waits with the set rather than
-/// record its `isbn` as NULL. Another device that upgrades without having seen the value
-/// completes the set with NULL just past its latest write, which then beats A's found value,
-/// as it beats one short enough to have been sent and not yet delivered.
+/// record its `isbn` as NULL. Another device that upgrades first, without having seen the value,
+/// notes that it has not, so A's value is recorded with the set once it fits.
 #[tokio::test]
 async fn a_held_value_drawn_into_a_set_is_not_completed_as_null_by_its_own_device() {
     for a_first in [true, false] {
@@ -612,10 +611,9 @@ async fn a_held_value_drawn_into_a_set_is_not_completed_as_null_by_its_own_devic
                     ],
                     "{case}"
                 );
-                let end = match (how, a_first) {
-                    (Release::Shorten, _) => "Middlemarch isbn-a 1871 900",
-                    (Release::Raise, true) => "Middlemarch long 1871 900",
-                    (Release::Raise, false) => "Middlemarch - 1871 900",
+                let end = match how {
+                    Release::Shorten => "Middlemarch isbn-a 1871 900",
+                    Release::Raise => "Middlemarch long 1871 900",
                 };
                 assert_eq!(rows(&mut peers).await, [end; 3], "{case}");
             }
@@ -782,4 +780,151 @@ async fn a_set_too_long_with_a_found_value_waits_with_it() {
             assert_eq!(peers[1].lines(lengths).await, ["- 120 120"]);
         }
     }
+}
+
+/// A holds a long found `isbn` under `drawn(2)`; B has edited pages and, with C, drawn the set
+/// without having seen it, so A holds B's note of that beside the value it holds back.
+async fn noted_while_held() -> (Vec<Peer>, Vec<Change>) {
+    let (mut peers, mut hub) = three_with_a_long_isbn().await;
+    for p in peers.iter_mut() {
+        upgrade(p, 2, false).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[1].run("UPDATE books SET pages = '900'").await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    upgrade(&mut peers[1], 3, false).await;
+    upgrade(&mut peers[2], 3, false).await;
+    settle(&mut peers, &mut hub).await;
+    (peers, hub)
+}
+
+fn all(row: &str) -> Vec<String> {
+    vec![row.to_string(); 3]
+}
+
+const NOTED_MID: [&str; 3] = [
+    "Middlemarch long y-a 900",
+    "Middlemarch - 1871 900",
+    "Middlemarch - 1871 900",
+];
+
+/// A writes the year of the row whose `isbn` it holds back, holding B's note that the set B drew
+/// had not seen that `isbn`. Once the value fits, A's write goes with it and wins whole. Where A
+/// has not drawn the set itself, its write carries no pages, which the others show as NULL until
+/// A draws the set, as for any write to a set from a registry that draws it narrower.
+#[tokio::test]
+async fn a_write_to_a_held_row_whose_value_another_device_noted_unseen_wins_with_it() {
+    for a_drew in [false, true] {
+        for how in [Release::Raise, Release::Shorten] {
+            let case = format!("a_drew {a_drew} {how:?}");
+            let (mut peers, mut hub) = noted_while_held().await;
+            if a_drew {
+                upgrade(&mut peers[0], 3, false).await;
+            }
+            later();
+            peers[0].run("UPDATE books SET year = 'y-a'").await;
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(rows(&mut peers).await, NOTED_MID, "{case}");
+            later();
+            release(&mut peers[0], how).await;
+            settle(&mut peers, &mut hub).await;
+            let isbn = match how {
+                Release::Raise => "long",
+                Release::Shorten => "isbn-a",
+            };
+            let whole = format!("Middlemarch {isbn} y-a 900");
+            let narrow = format!("Middlemarch {isbn} y-a -");
+            let end = match a_drew {
+                true => all(&whole),
+                false => vec![whole.clone(), narrow.clone(), narrow],
+            };
+            assert_eq!(rows(&mut peers).await, end, "{case}");
+            upgrade(&mut peers[0], 3, false).await;
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(rows(&mut peers).await, all(&whole), "{case}");
+        }
+    }
+}
+
+/// The same write made while capture is suspended. Before A draws the set, a resume that sends
+/// dates it at the resume, and it wins with the held value as a captured write does; a resume to
+/// a baseline keeps it on A, and the held value goes as found and is recorded with the set once
+/// a device holds it beside the note. After A has drawn the set, the year is in the held
+/// value's set, still too large with it, so the resume takes it for the value found: it is dated
+/// as found, and the year B recorded with the set stands everywhere, A included.
+#[tokio::test]
+async fn a_write_while_suspended_to_a_held_row_whose_value_another_device_noted_unseen() {
+    for a_drew in [false, true] {
+        for mode in [Resume::Send, Resume::Baseline] {
+            let case = format!("a_drew {a_drew} {mode:?}");
+            let (mut peers, mut hub) = noted_while_held().await;
+            if a_drew {
+                upgrade(&mut peers[0], 3, false).await;
+            }
+            later();
+            peers[0].suspend().await;
+            peers[0].run("UPDATE books SET year = 'y-a'").await;
+            peers[0].resume(mode).await;
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(rows(&mut peers).await, NOTED_MID, "{case}");
+            later();
+            release(&mut peers[0], Release::Raise).await;
+            settle(&mut peers, &mut hub).await;
+            let mine = "Middlemarch long y-a 900".to_string();
+            let (end, drawn) = match (a_drew, mode) {
+                (true, _) => (
+                    all("Middlemarch long 1871 900"),
+                    all("Middlemarch long 1871 900"),
+                ),
+                (false, Resume::Send) => {
+                    let narrow = "Middlemarch long y-a -".to_string();
+                    (vec![mine.clone(), narrow.clone(), narrow], all(&mine))
+                }
+                (false, _) => {
+                    let unshown = "Middlemarch - 1871 900".to_string();
+                    let shown = "Middlemarch long 1871 900".to_string();
+                    (
+                        vec![mine.clone(), unshown.clone(), unshown],
+                        vec![mine, shown.clone(), shown],
+                    )
+                }
+            };
+            assert_eq!(rows(&mut peers).await, end, "{case}");
+            upgrade(&mut peers[0], 3, false).await;
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(rows(&mut peers).await, drawn, "{case}");
+        }
+    }
+}
+
+/// A's held value fits once A's limit rises and goes as the oldest write, while A has not drawn
+/// the set. B and C hold the note, but the set with the value in it is too long for their limit,
+/// so they keep the value unshown. Their limit rising records nothing: the set is recorded with
+/// the value when the record is next reconciled there, as by a write to it from anywhere, or
+/// when a device that holds both draws the set.
+#[tokio::test]
+async fn a_noted_value_too_long_for_the_set_there_is_shown_once_the_record_is_next_written() {
+    let (mut peers, mut hub) = noted_while_held().await;
+    release(&mut peers[0], Release::Raise).await;
+    settle(&mut peers, &mut hub).await;
+    let unshown = [
+        "Middlemarch long 1871 900",
+        "Middlemarch - 1871 900",
+        "Middlemarch - 1871 900",
+    ];
+    assert_eq!(rows(&mut peers).await, unshown);
+    for p in peers.iter_mut() {
+        release(p, Release::Raise).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(rows(&mut peers).await, unshown);
+    later();
+    peers[2].run("UPDATE books SET title = 'Romola'").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(rows(&mut peers).await, all("Romola long 1871 900"));
+    upgrade(&mut peers[0], 3, false).await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(rows(&mut peers).await, all("Romola long 1871 900"));
 }

@@ -5,7 +5,7 @@
 
 mod support;
 
-use fongo_sync_sqlite::core::Change;
+use fongo_sync_sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_sqlite::{Collection, Registry, Replica};
 use sqlx::SqliteConnection;
 use support::Counted;
@@ -45,6 +45,17 @@ fn upgraded() -> Registry {
     let mut collections = registry().collections().to_vec();
     collections[0] = collections[0].clone().field("pages");
     collections.push(Collection::minted("shelves", "shelves", "id").field("name"));
+    Registry::new(collections).unwrap()
+}
+
+/// [`upgraded`] with two more fields of a book and, where `drawn`, its three in one set.
+fn grouped(drawn: bool) -> Registry {
+    let mut collections = upgraded().collections().to_vec();
+    let mut books = collections[0].clone().field("year").field("series");
+    if drawn {
+        books = books.together(&["pages", "year", "series"]);
+    }
+    collections[0] = books;
     Registry::new(collections).unwrap()
 }
 
@@ -280,6 +291,12 @@ enum Steps {
     UpgradeBaseline,
     /// The same open, resumed sending what changed.
     UpgradeSend,
+    /// An install of a registry that draws three fields of a book into one set, over a book
+    /// whose set it records again beside a note of a field unseen, and one it only notes.
+    Draw,
+    /// An apply of older values of the fields [`Steps::Draw`] noted, which records the sets
+    /// again.
+    Refill,
     /// A suspend while a first install in steps has records waiting, which it adopts first.
     Suspend,
     /// A suspend after a table was renamed away and written, whose marks it sets aside.
@@ -324,6 +341,12 @@ async fn begin(op: Steps) -> (SqliteConnection, Replica) {
             }
             (conn, Replica::new(upgraded()))
         }
+        Steps::Draw => undrawn(&world).await,
+        Steps::Refill => {
+            let (mut conn, replica) = undrawn(&world).await;
+            replica.install(&mut conn).await.unwrap();
+            (conn, replica)
+        }
         Steps::Suspend => {
             let (mut conn, replica) = found(&world, false).await;
             assert!(replica.install_step(&mut conn, 1).await.unwrap().more);
@@ -331,6 +354,55 @@ async fn begin(op: Steps) -> (SqliteConnection, Replica) {
         }
         Steps::SuspendAway | Steps::ResumeAway => away(&world).await,
     }
+}
+
+/// A replica whose books hold a year and pages, written apart or at once, and no series, and the
+/// registry that draws the three into one set, not yet installed.
+async fn undrawn(world: &World) -> (SqliteConnection, Replica) {
+    let (mut conn, _, _) = setting(world).await;
+    for sql in [
+        "ALTER TABLE books ADD COLUMN pages INTEGER",
+        "ALTER TABLE books ADD COLUMN year TEXT",
+        "ALTER TABLE books ADD COLUMN series TEXT",
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+    ] {
+        run(&mut conn, sql).await;
+    }
+    let apart = Replica::new(grouped(false));
+    apart.install(&mut conn).await.unwrap();
+    for sql in [
+        "UPDATE books SET pages = 800 WHERE id = 1",
+        "UPDATE books SET year = '1871' WHERE id = 1",
+        "UPDATE books SET pages = 600, year = '1863' WHERE id = 2",
+    ] {
+        run(&mut conn, sql).await;
+        apart.collect(&mut conn).await.unwrap();
+    }
+    (conn, Replica::new(grouped(true)))
+}
+
+/// Applies a series for every book, written before any write of its set.
+async fn series_arrive(conn: &mut SqliteConnection, replica: &Replica) -> Option<()> {
+    let keys: Vec<i64> = sqlx::query_scalar("SELECT id FROM books ORDER BY id")
+        .fetch_all(&mut *conn)
+        .await
+        .ok()?;
+    let node = Gid([9; 16]);
+    let mut changes = Vec::new();
+    for (counter, id) in (1..).zip(keys) {
+        changes.push(Change {
+            collection: "books".into(),
+            gid: replica.gid_of(conn, "books", id).await.ok()??,
+            field: "series".into(),
+            value: Value::Text(format!("series {id}")),
+            clock: Hlc {
+                wall_ms: 0,
+                counter,
+                node,
+            },
+        });
+    }
+    replica.apply(conn, &changes).await.ok().map(|_| ())
 }
 
 /// A replica whose `books` were collected, then edited without a collect, then renamed away and
@@ -360,7 +432,10 @@ async fn away(world: &World) -> (SqliteConnection, Replica) {
 /// The `i`th call of `op`, and whether more follow it.
 async fn call(op: Steps, i: usize, replica: &Replica, conn: &mut SqliteConnection) -> Option<bool> {
     let done = match (op, i) {
-        (Steps::Install | Steps::First | Steps::Upgrade, 0) => replica.install_step(conn, 1).await,
+        (Steps::Install | Steps::First | Steps::Upgrade | Steps::Draw, 0) => {
+            replica.install_step(conn, 1).await
+        }
+        (Steps::Refill, _) => return series_arrive(conn, replica).await.map(|()| false),
         (Steps::ResumeBaseline | Steps::UpgradeBaseline, _) => {
             return replica
                 .resume(conn, fongo_sync_sqlite::Resume::Baseline)
@@ -515,6 +590,8 @@ async fn every_statement_of_every_step(op: Steps) -> u64 {
                     | Steps::UpgradeBaseline
                     | Steps::UpgradeSend
                     | Steps::Upgrade
+                    | Steps::Draw
+                    | Steps::Refill
                     | Steps::First
                     | Steps::Suspend
                     | Steps::SuspendAway
@@ -549,6 +626,31 @@ async fn a_resume_taking_a_baseline_stopped_at_any_statement_changes_nothing_and
 #[tokio::test]
 async fn a_step_of_installing_a_changed_registry_stopped_at_any_statement_changes_nothing() {
     every_statement_of_every_step(Steps::Upgrade).await;
+}
+
+#[tokio::test]
+async fn drawing_a_set_stopped_at_any_statement_changes_nothing_and_notes_what_it_had_not_seen() {
+    let (mut conn, replica) = begin(Steps::Draw).await;
+    finish(Steps::Draw, 0, &replica, &mut conn).await;
+    let notes = sent(&replica, &mut conn).await;
+    let notes = notes.iter().filter(|c| c.contains("$unseen.series"));
+    assert_eq!(notes.count(), 2);
+    every_statement_of_every_step(Steps::Draw).await;
+}
+
+#[tokio::test]
+async fn a_value_a_set_had_not_seen_arriving_stopped_at_any_statement_changes_nothing() {
+    let (mut conn, replica) = begin(Steps::Refill).await;
+    finish(Steps::Refill, 0, &replica, &mut conn).await;
+    let books = shown(&mut conn).await;
+    for (id, rest) in [
+        (1, "Int(800), Text(\"1871\")"),
+        (2, "Int(600), Text(\"1863\")"),
+    ] {
+        let set = format!("{rest}, Text(\"series {id}\")");
+        assert!(books.iter().any(|b| b.contains(&set)), "{set}: {books:#?}");
+    }
+    every_statement_of_every_step(Steps::Refill).await;
 }
 
 #[tokio::test]
@@ -629,6 +731,8 @@ async fn a_step_dropped_where_it_waits_is_whole_or_not_done_and_the_steps_finish
         Steps::Collect,
         Steps::Install,
         Steps::First,
+        Steps::Draw,
+        Steps::Refill,
         Steps::Resume,
         Steps::Suspend,
         Steps::SuspendAway,

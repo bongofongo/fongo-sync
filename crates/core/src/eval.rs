@@ -474,6 +474,23 @@ impl<'a, S: Source> Session<'a, S> {
         Ok(self.info(gid)?.registers.get(field).cloned())
     }
 
+    /// Whether one of `members` holds a note of a field unseen ([`crate::unseen`]).
+    pub(crate) fn any_noted(&mut self, members: &[Gid]) -> Answer<bool> {
+        let from = crate::unseen::unseen("");
+        for &m in members {
+            if self
+                .info(m)?
+                .registers
+                .range(from.clone()..)
+                .next()
+                .is_some_and(|(f, _)| f.starts_with(&from))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn info(&mut self, gid: Gid) -> Answer<Rc<Info>> {
         if let Some(a) = self.infos.get(&gid) {
             return a.clone();

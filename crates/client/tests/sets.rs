@@ -661,3 +661,42 @@ async fn a_set_write_exactly_as_long_as_an_envelope_goes_alone_and_one_byte_long
         .collect();
     assert_eq!(held, [("item_fields", "[2]", "value", limit)]);
 }
+
+/// A value written before a device that has not seen it draws its field into a set reaches both
+/// devices through a sync, over the note that device sends of it.
+#[tokio::test]
+async fn a_value_a_redrawn_set_had_not_seen_survives_the_sync() {
+    let narrow = ["value", "source"];
+    for reader_syncs_first in [true, false] {
+        let server = Server::new();
+        let [mut provider, mut reader] = devices(&server, &narrow, &narrow).await;
+        reader
+            .run("INSERT INTO item_fields (name, value, source) VALUES ('Middlemarch', 'base', 'shelf')")
+            .await;
+        reader.sync(&server).await.unwrap();
+        provider.sync(&server).await.unwrap();
+        later();
+        provider.run("UPDATE item_fields SET fetched_at = 5").await;
+        provider.replica.collect(&mut provider.conn).await.unwrap();
+        later();
+        reader.run("UPDATE item_fields SET value = 'mine'").await;
+        reader.replica.collect(&mut reader.conn).await.unwrap();
+        reader.replica = Replica::new(registry(&SET));
+        reader.replica.install(&mut reader.conn).await.unwrap();
+        if reader_syncs_first {
+            reader.sync(&server).await.unwrap();
+        }
+        provider.sync(&server).await.unwrap();
+        provider.replica = Replica::new(registry(&SET));
+        provider.replica.install(&mut provider.conn).await.unwrap();
+        let mut both = [provider, reader];
+        support::settle(&mut both, &server).await;
+        for p in both.iter_mut() {
+            let rows = p
+                .lines("SELECT value || ' ' || source || ' ' || coalesce(fetched_at, '-') FROM item_fields")
+                .await;
+            assert_eq!(rows, ["mine shelf 5"], "reader first {reader_syncs_first}");
+        }
+        assert_eq!(both[0].merged().await, both[1].merged().await);
+    }
+}

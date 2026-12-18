@@ -15,6 +15,7 @@ use fongo_sync_core::eval::{Evaluator, Origin};
 use fongo_sync_core::model::{Row, Schema};
 use fongo_sync_core::plan::{self, FieldEdit};
 use fongo_sync_core::source::{admit, well_formed};
+use fongo_sync_core::unseen::{note, noted, unseen};
 use fongo_sync_core::{ALIAS, Change, Clock, Gid, Hlc, Strategy, Value, wins};
 use sqlx::{Connection, SqliteConnection};
 
@@ -1639,9 +1640,10 @@ impl Replica {
             .filter_map(|ch| c.together_of(&ch.field))
             .collect();
         sets.into_iter().any(|s| {
-            c.together[s]
-                .iter()
-                .any(|f| !run.iter().any(|ch| ch.field == *f))
+            c.together[s].iter().any(|f| {
+                !run.iter()
+                    .any(|ch| ch.field == *f || noted(&ch.field) == Some(f.as_str()))
+            })
         })
     }
 
@@ -2687,6 +2689,11 @@ impl Replica {
     /// elsewhere and not yet here still wins unless it was made in that write's millisecond;
     /// a set no register holds anything of takes the adoption clock. Values a row holds back or
     /// an edit not yet collected are never sent: the edit is collected afterwards, as an edit.
+    ///
+    /// A field neither a register nor the row holds a value of is left out of what is recorded and
+    /// noted ([`fongo_sync_core::unseen`]): an older value of it may be on its way. Where the set
+    /// is otherwise whole, the note goes alone. A set taken from the row alone is the combination
+    /// the row holds, its NULLs included.
     fn complete_sets(
         &self,
         cx: &mut Ctx,
@@ -2749,6 +2756,7 @@ impl Replica {
                 let mut whole = true;
                 let mut fills = false;
                 let mut from_row = Vec::new();
+                let mut missing = Vec::new();
                 for f in fields {
                     let held = facts.register(&self.schema, &c.name, &members, f)?;
                     let unheld = held.is_none();
@@ -2768,12 +2776,43 @@ impl Replica {
                         None => Value::Null,
                     };
                     fills |= unheld && value != Value::Null;
+                    if unheld && value == Value::Null {
+                        missing.push(f.clone());
+                    }
                     found.push(FieldEdit::Set(f.clone(), value));
                 }
                 let empty = found
                     .iter()
                     .all(|e| matches!(e, FieldEdit::Set(_, Value::Null)));
-                if empty || (whole && !fills) {
+                // A NULL recorded past writes of the set would beat an older value of the field
+                // still on its way. A set taken from the row alone has no such writes.
+                if latest.is_none() {
+                    missing.clear();
+                }
+                found.retain(|e| !matches!(e, FieldEdit::Set(f, _) if missing.contains(f)));
+                if (empty && (whole || missing.is_empty())) || (whole && !fills) {
+                    // Nothing to record, but an older value yet to arrive would be hidden.
+                    let Some(latest) = latest.filter(|_| !missing.is_empty()) else {
+                        continue;
+                    };
+                    let said = Value::Text(latest.encode());
+                    let mut lacking = Vec::new();
+                    for f in &missing {
+                        let held = facts.register(&self.schema, &c.name, &members, &unseen(f))?;
+                        if held.is_none_or(|(v, _)| v != said) {
+                            lacking.push(f);
+                        }
+                    }
+                    if !lacking.is_empty()
+                        && let Some(clock) = cx.successor(latest)
+                    {
+                        for f in lacking {
+                            changes.extend(
+                                members.iter().map(|&m| note(&c.name, m, f, latest, clock)),
+                            );
+                        }
+                        set.insert((c.name.clone(), gid));
+                    }
                     continue;
                 }
                 // Only a write with a found value can wait: one of values already sent is
@@ -2799,6 +2838,9 @@ impl Replica {
                         None => continue,
                     },
                 };
+                for f in &missing {
+                    changes.extend(members.iter().map(|&m| note(&c.name, m, f, clock, clock)));
+                }
                 changes.extend(plan::record(
                     &self.schema,
                     &c.name,

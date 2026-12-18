@@ -98,6 +98,11 @@ impl Evaluator<'_> {
                     old != new
                 });
                 if !differs {
+                    // The row is as it was, but a value the set's latest write had not seen has
+                    // arrived, or the note that says so.
+                    if !new.live.is_empty() && !will.refills(&new)?.is_empty() {
+                        found.insert((collection.clone(), new.canonical));
+                    }
                     continue;
                 }
                 for (t, was_before) in [(&old, true), (&new, false)] {

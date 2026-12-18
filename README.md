@@ -334,18 +334,48 @@ fields that report no conflicts.
 Adding a field to an existing set, merging two sets, or grouping fields written apart changes
 what the set means. On upgrade each device records such a set again where its writes so far hold
 only part of it, at the clock just past the set's latest write the device holds, with the values
-the merged changes hold. That record does not beat an edit made elsewhere and not yet received,
-except for an edit made in the same millisecond as that latest write, the part of that write
-still on its way, and a write older than that latest write to a field of the new set that it
-did not carry. A device with an unsent edit to a field of the set that reports conflicts is told
-of the record as a conflict whose remote value is the base. Two losses remain:
+the merged changes hold. It leaves out a field it has seen no value for, and sends a note beside
+the set that says so: a change to the field `$unseen.<field>`, which every version keeps and none
+shows, and which no registry can declare. When an older value of that field arrives, a device
+that holds the note records the set once more just past the noted write, with the value in it, so
+the value is kept beside the newer fields. A later write to the set ends the note's effect. A
+device with an unsent edit to a field of the set that reports conflicts is told of either record
+as a conflict whose remote value is the base. An edit made elsewhere that is later than the
+record still wins. What can still be lost, for good:
 
-- an edit of one of those three kinds is lost for good, also after the set is later narrowed
-  again;
-- a value an upgrade moves into a newly added field is lost when a device not yet upgraded
-  writes the set after the upgrade and the user of an upgraded device then edits the set before
-  that device upgrades, since the new field reads NULL after the old device's write and the edit
-  records that NULL.
+- an edit to a field for which the upgrading device held an older value, where the edit is older
+  than the set's latest write there and that write did not carry the field, or was made in the
+  same millisecond as that write, or is the part of it still on its way: the record sends the
+  older value again past it;
+- a value older than a person's edit of the set made where the value had not arrived: the edit
+  records the whole set, with NULL for that field. An edit made before an upgrade and not yet
+  collected counts as made under the new set, so collect before installing the new registry;
+- one of two values the upgrading device had not seen. The first to reach a device holding the
+  note is recorded with the set and beats the other, even where the other was written later or
+  was a clearing of the field;
+- a value written only to one of two rows found to be the same, by a device that did not yet know
+  they were, where that row then disappears with its owner. It is kept unless the writing device
+  syncs first, then the device that removed the owner, then the one that drew the set: no device
+  then holds both the row alive and the note, and only a live row's value is recorded with the
+  set. Fields left apart keep the value in that order too;
+- a value an upgrade moves into a newly added field, when a device not yet upgraded writes the
+  set after the upgrade and the user of an upgraded device then edits the set before that device
+  upgrades, since the new field reads NULL after the old device's write and the edit records that
+  NULL.
+
+A value that would make the set too long to send is kept and not shown. A larger limit alone
+does not show it: the set is recorded with it when the record is next written or received there,
+or when a device holding both draws the set.
+
+A version of the kernel from before the note records NULL for a field it has not seen, and keeps
+the notes it receives without acting on them. Beside newer ones every device still ends with the
+same rows, but a set the older version draws loses the value, so upgrade the kernel on every
+device before releasing a registry that draws a set anew. A value already overwritten so cannot
+be repaired: the NULL replaced it in the merge and looks the same as a person's clearing of the
+field. The value may remain in a backup, or on a device that has not synced since.
+
+The notes add to what an upgrade sends: one change for each field of the set unseen in each
+record, from every device that upgrades before it has received another's.
 
 An upgrade that narrows a set, so that a field leaves it or the set is removed, sends nothing; a
 field that leaves a set shows its own latest write that the merge still holds. To show it, the
@@ -638,12 +668,12 @@ deleted and made again at its key while suspended is taken for a write to the ro
 waits on: once its values fit, the delete removes the row made again on every device, the writing
 device included, where the same writes captured bring the row back. A later upgrade that draws the
 value into a set of fields that change together holds the set back with it rather than complete the
-set without it; a replica that completes the set without having seen the value records it as NULL
-just past the set's latest write, which beats the found value, as it beats one short enough to have
-been sent but not yet delivered. A row of a natural collection moved to another key is two rows to
-the kernel: the removal at the old key is sent, and only the row at the new key is held. While any
-row is held the device has a write it has not sent, so it never settles: no file retired anywhere in
-the library is deleted, and `may_drop` answers no on that device, until the value is shortened.
+set without it; a replica that completes the set without having seen the value notes that it has
+not, and the value is recorded with the set once it fits and arrives. A row of a natural collection
+moved to another key is two rows to the kernel: the removal at the old key is sent, and only the row
+at the new key is held. While any row is held the device has a write it has not sent, so it never
+settles: no file retired anywhere in the library is deleted, and `may_drop` answers no on that
+device, until the value is shortened.
 
 Before any sync has recorded a limit, a collect knows only the replica's own, none by default:
 a first install over rows already in the tables, or any collect made before the first sync, collects

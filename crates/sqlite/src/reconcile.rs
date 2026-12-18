@@ -5,8 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use fongo_sync_core::eval::Session;
 use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::{self, Planned, RowAction};
+use fongo_sync_core::unseen::note;
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
 use crate::collect::marked_at;
@@ -122,6 +124,12 @@ impl Replica {
         // A session's answers stand until facts change, so a new one follows each merge.
         let mut session = ev.session(&facts);
         loop {
+            let refilled = self.refilled(cx, &mut session, &set)?;
+            if !refilled.is_empty() {
+                set.extend(self.merge(cx, &refilled, true)?);
+                session = ev.session(&facts);
+                continue;
+            }
             let mut pairs = BTreeSet::new();
             let mut seen = BTreeSet::new();
             for (c, g) in &set {
@@ -401,6 +409,61 @@ impl Replica {
         }
         db.check()?;
         Ok(wrote)
+    }
+
+    /// The changes that record again, just past its latest write, each set of `set`'s entities
+    /// whose latest write is noted not to have seen a value now held
+    /// ([`fongo_sync_core::unseen::Refill`]). A set too long to send with the value in it is left
+    /// as it is: the value stays kept and not shown.
+    fn refilled(
+        &self,
+        cx: &mut Ctx,
+        session: &mut Session<'_, Facts<'_>>,
+        set: &BTreeSet<(String, Gid)>,
+    ) -> Result<Vec<Change>> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut max = None;
+        for (c, g) in set {
+            let idx = self.registry.index(c).expect("only registered collections");
+            if self.collection(idx).together.is_empty() {
+                continue;
+            }
+            let Ok(t) = session.target(c, *g) else {
+                continue;
+            };
+            if t.live.is_empty() || !seen.insert((c.clone(), t.canonical)) {
+                continue;
+            }
+            let Ok(due) = session.refills(&t) else {
+                continue;
+            };
+            for refill in due {
+                let max = match max {
+                    Some(max) => max,
+                    None => *max.insert(self.envelope_limit(cx.db)?),
+                };
+                if self.too_large_of(c, "", &refill.edits, max).is_some() {
+                    continue;
+                }
+                let Some(clock) = cx.successor(refill.at) else {
+                    continue;
+                };
+                for f in &refill.unseen {
+                    out.extend(t.live.iter().map(|&m| note(c, m, f, clock, clock)));
+                }
+                out.extend(plan::record(
+                    &self.schema,
+                    c,
+                    &refill.edits,
+                    Some(&t),
+                    None,
+                    clock,
+                ));
+            }
+        }
+        cx.db.check()?;
+        Ok(out)
     }
 
     /// Notes, for a bounded step, the rows a row it writes or removes named: one collected later

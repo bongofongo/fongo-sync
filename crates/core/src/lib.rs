@@ -15,6 +15,7 @@ pub mod plan;
 mod rehome;
 pub mod source;
 mod total;
+pub mod unseen;
 mod value;
 #[cfg(feature = "work-counters")]
 pub mod work;
