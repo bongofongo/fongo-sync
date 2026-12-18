@@ -35,6 +35,12 @@ use crate::store::{
 use crate::tables::{self, NOW, every_row, read_row};
 
 /// What [`Replica::resume`] makes of rows changed while the triggers were suspended.
+///
+/// A resume sees only what the rows hold. A natural row deleted and made again at its key is the
+/// row written. In a row holding back a found value too large to send ([`TooLarge`]), a field
+/// still too large, alone or with its set of fields that change together, is the value found,
+/// even one written in its place, which then stays found; and one that fits only because the
+/// limit rose while suspended is taken for a write. Either way a removal is a removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resume {
     /// They are the application's edits, sent like any other.
@@ -102,8 +108,10 @@ pub struct Collected {
 /// in its set of fields that change together, which go with the write that releases it, while the
 /// row's other found values are sent as the oldest writes; until the application writes the row
 /// again it is sent as found, as the oldest write, once it fits. A write made while capture is
-/// suspended counts ([`Resume`]), and a later upgrade that draws the value into a set of fields
-/// that change together holds the set back with it. A natural row moved to another key is two
+/// suspended counts, as far as the row tells it from the value found ([`Resume`]): one that
+/// leaves a value still too large in its place is not told from it, and that value stays found.
+/// A later upgrade that draws the value into a set of fields that change together holds the set
+/// back with it. A natural row moved to another key is two
 /// rows here: the removal at the old key is collected, and only the row at the new key is held.
 ///
 /// While a row is held the database has a write not yet sent, so the device never settles: no
@@ -2802,24 +2810,24 @@ impl Replica {
         Ok((changes, set))
     }
 
-    /// The fields of a row marked as found that still hold back a value an upgrade found: each
-    /// whose image is NULL and whose value is too large to send, alone or with its set of fields
-    /// that change together. One that fits by now, as after the limit rose, cannot be told from
-    /// a write and counts as one.
+    /// The fields of a row marked as found that hold back the value an upgrade found, as far as
+    /// the row tells: each too large to send, alone or with its set of fields that change
+    /// together. Nothing records the value found, so a value written in its place that is still
+    /// too large counts as the one found, and one that fits by now, as after the limit rose,
+    /// counts as written.
     fn held_found(
         &self,
         db: &Db,
         c: &Collection,
         key: &str,
         row: &Row,
-        image: &Row,
     ) -> Result<BTreeSet<String>> {
         let max = self.envelope_limit(db)?;
         let set = |f: &str| FieldEdit::Set(f.to_string(), row[f].clone());
         let mut held = BTreeSet::new();
         for f in &c.fields {
             let name = f.name.as_str();
-            if row[name] == Value::Null || !image.get(name).is_none_or(|v| *v == Value::Null) {
+            if row[name] == Value::Null {
                 continue;
             }
             let edits: Vec<FieldEdit> = match c.together_of(name) {
@@ -3087,14 +3095,16 @@ impl Replica {
         let mut session = ev.session(&facts);
         // What was written while capture was off is in no known order, and after everything
         // captured: its rows share one number, past every mark. A row a trigger marked keeps
-        // its place among the writes captured.
+        // its place among the writes captured; a row marked as found has none to keep.
         let written = Value::Int(tables::next_write(db)?);
         let mark = |collection: &str, key: &str, removed: bool| {
             db.exec(
                 &format!(
                     "INSERT INTO main.fongo_dirty (collection, key, at, gone, seq)
                      VALUES (?1, ?2, {NOW}, ?3, ?4)
-                     ON CONFLICT (collection, key) DO UPDATE SET gone = max(gone, excluded.gone)"
+                     ON CONFLICT (collection, key) DO UPDATE SET gone = max(gone, excluded.gone),
+                       at = CASE seq WHEN 0 THEN excluded.at ELSE at END,
+                       seq = CASE seq WHEN 0 THEN excluded.seq ELSE seq END"
                 ),
                 &[
                     Value::Text(collection.into()),
@@ -3152,9 +3162,7 @@ impl Replica {
                     mark(&c.name, &key, true)?;
                     continue;
                 };
-                if r[3] == Value::Int(1) {
-                    continue;
-                }
+                let doomed = r[3] == Value::Int(1);
                 let mut image = match &r[2] {
                     Value::Blob(bytes) => image::decode(bytes)?,
                     _ => return Err(Error::Corrupt("an image is not a blob".into())),
@@ -3172,8 +3180,13 @@ impl Replica {
                 // A row marked as found holds back a value an upgrade found, which differs from
                 // the image and is no write made meanwhile.
                 let found = marked.is_some_and(|(seq, gone)| seq == 0 && !gone);
+                // A row a delete waits on is left as it is, unless its mark would date what was
+                // written to it as found.
+                if doomed && !found {
+                    continue;
+                }
                 let changed = if found {
-                    let waiting = self.held_found(db, c, &key, row, &image)?;
+                    let waiting = self.held_found(db, c, &key, row)?;
                     let changed: Vec<&str> = changed
                         .into_iter()
                         .filter(|f| !waiting.contains(*f))
@@ -3188,19 +3201,6 @@ impl Replica {
                 // A marked row holds an edit the triggers captured, which no baseline takes.
                 let captured = marked.is_some() && !found;
                 match how {
-                    Resume::Send if found => {
-                        db.exec(
-                            &format!(
-                                "UPDATE main.fongo_dirty SET at = {NOW}, seq = ?3
-                                  WHERE collection = ?1 AND key = ?2"
-                            ),
-                            &[
-                                Value::Text(c.name.clone()),
-                                Value::Text(key.clone()),
-                                written.clone(),
-                            ],
-                        )?;
-                    }
                     Resume::Send => {
                         mark(&c.name, &key, false)?;
                     }
