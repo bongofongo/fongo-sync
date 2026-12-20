@@ -617,6 +617,57 @@ fn a_body_sent_in_chunks_or_after_100_continue_is_read() {
     assert!(answer.starts_with("HTTP/1.1 417 "), "{answer}");
 }
 
+#[test]
+fn a_head_too_long_a_coding_not_read_or_a_body_framed_wrongly_is_refused() {
+    let http = http::serve(|_| Some(HttpResponse::new(200, "fine"))).unwrap();
+    // A head past 64 KiB with no end, sent whole so that nothing is left unread.
+    let mut long = b"GET / HTTP/1.1\r\nx-long: ".to_vec();
+    long.resize((64 << 10) + 1, b'a');
+    let answer = exchange(http.addr(), &long);
+    assert!(answer.starts_with("HTTP/1.1 431 "), "{answer}");
+    let answer = exchange(
+        http.addr(),
+        b"POST / HTTP/1.1\r\ntransfer-encoding: gzip\r\n\r\n",
+    );
+    assert!(answer.starts_with("HTTP/1.1 501 "), "{answer}");
+    // A length beside chunks, and a chunk longer than its size.
+    for framed_wrongly in [
+        &b"POST / HTTP/1.1\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+        b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabcd\r\n0\r\n\r\n",
+    ] {
+        let answer = exchange(http.addr(), framed_wrongly);
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+    }
+}
+
+#[test]
+fn a_request_arrives_with_header_names_in_lowercase_and_found_in_any_case() {
+    let http = http::serve(|request| {
+        let names: Vec<&str> = request.headers.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["x-title", "content-length"]);
+        assert_eq!(request.header("X-TITLE"), Some("Middlemarch"));
+        assert_eq!(request.header("x-year"), None);
+        Some(HttpResponse::new(200, request.body))
+    })
+    .unwrap();
+    let answer = exchange(
+        http.addr(),
+        b"POST / HTTP/1.1\r\nX-Title:  Middlemarch \r\nContent-LENGTH: 4\r\n\r\n1871",
+    );
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert!(answer.ends_with("\r\n\r\n1871"), "{answer}");
+}
+
+#[test]
+fn a_dropped_server_takes_no_more_connections() {
+    let http = http::serve(|_| Some(HttpResponse::new(200, "fine"))).unwrap();
+    let (addr, url) = (http.addr(), http.url());
+    assert_eq!(url, format!("http://{addr}"));
+    assert!(exchange(addr, b"GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 200 "));
+    drop(http);
+    assert!(TcpStream::connect(addr).is_err());
+}
+
 /// A create whose answer was lost, then the library deleted, then the create repeated: the
 /// server refuses the id, and the device list the repeat reads answers `library_deleted`, which
 /// the repeat reports.
