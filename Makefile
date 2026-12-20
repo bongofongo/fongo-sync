@@ -1,4 +1,4 @@
-.PHONY: check release-check deep bench speed speed-bench fmt-check lint deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff FORCE
+.PHONY: check release-check deep bench speed speed-bench fmt-check lint doc deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff FORCE
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
@@ -12,6 +12,10 @@ fmt-check:
 
 lint:
 	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+# The API docs, with every rustdoc warning (broken intra-doc links and the like) an error.
+doc:
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
 # Dependencies banned, licences not listed in deny.toml, and sources other than crates.io.
 deny:
