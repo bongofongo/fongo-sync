@@ -542,3 +542,40 @@ async fn a_request_the_server_read_is_never_unsent() {
     assert!(!timed_out.is_unsent());
     assert_eq!(slow.seen().len(), 1);
 }
+
+/// `Origin::configure` drops a proxy the application's builder names for plain `http://`, and
+/// keeps it for `https://`; without it, the same builder sends the request through the proxy.
+#[tokio::test]
+async fn plain_http_never_goes_through_a_proxy() {
+    let proxy = Server::start(|_| Answer::Bytes(http(502, &[], b"")));
+    let server = Server::start(|_| Answer::Bytes(http(200, &[], b"{}")));
+    let builder = || {
+        let timeout = Duration::from_secs(5);
+        fongo_sync_http::client_builder("test-app/1", timeout, timeout, timeout)
+            .proxy(fongo_sync_http::reqwest::Proxy::all(proxy.origin.as_str()).unwrap())
+    };
+    let url = format!("{}/v1/capabilities", server.origin.as_str());
+
+    let direct = server.origin.configure(builder()).build().unwrap();
+    let answer = direct.get(&url).send().await.unwrap();
+    assert_eq!(answer.status().as_u16(), 200);
+    assert_eq!(server.seen().len(), 1);
+    assert!(proxy.seen().is_empty());
+
+    let proxied = builder().build().unwrap();
+    let answer = proxied.get(&url).send().await.unwrap();
+    assert_eq!(answer.status().as_u16(), 502);
+    assert_eq!(server.seen().len(), 1);
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].target, url);
+
+    let secure = Origin::parse("https://sync.example.test").unwrap();
+    let tunnelled = secure.configure(builder()).build().unwrap();
+    let url = format!("{}/v1/capabilities", secure.as_str());
+    assert!(tunnelled.get(&url).send().await.is_err());
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].method, "CONNECT");
+    assert_eq!(seen[1].target, "sync.example.test:443");
+}
