@@ -1508,6 +1508,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_page_refuses_other_versions_unknown_flags_padding_and_trailing_bytes() {
+        let page = BatchPage {
+            batches: vec![StoredBatch {
+                seq: 1,
+                envelope: vec![0xaa],
+            }],
+            more: true,
+        };
+        let bytes = page.encode();
+        assert_eq!(bytes, [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0xaa]);
+
+        let mut other = bytes.clone();
+        other[0] = 2;
+        assert_eq!(
+            BatchPage::decode(&other),
+            Err(DecodeError::UnsupportedVersion(2))
+        );
+        for flags in [0x02, 0x03, 0x80, 0xff] {
+            let mut flagged = bytes.clone();
+            flagged[1] = flags;
+            assert_eq!(
+                BatchPage::decode(&flagged),
+                Err(DecodeError::UnsupportedFlags(flags))
+            );
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(BatchPage::decode(&longer), Err(DecodeError::TrailingBytes));
+
+        assert_eq!(
+            BatchPage::decode(&[1, 0, 0x80, 0x00]),
+            Err(DecodeError::BadLength)
+        );
+        let mut padded = bytes[..11].to_vec();
+        padded.extend_from_slice(&[0x81, 0x00, 0xaa]);
+        assert_eq!(BatchPage::decode(&padded), Err(DecodeError::BadLength));
+        let mut huge = vec![1, 0];
+        put_varint(&mut huge, u64::MAX >> 1);
+        assert_eq!(BatchPage::decode(&huge), Err(DecodeError::Truncated));
+    }
+
     proptest! {
         #![proptest_config(crate::proptest_config())]
 
