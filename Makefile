@@ -2,7 +2,7 @@
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
-check: fmt-check lint deny test wasm lean lean-diff
+check: fmt-check lint doc deny test wasm lean lean-diff
 
 # Before a release: what `check` runs, and the speed suite.
 release-check: check speed
