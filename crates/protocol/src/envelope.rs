@@ -325,6 +325,29 @@ mod tests {
     }
 
     #[test]
+    fn decoding_refuses_another_version_a_padded_length_and_trailing_bytes() {
+        let bytes = sealed();
+        let at = 1 + 16 + 16 + 4 + 24;
+        let len = bytes[at];
+        assert!(len < 0x80);
+        assert_eq!(bytes.len(), at + 1 + usize::from(len) + 64);
+
+        let mut other = bytes.clone();
+        other[0] = 2;
+        assert_eq!(
+            Envelope::decode(&other),
+            Err(DecodeError::UnsupportedVersion(2))
+        );
+        let mut padded = bytes[..at].to_vec();
+        padded.extend_from_slice(&[len | 0x80, 0x00]);
+        padded.extend_from_slice(&bytes[at + 1..]);
+        assert_eq!(Envelope::decode(&padded), Err(DecodeError::BadLength));
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(Envelope::decode(&longer), Err(DecodeError::TrailingBytes));
+    }
+
+    #[test]
     fn another_librarys_keys_do_not_open_it() {
         let other_id = LibraryKeys::new(LibraryId([8; 16]), [2; 32]);
         assert_eq!(
