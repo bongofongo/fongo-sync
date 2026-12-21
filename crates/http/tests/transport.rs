@@ -579,3 +579,82 @@ async fn plain_http_never_goes_through_a_proxy() {
     assert_eq!(seen[1].method, "CONNECT");
     assert_eq!(seen[1].target, "sync.example.test:443");
 }
+
+/// A server on a loopback port that keeps each connection open and answers every request on it
+/// with `{}`, counting the requests each connection carried. The requests sent to it have no body.
+struct KeepAlive {
+    origin: Origin,
+    per_connection: Arc<Mutex<Vec<usize>>>,
+}
+
+impl KeepAlive {
+    fn start() -> KeepAlive {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = Origin::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let per_connection = Arc::new(Mutex::new(Vec::new()));
+        let counts = per_connection.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let at = {
+                    let mut counts = counts.lock().unwrap();
+                    counts.push(0);
+                    counts.len() - 1
+                };
+                let counts = counts.clone();
+                std::thread::spawn(move || answer_each(stream, &counts, at));
+            }
+        });
+        KeepAlive {
+            origin,
+            per_connection,
+        }
+    }
+
+    fn per_connection(&self) -> Vec<usize> {
+        self.per_connection.lock().unwrap().clone()
+    }
+}
+
+/// Answers each request read on `stream`, connection `at`, until the client closes it.
+fn answer_each(mut stream: TcpStream, counts: &Mutex<Vec<usize>>, at: usize) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            buf.drain(..end + 4);
+            counts.lock().unwrap()[at] += 1;
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
+            if stream.write_all(answer).is_err() {
+                return;
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+/// A clone sends over the connection the original opened, and the original over one the clone
+/// used; a transport built anew for the same server opens its own. Connections opened and left
+/// unused are allowed: what is asserted is which connection carried each request.
+#[tokio::test]
+async fn a_clone_shares_its_connections_and_a_new_transport_does_not() {
+    let server = KeepAlive::start();
+    let t = transport(&server.origin);
+    let clone = t.clone();
+    t.send(capabilities()).await.unwrap();
+    clone.send(capabilities()).await.unwrap();
+    t.send(capabilities()).await.unwrap();
+    let shared = server.per_connection();
+    assert_eq!(shared.iter().max(), Some(&3), "{shared:?}");
+
+    transport(&server.origin)
+        .send(capabilities())
+        .await
+        .unwrap();
+    let after = server.per_connection();
+    assert_eq!(after.iter().sum::<usize>(), 4, "{after:?}");
+    assert_eq!(after.iter().max(), Some(&3), "{after:?}");
+}
