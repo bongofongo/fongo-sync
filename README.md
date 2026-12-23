@@ -7,6 +7,27 @@ on each other through NOT NULL columns, what an application's own trigger writes
 applies a change, and stale references left by older builds with foreign keys off. The kernel knows
 nothing about any particular application.
 
+## Try two devices locally
+
+From the repository root, run
+
+```sh
+cargo run --locked -p fongo-sync-app --example two_devices
+```
+
+The [two-device example](crates/app/examples/two_devices.rs) opens two SQLite
+databases, creates a library on the desktop and joins it on the phone. After
+the first sync, the desktop edits a book’s title offline and the phone edits
+its author. The example reopens the phone database, syncs using its saved
+identity and checks that both copies contain both edits in one book.
+
+Each device has its own temporary directory for its database, lock and
+file-based identity. The example passes the recovery code in memory and
+uses `TestServer` directly. It needs no server setup or network connection
+to run once built. The directories are removed when the example returns.
+
+## Workspace crates
+
 | crate | holds |
 |---|---|
 | `fongo-sync-core` | identities, hybrid logical clocks, change records and merge rules; `model`, the reference model of what replicas converge to; the evaluator and row planner that make every merge decision. No I/O. |
