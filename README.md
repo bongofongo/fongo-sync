@@ -1099,11 +1099,17 @@ An existing queue from an older build may need a layout upgrade. Check `FileStor
 the attachment because `FileStatus::Idle` can also mean nothing is queued.
 A live lease returns `FileStatus::Downloading`. After a crash, offline recovery
 rechecks a marked file once the lease expires. For an unmarked file, the old
-writer could still resume. If all bytes are present, recovery copies them into
-a separate partial file and verifies that copy before switching the queue.
-This can require temporary space for one extra copy. An incomplete or damaged
-copy leaves the original queued. If the original transfer finishes during
-copying, recovery discards the extra copy.
+writer could still resume. Recovery copies the bytes to a separate partial
+file, which can require temporary space for one extra copy. When only part of
+the file survives, it copies complete chunks up to the recorded progress and
+checks the copy against those bytes. The next online transfer downloads the
+rest and verifies the entire file before acceptance. Call `finish_download`
+before reconnecting to retain these chunks. Starting an online transfer
+directly after lease expiry starts the unmarked file afresh.
+
+If the copy fails verification, the original stays queued. If the original
+transfer makes progress or finishes during copying, recovery discards the
+extra copy.
 
 A download is assembled in a partial file named by the content and a random token the client
 makes, and recorded on the file's queue row. The store must write a partial file only through

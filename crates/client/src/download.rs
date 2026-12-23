@@ -14,9 +14,9 @@
 //!   progress, and the partial file of the token it named is discarded after the claim commits,
 //!   since the run that wrote it may be merely slow and come back.
 //!
-//! Offline recovery can instead copy a complete file from an expired writer
-//! into a fresh token. It verifies this copy before replacing the expired token
-//! and marking the copy for acceptance in one transaction.
+//! Offline recovery can instead copy durable chunks from an expired writer
+//! into a fresh token. It verifies the copy before replacing the expired token.
+//! Only a complete, verified file can be marked for acceptance.
 //!
 //! A run records progress only while the row still names its token. Once the run has written
 //! every chunk it reads the whole partial file back and checks it against the reference, writes
@@ -88,6 +88,14 @@ struct Claim {
     stale: Option<PartialToken>,
 }
 
+#[derive(Clone, Copy)]
+struct Expired {
+    owner: [u8; 16],
+    token: PartialToken,
+    until: i64,
+    chunks_done: u64,
+}
+
 enum Claimed {
     /// No row, or one no longer due where only a due row is taken: another run or connection
     /// finished it or set it aside.
@@ -99,7 +107,7 @@ enum Claimed {
     Mine(Claim),
     /// No lease taken. Only a verified copy may replace this expired writer.
     Expired {
-        source: PartialToken,
+        source: Expired,
         copy: Claim,
     },
 }
@@ -175,17 +183,26 @@ async fn claim(
         let accepting: bool = r.try_get(4)?;
         let holder: Option<Vec<u8>> = r.try_get(5)?;
         let until: i64 = r.try_get(6)?;
-        let other = holder.is_some_and(|h| h != owner[..]);
-        if other && until > at(now) {
+        let other = holder.as_deref().filter(|h| *h != owner.as_slice());
+        if other.is_some() && until > at(now) {
             return Ok(Claimed::Busy { chunks_done });
         }
         if selection == Selection::Local {
             let Some(source) = partial else {
                 return Ok(Claimed::Gone);
             };
-            if other && !accepting {
+            if let Some(writer) = other
+                && !accepting
+            {
                 return Ok(Claimed::Expired {
-                    source,
+                    source: Expired {
+                        owner: writer.try_into().map_err(|_| {
+                            state::corrupt("a download lease owner is not 16 bytes")
+                        })?,
+                        token: source,
+                        until,
+                        chunks_done,
+                    },
                     copy: Claim {
                         token: fresh,
                         accepting: false,
@@ -201,7 +218,7 @@ async fn claim(
             }
         }
         let (token, chunks_done, stale) = match partial {
-            Some(token) if accepting || !other => (token, chunks_done, None),
+            Some(token) if accepting || other.is_none() => (token, chunks_done, None),
             stale => (fresh, 0, stale),
         };
         sqlx::query(&format!(
@@ -318,6 +335,40 @@ enum Marked {
     Lost,
 }
 
+/// Publish an independent copy only while the same writer still has the
+/// same expired lease and progress. A partial copy is immediately available
+/// to resume. A complete copy is marked in this same transaction.
+async fn replace_expired(
+    conn: &mut SqliteConnection,
+    run: &Local<'_>,
+    file: &FileRef,
+    source: Expired,
+    copy: &Claim,
+) -> Result<bool, Error> {
+    let changed = sqlx::query(&format!(
+        "UPDATE main.fongo_client_downloads SET partial = ?5, chunks_done = ?6,
+                lease_owner = NULL, lease_until = 0
+         WHERE {KEY} AND partial IS ?4 AND accepting = 0 AND lease_owner IS ?10
+           AND lease_until = ?7 AND lease_until <= ?8 AND chunks_done = ?9"
+    ))
+    .bind(&run.library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .bind(&source.token.0[..])
+    .bind(&copy.token.0[..])
+    .bind(i64::try_from(copy.chunks_done).map_err(|_| state::corrupt("a chunk count exceeds i64"))?)
+    .bind(source.until)
+    .bind(at(run.now()))
+    .bind(
+        i64::try_from(source.chunks_done)
+            .map_err(|_| state::corrupt("a chunk count exceeds i64"))?,
+    )
+    .bind(&source.owner[..])
+    .execute(conn)
+    .await?;
+    Ok(changed.rows_affected() == 1)
+}
+
 /// Marks the verified token only while the row still names it or the
 /// expired source it replaces. Checks that the file is still wanted in the
 /// same transaction. An unwanted file's row is deleted, guarded by `added`,
@@ -327,32 +378,16 @@ async fn mark(
     conn: &mut SqliteConnection,
     file: &FileRef,
     claim: &Claim,
-    replace: Option<PartialToken>,
+    replace: Option<Expired>,
 ) -> Result<Marked, Error> {
     let (library, owner) = (run.library, run.token);
     write(conn, async |tx: &mut SqliteConnection| {
         let now = run.now();
         let until = now.saturating_add(LEASE_SECS);
-        if let Some(source) = replace {
-            // Replace and mark in the same transaction. A renewal, release,
-            // mark or takeover during the copy leaves the other run in charge.
-            let changed = sqlx::query(&format!(
-                "UPDATE main.fongo_client_downloads SET partial = ?5, chunks_done = ?6
-                   WHERE {KEY} AND partial IS ?4 AND accepting = 0
-                     AND lease_owner IS NOT NULL AND lease_until <= ?7"
-            ))
-            .bind(&library.0[..])
-            .bind(&file.hash.0[..])
-            .bind(size_of(file)?)
-            .bind(&source.0[..])
-            .bind(&claim.token.0[..])
-            .bind(i64::try_from(claim.chunks_done).map_err(|_| state::corrupt("a chunk count exceeds i64"))?)
-            .bind(at(now))
-            .execute(&mut *tx)
-            .await?;
-            if changed.rows_affected() == 0 {
-                return Ok(Marked::Lost);
-            }
+        if let Some(source) = replace
+            && !replace_expired(tx, run, file, source, claim).await?
+        {
+            return Ok(Marked::Lost);
         }
         let requested: Option<bool> = sqlx::query_scalar(&format!(
             "SELECT requested FROM main.fongo_client_downloads
@@ -588,8 +623,9 @@ pub async fn fetch<T: Transport, S: FileStore>(
 /// [`FileStatus::Downloading`]. After expiry, a marked file is rechecked
 /// directly. An unmarked file may still have a writer, so this operation
 /// copies it into a new partial file and verifies the copy before taking
-/// over. This may require temporary space for one additional copy. Missing
-/// or invalid bytes leave the expired writer's row intact. Store errors
+/// over. This may require temporary space for one additional copy. When only
+/// part survives, complete recorded chunks are copied for a later online
+/// transfer. A failed copy leaves the expired writer's row intact. Store errors
 /// during copying are returned directly except for [`crate::StoreError::not_now`],
 /// which leaves the file queued. Other store failures are handled as in [`download`].
 ///
@@ -621,27 +657,38 @@ pub async fn finish_download<S: FileStore>(
                     chunks: queue::chunks_of(&file),
                 });
             }
-            Claimed::Expired { source, copy } => {
-                let copied = copy_verified(store, &file, &source, &copy.token).await;
-                if !matches!(copied, Ok(true)) {
-                    discard_unnamed(store, &file, &copy.token).await;
-                    if let Err(error) = copied
-                        && !not_now(&error)
-                    {
-                        return Err(error);
+            Claimed::Expired { source, mut copy } => {
+                match copy_verified(store, &file, source, &copy.token).await {
+                    Ok(Copied::Whole) => {
+                        let result =
+                            accept_verified(&run, conn, store, &file, &copy, Some(source)).await;
+                        record(
+                            &run,
+                            conn,
+                            &row,
+                            &copy,
+                            result,
+                            &mut TransferReport::default(),
+                        )
+                        .await?;
                     }
-                } else {
-                    let result =
-                        accept_verified(&run, conn, store, &file, &copy, Some(source)).await;
-                    record(
-                        &run,
-                        conn,
-                        &row,
-                        &copy,
-                        result,
-                        &mut TransferReport::default(),
-                    )
-                    .await?;
+                    Ok(Copied::Prefix(chunks)) => {
+                        copy.chunks_done = chunks;
+                        let replaced = write(conn, async |tx: &mut SqliteConnection| {
+                            replace_expired(tx, &run, &file, source, &copy).await
+                        })
+                        .await?;
+                        let unused = if replaced { source.token } else { copy.token };
+                        discard_unnamed(store, &file, &unused).await;
+                    }
+                    result => {
+                        discard_unnamed(store, &file, &copy.token).await;
+                        if let Err(error) = result
+                            && !not_now(&error)
+                        {
+                            return Err(error);
+                        }
+                    }
                 }
             }
             Claimed::Mine(claim) => {
@@ -946,17 +993,32 @@ async fn finish<S: FileStore>(
     accept_verified(run, conn, store, &file, claim, None).await
 }
 
+enum Copied {
+    Whole,
+    Prefix(u64),
+    Unusable,
+}
+
 /// The previous writer may still run. Read its bytes without writing them,
 /// and verify the independent durable copy before changing the queue.
 async fn copy_verified<S: FileStore>(
     store: &S,
     file: &FileRef,
-    source: &PartialToken,
+    source: Expired,
     target: &PartialToken,
-) -> Result<bool, Error> {
-    let (mut src, len) = open_partial(store, file, source).await?;
-    if len != file.size {
-        return Ok(false);
+) -> Result<Copied, Error> {
+    let (mut src, mut len) = open_partial(store, file, &source.token).await?;
+    let mut prefix = None;
+    if len < file.size {
+        // Copy only whole chunks known to have been synced before the crash.
+        let chunks = source.chunks_done.min(len / FILE_CHUNK_LEN as u64);
+        if chunks == 0 {
+            return Ok(Copied::Unusable);
+        }
+        len = chunks * FILE_CHUNK_LEN as u64;
+        prefix = Some((chunks, FileHasher::new()));
+    } else if len > file.size {
+        return Ok(Copied::Unusable);
     }
     let mut dst = store.partial(file, target).await.map_err(store_error)?;
     let mut buf = vec![0; READ_LEN];
@@ -968,14 +1030,27 @@ async fn copy_verified<S: FileStore>(
             .await
             .map_err(store_error)?;
         if n == 0 || n > limit {
-            return Ok(false);
+            return Ok(Copied::Unusable);
+        }
+        if let Some((_, hash)) = &mut prefix {
+            hash.update(&buf[..n]);
         }
         dst.write_at(offset, &buf[..n]).await.map_err(store_error)?;
         offset += n as u64;
     }
     drop(src);
     dst.sync().await.map_err(store_error)?;
-    verified(&mut dst, file).await
+    // A prefix can only be checked against the bytes read here. The next
+    // transfer checks the entire file against the reference before acceptance.
+    let (expected, copied) = match prefix {
+        Some((chunks, hash)) => (hash.finish(), Copied::Prefix(chunks)),
+        None => (*file, Copied::Whole),
+    };
+    Ok(if verified(&mut dst, &expected).await? {
+        copied
+    } else {
+        Copied::Unusable
+    })
 }
 
 async fn accept_verified<S: FileStore>(
@@ -984,13 +1059,13 @@ async fn accept_verified<S: FileStore>(
     store: &S,
     file: &FileRef,
     claim: &Claim,
-    replace: Option<PartialToken>,
+    replace: Option<Expired>,
 ) -> Result<Outcome, Error> {
     let marked = mark(run, conn, file, claim, replace).await?;
     if let Some(source) = replace
         && !matches!(marked, Marked::Lost)
     {
-        discard_unnamed(store, file, &source).await;
+        discard_unnamed(store, file, &source.token).await;
     }
     let token = &claim.token;
     match marked {

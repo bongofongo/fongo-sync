@@ -85,7 +85,8 @@
 //! Transfers run on a connection of their own beside [`sync`]; dropping the future cancels one
 //! safely at any point, at the cost of the chunk in flight. A run that ends with an error lets
 //! go of its file and the next run resumes it; a dropped or crashed run holds it for ten minutes,
-//! after which the next run takes it up, a download afresh.
+//! after which an online transfer starts an unmarked download afresh. To recover
+//! complete chunks from an expired writer, call [`finish_download`] first.
 //!
 //! # A log that is not the one read before
 //!

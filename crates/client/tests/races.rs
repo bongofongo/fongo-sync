@@ -607,6 +607,143 @@ async fn offline_recovery_preserves_the_source_when_the_copy_fails_verification(
     b.holds_only_verified(&file, &data);
 }
 
+/// After a crash a new writer may resume from an independent copy of
+/// complete chunks. No partial file is shown before the final check.
+#[tokio::test]
+async fn offline_recovery_preserves_durable_chunks_for_the_next_online_transfer() {
+    let (server, mut b, file, data) = scene("offline-prefix", 2 * FILE_CHUNK_LEN + 9).await;
+    let hold = server.hold_if(
+        |r| r.method == Method::Get && r.target.ends_with("/chunks/2"),
+        false,
+    );
+    tokio::select! {
+        _ = run_download(&mut b, &server) => panic!("the run was not stopped"),
+        () = hold.reached() => {}
+    }
+    server.behave();
+    let original = b.token(&file).await.unwrap();
+    // A restore left only the first complete chunk and part of the next.
+    b.store.with(|s| {
+        s.partials
+            .values_mut()
+            .next()
+            .unwrap()
+            .0
+            .truncate(FILE_CHUNK_LEN + 13)
+    });
+    b.store.crash(false);
+    server.advance(STALL);
+    let before = server.with(|s| s.requests.len());
+    let finish = async |b: &mut Dev| {
+        fongo_sync_client::finish_download(
+            &mut b.other,
+            &b.replica,
+            b.credentials.library_id(),
+            &b.store,
+            || server.time(),
+            file,
+        )
+        .await
+        .unwrap()
+    };
+    b.store.with(|s| s.write_wrong = true);
+    let _ = finish(&mut b).await;
+    assert_eq!(b.token(&file).await.as_deref(), Some(original.as_slice()));
+    assert_eq!(b.store.partials_of(&file).len(), 1);
+    b.store.with(|s| s.write_wrong = false);
+    let status = finish(&mut b).await;
+    assert!(
+        matches!(
+            status,
+            FileStatus::ToDownload {
+                chunks_done: 1,
+                chunks: 3,
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    let recovered = b.token(&file).await.unwrap();
+    assert_ne!(recovered, original);
+    assert!(b.accept_calls(&file).is_empty());
+    assert_eq!(server.with(|s| s.requests.len()), before);
+    b.store.crash(false);
+    assert_eq!(run_download(&mut b, &server).await.unwrap().done, 1);
+    assert_eq!(chunk_gets(&server, before), 2);
+    assert_eq!(b.accept_calls(&file)[0].as_bytes().as_slice(), recovered);
+    b.holds_only_verified(&file, &data);
+}
+
+#[tokio::test]
+async fn offline_recovery_keeps_new_progress_even_if_the_renewed_lease_expires() {
+    let (server, mut b, file, data) = scene("renewed-prefix", 2 * FILE_CHUNK_LEN + 9).await;
+    let first = server.hold_if(|r| r.target.ends_with("/chunks/1"), true);
+    let original = download(
+        &mut b.conn,
+        &b.replica,
+        &server,
+        &b.credentials,
+        &b.store,
+        || server.time(),
+        1,
+    );
+    let recovery = async {
+        first.reached().await;
+        server.advance(STALL);
+        let copying = b.store.gate(Step::Write);
+        let last = server.hold_if(|r| r.target.ends_with("/chunks/2"), true);
+        let finish = fongo_sync_client::finish_download(
+            &mut b.other,
+            &b.replica,
+            b.credentials.library_id(),
+            &b.store,
+            || server.time(),
+            file,
+        );
+        let (status, ()) = tokio::join!(finish, async {
+            copying.reached().await;
+            first.release();
+            last.reached().await;
+            server.advance(STALL);
+            copying.release();
+        });
+        last.release();
+        assert!(matches!(
+            status.unwrap(),
+            FileStatus::ToDownload { chunks_done: 2, .. }
+        ));
+    };
+    let (ran, ()) = tokio::join!(original, recovery);
+    assert_eq!(ran.unwrap().done, 1);
+    b.holds_only_verified(&file, &data);
+}
+
+/// Check the race detector itself against a read-only handle, repeated
+/// writes by one handle and a second handle modifying the same token.
+#[tokio::test]
+async fn the_store_detects_a_second_writer_even_if_it_started_as_a_reader() {
+    use fongo_sync_client::{FileStore, PartialFile};
+
+    let (server, mut b, file, _) = scene("writer-check", ONE_CHUNK).await;
+    let gate = b.store.gate(Step::ReadToEnd);
+    tokio::select! {
+        _ = run_download(&mut b, &server) => panic!("the run was not stopped"),
+        () = gate.reached() => {}
+    }
+    let token = b.store.partials_of(&file)[0].0;
+    let mut first = b.store.partial(&file, &token).await.unwrap();
+    let mut second = b.store.partial(&file, &token).await.unwrap();
+    first.write_at(0, &[1]).await.unwrap();
+    first.write_at(0, &[2]).await.unwrap();
+    let mut buf = [0];
+    second.read_at(0, &mut buf).await.unwrap();
+    assert_eq!(buf, [2]);
+    assert_eq!(b.store.with(|s| s.shared_writes), 0);
+    drop(first);
+    second.truncate(0).await.unwrap();
+    assert_eq!(b.store.with(|s| s.shared_writes), 1);
+}
+
 /// A two-chunk download dropped after its first chunk, as in a crash, and taken over once its
 /// lease ran out: the next run starts a partial file of its own from the first chunk and
 /// discards the dropped run's. One that ended with an error instead lets go of the file, and the
