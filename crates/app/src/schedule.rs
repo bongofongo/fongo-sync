@@ -1026,8 +1026,8 @@ impl Scheduler {
         true
     }
 
-    /// Merge restrictions from before the first successful read. The
-    /// recovered file supplies the write mark and generation history.
+    /// Merge settings and sync results from before the first successful
+    /// read. The recovered file supplies the generation history.
     /// Return whether the combined schedule needs to be saved.
     fn recover_pending(&self, state: &State, kept: &mut Kept) -> bool {
         let mut retry = false;
@@ -1048,6 +1048,23 @@ impl Scheduler {
             kept.stopped = state.kept.stopped.clone();
             kept.stopped_at = state.kept.stopped_at;
             kept.stop_generation = Some(state.file_generation + 1);
+            retry = true;
+        } else if state.kept.failures == 0
+            && state.kept.stopped.is_none()
+            && state.kept.success_generation.is_some()
+            && let Some(finished) = state.kept.ended_at
+            && !kept.forgotten
+            && self.stop_of(kept).is_none()
+            && kept.ended_at.is_some_and(|at| at < finished)
+        {
+            // Only a strictly later success can displace the saved
+            // result. Keep its mark and idle interval together.
+            kept.started = state.kept.started.clone();
+            kept.ended_at = Some(finished);
+            kept.success_generation = NonZeroU64::new(state.file_generation + 1);
+            kept.failures = 0;
+            kept.stopped = None;
+            kept.stopped_at = None;
             retry = true;
         } else if state.kept.failures > 0
             && let Some(failed_at) = state.kept.ended_at

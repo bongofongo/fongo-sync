@@ -1001,6 +1001,10 @@ delay runs from that failure. Earlier saved failures count toward
 backoff unless a local success or reset broke the streak. A standing
 stop, a forgotten schedule or a sync result with a later end time on
 disk takes precedence over the pending failure.
+A successful manual sync replaces an older saved result with its own
+write count and completion time. A standing stop or a forgotten schedule
+still takes precedence. If the saved result has the same end time as the
+success, the scheduler keeps the saved result.
 A newly discovered schedule from a newer build or
 a different library remains protected.
 Restoring the previous file lets the scheduler pick up pending notifications again.

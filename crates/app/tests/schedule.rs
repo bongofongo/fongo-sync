@@ -4308,3 +4308,67 @@ async fn a_failure_before_the_first_read_yields_to_a_later_result_or_stop() {
         assert_eq!(d.file().unwrap(), saved);
     }
 }
+
+/// The manual sync completed before the first successful schedule read.
+/// Its write mark and idle interval must replace an older retry together.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_success_before_the_first_read_clears_only_an_older_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    let t = base();
+    let finished = t + 1000;
+    for other in [
+        None,
+        Some(("failed", 0)),
+        Some(("failed", 1)),
+        Some(("removed", 1)),
+    ] {
+        let mut d = opened_and_synced(&server, "first-read-success", t).await;
+        d.scheduler.notified();
+        d.ending(Ended::Failed).await.unwrap_err();
+        let path = d.dir.join(SCHEDULE_FILE);
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        d.reopen("1.0");
+        d.set_clock(finished);
+        d.write_at("INSERT INTO books (title) VALUES ('Romola')", finished)
+            .await;
+        let mark = d.device.replica.mark(&mut d.device.conn).await.unwrap();
+        d.asked(&server).await.unwrap();
+        std::fs::set_permissions(&path, original).unwrap();
+        if let Some((command, offset)) = other {
+            d.set_clock(finished + offset);
+            Other::start(&d).tell(command);
+        }
+
+        let before = d.file().unwrap();
+        let preview = d.schedule().await;
+        assert_eq!(d.file().unwrap(), before);
+        if let Some((command, _)) = other {
+            let reason = if command == "failed" {
+                Due::Retry
+            } else {
+                Due::Stopped
+            };
+            assert_eq!(preview.why, Some(reason));
+            assert_eq!(d.not_due(&server).await.1, reason);
+            assert_eq!(d.file().unwrap(), before);
+            continue;
+        }
+        let idle = finished + ms(SchedulePolicy::default().interval);
+        assert_eq!(preview.why, Some(Due::Idle));
+        assert_eq!(d.not_due(&server).await, (Some(idle), Due::Idle));
+        let saved = kept(&d);
+        assert_eq!(saved["started"]["written"], mark.written);
+        assert_eq!(saved["success_generation"], saved["generation"]);
+        assert_eq!(saved["failures"], 0);
+        d.write_at(
+            "INSERT INTO books (title) VALUES ('Silas Marner')",
+            finished,
+        )
+        .await;
+        assert_eq!(d.schedule().await.why, Some(Due::LocalChanges));
+    }
+}
