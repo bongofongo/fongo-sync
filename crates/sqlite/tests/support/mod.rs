@@ -107,6 +107,32 @@ pub fn an_earlier_build_drops(name: &str, sql: &str) -> bool {
 /// that moved had a trigger of its own, and before a natural row's mark carried the key the
 /// row left: it stamps the key reached, and marks the key left where the two differ.
 async fn one_update_trigger(conn: &mut SqliteConnection) {
+    // Earlier installs also drop the replacement triggers and lay an
+    // insert trigger without the marker that says to expect them.
+    for t in rows(
+        conn,
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'
+           AND (name GLOB 'fongo_*$replace_a[ui]' OR name GLOB 'fongo_*_ai')",
+        &[],
+    )
+    .await
+    {
+        let (Value::Text(name), Value::Text(sql)) = (&t[0], &t[1]) else {
+            panic!("a trigger without a name or text");
+        };
+        let old = sql.replace("<> 1 AND 1 BEGIN", "<> 1 BEGIN");
+        let companion = name.contains("$replace_");
+        if companion || old != *sql {
+            assert!(an_earlier_build_drops(name, sql), "{name}");
+            sqlx::query(&format!("DROP TRIGGER \"{name}\""))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            if !companion {
+                sqlx::query(&old).execute(&mut *conn).await.unwrap();
+            }
+        }
+    }
     let moved = rows(
         conn,
         "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%$moved!_au' ESCAPE '!'",

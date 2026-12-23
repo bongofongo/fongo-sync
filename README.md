@@ -347,14 +347,13 @@ holds the rows it cannot write, each reported in `Applied::held` with
 `HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
-over the database a key changed that way goes unsent until this build installs again. Of a
-collection's two after-update triggers one runs for an update: one where the row keeps its key, which
-only stamps its mark, and one where the key changed. Measured in SQLite's instructions against
-the single update trigger of earlier builds, an update off the key costs 8 to 13% less; one that
-names key columns without changing them (`SET k = k, n = n + 1`, a write of every column,
-`SET rowid = rowid`) costs 5% more on a natural collection and 10% more on a minted one; a
-minted key moved costs 8% more; and an install costs 43% more at each open, for 40
-collections, and 28% more the first time.
+over the database a key changed that way goes unsent until this build installs again.
+
+At each install the replica checks the capture triggers against the current
+registry and indexes. It reuses an exact match when the main database has
+no application triggers. Otherwise it lays capture again, after the app's
+triggers. Reopening an unchanged database can therefore avoid a schema
+change and keep prepared statements valid.
 
 For routine edits use an upsert (`INSERT … ON CONFLICT DO UPDATE`) or an `UPDATE`.
 With `PRAGMA recursive_triggers` off, a row `REPLACE` writes at its own key
@@ -366,9 +365,11 @@ delete and a create: the record there is removed and a new one made at its key, 
 
 With recursive triggers off, SQLite skips the delete trigger when another row
 takes a unique value. At install, the replica adds capture for unique indexes
-on columns, including partial indexes, and named `INTEGER PRIMARY KEY` columns
-that can displace a different key. Before an insert or update, capture looks
-up the keys that could be displaced. For partial indexes it uses the index's
+on columns, including partial indexes, and for rowids that can displace a
+different key. This includes explicit writes to `rowid`, `oid` or `_rowid_`
+on a table synced by a natural key. A declared column with one of those
+names hides that spelling of the rowid. Before an insert or update, capture
+looks up the keys that could be displaced. For partial indexes it uses the index's
 `WHERE` clause to find the existing row. Collection checks which rows actually
 disappeared. Install again after changing indexes or opening a database
 installed by an older build, before making these writes.
@@ -379,11 +380,10 @@ row matching the other columns in that unique index, which can mean the
 whole table for a single-column index. For large imports, omit the column
 on insert or supply the intended value directly to keep the lookup indexed.
 
-For unique indexes on expressions or explicit writes to
-an unnamed rowid, enable recursive triggers on the writing connection to
-capture every removal. Otherwise a deletion can go unsent. If the same key
-is reused before collection with recursive triggers off, capture can see
-only the final row at that key.
+For unique indexes on expressions, enable recursive triggers on the
+writing connection to capture every removal. Otherwise a deletion can go
+unsent. If the same key is reused before collection with recursive triggers
+off, capture can see only the final row at that key.
 
 When applying incoming changes to a table declared with `ON CONFLICT REPLACE`,
 the replica uses `INSERT OR ABORT` and `UPDATE OR ABORT`. A unique conflict

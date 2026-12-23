@@ -2718,6 +2718,8 @@ async fn an_earlier_build_drops_the_trigger_for_moved_rows_and_captures_alone() 
             "fongo_items_ai",
             "fongo_items_au",
             "fongo_tags$moved_au",
+            "fongo_tags$replace_ai",
+            "fongo_tags$replace_au",
             "fongo_tags_ad",
             "fongo_tags_ai",
             "fongo_tags_au",
@@ -4064,4 +4066,148 @@ async fn partial_replace_probes_stay_indexed_and_ignore_inactive_duplicates() {
     assert_eq!(p.gid("items", 2001).await, existing);
     let inserted = p.gid("items", 2002).await;
     assert!(!sent.is_empty() && sent.iter().all(|c| c.gid == inserted));
+}
+
+/// SQLite can replace a row by its storage id even when the application
+/// syncs an entirely different natural key.
+#[tokio::test]
+async fn replacing_an_unnamed_rowid_sends_the_displaced_natural_key() {
+    for (extra, alias) in [
+        ("", "oid"),
+        (", RoWiD INTEGER DEFAULT 10", "_rowid_"),
+        (
+            ", rowid INTEGER GENERATED ALWAYS AS (n+1), _rowid_ INTEGER DEFAULT 10",
+            "oid",
+        ),
+        (
+            ", oid INTEGER DEFAULT 10, _rowid_ INTEGER DEFAULT 10",
+            "rowid",
+        ),
+    ] {
+        for update in [false, true] {
+            let sql =
+                format!("CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER{extra})");
+            let world = World::new(11);
+            let mut peers = peers_in(&world, 2, &[&sql], tags).await;
+            let mut hub = Vec::new();
+            peers[0].run("PRAGMA recursive_triggers = OFF").await;
+            peers[0]
+                .run(&format!(
+                    "INSERT INTO tags({alias},tag,n) VALUES (42,'old',1),(43,'other',2)"
+                ))
+                .await;
+            settle(&mut peers, &mut hub).await;
+            world.later(5);
+            let write = if update {
+                format!("UPDATE OR REPLACE tags SET {alias}=42, n=3 WHERE tag='other'")
+            } else {
+                format!("INSERT OR REPLACE INTO tags({alias},tag,n) VALUES (42,'other',3)")
+            };
+            peers[0].run(&write).await;
+            peers[0].push_in_steps(&mut hub, 1).await;
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, "SELECT tag || ' ' || n FROM tags").await,
+                ["other 3"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn tables_without_an_accessible_rowid_need_no_storage_id_probe() {
+    for schema in [
+        "CREATE TABLE tags(tag TEXT NOT NULL PRIMARY KEY, n INTEGER) WITHOUT ROWID",
+        "CREATE TABLE tags(tag TEXT NOT NULL PRIMARY KEY, n INTEGER, ROWID INTEGER, oid INTEGER, _RowID_ INTEGER)",
+    ] {
+        let world = World::new(12);
+        let mut peers = peers_in(&world, 2, &[schema], tags).await;
+        let mut hub = Vec::new();
+        assert_eq!(peers[0].int("SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'fongo_tags$replace_*'").await, 0);
+        peers[0]
+            .run("INSERT INTO tags(tag,n) VALUES ('a',1), ('b',2)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        peers[0]
+            .run("REPLACE INTO tags(tag,n) VALUES ('a',3)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT tag || n FROM tags ORDER BY tag").await,
+            ["a3", "b2"]
+        );
+    }
+}
+
+/// SQLite can expose -1 as NEW.rowid before allocating an id. A row
+/// actually stored at -1 survives and must not contribute any changes.
+#[tokio::test]
+async fn allocating_an_unnamed_rowid_does_not_remove_a_negative_id() {
+    let world = World::new(13);
+    let mut peers = peers_in(
+        &world,
+        2,
+        &["CREATE TABLE tags(tag TEXT NOT NULL PRIMARY KEY, n INTEGER)"],
+        tags,
+    )
+    .await;
+    let mut hub = Vec::new();
+    peers[0]
+        .run("INSERT INTO tags(rowid,tag,n) VALUES (-1,'a',1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[0]
+        .run("REPLACE INTO tags(tag,n) VALUES ('b',2)")
+        .await;
+    let sent = peers[0].push(&mut hub).await;
+    assert!(!sent.is_empty() && sent.iter().all(|change| change.gid == sent[0].gid));
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT tag || n FROM tags ORDER BY tag").await,
+        ["a1", "b2"]
+    );
+}
+
+#[tokio::test]
+async fn reinstall_reuses_unchanged_capture_and_refreshes_it_for_new_indexes() {
+    // Peer::install adds its own witness triggers. Start with only the
+    // replica's triggers, then add an application trigger explicitly.
+    let mut p = Peer::bare(NOTED, noted()).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    let schema = "PRAGMA schema_version";
+    let before = p.int(schema).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    assert_eq!(p.int(schema).await, before);
+    p.run("CREATE UNIQUE INDEX tags_n ON tags(n)").await;
+    let indexed = p.int(schema).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    assert!(p.int(schema).await > indexed);
+    p.run("INSERT INTO tags(tag,n) VALUES ('a',1), ('b',2)")
+        .await;
+    p.replica.collect(&mut p.conn).await.unwrap();
+    p.run("UPDATE OR REPLACE tags SET n=1 WHERE tag='b'").await;
+    p.replica.collect(&mut p.conn).await.unwrap();
+    let sent = p.replica.outbox(&mut p.conn, 100).await.unwrap();
+    assert!(
+        sent.changes
+            .iter()
+            .any(|ch| ch.field == DELETED && ch.value == fongo_sync_sqlite::core::Value::Int(1))
+    );
+    p.run("DROP INDEX tags_n").await;
+    let dropped = p.int(schema).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    assert!(p.int(schema).await > dropped);
+    let current = p.int(schema).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    assert_eq!(p.int(schema).await, current);
+    p.run("CREATE TRIGGER app_write AFTER UPDATE ON tags BEGIN SELECT 1; END")
+        .await;
+    let with_app = p.int(schema).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    assert!(p.int(schema).await > with_app);
+    assert_eq!(
+        p.int("SELECT count(*) FROM sqlite_master WHERE name='app_write'")
+            .await,
+        1
+    );
 }

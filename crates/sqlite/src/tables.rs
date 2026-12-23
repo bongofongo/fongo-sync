@@ -159,16 +159,6 @@ pub(crate) fn no_blob_in_key(db: &Db, c: &Collection) -> Result<()> {
     Ok(())
 }
 
-/// Whether the capture triggers on `c`'s table are those this build lays for it, given `texts`,
-/// the texts of the triggers in the database whose names start with `fongo`: a trigger whose text
-/// is one this build lays has its name.
-pub(crate) fn laid(texts: &BTreeSet<&str>, c: &Collection, conflicts: Option<&str>) -> bool {
-    // By its text, which names it: a name the text quotes is stored unquoted.
-    triggers(c, conflicts)
-        .iter()
-        .all(|sql| texts.contains(sql.as_str()))
-}
-
 /// The condition that picks a row by its key, bound from `?1` on by [`key_params`].
 pub(crate) fn where_key(c: &Collection) -> String {
     match &c.key {
@@ -559,6 +549,27 @@ pub(crate) fn triggers(c: &Collection, conflicts: Option<&str>) -> Vec<String> {
     capture
 }
 
+/// A natural key can live on a rowid table with no INTEGER PRIMARY KEY.
+/// Any unshadowed spelling names the same storage id. Include generated
+/// columns when checking which spellings the application has taken.
+fn unnamed_rowid(db: &Db, table: &str) -> Result<Option<&'static str>> {
+    let columns = db.query(
+        "SELECT name FROM main.pragma_table_xinfo(?1, 'main')
+          WHERE EXISTS (SELECT 1 FROM main.pragma_table_list(?1)
+                         WHERE schema = 'main' AND wr = 0)",
+        &[Value::Text(table.into())],
+    )?;
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    let mut aliases = ["rowid", "oid", "_rowid_"].into_iter();
+    Ok(aliases.find(|alias| {
+        !columns
+            .iter()
+            .any(|r| matches!(&r[0], Value::Text(name) if name.eq_ignore_ascii_case(alias)))
+    }))
+}
+
 /// Look up other keys a write can displace, using each unique column
 /// index's own collations and predicate. NULL never conflicts.
 fn conflicts(
@@ -840,7 +851,13 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
                  at most {allowed} to a statement (SQLITE_LIMIT_VARIABLE_NUMBER)"
             ));
         }
-        let probe = conflicts(db, c, &info, &indexed, rowid)?;
+        // Only a declared alias can establish the registry key's uniqueness.
+        // An unnamed rowid can still displace a row during REPLACE.
+        let storage_id = match rowid {
+            Some(alias) => Some(alias),
+            None => unnamed_rowid(db, table)?,
+        };
+        let probe = conflicts(db, c, &info, &indexed, storage_id)?;
         if !probe.is_empty() {
             probes.insert(c.name.clone(), probe);
         }

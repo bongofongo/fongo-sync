@@ -890,8 +890,9 @@ fn files_set(
 }
 
 /// Refuses where a trigger of the application's has the name of a capture trigger `registry`
-/// needs, which creating the kernel's would fail on.
-fn capture_names_free(db: &Db, registry: &Registry) -> Result<()> {
+/// needs, which creating the kernel's would fail on. Returns whether
+/// every main trigger belongs to the kernel.
+fn capture_names_free(db: &Db, registry: &Registry) -> Result<bool> {
     let needed: BTreeSet<String> = registry
         .collections()
         .iter()
@@ -907,18 +908,21 @@ fn capture_names_free(db: &Db, registry: &Registry) -> Result<()> {
             .map(|s| format!("fongo_{}{s}", c.name).to_lowercase())
         })
         .collect();
+    let mut only_capture = true;
     for row in db.query(
-        "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'fongo%'",
+        "SELECT name, CASE WHEN name LIKE 'fongo%' THEN COALESCE(sql, '') ELSE '' END
+           FROM main.sqlite_master WHERE type = 'trigger'",
         &[],
     )? {
         let name = as_text(&row[0])?;
-        if needed.contains(&name.to_lowercase())
-            && !made_here("trigger", name, as_text(&row[1])?, false)
-        {
-            return Err(Error::Reserved { name: name.into() });
+        if !made_here("trigger", name, as_text(&row[1])?, false) {
+            if needed.contains(&name.to_lowercase()) {
+                return Err(Error::Reserved { name: name.into() });
+            }
+            only_capture = false;
         }
     }
-    Ok(())
+    Ok(only_capture)
 }
 
 /// Drops every object of a type the kernel made, its capture triggers or its tables and the
@@ -2312,7 +2316,7 @@ impl Replica {
                 None
             }
         };
-        capture_names_free(db, &self.registry)?;
+        let only_capture = capture_names_free(db, &self.registry)?;
         let probes = tables::check(db, &self.registry)?;
         if kernel.state != State::Absent {
             self.kinds_kept(db)?;
@@ -2334,7 +2338,9 @@ impl Replica {
         // The triggers are read once, for this and to drop them: each read is a pass over the
         // whole schema.
         let triggers = named_fongo(db, "trigger")?;
-        let texts = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
+        let texts: BTreeSet<_> = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
+        let mut desired = Vec::new();
+        let mut unchanged = only_capture;
         let mut unguarded = BTreeSet::new();
         for (idx, c) in self.registry.collections().iter().enumerate() {
             let compared = match &resuming {
@@ -2342,18 +2348,23 @@ impl Replica {
                 Some((_, Some(only))) => only.contains(&idx),
                 None => false,
             };
-            if matches!(c.key, Key::Natural { .. })
-                && !compared
-                && !tables::laid(&texts, c, probes.get(&c.name).map(String::as_str))
-            {
+            let capture = tables::triggers(c, probes.get(&c.name).map(String::as_str));
+            // Each definition includes its trigger name and target table.
+            let laid = capture.iter().all(|sql| texts.contains(sql.as_str()));
+            if matches!(c.key, Key::Natural { .. }) && !compared && !laid {
                 unguarded.insert(idx);
             }
+            unchanged &= laid;
+            desired.extend(capture);
         }
-        drop_listed(db, "trigger", &triggers, |name, sql| {
-            made_here("trigger", name, sql, true)
-        })?;
-        for c in self.registry.collections() {
-            for sql in tables::triggers(c, probes.get(&c.name).map(String::as_str)) {
+        // Dropping each trigger scans the schema and invalidates prepared
+        // statements. Keep an exact set. With application triggers present,
+        // continue laying capture last to preserve the existing firing order.
+        if !unchanged || triggers.len() != desired.len() {
+            drop_listed(db, "trigger", &triggers, |name, sql| {
+                made_here("trigger", name, sql, true)
+            })?;
+            for sql in desired {
                 db.exec(&sql, &[])?;
             }
         }
