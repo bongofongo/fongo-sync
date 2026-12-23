@@ -2155,3 +2155,52 @@ async fn a_scheduled_sync_queued_behind_a_move_leaves_the_destination_alone() {
         .unwrap();
     assert!(matches!(retry, IfDue::Ran(synced) if synced.sent() > 0));
 }
+
+/// Turning off automatic sync during a manual upload should leave that
+/// upload alone and stop an automatic job still queued behind it.
+#[tokio::test]
+async fn opting_out_while_a_stored_sync_waits_skips_the_queued_job() {
+    use fongo_sync_app::{IfDue, Scheduler, Status};
+
+    let server = Server::default();
+    let a = shelf("queued-opt-out", &["Middlemarch"]).await;
+    let id = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1");
+    let mut health = scheduler.health();
+    server.hold_on(Endpoint::Append);
+    let queued = async {
+        server.held().await;
+        let mut apply = ();
+        let sync = a.library.sync_stored_if_due(
+            &scheduler,
+            &server,
+            &a.store,
+            || server.time(),
+            &mut apply,
+        );
+        tokio::pin!(sync);
+        tokio::select! {
+            result = &mut sync => panic!("sync did not wait for the upload: {result:?}"),
+            result = health.wait_for(|h| h.status == Status::Syncing) => { drop(result.unwrap()); }
+        }
+        scheduler.set_automatic(false).await.unwrap();
+        server.release();
+        sync.await.unwrap()
+    };
+    let manual = async {
+        a.sync(&server).await.unwrap();
+        server.requests()
+    };
+    let (after_upload, outcome) = tokio::join!(manual, queued);
+    assert_eq!(server.requests(), after_upload);
+    assert!(matches!(outcome, IfDue::Off), "{outcome:?}");
+    assert_eq!(health.borrow().ended_at, None);
+    assert!(!health.borrow().automatic);
+    scheduler.set_automatic(true).await.unwrap();
+    let resumed = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(matches!(resumed, IfDue::Ran(_)), "{resumed:?}");
+}

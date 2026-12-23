@@ -526,6 +526,23 @@ impl Scheduler {
     where
         E: SyncFailure + From<sqlite::Error>,
     {
+        self.sync_if_due_unless_off(conn, replica, async move |conn, run| {
+            sync(conn, run).await.map(Some)
+        })
+        .await
+    }
+
+    /// A stored sync can still find automatic sync off after waiting
+    /// for the library turn. In that case the callback returns no attempt.
+    pub(crate) async fn sync_if_due_unless_off<T, E>(
+        &self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        sync: impl AsyncFnOnce(&mut SqliteConnection, &mut Run) -> Result<Option<T>, E>,
+    ) -> Result<IfDue<T>, E>
+    where
+        E: SyncFailure + From<sqlite::Error>,
+    {
         self.locked(|s, lock| s.refresh(lock)).await;
         if !self.installed(conn, replica).await? {
             return Ok(IfDue::Off);
@@ -562,9 +579,25 @@ impl Scheduler {
             }
         };
         let mut run = run.started(conn, replica).await;
-        let result = sync(conn, &mut run).await;
+        let result = match sync(conn, &mut run).await {
+            Ok(None) => {
+                run.finish(Some(Ended::NoAttempt), None).await;
+                return Ok(IfDue::Off);
+            }
+            Ok(Some(value)) => Ok(value),
+            Err(error) => Err(error),
+        };
         run.end_with_collection(&result, conn, replica).await;
         result.map(IfDue::Ran)
+    }
+
+    /// Pick up an opt-out from this process or another while a job was queued.
+    pub(crate) async fn automatic_after_wait(&self) -> bool {
+        self.locked(|s, lock| {
+            s.refresh(lock);
+            automatic(&s.state())
+        })
+        .await
     }
 
     /// When this device syncs next on its own, and why; `None` when the database holds no

@@ -1313,6 +1313,10 @@ scheduled job waits for the sync lock, the job returns
 no server requests and leaves the schedule unchanged. Reload the active
 identity and select its scheduler and server before checking again.
 
+If the user turns off automatic sync while `sync_stored_if_due` waits
+for the library turn, the queued job returns `IfDue::Off` without contacting
+the server or counting an attempt. A sync already underway can finish.
+
 If you supply your own callback to the scheduler, pass the
 switch to the running scheduler so the destination keeps its own retry
 delay or stop, including if the sync is cancelled.
