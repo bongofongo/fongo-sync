@@ -1132,6 +1132,13 @@ SQLite’s write lock. If a step finds that another connection uninstalled
 sync between steps, the result counts the steps and rows already committed
 and sets `Settled::more` to false.
 
+If a writer blocks sync preparation, the app checks whether the kernel
+tables are gone. A blocked rescan or purge checks whether the requested
+library is still active. These checks return `SyncError::Off` when a read
+confirms the disconnect. If SQLite blocks reads too, the app preserves the
+busy error without waiting through another `Rounds::busy_timeout` for the
+check. Sync still follows its configured retry policy.
+
 `Library::open`, migration steps and `Library::settle` also record file changes
 when the database has sync state for exactly one library. Each step checks the
 library ID under the write lock, so a completed move redirects subsequent work.

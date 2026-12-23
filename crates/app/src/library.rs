@@ -451,6 +451,15 @@ pub(crate) async fn require_synced(
     Ok(())
 }
 
+/// Only for a dedicated connection about to close. After a busy error,
+/// best-effort reads must not each start another full SQLite wait.
+pub(crate) async fn stop_waiting(conn: &mut SqliteConnection) -> bool {
+    sqlx::query("PRAGMA busy_timeout = 0")
+        .execute(conn)
+        .await
+        .is_ok()
+}
+
 /// A competing writer can prevent a rescan or purge from checking membership.
 /// Only a consistent read confirming the library is gone supersedes that error.
 pub(crate) async fn maintenance_result<T>(
@@ -459,6 +468,7 @@ pub(crate) async fn maintenance_result<T>(
     result: Result<T, SyncError>,
 ) -> Result<T, SyncError> {
     if matches!(&result, Err(SyncError::Database(e)) if sqlx_busy(e))
+        && stop_waiting(conn).await
         && let Ok(mut read) = conn.begin().await
         && matches!(
             require_synced(&mut read, library).await,

@@ -1199,6 +1199,41 @@ async fn maintenance_distinguishes_stale_membership_from_a_busy_active_library()
     assert_eq!(server.requests(), requests);
 }
 
+#[tokio::test]
+async fn a_lock_that_blocks_reads_does_not_charge_again_for_disconnect_checks() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let a = shelf_with("exclusive-busy", first, (), |config| {
+        config.rounds.busy_retries = 0;
+        config.rounds.busy_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let mut writer = a.conn().await;
+    let tx = writer.begin_with("BEGIN EXCLUSIVE").await.unwrap();
+    let requests = server.requests();
+    let start = Instant::now();
+    let sync = a.sync(&server).await.unwrap_err();
+    let sync_wait = start.elapsed();
+    let scan = a
+        .library
+        .rescan(a.credentials.library_id(), || server.time(), None)
+        .await
+        .unwrap_err();
+    let total = start.elapsed();
+    tx.rollback().await.unwrap();
+    assert!(
+        matches!(sync, SyncError::Prepare(Problem::Busy)),
+        "{sync:?}"
+    );
+    assert!(matches!(scan, SyncError::Database(_)), "{scan:?}");
+    assert_eq!(server.requests(), requests);
+    // Allow scheduling slack on top of one SQLite wait per operation.
+    assert!(
+        total < Duration::from_secs(4),
+        "sync {sync_wait:?}, total {total:?}"
+    );
+}
+
 /// The server, with the first read of a sync stopped until the test lets it go.
 struct Gated {
     server: TestServer,

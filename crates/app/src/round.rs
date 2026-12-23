@@ -9,7 +9,7 @@ use fongo_sync_client::{Apply, Credentials, Error as ClientError, Pace, SyncRepo
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
-use crate::library::{Hooks, Library, Problem, Step, kernel_present};
+use crate::library::{Hooks, Library, Problem, Step, kernel_present, stop_waiting};
 use crate::notices::{self, NoticesError};
 use crate::schedule::{Ended, Stop, SyncFailure};
 
@@ -363,10 +363,19 @@ impl<H: Hooks> Library<H> {
             Err(e) if sqlx_busy(&e) => return Tried::Busy(SyncError::Database(e)),
             Err(e) => return Tried::Failed(SyncError::Database(e)),
         };
-        let tried = self
+        let mut tried = self
             .round_on(&mut conn, transport, credentials, now, apply)
             .await;
-        self.publish_unseen(&mut conn).await;
+        if !matches!(tried, Tried::Busy(_)) || stop_waiting(&mut conn).await {
+            // A writer can prevent preparation even after another process
+            // removed sync. Retry unless a read confirms it is off.
+            if matches!(tried, Tried::Busy(SyncError::Prepare(Problem::Busy)))
+                && matches!(kernel_present(&mut conn).await, Ok(false))
+            {
+                tried = Tried::Failed(SyncError::Off);
+            }
+            self.publish_unseen(&mut conn).await;
+        }
         let _ = conn.close().await;
         tried
     }
@@ -386,14 +395,7 @@ impl<H: Hooks> Library<H> {
             .await
         {
             Ok(collected) => collected,
-            Err(error @ SyncError::Prepare(Problem::Busy)) => {
-                // A writer can prevent preparation even after another process
-                // removed sync. Retry unless a read confirms it is off.
-                return match kernel_present(conn).await {
-                    Ok(false) => Tried::Failed(SyncError::Off),
-                    _ => Tried::Busy(error),
-                };
-            }
+            Err(error @ SyncError::Prepare(Problem::Busy)) => return Tried::Busy(error),
             Err(SyncError::Client(error)) if client_busy(&error) => {
                 return Tried::Busy(SyncError::Client(error));
             }
