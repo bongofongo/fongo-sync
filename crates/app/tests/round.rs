@@ -160,6 +160,95 @@ async fn titles(shelf: &Shelf) -> Vec<String> {
     titles
 }
 
+/// One device upgrades while the other still runs the previous schema. A
+/// migration's local title stays local across a restart and the release of a
+/// review too large to send. The older device learns the review on upgrade.
+#[tokio::test]
+async fn a_held_upgrade_across_two_app_versions_and_a_restart() {
+    use fongo_sync_app::{Migrations, Told};
+
+    struct Reviews {
+        import: bool,
+    }
+
+    impl Migrations for Reviews {
+        async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+            Ok(sqlx::query_scalar(
+                "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('books') WHERE name = 'review')",
+            )
+            .fetch_one(conn)
+            .await?)
+        }
+
+        async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            sqlx::query("ALTER TABLE books ADD COLUMN review TEXT")
+                .execute(&mut *conn)
+                .await?;
+            if self.import {
+                sqlx::query("UPDATE books SET title = 'local', review = ?")
+                    .bind("x".repeat(500))
+                    .execute(conn)
+                    .await?;
+            }
+            Ok(())
+        }
+    }
+
+    async fn reopen(shelf: &mut Shelf, import: bool) {
+        let mut config = config(&shelf.dir);
+        let mut collections = config.registry.collections().to_vec();
+        let books = collections.iter_mut().find(|c| c.name == "books").unwrap();
+        *books = books.clone().field("review");
+        config.registry = Registry::new(collections).unwrap();
+        let opened = Library::open(config, (), &Reviews { import })
+            .await
+            .unwrap();
+        assert!(opened.problem.is_none());
+        shelf.library = opened.library;
+    }
+
+    let server = TestServer::new();
+    server.max_batch_bytes(400);
+    let mut pair = shelves(&server, "reviews", 2).await;
+    let [a, b] = pair.as_mut_slice() else {
+        unreachable!()
+    };
+    a.exec("INSERT INTO books (title) VALUES ('Emma')").await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+
+    reopen(a, true).await;
+    let held = a.sync(&server).await.unwrap();
+    assert_eq!(held.sent(), 0);
+    assert_eq!(held.last().unwrap().applied.too_large[0].field, "review");
+    b.exec("UPDATE books SET year = 1815").await;
+    b.sync(&server).await.unwrap();
+    reopen(a, true).await;
+    assert!(a.library.notices().await.unwrap().iter().any(|notice| {
+        matches!(&notice.told, Told::TooLarge { field, .. } if field == "review")
+    }));
+    a.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET review = 'short'").await;
+    assert_eq!(a.sync(&server).await.unwrap().sent(), 1);
+    b.sync(&server).await.unwrap();
+    assert_eq!(titles(a).await, ["local"]);
+    assert_eq!(titles(b).await, ["Emma"]);
+
+    reopen(b, false).await;
+    for device in [&*a, &*b] {
+        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT year, review FROM books")
+            .fetch_all(&mut device.conn().await)
+            .await
+            .unwrap();
+        assert_eq!(rows, [(1815, "short".into())]);
+    }
+    b.exec("UPDATE books SET title = 'Emma Woodhouse'").await;
+    b.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    assert_eq!(titles(a).await, ["Emma Woodhouse"]);
+    fongo_sync_testkit::assert_converged(&mut [a.device().await, b.device().await]).await;
+}
+
 /// A book, or a field of one, or a note on one, or a setting; rows named by their place among
 /// the rows, so that writes on different devices reach the same entities once synced.
 fn statement(rng: &mut Rng) -> String {
