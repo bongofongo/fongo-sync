@@ -4232,3 +4232,79 @@ async fn device_removal_on_either_side_of_the_first_read_survives_recovery() {
         assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
     }
 }
+
+/// A manual sync can fail while the existing schedule is inaccessible.
+/// Its retry must survive both the first read and a subsequent restart.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failure_before_the_first_read_keeps_its_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    let t = base();
+    for (previous, recovered, failures) in [(false, false, 1), (true, false, 2), (true, true, 1)] {
+        let mut d = opened_and_synced(&server, "first-read-failure", t).await;
+        if previous {
+            d.scheduler.notified();
+            d.ending(Ended::Failed).await.unwrap_err();
+        }
+        let path = d.dir.join(SCHEDULE_FILE);
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let before = d.file().unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        d.reopen("1.0");
+        d.set_clock(t + 1000);
+        if recovered {
+            d.asked(&server).await.unwrap();
+        }
+        let failed_at = t + 2000;
+        d.set_clock(failed_at);
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+        std::fs::set_permissions(&path, original).unwrap();
+        d.scheduler.notified();
+        let deadline = failed_at + ms(SchedulePolicy::default().backoff(failures));
+        let preview = d.schedule().await;
+        assert_eq!(preview.why, Some(Due::Retry));
+        assert_eq!(preview.next_at, Some(deadline));
+        assert_eq!(preview.backoff.unwrap().failures, failures);
+        assert_eq!(d.file().unwrap(), before);
+        assert_eq!(d.not_due(&server).await, (Some(deadline), Due::Retry));
+        d.reopen("1.0");
+        d.set_clock(deadline - 1);
+        assert_eq!(d.not_due(&server).await, (Some(deadline), Due::Retry));
+        d.set_clock(deadline);
+        assert!(d.ran(&server).await);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failure_before_the_first_read_yields_to_a_later_result_or_stop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    let t = base();
+    for (command, reason) in [
+        ("success", Due::Idle),
+        ("failed", Due::Retry),
+        ("removed", Due::Stopped),
+    ] {
+        let mut d = opened_and_synced(&server, "first-read-other", t).await;
+        let path = d.dir.join(SCHEDULE_FILE);
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        d.reopen("1.0");
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+        std::fs::set_permissions(&path, original).unwrap();
+
+        d.set_clock(t + 1000);
+        Other::start(&d).tell(command);
+        let saved = d.file().unwrap();
+        assert_eq!(d.not_due(&server).await.1, reason, "{command}");
+        assert_eq!(d.file().unwrap(), saved);
+    }
+}

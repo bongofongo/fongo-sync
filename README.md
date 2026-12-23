@@ -996,6 +996,11 @@ this case. The scheduler also keeps a stop learned before that first
 read if the file has no active stop or the new refusal takes precedence.
 For example, a device removal overrides a subscription lapse or update
 warning while preserving the saved write count.
+If a manual sync failed before the first successful read, the retry
+delay runs from that failure. Earlier saved failures count toward
+backoff unless a local success or reset broke the streak. A standing
+stop, a forgotten schedule or a sync result with a later end time on
+disk takes precedence over the pending failure.
 A newly discovered schedule from a newer build or
 a different library remains protected.
 Restoring the previous file lets the scheduler pick up pending notifications again.

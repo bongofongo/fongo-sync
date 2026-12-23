@@ -1009,28 +1009,7 @@ impl Scheduler {
         {
             state.stops += 1;
         }
-        let mut retry = false;
-        if recovering && whole {
-            // A pending opt-in cannot clear a saved opt-out.
-            if state.kept.only_when_asked && !kept.only_when_asked {
-                kept.only_when_asked = true;
-                retry = true;
-            }
-            // Keep the recovered write mark. A refusal learned while
-            // the file was inaccessible belongs to the next write,
-            // after every generation on disk, not the in-memory count.
-            if let Some(stop) = self.stop_of(&state.kept)
-                && self
-                    .stop_of(&kept)
-                    .is_none_or(|saved| stop.takes_precedence_over(saved))
-            {
-                kept.failures = 0;
-                kept.stopped = state.kept.stopped.take();
-                kept.stopped_at = state.kept.stopped_at;
-                kept.stop_generation = Some(state.file_generation + 1);
-                retry = true;
-            }
-        }
+        let retry = recovering && whole && self.recover_pending(state, &mut kept);
         state.kept = Kept {
             forgotten: false,
             ..kept
@@ -1045,6 +1024,52 @@ impl Scheduler {
         state.last_seen = Some(bytes);
         state.named = true;
         true
+    }
+
+    /// Merge restrictions from before the first successful read. The
+    /// recovered file supplies the write mark and generation history.
+    /// Return whether the combined schedule needs to be saved.
+    fn recover_pending(&self, state: &State, kept: &mut Kept) -> bool {
+        let mut retry = false;
+        // A pending opt-in cannot clear a saved opt-out.
+        if state.kept.only_when_asked && !kept.only_when_asked {
+            kept.only_when_asked = true;
+            retry = true;
+        }
+        // Keep the recovered write mark. A refusal learned while
+        // the file was inaccessible belongs to the next write,
+        // after every generation on disk, not the in-memory count.
+        if let Some(stop) = self.stop_of(&state.kept)
+            && self
+                .stop_of(kept)
+                .is_none_or(|saved| stop.takes_precedence_over(saved))
+        {
+            kept.failures = 0;
+            kept.stopped = state.kept.stopped.clone();
+            kept.stopped_at = state.kept.stopped_at;
+            kept.stop_generation = Some(state.file_generation + 1);
+            retry = true;
+        } else if state.kept.failures > 0
+            && let Some(failed_at) = state.kept.ended_at
+            && !kept.forgotten
+            && self.stop_of(kept).is_none()
+            && kept.ended_at.is_none_or(|at| at <= failed_at)
+        {
+            // The two counts cover distinct attempts. A successful
+            // manual sync or reset while the file was inaccessible
+            // broke the earlier streak.
+            let previous = if state.kept.success_generation.is_some()
+                || state.kept.reset_generation.is_some()
+            {
+                0
+            } else {
+                kept.failures
+            };
+            kept.failures = previous.saturating_add(state.kept.failures);
+            kept.ended_at = Some(failed_at);
+            retry = true;
+        }
+        retry
     }
 
     /// Whether the database holds the kernel's tables, which health then says.
