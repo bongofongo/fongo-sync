@@ -36,6 +36,7 @@ apple-native-keyring-store = { version = "1", features = ["keychain"], optional 
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"], optional = true }
 
 [dev-dependencies]
+fongo-sync-http = { path = "../http" }
 fongo-sync-sqlite = { path = "../sqlite", features = ["testing"] }
 fongo-sync-testkit = { path = "../testkit" }
 tokio = { workspace = true, features = ["time", "test-util", "sync", "rt-multi-thread"] }

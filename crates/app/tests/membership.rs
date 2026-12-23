@@ -12,6 +12,7 @@ use fongo_sync_app::{
 use fongo_sync_client::protocol::api::{ErrorBody, ErrorCode};
 use fongo_sync_client::sqlite::{Collected, Collection, Installed, Registry};
 use fongo_sync_client::{Credentials, Request, Response, Transport, TransportError};
+use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
@@ -282,6 +283,76 @@ async fn a_create_stores_the_credentials_first_and_a_lost_answer_is_repeated() {
     assert_ne!(shelf.installed().await, Installed::Absent);
     shelf.sync(&server).await.unwrap();
     assert!(server.log_len() > 0, "Middlemarch was sent");
+}
+
+/// Each app opens its own database and reads its identity from disk. The first
+/// loses the reply to its write and exits before the second comes back online.
+#[tokio::test]
+async fn two_apps_recover_a_lost_append_over_http_after_reopening() {
+    let server = TestServer::new();
+    let listener = server.serve().unwrap();
+    let url = listener.url();
+    let transport = || HttpTransport::new(Origin::parse(&url).unwrap()).unwrap();
+    let now = || server.time();
+    let mut first = shelf("http-first", &[]).await;
+    let second = shelf("http-second", &[]).await;
+    let a = IdentityFile::new(&first.dir);
+    let b = IdentityFile::new(&second.dir);
+    let code = first
+        .library
+        .create(&transport(), &url, &a, None, now)
+        .await
+        .unwrap()
+        .credentials
+        .recovery_code();
+    second
+        .library
+        .join(&transport(), &url, &b, &code, now)
+        .await
+        .unwrap();
+
+    // Both apps insert while disconnected, using the same local primary key.
+    for (device, title) in [(&first, "Romola"), (&second, "Middlemarch")] {
+        sqlx::query("INSERT INTO books (id, title) VALUES (1, ?)")
+            .bind(title)
+            .execute(&mut device.conn().await)
+            .await
+            .unwrap();
+    }
+    let before = server.log_len();
+    server.reset_after(Endpoint::Append, 1);
+    let lost = first
+        .library
+        .sync_stored(&transport(), &a, now, &mut ())
+        .await;
+    assert!(matches!(lost, Err(SyncError::Client(_))), "{lost:?}");
+    assert!(server.log_len() > before);
+    drop(first.library);
+    drop(a);
+
+    second
+        .library
+        .sync_stored(&transport(), &b, now, &mut ())
+        .await
+        .unwrap();
+    let expected = ["Middlemarch", "Romola"];
+    assert_eq!(second.titles().await, expected);
+    let accepted = server.log_len();
+
+    let mut config = Config::new(options(&first.dir.join("library.db")), registry());
+    config.state_dir = Some(first.dir.clone());
+    first.library = Library::open(config, (), &()).await.unwrap().library;
+    let a = IdentityFile::new(&first.dir);
+    for (device, store) in [(&first, &a), (&second, &b), (&first, &a)] {
+        device
+            .library
+            .sync_stored(&transport(), store, now, &mut ())
+            .await
+            .unwrap();
+        assert_eq!(device.titles().await, expected);
+    }
+    assert_eq!(server.log_len(), accepted);
+    assert_eq!(server.devices(), 2);
 }
 
 /// A join keeps the rows here and sends them, brings in the library's, and is repeated with the

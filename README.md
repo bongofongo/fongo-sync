@@ -764,6 +764,13 @@ appends the same bytes again.
 Not yet here: a server to run. `fongo-sync-http` carries the client's requests over HTTP, and
 `fongo-sync-testkit` serves the protocol, in memory or on a loopback port, for tests only.
 
+To try two app instances on one machine, run
+`cargo test --locked -p fongo-sync-app --test membership two_apps_recover`.
+The [test](crates/app/tests/membership.rs) needs a loopback port. Each instance has its own
+database and identity file. Both write offline, the server accepts a write and drops the reply,
+and the first instance reopens. The test checks that both see each book once and that retrying
+leaves the server log unchanged.
+
 ```
 make check
 ```
