@@ -782,7 +782,12 @@ opener holds the lock, the call returns `SyncError::Busy` without reading the id
 contacting the server. The scheduler counts this as no attempt.
 
 When a window and a background service share a schedule, both should use the same
-state directory. After `Scheduler::resume`, `Scheduler::forget` or a fresh start with
+state directory. A window can call `Scheduler::schedule` to preview the next sync using
+the settings and write count saved by the service. This leaves pending notifications
+and the schedule file untouched. `Scheduler::sync_if_due` applies the saved changes
+to the running scheduler and its health stream.
+
+After `Scheduler::resume`, `Scheduler::forget` or a fresh start with
 `Scheduler::anew`, earlier runs can finish without changing the new schedule. A reset
 generation stays in the schedule file across later writes so that a delayed failure
 in one process cannot undo a successful sync in the other.

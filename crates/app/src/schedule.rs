@@ -350,6 +350,7 @@ struct Shared {
     health: watch::Sender<Health>,
 }
 
+#[derive(Clone)]
 struct State {
     library: LibraryId,
     /// What the scheduler knows that a restart keeps; the file is a copy of it.
@@ -512,8 +513,9 @@ impl Scheduler {
     }
 
     /// When this device syncs next on its own, and why; `None` when the database holds no
-    /// kernel tables. Never waits for a sync in progress, and changes nothing the scheduler
-    /// knows.
+    /// kernel tables. Includes changes saved by other processes without waiting
+    /// for the schedule lock. Apart from checking whether sync is installed,
+    /// this leaves the scheduler and its health stream unchanged.
     pub async fn schedule(
         &self,
         conn: &mut SqliteConnection,
@@ -522,10 +524,20 @@ impl Scheduler {
         if !self.installed(conn, replica).await? {
             return Ok(None);
         }
-        let since = since(&self.state().kept);
-        let found = unsent(conn, replica, &since).await?;
-        let now = self.now();
-        let state = self.state();
+        let mut mark = since(&self.state().kept);
+        let (mut state, found, now) = loop {
+            let found = unsent(conn, replica, &mark).await?;
+            let now = self.now();
+            let mut preview = self.state().clone();
+            self.read_into(&mut preview);
+            let latest = since(&preview.kept);
+            if latest == mark || preview.running || !automatic(&preview) {
+                break (preview, found, now);
+            }
+            // A sync covered some of the writes we looked at. Use the
+            // same starting point as the next sync_if_due decision.
+            mark = latest;
+        };
         let stopped_by = self.stop_of(&state.kept);
         if !automatic(&state) {
             return Ok(Some(Schedule {
@@ -537,13 +549,11 @@ impl Scheduler {
                 stopped_by,
             }));
         }
-        // What an ask would take in, on copies: what the asks took in stays as it was.
-        let (mut kept, mut seen) = (state.kept.clone(), state.seen.clone());
         if !state.running {
-            observe_writes(&mut seen, found, now);
+            observe_writes(&mut state.seen, found, now);
         }
-        normalize(&mut kept, now);
-        let next = self.decide(&kept, &seen, now);
+        normalize(&mut state.kept, now);
+        let next = self.decide(&state.kept, &state.seen, now);
         Ok(Some(Schedule {
             automatic: true,
             running: state.running,
@@ -813,6 +823,12 @@ impl Scheduler {
                 state.unlocked = true;
             }
         }
+        self.read_into(state)
+    }
+
+    /// Writers hold the schedule lock. A preview can read into a private
+    /// copy without it because writers replace the file by atomic rename.
+    fn read_into(&self, state: &mut State) -> bool {
         if matches!(state.file, FileState::Newer | FileState::LeftBehind) {
             return false;
         }

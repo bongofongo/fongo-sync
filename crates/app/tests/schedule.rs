@@ -1711,6 +1711,9 @@ async fn writes_another_process_synced_are_counted_no_more() {
     d.set_clock(later);
     d.write_at("INSERT INTO books (title) VALUES ('Daniel Deronda')", later)
         .await;
+    let preview = d.schedule().await;
+    assert_eq!(preview.next_at, Some(later + 30_000));
+    assert_eq!(preview.why, Some(Due::LocalChanges));
     assert_eq!(
         d.not_due(&server).await,
         (Some(later + 30_000), Due::LocalChanges)
@@ -2633,4 +2636,39 @@ async fn catching_up_to_a_future_edit_does_not_restart_the_settle_delay() {
     assert_eq!(d.not_due(&server).await, (Some(settled), Due::LocalChanges));
     d.set_clock(settled);
     assert!(d.ran(&server).await);
+}
+
+/// A window can show the background service's decisions without starting
+/// a sync, rewriting its schedule, or consuming a notification.
+#[tokio::test]
+async fn a_preview_reads_settings_from_another_process_without_recording_an_attempt() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "preview-settings", base()).await;
+    let mut other = Other::start(&d);
+    d.scheduler.notified();
+    other.tell("off");
+    let off = d.file();
+    let shown = d.schedule().await;
+    assert!(!shown.automatic);
+    assert_eq!(shown.next_at, None);
+    assert_eq!(d.file(), off);
+
+    other.tell("on");
+    other.tell("stop");
+    let stopped = d.file();
+    let shown = d.schedule().await;
+    assert_eq!(shown.stopped_by, Some(Stop::DeviceRemoved));
+    assert_eq!(shown.why, Some(Due::Stopped));
+    assert_eq!(d.file(), stopped);
+    assert_eq!(
+        d.status(),
+        Status::Idle,
+        "a preview leaves local state alone"
+    );
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+    other.tell("resume");
+    assert_eq!(d.schedule().await.why, Some(Due::Open));
+    assert!(d.ran(&server).await);
+    assert_eq!(d.schedule().await.why, Some(Due::Idle));
 }
