@@ -3579,3 +3579,145 @@ async fn a_row_removed_as_one_with_another_keeps_what_named_it_from_the_trigger(
         assert_eq!(peer.lines(LOOSE).await, ["c0 -", "c1 -", "x -", "y -"]);
     }
 }
+
+/// RAISE(ROLLBACK) returns the same extended error code as RAISE(ABORT),
+/// but it removes the transaction that protects every subsequent write.
+#[tokio::test]
+async fn a_trigger_rollback_stops_apply_before_any_autocommit_writes() {
+    let world = World::new(5);
+    let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'one'), (2, 'b', 'two')")
+        .await;
+    let changes = peers[0].push(&mut Vec::new()).await;
+    let receiver = &mut peers[1];
+    receiver
+        .run(
+            "CREATE TRIGGER stop_apply BEFORE INSERT ON items
+        BEGIN SELECT RAISE(ROLLBACK, 'cancel import'); END",
+        )
+        .await;
+    let before = dump(&mut receiver.conn).await;
+    let error = receiver
+        .replica
+        .apply(&mut receiver.conn, &changes)
+        .await
+        .unwrap_err();
+    let after = dump(&mut receiver.conn).await;
+    let added: Vec<_> = after.iter().filter(|line| !before.contains(line)).collect();
+    assert!(
+        after == before,
+        "writes survived rollback: {added:?}, {error:?}"
+    );
+    assert!(
+        matches!(
+            error,
+            Error::Sqlite {
+                code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    receiver.run("DROP TRIGGER stop_apply").await;
+    let applied = receiver.apply(&changes).await;
+    assert!(applied.held.is_empty());
+    assert_eq!(
+        same_everywhere(&mut peers, ITEM_ROWS).await,
+        ["a one", "b two"]
+    );
+}
+
+/// A merge can encounter a rollback while repointing rows outside the registry,
+/// before the DELETE that would give up the second record.
+#[tokio::test]
+async fn a_trigger_rollback_while_repointing_stops_the_merge() {
+    let mut peer = Peer::new(
+        &[
+            ITEMS[0],
+            "CREATE TABLE pins (item_id INTEGER REFERENCES items(id))",
+        ],
+        Registry::new(vec![
+            Collection::minted("items", "items", "id")
+                .field("code")
+                .field("title")
+                .local_dependent("pins", "item_id"),
+        ])
+        .unwrap(),
+    )
+    .await;
+    peer.run("INSERT INTO items VALUES (1, 'a', 'one'), (2, 'b', 'two')")
+        .await;
+    peer.run("INSERT INTO pins VALUES (2)").await;
+    peer.push(&mut Vec::new()).await;
+    peer.run(
+        "CREATE TRIGGER stop_move BEFORE UPDATE ON pins
+              BEGIN SELECT RAISE(ROLLBACK, 'cancel move'); END",
+    )
+    .await;
+    let before = dump(&mut peer.conn).await;
+    let error = peer
+        .replica
+        .declare_same(&mut peer.conn, "items", "[1]", "[2]")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Sqlite {
+                code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(dump(&mut peer.conn).await, before);
+    peer.run("DROP TRIGGER stop_move").await;
+    let merged = peer
+        .replica
+        .declare_same(&mut peer.conn, "items", "[1]", "[2]")
+        .await
+        .unwrap();
+    assert!(merged.held.is_empty());
+    assert_eq!(peer.int("SELECT item_id FROM pins").await, 1);
+    assert_eq!(peer.int("SELECT count(*) FROM items").await, 1);
+}
+
+#[tokio::test]
+async fn a_unique_constraint_rollback_ends_the_callers_transaction() {
+    let world = World::new(5);
+    let mut peers = peers_in(&world, 2, &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE ON CONFLICT ROLLBACK, title TEXT)",
+    ], items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'theirs')")
+        .await;
+    let changes = peers[0].push(&mut Vec::new()).await;
+    let receiver = &mut peers[1];
+    let before = dump(&mut receiver.conn).await;
+    receiver.run("BEGIN IMMEDIATE").await;
+    receiver
+        .run("INSERT INTO items VALUES (1, 'a', 'ours')")
+        .await;
+    let error = receiver
+        .replica
+        .apply(&mut receiver.conn, &changes)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Sqlite {
+                code: ffi::SQLITE_CONSTRAINT_UNIQUE,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(dump(&mut receiver.conn).await, before);
+    receiver.run("BEGIN IMMEDIATE").await;
+    let applied = receiver.apply(&changes).await;
+    receiver.run("COMMIT").await;
+    assert!(applied.held.is_empty());
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a theirs"]);
+}

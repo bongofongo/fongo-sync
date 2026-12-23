@@ -345,8 +345,7 @@ impl Db {
     /// [`Db::atomically`], taking the write lock first when no transaction is open, so that while
     /// another connection writes it waits in the busy handler rather than fail at its first write.
     pub(crate) fn atomically_writing<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
-        // SAFETY: the handle is open and used by this thread only.
-        if unsafe { ffi::sqlite3_get_autocommit(self.raw.as_ptr()) } == 0 {
+        if self.in_transaction() {
             return self.atomically(work);
         }
         self.exec("BEGIN IMMEDIATE", &[])?;
@@ -357,6 +356,26 @@ impl Db {
             let _ = self.exec_unchecked("ROLLBACK");
         }
         outcome
+    }
+
+    fn in_transaction(&self) -> bool {
+        // SAFETY: the handle is open and used by this thread only.
+        unsafe { ffi::sqlite3_get_autocommit(self.raw.as_ptr()) == 0 }
+    }
+
+    /// A refusal of an application write can leave its row waiting only while
+    /// the operation's transaction still exists. RAISE(ROLLBACK) and RAISE(ABORT)
+    /// have the same result code, but the former would leave later writes in
+    /// autocommit mode. Propagate that error just like an interruption or I/O error.
+    pub(crate) fn refused(&self, error: &Error) -> bool {
+        matches!(error, Error::Sqlite { code, .. } if matches!(
+            code & 0xff,
+            ffi::SQLITE_CONSTRAINT
+                | ffi::SQLITE_ERROR
+                | ffi::SQLITE_TOOBIG
+                | ffi::SQLITE_MISMATCH
+                | ffi::SQLITE_RANGE
+        )) && self.in_transaction()
     }
 
     fn exec_unchecked(&self, sql: &str) -> Result<()> {
@@ -409,21 +428,6 @@ impl Drop for Db {
             }
         }
     }
-}
-
-/// Whether a write to an application's table failed because of what it wrote: a constraint, a
-/// trigger of the application's that raised an error, a value too large or of a kind the table
-/// or a function refuses. Such a write is refused and its entity held; any other failure (an
-/// interruption, I/O, a full disk, a lock) ends the operation.
-pub(crate) fn refused(error: &Error) -> bool {
-    matches!(error, Error::Sqlite { code, .. } if matches!(
-        code & 0xff,
-        ffi::SQLITE_CONSTRAINT
-            | ffi::SQLITE_ERROR
-            | ffi::SQLITE_TOOBIG
-            | ffi::SQLITE_MISMATCH
-            | ffi::SQLITE_RANGE
-    ))
 }
 
 /// A kernel value as stored: references as their 16 bytes, NaN as its bits (SQLite would store

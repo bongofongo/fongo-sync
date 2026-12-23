@@ -10,7 +10,7 @@ use fongo_sync_core::plan::{self, Planned, RowAction};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
 use crate::collect::marked_at;
-use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted, refused};
+use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::image;
 use crate::registry::{Key, LocalDefault};
@@ -45,7 +45,7 @@ impl Slot {
         let reason = match result {
             Ok(0) => HeldReason::NoRowsChanged,
             Ok(_) => return Ok(true),
-            Err(e @ Error::Sqlite { code, .. }) if refused(&e) => HeldReason::Sqlite { code },
+            Err(e @ Error::Sqlite { code, .. }) if cx.db.refused(&e) => HeldReason::Sqlite { code },
             Err(e) => return Err(e),
         };
         self.note_hold(cx, reason);
@@ -989,7 +989,7 @@ impl Replica {
                     Value::Text(c.name.clone()),
                 ],
             )
-            .or_else(|e| if refused(&e) { Ok(0) } else { Err(e) })?;
+            .or_else(|e| if db.refused(&e) { Ok(0) } else { Err(e) })?;
         }
         for (table, column) in &self.collection(idx).local_dependents {
             db.exec(
@@ -1000,7 +1000,7 @@ impl Replica {
                 ),
                 &[Value::Int(kept), Value::Int(gone)],
             )
-            .or_else(|e| if refused(&e) { Ok(0) } else { Err(e) })?;
+            .or_else(|e| if db.refused(&e) { Ok(0) } else { Err(e) })?;
         }
         Ok(())
     }
