@@ -1597,6 +1597,10 @@ The lower-level `DirectoryStore::import` returns a file reference without
 writing a row. Coordinate eviction yourself when using it directly.
 Both methods stream an owned blocking reader, including an open `std::fs::File`,
 on a Tokio blocking thread. A cancelled import may finish in the background.
+If you cancel `Library::import_attachment` while it reads, the worker keeps
+the shared transfer lock until it finishes. The save callback never runs
+in that case. Use a reader that can finish independently of the cancelled
+task. Retry a busy eviction, leave, move or migration after the worker exits.
 A crash can leave unfinished files named `.import-<pid>.<counter>`. Once all
 writers use a version with directory locking, call `store.cleanup_imports().await?`
 at startup or during maintenance. It returns `Some(count)` for the number of
@@ -1703,8 +1707,9 @@ interval between importing bytes and saving their reference.
 App transfers and offline recovery share access while pending migrations,
 leave and library moves require exclusive access. A conflict returns `MembershipError::Busy` for a
 membership change or `SyncError::Busy` for an online transfer. Offline recovery
-wraps the busy error in `fongo_sync_client::Error::Application`. Retry after the
-other operation finishes or is cancelled. Ordinary row sync can still run.
+wraps the busy error in `fongo_sync_client::Error::Application`. Retry once the
+other operation releases its lock. A blocking file operation can retain the
+lock after cancellation. Ordinary row sync can still run.
 Give independent opens the same `Config::state_dir` and keep its `transfers.lock`
 file in place. Without that directory only clones of one open coordinate.
 When calling the underlying client directly, stop transfers and recovery

@@ -325,10 +325,17 @@ impl DirectoryStore {
     /// Streams a local file or other blocking reader into the store. Commit
     /// the returned reference to the database after this succeeds. Cancellation
     /// can leave a complete, unreferenced file as the blocking task finishes.
-    pub async fn import(
+    pub async fn import(&self, source: impl Read + Send + 'static) -> Result<FileRef, StoreError> {
+        self.import_guarded(source, ()).await.map(|(file, ())| file)
+    }
+
+    // A blocking reader can outlive its caller. Carry transfer access
+    // through publication and return it with the file for the SQL save.
+    pub(crate) async fn import_guarded<G: Send + 'static>(
         &self,
         mut source: impl Read + Send + 'static,
-    ) -> Result<FileRef, StoreError> {
+        guard: G,
+    ) -> Result<(FileRef, G), StoreError> {
         self.run(move |dir| {
             let (path, mut out, _guard) = stage(dir)?;
             let result: io::Result<FileRef> = (|| {
@@ -355,7 +362,7 @@ impl DirectoryStore {
             }
             let file = result?;
             dir.sync_all()?;
-            Ok(file)
+            Ok((file, guard))
         })
         .await
     }

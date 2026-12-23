@@ -1996,6 +1996,89 @@ mod directory_store {
     }
 
     #[tokio::test]
+    async fn cancelled_import_keeps_transfer_access_until_the_reader_finishes() {
+        struct Paused {
+            started: Option<tokio::sync::oneshot::Sender<()>>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+        impl Read for Paused {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(started) = self.started.take() else {
+                    return Ok(0);
+                };
+                started.send(()).unwrap();
+                self.resume.recv().map_err(io::Error::other)?;
+                buf[0] = 42;
+                Ok(1)
+            }
+        }
+
+        let server = TestServer::new();
+        let credentials = new_library(&server).await.unwrap();
+        for shared in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let files = tempfile::tempdir().unwrap();
+            let store = DirectoryStore::new(files.path()).await.unwrap();
+            let library = new_device(dir.path()).await;
+            let (library, other) = if shared {
+                (library, open_device(dir.path()).await)
+            } else {
+                let config = Config::new(options(&dir.path().join("library.db")), registry());
+                let local = Library::open(config, (), &()).await.unwrap().library;
+                (local.clone(), local)
+            };
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let mut import = Box::pin(library.import_attachment(
+                &store,
+                Paused {
+                    started: Some(started),
+                    resume: paused,
+                },
+                async |_, _| -> Result<(), sqlx::Error> { panic!("cancelled save") },
+            ));
+            tokio::select! {
+                result = &mut import => panic!("expected a paused reader: {result:?}"),
+                result = waiting => result.unwrap(),
+            }
+            drop(import);
+            let file = FileRef::of(&[42]);
+            let evict = || other.evict(&server, &credentials, &store, || server.time(), file);
+            let blocked = evict().await;
+            assert!(
+                matches!(blocked, Err(SyncError::Busy)),
+                "shared={shared}: {blocked:?}"
+            );
+            if shared {
+                let migrating =
+                    Library::open(upgrade_config(dir.path()), (), &Upgrade::default()).await;
+                assert!(matches!(migrating, Err(OpenError::Busy)), "{migrating:?}");
+            }
+            resume.send(()).unwrap();
+            // Once the worker releases transfer access the offline library
+            // reaches the normal membership check.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match evict().await {
+                        Err(SyncError::Busy) => tokio::task::yield_now().await,
+                        Err(SyncError::Off) => break,
+                        result => panic!("unexpected eviction: {result:?}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(contents(&store, file).await, [42]);
+            if shared {
+                let opened = Library::open(upgrade_config(dir.path()), (), &Upgrade::default())
+                    .await
+                    .unwrap();
+                assert!(opened.migrated);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn import_attachment_rolls_back_failed_or_cancelled_edits() {
         let dir = tempfile::tempdir().unwrap();
         let library = new_device(dir.path()).await;

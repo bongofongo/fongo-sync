@@ -53,8 +53,12 @@ impl<H: Hooks> Library<H> {
 
     fn transfer_guard(
         &self,
-    ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, Option<File>), SyncError> {
-        let local = self.transfers.try_read().map_err(|_| SyncError::Busy)?;
+    ) -> Result<(tokio::sync::OwnedRwLockReadGuard<()>, Option<File>), SyncError> {
+        let local = self
+            .transfers
+            .clone()
+            .try_read_owned()
+            .map_err(|_| SyncError::Busy)?;
         Ok((local, self.transfer_lock(false)?))
     }
 
@@ -138,6 +142,8 @@ impl<H: Hooks> Library<H> {
     /// Holds shared transfer access through commit so [`Self::evict`], leave
     /// and moves cannot intervene. Independent openers must share the same
     /// state directory. A conflict returns [`SyncError::Busy`] before import.
+    /// If cancelled while reading, the blocking task retains shared access
+    /// until it finishes. Use a reader that can finish independently.
     ///
     /// The transaction starts only after the bytes are durable. It calls
     /// [`Hooks::check_schema`] under the write lock before invoking `save`.
@@ -154,9 +160,8 @@ impl<H: Hooks> Library<H> {
         source: impl std::io::Read + Send + 'static,
         save: impl AsyncFnOnce(&mut SqliteConnection, FileRef) -> Result<T, sqlx::Error>,
     ) -> Result<(FileRef, T), SyncError> {
-        let _guard = self.transfer_guard()?;
-        let file = store
-            .import(source)
+        let (file, _guard) = store
+            .import_guarded(source, self.transfer_guard()?)
             .await
             .map_err(|e| SyncError::Client(Error::Store(e)))?;
         let mut conn = self.connect().await.map_err(SyncError::Database)?;
