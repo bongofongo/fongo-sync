@@ -448,6 +448,7 @@ impl<H: Hooks> Library<H> {
             // inside the kernel can block the task that would release it.
             // Include both transaction boundaries in the restoration path.
             let uninstalled = async {
+                let _notices = self.notice_turn.lock().await;
                 let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
                 replica.uninstall(&mut tx).await?;
                 tx.commit().await?;
@@ -465,10 +466,11 @@ impl<H: Hooks> Library<H> {
             })?;
         }
         drop_next(store).await?;
+        let _notices = self.notice_turn.lock().await;
         notices::forget(&mut conn)
             .await
             .map_err(MembershipError::Database)?;
-        self.publish_unseen(&mut conn).await;
+        let _ = self.refresh_unseen(&mut conn).await;
         Ok(())
     }
 

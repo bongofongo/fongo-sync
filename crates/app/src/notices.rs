@@ -698,7 +698,20 @@ pub(crate) async fn keep_found(
     .map_err(NoticesError::Database)
 }
 
-pub(crate) async fn unseen(conn: &mut SqliteConnection) -> Result<Unseen, NoticesError> {
+/// A leave can drop the tables after the layout check, and a telling
+/// can change the count after the revision has been read. Even independent
+/// openers must see the entire result from one database snapshot.
+async fn snapshot<T>(
+    conn: &mut SqliteConnection,
+    read: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, NoticesError>,
+) -> Result<T, NoticesError> {
+    let mut tx = conn.begin().await.map_err(NoticesError::Database)?;
+    let value = read(&mut tx).await?;
+    tx.commit().await.map_err(NoticesError::Database)?;
+    Ok(value)
+}
+
+async fn unseen(conn: &mut SqliteConnection) -> Result<Unseen, NoticesError> {
     let Some(version) = readable(conn).await? else {
         return Ok(Unseen::default());
     };
@@ -735,7 +748,7 @@ impl<H: Hooks> Library<H> {
     /// made before the leave marks none told after it.
     pub async fn notices(&self) -> Result<Vec<Notice>, NoticesError> {
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
-        let listed = list(&mut conn).await;
+        let listed = snapshot(&mut conn, list).await;
         let _ = conn.close().await;
         listed
     }
@@ -762,27 +775,23 @@ impl<H: Hooks> Library<H> {
             data: data.to_string(),
         };
         let telling = Telling::of(&told, Again::Retell);
+        let _notices = self.notice_turn.lock().await;
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
         let shown = tell_on(&mut conn, &telling).await;
-        self.publish_unseen(&mut conn).await;
+        let _ = self.refresh_unseen(&mut conn).await;
         let _ = conn.close().await;
         shown
     }
 
-    /// How many notices are unseen, read now: also what [`Library::notices_changed`] streams
-    /// from then on. A cheap read, for an application whose syncs run in another process to
-    /// ask from time to time.
+    /// How many notices are unseen, with the revision from the same database snapshot.
+    /// Updates [`Library::notices_changed`] on this opening and its clones. An application
+    /// whose syncs run in another process can ask from time to time.
     pub async fn unseen(&self) -> Result<Unseen, NoticesError> {
+        let _notices = self.notice_turn.lock().await;
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
-        let read = unseen(&mut conn).await;
+        let read = self.refresh_unseen(&mut conn).await;
         let _ = conn.close().await;
-        let read = read?;
-        self.unseen_sender().send_if_modified(|kept| {
-            let changed = *kept != read;
-            *kept = read;
-            changed
-        });
-        Ok(read)
+        read
     }
 
     /// The stream of [`Unseen`]: it changes when this process tells, marks or syncs, and when
@@ -795,35 +804,47 @@ impl<H: Hooks> Library<H> {
     /// before one has, and after leaving sync.
     pub async fn found(&self) -> Result<Option<Found>, NoticesError> {
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
-        let found = found_on(&mut conn).await;
+        let found = snapshot(&mut conn, found_on).await;
         let _ = conn.close().await;
         found
     }
 
     pub(crate) async fn publish_unseen(&self, conn: &mut SqliteConnection) {
-        if let Ok(read) = unseen(conn).await {
-            self.unseen_sender().send_if_modified(|kept| {
-                let changed = *kept != read;
-                *kept = read;
-                changed
-            });
-        }
+        let _notices = self.notice_turn.lock().await;
+        let _ = self.refresh_unseen(conn).await;
+    }
+
+    /// Under the notice turn, so a slower reader cannot publish an older
+    /// snapshot over a later one.
+    pub(crate) async fn refresh_unseen(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<Unseen, NoticesError> {
+        let read = snapshot(conn, unseen).await?;
+        self.unseen_sender().send_if_modified(|kept| {
+            let changed = *kept != read;
+            *kept = read;
+            changed
+        });
+        Ok(read)
     }
 
     async fn mark(&self, mark: Mark<'_>) -> Result<(), NoticesError> {
+        let _notices = self.notice_turn.lock().await;
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
         let marked = mark_on(&mut conn, mark).await;
-        self.publish_unseen(&mut conn).await;
+        let _ = self.refresh_unseen(&mut conn).await;
         let _ = conn.close().await;
         marked
     }
 
     /// Tells `told` on `conn`, outside any transaction, logging a failure.
     pub(crate) async fn tell_quietly(&self, conn: &mut SqliteConnection, told: &Told) {
+        let _notices = self.notice_turn.lock().await;
         if let Err(error) = tell_on(conn, &Telling::of(told, Again::Keep)).await {
             tracing::warn!(%error, "a notice could not be kept");
         }
-        self.publish_unseen(conn).await;
+        let _ = self.refresh_unseen(conn).await;
     }
 }
 

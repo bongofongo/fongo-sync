@@ -526,3 +526,28 @@ async fn a_leave_while_another_connection_tells_keeps_the_numbering() {
         2
     );
 }
+
+/// A background writer adds one unseen notice at each revision. Even a
+/// separate opening must always read the count and revision from one commit.
+#[tokio::test]
+async fn the_unseen_count_and_revision_are_one_snapshot() {
+    let server = TestServer::new();
+    let a = shelf("notice-snapshot", new_library(&server).await.unwrap()).await;
+    let b = open(a.dir.clone(), a.credentials.clone()).await;
+    let write = async {
+        for i in 0..80 {
+            a.library
+                .tell("shelf", &i.to_string(), "new")
+                .await
+                .unwrap();
+        }
+    };
+    let read = async {
+        for _ in 0..240 {
+            let unseen = b.library.unseen().await.unwrap();
+            assert_eq!(unseen.version, unseen.count as i64, "{unseen:?}");
+        }
+    };
+    tokio::join!(write, read);
+    assert_eq!(b.unseen().await, 80);
+}

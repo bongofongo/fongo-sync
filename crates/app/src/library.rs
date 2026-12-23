@@ -305,6 +305,9 @@ pub struct Library<H: Hooks = ()> {
     rounds: Rounds,
     state_dir: Option<Arc<Path>>,
     unseen: Arc<tokio::sync::watch::Sender<Unseen>>,
+    /// Queue application notice writes with leave so a stream of short
+    /// transactions cannot keep winning the SQLite write lock ahead of it.
+    pub(crate) notice_turn: Arc<tokio::sync::Mutex<()>>,
     /// The turn shared by this opening and its clones.
     pub(crate) turn: Arc<tokio::sync::Mutex<()>>,
     /// The link to a hosted site under way, and what a status shows of it.
@@ -324,6 +327,7 @@ impl<H: Hooks> Clone for Library<H> {
             rounds: self.rounds,
             state_dir: self.state_dir.clone(),
             unseen: self.unseen.clone(),
+            notice_turn: self.notice_turn.clone(),
             turn: self.turn.clone(),
             link: self.link.clone(),
             shown: self.shown.clone(),
@@ -440,6 +444,7 @@ impl<H: Hooks> Library<H> {
             rounds: config.rounds,
             state_dir: config.state_dir.map(Arc::from),
             unseen: Arc::new(tokio::sync::watch::Sender::new(Unseen::default())),
+            notice_turn: Arc::default(),
             turn: Arc::default(),
             link: Arc::default(),
             shown: Arc::default(),
