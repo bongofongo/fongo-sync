@@ -30,11 +30,10 @@
 //! token's partial file, after checking it whole and writing nothing since. No other run writes
 //! through that token meanwhile. Each new token is random. An offline copy is private
 //! until verified. A claim keeps a token only when its last holder ended or the row is marked. A run
-//! that took over a token from a slow run would have changed it. A run that stalls past its lease
-//! and returns finds a new token on the row and accepts nothing. A crash after the mark and
-//! before the accept leaves a marked row: the next run that claims it reads the partial file
-//! through again and accepts it if it matches, which it must, since nothing wrote it since; a
-//! crash after the accept leaves a row whose file the store holds, which the next run forgets.
+//! taking over from a slow writer changes the token. After a crash between marking and
+//! acceptance, recovery reads the marked file through again and checks both ownership and
+//! demand before accepting it. A crash after acceptance leaves a row whose file the store
+//! holds, which the next run forgets.
 //! Two runs that both accept one marked token hand the store the same verified file twice, which
 //! it takes once. The lease only spares duplicate work; nothing above depends on it.
 
@@ -278,49 +277,80 @@ async fn progress(
     Ok(updated == 1)
 }
 
-/// Stops the row naming `token`, deleting it if `delete` gives the `added` it must still have,
-/// and then discards `token`'s partial file, which nothing will name again; whether the row named
-/// it.
+/// Detaches the partial and deletes the row only at the requested version.
+/// Recovery shares a marked token, so only its current owner can detach it.
 async fn let_go<S: FileStore>(
     conn: &mut SqliteConnection,
     store: &S,
-    library: LibraryId,
+    run: &Local<'_>,
     file: &FileRef,
-    token: &PartialToken,
+    claim: &Claim,
     delete: Option<i64>,
 ) -> Result<bool, Error> {
+    let (library, token) = (run.library, &claim.token);
     let named = write(conn, async |tx: &mut SqliteConnection| {
         let mut named = 0;
         if let Some(added) = delete {
             named += sqlx::query(&format!(
                 "DELETE FROM main.fongo_client_downloads
-                  WHERE {KEY} AND partial IS ?4 AND added = ?5"
+                  WHERE {KEY} AND partial IS ?4 AND added = ?5 AND lease_owner IS ?6"
             ))
             .bind(&library.0[..])
             .bind(&file.hash.0[..])
             .bind(size_of(file)?)
             .bind(&token.0[..])
             .bind(added)
+            .bind(&run.token[..])
             .execute(&mut *tx)
             .await?
             .rows_affected();
         }
         named += sqlx::query(&format!(
             "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
-              WHERE {KEY} AND partial IS ?4"
+              WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5"
         ))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size_of(file)?)
         .bind(&token.0[..])
+        .bind(&run.token[..])
         .execute(&mut *tx)
         .await?
         .rows_affected();
         Ok(named > 0)
     })
     .await?;
-    discard_unnamed(store, file, token).await;
+    if named || !claim.accepting {
+        discard_unnamed(store, file, token).await;
+    } else {
+        discard_if_unnamed(conn, store, library, file, token).await?;
+    }
     Ok(named)
+}
+
+/// The default reopen_partial may recreate a partial after another run
+/// publishes it. Tokens never return to the queue once removed.
+async fn discard_if_unnamed<S: FileStore>(
+    conn: &mut SqliteConnection,
+    store: &S,
+    library: LibraryId,
+    file: &FileRef,
+    token: &PartialToken,
+) -> Result<(), Error> {
+    let named: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM main.fongo_client_downloads
+         WHERE {KEY} AND partial IS ?4)"
+    ))
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .bind(&token.0[..])
+    .fetch_one(conn)
+    .await?;
+    if !named {
+        discard_unnamed(store, file, token).await;
+    }
+    Ok(())
 }
 
 /// Discards `token`'s partial file, which the row no longer names: what becomes of the file no
@@ -404,14 +434,19 @@ async fn mark(
         {
             return Ok(Marked::Lost);
         }
+        // A recovery taking over a marked partial keeps its token. Check
+        // the owner too, since verification can outlast the lease.
         let requested: Option<bool> = sqlx::query_scalar(&format!(
             "SELECT requested FROM main.fongo_client_downloads
-              WHERE {KEY} AND partial IS ?4 AND accepting = 0"
+              WHERE {KEY} AND partial IS ?4 AND accepting = ?5
+                AND (?5 = 0 OR lease_owner IS ?6)"
         ))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size_of(file)?)
         .bind(&claim.token.0[..])
+        .bind(claim.accepting)
+        .bind(&owner[..])
         .fetch_optional(&mut *tx)
         .await?;
         let Some(requested) = requested else {
@@ -421,7 +456,7 @@ async fn mark(
         if !wanted(mode, requested) {
             for sql in [
                 "DELETE FROM main.fongo_client_downloads WHERE {KEY} AND partial IS ?4 AND added = ?5",
-                "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0
+                "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
                   WHERE {KEY} AND partial IS ?4",
             ] {
                 sqlx::query(&sql.replace("{KEY}", KEY))
@@ -731,22 +766,7 @@ pub async fn finish_download<S: FileStore>(
                         } else {
                             discard_unnamed(store, &file, &copy.token).await;
                         }
-                        // A store using the default reopen_partial may have
-                        // recreated the source after the writer published it.
-                        // Tokens never return to the queue once removed.
-                        let named: bool = sqlx::query_scalar(&format!(
-                            "SELECT EXISTS(SELECT 1 FROM main.fongo_client_downloads
-                             WHERE {KEY} AND partial IS ?4)"
-                        ))
-                        .bind(&library.0[..])
-                        .bind(&file.hash.0[..])
-                        .bind(size_of(&file)?)
-                        .bind(&source.token.0[..])
-                        .fetch_one(&mut *conn)
-                        .await?;
-                        if !named {
-                            discard_unnamed(store, &file, &source.token).await;
-                        }
+                        discard_if_unnamed(conn, store, library, &file, &source.token).await?;
                         if let Err(error) = result
                             && !not_now(&error)
                         {
@@ -992,12 +1012,12 @@ async fn prepare<S: FileStore>(
     row: &Queued,
     claim: &Claim,
 ) -> Result<Prepared<S::Partial>, Error> {
-    let (file, library, token) = (row.file, run.library, &claim.token);
+    let (file, token) = (row.file, &claim.token);
     if let Some(stale) = &claim.stale {
         discard_unnamed(store, &file, stale).await;
     }
     if store.open(&file).await.map_err(store_error)?.is_some() {
-        let_go(conn, store, library, &file, token, Some(claim.added)).await?;
+        let_go(conn, store, run, &file, claim, Some(claim.added)).await?;
         return Ok(Prepared::Ended(Outcome::Done));
     }
     if claim.accepting {
@@ -1007,7 +1027,7 @@ async fn prepare<S: FileStore>(
     }
     let mode = run.replica.fetch_of(conn, &[file.hash]).await?[0];
     if !wanted(mode, claim.requested) {
-        let_go(conn, store, library, &file, token, Some(claim.added)).await?;
+        let_go(conn, store, run, &file, claim, Some(claim.added)).await?;
         return Ok(Prepared::Ended(Outcome::Done));
     }
     let chunk_len = FILE_CHUNK_LEN as u64;
@@ -1051,7 +1071,7 @@ async fn finish<S: FileStore>(
     mut partial: S::Partial,
     save_on_error: bool,
 ) -> Result<Outcome, Error> {
-    let (file, library, token) = (row.file, run.library, &claim.token);
+    let (file, token) = (row.file, &claim.token);
     let damaged = || Outcome::Park(Some(FileRefusal::Damaged), Retry::Backoff);
     // This run alone writes through `token`, and writes nothing more from here on.
     let whole = verified(&mut partial, &file).await;
@@ -1063,7 +1083,7 @@ async fn finish<S: FileStore>(
         return Ok(Outcome::Elsewhere);
     }
     if !whole? {
-        let named = let_go(conn, store, library, &file, token, None).await?;
+        let named = let_go(conn, store, run, &file, claim, None).await?;
         return Ok(if named { damaged() } else { Outcome::Elsewhere });
     }
     accept_verified(run, conn, store, &file, claim, None).await
@@ -1160,7 +1180,9 @@ async fn accept_verified<S: FileStore>(
             return Ok(Outcome::Done);
         }
         Marked::Lost => {
-            discard_unnamed(store, file, token).await;
+            if !claim.accepting {
+                discard_unnamed(store, file, token).await;
+            }
             return Ok(Outcome::Elsewhere);
         }
     }
@@ -1182,15 +1204,7 @@ async fn accept_marked<S: FileStore>(
 ) -> Result<Outcome, Error> {
     let mode = run.replica.fetch_of(conn, &[file.hash]).await?[0];
     if !wanted(mode, claim.requested) {
-        let_go(
-            conn,
-            store,
-            run.library,
-            file,
-            &claim.token,
-            Some(claim.added),
-        )
-        .await?;
+        let_go(conn, store, run, file, claim, Some(claim.added)).await?;
         return Ok(Outcome::Done);
     }
     let whole = match store
@@ -1204,26 +1218,13 @@ async fn accept_marked<S: FileStore>(
     if !whole {
         // The previous run can publish between prepare's open and this read.
         if store.open(file).await.map_err(store_error)?.is_some() {
-            let_go(
-                conn,
-                store,
-                run.library,
-                file,
-                &claim.token,
-                Some(claim.added),
-            )
-            .await?;
+            let_go(conn, store, run, file, claim, Some(claim.added)).await?;
             return Ok(Outcome::Done);
         }
-        let_go(conn, store, run.library, file, &claim.token, None).await?;
+        let_go(conn, store, run, file, claim, None).await?;
         return Ok(Outcome::Park(None, Retry::After(0)));
     }
-    store
-        .accept(file, &claim.token)
-        .await
-        .map_err(store_error)?;
-    accepted(run, conn, file, claim).await?;
-    Ok(Outcome::Done)
+    accept_verified(run, conn, store, file, claim, None).await
 }
 
 /// Whether the partial file holds exactly the bytes `file` names, as stored.

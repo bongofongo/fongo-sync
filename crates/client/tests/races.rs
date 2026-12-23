@@ -432,6 +432,99 @@ async fn a_run_dropped_around_the_accept_is_finished_by_the_next() {
     }
 }
 
+/// A marked file must still be wanted and owned after recovery reads it through.
+#[tokio::test]
+async fn marked_recovery_rechecks_the_reference_and_lease_after_verification() {
+    for takeover in [false, true] {
+        let (server, mut b, file, data) = scene("recheck-mark", ONE_CHUNK).await;
+        let gate = b.store.gate(Step::Accept);
+        tokio::select! {
+            _ = run_download(&mut b, &server) => panic!("download did not reach acceptance"),
+            () = gate.reached() => {}
+        }
+        b.store.crash(false);
+        server.advance(STALL);
+        let checked = b.store.gate(Step::ReadToEnd);
+        let finish = |conn| {
+            fongo_sync_client::finish_download(
+                conn,
+                &b.replica,
+                b.credentials.library_id(),
+                &b.store,
+                || server.time(),
+                file,
+            )
+        };
+        let mut first = Box::pin(finish(&mut b.conn));
+        tokio::select! {
+            result = &mut first => panic!("recovery did not read the file: {result:?}"),
+            () = checked.reached() => {}
+        }
+        if takeover {
+            server.advance(STALL);
+            let accepting = b.store.gate(Step::Accept);
+            let mut second = Box::pin(finish(&mut b.other));
+            tokio::select! {
+                result = &mut second => panic!("replacement did not reach acceptance: {result:?}"),
+                () = accepting.reached() => {}
+            }
+            checked.release();
+            first.await.unwrap();
+            assert!(!b.store.holds(&file));
+            accepting.release();
+            assert_eq!(second.await.unwrap(), FileStatus::Idle);
+            b.holds_only_verified(&file, &data);
+            assert_eq!(b.accept_calls(&file).len(), 1);
+        } else {
+            sqlx::query("UPDATE books SET cover = NULL")
+                .execute(&mut b.other)
+                .await
+                .unwrap();
+            b.replica.collect(&mut b.other).await.unwrap();
+            checked.release();
+            assert_eq!(first.await.unwrap(), FileStatus::Idle);
+            assert!(b.accept_calls(&file).is_empty());
+            assert!(!b.store.holds(&file));
+        }
+        assert_eq!(b.token(&file).await, None);
+    }
+}
+
+/// The default reopen creates an empty partial after another run has
+/// already published the marked file and removed its queue row.
+#[tokio::test]
+async fn marked_recovery_discards_a_partial_recreated_after_publication() {
+    let (server, mut b, file, data) = scene("marked-reopen", ONE_CHUNK).await;
+    let gate = b.store.gate(Step::Accept);
+    tokio::select! {
+        _ = run_download(&mut b, &server) => panic!("download did not reach acceptance"),
+        () = gate.reached() => {}
+    }
+    b.store.crash(false);
+    server.advance(STALL);
+    let opening = b.store.gate(Step::Partial);
+    let finish = |conn| {
+        fongo_sync_client::finish_download(
+            conn,
+            &b.replica,
+            b.credentials.library_id(),
+            &b.store,
+            || server.time(),
+            file,
+        )
+    };
+    let mut first = Box::pin(finish(&mut b.conn));
+    tokio::select! {
+        result = &mut first => panic!("recovery did not reopen: {result:?}"),
+        () = opening.reached() => {}
+    }
+    server.advance(STALL);
+    assert_eq!(finish(&mut b.other).await.unwrap(), FileStatus::Idle);
+    opening.release();
+    assert_eq!(first.await.unwrap(), FileStatus::Idle);
+    b.holds_only_verified(&file, &data);
+}
+
 #[tokio::test]
 async fn offline_recovery_respects_the_lease_then_finishes_a_marked_download() {
     for step in [Step::Accept, Step::Accepted] {
