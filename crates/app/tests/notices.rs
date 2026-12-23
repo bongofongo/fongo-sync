@@ -649,3 +649,35 @@ async fn an_older_open_leaves_a_newer_notice_layout_alone() {
         1
     );
 }
+
+/// An exhausted counter must not wrap, reuse a revision or commit part of a mark.
+#[tokio::test]
+async fn an_exhausted_notice_revision_leaves_the_last_notice_intact() {
+    let server = TestServer::new();
+    let a = shelf("notice-limit", new_library(&server).await.unwrap()).await;
+    a.exec("UPDATE fongo_app_meta SET value = 9223372036854775806 WHERE key = 'notices_version'")
+        .await;
+    let last = a.library.tell("shelf", "book", "original").await.unwrap();
+    assert_eq!(last.rev, i64::MAX);
+    let before = a.notices().await;
+    let exhausted = |e| matches!(e, NoticesError::RevisionExhausted);
+    assert!(exhausted(a.library.mark_seen(&[last]).await.unwrap_err()));
+    assert!(exhausted(
+        a.library.mark_all_seen(last.rev).await.unwrap_err()
+    ));
+    assert!(exhausted(
+        a.library
+            .tell("shelf", "book", "changed")
+            .await
+            .unwrap_err()
+    ));
+    assert_eq!(a.notices().await, before);
+    assert_eq!(
+        a.library.unseen().await.unwrap(),
+        Unseen {
+            version: i64::MAX,
+            count: 1
+        }
+    );
+    a.library.mark_seen(&[]).await.unwrap();
+}

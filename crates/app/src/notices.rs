@@ -138,6 +138,10 @@ pub enum NoticesError {
     /// Syncs go on, telling nothing.
     #[error("this library's notices were written by a newer version of the application")]
     Newer { found: i64 },
+    /// The stored revision is already the largest SQLite integer. The
+    /// telling or mark is rolled back so no earlier revision is reused.
+    #[error("the library has no notice revisions left")]
+    RevisionExhausted,
     #[error("the library's notices could not be read or written")]
     Database(#[source] sqlx::Error),
 }
@@ -628,6 +632,12 @@ async fn writable(conn: &mut SqliteConnection) -> Result<i64, NoticesError> {
     Ok(readable(conn).await?.unwrap_or(0))
 }
 
+fn next_revision(version: i64) -> Result<i64, NoticesError> {
+    version
+        .checked_add(1)
+        .ok_or(NoticesError::RevisionExhausted)
+}
+
 async fn set_version(conn: &mut SqliteConnection, version: i64) -> Result<(), sqlx::Error> {
     sqlx::query(&format!("UPDATE main.{META} SET value = ?2 WHERE key = ?1"))
         .bind(VERSION_KEY)
@@ -648,7 +658,7 @@ pub(crate) async fn keep(
         return Ok(None);
     }
     let rev = match writable(conn).await {
-        Ok(version) => version + 1,
+        Ok(version) => next_revision(version)?,
         Err(NoticesError::Newer { found }) => {
             tracing::warn!(found, "the notices are a newer build's: nothing is told");
             return Ok(None);
@@ -966,7 +976,7 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
         }
     }
     if changed > 0 {
-        set_version(&mut tx, version + 1)
+        set_version(&mut tx, next_revision(version)?)
             .await
             .map_err(NoticesError::Database)?;
     }
