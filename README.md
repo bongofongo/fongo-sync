@@ -918,9 +918,16 @@ When `Library::sync` prepares a round, it records the file changes from
 Automatic downloads, newly named files and retirement candidates stay recorded
 even if the first network request fails. If a queue write fails, the preparation
 rolls back and the next sync can retry it. The client report covers the subsequent
-exchange. Standalone `Library::open` and `Library::settle` have no library ID.
-For those operations an app that tracks files can call `note_files` from
-`Hooks::after` with the active library ID.
+exchange.
+
+`Library::open`, migration steps and `Library::settle` also record file changes
+when the database has sync state for exactly one library. Each step checks the
+library ID under the write lock, so a completed move redirects subsequent work.
+A queue failure rolls back that step and reports `Problem::Files`. A migration
+cannot proceed past a pending file edit that still fails to queue.
+Before the first sync or with several library IDs in the database, these steps
+leave the queues alone. In those cases an app that knows the destination can
+call `note_files` from `Hooks::after`.
 
 After the client finishes a round, the app library saves its remaining notices and
 the status returned by `Library::found` together. If SQLite is busy, the library retries

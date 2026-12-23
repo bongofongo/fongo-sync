@@ -119,6 +119,196 @@ async fn shelf_with(name: &str, credentials: Credentials, pacer: Arc<Pacer>) -> 
     }
 }
 
+async fn queued(a: &Shelf, library: fongo_sync_client::protocol::LibraryId, file: FileRef) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM main.fongo_client_downloads WHERE library = ? AND hash = ?",
+    )
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .fetch_one(&mut a.conn().await)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn standalone_collection_keeps_files_on_open_and_settle() {
+    let server = TestServer::new();
+    for reopen in [false, true] {
+        let a = shelf("standalone", new_library(&server).await.unwrap()).await;
+        a.shelve(1).await;
+        a.sync(&server).await.unwrap();
+        let id = a.credentials.library_id();
+        let requests = server.requests();
+        let cover = FileRef::of(b"replacement");
+        sqlx::query("UPDATE books SET cover = ?")
+            .bind(cover.encode())
+            .execute(&mut a.conn().await)
+            .await
+            .unwrap();
+        if reopen {
+            let config = Config::new(options(&a.dir.join("library.db")), registry());
+            let opened = Library::open(config, (), &()).await.unwrap();
+            assert!(opened.problem.is_none(), "{:?}", opened.problem);
+        } else {
+            a.library.settle().await.unwrap();
+        }
+        assert_eq!(queued(&a, id, cover).await, 1);
+        assert_eq!(
+            a.count("SELECT count(*) FROM main.fongo_client_retiring")
+                .await,
+            1
+        );
+        assert_eq!(server.requests(), requests);
+    }
+}
+
+#[tokio::test]
+async fn standalone_collection_follows_a_move_and_never_guesses_between_libraries() {
+    let server = TestServer::new();
+    let a = shelf("standalone-move", new_library(&server).await.unwrap()).await;
+    a.shelve(1).await;
+    a.library.settle().await.unwrap();
+    assert_eq!(
+        a.count("SELECT count(*) FROM sqlite_master WHERE name LIKE 'fongo_client_%'")
+            .await,
+        0
+    );
+    a.sync(&server).await.unwrap();
+    let old = a.credentials.library_id();
+    let next = new_library(&server).await.unwrap().library_id();
+    fongo_sync_client::move_to_library(&mut a.conn().await, a.library.replica(), old, next)
+        .await
+        .unwrap();
+    let cover = FileRef::of(b"after move");
+    sqlx::query("UPDATE books SET cover = ?")
+        .bind(cover.encode())
+        .execute(&mut a.conn().await)
+        .await
+        .unwrap();
+    a.library.settle().await.unwrap();
+    assert_eq!(queued(&a, next, cover).await, 1);
+    assert_eq!(queued(&a, old, cover).await, 0);
+    let other = new_library(&server).await.unwrap().library_id();
+    sqlx::query("INSERT INTO main.fongo_client_state (library) VALUES (?)")
+        .bind(&other.0[..])
+        .execute(&mut a.conn().await)
+        .await
+        .unwrap();
+    let unknown = FileRef::of(b"unknown");
+    sqlx::query("UPDATE books SET cover = ?")
+        .bind(unknown.encode())
+        .execute(&mut a.conn().await)
+        .await
+        .unwrap();
+    a.library.settle().await.unwrap();
+    for id in [old, next, other] {
+        assert_eq!(queued(&a, id, unknown).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn standalone_collection_retries_after_a_queue_failure() {
+    use fongo_sync_app::Problem;
+    let server = TestServer::new();
+    let a = shelf("standalone-retry", new_library(&server).await.unwrap()).await;
+    a.sync(&server).await.unwrap();
+    let id = a.credentials.library_id();
+    a.shelve(1).await;
+    a.exec(
+        "CREATE TRIGGER reject_download BEFORE INSERT ON fongo_client_downloads
+            BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END",
+    )
+    .await;
+    let config = Config::new(options(&a.dir.join("library.db")), registry());
+    let opened = Library::open(config, (), &()).await.unwrap();
+    assert!(
+        matches!(opened.problem, Some(Problem::Files(_))),
+        "{:?}",
+        opened.problem
+    );
+    assert!(matches!(
+        opened.library.settle().await,
+        Err(Problem::Files(_))
+    ));
+    let mut conn = a.conn().await;
+    let replica = opened.library.replica();
+    assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+    assert!(
+        replica
+            .outbox(&mut conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    a.exec("DROP TRIGGER reject_download").await;
+    opened.library.settle().await.unwrap();
+    assert_eq!(queued(&a, id, FileRef::of(b"cover 1")).await, 1);
+    assert!(
+        !replica
+            .outbox(&mut conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn standalone_collection_protects_file_edits_across_migration() {
+    use fongo_sync_app::{BoxError, Migrations, OpenError, Problem};
+
+    struct AddBook;
+    impl Migrations for AddBook {
+        async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+            Ok(
+                sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM books WHERE title = 'new')")
+                    .fetch_one(conn)
+                    .await?,
+            )
+        }
+
+        async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            sqlx::query("INSERT INTO books (title, cover) VALUES ('new', ?)")
+                .bind(FileRef::of(b"from migration").encode())
+                .execute(conn)
+                .await?;
+            Ok(())
+        }
+    }
+
+    let server = TestServer::new();
+    let a = shelf("standalone-migrate", new_library(&server).await.unwrap()).await;
+    a.sync(&server).await.unwrap();
+    let id = a.credentials.library_id();
+    let config = Config::new(options(&a.dir.join("library.db")), registry());
+    a.shelve(1).await;
+    a.exec(
+        "CREATE TRIGGER reject_download BEFORE INSERT ON fongo_client_downloads
+            BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END",
+    )
+    .await;
+    let failed = Library::open(config.clone(), (), &AddBook).await;
+    assert!(
+        matches!(failed, Err(OpenError::CannotPause(Problem::Files(_)))),
+        "{failed:?}"
+    );
+    assert_eq!(a.count("SELECT count(*) FROM books").await, 1);
+    assert_eq!(
+        a.library
+            .replica()
+            .uncollected_rows(&mut a.conn().await, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    a.exec("DROP TRIGGER reject_download").await;
+    let opened = Library::open(config, (), &AddBook).await.unwrap();
+    assert!(opened.migrated);
+    assert_eq!(queued(&a, id, FileRef::of(b"cover 1")).await, 1);
+    assert_eq!(queued(&a, id, FileRef::of(b"from migration")).await, 1);
+}
+
 /// The first network request can fail after preparation committed. The
 /// next round will see no new change for this cover, even after reopening.
 #[tokio::test]

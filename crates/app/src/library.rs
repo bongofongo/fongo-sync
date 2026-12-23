@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::{
-    COLLECT_ROWS, Collected, Error as KernelError, Registry, Replica, Resume, installed,
+    COLLECT_ROWS, Collected, Error as KernelError, FileChanges, Registry, Replica, Resume,
+    installed,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection, Sqlite, Transaction};
@@ -202,6 +203,9 @@ pub enum Problem {
     /// The step could not keep a notice for a row it held back.
     #[error("a notice about a row that cannot be sent could not be kept")]
     Notices(#[source] NoticesError),
+    /// Local collection could not save the accompanying file changes.
+    #[error("the library's file queues could not be updated")]
+    Files(#[source] fongo_sync_client::Error),
     /// Anything else the kernel refused.
     #[error("sync could not bring this library up to date")]
     Kernel(#[source] KernelError),
@@ -367,19 +371,49 @@ pub(crate) async fn kernel_present(conn: &mut SqliteConnection) -> Result<bool, 
     }
 }
 
+async fn has_client_state(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_master
+         WHERE type = 'table' AND name = 'fongo_client_state')",
+    )
+    .fetch_one(conn)
+    .await
+}
+
+/// An open or settle has no credentials. Resolve the destination again
+/// under each step's write lock, so a move between steps cannot leave
+/// files queued against the old library. Never create a membership here.
+async fn note_local_files(
+    conn: &mut SqliteConnection,
+    files: &FileChanges,
+) -> Result<(), fongo_sync_client::Error> {
+    if (files.added.is_empty() && files.automatic.is_empty() && files.dropped.is_empty())
+        || !has_client_state(conn).await?
+    {
+        return Ok(());
+    }
+    let ids: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT library FROM main.fongo_client_state LIMIT 2")
+            .fetch_all(&mut *conn)
+            .await?;
+    let [id] = ids.as_slice() else {
+        return Ok(());
+    };
+    let library = LibraryId(
+        id.as_slice()
+            .try_into()
+            .map_err(|_| KernelError::Corrupt("a client library ID is not 16 bytes".into()))?,
+    );
+    fongo_sync_client::note_files(conn, library, files, notices::now() as u64).await
+}
+
 /// Whether the client's state records `library`, as it does from that library's first sync until
 /// a leave drops the kernel's tables.
 pub(crate) async fn synced(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<bool, sqlx::Error> {
-    let state: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
-         WHERE type = 'table' AND name = 'fongo_client_state')",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    if !state {
+    if !has_client_state(conn).await? {
         return Ok(false);
     }
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM main.fongo_client_state WHERE library = ?)")
@@ -453,6 +487,9 @@ impl<H: Hooks> Library<H> {
     ///   what was written meanwhile; or else the registry is installed with a step of
     ///   [`OPEN_STEP_ROWS`], which also takes the first step of an upgrade of the kernel's
     ///   tables. [`Opened::more`] says whether steps remain for [`Library::settle`].
+    ///
+    /// Where the database records exactly one client library, open and migration
+    /// steps save file changes in that library's queues in the same transaction.
     ///
     /// What stops sync but not the library, such as tables laid down by a newer kernel or a
     /// registry of an older application, is [`Opened::problem`]; the next open or sync tries
@@ -691,9 +728,18 @@ impl<H: Hooks> Library<H> {
         if matches!(kernel_state(tx, &self.replica).await?, Kernel::Current)
             && let Err(problem) = self.nested(tx, Step::CollectAll, Kernel::Current).await
         {
+            // A migration must not replace a pending file edit after a failed queue write.
+            if matches!(problem, Problem::Files(_)) {
+                return Err(problem);
+            }
             opened.collect_before = Some(problem);
         }
-        self.replica.suspend(tx).await.map_err(Problem::of_kernel)
+        let files = self
+            .replica
+            .suspend_reported(tx)
+            .await
+            .map_err(Problem::of_kernel)?;
+        note_local_files(tx, &files).await.map_err(Problem::Files)
     }
 
     async fn open_step(&self, conn: &mut SqliteConnection, opened: &mut Opened<H>) {
@@ -811,7 +857,8 @@ impl<H: Hooks> Library<H> {
     /// takes its install steps, and rows waiting are collected, as many as waited when it began,
     /// so that writes made meanwhile cannot keep it going. Does nothing on a library that does
     /// not sync. A sync takes the same steps first; calling this after an open spares the first
-    /// sync the work. To request early delivery of edits collected here, use
+    /// sync the work. Each step records file changes when the database identifies
+    /// one client library, as [`Self::open`] does. To request early delivery, use
     /// [`Self::settle_and_notify`].
     pub async fn settle(&self) -> Result<Settled, Problem> {
         self.settle_with(None).await
@@ -981,6 +1028,14 @@ impl<H: Hooks> Library<H> {
             .after(conn, &collected)
             .await
             .map_err(Problem::Hook)?;
+        if matches!(
+            step,
+            Step::Open | Step::Next | Step::Collect | Step::CollectAll | Step::Baseline
+        ) {
+            note_local_files(conn, &collected.files)
+                .await
+                .map_err(Problem::Files)?;
+        }
         Ok(collected)
     }
 
