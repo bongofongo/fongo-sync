@@ -3779,17 +3779,20 @@ impl Replica {
                     None
                 }
             });
-            let entry = Held {
+            held.push(Held {
                 collection,
                 gid: canonical,
                 key,
                 reason,
-            };
-            if !held.contains(&entry) {
-                held.push(entry);
-            }
+            });
         }
         db.check()?;
+        // The stored member ids can be in a different order from the reported
+        // group ids. A group can still have several distinct local rows.
+        held.sort_unstable_by(|a, b| {
+            (&a.collection, a.gid, &a.key).cmp(&(&b.collection, b.gid, &b.key))
+        });
+        held.dedup();
         Ok(held)
     }
 
