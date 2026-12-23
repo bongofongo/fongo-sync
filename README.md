@@ -391,9 +391,11 @@ directly to keep the lookup indexed.
 Capture also handles unique index terms such as `lower(email)` and
 `trim(upper(code))`. Each term can nest the one-argument SQLite functions
 `lower`, `upper`, `trim`, `ltrim`, `rtrim` and `length` around an ordinary
-column, including a declared `INTEGER PRIMARY KEY`. Use unquoted function
-names and a simple column reference. A term can specify a collation and
-sort order.
+or generated column, including a declared `INTEGER PRIMARY KEY`. For example,
+`lower(clean_code)` can use a virtual or stored `clean_code` generated from
+`trim(code)`. Register the writable input column in the app. Use unquoted
+function names and a simple column reference. A term can specify a collation
+and sort order.
 
 When SQLite assigns an id, the tested builds expose `-1` in the before-insert
 trigger. Capture then checks the remaining index terms for a function of the
@@ -403,8 +405,8 @@ Supply known positive ids to keep these lookups indexed. SQLite leaves the
 unallocated id undefined, so enable recursive triggers on other builds for
 these indexes.
 
-For other expressions, including calls on generated columns, enable
-recursive triggers on the writing connection to capture every removal.
+For other expressions, enable recursive triggers on the writing connection
+to capture every removal.
 Otherwise a deletion can go unsent. If the same key is reused before
 collection with recursive triggers off, capture can see only the final
 row at that key.

@@ -2280,6 +2280,8 @@ async fn a_table_named_as_the_list_of_tables_is_not_read_as_it() {
 async fn temporary_objects_named_as_sqlite_s_pragmas_break_no_call() {
     for (n, name) in [
         "pragma_table_info",
+        "pragma_table_xinfo",
+        "pragma_index_xinfo",
         "pragma_index_list",
         "pragma_index_info",
     ]

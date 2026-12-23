@@ -552,21 +552,19 @@ pub(crate) fn triggers(c: &Collection, conflicts: Option<&str>) -> Vec<String> {
 /// A natural key can live on a rowid table with no INTEGER PRIMARY KEY.
 /// Any unshadowed spelling names the same storage id. Include generated
 /// columns when checking which spellings the application has taken.
-fn unnamed_rowid(db: &Db, table: &str) -> Result<Option<&'static str>> {
-    let columns = db.query(
-        "SELECT name FROM main.pragma_table_xinfo(?1, 'main')
-          WHERE EXISTS (SELECT 1 FROM main.pragma_table_list(?1)
-                         WHERE schema = 'main' AND wr = 0)",
+fn unnamed_rowid(db: &Db, table: &str, columns: &[ColumnInfo]) -> Result<Option<&'static str>> {
+    let rows = db.query(
+        "SELECT 1 FROM main.pragma_table_list(?1) WHERE schema = 'main' AND wr = 0",
         &[Value::Text(table.into())],
     )?;
-    if columns.is_empty() {
+    if rows.is_empty() {
         return Ok(None);
     }
     let mut aliases = ["rowid", "oid", "_rowid_"].into_iter();
     Ok(aliases.find(|alias| {
         !columns
             .iter()
-            .any(|r| matches!(&r[0], Value::Text(name) if name.eq_ignore_ascii_case(alias)))
+            .any(|col| col.name.eq_ignore_ascii_case(alias))
     }))
 }
 
@@ -782,7 +780,7 @@ fn conflicts(
                 quote(name),
                 quote(coll)
             );
-            match info.iter().find(|col| col.name == name) {
+            match writable_column(info, name) {
                 Some(_) if !calls.is_empty() && rowid == Some(name) => needs_id = true,
                 Some(col) if col.required_default => {
                     let null = format!("NEW.{} IS NULL", quote(name));
@@ -790,8 +788,7 @@ fn conflicts(
                     missing.push(null);
                 }
                 Some(_) => possible.push(term.clone()),
-                // table_info omits generated columns. Even a non-NULL
-                // generated value can change after default substitution.
+                // Even a non-NULL generated value can change after default substitution.
                 None => generated.push(name),
             }
             terms.push(term);
@@ -822,7 +819,7 @@ fn conflicts(
                 .get_or_insert_with(|| column_dependencies(table_sql))
                 .as_ref()
                 .and_then(|columns| generated_inputs(columns, &generated));
-            for col in info {
+            for col in info.iter().filter(|col| !col.generated) {
                 if inputs
                     .as_ref()
                     .is_some_and(|names| !names.contains(&col.name.to_ascii_lowercase()))
@@ -893,7 +890,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
             ));
         }
         let info = table_info(db, table)?;
-        let declared = |column: &str| info.iter().find(|i| i.name == column);
+        let declared = |column: &str| writable_column(&info, column);
         let primary: Vec<&ColumnInfo> = info.iter().filter(|i| i.primary).collect();
         let indexed = db.query(
             r#"SELECT name, origin, partial FROM main.pragma_index_list(?1, 'main') WHERE "unique""#,
@@ -1012,7 +1009,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
                     c.name
                 ));
             }
-            if !table_info(db, dependent)?.iter().any(|i| &i.name == column) {
+            if writable_column(&table_info(db, dependent)?, column).is_none() {
                 return bad(format!("`{dependent}` has no column `{column}`"));
             }
         }
@@ -1036,7 +1033,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
         // An unnamed rowid can still displace a row during REPLACE.
         let storage_id = match rowid {
             Some(alias) => Some(alias),
-            None => unnamed_rowid(db, table)?,
+            None => unnamed_rowid(db, table, &info)?,
         };
         let probe = conflicts(db, c, &info, &indexed, storage_id, &table_sql)?;
         if !probe.is_empty() {
@@ -1081,9 +1078,7 @@ pub(crate) fn may_hold_real(db: &Db, c: &Collection) -> Result<bool> {
         )?
         .is_empty();
     Ok(fields.iter().any(|f| {
-        let kind = info
-            .iter()
-            .find(|i| i.name == *f)
+        let kind = writable_column(&info, f)
             .map(|i| i.declared.to_uppercase())
             .unwrap_or_default();
         if strict {
@@ -1099,6 +1094,13 @@ struct ColumnInfo {
     declared: String,
     primary: bool,
     required_default: bool,
+    generated: bool,
+}
+
+// Index expressions can read generated columns, but the registry must
+// still see only the ordinary columns returned by pragma_table_info.
+fn writable_column<'a>(info: &'a [ColumnInfo], name: &str) -> Option<&'a ColumnInfo> {
+    info.iter().find(|col| !col.generated && col.name == name)
 }
 
 fn table_definition(db: &Db, table: &str) -> Result<Option<String>> {
@@ -1123,7 +1125,8 @@ fn hidden(db: &Db, table: &str) -> Result<bool> {
 
 fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
     db.query(
-        r#"SELECT name, type, pk, "notnull" AND dflt_value IS NOT NULL FROM main.pragma_table_info(?1, 'main')"#,
+        r#"SELECT name, type, pk, "notnull" AND dflt_value IS NOT NULL, hidden
+           FROM main.pragma_table_xinfo(?1, 'main') WHERE hidden IN (0, 2, 3)"#,
         &[Value::Text(table.into())],
     )?
     .iter()
@@ -1133,6 +1136,7 @@ fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
             declared: as_text(&row[1])?.to_string(),
             primary: as_int(&row[2])? > 0,
             required_default: as_int(&row[3])? != 0,
+            generated: as_int(&row[4])? != 0,
         })
     })
     .collect()

@@ -4540,3 +4540,59 @@ async fn generated_keys_follow_defaults_through_quoted_columns() {
         assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["x new"]);
     }
 }
+
+/// The index folds a generated value again. Capture needs both the
+/// expression lookup and the fallback when a default changes its input.
+#[tokio::test]
+async fn unique_expressions_on_generated_columns_send_replacements() {
+    for mode in ["VIRTUAL", "STORED"] {
+        let table = format!(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'x', title TEXT,
+                [clean code] TEXT AS (trim(code)) {mode})"
+        );
+        let schema = &[
+            table.as_str(),
+            "CREATE UNIQUE INDEX codes ON items(title, lower([Clean Code])) WHERE title IS NOT NULL",
+        ];
+        for write in [
+            "INSERT OR REPLACE INTO items VALUES (2,'x','live')",
+            "UPDATE OR REPLACE items SET code=NULL WHERE id=2",
+        ] {
+            let world = World::new(25);
+            let mut peers = peers_in(&world, 2, schema, items).await;
+            let mut hub = Vec::new();
+            peers[0].run("PRAGMA recursive_triggers = OFF").await;
+            peers[0]
+                .run("INSERT INTO items VALUES (1,' X ','live'), (2,'y','live'), (3,'X','other')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            let removed = peers[0].gid("items", 1).await;
+            world.later(5);
+            let p = &mut peers[0];
+            p.run(write).await;
+            assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+            let sent = p.push_in_steps(&mut hub, 1).await;
+            assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, ITEM_ROWS).await,
+                ["X other", "x live"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn generated_columns_used_in_expressions_remain_unwritable_keys() {
+    let schema = &[
+        "CREATE TABLE tags(name TEXT, n TEXT GENERATED ALWAYS AS (trim(name)) UNIQUE)",
+        "CREATE UNIQUE INDEX folded ON tags(lower(n))",
+    ];
+    let registry = Registry::new(vec![
+        Collection::natural("tags", "tags", &["n"])
+            .field("n")
+            .field("name"),
+    ])
+    .unwrap();
+    refused(schema, registry).await;
+}
