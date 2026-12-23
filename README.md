@@ -1270,7 +1270,11 @@ exchange.
 `Library::open` checks whether sync is installed after the application
 checks for pending migrations. If another connection enabled sync during
 that check, open can install the current registry even when the schema
-is already up to date. If sync was removed before the opening step acquired
+is already up to date. Before installing or collecting on an ordinary
+synced open, it repeats `Migrations::pending` under SQLite’s write lock.
+A schema error here returns `OpenError::Migrations`. If a migration has
+become necessary, open returns `OpenError::Busy` so a retry can take the
+migration locks first. If sync was removed before the opening step acquired
 the write lock, `Opened::synced` is false.
 
 When a migration is pending, `Library::open` takes `sync.lock` and then

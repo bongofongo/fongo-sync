@@ -370,7 +370,8 @@ async fn a_completed_migration_can_reopen_during_sync_or_upload() {
         delayed.resume.notify_one();
         let reopened = opening.await.unwrap();
         assert!(reopened.synced && !reopened.migrated && reopened.problem.is_none());
-        assert_eq!(delayed.reads.load(Ordering::SeqCst), 2);
+        // Initial check, lock contention and ordinary opening transaction.
+        assert_eq!(delayed.reads.load(Ordering::SeqCst), 3);
         assert_eq!(a.count("PRAGMA user_version").await, 1);
         // A failed transfer-lock attempt must release the sync lock.
         if upload {

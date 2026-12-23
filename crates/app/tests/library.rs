@@ -891,7 +891,8 @@ async fn migrations_another_process_ran_while_this_one_waited_are_not_run_again(
         .unwrap();
     assert!(!opened.migrated);
     assert!(opened.problem.is_none(), "{:?}", opened.problem);
-    assert_eq!(migrations.asked.load(Ordering::Relaxed), 2);
+    // Initial check, migration transaction and ordinary opening transaction.
+    assert_eq!(migrations.asked.load(Ordering::Relaxed), 3);
     assert_eq!(migrations.ran.load(Ordering::Relaxed), 0);
     assert!(capture_installed(&mut conn).await);
 }
@@ -1204,6 +1205,70 @@ async fn sync_turned_on_or_left_while_the_open_looked() {
 }
 
 /// Another connection changes sync while the app checks for migrations.
+/// A concurrent upgrade or restore leaves the registry unchanged but
+/// invalidates the schema read that selected an ordinary open.
+#[tokio::test]
+async fn an_ordinary_open_rechecks_the_app_version_before_collecting() {
+    struct Changed {
+        path: PathBuf,
+        version: i64,
+    }
+
+    impl Migrations for Changed {
+        async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+            let found: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut *conn)
+                .await?;
+            assert_eq!(conn.is_in_transaction(), found != 1);
+            if found == 1 {
+                let mut other = options(&self.path).connect().await?;
+                exec(
+                    &mut other,
+                    &format!("PRAGMA user_version = {}", self.version),
+                )
+                .await;
+                exec(&mut other, "INSERT INTO books (title) VALUES ('Romola')").await;
+                other.close().await?;
+            }
+            if found > 1 {
+                return Err(fongo_sync_app::NewerSchema { found, known: 1 }.into());
+            }
+            Ok(found < 1)
+        }
+
+        async fn run(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+            panic!("the open must retry before preparing a migration");
+        }
+    }
+
+    for version in [2, 0] {
+        let (path, mut conn) = database("ordinary-version", Some(registry(vec![books()]))).await;
+        exec(&mut conn, "PRAGMA user_version = 1").await;
+        let change = Changed {
+            path: path.clone(),
+            version,
+        };
+        let result = open(&path, registry(vec![books()]), (), &change).await;
+        if version == 2 {
+            assert!(
+                matches!(&result, Err(OpenError::Migrations(e)) if e.is::<fongo_sync_app::NewerSchema>()),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(OpenError::Busy)), "{result:?}");
+        }
+        let replica = Replica::new(registry(vec![books()]));
+        assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+        assert!(sent(&mut conn, &replica, "books", "title").await.is_empty());
+        let opened = open(&path, registry(vec![books()]), (), &()).await.unwrap();
+        opened.library.settle().await.unwrap();
+        assert_eq!(
+            sent(&mut conn, &replica, "books", "title").await,
+            [text("Romola")]
+        );
+    }
+}
+
 /// Even when no migration is pending, open must install the new registry
 /// on a newly synced database and leave an uninstalled one alone.
 #[tokio::test]

@@ -152,7 +152,8 @@ impl Hooks for () {}
 /// `Send`. `()` has none.
 pub trait Migrations: Send + Sync {
     /// Whether a migration is waiting. Another opener may migrate meanwhile,
-    /// so open asks again inside the migration transaction. With a state
+    /// so open asks again inside the migration transaction or the ordinary
+    /// synced open's write transaction. With a state
     /// directory it also rechecks after attempting the locks, before
     /// collecting edits or reporting contention.
     fn pending(
@@ -298,8 +299,9 @@ fn busy(code: i32) -> bool {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OpenError {
-    /// A pending migration needs both the sync and transfer locks.
-    /// Retry the open when the conflicting operation finishes.
+    /// A pending migration could not take the sync and transfer locks,
+    /// or became necessary after an ordinary open began. Retry the open
+    /// when the conflicting operation finishes.
     #[error("another operation is using the library during a pending update")]
     Busy,
     /// The migration could not take the sync or transfer lock.
@@ -699,7 +701,7 @@ impl<H: Hooks> Library<H> {
             }
             self.migrate(conn, migrations, &mut opened).await?;
         } else if opened.synced {
-            self.open_step(conn, &mut opened).await;
+            self.open_step(conn, migrations, &mut opened).await?;
         }
         Ok(opened)
     }
@@ -777,7 +779,7 @@ impl<H: Hooks> Library<H> {
                 .map_err(OpenError::Database)?;
         }
         if !ran? && opened.synced {
-            self.open_step(conn, opened).await;
+            self.open_step(conn, migrations, opened).await?;
         }
         Ok(())
     }
@@ -896,14 +898,39 @@ impl<H: Hooks> Library<H> {
         note_local_files(tx, &files).await.map_err(Problem::Files)
     }
 
-    async fn open_step(&self, conn: &mut SqliteConnection, opened: &mut Opened<H>) {
-        match self.step(conn, Step::Open).await {
+    async fn open_step(
+        &self,
+        conn: &mut SqliteConnection,
+        migrations: &impl Migrations,
+        opened: &mut Opened<H>,
+    ) -> Result<(), OpenError> {
+        let mut tx = match conn.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => {
+                opened.problem = Some(Problem::of_sql(error));
+                return Ok(());
+            }
+        };
+        let hold = self.pacer.begin();
+        // Another build can migrate after an ordinary open's first read.
+        // Recheck before installing the registry or collecting any edits.
+        if migrations
+            .pending(&mut tx)
+            .await
+            .map_err(OpenError::Migrations)?
+        {
+            // Retry from the start to take the migration locks in order.
+            return Err(OpenError::Busy);
+        }
+        match self.step_in(tx, Step::Open).await {
             Ok(Some(collected)) => opened.more = collected.more,
             // Step::Open returns None only if sync was uninstalled
             // before we acquired the write lock.
             Ok(None) => opened.synced = false,
             Err(problem) => opened.problem = Some(problem),
         }
+        hold.end();
+        Ok(())
     }
 
     /// Wait outside the turn so a sync can run during the pacer's pause.
@@ -1116,11 +1143,24 @@ impl<H: Hooks> Library<H> {
         step: Step,
         scheduler: Option<&Scheduler>,
     ) -> Result<Option<Collected>, Problem> {
-        let mut tx = conn
+        let tx = conn
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(Problem::of_sql)?;
         let hold = self.pacer.begin();
+        let collected = self.step_in(tx, step).await?;
+        hold.end();
+        if let Some(collected) = &collected {
+            self.after_step(conn, step, collected, scheduler).await;
+        }
+        Ok(collected)
+    }
+
+    async fn step_in(
+        &self,
+        mut tx: Transaction<'_, Sqlite>,
+        step: Step,
+    ) -> Result<Option<Collected>, Problem> {
         let kernel = offline_state(&mut tx, &self.replica).await?;
         if (matches!(kernel, Kernel::Absent) && !matches!(step, Step::Install { .. }))
             || matches!((step, kernel), (Step::Collect, Kernel::Older))
@@ -1129,8 +1169,6 @@ impl<H: Hooks> Library<H> {
         }
         let collected = self.work(&mut tx, step, kernel).await?;
         tx.commit().await.map_err(Problem::of_sql)?;
-        hold.end();
-        self.after_step(conn, step, &collected, scheduler).await;
         Ok(Some(collected))
     }
 
