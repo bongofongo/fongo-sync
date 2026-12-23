@@ -954,6 +954,13 @@ app’s receipts and the sync cursor commit together and the local edit stays
 queued. After recovery each app must have one book with all three notes,
 one receipt per remote note and an empty outbox. Retrying must leave the server
 log unchanged. This runs in SQLite’s DELETE and WAL journal modes on one host.
+
+For attachment transfers over loopback HTTP, run
+`cargo test --locked -p fongo-sync-app --test purge two_apps_resume`.
+The test drops a reply after storing the first upload chunk and another when
+returning the second download chunk. Each app reopens its SQLite database
+with a new HTTP client and resumes immediately. The test checks the transferred
+byte counts and the final contents using in-memory file stores.
 Physical devices and a deployed server are separate tests.
 
 ```

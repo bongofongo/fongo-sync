@@ -182,6 +182,130 @@ async fn synced_cover(bytes: &[u8]) -> (TestServer, Shelf, Shelf, MemStore, File
     (server, a, b, source, file)
 }
 
+/// Use the app's HTTP transport for membership, sync and file transfers.
+/// The first full chunk reaches the server before the connection closes.
+/// Later the receiver loses the response carrying the last chunk.
+#[tokio::test]
+async fn two_apps_resume_both_directions_over_http_after_reopening() {
+    use fongo_sync_client::protocol::FILE_CHUNK_LEN;
+    use fongo_sync_client::{create_library, file_status, join_library};
+    use fongo_sync_http::{HttpTransport, Origin};
+
+    let server = TestServer::new();
+    server.offer_files(true);
+    server.set_time(Some(server.time()));
+    let clock = || server.time();
+    let listener = server.serve().unwrap();
+    let http = || HttpTransport::new(Origin::parse(&listener.url()).unwrap()).unwrap();
+    let a = shelf("http-source", create_library(&http(), clock).await.unwrap()).await;
+    let joined = join_library(&http(), &a.credentials.recovery_code(), clock)
+        .await
+        .unwrap();
+    let b = shelf("http-target", joined).await;
+    let library = b.credentials.library_id();
+    let source = MemStore::new();
+    let target = MemStore::new();
+    let mut bytes = vec![0x52; FILE_CHUNK_LEN];
+    bytes.extend_from_slice(b"final bytes");
+    let file = source.put(&bytes);
+    let last = file.layout().unwrap().stored_chunk_len(1).unwrap();
+    let mut conn = a.library.connect().await.unwrap();
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Romola', ?)")
+        .bind(file.encode())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    a.library
+        .sync(&http(), &a.credentials, clock, &mut ())
+        .await
+        .unwrap();
+
+    server.reset_after(Endpoint::ChunkUp, 1);
+    let lost = upload(
+        &mut conn,
+        a.library.replica(),
+        &http(),
+        &a.credentials,
+        &source,
+        clock,
+        1,
+    )
+    .await;
+    assert!(matches!(lost, Err(ClientError::Transport(_))), "{lost:?}");
+    assert_eq!(server.count(Endpoint::ChunkUp), 1);
+    assert_eq!(server.files(), 0);
+    conn.close().await.unwrap();
+    let (writer, credentials) = a.reopen().await;
+    let sent = upload(
+        &mut writer.connect().await.unwrap(),
+        writer.replica(),
+        &http(),
+        &credentials,
+        &source,
+        clock,
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!((sent.done, sent.waiting, sent.bytes), (1, 0, last));
+    assert_eq!(server.count(Endpoint::ChunkUp), 2);
+    assert_eq!(server.files(), 1);
+
+    b.library
+        .sync(&http(), &b.credentials, clock, &mut ())
+        .await
+        .unwrap();
+    let mut conn = b.library.connect().await.unwrap();
+    server.reset_after(Endpoint::ChunkDown, 2);
+    let lost = download(
+        &mut conn,
+        b.library.replica(),
+        &http(),
+        &b.credentials,
+        &target,
+        clock,
+        1,
+    )
+    .await;
+    assert!(matches!(lost, Err(ClientError::Transport(_))), "{lost:?}");
+    assert_eq!(server.count(Endpoint::ChunkDown), 2);
+    assert!(!target.holds(&file));
+    assert!(matches!(
+        file_status(&mut conn, library, &[file]).await.unwrap()[0],
+        FileStatus::ToDownload {
+            chunks_done: 1,
+            chunks: 2,
+            ..
+        }
+    ));
+    conn.close().await.unwrap();
+    target.crash(false);
+    let (reader, credentials) = b.reopen().await;
+    let mut conn = reader.connect().await.unwrap();
+    let received = download(
+        &mut conn,
+        reader.replica(),
+        &http(),
+        &credentials,
+        &target,
+        clock,
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (received.done, received.waiting, received.bytes),
+        (1, 0, last)
+    );
+    assert_eq!(server.count(Endpoint::ChunkDown), 3);
+    assert_eq!(target.get(&file).as_deref(), Some(bytes.as_slice()));
+    assert!(target.partials_of(&file).is_empty());
+    assert_eq!(
+        file_status(&mut conn, library, &[file]).await.unwrap(),
+        [FileStatus::Idle]
+    );
+}
+
 /// The receiving app can see the reference before the sender finishes.
 /// Exercise a cancelled request and lost acknowledgements after storage.
 #[tokio::test]
