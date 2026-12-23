@@ -353,10 +353,9 @@ pub struct Scheduler {
 }
 
 /// What [`Scheduler::begin_if_due`] found under the lock.
-enum Begun {
+enum NotStarted {
     /// The last sync's mark changed while SQLite was being read.
     Recheck,
-    Due(Run),
     NotDue(Next),
     Running,
     Off,
@@ -550,16 +549,16 @@ impl Scheduler {
                 .locked(move |s, lock| s.begin_if_due(lock, mark, found, observed_at))
                 .await
             {
-                Begun::Recheck => continue,
-                Begun::Due(run) => break run,
-                Begun::NotDue(next) => {
+                Err(NotStarted::Recheck) => continue,
+                Ok(run) => break run,
+                Err(NotStarted::NotDue(next)) => {
                     return Ok(IfDue::NotDue {
                         next_at: next.at,
                         why: next.why,
                     });
                 }
-                Begun::Running => return Ok(IfDue::Running),
-                Begun::Off => return Ok(IfDue::Off),
+                Err(NotStarted::Running) => return Ok(IfDue::Running),
+                Err(NotStarted::Off) => return Ok(IfDue::Off),
             }
         };
         let mut run = run.started(conn, replica).await;
@@ -1181,6 +1180,7 @@ impl Scheduler {
         self.publish(state);
         Run {
             scheduler: self.handle(),
+            library: state.library,
             started: None,
             on_drop: Some(Ended::NoAttempt),
             ended: false,
@@ -1218,19 +1218,19 @@ impl Scheduler {
         mark: Start,
         found: PendingWrites,
         observed_at: i64,
-    ) -> Begun {
+    ) -> Result<Run, NotStarted> {
         let mut state = self.state();
         if state.running {
-            return Begun::Running;
+            return Err(NotStarted::Running);
         }
         self.take_in(&mut state, lock);
         if !automatic(&state) {
             self.publish(&state);
-            return Begun::Off;
+            return Err(NotStarted::Off);
         }
         if since(&state.kept) != mark {
             self.publish(&state);
-            return Begun::Recheck;
+            return Err(NotStarted::Recheck);
         }
         // Waiting for the lock counts toward settling. Compare saved times
         // with the clock now, since another writer can finish during the wait.
@@ -1246,10 +1246,10 @@ impl Scheduler {
         }
         let next = self.decide(&state.kept, &state.seen, now);
         match next.at {
-            Some(at) if at <= now => Begun::Due(self.start(&mut state, now)),
+            Some(at) if at <= now => Ok(self.start(&mut state, now)),
             _ => {
                 self.publish(&state);
-                Begun::NotDue(next)
+                Err(NotStarted::NotDue(next))
             }
         }
     }
@@ -1593,6 +1593,9 @@ enum RenewalCheck {
 #[must_use = "a run dropped without its end counts as failed"]
 pub struct Run {
     scheduler: Scheduler,
+    /// The library whose schedule admitted this run, even if a later
+    /// call to `anew` changes the shared scheduler before sync starts.
+    pub(crate) library: LibraryId,
     /// The mark of the local writes as the sync began.
     started: Option<Start>,
     /// What to record on cancellation. As in record(), None means success.
@@ -1854,6 +1857,7 @@ impl Drop for Run {
             Ok(runtime) => {
                 let run = Run {
                     scheduler: self.scheduler.handle(),
+                    library: self.library,
                     started: self.started,
                     on_drop: ended,
                     ended: true,

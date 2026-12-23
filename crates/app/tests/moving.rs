@@ -2089,3 +2089,69 @@ async fn a_default_switch_that_stops_part_way_is_finished() {
         a.sync(&server).await.unwrap();
     }
 }
+
+/// The scheduler decides to run while a move holds the library turn.
+/// Once admitted, the old job must not sync the destination on the
+/// source's schedule, even if the new identity is already usable.
+#[tokio::test]
+async fn a_scheduled_sync_queued_behind_a_move_leaves_the_destination_alone() {
+    use fongo_sync_app::{Due, Ended, IfDue, Scheduler, Status, SyncFailure};
+
+    let server = Server::default();
+    let a = shelf("queued-behind-move", &["Middlemarch"]).await;
+    let from = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, from, "1");
+    let mut health = scheduler.health();
+    let reads = server.count(Endpoint::Read);
+    let appends = server.count(Endpoint::Append);
+    server.hold_on(Endpoint::Create);
+    let moving = a.remake_as(
+        &server,
+        Remake {
+            force: true,
+            ..asked(from)
+        },
+    );
+    let queued = async {
+        server.held().await;
+        let mut apply = ();
+        let sync = a.library.sync_stored_if_due(
+            &scheduler,
+            &server,
+            &a.store,
+            || server.time(),
+            &mut apply,
+        );
+        tokio::pin!(sync);
+        tokio::select! {
+            result = &mut sync => panic!("sync did not wait for the move: {result:?}"),
+            result = health.wait_for(|h| h.status == Status::Syncing) => { drop(result.unwrap()); }
+        }
+        server.release();
+        sync.await
+    };
+    let (moved, result) = tokio::join!(moving, queued);
+    let to = moved.unwrap().credentials.library_id();
+    assert_ne!(from, to);
+    assert_eq!(server.count(Endpoint::Read), reads);
+    assert_eq!(server.count(Endpoint::Append), appends);
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::Identity(e) if matches!(**e, MembershipError::LibraryChanged))
+    );
+    assert_eq!(error.ended(), Ended::NoAttempt);
+    let next = scheduler
+        .schedule(&mut a.conn().await, a.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Open));
+    assert!(next.backoff.is_none());
+    scheduler.anew(to).await;
+    let retry = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(matches!(retry, IfDue::Ran(synced) if synced.sent() > 0));
+}

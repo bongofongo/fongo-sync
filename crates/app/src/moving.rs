@@ -234,7 +234,11 @@ impl<H: Hooks> Library<H> {
     /// Runs [`Self::sync_stored`] when the scheduler for this library says
     /// it is due. Pass the scheduler for the active identity and its server.
     /// An interrupted move updates the scheduler as soon as the identity
-    /// switches, even if syncing the destination then fails.
+    /// switches, even if syncing the destination then fails. If the stored
+    /// library already differs when the run acquires the sync lock, it
+    /// returns [`SyncError::Identity`] with [`MembershipError::LibraryChanged`]
+    /// without contacting the server or counting an attempt. Reload the
+    /// active identity and use its scheduler and transport before retrying.
     ///
     /// When [`Synced::needs_another_round`] is true, the next automatic
     /// check is due without waiting for the idle interval. This lets a
@@ -256,7 +260,9 @@ impl<H: Hooks> Library<H> {
         let result = scheduler
             .sync_if_due_with_run(&mut conn, self.replica(), async |_, run| {
                 let synced = self
-                    .sync_stored_with_switch(transport, store, now, apply, |id| run.switched_to(id))
+                    .sync_stored_checked(transport, store, now, apply, Some(run.library), |id| {
+                        run.switched_to(id)
+                    })
                     .await?;
                 run.follow_up = synced.needs_another_round();
                 Ok(synced)
@@ -284,6 +290,19 @@ impl<H: Hooks> Library<H> {
         apply: &mut A,
         switched: impl FnOnce(LibraryId),
     ) -> Result<Synced, SyncError> {
+        self.sync_stored_checked(transport, store, now, apply, None, switched)
+            .await
+    }
+
+    async fn sync_stored_checked<T: Transport, S: CredentialStore, A: Apply>(
+        &self,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        apply: &mut A,
+        expected: Option<LibraryId>,
+        switched: impl FnOnce(LibraryId),
+    ) -> Result<Synced, SyncError> {
         let _turn = self.turn.lock().await;
         let _lock = self.sync_lock()?;
         let identity = |e| SyncError::Identity(Box::new(e));
@@ -292,6 +311,10 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(|e| identity(MembershipError::Store(e)))?
             .ok_or(identity(MembershipError::NoIdentity))?;
+        let from = current.credentials.library_id();
+        if expected.is_some_and(|library| library != from) {
+            return Err(identity(MembershipError::LibraryChanged));
+        }
         let refused = match self
             .rounds_held(transport, &current.credentials, &now, apply)
             .await
@@ -299,7 +322,6 @@ impl<H: Hooks> Library<H> {
             Err(SyncError::Client(refused)) => refused,
             synced => return synced,
         };
-        let from = current.credentials.library_id();
         let moved_to = match &refused {
             ClientError::MovedAway { to } => Some(*to),
             refused

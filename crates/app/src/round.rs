@@ -148,6 +148,7 @@ impl SyncFailure for SyncError {
             }
             SyncError::Kernel(e) => Stop::of_kernel(e),
             SyncError::Identity(e) => match e.as_ref() {
+                MembershipError::LibraryChanged => return Ended::NoAttempt,
                 MembershipError::NewerKernel { .. } => Some(Stop::NeedsUpdate),
                 MembershipError::Kernel(e) => Stop::of_kernel(e),
                 MembershipError::Move(e) => Stop::of(e),
