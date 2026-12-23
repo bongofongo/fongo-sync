@@ -826,7 +826,8 @@ pub async fn fetch<T: Transport, S: FileStore>(
 /// [`FileStatus::Downloading`]. After expiry, a marked file is rechecked
 /// directly. An unmarked file may still have a writer, so this operation
 /// copies it into a new partial file and verifies the copy before taking
-/// over. This may require temporary space for one additional copy. When only
+/// over. It copies at most the referenced length, ignoring any stale tail
+/// on the source. This may require temporary space for one additional copy. When only
 /// part survives, complete recorded chunks are copied for a later online
 /// transfer. A missing source or one with no complete recorded chunk
 /// resets progress to zero. A failed copy leaves the expired writer's row intact. Store errors
@@ -1263,7 +1264,9 @@ async fn copy_verified<S: FileStore>(
     else {
         return Ok(Copied::Missing);
     };
-    let mut len = src.length().await.map_err(store_error)?;
+    // A restore can leave a stale tail. Bound the independent copy and
+    // verify it against the full reference without trimming a live writer.
+    let mut len = src.length().await.map_err(store_error)?.min(file.size);
     let mut prefix = None;
     if len < file.size {
         // Copy only whole chunks known to have been synced before the crash.
@@ -1273,8 +1276,6 @@ async fn copy_verified<S: FileStore>(
         }
         len = chunks * FILE_CHUNK_LEN as u64;
         prefix = Some((chunks, FileHasher::new()));
-    } else if len > file.size {
-        return Ok(Copied::Unusable);
     }
     let mut dst = store.partial(file, target).await.map_err(store_error)?;
     let mut buf = vec![0; READ_LEN];

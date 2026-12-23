@@ -873,6 +873,60 @@ async fn offline_recovery_preserves_the_source_when_the_copy_fails_verification(
     b.holds_only_verified(&file, &data);
 }
 
+/// A backup left a stale tail on an expired writer's file. Never trim
+/// the original in place, even if the independent copy fails verification.
+#[tokio::test]
+async fn offline_recovery_checks_only_the_expected_bytes_of_an_oversized_source() {
+    for len in [ONE_CHUNK, TWO_CHUNKS] {
+        let (server, mut b, file, data) = scene("offline-tail", len).await;
+        let gate = b.store.gate(Step::ReadToEnd);
+        tokio::select! {
+            _ = run_download(&mut b, &server) => panic!("download did not stop"),
+            () = gate.reached() => {}
+        }
+        let original = b.token(&file).await.unwrap();
+        let key = (file, b.store.partials_of(&file)[0].0);
+        let before = server.with(|s| s.requests.len());
+        server.advance(STALL);
+        let finish = async |b: &mut Dev| {
+            fongo_sync_client::finish_download(
+                &mut b.other,
+                &b.replica,
+                b.credentials.library_id(),
+                &b.store,
+                || server.time(),
+                file,
+            )
+            .await
+            .unwrap()
+        };
+        let mut restored = data.clone();
+        restored.extend_from_slice(b"unrelated bytes");
+        restored[len - 1] ^= 1;
+        b.store
+            .with(|s| s.partials.get_mut(&key).unwrap().0 = restored.clone());
+        b.store.crash(false);
+        assert!(matches!(
+            finish(&mut b).await,
+            FileStatus::ToDownload { .. }
+        ));
+        assert_eq!(b.token(&file).await, Some(original));
+        assert!(b.accept_calls(&file).is_empty());
+        b.store.with(|s| {
+            assert_eq!(s.partials.len(), 1);
+            let (durable, live) = s.partials.get_mut(&key).unwrap();
+            assert_eq!(*live, restored);
+            assert_eq!(*durable, restored);
+            durable[len - 1] ^= 1;
+        });
+        b.store.crash(false);
+        assert_eq!(finish(&mut b).await, FileStatus::Idle);
+        assert_ne!(b.accept_calls(&file)[0], key.1);
+        b.holds_only_verified(&file, &data);
+        assert_eq!(server.with(|s| s.requests.len()), before);
+    }
+}
+
 /// The expired lease still records a durable chunk, but a restore lost it.
 /// A temporarily unavailable store must not be confused with that loss.
 #[tokio::test]

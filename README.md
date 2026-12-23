@@ -1910,8 +1910,11 @@ the attachment because `FileStatus::Idle` can also mean nothing is queued.
 A live lease returns `FileStatus::Downloading`. After a crash, offline recovery
 rechecks a marked file once the lease expires. For an unmarked file, the old
 writer could still resume. Recovery copies the bytes to a separate partial
-file, which can require temporary space for one extra copy. When only part of
-the file survives, it copies complete chunks up to the recorded progress and
+file, which can require temporary space for one extra copy. If a restore
+left trailing bytes on the unmarked file, recovery copies only the expected
+length and verifies the copy against the attachment reference. It never
+truncates the old writer’s file. When only part of the file survives,
+it copies complete chunks up to the recorded progress and
 checks the copy against those bytes. The next online transfer downloads the
 rest and verifies the entire file before acceptance. Call `finish_download`
 before reconnecting to retain these chunks. Starting an online transfer
