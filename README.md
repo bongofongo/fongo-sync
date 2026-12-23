@@ -834,11 +834,19 @@ data. A later apply retries the write and updates the reason, even with no new c
 A row can also wait without a known reason, for example when another row it needs
 has yet to arrive.
 
-Use `RAISE(ABORT, ...)` when an application trigger should refuse a row and
-let sync retry it. `RAISE(ROLLBACK, ...)` or a constraint with `ON CONFLICT
-ROLLBACK` can end the entire transaction, including any work the caller did
-before invoking the replica. In that case the replica stops and returns the
-SQLite error. Discard the interrupted transaction and retry from its start.
+To refuse a row and let sync retry it, use `RAISE(ABORT, ...)` in a `BEFORE`
+trigger before making any writes. A trigger that calls `RAISE(FAIL, ...)` can
+leave part of the failed statement in the database. If SQLite counts changes
+during a failed write, the replica rolls back its operation and returns the
+SQLite error. This includes changes made by the trigger itself, even when
+SQLite may already have undone them. A foreign-key violation always undoes
+the statement, so that row can wait for a later apply. The caller can retry
+a failed operation after correcting the trigger.
+
+`RAISE(ROLLBACK, ...)` or a constraint with `ON CONFLICT ROLLBACK` can end
+the entire transaction, including any work the caller did before invoking
+the replica. In that case the replica stops and returns the SQLite error.
+Discard the interrupted transaction and retry from its start.
 
 What a trigger writes to a synced table as part of the application's write is captured and
 sent with that write, once. What it writes while the kernel applies a change or removes a

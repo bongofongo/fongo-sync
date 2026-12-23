@@ -3650,29 +3650,31 @@ async fn a_trigger_rollback_while_repointing_stops_the_merge() {
         .await;
     peer.run("INSERT INTO pins VALUES (2)").await;
     peer.push(&mut Vec::new()).await;
-    peer.run(
-        "CREATE TRIGGER stop_move BEFORE UPDATE ON pins
-              BEGIN SELECT RAISE(ROLLBACK, 'cancel move'); END",
-    )
-    .await;
-    let before = dump(&mut peer.conn).await;
-    let error = peer
-        .replica
-        .declare_same(&mut peer.conn, "items", "[1]", "[2]")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            Error::Sqlite {
-                code: ffi::SQLITE_CONSTRAINT_TRIGGER,
-                ..
-            }
-        ),
-        "{error:?}"
-    );
-    assert_eq!(dump(&mut peer.conn).await, before);
-    peer.run("DROP TRIGGER stop_move").await;
+    for (when, action) in [("BEFORE", "ROLLBACK"), ("AFTER", "FAIL")] {
+        peer.run(&format!(
+            "CREATE TRIGGER stop_move {when} UPDATE ON pins
+             BEGIN SELECT RAISE({action}, 'cancel move'); END"
+        ))
+        .await;
+        let before = dump(&mut peer.conn).await;
+        let error = peer
+            .replica
+            .declare_same(&mut peer.conn, "items", "[1]", "[2]")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Sqlite {
+                    code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(dump(&mut peer.conn).await, before);
+        peer.run("DROP TRIGGER stop_move").await;
+    }
     let merged = peer
         .replica
         .declare_same(&mut peer.conn, "items", "[1]", "[2]")
@@ -3720,4 +3722,104 @@ async fn a_unique_constraint_rollback_ends_the_callers_transaction() {
     receiver.run("COMMIT").await;
     assert!(applied.held.is_empty());
     assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a theirs"]);
+}
+
+/// FAIL keeps writes that SQLite made before the trigger raised the error.
+/// Those writes must never commit without the matching image and mapping.
+#[tokio::test]
+async fn an_after_trigger_failure_cannot_commit_a_partial_apply() {
+    for (operation, sql, expected) in [
+        (
+            "INSERT",
+            "INSERT INTO items VALUES (2, 'b', 'new')",
+            vec!["a old", "b new"],
+        ),
+        ("UPDATE", "UPDATE items SET title = 'new'", vec!["a new"]),
+        ("DELETE", "DELETE FROM items", vec![]),
+    ] {
+        let world = World::new(5);
+        let mut peers = peers_in(&world, 2, ITEMS, items).await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1, 'a', 'old')")
+            .await;
+        let mut hub = Vec::new();
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[0].run(sql).await;
+        let changes = peers[0].push(&mut hub).await;
+        let receiver = &mut peers[1];
+        receiver
+            .run(&format!(
+                "CREATE TRIGGER stop_write AFTER {operation} ON items
+            BEGIN SELECT RAISE(FAIL, 'partial write'); END"
+            ))
+            .await;
+        let before = dump(&mut receiver.conn).await;
+        let result = receiver.replica.apply(&mut receiver.conn, &changes).await;
+        assert_eq!(
+            receiver.lines(ITEM_ROWS).await,
+            ["a old"],
+            "{operation}: {result:?}"
+        );
+        assert!(
+            matches!(
+                result,
+                Err(Error::Sqlite {
+                    code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(dump(&mut receiver.conn).await, before);
+        receiver.run("DROP TRIGGER stop_write").await;
+        assert!(receiver.apply(&changes).await.held.is_empty());
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, expected);
+    }
+}
+
+/// A BEFORE trigger can change another table without changing the target.
+/// The caller's earlier work must survive the rollback to the replica's savepoint.
+#[tokio::test]
+async fn a_failing_trigger_cannot_leak_side_effects_into_the_callers_transaction() {
+    let world = World::new(5);
+    let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'one')")
+        .await;
+    let changes = peers[0].push(&mut Vec::new()).await;
+    let receiver = &mut peers[1];
+    receiver.run("CREATE TABLE audit (entry TEXT)").await;
+    receiver
+        .run(
+            "CREATE TRIGGER check_write BEFORE INSERT ON items BEGIN
+                      INSERT INTO audit VALUES ('attempt');
+                      SELECT RAISE(FAIL, 'stop');
+                  END",
+        )
+        .await;
+    receiver.run("BEGIN IMMEDIATE").await;
+    receiver.run("INSERT INTO audit VALUES ('caller')").await;
+    let before = dump(&mut receiver.conn).await;
+    let error = receiver
+        .replica
+        .apply(&mut receiver.conn, &changes)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Sqlite {
+                code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(dump(&mut receiver.conn).await, before);
+    receiver.run("COMMIT").await;
+    assert_eq!(receiver.lines("SELECT entry FROM audit").await, ["caller"]);
+    receiver.run("DROP TRIGGER check_write").await;
+    assert!(receiver.apply(&changes).await.held.is_empty());
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a one"]);
 }

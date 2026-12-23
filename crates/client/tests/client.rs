@@ -1957,6 +1957,43 @@ async fn a_row_this_database_refuses_is_reported_held_until_a_sync_can_write_it(
 }
 
 #[tokio::test]
+async fn a_trigger_failure_after_inserting_keeps_the_cursor_and_retries_once() {
+    for action in ["FAIL", "ROLLBACK"] {
+        let server = Server::new();
+        let [mut a, mut b] = pair(&server).await;
+        a.run("INSERT INTO books (title) VALUES ('draft')").await;
+        a.sync(&server).await.unwrap();
+        b.run(&format!(
+            "CREATE TRIGGER refuse_draft AFTER INSERT ON books
+             BEGIN SELECT RAISE({action}, 'no drafts'); END"
+        ))
+        .await;
+
+        let result = b.sync(&server).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Database(fongo_sync_client::sqlite::Error::Sqlite {
+                    code: libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER,
+                    ..
+                }))
+            ),
+            "{action}: {result:?}"
+        );
+        assert_eq!(b.cursor().await, 0);
+        assert!(b.dump().await.is_empty());
+        b.run("DROP TRIGGER refuse_draft").await;
+        let retry = b.sync(&server).await.unwrap();
+        assert_eq!((retry.received, retry.sent), (2, 0));
+        assert_eq!(b.cursor().await, 1);
+        assert_eq!(b.lines("SELECT title FROM books").await, ["draft"]);
+        let next = b.sync(&server).await.unwrap();
+        assert_eq!((next.received, next.sent), (0, 0));
+        assert_converged(&mut [a, b]).await;
+    }
+}
+
+#[tokio::test]
 async fn a_notification_is_worth_a_sync_only_when_it_is_past_the_cursor() {
     let server = Server::new();
     let [mut a, mut b] = pair(&server).await;

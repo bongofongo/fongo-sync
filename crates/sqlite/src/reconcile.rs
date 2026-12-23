@@ -10,7 +10,7 @@ use fongo_sync_core::plan::{self, Planned, RowAction};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
 use crate::collect::marked_at;
-use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted};
+use crate::db::{ApplicationWrite, Db, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::image;
 use crate::registry::{Key, LocalDefault};
@@ -39,17 +39,14 @@ impl Slot {
         }
     }
 
-    /// Only application row writes can leave the row waiting. Errors writing
-    /// mappings, images and other kernel state still fail the transaction.
-    fn written(&self, cx: &mut Ctx, result: Result<u64>) -> Result<bool> {
+    fn written(&self, cx: &mut Ctx, result: ApplicationWrite) -> bool {
         let reason = match result {
-            Ok(0) => HeldReason::NoRowsChanged,
-            Ok(_) => return Ok(true),
-            Err(e @ Error::Sqlite { code, .. }) if cx.db.refused(&e) => HeldReason::Sqlite { code },
-            Err(e) => return Err(e),
+            ApplicationWrite::Changed(0) => HeldReason::NoRowsChanged,
+            ApplicationWrite::Changed(_) => return true,
+            ApplicationWrite::Refused(code) => HeldReason::Sqlite { code },
         };
         self.note_hold(cx, reason);
-        Ok(false)
+        false
     }
 }
 
@@ -743,7 +740,7 @@ impl Replica {
                 marks.join(", ")
             )
         };
-        if !rows.slots[i].written(cx, db.exec(&sql, &params))? {
+        if !rows.slots[i].written(cx, db.write_application(&sql, &params)?) {
             return Ok(false);
         }
         let report = rows.slots[i].report;
@@ -854,7 +851,7 @@ impl Replica {
             sets.join(", "),
             where_key(c)
         );
-        if !sets.is_empty() && !rows.slots[i].written(cx, db.exec(&sql, &params))? {
+        if !sets.is_empty() && !rows.slots[i].written(cx, db.write_application(&sql, &params)?) {
             return Ok(false);
         }
         let (now, image) = self.stored_row(db, idx, now, image, &values)?;
@@ -940,11 +937,12 @@ impl Replica {
         );
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
-            let result = db.exec(&sql, &tables::key_params(db, c, &key)?);
+            let result = db.write_application(&sql, &tables::key_params(db, c, &key)?)?;
             // A trigger can skip the delete. Release the mapping if the row
             // was already gone, for example through a cascade.
-            let gone = matches!(result, Ok(0)) && tables::read_row(db, c, &key)?.is_none();
-            if !gone && !rows.slots[i].written(cx, result)? {
+            let gone = matches!(result, ApplicationWrite::Changed(0))
+                && tables::read_row(db, c, &key)?.is_none();
+            if !gone && !rows.slots[i].written(cx, result) {
                 return Ok(false);
             }
         }
@@ -975,7 +973,7 @@ impl Replica {
     fn repoint(&self, db: &Db, idx: usize, gone: i64, kept: i64) -> Result<()> {
         for (referrer, field) in self.referring(idx) {
             let c = self.collection(referrer);
-            db.exec(
+            db.write_application(
                 &format!(
                     "UPDATE OR IGNORE {table} SET {col} = ?1 WHERE {col} = ?2 AND NOT EXISTS (
                         SELECT 1 FROM main.fongo_ids WHERE collection = ?3 AND key = {key})",
@@ -988,19 +986,17 @@ impl Replica {
                     Value::Int(gone),
                     Value::Text(c.name.clone()),
                 ],
-            )
-            .or_else(|e| if db.refused(&e) { Ok(0) } else { Err(e) })?;
+            )?;
         }
         for (table, column) in &self.collection(idx).local_dependents {
-            db.exec(
+            db.write_application(
                 &format!(
                     "UPDATE OR IGNORE {} SET {col} = ?1 WHERE {col} = ?2",
                     main_table(table),
                     col = quoted(column)
                 ),
                 &[Value::Int(kept), Value::Int(gone)],
-            )
-            .or_else(|e| if db.refused(&e) { Ok(0) } else { Err(e) })?;
+            )?;
         }
         Ok(())
     }
