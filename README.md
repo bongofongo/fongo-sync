@@ -1531,8 +1531,10 @@ claim, and the server answers that it holds the file complete. If another connec
 commits between the local checks and the final database version check, `may_drop`
 returns false for every file in that call. Ask again to check the new state.
 Repeated hashes are checked once and get the same answer at each position in the input.
-A local file that nothing refers
-to and that was never uploaded is therefore not droppable. "Complete" is the server's word: a
+The local upload queue is checked in batches of up to 128 distinct hashes in one
+transaction. An upload of any size for that content in the current library blocks
+deletion. The server queries run after the transaction ends.
+A local file that nothing refers to and that was never uploaded is therefore not droppable. "Complete" is the server's word: a
 member of the library holding its key could complete a blob under a reference with other
 content, and a device that let go of its copy then cannot get the file back (it shows as
 damaged), a limit of this version of the protocol.

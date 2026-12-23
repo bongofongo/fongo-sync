@@ -1286,6 +1286,38 @@ async fn verified<P: PartialFile>(partial: &mut P, file: &FileRef) -> Result<boo
     Ok(hasher.verify(file).is_ok())
 }
 
+/// One indexed upload lookup per hash, with one trip to SQLite per page.
+/// Bind a single buffer of fixed-width hashes to stay within SQLite's
+/// variable limit. The queue key starts with (library, hash), so any
+/// queued size excludes that content.
+async fn unqueued(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    hashes: &[ContentHash],
+) -> Result<Vec<ContentHash>, Error> {
+    let mut candidates = Vec::with_capacity(hashes.len());
+    for page in hashes.chunks(128) {
+        let packed: Vec<u8> = page.iter().flat_map(|hash| hash.0).collect();
+        let positions: Vec<i64> = sqlx::query_scalar(
+            "WITH RECURSIVE positions(i) AS (
+                VALUES(0) UNION ALL SELECT i + 1 FROM positions WHERE i + 1 < ?1
+             )
+             SELECT i FROM positions WHERE NOT EXISTS (
+                SELECT 1 FROM main.fongo_client_uploads
+                 WHERE library = ?2 AND hash = substr(?3, 1 + i * ?4, ?4)
+             ) ORDER BY i",
+        )
+        .bind(page.len() as i64)
+        .bind(&library.0[..])
+        .bind(packed)
+        .bind(page[0].0.len() as i64)
+        .fetch_all(&mut *conn)
+        .await?;
+        candidates.extend(positions.into_iter().map(|i| page[i as usize]));
+    }
+    Ok(candidates)
+}
+
 /// For each of `hashes`, whether the application may delete its local copy of that content now.
 /// Repeated hashes are checked once and answered in every input position. If another
 /// connection commits between the local checks and the final database version check,
@@ -1334,7 +1366,7 @@ pub async fn may_drop<T: Transport>(
     // Preserve first occurrence order for requests without doing duplicate
     // queue and reference lookups under the write lock.
     let mut seen = HashSet::new();
-    let distinct: Vec<_> = hashes.iter().copied().filter(|h| seen.insert(*h)).collect();
+    let mut distinct: Vec<_> = hashes.iter().copied().filter(|h| seen.insert(*h)).collect();
     drop(seen);
     let snapshot = write(conn, async |tx: &mut SqliteConnection| {
         state::ensure(tx, library).await?;
@@ -1351,22 +1383,8 @@ pub async fn may_drop<T: Transport>(
             return Ok(None);
         }
         let shown: HashSet<_> = settling.claim.iter().map(|f| f.hash).collect();
-        let mut candidates = Vec::new();
-        for hash in distinct {
-            if shown.contains(&hash) {
-                continue;
-            }
-            let queued: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM main.fongo_client_uploads WHERE library = ? AND hash = ? LIMIT 1",
-            )
-            .bind(&library.0[..])
-            .bind(&hash.0[..])
-            .fetch_optional(&mut *tx)
-            .await?;
-            if queued.is_none() {
-                candidates.push(hash);
-            }
-        }
+        distinct.retain(|hash| !shown.contains(hash));
+        let candidates = unqueued(tx, library, &distinct).await?;
         if candidates.is_empty() {
             return Ok(None);
         }

@@ -3401,6 +3401,52 @@ async fn may_drop_only_accepts_completion_for_the_current_query() {
     assert_eq!(queries(&server) - before, 2);
 }
 
+/// An upload of any size for the same content blocks eviction. Keep the
+/// queue check scoped to this library, including across batch boundaries.
+#[tokio::test]
+async fn may_drop_excludes_queued_files_across_local_batches() {
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    let other = fongo_sync_client::protocol::LibraryId([9; 16]);
+    let mut files: Vec<_> = (0..1025u32)
+        .map(|n| FileRef::of(&n.to_be_bytes()))
+        .collect();
+    let mut expected = vec![true; files.len()];
+    for file in &files {
+        server.complete_directly(library, id_of(&a, file));
+    }
+    for i in [0, 127, 128, 255, 256, 511, 512, 1023, 1024] {
+        let owner = if i == 256 { other } else { library };
+        for size in [1, 2] {
+            sqlx::query(
+                "INSERT INTO fongo_client_uploads (library, hash, size, queued_at)
+                         VALUES (?, ?, ?, 0)",
+            )
+            .bind(&owner.0[..])
+            .bind(&files[i].hash.0[..])
+            .bind(size)
+            .execute(&mut a.conn)
+            .await
+            .unwrap();
+        }
+        expected[i] = owner != library;
+    }
+    files.extend_from_within(126..130);
+    expected.extend_from_within(126..130);
+    let before = queries(&server);
+    let start = std::time::Instant::now();
+    assert_eq!(a.may_drop(&server, &files).await, expected);
+    eprintln!(
+        "Local checks and server queries for 1025 distinct files took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(queries(&server) - before, 2);
+    let queued = [files[0], files[127], files[128]];
+    assert_eq!(a.may_drop(&server, &queued).await, [false; 3]);
+    assert_eq!(queries(&server) - before, 2);
+}
+
 #[tokio::test]
 async fn may_drop_batches_large_queries_and_preserves_input_order() {
     let (server, [mut a, _]) = blob_server().await;
