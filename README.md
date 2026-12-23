@@ -2016,8 +2016,11 @@ checks recovery after the partial file disappears. This covers
 process termination with a test store. Test your own store on the target filesystem too.
 
 For a filesystem store, implement `FileStore::reopen_partial` by opening the existing
-file read-only without creating it. Return `Ok(None)` if it disappeared. Recovery
-can race with another run renaming the file into place. The default calls `partial`
+file read-only without creating it. Return `Ok(None)` if it disappeared or was
+never created. A failed request for blob metadata can leave a token with zero
+recorded chunks. Recovery and online retries use `reopen_partial` to check
+that token without creating an empty file. Recovery can also race with another
+run renaming the file into place. The default calls `partial`
 for compatibility, so stores using it must ensure a repeated `accept` cannot replace
 a published file with an empty partial recreated under the same token.
 

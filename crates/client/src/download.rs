@@ -1191,6 +1191,21 @@ async fn prepare<S: FileStore>(
     // Reconcile recorded progress before a missing blob or failed request
     // can leave the queue reporting bytes the store no longer has.
     let local = if claim.resuming && chunks > 0 {
+        if done == 0 {
+            // A failed metadata request leaves a token without a file.
+            // Probe without creating it. Only a full copy needs a writable
+            // handle for truncation or sync before the server responds.
+            let Some(mut probe) = store
+                .reopen_partial(&file, token)
+                .await
+                .map_err(store_error)?
+            else {
+                return Ok(Prepared::Continue(None, 0));
+            };
+            if probe.length().await.map_err(store_error)? < file.size {
+                return Ok(Prepared::Continue(None, 0));
+            }
+        }
         let (mut partial, mut len) = open_partial(store, &file, token).await?;
         if len < (done * chunk_len).min(file.size) {
             done = len / chunk_len;

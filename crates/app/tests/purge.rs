@@ -3406,6 +3406,51 @@ mod directory_store {
     }
 
     #[tokio::test]
+    async fn recovery_does_not_create_a_partial_when_the_blob_is_missing() {
+        let (server, _a, b, _source, file) = synced_cover(b"not uploaded yet").await;
+        b.sync(&server).await.unwrap();
+        let clock = || server.time();
+        let dir = tempfile::tempdir().unwrap();
+        let target = DirectoryStore::new(dir.path()).await.unwrap();
+        let no_parts = || {
+            assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_none_or(|ext| ext != "part")
+            }));
+        };
+        for _ in 0..2 {
+            let report = download(
+                &mut b.conn().await,
+                b.library.replica(),
+                &server,
+                &b.credentials,
+                &target,
+                clock,
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!((report.done, report.parked), (0, 1));
+            no_parts();
+            let requests = server.requests();
+            let page = b
+                .library
+                .recover_downloads(b.credentials.library_id(), &target, clock, None, 1)
+                .await
+                .unwrap();
+            assert!(
+                matches!(page.as_slice(), [(found, FileStatus::ToDownload { chunks_done: 0, .. })] if *found == file)
+            );
+            assert_eq!(server.requests(), requests);
+            no_parts();
+            server.advance(86_400);
+        }
+    }
+
+    #[tokio::test]
     async fn reopen_a_partial_on_disk_and_resume_only_the_missing_chunk() {
         let bytes = vec![27; fongo_sync_client::protocol::FILE_CHUNK_LEN + 17];
         let (server, a, b, source, file) = synced_cover(&bytes).await;
