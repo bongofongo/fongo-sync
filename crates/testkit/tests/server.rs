@@ -291,6 +291,36 @@ async fn a_held_request_waits_for_release() {
 }
 
 #[tokio::test]
+async fn holding_an_endpoint_counts_only_future_matching_arrivals() {
+    let server = TestServer::new();
+    let mut devices = devices(&server, 1).await;
+    let device = &mut devices[0];
+    for title in ["before", "first", "second", "after"] {
+        device
+            .execute(&format!("INSERT INTO books (title) VALUES ('{title}')"))
+            .await
+            .unwrap();
+        if title == "first" {
+            server.hold_nth_on(Endpoint::Append, 2);
+        }
+        let mut sync = Box::pin(device.sync(&server));
+        tokio::select! {
+            result = &mut sync => {
+                assert_ne!(title, "second");
+                assert!(result.unwrap().sent > 0);
+            }
+            () = server.held() => {
+                assert_eq!(title, "second");
+                assert_eq!(server.log_len(), 2);
+                server.release();
+                assert!(sync.await.unwrap().sent > 0);
+            }
+        }
+    }
+    assert_eq!(server.log_len(), 4);
+}
+
+#[tokio::test]
 async fn a_hung_request_is_never_answered() {
     let server = TestServer::new();
     let mut devices = devices(&server, 1).await;

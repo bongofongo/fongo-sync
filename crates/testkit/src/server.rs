@@ -256,7 +256,7 @@ struct State {
     horizon: Option<usize>,
     hang_at: Option<usize>,
     hold_at: Option<usize>,
-    hold_on: Option<Endpoint>,
+    hold_on: Option<(Endpoint, usize)>,
     lose_answer_at: Option<usize>,
     drop_at: Option<(Endpoint, usize)>,
     unreachable_at: Option<(Endpoint, usize)>,
@@ -699,7 +699,19 @@ impl TestServer {
 
     /// The next request to `endpoint` waits until [`TestServer::release`].
     pub fn hold_on(&self, endpoint: Endpoint) {
-        self.with(|s| s.hold_on = Some(endpoint));
+        self.hold_nth_on(endpoint, 1);
+    }
+
+    /// Holds the `n`-th arrival at `endpoint` from now until [`TestServer::release`].
+    /// Other endpoints do not count. For example, hold the second chunk download
+    /// to stop a transfer after it has saved the first chunk.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is zero. Arrivals are counted from one.
+    pub fn hold_nth_on(&self, endpoint: Endpoint, n: usize) {
+        assert!(n > 0, "arrivals are counted from one");
+        self.with(|s| s.hold_on = Some((endpoint, n)));
     }
 
     /// Returns once the held request has arrived.
@@ -849,9 +861,14 @@ impl Transport for TestServer {
         let released = self.hold.released.notified();
         let hold = self.with(|s| {
             s.arrived += 1;
-            if s.hold_on == Some(endpoint) {
-                s.hold_on = None;
-                s.hold_at = Some(s.arrived);
+            if let Some((wanted, remaining)) = &mut s.hold_on
+                && *wanted == endpoint
+            {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    s.hold_on = None;
+                    s.hold_at = Some(s.arrived);
+                }
             }
             s.hold_at == Some(s.arrived)
         });
