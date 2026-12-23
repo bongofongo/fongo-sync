@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 use fongo_sync_app::{Config, Library, Pacer, SyncError, Synced};
 use fongo_sync_client::protocol::FileRef;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
-use fongo_sync_client::{Apply, Credentials, Error as ClientError};
-use fongo_sync_testkit::{TestServer, new_library};
+use fongo_sync_client::{Apply, Credentials, Error as ClientError, FileStatus, download, upload};
+use fongo_sync_testkit::{Endpoint, TestServer, new_library};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
+use store::MemStore;
 
 fn registry() -> Registry {
     Registry::new(vec![
@@ -51,6 +52,15 @@ struct Shelf {
 }
 
 impl Shelf {
+    async fn reopen(self) -> (Library, Credentials) {
+        let mut config = Config::new(options(&self.dir.join("library.db")), registry());
+        config.state_dir = Some(self.dir);
+        drop(self.library);
+        let opened = Library::open(config, (), &()).await.unwrap();
+        assert!(opened.problem.is_none(), "{:?}", opened.problem);
+        (opened.library, self.credentials)
+    }
+
     async fn conn(&self) -> SqliteConnection {
         options(&self.dir.join("library.db"))
             .connect()
@@ -149,13 +159,10 @@ async fn two_libraries_recover_a_cover_prefix_and_fetch_only_the_missing_chunk()
     recover_cover(&bytes).await;
 }
 
-async fn recover_cover(bytes: &[u8]) {
-    use fongo_sync_client::{FileStatus, download, finish_download, recoverable_downloads, upload};
-    use fongo_sync_testkit::Endpoint;
-    use store::{MemStore, Step};
-
+async fn synced_cover(bytes: &[u8]) -> (TestServer, Shelf, Shelf, MemStore, FileRef) {
     let server = TestServer::new();
     server.offer_files(true);
+    server.set_time(Some(server.time()));
     let a = shelf("writer", new_library(&server).await.unwrap()).await;
     let b = shelf(
         "reader",
@@ -164,17 +171,143 @@ async fn recover_cover(bytes: &[u8]) {
             .unwrap(),
     )
     .await;
-    let library = b.credentials.library_id();
     let source = MemStore::new();
-    let target = MemStore::new();
     let file = source.put(bytes);
-    let resume = file.layout().unwrap().chunk_count() > 1;
     sqlx::query("INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)")
         .bind(file.encode())
         .execute(&mut a.conn().await)
         .await
         .unwrap();
     a.sync(&server).await.unwrap();
+    (server, a, b, source, file)
+}
+
+/// The receiving app can see the reference before the sender finishes.
+/// Exercise a cancelled request and lost acknowledgements after storage.
+#[tokio::test]
+async fn two_libraries_recover_an_upload_without_resending_stored_chunks() {
+    let mut bytes = vec![73; fongo_sync_client::protocol::FILE_CHUNK_LEN];
+    bytes.extend_from_slice(b"second chunk");
+    for lost_reply in [None, Some(Endpoint::ChunkUp), Some(Endpoint::Complete)] {
+        let (server, a, b, source, file) = synced_cover(&bytes).await;
+        let target = MemStore::new();
+        let clock = || server.time();
+        let mut sender = a.library.connect().await.unwrap();
+        {
+            let transfer = upload(
+                &mut sender,
+                a.library.replica(),
+                &server,
+                &a.credentials,
+                &source,
+                clock,
+                1,
+            );
+            if let Some(endpoint) = lost_reply {
+                server.reset_after(endpoint, 1);
+                assert!(matches!(transfer.await, Err(ClientError::Transport(_))));
+            } else {
+                server.hold_nth_on(Endpoint::ChunkUp, 2);
+                tokio::select! {
+                    result = transfer => panic!("expected second chunk: {result:?}"),
+                    () = server.held() => {}
+                }
+                server.release();
+            }
+        }
+        sender.close().await.unwrap();
+        let complete = lost_reply == Some(Endpoint::Complete);
+        assert_eq!(server.files(), usize::from(complete));
+        assert_eq!(
+            server.count(Endpoint::ChunkUp),
+            if complete { 2 } else { 1 }
+        );
+        b.sync(&server).await.unwrap();
+        let mut receiver = b.library.connect().await.unwrap();
+        if !complete {
+            let early = download(
+                &mut receiver,
+                b.library.replica(),
+                &server,
+                &b.credentials,
+                &target,
+                clock,
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!((early.parked, early.bytes), (1, 0));
+            assert_eq!(server.count(Endpoint::ChunkDown), 0);
+            assert!(!target.holds(&file));
+        }
+        source.crash(false);
+        let (writer, credentials) = a.reopen().await;
+        let mut sender = writer.connect().await.unwrap();
+        // A cancelled transfer retains its lease until expiry.
+        if lost_reply.is_none() {
+            let busy = upload(
+                &mut sender,
+                writer.replica(),
+                &server,
+                &credentials,
+                &source,
+                clock,
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!((busy.done, busy.bytes), (0, 0));
+        }
+        server.advance(601);
+        let resumed = upload(
+            &mut sender,
+            writer.replica(),
+            &server,
+            &credentials,
+            &source,
+            clock,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!((resumed.done, resumed.waiting), (1, 0), "{lost_reply:?}");
+        let remaining = if complete {
+            0
+        } else {
+            file.layout().unwrap().stored_chunk_len(1).unwrap()
+        };
+        assert_eq!(resumed.bytes, remaining);
+        assert_eq!(server.count(Endpoint::ChunkUp), 2);
+        assert_eq!(server.files(), 1);
+        // The receiving device's first refusal waits an hour.
+        if !complete {
+            server.advance(3600 - 601);
+        }
+        let received = download(
+            &mut receiver,
+            b.library.replica(),
+            &server,
+            &b.credentials,
+            &target,
+            clock,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!((received.done, received.waiting), (1, 0));
+        assert_eq!(target.get(&file).as_deref(), Some(bytes.as_slice()));
+        assert!(target.partials_of(&file).is_empty());
+    }
+}
+
+async fn recover_cover(bytes: &[u8]) {
+    use fongo_sync_client::{finish_download, recoverable_downloads};
+    use store::Step;
+
+    let (server, a, b, source, file) = synced_cover(bytes).await;
+    let library = b.credentials.library_id();
+    let target = MemStore::new();
+    let resume = file.layout().unwrap().chunk_count() > 1;
     let clock = || server.time();
     upload(
         &mut a.library.connect().await.unwrap(),
@@ -222,25 +355,20 @@ async fn recover_cover(bytes: &[u8]) {
         }
     }
     conn.close().await.unwrap();
-    let mut config = Config::new(options(&b.dir.join("library.db")), registry());
-    config.state_dir = Some(b.dir.clone());
-    let credentials = b.credentials;
-    drop(b.library);
     target.crash(false);
     assert!(!target.holds(&file));
     let requests = server.requests();
     server.advance(601);
     let now = server.time();
-    let opened = Library::open(config, (), &()).await.unwrap();
-    assert!(opened.problem.is_none(), "{:?}", opened.problem);
-    let mut conn = opened.library.connect().await.unwrap();
+    let (reader, credentials) = b.reopen().await;
+    let mut conn = reader.connect().await.unwrap();
     let ready = recoverable_downloads(&mut conn, library, now, None, 10)
         .await
         .unwrap();
     assert_eq!(ready, [file]);
     let status = finish_download(
         &mut conn,
-        opened.library.replica(),
+        reader.replica(),
         library,
         &target,
         || now,
@@ -266,7 +394,7 @@ async fn recover_cover(bytes: &[u8]) {
         target.crash(false);
         let report = download(
             &mut conn,
-            opened.library.replica(),
+            reader.replica(),
             &server,
             &credentials,
             &target,
