@@ -260,34 +260,72 @@ fn upgrade_config(dir: &Path) -> Config {
     config
 }
 
+#[derive(Default)]
+struct DelayedCheck {
+    reads: AtomicUsize,
+    read: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+impl Migrations for DelayedCheck {
+    async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+        let found: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(conn)
+            .await?;
+        if found > 1 {
+            return Err(fongo_sync_app::NewerSchema { found, known: 1 }.into());
+        }
+        let pending = found == 0;
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            assert!(pending);
+            self.read.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(pending)
+    }
+
+    async fn run(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+        panic!("the other opener already ran this migration");
+    }
+}
+
+#[tokio::test]
+async fn a_stale_migration_opener_leaves_newer_edits_uncollected() {
+    let (server, a, b, _, _) = synced_cover(b"cover").await;
+    let delayed = DelayedCheck::default();
+    let mut opening = Box::pin(Library::open(upgrade_config(&a.dir), (), &delayed));
+    tokio::select! {
+        result = &mut opening => panic!("expected the first schema check: {result:?}"),
+        () = delayed.read.notified() => {}
+    }
+    // The newer app completes both upgrades and releases its locks.
+    let winner = Library::open(upgrade_config(&a.dir), (), &Upgrade::default())
+        .await
+        .unwrap();
+    assert!(winner.migrated);
+    a.exec("PRAGMA user_version = 2").await;
+    a.exec("UPDATE books SET title = 'later'").await;
+    let mut db = a.conn().await;
+    let replica = a.library.replica();
+    assert_eq!(replica.uncollected_rows(&mut db, 10).await.unwrap(), 1);
+    delayed.resume.notify_one();
+    assert!(matches!(opening.await, Err(OpenError::Migrations(e))
+        if e.is::<fongo_sync_app::NewerSchema>()));
+    assert_eq!(replica.uncollected_rows(&mut db, 10).await.unwrap(), 1);
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(
+        b.count("SELECT count(*) FROM books WHERE title = 'later'")
+            .await,
+        1
+    );
+}
+
 /// Another opener completes the migration after the first schema read
 /// and immediately starts syncing or uploading. The loser should open
 /// normally without collecting for a migration that no longer exists.
 #[tokio::test]
 async fn a_completed_migration_can_reopen_during_sync_or_upload() {
-    #[derive(Default)]
-    struct DelayedCheck {
-        reads: AtomicUsize,
-        read: tokio::sync::Notify,
-        resume: tokio::sync::Notify,
-    }
-
-    impl Migrations for DelayedCheck {
-        async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
-            let pending = Upgrade::default().pending(conn).await?;
-            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
-                assert!(pending);
-                self.read.notify_one();
-                self.resume.notified().await;
-            }
-            Ok(pending)
-        }
-
-        async fn run(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
-            panic!("the other opener already ran this migration");
-        }
-    }
-
     for upload in [false, true] {
         let (server, a, _, source, _) = synced_cover(b"cover").await;
         let delayed = DelayedCheck::default();

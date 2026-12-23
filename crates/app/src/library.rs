@@ -152,9 +152,9 @@ impl Hooks for () {}
 /// `Send`. `()` has none.
 pub trait Migrations: Send + Sync {
     /// Whether a migration is waiting. Another opener may migrate meanwhile,
-    /// so open asks again inside the migration transaction. If a sync or
-    /// transfer lock is busy, open instead rechecks outside a transaction
-    /// before deciding whether the lock is still needed.
+    /// so open asks again inside the migration transaction. With a state
+    /// directory it also rechecks after attempting the locks, before
+    /// collecting edits or reporting contention.
     fn pending(
         &self,
         conn: &mut SqliteConnection,
@@ -663,22 +663,23 @@ impl<H: Hooks> Library<H> {
                 self.exclusive_transfer_guard()
                     .map(|transfers| (sync, transfers))
             });
-            match attempt {
+            let acquired = match attempt {
                 Ok(guards) => Some(guards),
                 Err(SyncError::Lock(e)) => return Err(OpenError::Lock(e)),
-                Err(SyncError::Busy) => {
-                    // Another opener may have finished the migration and
-                    // started a sync since our first read.
-                    if migrations
-                        .pending(conn)
-                        .await
-                        .map_err(OpenError::Migrations)?
-                    {
-                        return Err(OpenError::Busy);
-                    }
-                    None
-                }
+                Err(SyncError::Busy) => None,
                 Err(_) => return Err(OpenError::Busy),
+            };
+            // A newer build may have finished and released both locks
+            // since our first read. Check before running collection hooks.
+            if (self.state_dir().is_some() || acquired.is_none())
+                && !migrations
+                    .pending(conn)
+                    .await
+                    .map_err(OpenError::Migrations)?
+            {
+                None
+            } else {
+                Some(acquired.ok_or(OpenError::Busy)?)
             }
         } else {
             None

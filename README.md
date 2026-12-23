@@ -1275,7 +1275,9 @@ the write lock, `Opened::synced` is false.
 
 When a migration is pending, `Library::open` takes `sync.lock` and then
 `transfers.lock` in `Config::state_dir` before collecting edits. It holds
-both through the migration transaction. If an active sync, membership
+both through the migration transaction. After acquiring both locks it
+rechecks the schema before collecting edits, so an older build can reject
+an upgrade that completed since its first check. If an active sync, membership
 change or attachment transfer holds either lock, open checks once more
 whether a migration is pending. If another opener already finished it,
 the open proceeds normally with `Opened::migrated` false. If work remains,
