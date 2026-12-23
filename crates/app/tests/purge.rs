@@ -260,6 +260,89 @@ fn upgrade_config(dir: &Path) -> Config {
     config
 }
 
+/// Another opener completes the migration after the first schema read
+/// and immediately starts syncing or uploading. The loser should open
+/// normally without collecting for a migration that no longer exists.
+#[tokio::test]
+async fn a_completed_migration_can_reopen_during_sync_or_upload() {
+    #[derive(Default)]
+    struct DelayedCheck {
+        reads: AtomicUsize,
+        read: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    impl Migrations for DelayedCheck {
+        async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+            let pending = Upgrade::default().pending(conn).await?;
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert!(pending);
+                self.read.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(pending)
+        }
+
+        async fn run(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+            panic!("the other opener already ran this migration");
+        }
+    }
+
+    for upload in [false, true] {
+        let (server, a, _, source, _) = synced_cover(b"cover").await;
+        let delayed = DelayedCheck::default();
+        let mut opening = Box::pin(Library::open(upgrade_config(&a.dir), (), &delayed));
+        tokio::select! {
+            result = &mut opening => panic!("expected the first schema check: {result:?}"),
+            () = delayed.read.notified() => {}
+        }
+        let winner = Library::open(upgrade_config(&a.dir), (), &Upgrade::default())
+            .await
+            .unwrap();
+        assert!(winner.migrated);
+        let library = winner.library;
+        let now = || server.time();
+        if upload {
+            server.hold_on(Endpoint::Whole);
+        } else {
+            a.exec("UPDATE books SET title = 'Romola'").await;
+            server.hold_on(Endpoint::Append);
+        }
+        let mut work = Box::pin(async {
+            if upload {
+                assert_eq!(
+                    library
+                        .upload(&server, &a.credentials, &source, now, 1)
+                        .await
+                        .unwrap()
+                        .done,
+                    1
+                );
+            } else {
+                library
+                    .sync(&server, &a.credentials, now, &mut ())
+                    .await
+                    .unwrap();
+            }
+        });
+        tokio::select! {
+            () = &mut work => panic!("expected the winner to hold the lock"),
+            () = server.held() => {}
+        }
+        delayed.resume.notify_one();
+        let reopened = opening.await.unwrap();
+        assert!(reopened.synced && !reopened.migrated && reopened.problem.is_none());
+        assert_eq!(delayed.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(a.count("PRAGMA user_version").await, 1);
+        // A failed transfer-lock attempt must release the sync lock.
+        if upload {
+            fongo_sync_app::SyncLock::take(&a.dir).unwrap();
+        }
+        server.release();
+        work.await;
+    }
+}
+
 #[tokio::test]
 async fn a_migration_waits_for_row_sync_then_preserves_an_edit_after_a_lost_reply() {
     let (server, a, b, _, _) = synced_cover(b"cover").await;

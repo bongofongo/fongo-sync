@@ -151,8 +151,10 @@ impl Hooks for () {}
 /// rewrite become this device's baseline. Implement them with `async fn`; the futures must be
 /// `Send`. `()` has none.
 pub trait Migrations: Send + Sync {
-    /// Whether a migration is waiting. Where one is, it is asked again inside the transaction
-    /// the migrations run in, since another process may have migrated meanwhile.
+    /// Whether a migration is waiting. Another opener may migrate meanwhile,
+    /// so open asks again inside the migration transaction. If a sync or
+    /// transfer lock is busy, open instead rechecks outside a transaction
+    /// before deciding whether the lock is still needed.
     fn pending(
         &self,
         conn: &mut SqliteConnection,
@@ -602,8 +604,8 @@ impl<H: Hooks> Library<H> {
     ///
     /// With [`Config::state_dir`] set, a pending migration takes the sync
     /// and transfer locks before collecting edits. A conflict returns
-    /// [`OpenError::Busy`] without running the migration. An open without
-    /// pending migrations takes neither lock.
+    /// [`OpenError::Busy`] only if a migration still waits on recheck.
+    /// An open without pending migrations takes neither lock.
     ///
     /// On a synced library a newer client layout stops collection before hooks
     /// with [`Problem::Files`]. Pending migrations fail with [`OpenError::CannotPause`].
@@ -654,8 +656,34 @@ impl<H: Hooks> Library<H> {
             .pending(conn)
             .await
             .map_err(OpenError::Migrations)?;
-        // Another connection can join or leave while the application
-        // checks its schema, even when no migration needs the write lock.
+        let guards = if pending {
+            // Match leave and move lock order. Release the sync lock if
+            // the transfer lock is busy before calling application code.
+            let attempt = self.sync_lock().and_then(|sync| {
+                self.exclusive_transfer_guard()
+                    .map(|transfers| (sync, transfers))
+            });
+            match attempt {
+                Ok(guards) => Some(guards),
+                Err(SyncError::Lock(e)) => return Err(OpenError::Lock(e)),
+                Err(SyncError::Busy) => {
+                    // Another opener may have finished the migration and
+                    // started a sync since our first read.
+                    if migrations
+                        .pending(conn)
+                        .await
+                        .map_err(OpenError::Migrations)?
+                    {
+                        return Err(OpenError::Busy);
+                    }
+                    None
+                }
+                Err(_) => return Err(OpenError::Busy),
+            }
+        } else {
+            None
+        };
+        // Another connection can join or leave during either schema check.
         let mut opened = Opened {
             library: self.clone(),
             synced: kernel_present(conn).await.map_err(OpenError::Database)?,
@@ -664,17 +692,7 @@ impl<H: Hooks> Library<H> {
             more: false,
             collect_before: None,
         };
-        if pending {
-            // Match leave and move lock order. Keep both locks from before
-            // collection until commit, even while a sync would be off SQLite
-            // waiting for the server. The initial pending check can still race
-            // another opener, so migrate checks again under the write lock.
-            let lock_error = |error| match error {
-                SyncError::Lock(e) => OpenError::Lock(e),
-                _ => OpenError::Busy,
-            };
-            let _sync = self.sync_lock().map_err(lock_error)?;
-            let _transfers = self.exclusive_transfer_guard().map_err(lock_error)?;
+        if let Some(_guards) = guards {
             if opened.synced {
                 self.collect_before(conn, &mut opened).await;
             }

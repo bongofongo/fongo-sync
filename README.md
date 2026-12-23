@@ -1275,9 +1275,12 @@ the write lock, `Opened::synced` is false.
 
 When a migration is pending, `Library::open` takes `sync.lock` and then
 `transfers.lock` in `Config::state_dir` before collecting edits. It holds
-both through the migration transaction. An active sync, membership change
-or attachment transfer can therefore return `OpenError::Busy` to the opener
-even while SQLite is free. Retry the open after the operation finishes.
+both through the migration transaction. If an active sync, membership
+change or attachment transfer holds either lock, open checks once more
+whether a migration is pending. If another opener already finished it,
+the open proceeds normally with `Opened::migrated` false. If work remains,
+open returns `OpenError::Busy` even while SQLite is free. Retry the open
+after the operation finishes.
 `OpenError::Lock` means a lock file could not be opened or locked. An open
 with no pending migration takes neither lock. If a sync lost a reply,
 retry sync after the migration to reconcile the saved request with the
