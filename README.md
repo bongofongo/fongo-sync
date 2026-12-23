@@ -307,6 +307,17 @@ no owner to send. If its owner column refuses NULL, both replicas report the chi
 `Applied::held`. Assign it a different, existing owner on the replica that still has the row
 and sync again. Reusing the deleted owner's local id alone does not repair the reference.
 
+Even with foreign keys on, a move can wait if every possible first step would
+break a constraint. Suppose a book must have a shelf and each shelf must have a
+unique, non-NULL name. One device moves the book to a new shelf, deletes the
+old shelf and gives the new shelf the old name before syncing. The receiver
+cannot create the new shelf while the old one holds the name, move the book
+before the new shelf exists, or delete the old shelf without losing the book.
+It keeps the book on its original shelf and reports the book and both shelves
+in `Applied::held`. On the device that made the move, give the new shelf an
+unused name and sync both devices. Once the move has reached them, the name
+can be changed back.
+
 An install or resume checks the tables against the registry and refuses, with
 `Error::Registry` and changing nothing, what they cannot carry: a table that is not one of
 the main database, that a temporary table or view of
