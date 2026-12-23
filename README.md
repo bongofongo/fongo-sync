@@ -987,7 +987,12 @@ If an I/O error prevents reading the file, the scheduler also refuses to
 replace it. A preference save or forget returns the read error kind.
 When access returns, the scheduler checks the file before retrying a
 pending write. If the bytes match the last known schedule, the pending
-change still applies. A newly discovered schedule from a newer build or
+change still applies. If the user turned automatic sync off before the
+first successful read, the scheduler keeps that choice when it loads an
+intact schedule for the same library. The next automatic check saves
+the preference alongside any recovered stop or retry deadline. A
+pending request to enable sync cannot override a saved opt-out in
+this case. A newly discovered schedule from a newer build or
 a different library remains protected.
 Restoring the previous file lets the scheduler pick up pending notifications again.
 If a newer schedule names the same library but has a damaged write counter,

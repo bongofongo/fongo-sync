@@ -628,7 +628,9 @@ impl Scheduler {
     /// it could not be written, which the error says. Repeating the call or checking
     /// for a due sync retries the write. Repeating the setting repairs a partial
     /// schedule, and repeating "off" recreates a missing file so the setting
-    /// survives a restart. If another process writes first, its schedule
+    /// survives a restart. An opt-out requested before the first successful
+    /// read is retried against the recovered schedule for this library.
+    /// If another process writes first, its schedule
     /// is taken in before applying any new setting. It cannot be changed while
     /// [`SCHEDULE_FILE`] is a newer build's
     /// ([`FileState::Newer`]) or another library's ([`FileState::LeftBehind`]).
@@ -922,7 +924,13 @@ impl Scheduler {
         if matches!(state.file, FileState::Newer | FileState::LeftBehind) {
             return false;
         }
-        state.read_error = None;
+        // On a cold open we have no earlier bytes to tell whether the
+        // file changed. Preserve a pending opt-out, never an opt-in,
+        // while taking in the first readable schedule for this library.
+        let pending_off = state.read_error.take().is_some()
+            && state.last_seen.is_none()
+            && state.file == FileState::NotWritten
+            && state.kept.only_when_asked;
         let (mut kept, whole, bytes) = match read(&self.shared.dir) {
             Read::Failed(kind) => {
                 state.read_error = Some(kind);
@@ -1006,10 +1014,13 @@ impl Scheduler {
             forgotten: false,
             ..kept
         };
-        state.file = if whole {
-            FileState::Written
-        } else {
+        state.file = if !whole {
             FileState::Unreadable
+        } else if pending_off && !state.kept.only_when_asked {
+            state.kept.only_when_asked = true;
+            FileState::NotWritten
+        } else {
+            FileState::Written
         };
         state.last_seen = Some(bytes);
         state.named = true;

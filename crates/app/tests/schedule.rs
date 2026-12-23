@@ -4123,3 +4123,61 @@ async fn a_readable_schedule_again_retries_pending_settings() {
     assert_eq!(d.schedule().await.why, Some(Due::Notified));
     assert_eq!(d.idle_sync().await, IfDue::Ran(()));
 }
+
+/// On a cold open there are no cached bytes to compare with the first
+/// successful read. An opt-out on either side wins without disturbing
+/// the saved stop or retry deadline.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_opt_out_on_either_side_of_the_first_read_survives_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    let t = base();
+    for (stopped, enable) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = opened_and_synced(&server, &format!("first-read-{stopped}-{enable}"), t).await;
+        let stop = stopped.then_some(Stop::DeviceRemoved);
+        if let Some(stop) = stop {
+            d.scheduler.stop(stop).await;
+        } else {
+            d.scheduler.notified();
+            d.ending(Ended::Failed).await.unwrap_err();
+        }
+        if enable {
+            d.scheduler.set_automatic(false).await.unwrap();
+        }
+        let path = d.dir.join(SCHEDULE_FILE);
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let before = d.file().unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        d.reopen("1.0");
+        let saved = d.scheduler.set_automatic(enable).await;
+        std::fs::set_permissions(&path, original).unwrap();
+        assert_eq!(
+            saved.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let preview = d.schedule().await;
+        assert!(!preview.automatic);
+        assert_eq!(preview.stopped_by, stop);
+        assert_eq!(d.file().unwrap(), before);
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+        assert_eq!(kept(&d)["only_when_asked"], true);
+        d.reopen("1.0");
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+        assert_eq!(d.schedule().await.stopped_by, stop);
+        if enable {
+            assert_eq!(d.file().unwrap(), before);
+        }
+        d.scheduler.set_automatic(true).await.unwrap();
+        let expected = if stopped {
+            (None, Due::Stopped)
+        } else {
+            (
+                Some(t + ms(SchedulePolicy::default().first_backoff)),
+                Due::Retry,
+            )
+        };
+        assert_eq!(d.not_due(&server).await, expected);
+    }
+}
