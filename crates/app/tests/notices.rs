@@ -609,3 +609,43 @@ async fn notice_revisions_survive_leaving_reopening_and_joining_again() {
         }
     );
 }
+
+/// A later build can store notices elsewhere and give the counter another
+/// representation. Only its layout number is ours to interpret.
+#[tokio::test]
+async fn an_older_open_leaves_a_newer_notice_layout_alone() {
+    let server = TestServer::new();
+    let a = shelf("newer-meta", new_library(&server).await.unwrap()).await;
+    a.exec("UPDATE fongo_app_meta SET value = 2 WHERE key = 'notices_layout'")
+        .await;
+    a.exec("UPDATE fongo_app_meta SET value = 'future' WHERE key = 'notices_version'")
+        .await;
+    a.exec("DROP TABLE fongo_app_notices").await;
+    let b = open(a.dir.clone(), a.credentials.clone()).await;
+    b.sync(&server).await.unwrap();
+    assert_eq!(
+        b.count("SELECT count(*) FROM sqlite_master WHERE name = 'fongo_app_notices'")
+            .await,
+        0
+    );
+    assert!(matches!(
+        b.library.unseen().await,
+        Err(NoticesError::Newer { found: 2 })
+    ));
+    assert!(matches!(
+        b.library.tell("shelf", "book", "").await,
+        Err(NoticesError::Newer { found: 2 })
+    ));
+    assert_eq!(
+        b.count("SELECT count(*) FROM fongo_app_meta WHERE key = 'found'")
+            .await,
+        0
+    );
+    assert_eq!(
+        b.count(
+            "SELECT count(*) FROM fongo_app_meta WHERE key = 'notices_version' AND value = 'future'"
+        )
+        .await,
+        1
+    );
+}

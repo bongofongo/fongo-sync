@@ -4,8 +4,8 @@ use fongo_sync_client::SyncReport;
 use fongo_sync_client::sqlite::core::Gid;
 use fongo_sync_client::sqlite::{Applied, Collected, TooLarge, Unsendable, Unsent};
 use serde::{Deserialize, Serialize};
-use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
+use sqlx::{Connection, Row};
 
 use crate::library::{Hooks, Library};
 
@@ -487,6 +487,16 @@ pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     ))
     .execute(&mut *conn)
     .await?;
+    // A later layout may have retired the notice table or either key.
+    let layout: Option<i64> = sqlx::query_scalar(&format!(
+        "SELECT (SELECT value FROM main.{META} WHERE key = ?)"
+    ))
+    .bind(LAYOUT_KEY)
+    .fetch_one(&mut *conn)
+    .await?;
+    if layout.is_some_and(|found| found > LAYOUT) {
+        return Ok(());
+    }
     sqlx::query(&format!(
         "CREATE TABLE IF NOT EXISTS main.{NOTICES} (
            id INTEGER PRIMARY KEY,
@@ -580,7 +590,7 @@ async fn standing(conn: &mut SqliteConnection) -> Result<Standing, NoticesError>
     if !meta {
         return Ok(Standing::default());
     }
-    let (layout, version): (Option<i64>, Option<i64>) = sqlx::query_as(&format!(
+    let row = sqlx::query(&format!(
         "SELECT (SELECT value FROM main.{META} WHERE key = ?1), (SELECT value FROM main.{META} WHERE key = ?2)"
     ))
     .bind(LAYOUT_KEY)
@@ -588,13 +598,18 @@ async fn standing(conn: &mut SqliteConnection) -> Result<Standing, NoticesError>
     .fetch_one(conn)
     .await
     .map_err(NoticesError::Database)?;
-    if let Some(found) = layout
+    if let Some(found) = row
+        .try_get::<Option<i64>, _>(0)
+        .map_err(NoticesError::Database)?
         && found > LAYOUT
     {
         return Err(NoticesError::Newer { found });
     }
     Ok(Standing {
-        version: version.unwrap_or(0),
+        version: row
+            .try_get::<Option<i64>, _>(1)
+            .map_err(NoticesError::Database)?
+            .unwrap_or(0),
         has_notices,
     })
 }
