@@ -51,6 +51,12 @@ batch again. Earlier committed batches stay committed. The check is
 optional and defaults to doing nothing. Implement it as a read-only
 check that also allows collection from the old schema before migrations.
 
+On a synced database the migration transaction checks the source schema
+even when the kernel layout is too old to collect pending edits. A refusal
+returns `OpenError::CannotPause` before the migration runs. A second check
+before capture resumes can reject the migrated schema, rolling back the
+migration with `OpenError::CannotResume`. Both errors carry `Problem::Hook`.
+
 Direct SQL writes bypass sync hooks. The example routes book edits
 through `Device::edit`, which takes SQLite’s write lock with
 `BEGIN IMMEDIATE`, checks the schema version and executes the edit in

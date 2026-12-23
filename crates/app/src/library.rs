@@ -88,6 +88,10 @@ pub trait Hooks: Send + Sync + 'static {
     /// between these transactions, including while a request is in flight.
     ///
     /// Read only. Allow the old schema during collection before migrations.
+    /// On a synced database the migration transaction checks the source
+    /// schema before suspending capture and the result before resuming it.
+    /// A refusal fails the open with [`OpenError::CannotPause`] or
+    /// [`OpenError::CannotResume`], respectively.
     /// An error aborts the step as [`Problem::Hook`] or, inside a client
     /// transaction, [`fongo_sync_client::Error::Application`]. Earlier
     /// commits stand. Direct application SQL must do its own checks.
@@ -809,6 +813,9 @@ impl<H: Hooks> Library<H> {
         {
             self.nested(tx, Step::Next, kernel).await?;
         }
+        // A schema refusal must stop the migration even when collection
+        // can fail and be retried, or an older layout skips it entirely.
+        self.hooks.check_schema(tx).await.map_err(Problem::Hook)?;
         if matches!(kernel_state(tx, &self.replica).await?, Kernel::Current)
             && let Err(problem) = self.nested(tx, Step::CollectAll, Kernel::Current).await
         {
@@ -1114,7 +1121,10 @@ impl<H: Hooks> Library<H> {
         if matches!(step, Step::Open | Step::Install { .. } | Step::Baseline) {
             notices::create(conn).await.map_err(Problem::of_sql)?;
         }
-        self.hooks.check_schema(conn).await.map_err(Problem::Hook)?;
+        // pause checks before the optional CollectAll savepoint.
+        if !matches!(step, Step::CollectAll) {
+            self.hooks.check_schema(conn).await.map_err(Problem::Hook)?;
+        }
         self.hooks.before(conn).await.map_err(Problem::Hook)?;
         let collected = self
             .kernel_step(conn, step, kernel)

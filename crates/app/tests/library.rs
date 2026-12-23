@@ -720,6 +720,88 @@ async fn newer_client_layout_stops_migrations_even_before_a_kernel_upgrade() {
     }
 }
 
+/// Even if the migration itself would clear a schema refusal, it must
+/// leave the original rows and capture intact for a compatible build.
+#[tokio::test]
+async fn schema_refusal_stops_migration_before_suspending_or_upgrading_capture() {
+    struct RefuseBeforeMigration;
+    impl Hooks for RefuseBeforeMigration {
+        async fn check_schema(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            if !exists(conn, "table", "shelves").await {
+                return Err("unsupported source schema".into());
+            }
+            Ok(())
+        }
+    }
+
+    for older in [false, true] {
+        let (path, mut conn) = database("schema-refused", Some(registry(vec![books()]))).await;
+        if older {
+            support::layout_5(&mut conn).await;
+        }
+        exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+        let migrations = Upper::default();
+        let result = open(
+            &path,
+            registry(vec![books()]),
+            RefuseBeforeMigration,
+            &migrations,
+        )
+        .await;
+        assert_eq!(migrations.ran.load(Ordering::Relaxed), 0);
+        assert!(
+            matches!(result, Err(OpenError::CannotPause(Problem::Hook(e))) if e.to_string() == "unsupported source schema")
+        );
+        assert!(!exists(&mut conn, "table", "shelves").await);
+        assert_eq!(titles(&mut conn).await, ["Romola"]);
+        assert!(capture_installed(&mut conn).await);
+
+        let opened = open(&path, registry(vec![books()]), (), &migrations)
+            .await
+            .unwrap();
+        assert!(opened.migrated);
+        assert_eq!(migrations.ran.load(Ordering::Relaxed), 1);
+        let expected = if older { "ROMOLA" } else { "Romola" };
+        assert_eq!(
+            sent(&mut conn, opened.library.replica(), "books", "title").await,
+            [text(expected)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn schema_refusal_after_migration_rolls_back_the_rewrite_and_restores_capture() {
+    struct RefuseAfterMigration;
+    impl Hooks for RefuseAfterMigration {
+        async fn check_schema(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            if exists(conn, "table", "shelves").await {
+                return Err("invalid migrated schema".into());
+            }
+            Ok(())
+        }
+    }
+
+    let (path, mut conn, replica) = collected_middlemarch("schema-after").await;
+    let migrations = Upper::default();
+    let result = open(
+        &path,
+        registry(vec![books()]),
+        RefuseAfterMigration,
+        &migrations,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(OpenError::CannotResume(Problem::Hook(e)))
+        if e.to_string() == "invalid migrated schema")
+    );
+    assert_eq!(migrations.ran.load(Ordering::Relaxed), 1);
+    assert!(!exists(&mut conn, "table", "shelves").await);
+    assert_eq!(titles(&mut conn).await, ["Middlemarch"]);
+    assert!(!replica.suspended(&mut conn).await.unwrap());
+    exec(&mut conn, "UPDATE books SET title = 'Romola'").await;
+    assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+}
+
 /// Records each step it sees in a table of the application's, then fails if told to.
 struct Record {
     fail: bool,
