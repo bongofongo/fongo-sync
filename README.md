@@ -154,9 +154,10 @@ minted key that is not the table's `INTEGER PRIMARY KEY`; a natural key that nei
 nor a unique index over some of its columns holds unique (a partial index does not count), or
 that has a column declared `BLOB`; a key or identity column whose collation is not `BINARY`; an
 identity column declared with no type, as a blob, or as `ANY` in a `STRICT` table, which keeps
-`1` and `1.0` as two values where a unique index holds them one (an `INTEGER` or `NUMERIC`
-column keeps one such pair, -9223372036854775808 and the real of that value, so of two rows
-that hold them on two replicas each waits on the other); a local dependent naming a
+`1` and `1.0` as two values where a unique index holds them one (in an `INTEGER` or `NUMERIC` column,
+SQLite 3.54.1 keeps -9223372036854775808 and its real as distinct types, so two replicas
+holding one each report the other's row as held. SQLite 3.55.0 stores both as integers
+and the rows merge); a local dependent naming a
 table or column that does not exist; a local default whose SQL does not prepare; and a
 connection that binds to a statement (`SQLITE_LIMIT_VARIABLE_NUMBER`) fewer variables than the
 kernel's widest statement binds, 11, or than writing a row of a collection binds: one per field,

@@ -1470,11 +1470,11 @@ async fn a_field_an_earlier_build_declared_first_is_not_taken_for_one_that_chang
     }
 }
 
-/// The one number an `INTEGER` or `NUMERIC` column keeps both as an integer and as a real: a
-/// unique index holds the two equal and the kernel tells them apart, so each replica's row waits
-/// on the other's.
+/// SQLite 3.54.1 keeps the real of the least integer as a real here, while
+/// 3.55.0 stores it as an integer. The index considers the values equal either
+/// way. Only identical storage classes give them the same kernel identity.
 #[tokio::test]
-async fn the_least_integer_and_its_real_in_an_identity_column_hold_each_other() {
+async fn the_least_integer_and_its_real_in_an_identity_column_follow_storage_class() {
     for kind in ["INTEGER", "NUMERIC"] {
         let schema = format!("CREATE TABLE t (id INTEGER PRIMARY KEY, k {kind} UNIQUE, v TEXT)");
         fn keyed() -> Registry {
@@ -1503,18 +1503,33 @@ async fn the_least_integer_and_its_real_in_an_identity_column_hold_each_other() 
             conns.push(conn);
         }
         let mut sent = Vec::new();
+        let mut types = Vec::new();
         for conn in &mut conns {
+            let stored: String = sqlx::query_scalar("SELECT typeof(k) FROM t")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            types.push(stored);
             replica.collect(conn).await.unwrap();
             sent.push(replica.outbox(conn, u32::MAX).await.unwrap().changes);
+            world.later(5);
         }
+        assert_eq!(types[0], "integer");
+        assert!(matches!(types[1].as_str(), "integer" | "real"));
+        let distinct = types[0] != types[1];
         for (conn, from) in conns.iter_mut().zip([1, 0]) {
             let applied = replica.apply(conn, &sent[from]).await.unwrap();
-            assert_eq!(applied.held.len(), 1, "{kind}: {applied:?}");
+            assert_eq!(
+                applied.held.len(),
+                usize::from(distinct),
+                "{kind}: {applied:?}"
+            );
             let rows: Vec<String> = sqlx::query_scalar("SELECT typeof(k) || ' ' || v FROM t")
                 .fetch_all(conn)
                 .await
                 .unwrap();
-            assert_eq!(rows.len(), 1, "{kind}: {rows:?}");
+            let winner = if distinct { 1 - from } else { 1 };
+            assert_eq!(rows, [format!("{} p{winner}", types[winner])], "{kind}");
         }
     }
 }
