@@ -530,7 +530,7 @@ impl Scheduler {
             return Ok(IfDue::Off);
         }
         let run = loop {
-            let mark = {
+            let (mark, waiting) = {
                 let state = self.state();
                 if !automatic(&state) {
                     return Ok(IfDue::Off);
@@ -538,11 +538,11 @@ impl Scheduler {
                 if state.running {
                     return Ok(IfDue::Running);
                 }
-                since(&state.kept)
+                (since(&state.kept), state.seen.waiting)
             };
             // Keep the schedule lock free during the database read. If the
             // mark moved meanwhile, read again from the new position.
-            let found = unsent(conn, replica, &mark).await?;
+            let found = unsent(conn, replica, &mark, waiting).await?;
             let observed_at = self.now();
             match self
                 .locked(move |s, lock| s.begin_if_due(lock, mark, found, observed_at))
@@ -578,9 +578,12 @@ impl Scheduler {
         if !self.installed(conn, replica).await? {
             return Ok(None);
         }
-        let mut mark = since(&self.state().kept);
+        let (mut mark, mut waiting) = {
+            let state = self.state();
+            (since(&state.kept), state.seen.waiting)
+        };
         let (mut state, found, observed_at) = loop {
-            let found = unsent(conn, replica, &mark).await?;
+            let found = unsent(conn, replica, &mark, waiting).await?;
             let observed_at = self.now();
             let mut preview = self.state().clone();
             self.read_into(&mut preview);
@@ -591,6 +594,7 @@ impl Scheduler {
             // A sync covered some of the writes we looked at. Use the
             // same starting point as the next sync_if_due decision.
             mark = latest;
+            waiting = preview.seen.waiting;
         };
         let stopped_by = self.stop_of(&state.kept);
         if !automatic(&state) {
@@ -605,7 +609,7 @@ impl Scheduler {
         }
         let now = self.now();
         if !state.running {
-            observe_writes(&mut state.seen, found.times, observed_at.min(now));
+            observe_writes(&mut state.seen, &found, observed_at.min(now));
         }
         normalize(&mut state.kept, now);
         let next = self.decide(&state.kept, &state.seen, now);
@@ -1228,7 +1232,7 @@ impl Scheduler {
         // Waiting for the lock counts toward settling. Compare saved times
         // with the clock now, since another writer can finish during the wait.
         let now = self.now();
-        observe_writes(&mut state.seen, found.times, observed_at.min(now));
+        observe_writes(&mut state.seen, &found, observed_at.min(now));
         // A restored database can reuse the saved count. Forget it while
         // we still know it is stale, even if the restored copy is clean.
         if found.rewound {
@@ -1495,6 +1499,8 @@ fn since(kept: &Kept) -> Start {
 #[derive(Default)]
 struct PendingWrites {
     times: Option<(Mark, i64, i64)>,
+    /// Last date among writes since a previously observed future date.
+    newer: Option<(Mark, i64)>,
     rewound: bool,
 }
 
@@ -1504,6 +1510,7 @@ async fn unsent(
     conn: &mut SqliteConnection,
     replica: &Replica,
     since: &Start,
+    waiting: Option<Waiting>,
 ) -> Result<PendingWrites, sqlite::Error> {
     match replica.installed_state(conn).await? {
         Installed::Current | Installed::Suspended(_) => {
@@ -1515,7 +1522,22 @@ async fn unsent(
                 after.written = 0;
             }
             let (current, times) = replica.unsent_since_with_mark(conn, &after).await?;
+            // A future timestamp on one row can remain the maximum while
+            // other rows change after a clock correction. Only in that case
+            // look up the dates of the newly counted edits separately.
+            let mut newer = None;
+            if let Some(old) = waiting
+                && old.last < old.dated
+                && current > old.mark
+                && times.is_some_and(|(_, last)| last == old.dated)
+            {
+                let (latest, edits) = replica.unsent_since_with_mark(conn, &old.mark).await?;
+                if latest == current {
+                    newer = edits.map(|(_, last)| (old.mark, last));
+                }
+            }
             Ok(PendingWrites {
+                newer,
                 times: times.map(|(first, last)| (current, first, last)),
                 rewound: current < since.mark,
             })
@@ -1526,15 +1548,24 @@ async fn unsent(
 
 /// Takes in the writes an ask found waiting, each taken at its date or, where that is after
 /// `now`, at the first `now` that saw it, for good.
-fn observe_writes(seen: &mut Seen, found: Option<(Mark, i64, i64)>, now: i64) {
-    seen.waiting = found.map(|(mark, first, dated)| {
+fn observe_writes(seen: &mut Seen, found: &PendingWrites, now: i64) {
+    seen.waiting = found.times.map(|(mark, first, dated)| {
         // A restore can roll back edits we timed even when the count is
         // still ahead of the last sync. A new node is incomparable too.
         let previous = seen.waiting.filter(|old| mark >= old.mark);
         let first = previous.map_or(first, |old| old.first.min(first)).min(now);
         let last = previous
             .filter(|old| old.dated == dated)
-            .map_or(dated, |old| old.last)
+            .map_or(dated, |old| {
+                if mark == old.mark {
+                    old.last
+                } else {
+                    found
+                        .newer
+                        .filter(|(since, _)| *since == old.mark)
+                        .map_or(dated, |(_, last)| old.last.max(last))
+                }
+            })
             .min(now);
         Waiting {
             mark,

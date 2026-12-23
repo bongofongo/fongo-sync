@@ -3746,6 +3746,84 @@ async fn catching_up_to_a_future_edit_does_not_restart_the_settle_delay() {
     assert!(d.ran(&server).await);
 }
 
+/// After the clock moves back, the largest timestamp can still belong
+/// to an earlier edit. A new row needs its own settling period.
+#[tokio::test]
+async fn a_future_edit_does_not_hide_later_writes_to_other_rows() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "ahead-then-local", t).await;
+    let settle = ms(d.scheduler.policy().settle);
+    d.write_at("UPDATE books SET title = 'Romola'", t + DAY)
+        .await;
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(t + settle), Due::LocalChanges)
+    );
+
+    let edit = t + settle - 1_000;
+    d.write_at("INSERT INTO books (title) VALUES ('Daniel Deronda')", edit)
+        .await;
+    // The app asks a few seconds after the second edit. Count from
+    // the actual edit, even though the first date still sorts last.
+    d.set_clock(edit + 5_000);
+    let deadline = edit + settle;
+    assert_eq!(d.schedule().await.next_at, Some(deadline));
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(deadline), Due::LocalChanges)
+    );
+    d.set_clock(deadline - 1);
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(deadline), Due::LocalChanges)
+    );
+    d.set_clock(deadline);
+    let IfDue::Ran(report) = d.if_due(&server).await.unwrap() else {
+        panic!("the later edit has settled");
+    };
+    assert!(report.sent > 0);
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
+#[tokio::test]
+async fn repeated_future_dates_keep_the_first_deadline_and_retry_after_reopen() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "future-retry", t).await;
+    d.scheduler = d.scheduler.with_policy(SchedulePolicy {
+        max_wait: Duration::from_secs(45),
+        ..SchedulePolicy::default()
+    });
+    let dated = t + DAY;
+    d.write_at("UPDATE books SET title = 'Romola'", dated).await;
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(t + 30_000), Due::LocalChanges)
+    );
+    d.set_clock(t + 20_000);
+    d.write_at("UPDATE books SET title = 'Daniel Deronda'", dated)
+        .await;
+    // A second write with the same future date restarts settling, but
+    // the first edit still bounds the wait.
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(t + 45_000), Due::LocalChanges)
+    );
+    d.set_clock(t + 45_000);
+    assert!(matches!(d.unreachable().await, Err(Error::Transport(_))));
+    d.reopen("1.0");
+    let retry = t + 45_000 + ms(d.scheduler.policy().first_backoff);
+    d.set_clock(retry - 1);
+    assert_eq!(d.not_due(&server).await, (Some(retry), Due::Retry));
+    d.set_clock(retry);
+    let IfDue::Ran(report) = d.if_due(&server).await.unwrap() else {
+        panic!("the retry is due");
+    };
+    assert!(report.sent > 0);
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
 /// A window can show the background service's decisions without starting
 /// a sync, rewriting its schedule, or consuming a notification.
 #[tokio::test]

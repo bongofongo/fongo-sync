@@ -1225,7 +1225,10 @@ A running scheduler keeps the first edit’s deadline when another process chang
 the automatic sync setting. If a sync finishes elsewhere while the scheduler checks
 for local edits, it checks again from the updated write count. A write dated ahead
 of the clock starts its settling period when first observed, even if the clock
-catches up during that period. Time waiting for the schedule lock counts
+catches up during that period. If that timestamp still sorts last after
+another edit, the scheduler uses the write count to find the newer edits
+and time their settling period separately. The first edit still sets the
+maximum wait. Time waiting for the schedule lock counts
 toward settling. The scheduler uses the current time after the wait to
 check deadlines and preserves retry delays recorded during the wait.
 
