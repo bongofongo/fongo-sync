@@ -31,13 +31,13 @@
 //!   ([`Error::NewerLayout`]).
 //! - Tables of layouts 3, 4, 5 and 6 are upgraded by `install`, `install_step`, `resume` and
 //!   `suspend`, removed by `uninstall`, and read by `suspended`; every other call refuses them
-//!   ([`Error::OlderLayout`]).
+//!   ([`Error::OlderLayout`]). [`Replica::installed`] reports an incompatible registry first.
 //! - Tables of any other layout, or that record none, are removed by `uninstall` and refused by
 //!   every other call ([`Error::UnknownLayout`]).
 //! - Kernel tables some of which are missing, `fongo_meta` among them, are removed by
 //!   `uninstall` and refused by every other call ([`Error::Corrupt`]).
 //! - With no kernel tables, `install`, `install_step` and `resume` install, `suspend` does
-//!   nothing, `uncollected_rows` answers 0 and [`installed`] false; every other call but
+//!   nothing, `uncollected_rows` answers 0 and both forms of [`installed`] answer false. Every other call but
 //!   `uninstall` refuses ([`Error::NotInstalled`]). An install that finds no kernel tables
 //!   first removes the client's own `fongo_client_` tables, which alone do not count as the
 //!   kernel's and describe a state that is gone; `uninstall` removes them with the kernel's.

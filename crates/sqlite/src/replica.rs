@@ -1008,6 +1008,27 @@ pub enum Suspension {
 }
 
 impl Replica {
+    /// Like [`crate::installed`], also checking this registry against recorded
+    /// declarations before an application runs its own hooks. A read only, even
+    /// when capture is suspended. Returns false on an uninstalled database.
+    /// On a current or upgradeable layout an incompatible declaration (such as
+    /// [`Error::NewerRegistry`]) takes precedence over an upgrade. This does
+    /// not check the application's tables or whether capture is running.
+    pub async fn installed(&self, conn: &mut SqliteConnection) -> Result<bool> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                let layout = state(db)?;
+                match layout {
+                    State::Absent => return Ok(false),
+                    State::Current { .. } | State::Older(_) => self.kinds_kept(db)?,
+                    _ => {}
+                }
+                layout.current().map(|_| true)
+            })
+        })
+        .await
+    }
+
     /// What the kernel's tables are, refusing no layout, and whether capture is suspended as
     /// [`Replica::suspended`] finds it: [`installed`] for an application that needs a plain
     /// answer before it installs, upgrades or resumes. A read that writes nothing.

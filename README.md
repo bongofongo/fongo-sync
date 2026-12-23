@@ -817,6 +817,13 @@ an older layout. Other count failures reach the caller before that step runs app
 hooks. For example, if the count detects a field added by a newer app version,
 the caller gets `Problem::NewerApplication` even if its hooks need the old schema.
 
+When opening a synced database or preparing a sync, the app checks the stored
+registry under the write lock before calling `Hooks::before`. If a newer app added
+a field this version lacks, automatic sync stops with `Stop::NeedsUpdate`, even
+when capture is suspended. This keeps a hook that uses the old schema from
+obscuring the upgrade. SQLite integrations can use `Replica::installed` for the
+same check. The standalone `installed` function only checks the kernel layout.
+
 Collection takes edits out of the scheduler’s local write count. If the app collects
 edits offline and wants to send them as soon as it reconnects, call
 `library.settle_and_notify(&scheduler).await` and check `scheduler.sync_if_due` with

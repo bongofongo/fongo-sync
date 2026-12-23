@@ -555,6 +555,78 @@ async fn a_sync_while_another_connection_writes_tries_again_and_loses_nothing() 
     assert_eq!(titles(&b).await, ["Middlemarch", "Romola"]);
 }
 
+/// The old hook needs a column removed by the new app. Checking the registry
+/// must precede running that hook, even when capture needs to resume.
+#[tokio::test]
+async fn a_newer_registry_stops_sync_before_an_obsolete_hook_runs() {
+    use fongo_sync_app::{Scheduler, Status, Stop};
+
+    #[derive(Default)]
+    struct OldHook(AtomicUsize);
+    impl Hooks for OldHook {
+        async fn before(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            sqlx::query("SELECT * FROM local_cache LIMIT 1")
+                .execute(conn)
+                .await?;
+            Ok(())
+        }
+    }
+
+    let server = TestServer::new();
+    for suspended in [false, true] {
+        let dir = synced_database("obsolete-hook").await;
+        let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+        sqlx::query("CREATE TABLE local_cache (id INTEGER)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let a = Shelf {
+            library: open(config(&dir), OldHook::default()).await,
+            credentials: new_library(&server).await.unwrap(),
+            dir,
+        };
+        let calls = || a.library.hooks().0.load(Ordering::Relaxed);
+        assert_eq!(calls(), 1);
+        a.exec("DROP TABLE local_cache").await;
+        a.exec("ALTER TABLE books ADD COLUMN review TEXT").await;
+        let mut collections = registry().collections().to_vec();
+        let books = collections.iter_mut().find(|c| c.name == "books").unwrap();
+        *books = books.clone().field("review");
+        let newer = Replica::new(Registry::new(collections).unwrap());
+        newer.install(&mut conn).await.unwrap();
+        if suspended {
+            newer.suspend(&mut conn).await.unwrap();
+        }
+        let requests = server.requests();
+        let scheduler = Scheduler::new(&a.dir, a.credentials.library_id(), "1.0");
+        let result = scheduler
+            .sync_if_due(&mut conn, a.library.replica(), async |_| {
+                a.sync(&server).await
+            })
+            .await;
+        assert!(
+            matches!(&result, Err(SyncError::Prepare(Problem::NewerApplication { field, .. })) if field == "review"),
+            "{result:?}"
+        );
+        assert_eq!(calls(), 1);
+        assert_eq!(
+            scheduler.health().borrow().status,
+            Status::Stopped(Stop::NeedsUpdate)
+        );
+        assert_eq!(server.requests(), requests);
+        assert_eq!(newer.suspended(&mut conn).await.unwrap(), suspended);
+        let reopened = Library::open(config(&a.dir), OldHook::default(), &())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reopened.problem,
+            Some(Problem::NewerApplication { .. })
+        ));
+        assert_eq!(reopened.library.hooks().0.load(Ordering::Relaxed), 0);
+    }
+}
+
 /// An older app discovers an incompatible database during preparation, before
 /// the client makes a request. Retrying on a timer cannot change that result.
 #[tokio::test]

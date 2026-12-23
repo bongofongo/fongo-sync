@@ -348,8 +348,8 @@ enum Kernel {
     Older,
 }
 
-async fn kernel_state(conn: &mut SqliteConnection) -> Result<Kernel, Problem> {
-    match installed(conn).await {
+async fn kernel_state(conn: &mut SqliteConnection, replica: &Replica) -> Result<Kernel, Problem> {
+    match replica.installed(conn).await {
         Ok(false) => Ok(Kernel::Absent),
         Ok(true) => Ok(Kernel::Current),
         Err(KernelError::OlderLayout { .. }) => Ok(Kernel::Older),
@@ -636,7 +636,9 @@ impl<H: Hooks> Library<H> {
             ));
         }
         if opened.synced {
-            let kernel = kernel_state(tx).await.map_err(OpenError::CannotResume)?;
+            let kernel = kernel_state(tx, &self.replica)
+                .await
+                .map_err(OpenError::CannotResume)?;
             let resumed = self
                 .nested(tx, Step::Baseline, kernel)
                 .await
@@ -653,7 +655,7 @@ impl<H: Hooks> Library<H> {
         tx: &mut SqliteConnection,
         opened: &mut Opened<H>,
     ) -> Result<(), Problem> {
-        let kernel = kernel_state(tx).await?;
+        let kernel = kernel_state(tx, &self.replica).await?;
         if self
             .replica
             .suspended(tx)
@@ -662,7 +664,7 @@ impl<H: Hooks> Library<H> {
         {
             self.nested(tx, Step::Next, kernel).await?;
         }
-        if matches!(kernel_state(tx).await?, Kernel::Current)
+        if matches!(kernel_state(tx, &self.replica).await?, Kernel::Current)
             && let Err(problem) = self.nested(tx, Step::CollectAll, Kernel::Current).await
         {
             opened.collect_before = Some(problem);
@@ -769,7 +771,7 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(Problem::of_sql)?;
         let hold = self.pacer.begin();
-        let kernel = kernel_state(&mut tx).await?;
+        let kernel = kernel_state(&mut tx, &self.replica).await?;
         if (matches!(kernel, Kernel::Absent) && !matches!(step, Step::Install { .. }))
             || matches!((step, kernel), (Step::Collect, Kernel::Older))
         {

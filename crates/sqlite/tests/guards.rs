@@ -269,6 +269,7 @@ async fn installed(world: &World) -> (SqliteConnection, Replica) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
     Installed,
+    InstalledWithRegistry,
     Install,
     InstallStep,
     Suspend,
@@ -307,6 +308,7 @@ enum Call {
 
 const CALLS: &[Call] = &[
     Call::Installed,
+    Call::InstalledWithRegistry,
     Call::Install,
     Call::InstallStep,
     Call::Suspend,
@@ -355,6 +357,7 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
         Call::Installed => fongo_sync_sqlite::installed(conn)
             .await
             .map(|v| v.to_string()),
+        Call::InstalledWithRegistry => replica.installed(conn).await.map(|v| v.to_string()),
         Call::Install => replica.install(conn).await.map(none),
         Call::InstallStep => replica.install_step(conn, 1).await.map(|_| String::new()),
         Call::Suspend => replica.suspend(conn).await.map(none),
@@ -626,7 +629,8 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
     }
     match state {
         Laid::Installed => match call {
-            Installed | Suspended => (format!("Ok({})", call == Installed), true),
+            Installed | InstalledWithRegistry => ("Ok(true)".into(), true),
+            Suspended => ("Ok(false)".into(), true),
             UncollectedRows => ("Ok(1)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             _ => ok(read),
@@ -635,7 +639,7 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Install | InstallStep | Collect | CollectStep | Apply | UncollectedRows | PurgeStep => {
                 refused("Suspended")
             }
-            Installed | Suspended => ("Ok(true)".into(), true),
+            Installed | InstalledWithRegistry | Suspended => ("Ok(true)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             // Without a record, suspending records one.
             Suspend => ok(!matches!(state, Laid::TriggersLost)),
@@ -668,7 +672,7 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Suspend => ok(true),
             // It removes the client's tables too.
             Uninstall => ok(matches!(state, Laid::Absent)),
-            Installed => ("Ok(false)".into(), true),
+            Installed | InstalledWithRegistry => ("Ok(false)".into(), true),
             UncollectedRows => ("Ok(0)".into(), true),
             _ => refused("NotInstalled"),
         },
