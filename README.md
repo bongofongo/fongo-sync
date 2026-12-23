@@ -1573,6 +1573,22 @@ membership checks as `upload` and can contact the server. Keep the copy on
 error or a false answer. Coordinate edits and removal in the app and never
 cache a positive answer. Use `fetch` to restore an on-demand copy later.
 
+For a Unix `DirectoryStore`, request removal of one local copy directly.
+
+```rust
+let removed = library.evict(&transport, &credentials, &store, &now, file).await?;
+```
+
+Use the private store for this database and library. `evict` runs its own
+`may_drop` check and returns true only when it removes the file. It keeps
+the original file open across the server request, then takes a SQLite write
+lock to check for intervening commits and remove only that same file.
+A missing file, failed eligibility check, busy directory or replacement can
+return false. Existing readers can finish. The final local step may finish
+after cancellation. If an error occurs during removal, check `store.open`
+before retrying. Coordinate new references with eviction, including the
+interval between importing bytes and saving their reference.
+
 App transfers and offline recovery share access while leave and library moves
 require exclusive access. A conflict returns `MembershipError::Busy` for a
 membership change or `SyncError::Busy` for an online transfer. Offline recovery
@@ -1581,7 +1597,7 @@ other operation finishes or is cancelled. Ordinary row sync can still run.
 Give independent opens the same `Config::state_dir` and keep its `transfers.lock`
 file in place. Without that directory only clones of one open coordinate.
 When calling the underlying client directly, stop transfers and recovery
-before leaving, moving a library or cleaning up its downloads.
+before leaving, moving a library, evicting files or cleaning up downloads.
 
 After a crash, `library.cleanup_downloads(library_id, &store).await?` removes
 abandoned partial downloads from that library's private `DirectoryStore`.

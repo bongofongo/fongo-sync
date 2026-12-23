@@ -360,13 +360,46 @@ impl DirectoryStore {
         .await
     }
 
-    async fn existing(&self, path: String) -> Result<Option<tokio::fs::File>, StoreError> {
+    // Keep the original inode alive through the server check. A new import
+    // can publish the same content under this name in the meantime.
+    pub(crate) async fn pin(&self, file: FileRef) -> Result<Option<File>, StoreError> {
+        self.existing(name(&file)).await
+    }
+
+    async fn existing(&self, path: String) -> Result<Option<File>, StoreError> {
         self.run(move |dir| match open_file(dir, &path, OFlags::RDONLY) {
-            Ok(file) => Ok(Some(tokio::fs::File::from_std(file))),
+            Ok(file) => Ok(Some(file)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         })
         .await
+    }
+
+    // Called on a blocking thread with transfers excluded and the database
+    // write lock held. Never wait for an importer that may need the database.
+    pub(crate) fn remove_pinned(&self, file: FileRef, original: File) -> Result<bool, StoreError> {
+        self.root.check()?;
+        let dir = &self.root.dir;
+        let guard = lock_handle(dir).map_err(StoreError::new)?;
+        match guard.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::fs::TryLockError::Error(e)) => return Err(StoreError::new(e)),
+        }
+        let path = name(&file);
+        let current = match open_file(dir, &path, OFlags::RDONLY) {
+            Ok(f) => f.metadata().map_err(StoreError::new)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(StoreError::new(e)),
+        };
+        let before = original.metadata().map_err(StoreError::new)?;
+        if (current.dev(), current.ino()) != (before.dev(), before.ino()) {
+            return Ok(false);
+        }
+        unlinkat(dir, path, AtFlags::empty()).map_err(StoreError::new)?;
+        dir.sync_all().map_err(StoreError::new)?;
+        self.root.check()?;
+        Ok(true)
     }
 }
 
@@ -379,7 +412,10 @@ impl FileStore for DirectoryStore {
     type Partial = DirectoryPartial;
 
     async fn open(&self, file: &FileRef) -> Result<Option<DirectoryReader>, StoreError> {
-        Ok(self.existing(name(file)).await?.map(DirectoryReader))
+        Ok(self
+            .pin(*file)
+            .await?
+            .map(|f| DirectoryReader(tokio::fs::File::from_std(f))))
     }
 
     async fn partial(
@@ -406,7 +442,7 @@ impl FileStore for DirectoryStore {
             .existing(part(file, token))
             .await?
             .map(|file| DirectoryPartial {
-                file,
+                file: tokio::fs::File::from_std(file),
                 store: self.clone(),
             }))
     }
@@ -415,6 +451,10 @@ impl FileStore for DirectoryStore {
         let part = part(file, token);
         let target = name(file);
         self.run(move |dir| {
+            // A cancelled download may release its transfer guard before
+            // this blocking publication finishes. Serialize with eviction.
+            let guard = lock_handle(dir)?;
+            guard.lock_shared()?;
             // Another recovery may publish between opening the partial and renaming it.
             let publish = open_file(dir, &part, OFlags::RDONLY)
                 .and_then(|f| f.sync_all())

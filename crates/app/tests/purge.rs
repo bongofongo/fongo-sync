@@ -287,10 +287,21 @@ async fn an_active_upload_excludes_leave_and_move_until_cancelled() {
     }
 }
 
+async fn on_demand_reader(dir: &Path) -> Library {
+    use fongo_sync_client::sqlite::Fetch;
+    let registry = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .file_fetched("cover", Fetch::OnDemand),
+    ])
+    .unwrap();
+    let mut config = Config::new(options(&dir.join("library.db")), registry);
+    config.state_dir = Some(dir.to_owned());
+    Library::open(config, (), &()).await.unwrap().library
+}
+
 #[tokio::test]
 async fn app_fetch_on_demand_can_publish_alongside_row_sync() {
-    use fongo_sync_client::sqlite::Fetch;
-
     let (server, a, b, source, file) = synced_cover(b"on demand").await;
     let clock = || server.time();
     let id = a.credentials.library_id();
@@ -319,16 +330,8 @@ async fn app_fetch_on_demand_can_publish_alongside_row_sync() {
             .unwrap(),
         [false]
     );
-    let registry = Registry::new(vec![
-        Collection::minted("books", "books", "id")
-            .field("title")
-            .file_fetched("cover", Fetch::OnDemand),
-    ])
-    .unwrap();
-    let mut config = Config::new(options(&b.dir.join("library.db")), registry);
-    config.state_dir = Some(b.dir.clone());
     drop(b.library);
-    let reader = Library::open(config, (), &()).await.unwrap().library;
+    let reader = on_demand_reader(&b.dir).await;
     reader
         .sync(&server, &b.credentials, clock, &mut ())
         .await
@@ -1613,6 +1616,105 @@ mod directory_store {
             }
             result.extend_from_slice(&buf[..n]);
         }
+    }
+
+    #[tokio::test]
+    async fn evict_only_the_checked_copy_and_fetch_it_again() {
+        let bytes = b"on demand cover";
+        let (server, a, b, source, file) = synced_cover(bytes).await;
+        let clock = || server.time();
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::new(dir.path()).await.unwrap();
+        let id = store.ensure_id().await.unwrap();
+        assert_eq!(store.import(Cursor::new(bytes)).await.unwrap(), file);
+        // The only copy must stay while queued, then while named automatically.
+        assert!(
+            !a.library
+                .evict(&server, &a.credentials, &store, clock, file)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            a.library
+                .upload(&server, &a.credentials, &source, clock, 1)
+                .await
+                .unwrap()
+                .done,
+            1
+        );
+        assert!(
+            !a.library
+                .evict(&server, &a.credentials, &store, clock, file)
+                .await
+                .unwrap()
+        );
+        assert_eq!(contents(&store, file).await, bytes);
+
+        drop(b.library);
+        let reader = on_demand_reader(&b.dir).await;
+        let dir = tempfile::tempdir().unwrap();
+        let target = DirectoryStore::new(dir.path()).await.unwrap();
+        let target_id = target.ensure_id().await.unwrap();
+        let evict = || reader.evict(&server, &b.credentials, &target, clock, file);
+        assert!(matches!(evict().await, Err(SyncError::Off)));
+        reader
+            .sync(&server, &b.credentials, clock, &mut ())
+            .await
+            .unwrap();
+        let requests = server.requests();
+        assert!(!evict().await.unwrap());
+        assert_eq!(server.requests(), requests);
+        let fetch = || reader.fetch(&server, &b.credentials, &target, clock, file);
+        assert_eq!(fetch().await.unwrap(), FileStatus::Idle);
+        server.drop_at(Endpoint::Query, 1);
+        assert!(matches!(
+            evict().await,
+            Err(SyncError::Client(ClientError::Transport(_)))
+        ));
+        assert_eq!(contents(&target, file).await, bytes);
+
+        server.hold_nth_on(Endpoint::Query, 1);
+        let mut checking = Box::pin(evict());
+        tokio::select! {
+            result = &mut checking => panic!("expected a server check: {result:?}"),
+            () = server.held() => {}
+        }
+        assert!(matches!(fetch().await, Err(SyncError::Busy)));
+        assert_eq!(target.import(Cursor::new(bytes)).await.unwrap(), file);
+        server.release();
+        assert!(!checking.await.unwrap());
+        assert_eq!(contents(&target, file).await, bytes);
+
+        // An edit can start while the request is in flight. Even if the
+        // check saw the earlier snapshot, eviction must see this commit.
+        server.hold_nth_on(Endpoint::Query, 1);
+        let mut checking = Box::pin(evict());
+        tokio::select! {
+            result = &mut checking => panic!("expected a server check: {result:?}"),
+            () = server.held() => {}
+        }
+        let mut conn = reader.connect().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::query("UPDATE books SET title = 'new title'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        server.release();
+        let (result, committed) = tokio::join!(checking, tx.commit());
+        committed.unwrap();
+        assert!(!result.unwrap());
+        assert_eq!(contents(&target, file).await, bytes);
+        reader
+            .sync(&server, &b.credentials, clock, &mut ())
+            .await
+            .unwrap();
+        assert!(evict().await.unwrap());
+        let reopened = DirectoryStore::reopen(dir.path(), target_id).await.unwrap();
+        assert!(reopened.open(&file).await.unwrap().is_none());
+        assert_eq!(fetch().await.unwrap(), FileStatus::Idle);
+        assert_eq!(contents(&reopened, file).await, bytes);
+        assert_eq!(store.ensure_id().await.unwrap(), id);
+        assert_eq!(contents(&store, file).await, bytes);
     }
 
     #[tokio::test]

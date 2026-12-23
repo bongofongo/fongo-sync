@@ -213,6 +213,88 @@ impl<H: Hooks> Library<H> {
         result.map_err(SyncError::Client)
     }
 
+    /// Removes one completed attachment from this library's private Unix store
+    /// only if [`Self::may_drop`] permits it. Returns true only for a removal.
+    /// A missing file, changed database, concurrent import or replacement
+    /// can return false. Conflicting app transfers return [`SyncError::Busy`].
+    ///
+    /// Coordinate all openers through the same state directory, exclude raw
+    /// client transfers and use the correct store for this library. Coordinate
+    /// new references with eviction as described for [`Self::may_drop`].
+    /// Once the final local check starts it may finish after cancellation.
+    /// On a filesystem error the file may already be gone. Check the store
+    /// before retrying or fetching again.
+    #[cfg(unix)]
+    pub async fn evict<T: Transport>(
+        &self,
+        transport: &T,
+        credentials: &Credentials,
+        store: &crate::DirectoryStore,
+        now: impl Fn() -> u64 + Sync,
+        file: FileRef,
+    ) -> Result<bool, SyncError> {
+        let local = self
+            .transfers
+            .clone()
+            .try_write_owned()
+            .map_err(|_| SyncError::Busy)?;
+        let guard = (local, self.transfer_lock(true)?);
+        let mut conn = self.transfer_connection(credentials.library_id()).await?;
+        let Some(original) = store
+            .pin(file)
+            .await
+            .map_err(|e| SyncError::Client(Error::Store(e)))?
+        else {
+            return Ok(false);
+        };
+        // On this connection only commits from other connections change
+        // data_version. Cover the gap after may_drop's own final check.
+        let version = sqlx::query_scalar::<_, i64>("PRAGMA main.data_version")
+            .fetch_one(&mut conn)
+            .await
+            .map_err(SyncError::Database)?;
+        let allowed = fongo_sync_client::may_drop(
+            &mut conn,
+            self.replica(),
+            transport,
+            credentials,
+            now,
+            &[file.hash],
+        )
+        .await
+        .map_err(SyncError::Client)?;
+        if allowed != [true] {
+            return Ok(false);
+        }
+        // Take the SQLite lock only once the blocking worker is ready.
+        // Cancellation cannot release either lock while unlink is pending.
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            tokio::runtime::Handle::current().block_on(async {
+                let mut tx = conn
+                    .begin_with("BEGIN IMMEDIATE")
+                    .await
+                    .map_err(SyncError::Database)?;
+                let current = sqlx::query_scalar::<_, i64>("PRAGMA main.data_version")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(SyncError::Database)?;
+                let removed = if current == version {
+                    store
+                        .remove_pinned(file, original)
+                        .map_err(|e| SyncError::Client(Error::Store(e)))
+                } else {
+                    Ok(false)
+                };
+                tx.rollback().await.map_err(SyncError::Database)?;
+                removed
+            })
+        })
+        .await
+        .map_err(|e| SyncError::Client(Error::Application(Box::new(e))))?
+    }
+
     /// Reads the transfer queues for a list of attachments in one snapshot,
     /// preserving input order and repeats. No network or file store access.
     /// An upload takes precedence over a download of the same reference.
