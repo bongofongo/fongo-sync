@@ -18,17 +18,17 @@ use crate::state::corrupt;
 /// A value as one tag byte and its bytes: integers and reals as eight big-endian bytes, text as
 /// UTF-8, a reference as its 16-byte id.
 fn encode(value: &Value) -> Vec<u8> {
-    let (tag, bytes): (u8, Vec<u8>) = match value {
-        Value::Null => (0, Vec::new()),
-        Value::Int(n) => (1, n.to_be_bytes().to_vec()),
-        Value::Real(r) => (2, r.to_bits().to_be_bytes().to_vec()),
-        Value::Text(t) => (3, t.as_bytes().to_vec()),
-        Value::Blob(b) => (4, b.clone()),
-        Value::Ref(gid) => (5, gid.0.to_vec()),
+    let (tag, bytes): (u8, &[u8]) = match value {
+        Value::Null => (0, &[]),
+        Value::Int(n) => (1, &n.to_be_bytes()),
+        Value::Real(r) => (2, &r.to_bits().to_be_bytes()),
+        Value::Text(t) => (3, t.as_bytes()),
+        Value::Blob(b) => (4, b),
+        Value::Ref(gid) => (5, &gid.0),
     };
     let mut out = Vec::with_capacity(1 + bytes.len());
     out.push(tag);
-    out.extend(bytes);
+    out.extend_from_slice(bytes);
     out
 }
 
@@ -66,24 +66,42 @@ pub(crate) async fn keep(
             .and_then(|c| c.fields.iter().find(|f| f.name == field))
             .is_some_and(|f| f.reports_conflicts)
     };
-    let fields = set_conflicts.iter().flat_map(|s| {
+    // Borrow the values until each insert so a large set never needs a
+    // second owned copy of all of its fields.
+    let single = conflicts.iter().map(|c| {
+        (
+            &c.collection,
+            &c.gid,
+            &c.key,
+            &c.field,
+            &c.base,
+            &c.local,
+            &c.remote,
+            c.remote_won,
+        )
+    });
+    let grouped = set_conflicts.iter().flat_map(|s| {
         s.fields
             .iter()
             .filter(|f| reports(&s.collection, &f.field))
-            .map(|f| Conflict {
-                collection: s.collection.clone(),
-                gid: s.gid,
-                key: s.key.clone(),
-                field: f.field.clone(),
-                base: f.base.clone(),
-                local: f.local.clone(),
-                remote: f.remote.clone(),
-                remote_won: s.remote_won,
+            .map(|f| {
+                (
+                    &s.collection,
+                    &s.gid,
+                    &s.key,
+                    &f.field,
+                    &f.base,
+                    &f.local,
+                    &f.remote,
+                    s.remote_won,
+                )
             })
     });
+    // Finish the borrowing iterator before the first await so the sync
+    // future remains Send. Only references and the winner flag are copied.
+    let entries: Vec<_> = single.chain(grouped).collect();
     let mut batch: Option<i64> = None;
-    let fields: Vec<_> = fields.collect();
-    for c in conflicts.iter().chain(&fields) {
+    for (collection, gid, key, field, base, local, remote, remote_won) in entries {
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO main.fongo_client_conflicts
                 (library, batch, collection, gid, key, field, base, local, remote, remote_won)
@@ -94,14 +112,14 @@ pub(crate) async fn keep(
         )
         .bind(&library.0[..])
         .bind(batch)
-        .bind(&c.collection)
-        .bind(&c.gid.0[..])
-        .bind(c.key.as_deref())
-        .bind(&c.field)
-        .bind(c.base.as_ref().map(encode))
-        .bind(encode(&c.local))
-        .bind(encode(&c.remote))
-        .bind(c.remote_won)
+        .bind(collection)
+        .bind(&gid.0[..])
+        .bind(key.as_deref())
+        .bind(field)
+        .bind(base.as_ref().map(encode))
+        .bind(encode(local))
+        .bind(encode(remote))
+        .bind(remote_won)
         .fetch_one(&mut *conn)
         .await?;
         batch.get_or_insert(id);
@@ -119,38 +137,45 @@ pub(crate) async fn pending(
     library: LibraryId,
     mut current: Batches,
 ) -> Result<(Batches, Option<i64>), Error> {
-    let rows = sqlx::query(
+    // Keep the high water mark and the reports in one SQLite snapshot.
+    // The final aggregate includes skipped batches, even when all the
+    // conflicts are already in memory. Stream only the remaining payloads.
+    let skip = serde_json::to_string(&current.keys().collect::<Vec<_>>())
+        .expect("integer arrays serialise");
+    let mut rows = sqlx::query(
         "SELECT batch, collection, gid, key, field, base, local, remote, remote_won, id
-           FROM main.fongo_client_conflicts WHERE library = ? ORDER BY id",
+           FROM main.fongo_client_conflicts
+          WHERE library = ?1 AND batch NOT IN (SELECT value FROM json_each(?2))
+          UNION ALL
+         SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, max(id)
+           FROM main.fongo_client_conflicts WHERE library = ?1
+          ORDER BY id",
     )
     .bind(&library.0[..])
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut saved = Batches::new();
+    .bind(skip)
+    .fetch(conn);
     let mut through = None;
-    for r in rows {
-        let id = r.try_get::<i64, _>(9)?;
-        through = Some(id);
-        let batch: i64 = r.try_get(0)?;
-        if current.contains_key(&batch) {
+    while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+        let r = row?;
+        let Some(batch) = r.try_get::<Option<i64>, _>(0)? else {
+            through = r.try_get(9)?;
             continue;
-        }
-        let gid: Vec<u8> = r.try_get(2)?;
-        let base: Option<Vec<u8>> = r.try_get(5)?;
+        };
+        let gid: &[u8] = r.try_get(2)?;
+        let base: Option<&[u8]> = r.try_get(5)?;
         let conflict = Conflict {
             collection: r.try_get(1)?,
-            gid: Gid(<[u8; 16]>::try_from(gid.as_slice())
+            gid: Gid(<[u8; 16]>::try_from(gid)
                 .map_err(|_| corrupt("a kept conflict's gid is not 16 bytes"))?),
             key: r.try_get(3)?,
             field: r.try_get(4)?,
-            base: base.as_deref().map(decode).transpose()?,
-            local: decode(&r.try_get::<Vec<u8>, _>(6)?)?,
-            remote: decode(&r.try_get::<Vec<u8>, _>(7)?)?,
+            base: base.map(decode).transpose()?,
+            local: decode(r.try_get(6)?)?,
+            remote: decode(r.try_get(7)?)?,
             remote_won: r.try_get(8)?,
         };
-        saved.entry(batch).or_default().0.push(conflict);
+        current.entry(batch).or_default().0.push(conflict);
     }
-    current.append(&mut saved);
     Ok((current, through))
 }
 
@@ -190,6 +215,53 @@ mod tests {
         for bad in [&[][..], &[0, 1], &[1, 0], &[3, 0xff], &[5, 1], &[6]] {
             assert!(decode(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A sync can already hold the largest batch in memory. Its last
+    /// saved field still determines how far to forget this library.
+    #[tokio::test]
+    async fn a_large_current_batch_still_advances_the_forget_boundary() {
+        use sqlx::Connection;
+        let mut conn = SqliteConnection::connect(":memory:").await.unwrap();
+        sqlx::query(crate::state::CONFLICTS)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let lib = LibraryId([1; 16]);
+        let insert = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+            INSERT INTO fongo_client_conflicts
+            (library, batch, collection, gid, field, local, remote, remote_won)
+            SELECT ?2, ?3, 'books', zeroblob(16), 'title', x'00', ?4, 1 FROM n";
+        let rows = 256;
+        for (count, library, batch, size) in [
+            (2, lib, 1, 0),
+            (rows, lib, 3, 16384),
+            (1, LibraryId([2; 16]), rows + 3, 0),
+        ] {
+            let blob = encode(&Value::Blob(vec![7; size]));
+            sqlx::query(insert)
+                .bind(count)
+                .bind(&library.0[..])
+                .bind(batch)
+                .bind(blob)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let current = Batches::from([(3, Batch::default())]);
+        let (reports, through) = pending(&mut conn, lib, current).await.unwrap();
+        assert_eq!(through, Some(rows + 2));
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[&1].0.len(), 2);
+        assert!(reports[&3].0.is_empty());
+        forget(&mut conn, lib, through.unwrap()).await.unwrap();
+        let (empty, through) = pending(&mut conn, lib, Batches::new()).await.unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(through, None);
+        let (other, _) = pending(&mut conn, LibraryId([2; 16]), Batches::new())
+            .await
+            .unwrap();
+        assert_eq!(other.len(), 1);
     }
 
     #[test]
