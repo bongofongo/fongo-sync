@@ -357,10 +357,9 @@ struct State {
     /// Whether the database holds the kernel's tables, once looked at.
     installed: Option<bool>,
     running: bool,
-    /// Moved on by [`Scheduler::anew`] and [`Scheduler::forget`]: a run begun before ends without
-    /// effect.
+    /// A run begun before a join, forget or successful resume ends without effect.
     epoch: u64,
-    /// Counts [`Scheduler::stop`]: a run that succeeds ends only a stop recorded before it began.
+    /// A run may clear or replace only a stop recorded before it began.
     stops: u64,
 }
 
@@ -603,12 +602,14 @@ impl Scheduler {
         state.kept.failures = 0;
         state.kept.stopped = Some(KeptStop::of(stop, &self.version));
         state.kept.stopped_at = Some(self.now());
+        state.kept.stop_generation = Some(state.next_generation());
         state.stops += 1;
         self.keep(&mut state, "could not record that automatic sync stopped");
     }
 
     /// Starts automatic syncs again, with one due at once, where `solved` says that what stopped
-    /// them was put right, as after a renewal or a rejoin. A failure to record is logged.
+    /// them was put right, as after a renewal or a rejoin. A sync already running finishes
+    /// without changing the resumed schedule. A failure to record is logged.
     pub async fn resume(&self, solved: impl FnOnce(Stop) -> bool + Send + 'static) {
         self.locked(move |s, lock| s.resume_under(solved, lock))
             .await;
@@ -625,6 +626,8 @@ impl Scheduler {
         state.kept.stopped_at = None;
         state.kept.failures = 0;
         state.kept.ended_at = None;
+        state.kept.stop_generation = Some(state.next_generation());
+        state.epoch += 1;
         self.keep(
             &mut state,
             "could not record that automatic sync may start again",
@@ -818,13 +821,20 @@ impl Scheduler {
             }
             return false;
         }
-        if kept.stopped.is_some()
-            && (&kept.stopped, kept.stopped_at) != (&state.kept.stopped, state.kept.stopped_at)
+        // An older writer has no stop generation. Its reason and time still
+        // distinguish a new refusal, and a resume clears the last end time.
+        let changed =
+            kept.stop_generation.is_some() && kept.stop_generation != state.kept.stop_generation;
+        let resumed = kept.stopped.is_none()
+            && kept.ended_at.is_none()
+            && (changed || state.kept.stopped.is_some());
+        if kept.forgotten || resumed {
+            state.epoch += 1;
+        } else if kept.stopped.is_some()
+            && (changed
+                || (&kept.stopped, kept.stopped_at) != (&state.kept.stopped, state.kept.stopped_at))
         {
             state.stops += 1;
-        }
-        if kept.forgotten {
-            state.epoch += 1;
         }
         state.kept = Kept {
             forgotten: false,
@@ -958,11 +968,7 @@ impl Scheduler {
     /// what was changed holds anyway, and is written again at the next ask. Nothing is written
     /// over a newer build's file or another library's ([`FileState::LeftBehind`]).
     fn write_past(&self, state: &mut State) -> std::io::Result<()> {
-        state.kept.generation = state
-            .kept
-            .generation
-            .max(state.file_generation)
-            .saturating_add(1);
+        state.kept.generation = state.next_generation();
         let written = if matches!(state.file, FileState::Newer | FileState::LeftBehind) {
             Ok(())
         } else {
@@ -1089,6 +1095,13 @@ impl Shared {
 }
 
 impl State {
+    fn next_generation(&self) -> u64 {
+        self.kept
+            .generation
+            .max(self.file_generation)
+            .saturating_add(1)
+    }
+
     fn new(library: LibraryId) -> State {
         State {
             library,
@@ -1237,23 +1250,25 @@ impl Run {
         seen.last_unsent = None;
         seen.notices_taken = seen.notices_taken.max(self.notices);
         let now = scheduler.now();
+        let next = state.next_generation();
+        let newer_stop = state.stops != self.stops;
         let kept = &mut state.kept;
         if let Some(mark) = self.started {
             kept.started = Some(KeptMark::of(mark));
         }
         kept.ended_at = Some(now);
         match ended {
+            _ if newer_stop => {}
             None => {
                 kept.failures = 0;
-                if state.stops == self.stops {
-                    state.kept.stopped = None;
-                    state.kept.stopped_at = None;
-                }
+                kept.stopped = None;
+                kept.stopped_at = None;
             }
             Some(Ended::Stopped(stop)) => {
                 kept.failures = 0;
                 kept.stopped = Some(KeptStop::of(stop, &scheduler.version));
                 kept.stopped_at = Some(now);
+                kept.stop_generation = Some(next);
             }
             Some(_) => kept.failures = kept.failures.saturating_add(1),
         }
@@ -1345,6 +1360,10 @@ struct Kept {
     failures: u32,
     stopped: Option<KeptStop>,
     stopped_at: Option<i64>,
+    /// Generation of the last refusal or explicit resume. Two refusals can
+    /// share both reason and time, and a setting change advances only generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_generation: Option<u64>,
 }
 
 impl Kept {
@@ -1493,6 +1512,7 @@ fn read(dir: &Path) -> Read {
         failures: parse(&fields, "failures", &mut whole).unwrap_or(0),
         stopped: parse(&fields, "stopped", &mut whole),
         stopped_at: parse(&fields, "stopped_at", &mut whole),
+        stop_generation: parse(&fields, "stop_generation", &mut whole),
     };
     Read::Kept { kept, whole, bytes }
 }

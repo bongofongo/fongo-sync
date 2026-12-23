@@ -762,8 +762,26 @@ async fn the_kept_schedule_is_layout_one() {
             "failures": 0,
             "stopped": { "stop": "needs_update", "version": "1.0" },
             "stopped_at": t,
+            "stop_generation": 3,
         })
     );
+
+    // Earlier layout-one writers recorded only the reason and time.
+    let mut earlier = kept;
+    earlier.as_object_mut().unwrap().remove("stop_generation");
+    std::fs::write(
+        d.dir.join(SCHEDULE_FILE),
+        serde_json::to_vec(&earlier).unwrap(),
+    )
+    .unwrap();
+    d.reopen("1.0");
+    let schedule = d.schedule().await;
+    assert!(!schedule.automatic);
+    assert_eq!(schedule.stopped_by, Some(Stop::NeedsUpdate));
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+    d.scheduler.resume(|s| s == Stop::NeedsUpdate).await;
+    d.scheduler.set_automatic(true).await.unwrap();
+    assert!(d.ran(&server).await);
 }
 
 /// Health follows what the scheduler sees: syncing while a sync it began runs, and what the last
@@ -1754,6 +1772,7 @@ async fn another_process() {
             ["off"] => scheduler.set_automatic(false).await.unwrap(),
             ["on"] => scheduler.set_automatic(true).await.unwrap(),
             ["stop"] => scheduler.stop(Stop::DeviceRemoved).await,
+            ["resume"] => scheduler.resume(|_| true).await,
             ["forget"] => scheduler.forget().await.unwrap(),
             ["anew", library] => scheduler.anew(LibraryId::from_hex(library).unwrap()).await,
             ["look"] => scheduler.resume(|_| false).await,
@@ -1884,6 +1903,65 @@ async fn a_stop_another_process_recorded_during_a_run_outlives_its_success() {
     run.end(&Ok::<_, Error>(())).await;
     assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
     assert_eq!(kept(&d)["stopped"]["stop"], "device_removed");
+}
+
+/// A late answer about the subscription must not make a removed device poll again.
+#[tokio::test]
+async fn a_late_refusal_keeps_a_stop_recorded_during_the_run() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "late-refusal", base()).await;
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    run.end(&Err::<(), _>(Chosen(Ended::Stopped(Stop::LibraryLapsed))))
+        .await;
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+    d.reopen("1.0");
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+}
+
+/// The same refusal can be reported again in the same millisecond. An unrelated
+/// setting change must still let a success clear a stop it began with.
+#[tokio::test]
+async fn a_late_success_keeps_a_stop_repeated_elsewhere_at_the_same_time() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "late-success", base()).await;
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("stop");
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("off");
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(d.status(), Status::Idle);
+    assert_eq!(kept(&d)["only_when_asked"], true);
+}
+
+/// A renewal makes a sync due immediately even if an older attempt times out.
+#[tokio::test]
+async fn a_late_cancellation_does_not_delay_a_resumed_sync() {
+    let server = TestServer::new();
+    for elsewhere in [false, true] {
+        let mut d = opened_and_synced(&server, &format!("late-cancel-{elsewhere}"), base()).await;
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        if elsewhere {
+            let mut other = Other::start(&d);
+            other.tell("stop");
+            other.tell("resume");
+        } else {
+            d.scheduler.stop(Stop::LibraryLapsed).await;
+            d.scheduler.resume(|_| true).await;
+        }
+        drop(run);
+        assert_eq!(d.schedule().await.why, Some(Due::Open));
+        assert_eq!(kept(&d)["failures"], 0);
+        assert!(d.ran(&server).await);
+    }
 }
 
 /// Forgetting writes the library's forgotten schedule past every generation, which a scheduler
