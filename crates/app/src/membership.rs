@@ -142,6 +142,21 @@ pub trait CredentialStore: Send + Sync {
     /// Removes the identity stored; where none is, does nothing.
     fn remove(&self) -> impl Future<Output = Result<(), BoxError>> + Send;
 
+    /// Removes an identity that failed to load during [`Library::leave`].
+    /// The library calls the returned function under the sync lock if uninstall
+    /// fails, then calls neither removal method again on that attempt. On success
+    /// [`Self::remove_next`] can finish any deferred cleanup. By default this
+    /// calls [`Self::remove`] and cannot undo it.
+    fn remove_unloaded(
+        &self,
+    ) -> impl Future<Output = Result<impl FnOnce() -> Result<(), BoxError> + Send, BoxError>> + Send
+    {
+        async {
+            self.remove().await?;
+            Ok(|| Ok(()))
+        }
+    }
+
     /// The identity of the library a move goes to, if any is stored. One that cannot be read as an
     /// identity at all, as one the store would not have written, is none; one whose secrets cannot
     /// be read now, as in a keychain that is locked, is an error.
@@ -416,8 +431,8 @@ impl<H: Hooks> Library<H> {
     /// removal. If uninstalling fails or detects a newer layout after identity
     /// removal, the library tries to restore the identity it loaded before leaving.
     /// If loading failed, it checks for database contention before removing the
-    /// identity. Another connection can still take a lock during removal. In that
-    /// case there is no copy to restore and the caller should retry the leave.
+    /// identity. If uninstall then fails, [`CredentialStore::remove_unloaded`]
+    /// lets stores such as [`crate::IdentityFile`] restore a keychain reference.
     ///
     /// A later create or join makes this device a new one, which adopts the rows here as a join
     /// does: joining the same library again duplicates, on every device, each row that has no
@@ -439,34 +454,37 @@ impl<H: Hooks> Library<H> {
             Installed::Absent => true,
             _ => false,
         };
-        let identity = match store.load().await {
-            Ok(identity) => identity,
-            Err(_) if absent => None,
-            Err(_) => {
-                // A locked keychain leaves no identity to restore. Check for
-                // writers and, in rollback journal mode, readers that would
-                // block COMMIT. Release the lock before calling the store,
-                // which can wait for user input or use SQLite itself.
-                let mut tx = conn
-                    .begin_with("BEGIN EXCLUSIVE")
-                    .await
-                    .map_err(KernelError::from)
-                    .map_err(MembershipError::Kernel)?;
-                let installed = replica
-                    .installed_state(&mut tx)
-                    .await
-                    .map_err(MembershipError::Kernel)?;
-                tx.rollback()
-                    .await
-                    .map_err(KernelError::from)
-                    .map_err(MembershipError::Kernel)?;
-                if let Installed::Newer(found) = installed {
-                    return Err(MembershipError::NewerKernel { found });
-                }
-                None
+        let loaded = store.load().await;
+        let (identity, restore) = if loaded.is_err() && !absent {
+            // A locked keychain leaves no identity to restore. Check for
+            // writers and, in rollback journal mode, readers that would
+            // block COMMIT. Release the lock before calling the store,
+            // which can wait for user input or use SQLite itself.
+            let mut tx = conn
+                .begin_with("BEGIN EXCLUSIVE")
+                .await
+                .map_err(KernelError::from)
+                .map_err(MembershipError::Kernel)?;
+            let installed = replica
+                .installed_state(&mut tx)
+                .await
+                .map_err(MembershipError::Kernel)?;
+            tx.rollback()
+                .await
+                .map_err(KernelError::from)
+                .map_err(MembershipError::Kernel)?;
+            if let Installed::Newer(found) = installed {
+                return Err(MembershipError::NewerKernel { found });
             }
+            let restore = store
+                .remove_unloaded()
+                .await
+                .map_err(MembershipError::Store)?;
+            (None, Some(restore))
+        } else {
+            store.remove().await.map_err(MembershipError::Store)?;
+            (loaded.ok().flatten(), None)
         };
-        store.remove().await.map_err(MembershipError::Store)?;
         if store
             .load()
             .await
@@ -487,10 +505,12 @@ impl<H: Hooks> Library<H> {
                 Ok::<(), KernelError>(())
             }
             .await;
-            if uninstalled.is_err()
-                && let Some(identity) = &identity
-            {
-                keep(store, identity).await?;
+            if uninstalled.is_err() {
+                if let Some(restore) = restore {
+                    restore().map_err(MembershipError::Store)?;
+                } else if let Some(identity) = &identity {
+                    keep(store, identity).await?;
+                }
             }
             uninstalled.map_err(|e| match e {
                 KernelError::NewerLayout { found, .. } => MembershipError::NewerKernel { found },
@@ -704,5 +724,71 @@ pub(crate) async fn drop_next<S: CredentialStore>(store: &S) -> Result<(), Membe
     match store.load_next().await.map_err(MembershipError::Store)? {
         None => Ok(()),
         Some(_) => Err(MembershipError::NotRemoved),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, IdentityFile, KeychainError, MemoryKeychain};
+    use fongo_sync_client::sqlite::Registry;
+    use fongo_sync_testkit::TestServer;
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::{sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn a_writer_after_the_leave_check_does_not_orphan_a_locked_keychain_item() {
+        let dir = std::env::temp_dir().join(format!("fongo-late-writer-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("library.db"))
+            .create_if_missing(true)
+            .busy_timeout(Duration::ZERO);
+        let mut config = Config::new(options, Registry::new(vec![]).unwrap());
+        config.state_dir = Some(dir.clone());
+        let library = Library::open(config, (), &()).await.unwrap().library;
+        let server = TestServer::new();
+        let keychain = Arc::new(MemoryKeychain::new());
+        let store = IdentityFile::new(&dir).with_keychain(keychain.clone());
+        let created = library
+            .create(&server, "https://sync.example.org", &store, None, || {
+                server.time()
+            })
+            .await
+            .unwrap();
+        let mut conn = library.connect().await.unwrap();
+        keychain.fail(Some(KeychainError::Unavailable));
+        // Pause between removal and uninstall, after the initial lock check.
+        let guard = library.notice_turn.lock().await;
+        let mut leave = Box::pin(library.leave(&store));
+        tokio::select! {
+            result = &mut leave => panic!("unexpected early leave result {result:?}"),
+            waited = tokio::time::timeout(Duration::from_secs(5), async {
+                while store.path().exists() { tokio::task::yield_now().await; }
+            }) => waited.unwrap(),
+        }
+        let writer = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        drop(guard);
+        let result = leave.await;
+        writer.rollback().await.unwrap();
+        keychain.fail(None);
+        assert!(
+            matches!(result, Err(MembershipError::Kernel(_))),
+            "{result:?}"
+        );
+        assert!(store.path().exists(), "lost keychain reference");
+        assert!(!store.keychain_items_left().unwrap());
+        let saved = store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.credentials.device_id(),
+            created.credentials.device_id()
+        );
+        library
+            .sync(&server, &saved.credentials, || server.time(), &mut ())
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        drop(library);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

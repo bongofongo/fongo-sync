@@ -821,8 +821,12 @@ If a locked keychain prevents `Library::leave` from loading the identity,
 the app checks that SQLite can take the lock needed to remove the sync tables
 before deleting the identity file. If the database is already busy and the
 wait times out, the file stays in place. The app releases this lock before
-calling the credential store. A later database failure can still interrupt
-the leave after removal. Retry `leave` to finish in that case.
+calling the credential store. If removing the sync tables then fails,
+`IdentityFile` tries to restore the file that points to the keychain item.
+It defers keychain cleanup until the database commit succeeds. Custom
+stores can implement `CredentialStore::remove_unloaded` for similar recovery.
+By default they remove the identity without restoring it. If the process
+stops partway through removal, retry `leave` to finish.
 
 Before remaking a library, following another device or finishing an interrupted
 move, the app checks that its registry is compatible with the database. If a

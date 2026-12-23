@@ -484,13 +484,13 @@ impl IdentityFile {
         written
     }
 
-    async fn remove_identity(&self, file: &str) -> Result<(), IdentityError> {
+    fn unlink_identity(&self, file: &str) -> Result<Option<String>, IdentityError> {
         // Obtain the directory handle before changing either the identity or
         // the cleanup list. A missing state directory has nothing to remove.
         #[cfg(unix)]
         let directory = match File::open(self.dir.join(".")) {
             Ok(dir) => dir,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(IdentityError::Io(e)),
         };
         let decoded = self.before_change(file)?;
@@ -513,6 +513,11 @@ impl IdentityFile {
         // Retry this step even when an earlier attempt already unlinked it.
         #[cfg(unix)]
         directory.sync_all().map_err(IdentityError::Io)?;
+        Ok(also)
+    }
+
+    async fn remove_identity(&self, file: &str) -> Result<(), IdentityError> {
+        let also = self.unlink_identity(file)?;
         if !self.tidy(also).await {
             tracing::warn!(
                 "the keychain could not be asked to remove this device's secret; a later write removes it"
@@ -854,6 +859,27 @@ impl CredentialStore for IdentityFile {
     /// [`IdentityFile::keychain_items_left`] tells of it until a later write deletes it.
     async fn remove(&self) -> Result<(), BoxError> {
         Ok(self.remove_identity(IDENTITY_FILE).await?)
+    }
+
+    async fn remove_unloaded(
+        &self,
+    ) -> Result<impl FnOnce() -> Result<(), BoxError> + Send, BoxError> {
+        // Leave holds the sync lock. Keep only the public reference, deferring
+        // keychain cleanup to remove_next once the uninstall has committed.
+        let reference = if self.before_change(IDENTITY_FILE)?.and_then(named).is_some() {
+            let bytes = Zeroizing::new(std::fs::read(self.path()).map_err(IdentityError::Io)?);
+            self.unlink_identity(IDENTITY_FILE)?;
+            Some(bytes)
+        } else {
+            self.remove().await?;
+            None
+        };
+        Ok(move || {
+            if let Some(bytes) = reference {
+                write_file(&self.dir, IDENTITY_FILE, &bytes).map_err(IdentityError::Io)?;
+            }
+            Ok(())
+        })
     }
 
     /// The identity in [`NEXT_IDENTITY_FILE`]. One that is not one this build reads, or names a
