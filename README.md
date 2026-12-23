@@ -1085,11 +1085,17 @@ during this check, the next run can verify the complete local copy even if
 the server has since lost the attachment. Both `download` and `fetch` still need
 the server’s capabilities response with file support enabled.
 
+Use a connection with no open transaction for `upload`, `download`, `fetch`,
+`finish_download` and `may_drop`. Each checks the connection first and returns
+`Error::ConnectionUnsound` if a transaction is open. This keeps file acceptance
+and server requests outside transactions the caller could roll back.
+
 While offline, call `finish_download(conn, replica, library_id, store, now, file)`
 with a clock returning Unix seconds. It checks a queued file without a network
 request, even during backoff. It can finish a complete local copy after the
 store becomes available again. Missing chunks wait for a later online transfer.
-It never requests an on-demand file. Check `FileStore::open` before showing
+It never requests an on-demand file or creates state for a new library.
+An existing queue from an older build may need a layout upgrade. Check `FileStore::open` before showing
 the attachment because `FileStatus::Idle` can also mean nothing is queued.
 A live lease returns `FileStatus::Downloading`. After a crash, offline recovery
 can finish a file marked for acceptance once the lease expires. An unmarked

@@ -422,6 +422,25 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
     .bind(&library.0[..])
     .execute(&mut *conn)
     .await?;
+    check_moved(conn, library).await
+}
+
+/// Opens an existing download queue without creating client state for a
+/// library. Older queues still need their normal layout upgrade.
+pub(crate) async fn existing_queue(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<bool, Error> {
+    match layout(conn).await? {
+        Layout::None => return Ok(false),
+        Layout::Current => {}
+        _ => prepare(conn).await?,
+    }
+    check_moved(conn, library).await?;
+    Ok(true)
+}
+
+async fn check_moved(conn: &mut SqliteConnection, library: LibraryId) -> Result<(), Error> {
     let moved: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT moved_to FROM main.fongo_client_moved WHERE library = ?")
             .bind(&library.0[..])

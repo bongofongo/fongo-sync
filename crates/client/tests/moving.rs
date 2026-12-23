@@ -939,6 +939,11 @@ async fn a_library_moved_from_is_refused_and_the_outbox_goes_to_the_new_one() {
     moved_away(a.upload(&server).await, new.library_id());
     moved_away(a.download(&server).await, new.library_id());
     moved_away(a.fetch(&server, cover).await, new.library_id());
+    moved_away(
+        fongo_sync_client::finish_download(&mut a.conn, &a.replica, old, &a.store, now, cover)
+            .await,
+        new.library_id(),
+    );
     let dropped = may_drop(
         &mut a.conn,
         &a.replica,

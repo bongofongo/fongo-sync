@@ -1326,6 +1326,104 @@ async fn a_complete_partial_is_verified_even_after_the_server_loses_the_blob() {
 }
 
 #[tokio::test]
+async fn offline_recovery_without_a_queue_needs_no_write_or_new_library_state() {
+    let (server, [mut a, _]) = blob_server().await;
+    let file = FileRef::of(b"unqueued");
+    let tables = async |a: &mut Dev| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'fongo_client_%'",
+        )
+        .fetch_one(&mut a.conn)
+        .await
+        .unwrap()
+    };
+    assert_eq!(tables(&mut a).await, 0);
+    assert_eq!(a.offline(file, server.time()).await, FileStatus::Idle);
+    assert_eq!(tables(&mut a).await, 0);
+
+    a.sync(&server).await.unwrap();
+    sqlx::query("PRAGMA query_only = ON")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(a.offline(file, server.time()).await, FileStatus::Idle);
+    let other = fongo_sync_client::protocol::LibraryId([9; 16]);
+    assert_eq!(
+        fongo_sync_client::finish_download(&mut a.conn, &a.replica, other, &a.store, now, file,)
+            .await
+            .unwrap(),
+        FileStatus::Idle
+    );
+}
+
+#[tokio::test]
+async fn online_file_operations_refuse_an_open_transaction_before_any_request() {
+    let (server, [mut a, _]) = blob_server().await;
+    let file = FileRef::of(b"unqueued");
+    let before = server.with(|s| s.requests.len());
+    sqlx::query("BEGIN").execute(&mut a.conn).await.unwrap();
+    let refused = |result: Result<_, Error>| {
+        assert!(
+            matches!(result, Err(Error::ConnectionUnsound { .. })),
+            "{result:?}"
+        );
+    };
+    refused(a.upload(&server).await);
+    refused(a.download(&server).await);
+    assert!(matches!(
+        a.fetch(&server, file).await,
+        Err(Error::ConnectionUnsound { .. })
+    ));
+    assert!(matches!(
+        may_drop(
+            &mut a.conn,
+            &a.replica,
+            &server,
+            &a.credentials,
+            now,
+            &[file.hash]
+        )
+        .await,
+        Err(Error::ConnectionUnsound { .. })
+    ));
+    sqlx::query("ROLLBACK").execute(&mut a.conn).await.unwrap();
+    assert_eq!(server.with(|s| s.requests.len()), before);
+    assert_eq!(a.store.with(|s| s.ops), 0);
+    assert!(a.download(&server).await.is_ok());
+}
+
+#[tokio::test]
+async fn offline_recovery_cannot_accept_before_the_callers_transaction_commits() {
+    use sqlx::Connection;
+    let (server, [mut a, mut b]) = blob_server().await;
+    let file = a.write("Romola", "cover", &bytes(41, 123)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.store.with(|s| s.away_on_read = true);
+    assert_eq!(b.download(&server).await.unwrap().away, 1);
+    b.store.with(|s| s.away_on_read = false);
+    let mut tx = b.conn.begin().await.unwrap();
+    let result = fongo_sync_client::finish_download(
+        &mut tx,
+        &b.replica,
+        b.credentials.library_id(),
+        &b.store,
+        || server.time(),
+        file,
+    )
+    .await;
+    tx.rollback().await.unwrap();
+    assert!(b.accepted().is_empty());
+    assert!(
+        matches!(result, Err(Error::ConnectionUnsound { .. })),
+        "{result:?}"
+    );
+    assert_eq!(b.offline(file, server.time()).await, FileStatus::Idle);
+    assert_eq!(b.accepted(), [(file, true)]);
+}
+
+#[tokio::test]
 async fn offline_recovery_does_not_request_an_on_demand_file() {
     let (server, [mut a, mut b]) = blob_server().await;
     let file = a.write("Romola", "text", &bytes(40, 123)).await;

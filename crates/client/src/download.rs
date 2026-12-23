@@ -416,6 +416,8 @@ async fn accepted(
 /// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
 /// request that failed never left this device: an earlier request of the same call may have reached
 /// the server and been acted on. Treat it as any other transport failure.
+///
+/// Requires a connection with no open transaction. See [`crate::check_connection`].
 #[allow(clippy::too_many_arguments)]
 pub async fn download<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
@@ -426,6 +428,7 @@ pub async fn download<T: Transport, S: FileStore>(
     now: impl Fn() -> u64 + Sync,
     max_files: usize,
 ) -> Result<TransferReport, Error> {
+    crate::check_connection(conn).await?;
     let run = begin(conn, replica, transport, credentials, &now).await?;
     let mut report = TransferReport {
         offered: run.caps.blobs,
@@ -479,6 +482,8 @@ pub async fn download<T: Transport, S: FileStore>(
 /// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
 /// request that failed never left this device: an earlier request of the same call may have reached
 /// the server and been acted on. Treat it as any other transport failure.
+///
+/// Requires a connection with no open transaction. See [`crate::check_connection`].
 pub async fn fetch<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -488,6 +493,7 @@ pub async fn fetch<T: Transport, S: FileStore>(
     now: impl Fn() -> u64 + Sync,
     file: FileRef,
 ) -> Result<FileStatus, Error> {
+    crate::check_connection(conn).await?;
     let library = credentials.library_id();
     let asked_at = now();
     let asked = write(conn, async |tx: &mut SqliteConnection| {
@@ -535,6 +541,8 @@ pub async fn fetch<T: Transport, S: FileStore>(
 /// for acceptance can be finished offline once the lease expires. The store
 /// must still pass the whole-file check. Store failures are handled as in
 /// [`download`].
+///
+/// Requires a connection with no open transaction. See [`crate::check_connection`].
 pub async fn finish_download<S: FileStore>(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -543,17 +551,17 @@ pub async fn finish_download<S: FileStore>(
     now: impl Fn() -> u64 + Sync,
     file: FileRef,
 ) -> Result<FileStatus, Error> {
-    write(conn, async |tx: &mut SqliteConnection| {
-        state::ensure(tx, library).await
-    })
-    .await?;
-    let run = Local {
-        replica,
-        library,
-        clock: &now,
-        token: random_request_nonce().map_err(|_| Error::Randomness)?,
-    };
+    crate::check_connection(conn).await?;
+    if !state::existing_queue(conn, library).await? {
+        return Ok(FileStatus::Idle);
+    }
     if let Some(row) = queue::row(conn, Queue::Downloads, library, &file).await? {
+        let run = Local {
+            replica,
+            library,
+            clock: &now,
+            token: random_request_nonce().map_err(|_| Error::Randomness)?,
+        };
         match claim(conn, &run, &file, Selection::Local).await? {
             Claimed::Gone => {}
             Claimed::Busy { chunks_done } => {
@@ -968,6 +976,8 @@ async fn verified<P: PartialFile>(partial: &mut P, file: &FileRef) -> Result<boo
 /// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
 /// request that failed never left this device: an earlier request of the same call may have reached
 /// the server and been acted on. Treat it as any other transport failure.
+///
+/// Requires a connection with no open transaction. See [`crate::check_connection`].
 pub async fn may_drop<T: Transport>(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -976,6 +986,7 @@ pub async fn may_drop<T: Transport>(
     now: impl Fn() -> u64 + Sync,
     hashes: &[ContentHash],
 ) -> Result<Vec<bool>, Error> {
+    crate::check_connection(conn).await?;
     let library = credentials.library_id();
     let (queued, modes, quiet, shown) = write(conn, async |tx: &mut SqliteConnection| {
         state::ensure(tx, library).await?;
