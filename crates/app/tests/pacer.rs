@@ -114,6 +114,39 @@ async fn a_sync_starts_from_what_writers_held_and_writers_from_what_a_sync_held(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_writer_reported_during_a_pause_extends_the_wait() {
+    let pacer = pacer();
+    write(&pacer, 300 * MS).await;
+    let (waited, ()) = tokio::join!(waits(&pacer), async {
+        sleep(100 * MS).await;
+        pacer.after_another_writer();
+    });
+    assert_eq!(waited, 250 * MS);
+    assert_eq!(waits(&pacer).await, Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_beyond_the_clock_range_can_be_cancelled() {
+    let pacer = Pacer::new(MS, Duration::MAX);
+    write(&pacer, MS).await;
+    assert!(tokio::time::timeout(MS, pacer.ready()).await.is_err());
+    pacer.after_another_writer();
+    assert!(tokio::time::timeout(MS, pacer.ready()).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transaction_can_spend_the_last_of_a_large_hold() {
+    let pacer = Pacer::new(Duration::MAX, 150 * MS);
+    pacer.synced(Duration::MAX - MS);
+    let hold = pacer.begin();
+    assert!(!hold.spent());
+    advance(2 * MS).await;
+    assert!(hold.spent());
+    hold.end();
+    assert_eq!(waits(&pacer).await, 150 * MS);
+}
+
+#[tokio::test(start_paused = true)]
 async fn after_another_writer_the_next_leaves_the_lock_free_first() {
     let pacer = pacer();
     pacer.after_another_writer();

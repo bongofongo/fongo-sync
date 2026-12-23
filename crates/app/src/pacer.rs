@@ -59,8 +59,8 @@ struct State {
     held: Duration,
     /// When the last of their transactions ended.
     ended: Option<Instant>,
-    /// Until when they leave it free.
-    free_until: Option<Instant>,
+    /// Start of the latest requested pause. Its end may be beyond the clock's range.
+    pause_started: Option<Instant>,
 }
 
 impl Default for Pacer {
@@ -92,30 +92,30 @@ impl Pacer {
 
     /// Waits until a writer may take the lock: where writers have held it for the hold since
     /// they last left it free, until the pause has passed since the last of them ended, and after
-    /// [`Pacer::after_another_writer`], until the pause has passed since that call.
+    /// [`Pacer::after_another_writer`], until the pause has passed since that call,
+    /// even if it came while this writer was waiting.
     ///
     /// Call it in the writer's turn, right before it takes the lock: what it waits for is what
     /// the writers before it held.
     pub async fn ready(&self) {
-        if let Some(until) = self.free_until() {
-            tokio::time::sleep_until(until).await;
+        while let Some(left) = self.remaining_pause() {
+            tokio::time::sleep(left).await;
         }
     }
 
     /// Whether [`Pacer::ready`] would answer at once.
     pub(crate) fn is_ready(&self) -> bool {
-        self.free_until()
-            .is_none_or(|until| until <= Instant::now())
+        self.remaining_pause().is_none()
     }
 
-    fn free_until(&self) -> Option<Instant> {
+    fn remaining_pause(&self) -> Option<Duration> {
         let mut state = self.state();
         if state.held >= self.hold {
             state.held = Duration::ZERO;
-            let free = state.ended.map(|ended| ended + self.pause);
-            state.free_until = state.free_until.max(free);
+            state.pause_started = state.pause_started.max(state.ended);
         }
-        state.free_until
+        let left = self.pause.saturating_sub(state.pause_started?.elapsed());
+        (!left.is_zero()).then_some(left)
     }
 
     /// Starts counting a transaction that has just taken the lock, after [`Pacer::ready`]. The
@@ -163,7 +163,7 @@ impl Pacer {
     /// lock free for the pause first.
     pub fn after_another_writer(&self) {
         let mut state = self.state();
-        state.free_until = state.free_until.max(Some(Instant::now() + self.pause));
+        state.pause_started = Some(Instant::now());
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -183,7 +183,7 @@ impl Hold<'_> {
     /// Whether this transaction has used what is left of the hold, and should commit before it
     /// writes more.
     pub fn spent(&self) -> bool {
-        self.pacer.state().held + self.began.elapsed() >= self.pacer.hold
+        self.pacer.state().held.saturating_add(self.began.elapsed()) >= self.pacer.hold
     }
 
     /// Ends the transaction's hold. Dropping it does the same.
@@ -193,7 +193,7 @@ impl Hold<'_> {
 impl Drop for Hold<'_> {
     fn drop(&mut self) {
         let mut state = self.pacer.state();
-        state.held += self.began.elapsed();
+        state.held = state.held.saturating_add(self.began.elapsed());
         state.ended = Some(Instant::now());
     }
 }

@@ -1430,7 +1430,7 @@ impl<A: Apply> Steps<'_, A> {
     /// A write that began at `began` has committed.
     pub(crate) fn committed(&mut self, began: Instant) {
         self.committed = true;
-        self.held += began.elapsed();
+        self.held = self.held.saturating_add(began.elapsed());
     }
 
     /// Collects local writes in steps of [`Pace::collect`] rows, each a transaction of its own,
