@@ -4397,6 +4397,79 @@ async fn a_content_kept_far_ahead_goes_up_while_the_look_is_behind() {
     }
 }
 
+/// An upload pauses in the store after claiming a row. A second run takes
+/// over after expiry, then the first finishes while the second is still open.
+async fn upload_cleanup_after_takeover(missing: bool) {
+    let (server, [mut a, joined]) = blob_server().await;
+    let path = support::scratch("upload-takeover").join("b.db");
+    let mut b = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+    let data = bytes(172, 900);
+    let file = b.store.put(&data);
+    if missing {
+        // Only the server check queued this file, so losing the local
+        // copy would normally remove its upload.
+        a.book("Middlemarch", "text", file).await;
+        a.sync(&server).await.unwrap();
+    } else {
+        b.book("Middlemarch", "text", file).await;
+    }
+    b.sync(&server).await.unwrap();
+    b.upload_up_to(&server, 0).await.unwrap();
+    assert_eq!(b.queue("fongo_client_uploads").await.len(), 1);
+    let mut other = Dev {
+        conn: SqliteConnectOptions::new()
+            .filename(path)
+            .connect()
+            .await
+            .unwrap(),
+        replica: Replica::new(registry(Fetch::Automatic)),
+        credentials: b.credentials.clone(),
+        store: b.store.clone(),
+    };
+    let store = b.store.clone();
+    let stop = || {
+        store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+        store.gate(Step::Open)
+    };
+    let original = stop();
+    let mut first = Box::pin(b.upload(&server));
+    tokio::select! {
+        () = original.reached() => {}
+        result = &mut first => panic!("first upload did not pause: {result:?}"),
+    }
+    server.advance(601);
+    let replacement = stop();
+    let mut second = Box::pin(other.upload(&server));
+    tokio::select! {
+        () = replacement.reached() => {}
+        result = &mut second => panic!("replacement did not pause: {result:?}"),
+    }
+    if missing {
+        store.evict(&file);
+    }
+    original.release();
+    first.await.unwrap();
+    assert_eq!(complete(&server, &b, &file), !missing);
+    let rows = b.queue("fongo_client_uploads").await;
+    assert_eq!(rows.len(), 1, "the old upload deleted its replacement");
+    assert!(rows[0].held);
+    store.put(&data);
+    replacement.release();
+    assert_eq!(second.await.unwrap().done, 1);
+    assert!(complete(&server, &b, &file));
+    assert!(b.queue("fongo_client_uploads").await.is_empty());
+}
+
+#[tokio::test]
+async fn late_upload_success_keeps_the_replacement_lease() {
+    upload_cleanup_after_takeover(false).await;
+}
+
+#[tokio::test]
+async fn late_upload_store_miss_keeps_the_replacement_lease() {
+    upload_cleanup_after_takeover(true).await;
+}
+
 /// An upload another run holds is left in the queue when the look finds the server holds its
 /// content complete, as uploaded by another device; it goes once that run's hold runs out.
 #[tokio::test]

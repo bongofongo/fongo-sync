@@ -316,28 +316,38 @@ pub(crate) async fn row(
     found.as_ref().map(|r| row_of(queue, r)).transpose()
 }
 
-/// Deletes the upload of `row.file` while it was queued no more times than when it was read, and
-/// otherwise lets go of `token`'s hold on it.
-pub(crate) async fn done(
+pub(crate) enum UploadEnd {
+    Complete,
+    /// Only an upload queued by the periodic server check can be
+    /// forgotten when the local copy disappears.
+    Missing,
+}
+
+/// A stalled run can return after another run has claimed the same file,
+/// even without a change to `added`. Only remove or release our own row.
+pub(crate) async fn finish_upload(
     conn: &mut SqliteConnection,
     library: LibraryId,
     row: &Queued,
     token: &[u8; 16],
+    end: UploadEnd,
 ) -> Result<(), Error> {
-    for sql in [
+    let removed = sqlx::query(
         "DELETE FROM main.fongo_client_uploads
-          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND added = ?4",
-        "UPDATE main.fongo_client_uploads SET lease_owner = NULL
-          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND lease_owner IS ?5",
-    ] {
-        sqlx::query(sql)
-            .bind(&library.0[..])
-            .bind(&row.file.hash.0[..])
-            .bind(size_of(&row.file)?)
-            .bind(row.added)
-            .bind(&token[..])
-            .execute(&mut *conn)
-            .await?;
+          WHERE library = ? AND hash = ? AND size = ? AND added = ?
+            AND lease_owner IS ? AND (heal = 1 OR ?)",
+    )
+    .bind(&library.0[..])
+    .bind(&row.file.hash.0[..])
+    .bind(size_of(&row.file)?)
+    .bind(row.added)
+    .bind(&token[..])
+    .bind(matches!(end, UploadEnd::Complete))
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if removed == 0 {
+        release(conn, Queue::Uploads, library, &row.file, token).await?;
     }
     Ok(())
 }
@@ -364,33 +374,6 @@ pub(crate) async fn complete(
     .await?
     .rows_affected();
     Ok(done == 1)
-}
-
-/// Deletes the upload of `row.file`, which only the look at the contents the state refers to
-/// queued, while it is still so and was queued no more times than when it was read, and otherwise
-/// lets go of `token`'s hold on it.
-pub(crate) async fn forget(
-    conn: &mut SqliteConnection,
-    library: LibraryId,
-    row: &Queued,
-    token: &[u8; 16],
-) -> Result<(), Error> {
-    for sql in [
-        "DELETE FROM main.fongo_client_uploads
-          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND added = ?4 AND heal = 1",
-        "UPDATE main.fongo_client_uploads SET lease_owner = NULL
-          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND lease_owner IS ?5",
-    ] {
-        sqlx::query(sql)
-            .bind(&library.0[..])
-            .bind(&row.file.hash.0[..])
-            .bind(size_of(&row.file)?)
-            .bind(row.added)
-            .bind(&token[..])
-            .execute(&mut *conn)
-            .await?;
-    }
-    Ok(())
 }
 
 /// Seconds a run's hold on a file lasts unless renewed; a run that crashed holds it no longer.

@@ -1194,7 +1194,9 @@ only ever accepts bytes that were checked whole, whatever the timing of runs on 
 connections or processes. A lease only spares duplicate work. Uploads and downloads
 take or renew a lease for ten minutes. If the device clock moves back and a lease
 ends more than ten minutes in the future, the client treats it as expired. This
-also applies when finding and finishing downloads offline.
+also applies when finding and finishing downloads offline. If an upload stalls
+and another run takes over, the old run can still finish its request. Its
+result cannot remove the replacement's queue entry or release its lease.
 
 The client records each transfer failure and schedules its retry in one
 transaction. For failures with exponential backoff, the first wait is one

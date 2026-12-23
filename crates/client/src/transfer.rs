@@ -25,7 +25,7 @@ use crate::begin::writing;
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::files::{self, id_limit};
-use crate::queue::{self, FileRefusal, Leased, Queue, Queued, Retry};
+use crate::queue::{self, FileRefusal, Leased, Queue, Queued, Retry, UploadEnd};
 use crate::rpc::{Body, Rpc, json};
 use crate::state;
 use crate::store::{FileReader, FileStore};
@@ -450,8 +450,11 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// asked about less than a day before, one this device queued as it sealed it or as a claim found
 /// it missing, whose claim already named it to the server, or one queued under an earlier layout.
 ///
-/// One run at a time works on a file, across connections and processes: a run that finds another
-/// holding it leaves it alone. A store failure, or an answer this build does not expect, about
+/// A run leaves a file alone while another run holds its lease, across connections
+/// and processes. If a stalled upload finishes after a takeover, it leaves the
+/// replacement's queue entry intact.
+///
+/// A store failure, or an answer this build does not expect, about
 /// one file sets that file aside with the same backoff, and the run goes on with the next; a
 /// file the store cannot serve now ([`crate::StoreError::not_now`]) is left due as it was, and
 /// the run takes the next in its place. It
@@ -562,7 +565,7 @@ pub async fn upload<T: Transport, S: FileStore>(
                 // again where it holds it then.
                 Outcome::Park(Some(FileRefusal::NotHeld), _) if row.heal => {
                     write(conn, async |tx: &mut SqliteConnection| {
-                        queue::forget(tx, library, row, token).await
+                        queue::finish_upload(tx, library, row, token, UploadEnd::Missing).await
                     })
                     .await?;
                 }
@@ -794,7 +797,7 @@ async fn uploaded<T: Transport, N: Fn() -> u64 + Sync>(
 ) -> Result<(), Error> {
     let (library, replica, now, token) = (run.library, run.replica, run.now(), &run.token);
     write(conn, async |tx: &mut SqliteConnection| {
-        queue::done(tx, library, row, token).await?;
+        queue::finish_upload(tx, library, row, token, UploadEnd::Complete).await?;
         if replica.refers(tx, &[row.file.hash]).await? == [false] {
             files::add_candidates(tx, library, &[row.file.hash], now).await?;
         }
