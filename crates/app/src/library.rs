@@ -59,7 +59,8 @@ pub struct Config {
     pub pacer: Arc<Pacer>,
     /// How a sync goes on when one round cannot finish it.
     pub rounds: Rounds,
-    /// Directory for the [`crate::SyncLock`] that keeps syncs and membership changes apart.
+    /// Directory for the [`crate::SyncLock`] that keeps syncs and membership changes apart
+    /// and the [`crate::TRANSFER_LOCK_FILE`] that coordinates transfers and migrations.
     /// Give every opener of the same database the same directory. Without one, only a
     /// [`Library`] and its clones share a turn. Separate opens can run concurrently even in
     /// one process.
@@ -295,6 +296,13 @@ fn busy(code: i32) -> bool {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OpenError {
+    /// A pending migration needs exclusive access to the transfer lock.
+    /// Retry the open when the conflicting operation finishes.
+    #[error("another operation is using the library during a pending update")]
+    Busy,
+    /// The migration could not open or lock the transfer lock file.
+    #[error("the library's attachment lock could not be taken for its update")]
+    Lock(#[source] std::io::Error),
     #[error("the library's database could not be opened")]
     Database(#[source] sqlx::Error),
     /// Change capture could not be suspended before the migrations, so none ran: they would have
@@ -592,6 +600,11 @@ impl<H: Hooks> Library<H> {
     ///   [`OPEN_STEP_ROWS`], which also takes the first step of an upgrade of the kernel's
     ///   tables. [`Opened::more`] says whether steps remain for [`Library::settle`].
     ///
+    /// With [`Config::state_dir`] set, a pending migration takes exclusive
+    /// transfer access before collecting edits. A conflict returns [`OpenError::Busy`]
+    /// without running the migration. An open without pending migrations does
+    /// not take the transfer lock.
+    ///
     /// On a synced library a newer client layout stops collection before hooks
     /// with [`Problem::Files`]. Pending migrations fail with [`OpenError::CannotPause`].
     /// Where the database records exactly one client library, open and migration
@@ -652,6 +665,15 @@ impl<H: Hooks> Library<H> {
             collect_before: None,
         };
         if pending {
+            // Take the lock before any preparation can change the queues.
+            // The initial pending check may race another opener, so migrate
+            // still checks again under SQLite's write lock.
+            let _transfers = self
+                .exclusive_transfer_guard()
+                .map_err(|error| match error {
+                    SyncError::Lock(e) => OpenError::Lock(e),
+                    _ => OpenError::Busy,
+                })?;
             if opened.synced {
                 self.collect_before(conn, &mut opened).await;
             }

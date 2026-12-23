@@ -1273,6 +1273,14 @@ that check, open can install the current registry even when the schema
 is already up to date. If sync was removed before the opening step acquired
 the write lock, `Opened::synced` is false.
 
+When a migration is pending, `Library::open` takes exclusive access to
+`transfers.lock` in `Config::state_dir` before collecting edits and holds
+it through the migration transaction. An active transfer or another
+conflicting operation returns `OpenError::Busy` before preparation starts.
+Retry the open after the operation finishes. `OpenError::Lock` means the
+lock file could not be opened or locked. An open with no pending migration
+does not take this lock.
+
 After sync is uninstalled, `Library::settle` can return without taking
 SQLite’s write lock. If a step finds that another connection uninstalled
 sync between steps, the result counts the steps and rows already committed
@@ -1597,8 +1605,10 @@ the library checks the installed registry, client layout, membership and
 the registry, layout and schema before selecting a page. A schema hook refusal
 returns `SyncError::Prepare(Problem::Hook(_))`. Recovery wraps that error in
 `fongo_sync_client::Error::Application`. These checks release the snapshot
-before file or network I/O. They do not prevent a later migration. Coordinate
-migrations with ongoing transfers across app processes.
+before file or network I/O. Use the same `Config::state_dir` for every
+opener so that migrations through `Library::open` cannot overlap these
+operations. Coordinate migrations yourself when using direct SQL, older
+builds without this lock or independent openers without a state directory.
 
 To manage space used by completed files, check the upload queue locally and
 ask which copies can be removed now. Both methods leave the files in place.
@@ -1633,15 +1643,15 @@ after cancellation. If an error occurs during removal, check `store.open`
 before retrying. Coordinate new references with eviction, including the
 interval between importing bytes and saving their reference.
 
-App transfers and offline recovery share access while leave and library moves
-require exclusive access. A conflict returns `MembershipError::Busy` for a
+App transfers and offline recovery share access while pending migrations,
+leave and library moves require exclusive access. A conflict returns `MembershipError::Busy` for a
 membership change or `SyncError::Busy` for an online transfer. Offline recovery
 wraps the busy error in `fongo_sync_client::Error::Application`. Retry after the
 other operation finishes or is cancelled. Ordinary row sync can still run.
 Give independent opens the same `Config::state_dir` and keep its `transfers.lock`
 file in place. Without that directory only clones of one open coordinate.
 When calling the underlying client directly, stop transfers and recovery
-before leaving, moving a library, evicting files or cleaning up downloads.
+before migrating, leaving, moving a library, evicting files or cleaning up downloads.
 
 After a crash, `library.cleanup_downloads(library_id, &store).await?` removes
 abandoned partial downloads from that library's private `DirectoryStore`.
@@ -1819,9 +1829,10 @@ On Unix, run
 `cargo test --locked -p fongo-sync-app --test purge resume_after_a_downloader_process_exits`
 to test the app across processes over loopback HTTP. The child reopens the device
 identity, SQLite database and checked attachment directory. While its second chunk
-request waits, the parent checks that leave and move completion return busy.
-The child exits without running destructors. The OS releases the transfer lock,
-but the download lease still applies. The test advances the server clock, recovers
+request waits, the parent can reopen the current schema, while a pending
+migration, leave and move completion all return busy. The child exits without
+running destructors. The OS releases the transfer lock and the parent migrates
+the database while the download lease still applies. The test advances the server clock, recovers
 the first chunk offline and checks that only the remaining chunk transfers on retry.
 
 Run `cargo test --locked -p fongo-sync-app --test purge resume_after_an_uploader_process_exits`

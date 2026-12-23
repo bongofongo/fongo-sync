@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use fongo_sync_app::{Config, Library, Pacer, SyncError, Synced};
+use fongo_sync_app::{BoxError, Config, Library, Migrations, OpenError, Pacer, SyncError, Synced};
 use fongo_sync_client::protocol::FileRef;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{Apply, Credentials, Error as ClientError, FileStatus, download, upload};
@@ -227,6 +227,80 @@ async fn app_transfers_require_local_sync_state_before_contacting_the_server() {
         b.count("SELECT count(*) FROM sqlite_master WHERE name = 'fongo_client_state'")
             .await,
         0
+    );
+}
+
+#[derive(Default)]
+struct Upgrade {
+    pause: bool,
+    reached: tokio::sync::Notify,
+}
+
+impl Migrations for Upgrade {
+    async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+        Ok(sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(conn)
+            .await?
+            == 0)
+    }
+
+    async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        sqlx::query("PRAGMA user_version = 1").execute(conn).await?;
+        if self.pause {
+            self.reached.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+}
+
+fn upgrade_config(dir: &Path) -> Config {
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir.to_owned());
+    config
+}
+
+#[tokio::test]
+async fn a_pending_migration_excludes_transfers_until_cancelled() {
+    let (server, a, _, source, _) = synced_cover(b"ready to upload").await;
+    let paused = Upgrade {
+        pause: true,
+        ..Upgrade::default()
+    };
+    let mut opening = Box::pin(Library::open(upgrade_config(&a.dir), (), &paused));
+    tokio::select! {
+        result = &mut opening => panic!("migration ended early: {result:?}"),
+        () = paused.reached.notified() => {}
+    }
+    let requests = server.requests();
+    let upload = || {
+        a.library
+            .upload(&server, &a.credentials, &source, || server.time(), 1)
+    };
+    assert!(matches!(upload().await, Err(SyncError::Busy)));
+    assert_eq!(server.requests(), requests);
+    drop(opening);
+    let opened = Library::open(upgrade_config(&a.dir), (), &Upgrade::default())
+        .await
+        .unwrap();
+    assert!(opened.migrated);
+    assert_eq!(a.count("PRAGMA user_version").await, 1);
+    assert_eq!(upload().await.unwrap().done, 1);
+}
+
+#[tokio::test]
+async fn a_migration_reports_a_broken_lock_path_without_running() {
+    let server = TestServer::new();
+    let a = shelf("broken-migration-lock", new_library(&server).await.unwrap()).await;
+    std::fs::create_dir(a.dir.join(fongo_sync_app::TRANSFER_LOCK_FILE)).unwrap();
+    let result = Library::open(upgrade_config(&a.dir), (), &Upgrade::default()).await;
+    assert!(matches!(result, Err(OpenError::Lock(_))), "{result:?}");
+    assert_eq!(a.count("PRAGMA user_version").await, 0);
+    assert!(
+        !Library::open(upgrade_config(&a.dir), (), &())
+            .await
+            .unwrap()
+            .migrated
     );
 }
 
@@ -2509,6 +2583,14 @@ mod directory_store {
                 Err(SyncError::Busy)
             ));
         }
+        // A second process may open the current schema, but a pending
+        // update cannot change it while this download is using it.
+        let ordinary = Library::open(upgrade_config(dir), (), &()).await.unwrap();
+        assert!(!ordinary.migrated);
+        assert!(matches!(
+            Library::open(upgrade_config(dir), (), &Upgrade::default()).await,
+            Err(OpenError::Busy)
+        ));
         assert!(matches!(
             reader.leave(&identity).await,
             Err(MembershipError::Busy)
@@ -2534,6 +2616,11 @@ mod directory_store {
         exclusive.try_lock().unwrap();
         drop(exclusive);
 
+        let upgraded = Library::open(upgrade_config(dir), (), &Upgrade::default())
+            .await
+            .unwrap();
+        assert!(upgraded.migrated);
+        let reader = upgraded.library;
         let requests = server.requests();
         let target = DirectoryStore::reopen(dir.join("files"), id).await.unwrap();
         assert!(target.open(&file).await.unwrap().is_none());

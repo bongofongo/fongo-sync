@@ -12,8 +12,9 @@ use sqlx::{Connection, SqliteConnection};
 use crate::library::require_synced;
 use crate::{Hooks, Library, MembershipError, Problem, SyncError};
 
-/// Shared by app attachment transfers and held exclusively during a leave or
-/// move. Keep this file in place for the lifetime of the state directory.
+/// Shared by app attachment transfers and held exclusively during migrations,
+/// leave, moves, eviction and download cleanup. Keep this file in place for
+/// the lifetime of the state directory.
 pub const TRANSFER_LOCK_FILE: &str = "transfers.lock";
 
 async fn data_version(conn: &mut SqliteConnection) -> Result<i64, SyncError> {
@@ -57,18 +58,25 @@ impl<H: Hooks> Library<H> {
         Ok((local, self.transfer_lock(false)?))
     }
 
-    pub(crate) fn exclude_transfers(
+    pub(crate) fn exclusive_transfer_guard(
         &self,
-    ) -> Result<(tokio::sync::RwLockWriteGuard<'_, ()>, Option<File>), MembershipError> {
+    ) -> Result<(tokio::sync::OwnedRwLockWriteGuard<()>, Option<File>), SyncError> {
         let local = self
             .transfers
-            .try_write()
-            .map_err(|_| MembershipError::Busy)?;
-        let file = self.transfer_lock(true).map_err(|error| match error {
-            SyncError::Lock(e) => MembershipError::Lock(e),
-            _ => MembershipError::Busy,
-        })?;
-        Ok((local, file))
+            .clone()
+            .try_write_owned()
+            .map_err(|_| SyncError::Busy)?;
+        Ok((local, self.transfer_lock(true)?))
+    }
+
+    pub(crate) fn exclude_transfers(
+        &self,
+    ) -> Result<(tokio::sync::OwnedRwLockWriteGuard<()>, Option<File>), MembershipError> {
+        self.exclusive_transfer_guard()
+            .map_err(|error| match error {
+                SyncError::Lock(e) => MembershipError::Lock(e),
+                _ => MembershipError::Busy,
+            })
     }
 
     // Check the registry before invoking application code. An import can
@@ -322,12 +330,7 @@ impl<H: Hooks> Library<H> {
         now: impl Fn() -> u64 + Sync,
         file: FileRef,
     ) -> Result<bool, SyncError> {
-        let local = self
-            .transfers
-            .clone()
-            .try_write_owned()
-            .map_err(|_| SyncError::Busy)?;
-        let guard = (local, self.transfer_lock(true)?);
+        let guard = self.exclusive_transfer_guard()?;
         let (mut conn, version) = self.transfer_connection(credentials.library_id()).await?;
         let Some(original) = store
             .pin(file)
@@ -408,12 +411,7 @@ impl<H: Hooks> Library<H> {
         library: LibraryId,
         store: &crate::DirectoryStore,
     ) -> Result<usize, SyncError> {
-        let local = self
-            .transfers
-            .clone()
-            .try_write_owned()
-            .map_err(|_| SyncError::Busy)?;
-        let guard = (local, self.transfer_lock(true)?);
+        let guard = self.exclusive_transfer_guard()?;
         let (mut conn, _) = self.transfer_connection(library).await?;
         let queued = fongo_sync_client::queued_partials(&mut conn, library).await;
         let _ = conn.close().await;
