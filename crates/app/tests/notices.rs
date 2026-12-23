@@ -485,6 +485,16 @@ async fn what_the_last_round_found_is_kept() {
     let found = a.library.found().await.unwrap().unwrap();
     assert!((before..=after).contains(&found.at), "{found:?}");
     assert!(!found.needs_update && !found.blocked);
+    assert_eq!(found.waiting, Some(0));
+
+    // A round saved before the count was introduced still carries its flags.
+    a.exec(r#"UPDATE fongo_app_meta SET value='{"at":42,"needs_update":true,"blocked":false}' WHERE key='found'"#).await;
+    let old = a.library.found().await.unwrap().unwrap();
+    assert_eq!(old.at, 42);
+    assert!(old.needs_update && !old.blocked);
+    assert_eq!(old.waiting, None);
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.library.found().await.unwrap().unwrap().waiting, Some(0));
 }
 
 /// The upload commits before the last report is saved. A failed save must
@@ -1875,6 +1885,8 @@ async fn a_blocked_delete_and_its_repair_survive_lost_replies_and_reopens() {
 
     let (server, a, b) = blocked_delete().await;
     let accepted = lose_reply(&server, &a).await;
+    // The failed round saved its notices but did not replace the last successful report.
+    assert_eq!(a.library.found().await.unwrap().unwrap().waiting, Some(0));
     let notices = a.notices().await;
     assert_eq!(notices.len(), 2, "{notices:?}");
     a.library.mark_seen_if_unchanged(&notices).await.unwrap();
@@ -1918,9 +1930,15 @@ async fn a_blocked_delete_and_its_repair_survive_lost_replies_and_reopens() {
     a.exec("UPDATE books SET shelf=2").await;
     let repaired = lose_reply(&server, &a).await;
     let a = reopen(a).await;
+    assert_eq!(a.library.found().await.unwrap().unwrap().waiting, Some(2));
+    assert_eq!(b.library.found().await.unwrap().unwrap().waiting, Some(1));
     for peer in [&b, &a] {
         let synced = peer.sync(&server).await.unwrap();
         assert!(synced.last().unwrap().applied.held.is_empty());
+        assert_eq!(
+            peer.library.found().await.unwrap().unwrap().waiting,
+            Some(0)
+        );
         let mut conn = peer.conn().await;
         let key = peer
             .library
@@ -1945,4 +1963,30 @@ async fn a_blocked_delete_and_its_repair_survive_lost_replies_and_reopens() {
     }
     assert_eq!(server.log_len(), repaired);
     assert_eq!(a.notices().await, seen);
+}
+
+#[tokio::test]
+async fn an_idle_scheduler_can_leave_entities_waiting_even_after_notices_are_read() {
+    use fongo_sync_app::{IfDue, Scheduler, Status};
+
+    let (server, a, _b) = blocked_delete().await;
+    let scheduler = Scheduler::new(&a.dir, a.credentials.library_id(), "1");
+    let mut conn = a.conn().await;
+    let result = scheduler
+        .sync_if_due(&mut conn, a.library.replica(), async |_| {
+            a.sync(&server).await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(result, IfDue::Ran(_)), "{result:?}");
+    assert_eq!(scheduler.health().borrow().status, Status::Idle);
+    let found = a.library.found().await.unwrap().unwrap();
+    assert!(!found.blocked);
+    assert_eq!(found.waiting, Some(2));
+    a.library
+        .mark_seen_if_unchanged(&a.notices().await)
+        .await
+        .unwrap();
+    assert_eq!(a.unseen().await, 0);
+    assert_eq!(a.library.found().await.unwrap(), Some(found));
 }

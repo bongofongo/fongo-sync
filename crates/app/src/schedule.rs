@@ -290,7 +290,8 @@ pub enum Status {
     /// while another process holds the lock counts as running until its end is recorded, up to
     /// the lock's wait ([`Scheduler::with_lock_wait`]).
     Syncing,
-    /// The last sync succeeded, or none has ended.
+    /// The last sync succeeded, or none has ended. A success can leave
+    /// entities waiting. See [`crate::Found::waiting`] from [`crate::Library::found`].
     Idle,
     /// Syncs failed in a row, and automatic syncs back off.
     Failing(Backoff),

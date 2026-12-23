@@ -210,6 +210,11 @@ pub struct Found {
     pub needs_update: bool,
     /// Reading stopped at a change from a device the server does not list yet.
     pub blocked: bool,
+    /// Entities still waiting at the end of this round ([`Applied::waiting`]).
+    /// A successful sync can leave rows waiting. Acknowledging notices does
+    /// not change this count. Older builds did not record it (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<usize>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -690,6 +695,7 @@ pub(crate) fn found_of(report: &SyncReport, at: i64) -> Found {
         at,
         needs_update: report.newer.is_some(),
         blocked: report.blocked.is_some(),
+        waiting: Some(report.applied.waiting),
     }
 }
 

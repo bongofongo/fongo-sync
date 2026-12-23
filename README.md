@@ -1590,6 +1590,14 @@ that local transaction using `Rounds` without repeating the network requests. On
 status may be stale and the round's final notices may be missing. The next sync can
 resume from the committed changes.
 
+A scheduler can report `Status::Idle` after a successful sync while SQLite
+still has rows waiting. Read `library.found().await?` after a background
+sync or on reopen. Its `Found::waiting` counts entities still held at the
+end of the last successful round, including those whose notices were read.
+`Some(0)` means that round left none waiting. Older builds saved no count
+(`None`). Use the sync report for individual reasons. A failed round can
+commit changes without updating this snapshot.
+
 To try two app instances on one machine, run
 `cargo test --locked -p fongo-sync-app --test membership two_apps_recover`.
 The [tests](crates/app/tests/membership.rs) use a loopback HTTP server and separate
