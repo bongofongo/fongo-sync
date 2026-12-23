@@ -184,7 +184,8 @@ async fn synced_cover(bytes: &[u8]) -> (TestServer, Shelf, Shelf, MemStore, File
 
 /// Use the app's HTTP transport for membership, sync and file transfers.
 /// The first full chunk reaches the server before the connection closes.
-/// Later the receiver loses the response carrying the last chunk.
+/// The receiver loses the last response, then receives only part of
+/// the body when it retries. Neither failure can publish a partial file.
 #[tokio::test]
 async fn two_apps_resume_both_directions_over_http_after_reopening() {
     use fongo_sync_client::protocol::FILE_CHUNK_LEN;
@@ -282,6 +283,42 @@ async fn two_apps_resume_both_directions_over_http_after_reopening() {
     target.crash(false);
     let (reader, credentials) = b.reopen().await;
     let mut conn = reader.connect().await.unwrap();
+    let saved = target.partials_of(&file);
+    assert!(matches!(saved.as_slice(), [(_, FILE_CHUNK_LEN)]));
+    server.cut_http_body(Endpoint::ChunkDown, 1, last as usize / 2);
+    let cut = download(
+        &mut conn,
+        reader.replica(),
+        &http(),
+        &credentials,
+        &target,
+        clock,
+        1,
+    )
+    .await;
+    let Err(ClientError::Transport(error)) = cut else {
+        panic!("expected an interrupted response body: {cut:?}");
+    };
+    assert!(!error.is_unsent());
+    assert_eq!(
+        error
+            .into_inner()
+            .downcast_ref::<fongo_sync_http::Failure>(),
+        Some(&fongo_sync_http::Failure::Body)
+    );
+    assert_eq!(server.count(Endpoint::ChunkDown), 3);
+    assert_eq!(target.partials_of(&file), saved);
+    assert!(!target.holds(&file));
+    assert!(matches!(
+        file_status(&mut conn, library, &[file]).await.unwrap()[0],
+        FileStatus::ToDownload {
+            chunks_done: 1,
+            chunks: 2,
+            refused: None,
+            ..
+        }
+    ));
+    // The clock is still frozen. No lease or backoff should block the retry.
     let received = download(
         &mut conn,
         reader.replica(),
@@ -297,7 +334,7 @@ async fn two_apps_resume_both_directions_over_http_after_reopening() {
         (received.done, received.waiting, received.bytes),
         (1, 0, last)
     );
-    assert_eq!(server.count(Endpoint::ChunkDown), 3);
+    assert_eq!(server.count(Endpoint::ChunkDown), 4);
     assert_eq!(target.get(&file).as_deref(), Some(bytes.as_slice()));
     assert!(target.partials_of(&file).is_empty());
     assert_eq!(

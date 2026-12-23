@@ -959,8 +959,10 @@ For attachment transfers over loopback HTTP, run
 `cargo test --locked -p fongo-sync-app --test purge two_apps_resume`.
 The test drops a reply after storing the first upload chunk and another when
 returning the second download chunk. Each app reopens its SQLite database
-with a new HTTP client and resumes immediately. The test checks the transferred
-byte counts and the final contents using in-memory file stores.
+with a new HTTP client. On retry, `TestServer::cut_http_body` closes the connection
+halfway through the last chunk while advertising its full length. The receiver
+keeps the first chunk, retries immediately and checks the final contents using
+an in-memory file store.
 Physical devices and a deployed server are separate tests.
 
 ```

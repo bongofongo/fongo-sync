@@ -398,6 +398,27 @@ async fn an_answer_with_no_length_is_refused_once_it_passes_its_limit() {
     assert_eq!(t.send(read(1)).await.unwrap().body.len(), PAGE);
 }
 
+/// A response can end after all payload bytes but before the terminal
+/// HTTP chunk, or while a fixed-length body still has bytes outstanding.
+#[tokio::test]
+async fn truncated_bodies_are_transport_failures_after_send() {
+    let server = Server::start(|seen| {
+        let mut bytes = if seen.target.ends_with("/chunks/0") {
+            http(200, &[], &vec![7; CHUNK])
+        } else {
+            chunked(CHUNK)
+        };
+        bytes.pop();
+        Answer::Bytes(bytes)
+    });
+    let t = transport(&server.origin);
+    for n in [0, 1] {
+        let err = t.send(chunk(n)).await.unwrap_err();
+        assert!(!err.is_unsent());
+        assert_eq!(failure(Err(err)), Some(Failure::Body));
+    }
+}
+
 #[tokio::test]
 async fn an_answer_whose_length_understates_is_read_no_further_than_it_says() {
     let server = Server::start(|seen| {
