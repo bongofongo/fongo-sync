@@ -909,7 +909,7 @@ async fn unseen(
         return Ok(Unseen { version, count: 0 });
     }
     let mut count = 0;
-    visible_unread(conn, version, |_| count += 1).await?;
+    visible_unread(conn, version, None, |_| count += 1).await?;
     Ok(Unseen { version, count })
 }
 
@@ -1078,29 +1078,44 @@ fn decode(data: &str) -> Option<Told> {
     told_from(serde_json::from_str(data).ok()?)
 }
 
-/// Count and acknowledge only notices this build can list. A future kind
-/// or reason may share a revision with a notice the user did see.
+/// Count all visible unread notices in one pass, or visit one page starting
+/// at `from` for acknowledgement. Continue past the last row examined even
+/// when every notice on the page belongs to a newer build.
 async fn visible_unread(
     conn: &mut SqliteConnection,
     up_to: i64,
+    from: Option<i64>,
     mut visit: impl FnMut(i64) + Send,
-) -> Result<(), NoticesError> {
-    // Map to () so counting needs no list of IDs or payloads, even with
-    // an unbounded number of unread conflicts.
-    sqlx::query(&format!(
-        "SELECT id, data FROM main.{NOTICES} WHERE seen < rev AND rev <= ?1 ORDER BY id"
+) -> Result<Option<i64>, NoticesError> {
+    let mut next = None;
+    // Mapping to () keeps the full count independent of the number of rows.
+    let scanned = sqlx::query(&format!(
+        "SELECT id, data FROM main.{NOTICES}
+         WHERE id >= ?2 AND seen < rev AND rev <= ?1 ORDER BY id LIMIT ?3"
     ))
     .bind(up_to)
+    .bind(from.unwrap_or(i64::MIN))
+    .bind(if from.is_some() {
+        MARK_BATCH as i64
+    } else {
+        -1
+    })
     .try_map(|row: sqlx::sqlite::SqliteRow| {
+        let id: i64 = row.try_get(0)?;
+        next = id.checked_add(1);
         if decode(row.try_get(1)?).is_some() {
-            visit(row.try_get(0)?);
+            visit(id);
         }
         Ok(())
     })
     .fetch_all(conn)
     .await
-    .map(drop)
-    .map_err(NoticesError::Database)
+    .map_err(NoticesError::Database)?;
+    Ok(if from.is_some() && scanned.len() == MARK_BATCH {
+        next
+    } else {
+        None
+    })
 }
 
 async fn list(conn: &mut SqliteConnection) -> Result<Vec<Notice>, NoticesError> {
@@ -1222,15 +1237,20 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
             }
         }
         Mark::UpTo(up_to) => {
-            let mut ids = Vec::new();
-            visible_unread(&mut tx, up_to, |id| ids.push(id)).await?;
-            for batch in ids.chunks(MARK_BATCH) {
+            let mut ids = Vec::with_capacity(MARK_BATCH);
+            let mut next = Some(i64::MIN);
+            while next.is_some() {
+                ids.clear();
+                next = visible_unread(&mut tx, up_to, next, |id| ids.push(id)).await?;
+                if ids.is_empty() {
+                    continue;
+                }
                 changed += sqlx::query(&format!(
                     "UPDATE main.{NOTICES} SET seen = rev WHERE rev <= ?1 AND seen < rev
                        AND id IN (SELECT value FROM json_each(?2))"
                 ))
                 .bind(up_to)
-                .bind(serde_json::json!(batch).to_string())
+                .bind(serde_json::json!(ids).to_string())
                 .execute(&mut *tx)
                 .await
                 .map_err(NoticesError::Database)?

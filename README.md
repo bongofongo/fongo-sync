@@ -505,6 +505,9 @@ including its read status. A new conflict over a partial write still gets its ow
 `Told::Conflict` notice. Earlier readers can display a grouped notice as a conflict
 on the first field. If a newer build stores a notice this build cannot display, the
 unread count skips it and `Library::mark_all_seen` leaves it for the newer build.
+When marking all shown notices, the library scans unread rows in ID order
+and holds at most 512 IDs at a time. A page containing only unrecognized
+notices still advances the scan. All pages commit in one transaction.
 
 Adding a field to an existing set, merging two sets, or grouping fields written apart changes
 what the set means. On upgrade each device records such a set again where its writes so far hold

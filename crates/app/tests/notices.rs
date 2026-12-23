@@ -1114,6 +1114,48 @@ async fn unknown_notices_stay_unread_for_the_build_that_understands_them() {
     assert_eq!(*badge.borrow(), after);
 }
 
+/// A page of future notices can sit between visible entries. Scanning
+/// must advance over those IDs without acknowledging them or a later edit.
+#[tokio::test]
+async fn marking_all_skips_whole_pages_of_unknown_notices() {
+    let server = TestServer::new();
+    let a = shelf("future-pages", new_library(&server).await.unwrap()).await;
+    a.library.tell("shelf", "first", "visible").await.unwrap();
+    let last = a.library.tell("shelf", "last", "visible").await.unwrap();
+    let later = a.library.tell("shelf", "later", "visible").await.unwrap();
+    a.exec("UPDATE fongo_app_notices SET id = -9223372036854775808 WHERE id = 1")
+        .await;
+    a.exec("UPDATE fongo_app_notices SET id = 9223372036854775807 WHERE id = 2")
+        .await;
+    a.exec(
+        r#"WITH RECURSIVE rows(n) AS (SELECT 4 UNION ALL SELECT n+1 FROM rows WHERE n < 1537)
+        INSERT INTO fongo_app_notices (id, kind, key, rev, at, data)
+        SELECT n, 'future', n, 1, 0, '{"told":"future"}' FROM rows"#,
+    )
+    .await;
+    let before = a.library.unseen().await.unwrap();
+    assert_eq!(before.count, 3);
+    a.library.mark_all_seen(last.rev).await.unwrap();
+    let after = a.library.unseen().await.unwrap();
+    assert_eq!(
+        after,
+        Unseen {
+            count: 1,
+            version: before.version + 1
+        }
+    );
+    let visible = a.notices().await;
+    assert_eq!(visible[0].shown(), later);
+    assert!(!visible[0].seen && visible[1].seen && visible[2].seen);
+    a.library.mark_all_seen(last.rev).await.unwrap();
+    assert_eq!(a.library.unseen().await.unwrap(), after);
+    assert_eq!(
+        a.count("SELECT count(*) FROM fongo_app_notices WHERE kind = 'future' AND seen < rev")
+            .await,
+        1534
+    );
+}
+
 /// More unread conflicts can survive than fit in one acknowledgement
 /// batch. A failure in a later batch must leave the earlier ones unread.
 #[tokio::test]
