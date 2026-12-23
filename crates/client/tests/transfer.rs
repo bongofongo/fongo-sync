@@ -1150,6 +1150,7 @@ async fn a_download_resumes_after_the_last_durable_chunk() {
             .count()
     });
     assert_eq!(chunks, 1);
+    assert_eq!(b.store.with(|s| s.syncs), 3, "one sync per chunk");
     assert_eq!(b.store.get(&cover), Some(large.clone()));
 
     // A crash that turns unsynced writes into zeros behind a recorded progress: the final check
@@ -1174,6 +1175,50 @@ async fn a_download_resumes_after_the_last_durable_chunk() {
     assert_eq!(b.download(&server).await.unwrap().done, 1);
     assert_eq!(b.store.get(&second), Some(other));
     assert!(b.accepted().iter().all(|(_, right)| *right));
+}
+
+/// A restored partial can be shorter than the queue remembers. Reuse
+/// complete chunks only, including across a second interruption.
+#[tokio::test]
+async fn a_shortened_partial_keeps_its_complete_chunks() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let bytes = bytes(31, 2 * FILE_CHUNK_LEN + 17);
+    let file = a.write("Romola", "cover", &bytes).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+
+    server.fail_if(|r| r.method == Method::Get && r.target.ends_with("/chunks/2"));
+    assert!(matches!(
+        b.download(&server).await,
+        Err(Error::Transport(_))
+    ));
+    server.behave();
+    b.store.with(|s| {
+        let (durable, _) = s.partials.values_mut().next().unwrap();
+        assert_eq!(durable.len(), 2 * FILE_CHUNK_LEN);
+        durable.truncate(FILE_CHUNK_LEN + 13);
+    });
+    b.store.crash(false);
+
+    server.fail_if(|r| r.method == Method::Get && r.target.ends_with("/chunks/1"));
+    assert!(matches!(
+        b.download(&server).await,
+        Err(Error::Transport(_))
+    ));
+    server.behave();
+    assert!(!b.store.holds(&file));
+    assert_eq!(b.queue("fongo_client_downloads").await[0].progress, 1);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(b.store.get(&file), Some(bytes));
+    assert_eq!(
+        server.with(|s| s
+            .requests
+            .iter()
+            .filter(|(method, t)| *method == Method::Get && t.ends_with("/chunks/0"))
+            .count()),
+        1
+    );
 }
 
 /// Chunks served damaged in any way are never accepted: the file waits as damaged, its row kept,

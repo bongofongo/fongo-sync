@@ -68,6 +68,8 @@ pub struct Inner {
     pub open: HashMap<(FileRef, PartialToken), usize>,
     /// Times a partial file was written while another handle was open on it.
     pub shared_writes: usize,
+    /// Successful calls to PartialFile::sync.
+    pub syncs: usize,
     /// Store operations so far.
     pub ops: usize,
     /// The operation with this number fails.
@@ -323,6 +325,7 @@ impl PartialFile for Partial {
         self.store.with(|s| {
             let (durable, live) = s.partials.entry(self.key).or_default();
             *durable = live.clone();
+            s.syncs += 1;
         });
         Ok(())
     }

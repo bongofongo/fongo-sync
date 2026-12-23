@@ -1074,6 +1074,12 @@ member of the library holding its key could complete a blob under a reference wi
 content, and a device that let go of its copy then cannot get the file back (it shows as
 damaged), a limit of this version of the protocol.
 
+After a transfer error releases the file, the next run resumes from the last
+durable chunk. If a restored partial file is shorter than the recorded progress,
+the client keeps its complete chunks and downloads the missing tail. Every
+chunk it writes is synced before progress is recorded. The final check covers
+both the retained and newly downloaded bytes.
+
 A download is assembled in a partial file named by the content and a random token the client
 makes, and recorded on the file's queue row. The store must write a partial file only through
 the handles it gave for that token, keep each token's file apart, finish each write before its

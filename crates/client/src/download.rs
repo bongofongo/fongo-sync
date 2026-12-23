@@ -603,13 +603,18 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let want = (done * chunk_len).min(file.size);
     let len = partial.length().await.map_err(store_error)?;
     if len < want {
-        done = 0;
-        if !progress(run, conn, &file, token, 0).await? {
+        // A restored partial may lag the queue. Keep only complete chunks
+        // from the recorded prefix. Verification still covers the entire file.
+        done = len / chunk_len;
+        if !progress(run, conn, &file, token, done).await? {
             drop(partial);
             discard_unnamed(store, &file, token).await;
             return Ok(Outcome::Elsewhere);
         }
-        partial.truncate(0).await.map_err(store_error)?;
+        partial
+            .truncate(done * chunk_len)
+            .await
+            .map_err(store_error)?;
     } else if len > want {
         partial.truncate(want).await.map_err(store_error)?;
     }
@@ -636,16 +641,17 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             .write_at(n * chunk_len, &plain)
             .await
             .map_err(store_error)?;
-        if info.chunks > 1 {
-            partial.sync().await.map_err(store_error)?;
-            if !progress(run, conn, &file, token, n + 1).await? {
-                drop(partial);
-                discard_unnamed(store, &file, token).await;
-                return Ok(Outcome::Elsewhere);
-            }
+        partial.sync().await.map_err(store_error)?;
+        if info.chunks > 1 && !progress(run, conn, &file, token, n + 1).await? {
+            drop(partial);
+            discard_unnamed(store, &file, token).await;
+            return Ok(Outcome::Elsewhere);
         }
     }
-    partial.sync().await.map_err(store_error)?;
+    if done == info.chunks {
+        // No chunk write above made a possible truncation durable.
+        partial.sync().await.map_err(store_error)?;
+    }
     // This run alone writes through `token`, and writes nothing more from here on.
     let whole = verified(&mut partial, &file).await?;
     drop(partial);
