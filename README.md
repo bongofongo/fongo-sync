@@ -563,6 +563,12 @@ the set's fields that report no conflicts, or, through the client, after a sync 
 its pull: the next sync reports what that one kept of a set conflict field by field, without the
 fields that report no conflicts.
 
+When separate applies encounter both a partial write and a whole set for
+the same local edit, the order matters. A later whole set supersedes the
+earlier field report. A later partial write leaves the whole set in
+`Applied::set_conflicts` and reports the newer field value in
+`Applied::conflicts`. Check both lists when combining edits.
+
 The app library saves one `Told::SetConflict` notice per entity and set in the transaction
 that applied the write. It names the fields in registry order and says which side won.
 Use `Applied::set_conflicts` for the values needed to merge the edits. If a failed send

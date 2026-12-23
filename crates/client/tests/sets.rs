@@ -70,6 +70,7 @@ fn pace(apply: usize, seal: u32) -> Pace {
 struct Paced {
     pace: Pace,
     applies: Vec<usize>,
+    keep: bool,
 }
 
 impl Paced {
@@ -77,6 +78,7 @@ impl Paced {
         Paced {
             pace: pace(apply, seal),
             applies: Vec::new(),
+            keep: true,
         }
     }
 }
@@ -99,7 +101,7 @@ impl Apply for Paced {
     }
 
     fn keeps_conflicts(&self) -> bool {
-        true
+        self.keep
     }
 }
 
@@ -308,6 +310,45 @@ async fn taken_out(peer: &mut Peer) -> Vec<Change> {
         .await
         .unwrap();
     outbox.changes
+}
+
+/// A whole set supersedes an earlier partial report of the same edit.
+/// In the opposite order the later field carries a new remote value.
+#[tokio::test]
+async fn whole_and_partial_conflicts_merge_in_apply_order() {
+    for keep in [true, false] {
+        for whole_first in [true, false] {
+            let server = Server::new();
+            let [mut provider, mut reader] = devices(&server, &SET, &SET).await;
+            read_apart(&server, &mut provider, &mut reader).await;
+            for whole in [whole_first, !whole_first] {
+                if whole {
+                    provider.run(PROVIDED).await;
+                    provider.sync(&server).await.unwrap();
+                } else {
+                    provider
+                        .run("UPDATE item_fields SET value = 'partial'")
+                        .await;
+                    let changes = taken_out(&mut provider).await;
+                    let value = changes.into_iter().find(|c| c.field == "value").unwrap();
+                    append_one_by_one(&server, &provider.credentials, &[value]);
+                }
+                later();
+            }
+            let mut paced = Paced::new(1, 1000);
+            paced.keep = keep;
+            let report = sync_paced(&mut reader, &server, &mut paced).await.unwrap();
+            assert_eq!(report.applied.set_conflicts.len(), 1, "{report:?}");
+            if whole_first {
+                assert_eq!(paced.applies, [3, 1]);
+                assert_eq!(reported_fields(&report), ["value"]);
+                assert_eq!(report.applied.conflicts[0].remote, text("partial"));
+            } else {
+                assert_eq!(paced.applies, [1, 3]);
+                assert!(report.applied.conflicts.is_empty(), "{report:?}");
+            }
+        }
+    }
 }
 
 /// A set write an earlier version cut into one envelope per change is held together past

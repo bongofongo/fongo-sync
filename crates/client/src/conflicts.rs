@@ -5,7 +5,7 @@
 //! its own and then forgets them. A set conflict is kept as the conflicts of its fields that
 //! report conflicts, each on its own; the sync that found it reports it whole, from memory.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
 use fongo_sync_protocol::LibraryId;
 use fongo_sync_sqlite::core::{Gid, Value};
@@ -49,15 +49,15 @@ fn decode(bytes: &[u8]) -> Result<Value, Error> {
 
 /// Keeps what one apply found, after every conflict kept before, in the caller's transaction:
 /// each conflict, and of each set conflict each field that reports conflicts, as a conflict of
-/// its own. Returns the ids of the rows kept for set conflicts, which the sync that keeps them
-/// reports as set conflicts and a later sync, after a failure, reports each on its own.
+/// its own. Returns the batch ID so the current sync can report this
+/// apply from memory with its sets intact.
 pub(crate) async fn keep(
     conn: &mut SqliteConnection,
     library: LibraryId,
     conflicts: &[Conflict],
     set_conflicts: &[SetConflict],
     registry: &Registry,
-) -> Result<Vec<i64>, Error> {
+) -> Result<Option<i64>, Error> {
     let reports = |collection: &str, field: &str| {
         registry
             .collections()
@@ -81,14 +81,9 @@ pub(crate) async fn keep(
                 remote_won: s.remote_won,
             })
     });
-    let rows: Vec<(bool, Conflict)> = conflicts
-        .iter()
-        .map(|c| (false, c.clone()))
-        .chain(fields.map(|c| (true, c)))
-        .collect();
-    let mut of_sets = Vec::new();
     let mut batch: Option<i64> = None;
-    for (of_set, c) in &rows {
+    let fields: Vec<_> = fields.collect();
+    for c in conflicts.iter().chain(&fields) {
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO main.fongo_client_conflicts
                 (library, batch, collection, gid, key, field, base, local, remote, remote_won)
@@ -110,20 +105,20 @@ pub(crate) async fn keep(
         .fetch_one(&mut *conn)
         .await?;
         batch.get_or_insert(id);
-        if *of_set {
-            of_sets.push(id);
-        }
     }
-    Ok(of_sets)
+    Ok(batch)
 }
 
-/// Every conflict kept but those with an id in `skip`, by the apply that found it, in order, and
-/// the last id read, skipped or not.
+pub(crate) type Batch = (Vec<Conflict>, Vec<SetConflict>);
+pub(crate) type Batches = BTreeMap<i64, Batch>;
+
+/// Merge the current sync's whole batches with saved field reports in
+/// commit order. Another sync can add a batch between two of ours.
 pub(crate) async fn pending(
     conn: &mut SqliteConnection,
     library: LibraryId,
-    skip: &HashSet<i64>,
-) -> Result<(Vec<Vec<Conflict>>, Option<i64>), Error> {
+    mut current: Batches,
+) -> Result<(Batches, Option<i64>), Error> {
     let rows = sqlx::query(
         "SELECT batch, collection, gid, key, field, base, local, remote, remote_won, id
            FROM main.fongo_client_conflicts WHERE library = ? ORDER BY id",
@@ -131,16 +126,15 @@ pub(crate) async fn pending(
     .bind(&library.0[..])
     .fetch_all(&mut *conn)
     .await?;
-    let mut out: Vec<Vec<Conflict>> = Vec::new();
-    let mut last = None;
+    let mut saved = Batches::new();
     let mut through = None;
     for r in rows {
         let id = r.try_get::<i64, _>(9)?;
         through = Some(id);
-        if skip.contains(&id) {
+        let batch: i64 = r.try_get(0)?;
+        if current.contains_key(&batch) {
             continue;
         }
-        let batch: i64 = r.try_get(0)?;
         let gid: Vec<u8> = r.try_get(2)?;
         let base: Option<Vec<u8>> = r.try_get(5)?;
         let conflict = Conflict {
@@ -154,15 +148,10 @@ pub(crate) async fn pending(
             remote: decode(&r.try_get::<Vec<u8>, _>(7)?)?,
             remote_won: r.try_get(8)?,
         };
-        if last != Some(batch) {
-            out.push(Vec::new());
-            last = Some(batch);
-        }
-        if let Some(apply) = out.last_mut() {
-            apply.push(conflict);
-        }
+        saved.entry(batch).or_default().0.push(conflict);
     }
-    Ok((out, through))
+    current.append(&mut saved);
+    Ok((current, through))
 }
 
 /// Forgets the conflicts kept through the one with id `through`, which a sync has returned; those
@@ -231,16 +220,33 @@ mod tests {
                 fongo_sync_sqlite::Collection::minted("books", "books", "id").field("a"),
             ])
             .unwrap();
-            let none = HashSet::new();
-            keep(&mut conn, lib, &[c("a"), c("b")], &[], &registry)
+            let first = keep(&mut conn, lib, &[c("a"), c("b")], &[], &registry)
                 .await
+                .unwrap()
                 .unwrap();
             keep(&mut conn, lib, &[c("c")], &[], &registry)
                 .await
                 .unwrap();
+            let third = keep(&mut conn, lib, &[c("d")], &[], &registry)
+                .await
+                .unwrap()
+                .unwrap();
+            let own = Batches::from([
+                (first, (vec![c("a"), c("b")], vec![])),
+                (third, (vec![c("d")], vec![])),
+            ]);
+            let (interleaved, through) = pending(&mut conn, lib, own).await.unwrap();
+            assert_eq!(through, Some(third));
+            assert_eq!(
+                interleaved
+                    .into_values()
+                    .map(|(fields, _)| fields)
+                    .collect::<Vec<_>>(),
+                [vec![c("a"), c("b")], vec![c("c")], vec![c("d")]]
+            );
             // Two syncs on this database read the same kept conflicts.
-            let (_, through_x) = pending(&mut conn, lib, &none).await.unwrap();
-            let (_, through_y) = pending(&mut conn, lib, &none).await.unwrap();
+            let (_, through_x) = pending(&mut conn, lib, Batches::new()).await.unwrap();
+            let (_, through_y) = pending(&mut conn, lib, Batches::new()).await.unwrap();
             // X forgets them.
             forget(&mut conn, lib, through_x.unwrap()).await.unwrap();
             // A later sync's apply keeps a new conflict.
@@ -249,7 +255,7 @@ mod tests {
                 .unwrap();
             // Y, stalled until now, forgets through what it read.
             forget(&mut conn, lib, through_y.unwrap()).await.unwrap();
-            let (left, _) = pending(&mut conn, lib, &none).await.unwrap();
+            let (left, _) = pending(&mut conn, lib, Batches::new()).await.unwrap();
             assert_eq!(
                 left.len(),
                 1,
