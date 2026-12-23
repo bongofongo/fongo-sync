@@ -818,7 +818,7 @@ async fn the_kept_schedule_is_layout_one() {
             "library": d.library().to_hex(),
             "generation": 3,
             "only_when_asked": true,
-            "started": { "node": node, "written": mark.written },
+            "started": { "node": node, "written": mark.written, "examined": mark.written },
             "ended_at": t,
             "failures": 0,
             "stopped": { "stop": "needs_update", "version": "1.0" },
@@ -830,6 +830,10 @@ async fn the_kept_schedule_is_layout_one() {
     // Earlier layout-one writers recorded only the reason and time.
     let mut earlier = kept;
     earlier.as_object_mut().unwrap().remove("stop_generation");
+    earlier["started"]
+        .as_object_mut()
+        .unwrap()
+        .remove("examined");
     std::fs::write(
         d.dir.join(SCHEDULE_FILE),
         serde_json::to_vec(&earlier).unwrap(),
@@ -1769,6 +1773,65 @@ async fn health_shows_the_back_off_of_the_policy_given() {
     );
     assert!(scheduler.forget().await.is_ok());
     assert!(scheduler.forget().await.is_ok(), "nothing to forget");
+}
+
+/// A backup predating the last collection can reuse its count before the
+/// scheduler gets a chance to see the lower count.
+#[tokio::test]
+async fn a_restored_edit_reusing_a_collected_count_is_due_without_an_intermediate_check() {
+    let server = TestServer::new();
+    let t = base();
+    for manual in [false, true] {
+        let name = if manual {
+            "manual-equal"
+        } else {
+            "restored-equal"
+        };
+        let mut d = opened_and_synced(&server, name, t).await;
+        d.device.execute("SAVEPOINT backup").await.unwrap();
+        d.write_at("INSERT INTO books (title) VALUES ('Romola')", t)
+            .await;
+        let settle = ms(d.scheduler.policy().settle);
+        d.set_clock(t + settle);
+        let Device { conn, replica, .. } = &mut d.device;
+        let replica = &*replica;
+        let before = replica.mark(conn).await.unwrap();
+        if manual {
+            let mut run = d.scheduler.begin(conn, replica).await.unwrap();
+            let result = replica.collect(conn).await.map_err(Error::from);
+            result.as_ref().unwrap();
+            run.confirm_collection(conn, replica).await;
+            run.end(&result).await;
+        } else {
+            let collected = d
+                .scheduler
+                .sync_if_due(conn, replica, async |conn| {
+                    replica.collect(conn).await.map_err(Error::from)
+                })
+                .await
+                .unwrap();
+            assert!(matches!(collected, IfDue::Ran(_)));
+        }
+        d.device.execute("ROLLBACK TO backup").await.unwrap();
+        d.device.execute("RELEASE backup").await.unwrap();
+
+        let at = t + settle + 1_000;
+        d.set_clock(at);
+        d.write_at("INSERT INTO books (title) VALUES ('Silas Marner')", at)
+            .await;
+        assert_eq!(
+            d.device.replica.mark(&mut d.device.conn).await.unwrap(),
+            before
+        );
+        assert_eq!(d.schedule().await.why, Some(Due::LocalChanges));
+        assert_eq!(
+            d.not_due(&server).await,
+            (Some(at + settle), Due::LocalChanges)
+        );
+        d.set_clock(at + settle);
+        assert!(d.ran(&server).await);
+        assert_eq!(d.schedule().await.why, Some(Due::Idle));
+    }
 }
 
 /// Rolling the database back leaves the schedule file at the later count.
@@ -3451,15 +3514,18 @@ async fn an_invalid_write_mark_cannot_clear_a_stop_or_enable_automatic_sync() {
     let repaired = kept(&d);
     let path = d.dir.join(SCHEDULE_FILE);
     d.scheduler.notified();
-    for (node, written) in [
-        ("abc".to_owned(), 0),
-        ("zz".repeat(16), 0),
-        ("+1".repeat(16), 0),
-        ("é".repeat(16), 0),
-        ("ab".repeat(16), -1),
+    for (node, written, examined) in [
+        ("abc".to_owned(), 0, None),
+        ("zz".repeat(16), 0, None),
+        ("+1".repeat(16), 0, None),
+        ("é".repeat(16), 0, None),
+        ("ab".repeat(16), -1, None),
+        ("ab".repeat(16), 1, Some(-1)),
+        ("ab".repeat(16), 1, Some(2)),
     ] {
         let mut damaged = repaired.clone();
-        damaged["started"] = serde_json::json!({ "node": node, "written": written });
+        damaged["started"] =
+            serde_json::json!({ "node": node, "written": written, "examined": examined });
         let bytes = serde_json::to_vec(&damaged).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let preview = d.schedule().await;

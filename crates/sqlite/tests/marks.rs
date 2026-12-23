@@ -92,6 +92,7 @@ async fn the_writes_after_a_mark_count_until_a_collect_takes_them() {
 
     let second = r.mark(&mut c).await.unwrap();
     assert!(first < second);
+    assert!(r.examined_mark(&mut c).await.unwrap() < second);
     assert_eq!(r.unsent_since(&mut c, &second).await.unwrap(), None);
     run(&mut c, "UPDATE books SET year = 1871").await;
     let (from_first, to) = r.unsent_since(&mut c, &first).await.unwrap().unwrap();
@@ -100,6 +101,7 @@ async fn the_writes_after_a_mark_count_until_a_collect_takes_them() {
     assert!(from_first >= b && from_first == from_second && from_second == to);
 
     sync(&r, &mut c, false).await;
+    assert!(r.examined_mark(&mut c).await.unwrap() >= second);
     assert_eq!(r.unsent_since(&mut c, &first).await.unwrap(), None);
 }
 

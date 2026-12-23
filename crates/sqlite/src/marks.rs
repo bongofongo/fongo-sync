@@ -88,6 +88,22 @@ impl Replica {
         .await
     }
 
+    /// The last write through which collection has examined every edit,
+    /// including rows held back. If this is at least the mark taken when
+    /// a sync started, SQLite itself excludes all those edits from
+    /// [`Self::unsent_since`] even when asked from a count of zero.
+    pub async fn examined_mark(&self, conn: &mut SqliteConnection) -> Result<Mark> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                state(db)?.current()?;
+                let mut mark = current_mark(db)?;
+                mark.written = examined(db, mark.written)?;
+                Ok(mark)
+            })
+        })
+        .await
+    }
+
     /// When the capture triggers stamped the first and the last of the local writes counted after
     /// `since` that no collect has taken, in milliseconds since the Unix epoch; `None` when there
     /// are none. What a collect took and no acknowledgement has cleared yet is

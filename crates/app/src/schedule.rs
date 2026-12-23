@@ -536,6 +536,9 @@ impl Scheduler {
         };
         let mut run = run.started(conn, replica).await;
         let result = sync(conn, &mut run).await;
+        if result.is_ok() {
+            run.confirm_collection(conn, replica).await;
+        }
         run.end(&result).await;
         result.map(IfDue::Ran)
     }
@@ -1036,7 +1039,7 @@ impl Scheduler {
     fn begin_if_due(
         &self,
         lock: &Lock,
-        mark: Mark,
+        mark: Start,
         found: PendingWrites,
         observed_at: i64,
     ) -> Begun {
@@ -1289,14 +1292,23 @@ impl State {
     }
 }
 
-/// The mark local writes are counted from: as the last sync began.
-fn since(kept: &Kept) -> Mark {
+/// The sync's starting mark and the portion known to have been examined.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Start {
+    mark: Mark,
+    examined: Option<i64>,
+}
+
+fn since(kept: &Kept) -> Start {
     kept.started
         .as_ref()
         .and_then(KeptMark::mark)
-        .unwrap_or(Mark {
-            node: [0; 16],
-            written: 0,
+        .unwrap_or(Start {
+            mark: Mark {
+                node: [0; 16],
+                written: 0,
+            },
+            examined: None,
         })
 }
 
@@ -1311,14 +1323,21 @@ struct PendingWrites {
 async fn unsent(
     conn: &mut SqliteConnection,
     replica: &Replica,
-    since: &Mark,
+    since: &Start,
 ) -> Result<PendingWrites, sqlite::Error> {
     match replica.installed_state(conn).await? {
         Installed::Current | Installed::Suspended(_) => {
-            let (current, times) = replica.unsent_since_with_mark(conn, since).await?;
+            // Once collection covered the start, let the database exclude
+            // examined edits. Restoring a backup rolls that boundary back
+            // too, even if new edits have already reused the old count.
+            let mut after = since.mark;
+            if since.examined == Some(after.written) {
+                after.written = 0;
+            }
+            let (current, times) = replica.unsent_since_with_mark(conn, &after).await?;
             Ok(PendingWrites {
                 times: times.map(|(first, last)| (current, first, last)),
-                rewound: current < *since,
+                rewound: current < since.mark,
             })
         }
         _ => Ok(PendingWrites::default()),
@@ -1375,7 +1394,7 @@ enum RenewalCheck {
 pub struct Run {
     scheduler: Scheduler,
     /// The mark of the local writes as the sync began.
-    started: Option<Mark>,
+    started: Option<Start>,
     /// Whether the sync began: a run dropped before counts as none.
     began: bool,
     ended: bool,
@@ -1388,7 +1407,10 @@ pub struct Run {
 impl Run {
     async fn started(mut self, conn: &mut SqliteConnection, replica: &Replica) -> Self {
         self.started = match replica.mark(conn).await {
-            Ok(mark) => Some(mark),
+            Ok(mark) => Some(Start {
+                mark,
+                examined: None,
+            }),
             Err(error) => {
                 tracing::warn!(%error, "could not read how far local writes are counted");
                 None
@@ -1396,6 +1418,21 @@ impl Run {
         };
         self.began = true;
         self
+    }
+
+    /// Checks whether collection examined all edits up to this run's starting
+    /// mark. Call after a successful manual sync, before [`Self::end`], to let
+    /// the scheduler recognize edits that reuse a count after backup restore.
+    /// [`Scheduler::sync_if_due`] does this automatically. A read failure leaves
+    /// the starting mark in effect without changing the result of the sync.
+    pub async fn confirm_collection(&mut self, conn: &mut SqliteConnection, replica: &Replica) {
+        if let Some(start) = &mut self.started
+            && start.mark.written > 0
+            && let Ok(examined) = replica.examined_mark(conn).await
+            && examined >= start.mark
+        {
+            start.examined = Some(start.mark.written);
+        }
     }
 
     /// Use as the callback of [`crate::Library::sync_stored_with_switch`].
@@ -1629,19 +1666,23 @@ impl Kept {
 struct KeptMark {
     node: String,
     written: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    examined: Option<i64>,
 }
 
 impl KeptMark {
-    fn of(mark: Mark) -> KeptMark {
+    fn of(Start { mark, examined }: Start) -> KeptMark {
         KeptMark {
             node: mark.node.iter().map(|b| format!("{b:02x}")).collect(),
             written: mark.written,
+            examined,
         }
     }
 
-    fn mark(&self) -> Option<Mark> {
+    fn mark(&self) -> Option<Start> {
         let mut node = [0; 16];
         if self.written < 0
+            || self.examined.is_some_and(|n| n < 0 || n > self.written)
             || self.node.len() != 32
             || !self.node.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -1650,9 +1691,12 @@ impl KeptMark {
         for (i, byte) in node.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&self.node[2 * i..2 * i + 2], 16).ok()?;
         }
-        Some(Mark {
-            node,
-            written: self.written,
+        Some(Start {
+            mark: Mark {
+                node,
+                written: self.written,
+            },
+            examined: self.examined,
         })
     }
 }

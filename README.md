@@ -66,8 +66,8 @@ starts: the database's node and the number of the last write counted, which it m
 compare across restarts. `Replica::unsent_since(conn, &mark)` then gives when the triggers stamped
 the first and the last of the writes counted after the mark that no collect has taken.
 `Replica::unsent_since_with_mark` also returns the current write mark from
-that same SQLite snapshot. A row a
-collect held back, such as one that cannot be sent as written or one waiting on another, is left
+that same SQLite snapshot. `Replica::examined_mark` gives the last write
+through which collection has examined every edit. A row a collect held back, such as one that cannot be sent as written or one waiting on another, is left
 out until the application writes it again, whatever the mark, so a row that waits does not keep a
 sync due. A mark past the count, as after the database was put back from an older copy, counts
 every write since the install, but only until the count reaches the mark again: then the first
@@ -947,9 +947,18 @@ edits. This keeps edits after a database restore due when their count
 reaches the old mark again. When the write count drops below the count
 of edits already waiting, or the database node changes, the scheduler
 recalculates deadlines from the current edits. A `Scheduler::schedule`
-preview leaves the file unchanged. If the count has already caught up
-before the first automatic check, the scheduler cannot detect the restore from the count alone.
-Call `Scheduler::notified` after restoring a backup to request a sync.
+preview leaves the file unchanged.
+
+After a successful automatic sync the scheduler checks whether collection
+examined all edits through the starting count. If so, it saves that count
+as the optional `started.examined` field in the layout-one schedule and
+uses SQLite’s own collection progress to exclude old edits. This lets a
+restored database reuse the same count for new edits before the next check.
+For a successful manual sync, call `run.confirm_collection(conn, replica).await`
+before `run.end(&result).await` for the same behavior. With older schedules,
+an unsuccessful check or a sync that skipped collection, the saved count
+alone cannot distinguish reused numbers. Call `Scheduler::notified` after
+restoring a backup to request a sync.
 
 An app can call `Library::settle` while offline and check `Library::notices` for rows held
 back because a value exceeds the last known server limit or contains invalid text. Each
