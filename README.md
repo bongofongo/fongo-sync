@@ -902,8 +902,12 @@ refusal such as device removal still stops automatic sync. If overlapping
 checks report both a subscription lapse and device removal, the device stays
 removed regardless of which process saves its result first. A lapse cleared
 by another process cannot mask a device removal reported by a running sync.
-When a newer stop takes precedence, the scheduler preserves its saved write
-count and timing. Pass sync results to `Run::end` or `Run::end_with_collection`
+An update warning applies only to the refused app version. A stop that
+survives an update, such as device removal, takes precedence over that
+warning when syncs overlap, a manual retry fails, or the running scheduler
+reads a damaged schedule. A successful manual sync can still clear a stop
+recorded before it began. When a newer stop takes precedence, the scheduler
+preserves its saved write count and timing. Pass sync results to `Run::end` or `Run::end_with_collection`
 for this behavior. An explicit `Scheduler::stop` reports a new
 refusal outside a sync and replaces the previous reason.
 

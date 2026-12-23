@@ -193,6 +193,13 @@ impl Stop {
     pub fn rechecks(self) -> bool {
         matches!(self, Stop::NotEntitled | Stop::LibraryLapsed)
     }
+
+    /// A version change clears NeedsUpdate but cannot resolve a device
+    /// removal or another stop that requires explicit recovery.
+    fn takes_precedence_over(self, other: Stop) -> bool {
+        !self.rechecks()
+            && (other.rechecks() || (other == Stop::NeedsUpdate && self != Stop::NeedsUpdate))
+    }
 }
 
 /// How a sync that failed counts for the schedule.
@@ -934,7 +941,7 @@ impl Scheduler {
             // Require a known library and generation, and never replace a
             // standing stop with a retry or resume polling a removed device.
             let wait = match (self.stop_of(&state.kept), self.stop_of(&kept)) {
-                (Some(old), Some(new)) => old.rechecks() || !new.rechecks(),
+                (Some(old), Some(new)) => !old.takes_precedence_over(new),
                 (Some(_), None) => false,
                 (None, Some(_)) => true,
                 (None, None) => kept.failures > 0 && kept.ended_at.is_some(),
@@ -1461,6 +1468,8 @@ impl Run {
     /// the other check cleared it leaves the successful schedule intact.
     /// If the two checks report different stops, one that prevents further
     /// automatic checks takes precedence over one that schedules another check.
+    /// A stop that persists across versions also takes precedence over
+    /// [`Stop::NeedsUpdate`], including on a failed manual retry.
     /// A failure to record is logged. Once the future is
     /// first polled the end is recorded, even if it is then dropped.
     pub fn end<T, E: SyncFailure>(
@@ -1511,13 +1520,13 @@ impl Run {
         let kept = &state.kept;
         if state.stops != self.stops {
             // Preserve the whole newer schedule, including its write mark.
-            // A permanent refusal still wins over a lapse, even if another
-            // process cleared that lapse after we observed it.
+            // A stronger refusal still wins, even if another process
+            // cleared a lapse after we observed it.
             return match ended {
                 Some(Ended::Stopped(stop)) if !stop.rechecks() => self
                     .scheduler
                     .stop_of(kept)
-                    .is_some_and(|current| !current.rechecks()),
+                    .is_some_and(|current| !stop.takes_precedence_over(current)),
                 _ => true,
             };
         }
@@ -1530,7 +1539,13 @@ impl Run {
             // attempt. Our earlier run cannot establish that it recovered.
             None => other_succeeded && kept.failures > 0,
             Some(Ended::Failed) => other_succeeded || renewed,
-            Some(Ended::Stopped(stop)) => renewed && stop.rechecks(),
+            Some(Ended::Stopped(stop)) => {
+                (renewed && stop.rechecks())
+                    || self
+                        .scheduler
+                        .stop_of(kept)
+                        .is_some_and(|current| current.takes_precedence_over(stop))
+            }
             Some(Ended::NoAttempt) => true,
         }
     }

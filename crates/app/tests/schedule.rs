@@ -2295,7 +2295,7 @@ async fn another_process() {
             ["resume"] => scheduler.resume(|_| true).await,
             ["forget"] => scheduler.forget().await.unwrap(),
             ["anew", library] => scheduler.anew(LibraryId::from_hex(library).unwrap()).await,
-            ["success" | "failed" | "lapsed" | "removed"] => {
+            ["success" | "failed" | "lapsed" | "removed" | "update"] => {
                 let mut db = SqliteConnectOptions::new()
                     .in_memory(true)
                     .connect()
@@ -2309,6 +2309,7 @@ async fn another_process() {
                     "failed" => Err(Chosen(Ended::Failed)),
                     "lapsed" => Err(Chosen(Ended::Stopped(Stop::LibraryLapsed))),
                     "removed" => Err(Chosen(Ended::Stopped(Stop::DeviceRemoved))),
+                    "update" => Err(Chosen(Ended::Stopped(Stop::NeedsUpdate))),
                     _ => Ok(()),
                 };
                 run.end(&result).await;
@@ -2725,6 +2726,66 @@ async fn a_newer_refusal_keeps_its_saved_write_mark() {
         assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
         assert_eq!(kept(&d), saved);
     }
+}
+
+/// Updating the app cannot reinstate a device removed by the server.
+#[tokio::test]
+async fn overlapping_update_and_removal_stay_stopped_across_versions() {
+    let server = TestServer::new();
+    for (first, last) in [
+        ("update", Stop::DeviceRemoved),
+        ("removed", Stop::NeedsUpdate),
+    ] {
+        let mut d = opened_and_synced(&server, &format!("update-overlap-{first}"), base()).await;
+        let mut other = Other::start(&d);
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        other.tell(first);
+        run.end(&Err::<(), _>(Chosen(Ended::Stopped(last)))).await;
+        d.reopen("1.1");
+        d.scheduler.notified();
+        assert_eq!(
+            d.schedule().await.stopped_by,
+            Some(Stop::DeviceRemoved),
+            "{first}"
+        );
+        assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    }
+}
+
+#[tokio::test]
+async fn a_partial_update_warning_cannot_replace_a_known_device_removal() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "partial-update-warning", base()).await;
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    let mut damaged = kept(&d);
+    damaged["generation"] = (damaged["generation"].as_u64().unwrap() + 1).into();
+    damaged["stopped"] = serde_json::json!({"stop":"needs_update", "version":"1.0"});
+    damaged["started"] = "unknown".into();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), damaged.to_string()).unwrap();
+    assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+    d.scheduler.set_automatic(false).await.unwrap();
+    d.reopen("1.1");
+    d.scheduler.set_automatic(true).await.unwrap();
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+}
+
+#[tokio::test]
+async fn a_failed_manual_retry_cannot_downgrade_device_removal() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "manual-removal-update", base()).await;
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    for refusal in [Stop::LibraryLapsed, Stop::NeedsUpdate] {
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        run.end(&Err::<(), _>(Chosen(Ended::Stopped(refusal))))
+            .await;
+        assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+    }
+    d.reopen("1.1");
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    d.asked(&server).await.unwrap();
+    assert_eq!(d.status(), Status::Idle);
 }
 
 /// A stop another process recorded while a sync ran here outlives the sync's success.
