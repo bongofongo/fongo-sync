@@ -1078,6 +1078,8 @@ The client sends at most 1,000 file IDs per standalone query, claim or
 retirement request, respecting smaller server limits. Each sync considers
 up to four such lists of retirement candidates. Claims attached to an
 outgoing batch still use the server’s limit for that batch.
+The client ignores IDs outside the list it asked about when deciding which
+local copies may go and which files a claim should queue for upload.
 
 The look makes sure the server holds every such content the store holds, whoever
 named it, so that a file another device named and could not upload, because it named it without

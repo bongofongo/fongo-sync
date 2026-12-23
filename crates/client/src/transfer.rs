@@ -214,7 +214,11 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Run<'_, T, N> {
     /// The ids of `ids` the server holds complete, asked in lists it takes.
     pub(crate) async fn complete(&self, ids: &[BlobId]) -> Result<HashSet<BlobId>, Error> {
         let mut out = HashSet::new();
-        for list in ids.chunks(id_limit(&self.caps)) {
+        // Ask once per content even if several references name it.
+        let mut seen = HashSet::new();
+        let unique: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        drop(seen);
+        for list in unique.chunks(id_limit(&self.caps)) {
             let body = serde_json::to_vec(&BlobIds { ids: list.to_vec() })
                 .map_err(|_| Error::MalformedResponse("unserialisable"))?;
             let body = match self
@@ -226,7 +230,14 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Run<'_, T, N> {
             };
             let complete: CompleteBlobs =
                 json(&body, "a query's answer is not the documented JSON")?;
-            out.extend(complete.complete);
+            // An unsolicited id must never authorize deleting a local copy.
+            let requested: HashSet<_> = list.iter().copied().collect();
+            out.extend(
+                complete
+                    .complete
+                    .into_iter()
+                    .filter(|id| requested.contains(id)),
+            );
         }
         Ok(out)
     }

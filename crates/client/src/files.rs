@@ -28,7 +28,7 @@
 //!   limit: a write made between that check and the server's recording of the report counts as
 //!   made after the report, so a file it names can be deleted if it is sent without its claim.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fongo_sync_protocol::api::{
     Appended, BlobIds, Capabilities, ClaimingAppend, CompleteBlobs, ErrorCode, MissingBlobs,
@@ -733,6 +733,50 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     }
 }
 
+/// Keep each file with the request that claims its content. Several
+/// sizes can share a hash, and every size needs its own upload row.
+#[derive(Default)]
+struct ClaimList {
+    ids: Vec<BlobId>,
+    files: Vec<(usize, FileRef)>,
+}
+
+fn claim_lists(
+    files: &[FileRef],
+    max: usize,
+    mut id_of: impl FnMut(&FileRef) -> BlobId,
+) -> Vec<ClaimList> {
+    let mut lists = Vec::new();
+    let mut positions = HashMap::new();
+    for file in files {
+        let id = id_of(file);
+        let (page, index) = *positions.entry(id).or_insert_with(|| {
+            if lists
+                .last()
+                .is_none_or(|list: &ClaimList| list.ids.len() == max)
+            {
+                lists.push(ClaimList::default());
+            }
+            let page = lists.len() - 1;
+            let ids = &mut lists[page].ids;
+            ids.push(id);
+            (page, ids.len() - 1)
+        });
+        lists[page].files.push((index, *file));
+    }
+    lists
+}
+
+impl ClaimList {
+    fn uploads(self, answer: MissingBlobs) -> Vec<FileRef> {
+        let missing: HashSet<_> = answer.missing.into_iter().collect();
+        self.files
+            .into_iter()
+            .filter_map(|(i, file)| missing.contains(&self.ids[i]).then_some(file))
+            .collect()
+    }
+}
+
 /// Claims what rows held back and values kept as the device's own name, queueing for upload those
 /// the server answers missing, and then reports the snapshot's cursor as settled.
 #[allow(clippy::too_many_arguments)]
@@ -747,29 +791,23 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     report: &mut FilesReport,
 ) -> Result<(), Error> {
     let library = credentials.library_id();
-    let ids = ids_of(credentials, &snap.claim);
-    for list in ids.chunks(max) {
+    let key = credentials.library().file_name_key();
+    for list in claim_lists(&snap.claim, max, |file| key.blob_id(&file.hash)) {
         let claimed = post(
             rpc,
             credentials,
             Route::BlobsClaim(library),
-            &BlobIds { ids: list.to_vec() },
+            &BlobIds {
+                ids: list.ids.clone(),
+            },
         )
         .await;
         let Some(body) = refused(claimed, report)? else {
             return Ok(());
         };
         let answer: MissingBlobs = json(&body, "a claim's answer is not the documented JSON")?;
-        report.claimed += list.len();
-        // A file the server lacks is uploaded if this device holds it.
-        let missing: HashSet<BlobId> = answer.missing.into_iter().collect();
-        let key = credentials.library().file_name_key();
-        let upload: Vec<FileRef> = snap
-            .claim
-            .iter()
-            .filter(|f| missing.contains(&key.blob_id(&f.hash)))
-            .copied()
-            .collect();
+        report.claimed += list.ids.len();
+        let upload = list.uploads(answer);
         if !upload.is_empty() {
             write(conn, steps, async |tx: &mut SqliteConnection| {
                 queue::add(tx, Queue::Uploads, library, &upload, now, false).await
@@ -911,4 +949,37 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     })
     .await?;
     stopped.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_answers_only_queue_their_own_files_including_all_sizes() {
+        let a = FileRef::of(b"a");
+        let b = FileRef::of(b"b");
+        let c = FileRef::of(b"c");
+        let other = FileRef { size: 2, ..a };
+        let id = |f: FileRef| BlobId(f.hash.0);
+        let mut lists = claim_lists(&[a, b, c, other], 2, |f| id(*f)).into_iter();
+        let first = lists.next().unwrap();
+        let second = lists.next().unwrap();
+        assert!(lists.next().is_none());
+        assert_eq!(first.ids, [id(a), id(b)]);
+        assert_eq!(second.ids, [id(c)]);
+        assert_eq!(
+            first.uploads(MissingBlobs {
+                missing: vec![id(c), id(a), id(a)]
+            }),
+            [a, other]
+        );
+        assert!(
+            second
+                .uploads(MissingBlobs {
+                    missing: vec![id(b)]
+                })
+                .is_empty()
+        );
+    }
 }

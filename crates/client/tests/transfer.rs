@@ -3270,6 +3270,40 @@ async fn a_download_or_fetch_cut_anywhere_finishes_with_the_files_bytes() {
     }
 }
 
+/// A reply mentioning a file outside its query cannot stand in for the
+/// reply to that file's own query.
+#[tokio::test]
+async fn may_drop_only_accepts_completion_for_the_current_query() {
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    server.with(|s| s.caps.max_query_ids = Some(1));
+    let first = FileRef::of(b"first");
+    let second = FileRef::of(b"second");
+    let ids = [id_of(&a, &first), id_of(&a, &second)];
+    server.complete_directly(a.credentials.library_id(), ids[0]);
+    server.respond(move |r| {
+        if !r.target.ends_with("/blobs/query") {
+            return None;
+        }
+        let query: BlobIds = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(query.ids.len(), 1);
+        (query.ids == [ids[0]]).then(|| fongo_sync_client::Response {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: serde_json::to_vec(&fongo_sync_client::protocol::api::CompleteBlobs {
+                complete: ids.to_vec(),
+            })
+            .unwrap(),
+        })
+    });
+    let before = queries(&server);
+    assert_eq!(
+        a.may_drop(&server, &[first, second, first, second]).await,
+        [true, false, true, false]
+    );
+    assert_eq!(queries(&server) - before, 2);
+}
+
 #[tokio::test]
 async fn may_drop_batches_large_queries_and_preserves_input_order() {
     let (server, [mut a, _]) = blob_server().await;
