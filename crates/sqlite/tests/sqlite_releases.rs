@@ -19,7 +19,7 @@ mod support;
 
 use std::str::FromStr;
 
-use fongo_sync_sqlite::core::Change;
+use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -117,23 +117,21 @@ impl Device {
         .await
     }
 
-    /// Everything the kernel holds, as text, to tell whether a refused call changed any of it.
+    /// Snapshot the schema and every application and kernel row. Keep the
+    /// storage types and exact values, including blobs and adjacent reals.
     async fn held(&mut self) -> Vec<String> {
+        let mut tables = self
+            .lines("SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY name")
+            .await;
+        tables.push("sqlite_schema".into());
         let mut out = Vec::new();
-        for table in [
-            "fongo_ids",
-            "fongo_dirty",
-            "fongo_meta",
-            "fongo_shadow",
-            "fongo_outbox",
-        ] {
-            out.extend(
-                self.lines(&format!(
-                    "SELECT '{table} ' || quote(json_array(*)) FROM (SELECT * FROM {table}) ORDER BY 1"
-                ))
-                .await,
-            );
+        for table in tables {
+            let sql = format!("SELECT * FROM main.{}", support::quoted(&table));
+            for row in support::rows(&mut self.conn, &sql, &[]).await {
+                out.push(format!("{table} {row:?}"));
+            }
         }
+        out.sort_unstable();
         out
     }
 
@@ -151,8 +149,8 @@ impl Device {
         keys == rows
     }
 
-    /// An install refuses with [`Error::RealKeys`], and so does a collect where a row is marked;
-    /// neither changes anything.
+    /// Refusing install, collection of marked rows or an incoming change
+    /// must leave the database untouched after each call.
     async fn refuses(&mut self) {
         let before = self.held().await;
         let installed = self.replica.install(&mut self.conn).await;
@@ -160,6 +158,7 @@ impl Device {
             matches!(&installed, Err(Error::RealKeys { .. })),
             "install answered {installed:?}"
         );
+        assert_eq!(self.held().await, before, "install changed the database");
         let marked = !self.lines("SELECT key FROM fongo_dirty").await.is_empty();
         let collected = self.replica.collect(&mut self.conn).await;
         assert!(
@@ -170,12 +169,61 @@ impl Device {
             },
             "collect answered {collected:?}"
         );
-        assert_eq!(self.held().await, before);
+        assert_eq!(self.held().await, before, "collect changed the database");
+
+        let x = Value::Real(42.25);
+        let gid = Gid::derive("p", std::slice::from_ref(&x));
+        let changes = [
+            (DELETED, Value::Int(0)),
+            ("x", x),
+            ("label", Value::Text("remote".into())),
+        ]
+        .map(|(field, value)| Change {
+            collection: "p".into(),
+            gid,
+            field: field.into(),
+            value,
+            clock: Hlc {
+                wall_ms: 1_700_000_000_000,
+                counter: 0,
+                node: Gid::derive("remote", &[]),
+            },
+        });
+        let applied = self.replica.apply(&mut self.conn, &changes).await;
+        assert!(
+            matches!(applied, Err(Error::RealKeys { .. })),
+            "apply answered {applied:?}"
+        );
+        assert_eq!(self.held().await, before, "apply changed the database");
     }
 }
 
 async fn alike(d: &mut Device) -> bool {
     d.lines("SELECT json_array(0.1 + 0.2)").await == ["[0.30000000000000004]"]
+}
+
+#[tokio::test]
+async fn snapshot_detects_changes_even_when_row_counts_stay_the_same() {
+    let mut device = Device {
+        conn: SqliteConnectOptions::new()
+            .in_memory(true)
+            .connect()
+            .await
+            .unwrap(),
+        replica: Replica::new(registry()),
+    };
+    device
+        .run("CREATE TABLE fongo_meta (value); INSERT INTO fongo_meta VALUES (x'00')")
+        .await;
+    let before = device.held().await;
+    device.run("UPDATE fongo_meta SET value = x'01'").await;
+    assert_ne!(device.held().await, before);
+    device
+        .run("CREATE TABLE p (x REAL); INSERT INTO p VALUES (0.3)")
+        .await;
+    let before = device.held().await;
+    device.run("UPDATE p SET x = 0.1 + 0.2").await;
+    assert_ne!(device.held().await, before);
 }
 
 /// Two releases can print reals alike. Check the actual connection against
