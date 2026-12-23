@@ -1101,8 +1101,8 @@ Restoring the previous file lets the scheduler pick up pending notifications aga
 If a newer schedule names the same library but has a damaged write counter,
 the running scheduler still respects a readable stop or retry delay. A negative
 write count or a database node ID other than 32 hexadecimal digits makes the
-schedule partial. When present, the generations of the last success, stop
-and reset must each be between one and the file’s generation, inclusive.
+schedule partial. When present, the generations of the last success, stop,
+reset and forget must each be between one and the file’s generation, inclusive.
 An invalid generation also makes the schedule partial. A partial file
 cannot re-enable automatic sync or clear a stop in that running scheduler.
 If a window sees another process switch libraries, it leaves the joined library’s
@@ -1115,6 +1115,11 @@ After `Scheduler::resume`, `Scheduler::forget` or a fresh start with
 `Scheduler::anew`, earlier runs can finish without changing the new schedule. A reset
 generation stays in the schedule file across later writes so that a delayed failure
 in one process cannot undo a successful sync in the other.
+Resuming after a refusal preserves a pending opt-out. The optional
+`forget_generation` field identifies a forget even after a later resume
+and sync, so the scheduler can discard the earlier preference. Older
+writers can omit this field. If the forget itself is no longer visible
+and its generation is missing, a pending opt-out stays in effect.
 
 When two processes overlap, the schedule also records the generation of
 the last successful sync in the optional `success_generation` field.

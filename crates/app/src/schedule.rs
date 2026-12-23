@@ -705,7 +705,7 @@ impl Scheduler {
         state.kept.failures = 0;
         state.kept.stopped = Some(KeptStop::of(stop, &self.version));
         state.kept.stopped_at = Some(self.now());
-        state.kept.stop_generation = Some(state.next_generation());
+        state.kept.stop_generation = NonZeroU64::new(state.next_generation());
         state.stops += 1;
         self.keep(&mut state, "could not record that automatic sync stopped");
     }
@@ -731,7 +731,7 @@ impl Scheduler {
         state.kept.stopped_at = None;
         state.kept.failures = 0;
         state.kept.ended_at = None;
-        state.kept.stop_generation = Some(state.next_generation());
+        state.kept.stop_generation = NonZeroU64::new(state.next_generation());
         state.kept.reset_generation = state.kept.stop_generation;
         state.epoch += 1;
         self.keep(
@@ -784,7 +784,8 @@ impl Scheduler {
         }
         let mut forgotten = State::new(state.library);
         forgotten.kept.forgotten = true;
-        forgotten.kept.reset_generation = Some(state.next_generation());
+        forgotten.kept.reset_generation = NonZeroU64::new(state.next_generation());
+        forgotten.kept.forget_generation = forgotten.kept.reset_generation;
         forgotten.kept.generation = state.kept.generation;
         forgotten.file_generation = state.file_generation;
         forgotten.read_error = state.read_error;
@@ -822,7 +823,8 @@ impl Scheduler {
             library: Some(library),
             only_when_asked: state.kept.only_when_asked,
             generation: state.kept.generation,
-            reset_generation: Some(state.next_generation()),
+            reset_generation: NonZeroU64::new(state.next_generation()),
+            forget_generation: state.kept.forget_generation,
             ..Kept::default()
         };
         state.pending_opt_out = false;
@@ -965,7 +967,7 @@ impl Scheduler {
             && state
                 .kept
                 .stop_generation
-                .is_some_and(|n| n > state.file_generation);
+                .is_some_and(|n| n.get() > state.file_generation);
         state.file_generation = state.file_generation.max(kept.generation);
         if state.last_seen.as_ref() == Some(&bytes) {
             return false;
@@ -1042,7 +1044,11 @@ impl Scheduler {
             } else {
                 pending_stop && !restarted && self.recover_stop(state, &mut kept)
             };
-        if reset || kept.forgotten {
+        // A resume resets the run history but preserves the preference.
+        // A forget may already have been followed by a resume and a sync.
+        let forgot = kept.forget_generation.is_some()
+            && kept.forget_generation != state.kept.forget_generation;
+        if whole && (forgot || kept.forgotten) {
             state.pending_opt_out = false;
         } else if whole && state.pending_opt_out {
             // Another process may have recorded a result while the file
@@ -1087,7 +1093,7 @@ impl Scheduler {
             }
             kept.stopped = state.kept.stopped.clone();
             kept.stopped_at = state.kept.stopped_at;
-            kept.stop_generation = Some(state.file_generation + 1);
+            kept.stop_generation = NonZeroU64::new(state.file_generation + 1);
             return true;
         }
         false
@@ -1770,7 +1776,7 @@ impl Run {
                 }
                 kept.stopped = Some(KeptStop::of(stop, &scheduler.version));
                 kept.stopped_at = Some(now);
-                kept.stop_generation = Some(next);
+                kept.stop_generation = NonZeroU64::new(next);
             }
             None => {
                 kept.success_generation = NonZeroU64::new(next);
@@ -1889,11 +1895,14 @@ struct Kept {
     /// Generation of the last refusal or explicit resume. Two refusals can
     /// share both reason and time, and a setting change advances only generation.
     #[serde(skip_serializing_if = "Option::is_none")]
-    stop_generation: Option<u64>,
+    stop_generation: Option<NonZeroU64>,
     /// Last resume, forget or fresh start. Runs begun before it cannot
     /// change the schedule, even if they missed the reset itself.
     #[serde(skip_serializing_if = "Option::is_none")]
-    reset_generation: Option<u64>,
+    reset_generation: Option<NonZeroU64>,
+    /// Last explicit forget, the only reset that clears the preference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forget_generation: Option<NonZeroU64>,
 }
 
 impl Kept {
@@ -2083,8 +2092,9 @@ fn read(dir: &Path) -> Read {
         stopped: parse(&fields, "stopped", &mut whole),
         stopped_at: parse(&fields, "stopped_at", &mut whole),
         success_generation: event("success_generation", &mut whole),
-        stop_generation: event("stop_generation", &mut whole).map(NonZeroU64::get),
-        reset_generation: event("reset_generation", &mut whole).map(NonZeroU64::get),
+        stop_generation: event("stop_generation", &mut whole),
+        reset_generation: event("reset_generation", &mut whole),
+        forget_generation: event("forget_generation", &mut whole),
     };
     Read::Kept { kept, whole, bytes }
 }

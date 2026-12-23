@@ -4006,7 +4006,12 @@ async fn impossible_generations_cannot_clear_a_retry_or_a_stop() {
         repaired["success_generation"] = generation.into();
         let path = d.dir.join(SCHEDULE_FILE);
         d.scheduler.notified();
-        for field in ["stop_generation", "reset_generation", "success_generation"] {
+        for field in [
+            "stop_generation",
+            "reset_generation",
+            "success_generation",
+            "forget_generation",
+        ] {
             for stamp in [0, generation + 1] {
                 let mut damaged = repaired.clone();
                 damaged[field] = stamp.into();
@@ -4287,6 +4292,54 @@ async fn a_readable_schedule_again_retries_pending_settings() {
     d.scheduler.set_automatic(true).await.unwrap();
     assert_eq!(d.schedule().await.why, Some(Due::Notified));
     assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+}
+
+/// Resuming after a refusal clears the stop. Only forgetting the schedule
+/// clears the user's pending preference, even across subsequent writes.
+#[tokio::test]
+async fn a_pending_opt_out_distinguishes_resume_from_forget() {
+    let server = TestServer::new();
+    for (forget, stopped_again) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut d = opened_and_synced(&server, "resume-off", base()).await;
+        if stopped_again {
+            d.scheduler.forget().await.unwrap();
+        }
+        d.scheduler.stop(Stop::LibraryLapsed).await;
+        {
+            let _read_only = ReadOnly::new(&d.dir);
+            assert!(d.scheduler.set_automatic(false).await.is_err());
+        }
+        let mut other = Other::start(&d);
+        if forget {
+            other.tell("forget");
+            other.tell("stop");
+        }
+        other.tell("resume");
+        other.tell("success");
+        if stopped_again {
+            other.tell("removed");
+        }
+        let saved = kept(&d);
+        let preview = d.schedule().await;
+        assert_eq!(preview.automatic, forget);
+        assert_eq!(
+            preview.stopped_by,
+            stopped_again.then_some(Stop::DeviceRemoved)
+        );
+        assert_eq!(kept(&d), saved);
+        if forget {
+            assert!(matches!(d.idle_sync().await, IfDue::NotDue { .. }));
+            assert_eq!(kept(&d), saved);
+        } else {
+            assert_eq!(d.idle_sync().await, IfDue::Off);
+            let after = kept(&d);
+            assert_eq!(after["only_when_asked"], true);
+            assert_eq!(after["success_generation"], saved["success_generation"]);
+            assert_eq!(after["stopped"], saved["stopped"]);
+        }
+        d.reopen("1.0");
+        assert_eq!(d.schedule().await.automatic, forget);
+    }
 }
 
 /// An opt-out can fail after reading the schedule, before the rename.
