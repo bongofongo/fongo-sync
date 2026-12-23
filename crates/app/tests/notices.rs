@@ -314,6 +314,41 @@ async fn an_unseen_conflict_is_never_dropped() {
     assert!(!notices[0].seen, "the newest");
 }
 
+/// With one remaining place for a seen conflict, break a shared revision
+/// by notice ID. Older unread conflicts still take priority.
+#[tokio::test]
+async fn retaining_seen_conflicts_fills_only_the_places_left_by_unread_ones() {
+    let (server, a, b) = two_shelves("partly-seen", NOTICES_KEPT_PER_KIND + 1).await;
+    b.exec("UPDATE books SET title = 'Remote'").await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Local'").await;
+    a.sync(&server).await.unwrap();
+    let original = a.notices().await;
+    assert_eq!(original.len(), NOTICES_KEPT_PER_KIND + 1);
+    assert!(original.iter().all(|n| n.rev == original[0].rev));
+    a.library
+        .mark_seen_if_unchanged(&original[..3])
+        .await
+        .unwrap();
+
+    // A new book creates a new conflict without retelling an old one.
+    a.exec("INSERT INTO books (title) VALUES ('New')").await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.exec("UPDATE books SET title = 'Remote new' WHERE title = 'New'")
+        .await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Local new' WHERE title = 'New'")
+        .await;
+    a.sync(&server).await.unwrap();
+    let kept = a.notices().await;
+    assert_eq!(kept.len(), NOTICES_KEPT_PER_KIND);
+    assert!(!kept[0].seen);
+    assert!(kept[1].seen);
+    assert_eq!(kept[1].shown(), original[0].shown());
+    assert_eq!(kept[2..], original[3..]);
+}
+
 /// A row held back for its size is told while it stands, once: told again as it was, a notice
 /// seen stays seen; told otherwise, it is unseen again.
 #[tokio::test]
@@ -1125,6 +1160,7 @@ async fn reopening_an_older_layout_one_database_indexes_existing_notices() {
     let a = shelf("notice-index", new_library(&server).await.unwrap()).await;
     a.library.tell("shelf", "one", "pending").await.unwrap();
     a.exec("DROP INDEX fongo_app_notices_rev").await;
+    a.exec("DROP INDEX fongo_app_seen_conflicts").await;
     let original = a.notices().await;
     let reopened = open(a.dir, a.credentials).await;
     assert_eq!(
@@ -1135,6 +1171,15 @@ async fn reopening_an_older_layout_one_database_indexes_existing_notices() {
         reopened
             .count(
                 "SELECT count(*) FROM pragma_index_info('fongo_app_notices_rev') WHERE name = 'rev'"
+            )
+            .await,
+        1
+    );
+    assert_eq!(
+        reopened
+            .count(
+                "SELECT count(*) FROM pragma_index_list('fongo_app_notices')
+                         WHERE name = 'fongo_app_seen_conflicts' AND partial = 1"
             )
             .await,
         1

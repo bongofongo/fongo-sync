@@ -521,6 +521,11 @@ When marking all shown notices, the library scans unread rows in ID order
 and holds at most 512 IDs at a time. A page containing only unrecognized
 notices still advances the scan. All pages commit in one transaction.
 
+Unread conflicts are always kept, even beyond the per-kind limit. When
+saving a conflict, the library counts unread conflicts only up to that
+limit and uses a separate index of read conflicts to keep the newest ones
+that still fit. Notices sharing a revision are ordered by ID.
+
 Adding a field to an existing set, merging two sets, or grouping fields written apart changes
 what the set means. On upgrade each device records such a set again where its writes so far hold
 only part of it, at the clock just past the set's latest write the device holds, with the values

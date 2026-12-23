@@ -638,6 +638,14 @@ pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     ))
     .execute(&mut *conn)
     .await?;
+    // Only acknowledged conflicts can be evicted. The unread backlog
+    // is unbounded and need not occupy this index.
+    sqlx::query(&format!(
+        "CREATE INDEX IF NOT EXISTS main.fongo_app_seen_conflicts ON {NOTICES} (kind, rev)
+         WHERE kind = 'conflict' AND seen >= rev"
+    ))
+    .execute(&mut *conn)
+    .await?;
     sqlx::query(&format!(
         "INSERT OR IGNORE INTO main.{META} (key, value) VALUES (?1, ?2), (?3, 0)"
     ))
@@ -832,19 +840,37 @@ pub(crate) async fn keep(
     set_version(conn, rev)
         .await
         .map_err(NoticesError::Database)?;
+    let bound = i64::try_from(NOTICES_KEPT_PER_KIND).unwrap_or(i64::MAX);
     for kind in kinds {
-        sqlx::query(&format!(
-            "DELETE FROM main.{NOTICES} WHERE id IN (
-               SELECT id FROM main.{NOTICES}
-                WHERE kind = ?1 AND (seen >= rev OR kind <> 'conflict')
-                ORDER BY seen >= rev DESC, rev, id
-                LIMIT max(0, (SELECT count(*) FROM main.{NOTICES} WHERE kind = ?1) - ?2))"
-        ))
-        .bind(kind)
-        .bind(i64::try_from(NOTICES_KEPT_PER_KIND).unwrap_or(i64::MAX))
-        .execute(&mut *conn)
-        .await
-        .map_err(NoticesError::Database)?;
+        if kind == "conflict" {
+            // Count unread entries only until they fill the allowance.
+            // Keep the newest seen entries that fit in the remaining places.
+            sqlx::query(&format!(
+                "DELETE FROM main.{NOTICES} WHERE id IN (
+                   SELECT id FROM main.{NOTICES}
+                    WHERE kind = 'conflict' AND seen >= rev
+                    ORDER BY rev DESC, id DESC LIMIT -1 OFFSET (
+                      SELECT ?1 - count(*) FROM (
+                        SELECT 1 FROM main.{NOTICES}
+                         WHERE kind = 'conflict' AND seen < rev LIMIT ?1)))"
+            ))
+            .bind(bound)
+            .execute(&mut *conn)
+            .await
+            .map_err(NoticesError::Database)?;
+        } else {
+            sqlx::query(&format!(
+                "DELETE FROM main.{NOTICES} WHERE id IN (
+                   SELECT id FROM main.{NOTICES} WHERE kind = ?1
+                    ORDER BY seen >= rev DESC, rev, id
+                    LIMIT max(0, (SELECT count(*) FROM main.{NOTICES} WHERE kind = ?1) - ?2))"
+            ))
+            .bind(kind)
+            .bind(bound)
+            .execute(&mut *conn)
+            .await
+            .map_err(NoticesError::Database)?;
+        }
     }
     Ok(Some(rev))
 }
@@ -1339,6 +1365,59 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn saving_a_conflict_does_not_scan_the_unread_backlog() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        create(&mut conn).await.unwrap();
+        let work = Arc::new(AtomicUsize::new(0));
+        let counter = work.clone();
+        conn.lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1, move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        let mut costs = Vec::new();
+        for count in [300, 10000] {
+            sqlx::query("DELETE FROM fongo_app_notices")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query(
+                r#"WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
+                INSERT INTO fongo_app_notices (kind, key, rev, seen, at, data)
+                SELECT 'conflict', n, 1, n = ?1, 0, '{"told":"conflict","collection":"books",
+                    "field":"title","remote_won":false}' FROM rows"#,
+            )
+            .bind(count)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            set_version(&mut conn, 1).await.unwrap();
+            let new = Telling::of(
+                &Told::Conflict {
+                    collection: "books".into(),
+                    key: Some("[new]".into()),
+                    field: "title".into(),
+                    remote_won: false,
+                },
+                Again::Retell,
+            );
+            work.store(0, Ordering::Relaxed);
+            keep(&mut conn, &[new], 10).await.unwrap();
+            costs.push(work.load(Ordering::Relaxed));
+            let counts: (i64, i64) =
+                sqlx::query_as("SELECT count(*), sum(seen >= rev) FROM fongo_app_notices")
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+            assert_eq!(counts, (count, 0));
+        }
+        eprintln!("SQLite instructions to save one conflict at 300 and 10,000 entries: {costs:?}");
+        assert!(costs[1] <= costs[0] * 2, "{costs:?}");
+    }
 
     #[tokio::test]
     async fn a_short_notice_page_does_not_scan_the_whole_history() {
