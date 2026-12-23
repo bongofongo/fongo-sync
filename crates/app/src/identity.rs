@@ -479,6 +479,14 @@ impl IdentityFile {
     }
 
     async fn remove_identity(&self, file: &str) -> Result<(), IdentityError> {
+        // Obtain the directory handle before changing either the identity or
+        // the cleanup list. A missing state directory has nothing to remove.
+        #[cfg(unix)]
+        let directory = match File::open(self.dir.join(".")) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(IdentityError::Io(e)),
+        };
         let decoded = read_file(&self.dir, file, &self.magic).ok().flatten();
         let mut also = None;
         if let Some(decoded) = decoded {
@@ -495,6 +503,10 @@ impl IdentityFile {
             _ => {}
         }
         remove_temporaries(&self.dir, Duration::ZERO);
+        // A crash must not restore a file after its keychain item is gone.
+        // Retry this step even when an earlier attempt already unlinked it.
+        #[cfg(unix)]
+        directory.sync_all().map_err(IdentityError::Io)?;
         if !self.tidy(also).await {
             tracing::warn!(
                 "the keychain could not be asked to remove this device's secret; a later write removes it"
@@ -836,7 +848,8 @@ impl CredentialStore for IdentityFile {
     }
 
     /// Removes the file and any temporary file a write that stopped part-way left beside it,
-    /// then the keychain item. A keychain that cannot be asked keeps its item, which holds the
+    /// then the keychain item. On Unix the directory is synced before deleting
+    /// the item. A keychain that cannot be asked keeps its item, which holds the
     /// device's secrets, and the removal goes on without it: the item stays on the list, and
     /// [`IdentityFile::keychain_items_left`] tells of it until a later write deletes it.
     async fn remove(&self) -> Result<(), BoxError> {

@@ -804,6 +804,9 @@ The scheduler and identity store reserve temporary names of the form
 `.schedule.json.<pid>.<counter>` and `.identity.<pid>.<counter>` in the state
 directory. Both numbers use decimal digits without leading zeros. Writers
 skip occupied names. Cleanup of interrupted writes leaves other names alone.
+On Unix, `IdentityFile` opens the state directory before removing either
+identity and syncs the directory before cleaning up keychain items. If the
+directory sync fails, retry removal even if the file has already disappeared.
 
 Before remaking a library, following another device or finishing an interrupted
 move, the app checks that its registry is compatible with the database. If a

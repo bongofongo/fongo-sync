@@ -1318,3 +1318,49 @@ async fn identity_cleanup_preserves_files_with_similar_names() {
         assert_eq!(std::fs::read(d.join(name)).unwrap(), b"keep");
     }
 }
+
+/// Keep the identity and its keychain item together if we cannot even
+/// open the directory for the sync that must precede keychain cleanup.
+#[cfg(unix)]
+#[tokio::test]
+async fn identity_removal_requires_a_directory_handle_before_unlinking() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for next in [false, true] {
+        let d = dir("remove-directory-sync").join("state");
+        let keychain = keychain();
+        let store = IdentityFile::new(&d).with_keychain(keychain.clone());
+        store.remove().await.unwrap();
+        store.remove_next().await.unwrap();
+        assert!(!d.exists());
+        let saved = identity();
+        if next {
+            store.store_next(&saved).await.unwrap();
+        } else {
+            store.store(&saved).await.unwrap();
+        }
+        let original = std::fs::metadata(&d).unwrap().permissions();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = if next {
+            store.remove_next().await
+        } else {
+            store.remove().await
+        };
+        std::fs::set_permissions(&d, original).unwrap();
+        assert!(
+            matches!(result.unwrap_err().downcast_ref::<IdentityError>(),
+            Some(IdentityError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(keychain.names(), [item_of(&saved)]);
+        if next {
+            same(&store.load_next().await.unwrap().unwrap(), &saved);
+            store.remove_next().await.unwrap();
+            assert!(store.load_next().await.unwrap().is_none());
+        } else {
+            same(&store.load().await.unwrap().unwrap(), &saved);
+            store.remove().await.unwrap();
+            assert!(store.load().await.unwrap().is_none());
+        }
+        assert!(keychain.names().is_empty());
+    }
+}
