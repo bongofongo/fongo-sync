@@ -2616,3 +2616,21 @@ async fn a_new_mark_during_an_ask_invalidates_the_waiting_writes() {
     let interval = ms(d.scheduler.policy().interval);
     assert_eq!(d.not_due(&server).await, (Some(now + interval), Due::Idle));
 }
+
+/// The clock catches up to the edit during the settling period. The
+/// deadline already shown to the window must stay put.
+#[tokio::test]
+async fn catching_up_to_a_future_edit_does_not_restart_the_settle_delay() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "clock-catches-up", t).await;
+    let settled = t + ms(d.scheduler.policy().settle);
+    let dated = t + 10_000;
+    d.write_at("UPDATE books SET title = 'Romola'", dated).await;
+    assert_eq!(d.not_due(&server).await, (Some(settled), Due::LocalChanges));
+    d.set_clock(dated);
+    assert_eq!(d.schedule().await.next_at, Some(settled));
+    assert_eq!(d.not_due(&server).await, (Some(settled), Due::LocalChanges));
+    d.set_clock(settled);
+    assert!(d.ran(&server).await);
+}

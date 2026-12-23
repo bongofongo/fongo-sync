@@ -1191,13 +1191,13 @@ fn observe_writes(seen: &mut Seen, found: Option<(i64, i64)>, now: i64) {
     };
     let first = first.min(now);
     seen.first_unsent = Some(seen.first_unsent.map_or(first, |seen| seen.min(first)));
-    let taken = if last <= now {
-        last
-    } else {
-        seen.last_unsent
-            .filter(|(date, _)| *date == last)
-            .map_or(now, |(_, taken)| taken.min(now))
-    };
+    // Once a future date has been taken at the time we first saw it,
+    // keep that time even when the clock catches up to the date.
+    let taken = seen
+        .last_unsent
+        .filter(|(date, _)| *date == last)
+        .map_or(last, |(_, taken)| taken)
+        .min(now);
     seen.last_unsent = Some((last, taken));
 }
 

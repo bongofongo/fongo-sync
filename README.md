@@ -787,6 +787,12 @@ state directory. After `Scheduler::resume`, `Scheduler::forget` or a fresh start
 generation stays in the schedule file across later writes so that a delayed failure
 in one process cannot undo a successful sync in the other.
 
+A running scheduler keeps the first edit’s deadline when another process changes
+the automatic sync setting. If a sync finishes elsewhere while the scheduler checks
+for local edits, it checks again from the updated write count. A write dated ahead
+of the clock starts its settling period when first observed, even if the clock
+catches up during that period.
+
 An app can call `Library::settle` while offline and check `Library::notices` for rows held
 back because a value exceeds the last known server limit or contains invalid text. Each
 collection step saves these warnings in the same transaction as its outbox changes.
