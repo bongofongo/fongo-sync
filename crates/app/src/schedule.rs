@@ -887,7 +887,7 @@ impl Scheduler {
         if matches!(state.file, FileState::Newer | FileState::LeftBehind) {
             return false;
         }
-        let (kept, whole, bytes) = match read(&self.shared.dir) {
+        let (mut kept, whole, bytes) = match read(&self.shared.dir) {
             Read::Missing => return false,
             Read::Newer => {
                 state.file = FileState::Newer;
@@ -914,14 +914,24 @@ impl Scheduler {
         // On joining a library explicitly named by the file, take in
         // the readable fields just as at open, including any stop.
         if !whole && (state.named || kept.library.is_none()) {
-            // A partial file may turn automatic sync off, never on. As
-            // at open, a setting we cannot read means only when asked.
-            // Remember these bytes so restoring the previous file is
-            // recognized as a change even if its generation is unchanged.
-            state.kept.only_when_asked |= kept.only_when_asked;
-            state.last_seen = Some(bytes);
-            state.file = FileState::Unreadable;
-            return false;
+            // A partial file can disable automatic sync but cannot enable it.
+            kept.only_when_asked |= state.kept.only_when_asked;
+            // A damaged write mark must not hide a newer refusal or retry.
+            // Require a known library and generation, and never replace a
+            // standing stop with a retry or resume polling a removed device.
+            let wait = match (self.stop_of(&state.kept), self.stop_of(&kept)) {
+                (Some(old), Some(new)) => old.rechecks() || !new.rechecks(),
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (None, None) => kept.failures > 0 && kept.ended_at.is_some(),
+            };
+            if kept.library.is_none() || kept.generation <= state.kept.generation || !wait {
+                state.kept.only_when_asked = kept.only_when_asked;
+                // Recognize a repair even when it restores the original bytes.
+                state.last_seen = Some(bytes);
+                state.file = FileState::Unreadable;
+                return false;
+            }
         }
         // An older writer has no stop generation. Its reason and time still
         // distinguish a new refusal, and a resume clears the last end time.

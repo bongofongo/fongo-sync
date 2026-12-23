@@ -3013,6 +3013,80 @@ async fn an_unreadable_setting_stops_automatic_sync_until_repaired() {
     }
 }
 
+/// A damaged write mark does not invalidate a later stop or retry
+/// saved by the service for the same library.
+#[tokio::test]
+async fn a_partial_schedule_keeps_a_newer_stop_or_retry_from_another_process() {
+    let server = TestServer::new();
+    for command in ["stop", "failed"] {
+        let t = base();
+        let mut d = opened_and_synced(&server, &format!("partial-{command}"), t).await;
+        let mut other = Other::start(&d);
+        other.tell(command);
+        let mut damaged = kept(&d);
+        damaged["started"] = "unknown".into();
+        let bytes = serde_json::to_vec(&damaged).unwrap();
+        std::fs::write(d.dir.join(SCHEDULE_FILE), &bytes).unwrap();
+        d.scheduler.notified();
+        let expected = if command == "stop" {
+            (None, Due::Stopped)
+        } else {
+            (
+                Some(t + ms(SchedulePolicy::default().first_backoff)),
+                Due::Retry,
+            )
+        };
+        let preview = d.schedule().await;
+        assert_eq!(
+            (preview.next_at, preview.why),
+            (expected.0, Some(expected.1))
+        );
+        assert_eq!(d.not_due(&server).await, expected);
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+        assert_eq!(d.file().unwrap(), bytes);
+        d.scheduler.set_automatic(false).await.unwrap();
+        d.reopen("1.0");
+        d.scheduler.set_automatic(true).await.unwrap();
+        assert_eq!(d.not_due(&server).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_partial_schedule_keeps_a_device_removal_during_a_sync() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "partial-removal", base()).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("stop");
+    let mut damaged = kept(&d);
+    damaged["failures"] = "unknown".into();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), damaged.to_string()).unwrap();
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+    d.reopen("1.0");
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+}
+
+#[tokio::test]
+async fn a_partial_schedule_cannot_restart_polling_on_a_removed_device() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "partial-no-poll", base()).await;
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    d.scheduler.set_automatic(false).await.unwrap();
+    let mut other = Other::start(&d);
+    other.tell("on");
+    other.tell("resume");
+    other.tell("failed");
+    let mut damaged = kept(&d);
+    damaged["started"] = "unknown".into();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), damaged.to_string()).unwrap();
+    assert_eq!(d.idle_sync().await, IfDue::Off);
+    assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+    d.scheduler.set_automatic(true).await.unwrap();
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+}
+
 /// The joined library is identifiable even if one of the other fields
 /// cannot be decoded. The previous library has no right to replace it.
 #[tokio::test]
