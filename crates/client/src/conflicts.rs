@@ -140,26 +140,29 @@ pub(crate) async fn pending(
     // Keep the high water mark and the reports in one SQLite snapshot.
     // The final aggregate includes skipped batches, even when all the
     // conflicts are already in memory. Stream only the remaining payloads.
-    // A sync may hold more batches than SQLite allows bind parameters.
-    // Only render typed integer IDs, and cache just the common empty case.
-    let skip = current
-        .keys()
-        .map(i64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT batch, collection, gid, key, field, base, local, remote, remote_won, id
+    // Bind all batch IDs as one blob so neither SQL length nor variable
+    // count grows with the backlog. Big-endian bytes give the same hex
+    // digits as SQLite's integer formatter, including above 2^53.
+    let skip: Vec<u8> = current.keys().flat_map(|id| id.to_be_bytes()).collect();
+    let mut rows = sqlx::query(
+        "WITH RECURSIVE offsets(i) AS (
+             SELECT 1 WHERE length(?2) > 0
+             UNION ALL SELECT i + 8 FROM offsets WHERE i + 8 <= length(?2)
+         )
+         SELECT batch, collection, gid, key, field, base, local, remote, remote_won, id
            FROM main.fongo_client_conflicts
-          WHERE library = ?1 AND (batch > id OR batch NOT IN ({skip}))
+          WHERE library = ?1 AND (
+              length(?2) = 0 OR batch > id OR typeof(batch) <> 'integer'
+              OR printf('%016X', batch) NOT IN (SELECT hex(substr(?2, i, 8)) FROM offsets)
+          )
           UNION ALL
          SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, max(id)
            FROM main.fongo_client_conflicts WHERE library = ?1
           ORDER BY id",
-    );
-    let mut rows = sqlx::query(&sql)
-        .bind(&library.0[..])
-        .persistent(current.is_empty())
-        .fetch(conn);
+    )
+    .bind(&library.0[..])
+    .bind(skip)
+    .fetch(conn);
     let mut through = None;
     while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
         let r = row?;
@@ -229,6 +232,54 @@ mod tests {
         }
         for bad in [&[][..], &[0, 1], &[1, 0], &[3, 0xff], &[5, 1], &[6]] {
             assert!(decode(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Batch IDs can span the full SQLite integer range. Their count
+    /// must not grow the SQL statement or consume one variable per ID.
+    #[tokio::test]
+    async fn many_interleaved_batches_fit_a_small_statement_limit() {
+        use libsqlite3_sys as ffi;
+        use sqlx::Connection;
+        let mut conn = SqliteConnection::connect(":memory:").await.unwrap();
+        sqlx::query(crate::state::CONFLICTS)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let library = LibraryId([7; 16]);
+        let first = i64::MAX - 4095;
+        sqlx::query(
+            "WITH RECURSIVE ids(i) AS (
+                 VALUES(?1) UNION ALL SELECT i + 1 FROM ids WHERE i < ?2
+             )
+             INSERT INTO main.fongo_client_conflicts
+                (id, library, batch, collection, gid, field, local, remote, remote_won)
+             SELECT i, ?3, i, 'books', zeroblob(16), 'title', x'00', x'00', 0 FROM ids",
+        )
+        .bind(first)
+        .bind(i64::MAX)
+        .bind(&library.0[..])
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        {
+            let mut handle = conn.lock_handle().await.unwrap();
+            // SAFETY: this test owns the open connection and holds its handle lock.
+            unsafe {
+                let db = handle.as_raw_handle().as_ptr();
+                ffi::sqlite3_limit(db, ffi::SQLITE_LIMIT_SQL_LENGTH, 2048);
+                ffi::sqlite3_limit(db, ffi::SQLITE_LIMIT_VARIABLE_NUMBER, 8);
+            }
+        }
+        let current = (first..=i64::MAX)
+            .filter(|id| id % 2 == 1)
+            .map(|id| (id, Batch::default()))
+            .collect();
+        let (reports, through) = pending(&mut conn, library, current).await.unwrap();
+        assert_eq!(through, Some(i64::MAX));
+        assert_eq!(reports.len(), 4096);
+        for (id, (fields, _)) in reports {
+            assert_eq!(fields.len(), usize::from(id % 2 == 0), "{id}");
         }
     }
 
