@@ -339,6 +339,11 @@ from the same library. This matches a `Told::Held` notice by collection and
 sync ID and returns the entry in `report.applied.held` with the latest key
 and reason. A saved notice can outlast the problem or name an old local key.
 
+If the upload fails after sync commits the incoming changes, the notices
+from that apply are already saved. After reopening the library, sync again
+to get a fresh report. Marking a notice seen only acknowledges it in the
+inbox. The next sync still retries the blocked rows.
+
 An install or resume checks the tables against the registry and refuses, with
 `Error::Registry` and changing nothing, what they cannot carry: a table that is not one of
 the main database, that a temporary table or view of

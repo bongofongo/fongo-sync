@@ -10,7 +10,7 @@ use fongo_sync_app::{
 use fongo_sync_client::Credentials;
 use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
-use fongo_sync_testkit::{TestServer, join, new_library};
+use fongo_sync_testkit::{Endpoint, TestServer, join, new_library};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
 
@@ -1743,10 +1743,7 @@ async fn a_required_identity_swap_reports_why_the_noticed_books_wait() {
     }
 }
 
-#[tokio::test]
-async fn held_notices_follow_the_entity_through_a_blocked_delete_and_recovery() {
-    use fongo_sync_client::sqlite::HeldReason;
-
+async fn blocked_delete() -> (TestServer, Shelf, Shelf) {
     async fn device(credentials: Credentials) -> Shelf {
         let registry = Registry::new(vec![
             Collection::minted("shelves", "shelves", "id").field("name"),
@@ -1773,6 +1770,14 @@ async fn held_notices_follow_the_entity_through_a_blocked_delete_and_recovery() 
     a.exec("INSERT INTO books VALUES (1,1)").await;
     b.exec("DELETE FROM shelves").await;
     b.sync(&server).await.unwrap();
+    (server, a, b)
+}
+
+#[tokio::test]
+async fn held_notices_follow_the_entity_through_a_blocked_delete_and_recovery() {
+    use fongo_sync_client::sqlite::HeldReason;
+
+    let (server, a, b) = blocked_delete().await;
     let synced = a.sync(&server).await.unwrap();
     let report = synced.last().unwrap();
     let notices = a.notices().await;
@@ -1823,4 +1828,121 @@ async fn held_notices_follow_the_entity_through_a_blocked_delete_and_recovery() 
             1
         );
     }
+}
+
+/// Both the original book and its repair reach the server, but the app
+/// restarts before it learns either append succeeded.
+#[tokio::test]
+async fn a_blocked_delete_and_its_repair_survive_lost_replies_and_reopens() {
+    use fongo_sync_client::sqlite::HeldReason;
+
+    async fn lose_reply(server: &TestServer, a: &Shelf) -> usize {
+        let before = server.log_len();
+        server.reset_after(Endpoint::Append, 1);
+        let failed = a.sync(server).await;
+        assert!(
+            matches!(
+                failed,
+                Err(SyncError::Client(fongo_sync_client::Error::Transport(_)))
+            ),
+            "{failed:?}"
+        );
+        let accepted = server.log_len();
+        assert!(accepted > before);
+        accepted
+    }
+
+    async fn reopen(a: Shelf) -> Shelf {
+        let Shelf {
+            dir,
+            credentials,
+            library,
+        } = a;
+        let mut config = Config::new(
+            options(&dir.join("library.db")),
+            library.replica().registry().clone(),
+        );
+        config.state_dir = Some(dir.clone());
+        drop(library);
+        let opened = Library::open(config, (), &()).await.unwrap();
+        assert!(opened.problem.is_none());
+        Shelf {
+            dir,
+            credentials,
+            library: opened.library,
+        }
+    }
+
+    let (server, a, b) = blocked_delete().await;
+    let accepted = lose_reply(&server, &a).await;
+    let notices = a.notices().await;
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    a.library.mark_seen_if_unchanged(&notices).await.unwrap();
+    let seen = a.notices().await;
+    assert!(seen.iter().all(|n| n.seen));
+
+    let a = reopen(a).await;
+    assert_eq!(a.notices().await, seen);
+    let synced = a.sync(&server).await.unwrap();
+    assert_eq!(server.log_len(), accepted);
+    assert_eq!(a.notices().await, seen);
+    let report = synced.last().unwrap();
+    assert_eq!(report.applied.held.len(), 2);
+    for notice in &seen {
+        let row = notice.held_in(report).unwrap();
+        let expected = match row.collection.as_str() {
+            "shelves" => HeldReason::StillReferenced,
+            "books" => HeldReason::Sqlite {
+                code: libsqlite3_sys::SQLITE_CONSTRAINT_NOTNULL,
+            },
+            other => panic!("unexpected collection {other}"),
+        };
+        assert_eq!(row.reason, Some(expected));
+    }
+    assert_eq!(a.count("SELECT count(*) FROM books WHERE shelf=1").await, 1);
+    let remote = b.sync(&server).await.unwrap();
+    let remote_held = &remote.last().unwrap().applied.held;
+    assert_eq!(remote_held.len(), 1);
+    assert_eq!(remote_held[0].collection, "books");
+    let book = remote_held[0].gid;
+    assert!(remote_held[0].key.is_none());
+    assert!(
+        report
+            .applied
+            .held
+            .iter()
+            .any(|row| row.collection == "books" && row.gid == book && row.key.is_some())
+    );
+
+    a.exec("INSERT INTO shelves VALUES (2,'new')").await;
+    a.exec("UPDATE books SET shelf=2").await;
+    let repaired = lose_reply(&server, &a).await;
+    let a = reopen(a).await;
+    for peer in [&b, &a] {
+        let synced = peer.sync(&server).await.unwrap();
+        assert!(synced.last().unwrap().applied.held.is_empty());
+        let mut conn = peer.conn().await;
+        let key = peer
+            .library
+            .replica()
+            .key_for_gid(&mut conn, "books", book)
+            .await
+            .unwrap();
+        let keys: Vec<String> = sqlx::query_scalar("SELECT json_array(id) FROM books")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(keys, [key.unwrap()]);
+        conn.close().await.unwrap();
+        assert_eq!(peer.count("SELECT count(*) FROM shelves").await, 1);
+        assert_eq!(
+            peer.count(
+                "SELECT count(*) FROM books JOIN shelves ON shelf=shelves.id WHERE name='new'"
+            )
+            .await,
+            1
+        );
+    }
+    assert_eq!(server.log_len(), repaired);
+    assert_eq!(a.notices().await, seen);
 }
