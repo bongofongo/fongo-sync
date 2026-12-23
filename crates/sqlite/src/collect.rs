@@ -430,6 +430,7 @@ impl Replica {
         }
 
         // Natural rows: the gid their key derives, read through the mapping as it will be.
+        let mut checked_last = BTreeSet::new();
         for i in 0..items.len() {
             let c = self.collection(items[i].idx);
             let Key::Natural { fields } = &c.key else {
@@ -473,13 +474,15 @@ impl Replica {
                 .map(|f| now.get(f).cloned().unwrap_or(Value::Null))
                 .collect();
             // A key naming a row that is gone derives what other rows' keys may derive too, so
-            // whether its entity is known depends on which of them is collected first.
+            // whether its entity is known depends on which of them is collected first. The
+            // marks do not change in this pass. Find the last one just once per collection.
             if let Some(edge) = through
                 && fields.iter().any(|f| {
                     self.target_of(c, f).is_some()
                         && matches!(row.get(f), Some(Value::Int(_)))
                         && now.get(f) == Some(&Value::Null)
                 })
+                && checked_last.insert(items[i].idx)
                 && let Some(last) = last_of(db, &c.name)?
                 && last > *edge
             {

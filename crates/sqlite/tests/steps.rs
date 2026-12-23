@@ -2293,11 +2293,9 @@ async fn a_row_released_after_a_removal_marked_later_takes_the_id_one_collect_gi
     assert_eq!(ids[0], ids[1]);
 }
 
-/// Outside the supported shape's bound: rows that wait among many others are read again by every
-/// try of every step, so steps of 10 over 20,000 rows with 5,000 waiting among them cost far more
-/// than one collect.
+/// When waiting rows are interleaved with ready ones, looking only as far ahead as the
+/// shortfall can make a step reread thousands of waiting rows to collect just one more.
 #[tokio::test]
-#[ignore = "rows that wait among others cost each step a read of every one before it"]
 async fn steps_over_rows_that_wait_among_others_cost_at_most_twice_one_collect() {
     let (n, wait) = (20_000, 5_000);
     let whole = {
@@ -2313,6 +2311,13 @@ async fn steps_over_rows_that_wait_among_others_cost_at_most_twice_one_collect()
         let work = count_work(&mut a).await;
         support::collect_in_steps(&replica, &mut a, rows).await;
         let work = work.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            replica.uncollected_rows(&mut a, usize::MAX).await.unwrap(),
+            wait
+        );
+        eprintln!(
+            "{n} rows, {wait} waiting among them, steps of {rows}: work {work} against {whole}"
+        );
         assert!(
             work <= 2 * whole,
             "steps of {rows}: work {work} against {whole}"
@@ -2320,10 +2325,9 @@ async fn steps_over_rows_that_wait_among_others_cost_at_most_twice_one_collect()
     }
 }
 
-/// Outside the supported shape: with foreign keys off, tags naming a book that is gone, one a
-/// millisecond, each make the step read every marked tag, so steps cost many times one collect.
+/// With foreign keys off, tags naming a book that is gone used to make the step read every
+/// marked tag once per tag. Finding the last mark once for the collection suffices.
 #[tokio::test]
-#[ignore = "with foreign keys off, natural rows naming a gone row cost each step every mark of their collection"]
 async fn tags_naming_a_gone_book_cost_at_most_twice_one_collect() {
     async fn tags(world: &World) -> (SqliteConnection, Replica) {
         let mut a = world.connect(0).await;
@@ -2367,6 +2371,7 @@ async fn tags_naming_a_gone_book_cost_at_most_twice_one_collect() {
     let work = count_work(&mut a).await;
     support::collect_in_steps(&replica, &mut a, 1_000).await;
     let work = work.load(std::sync::atomic::Ordering::Relaxed);
+    println!("tags naming a gone book: work {work} against {whole}");
     assert!(work <= 2 * whole, "work {work} against {whole}");
 }
 

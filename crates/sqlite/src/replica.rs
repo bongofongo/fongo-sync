@@ -2005,7 +2005,10 @@ impl Replica {
                 if taken >= enough || !past {
                     return Ok(past);
                 }
-                through = self.closed(db, Some(place), waiting.saturating_add(enough - taken))?;
+                // The next pass reads the waiting rows again. Take at least as many marks
+                // beyond them, even if only one more row is needed: that row may wait too.
+                let more = waiting.max(enough - taken);
+                through = self.closed(db, Some(place), waiting.saturating_add(more))?;
                 continue;
             };
             db.exec("ROLLBACK TO fongo_step", &[])?;
@@ -3211,18 +3214,16 @@ impl Replica {
     /// held back because it cannot be sent, also where the row its recorded key finds is sent,
     /// stays marked, as it does after a collect, and every later step reads it again. So a step
     /// goes on past such rows until it has collected `rows` rows and at least as many as wait
-    /// ahead of them; a step that finds only rows that wait says none are left. The rows marked
-    /// are indexed in the order they are collected, so a step reads only the rows it takes. In the
-    /// supported shape (see the crate's documentation), in SQLite's work, steps of 100 or 1,000
-    /// rows over 100,000 rows written one at a time cost 1.12 times one collect of them, and over
-    /// 5,000 rows behind 999 that wait at most 1.7 times, and each step costs at most about twice
-    /// what collecting its rows at once does. Two cases cost more. Every try of a step reads the
-    /// rows that wait ahead of it again, so rows that wait among many others cost each step more,
-    /// by how they are spread: 20,000 rows with 5,000 waiting among them cost from 2.3 to 20 times
-    /// one collect in steps of 10 and 1.8 times in steps of 1,000, and 5,000 followed by 20,000
-    /// waiting 15 times in steps of 1,000.
-    /// And with foreign keys off, a row of a natural collection naming a row that is gone makes
-    /// the step read every marked row of its collection, which can cost 12 times one collect.
+    /// ahead of them. A step that finds only rows that wait says none are left. The marks are
+    /// indexed by write number, collection and key. When the step needs another pass, it reads
+    /// the waiting rows again and looks at least that many marks farther ahead, or to the end.
+    /// This can take more than `rows` even if just one more ready row would have sufficed.
+    /// The tests in `steps.rs` bound SQLite's work in steps to twice that of one collect
+    /// for the backlogs they try, including 20,000 rows interleaved with 5,000 that wait.
+    ///
+    /// With foreign keys off, a natural key naming a row that is gone can make the step take
+    /// every marked row of that collection. Each try finds the last mark once per such
+    /// collection, even when many keys name the missing row.
     ///
     /// Each step is a transaction of its own, committed whole or not at all: after a crash or a
     /// failure between steps, the rows not yet collected are still marked, and the next step or

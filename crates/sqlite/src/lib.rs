@@ -152,11 +152,12 @@
 //! the shape of registry and schema tested most: foreign keys enforced, minted collections with
 //! owners, references, sets written together, `Max` and last-writer-wins fields and local
 //! dependents, natural collections owned by minted ones, and identities each enforced by a
-//! unique index. Outside it, ignored tests record what is known not to hold: with foreign keys
-//! off, a reference to an id taken again after its row was collected gone can be lost (as with
-//! ordinary collects), and natural rows naming a row that is gone make steps cost many times one
-//! collect; and many rows that cannot be collected yet, among others, make every step read them
-//! again.
+//! unique index. With foreign keys off, a nullable reference to a missing target can read as
+//! NULL even when the table still holds its local id. Collecting that write clears the id
+//! even if there is no change to send, so reusing the id cannot hide a later edit.
+//! A natural key naming a missing row can make a step take the rest of its collection.
+//! The tests in `steps.rs` measure SQLite's work for such keys and for rows waiting before,
+//! among and after rows ready to collect.
 
 mod adopt;
 mod collect;
