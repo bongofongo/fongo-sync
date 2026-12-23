@@ -4289,6 +4289,41 @@ async fn a_readable_schedule_again_retries_pending_settings() {
     assert_eq!(d.idle_sync().await, IfDue::Ran(()));
 }
 
+/// An opt-out can fail after reading the schedule, before the rename.
+/// A concurrent success must not let a notification start an automatic run.
+#[tokio::test]
+async fn an_opt_out_in_a_read_only_directory_survives_a_concurrent_success() {
+    let server = TestServer::new();
+    let t = base();
+    for cancel in [false, true] {
+        let mut d = opened_and_synced(&server, "read-only-off", t).await;
+        {
+            let _read_only = ReadOnly::new(&d.dir);
+            assert!(d.scheduler.set_automatic(false).await.is_err());
+            if cancel {
+                assert!(d.scheduler.set_automatic(true).await.is_err());
+            }
+        }
+        d.set_clock(t + 1000);
+        Other::start(&d).tell("success");
+        let saved = kept(&d);
+        d.scheduler.notified();
+        assert_eq!(d.schedule().await.automatic, cancel);
+        assert_eq!(kept(&d), saved);
+        if cancel {
+            assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+        } else {
+            assert_eq!(d.idle_sync().await, IfDue::Off);
+            let after = kept(&d);
+            assert_eq!(after["ended_at"], t + 1000);
+            assert_eq!(after["success_generation"], saved["success_generation"]);
+            assert_eq!(after["only_when_asked"], true);
+            d.reopen("1.0");
+            assert_eq!(d.idle_sync().await, IfDue::Off);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_pending_opt_out_survives_another_process_recording_a_retry() {

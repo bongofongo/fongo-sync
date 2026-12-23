@@ -376,7 +376,7 @@ struct State {
     /// Keep an I/O failure separate from malformed bytes. Until a read
     /// succeeds we cannot tell whether another writer owns the file.
     read_error: Option<std::io::ErrorKind>,
-    /// An explicit opt-out blocked by a read error. A cached preference
+    /// An explicit opt-out awaiting file replacement. A cached preference
     /// alone must not override another writer's later opt-in.
     pending_opt_out: bool,
     /// The highest generation the file was seen to hold: the next write goes past it.
@@ -639,7 +639,7 @@ impl Scheduler {
     /// it could not be written, which the error says. Repeating the call or checking
     /// for a due sync retries the write. Repeating the setting repairs a partial
     /// schedule, and repeating "off" recreates a missing file so the setting
-    /// survives a restart. An opt-out blocked by a read error is retried
+    /// survives a restart. An opt-out that could not be saved is retried
     /// even if another process recorded a sync for this library in the meantime.
     /// If another process writes first, its schedule
     /// is taken in before applying any new setting. It cannot be changed while
@@ -672,7 +672,9 @@ impl Scheduler {
             self.publish(&state);
             return Ok(());
         }
-        state.pending_opt_out = !on && state.read_error.is_some();
+        // The read can succeed even when the directory prevents replacement.
+        // A successful rename clears this flag in write().
+        state.pending_opt_out = !on;
         state.kept.only_when_asked = !on;
         self.write_past(&mut state)
     }
