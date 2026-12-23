@@ -665,6 +665,93 @@ async fn standalone_collection_follows_a_move_and_never_guesses_between_librarie
     }
 }
 
+/// A later layout may move or reshape the table that used to name the
+/// library. Its absence is not evidence that file queues are unnecessary.
+#[tokio::test]
+async fn offline_collection_preserves_file_edits_when_client_state_moves() {
+    use fongo_sync_app::Problem;
+
+    let server = TestServer::new();
+    let a = shelf("newer-file-owner", new_library(&server).await.unwrap()).await;
+    a.sync(&server).await.unwrap();
+    let requests = server.requests();
+    let layout = a.count("SELECT layout FROM fongo_client_meta").await;
+    a.shelve(1).await;
+    a.exec("UPDATE fongo_client_meta SET layout = 9999").await;
+    a.exec("ALTER TABLE fongo_client_state RENAME TO future_state")
+        .await;
+    let result = a.library.settle().await;
+    assert!(
+        matches!(
+            result,
+            Err(Problem::Files(ClientError::NewerClientTables {
+                found: 9999,
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
+    let mut conn = a.conn().await;
+    assert_eq!(
+        a.library
+            .replica()
+            .uncollected_rows(&mut conn, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        a.library
+            .replica()
+            .outbox(&mut conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    a.exec("ALTER TABLE future_state RENAME TO fongo_client_state")
+        .await;
+    a.exec(&format!("UPDATE fongo_client_meta SET layout = {layout}"))
+        .await;
+    a.library.settle().await.unwrap();
+    assert_eq!(
+        queued(&a, a.credentials.library_id(), FileRef::of(b"cover 1")).await,
+        1
+    );
+    assert_eq!(server.requests(), requests);
+}
+
+#[tokio::test]
+async fn offline_maintenance_checks_client_layout_before_interpreting_membership() {
+    use fongo_sync_app::{Ended, Stop, SyncFailure};
+
+    let server = TestServer::new();
+    let a = shelf("newer-membership", new_library(&server).await.unwrap()).await;
+    a.sync(&server).await.unwrap();
+    let requests = server.requests();
+    a.exec("UPDATE fongo_client_meta SET layout = 9999").await;
+    a.exec("ALTER TABLE fongo_client_state RENAME COLUMN library TO future_id")
+        .await;
+    let id = a.credentials.library_id();
+    let rescan = a
+        .library
+        .rescan(id, || server.time(), None)
+        .await
+        .unwrap_err();
+    let purge = a.purge(&server, u64::MAX).await.unwrap_err();
+    for error in [rescan, purge] {
+        assert!(
+            matches!(
+                error,
+                SyncError::Client(ClientError::NewerClientTables { found: 9999, .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.ended(), Ended::Stopped(Stop::NeedsUpdate));
+    }
+    assert_eq!(server.requests(), requests);
+}
+
 #[tokio::test]
 async fn standalone_collection_retries_after_a_queue_failure() {
     use fongo_sync_app::Problem;

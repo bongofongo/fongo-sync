@@ -4,7 +4,7 @@ use fongo_sync_client::protocol::LibraryId;
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
-use crate::library::{Hooks, Library, kernel_present, synced};
+use crate::library::{Hooks, Library, kernel_present, require_synced};
 use crate::round::SyncError;
 
 /// About how many deleted rows one step of a purge looks at.
@@ -72,12 +72,7 @@ impl<H: Hooks> Library<H> {
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(SyncError::Database)?;
-            if !synced(&mut tx, library)
-                .await
-                .map_err(SyncError::Database)?
-            {
-                return Err(SyncError::Off);
-            }
+            require_synced(&mut tx, library).await?;
             let hold = self.pacer().begin();
             let purged = self
                 .replica()

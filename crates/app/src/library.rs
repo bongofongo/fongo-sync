@@ -387,9 +387,13 @@ async fn note_local_files(
     conn: &mut SqliteConnection,
     files: &FileChanges,
 ) -> Result<(), fongo_sync_client::Error> {
-    if (files.added.is_empty() && files.automatic.is_empty() && files.dropped.is_empty())
-        || !has_client_state(conn).await?
-    {
+    if files.added.is_empty() && files.automatic.is_empty() && files.dropped.is_empty() {
+        return Ok(());
+    }
+    // A newer layout may have renamed the state table. Treating it as
+    // absent would commit the edits without their file queue entries.
+    fongo_sync_client::check_client_layout(conn).await?;
+    if !has_client_state(conn).await? {
         return Ok(());
     }
     let ids: Vec<Vec<u8>> =
@@ -407,19 +411,29 @@ async fn note_local_files(
     fongo_sync_client::note_files(conn, library, files, notices::now() as u64).await
 }
 
-/// Whether the client's state records `library`, as it does from that library's first sync until
-/// a leave drops the kernel's tables.
-pub(crate) async fn synced(
+/// Check the layout before interpreting the membership table. The caller
+/// holds the write transaction through the maintenance step.
+pub(crate) async fn require_synced(
     conn: &mut SqliteConnection,
     library: LibraryId,
-) -> Result<bool, sqlx::Error> {
-    if !has_client_state(conn).await? {
-        return Ok(false);
-    }
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM main.fongo_client_state WHERE library = ?)")
-        .bind(&library.0[..])
-        .fetch_one(conn)
+) -> Result<(), SyncError> {
+    fongo_sync_client::check_client_layout(conn)
         .await
+        .map_err(SyncError::Client)?;
+    if !has_client_state(conn).await.map_err(SyncError::Database)? {
+        return Err(SyncError::Off);
+    }
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.fongo_client_state WHERE library = ?)",
+    )
+    .bind(&library.0[..])
+    .fetch_one(conn)
+    .await
+    .map_err(SyncError::Database)?;
+    if !active {
+        return Err(SyncError::Off);
+    }
+    Ok(())
 }
 
 async fn foreign_keys(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
@@ -804,10 +818,10 @@ impl<H: Hooks> Library<H> {
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(database)?;
         let hold = self.pacer.begin();
         let kernel = if matches!(step, Step::Rescan) {
-            if !synced(&mut tx, library)
-                .await
-                .map_err(SyncError::Database)?
-            {
+            // An unrelated library is off even if capture is suspended.
+            // Report kernel incompatibilities before client layout errors.
+            let membership = require_synced(&mut tx, library).await;
+            if matches!(membership, Err(SyncError::Off)) {
                 return Err(SyncError::Off);
             }
             // A rescan requires active capture on the current layout. Check
@@ -824,6 +838,7 @@ impl<H: Hooks> Library<H> {
             if self.replica.suspended(&mut tx).await? {
                 return Err(SyncError::Kernel(KernelError::Suspended));
             }
+            membership?;
             fongo_sync_client::cursor(&mut tx, library)
                 .await
                 .map_err(SyncError::Client)?;

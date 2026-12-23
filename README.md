@@ -1026,6 +1026,11 @@ exchange.
 `Library::open`, migration steps and `Library::settle` also record file changes
 when the database has sync state for exactly one library. Each step checks the
 library ID under the write lock, so a completed move redirects subsequent work.
+Before looking up that ID, the app checks the client layout. If a newer layout
+moved the membership table, the step rolls back with `Problem::Files` and
+leaves the file edit pending. Rescans and purge steps also check the layout
+before reading membership and report `SyncError::Client` with
+`NewerClientTables` for a later layout.
 A queue failure rolls back that step and reports `Problem::Files`. A migration
 cannot proceed past a pending file edit that still fails to queue.
 Before the first sync or with several library IDs in the database, these steps

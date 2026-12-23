@@ -283,6 +283,10 @@ async fn rescan_checks_capture_and_client_layout_before_hooks() {
     a.sync(&server).await.unwrap();
     a.library.hooks().0.lock().unwrap().clear();
     let id = a.credentials.library_id();
+    let layout: i64 = sqlx::query_scalar("SELECT layout FROM fongo_client_meta")
+        .fetch_one(&mut a.conn().await)
+        .await
+        .unwrap();
     a.exec("UPDATE fongo_client_meta SET layout = 9999").await;
     let result = a.library.rescan(id, || server.time(), None).await;
     assert!(
@@ -309,6 +313,13 @@ async fn rescan_checks_capture_and_client_layout_before_hooks() {
         ),
         "{result:?}"
     );
+    a.exec(&format!("UPDATE fongo_client_meta SET layout = {layout}"))
+        .await;
+    let other = Credentials::for_new_library().unwrap().library_id();
+    assert!(matches!(
+        a.library.rescan(other, || server.time(), None).await,
+        Err(SyncError::Off)
+    ));
     assert!(a.library.hooks().0.lock().unwrap().is_empty());
 }
 
