@@ -540,18 +540,17 @@ pub(crate) fn triggers(c: &Collection, conflicts: Option<&str>) -> Vec<String> {
         // Mark candidates while the indexes still point to them. Do not say
         // they are gone: IGNORE and upserts can leave them in place, and the
         // same key may be written back. Keep any earlier mark intact.
-        let key = key_json(c, "candidate.");
-        for (event, suffix, except) in [
-            ("INSERT", "ai", String::new()),
-            ("UPDATE", "au", format!(" AND {key} <> {old}")),
+        for (event, suffix, filter) in [
+            ("INSERT", "ai", "1".to_string()),
+            ("UPDATE", "au", format!("displaced <> {old}")),
         ] {
-            let from = format!("FROM {table} AS candidate WHERE ({conflicts}){except}");
+            let from = format!("FROM ({conflicts}) WHERE {filter}");
             capture.push(format!(
                 "CREATE TRIGGER {trigger} BEFORE {event} ON {table}
                  {QUIET} AND EXISTS (SELECT 1 {from})
                  BEGIN {COUNT_WRITE};
                  INSERT INTO fongo_dirty (collection, key, at, seq)
-                 SELECT '{name}', {key}, {NOW}, {THIS_WRITE} {from}
+                 SELECT '{name}', displaced, {NOW}, {THIS_WRITE} {from}
                  ON CONFLICT (collection, key) DO NOTHING; END",
                 trigger = quoted(&format!("fongo_{name}$replace_{suffix}")),
             ));
@@ -566,6 +565,7 @@ pub(crate) fn triggers(c: &Collection, conflicts: Option<&str>) -> Vec<String> {
 fn conflicts(
     db: &Db,
     c: &Collection,
+    info: &[ColumnInfo],
     indexes: &[Vec<Value>],
     rowid: Option<&str>,
 ) -> Result<String> {
@@ -573,6 +573,7 @@ fn conflicts(
     let quote = |s: &str| quoted(&s.replace('"', "\"\""));
     let keys = c.key_columns();
     let mut probes = Vec::new();
+    let mut substitutions = Vec::new();
     if let Some(alias) = rowid
         && !keys.contains(&alias)
     {
@@ -588,23 +589,59 @@ fn conflicts(
         }
         let mut binary = BTreeSet::new();
         let mut terms = Vec::new();
+        let mut missing = Vec::new();
+        let mut possible = Vec::new();
         for part in &parts {
             let name = as_text(&part[0])?;
             let coll = as_text(&part[1])?;
             if coll.eq_ignore_ascii_case("BINARY") {
                 binary.insert(name);
             }
-            terms.push(format!(
+            let term = format!(
                 "candidate.{0} COLLATE {1} = NEW.{0}",
                 quote(name),
                 quote(coll)
-            ));
+            );
+            if info
+                .iter()
+                .any(|col| col.name == name && col.required_default)
+            {
+                let null = format!("NEW.{} IS NULL", quote(name));
+                possible.push(format!("({null} OR {term})"));
+                missing.push(null);
+            } else {
+                possible.push(term.clone());
+            }
+            terms.push(term);
         }
         if !keys.iter().all(|k| binary.contains(k)) {
             probes.push(terms.join(" AND "));
+            if !missing.is_empty() {
+                substitutions.push(format!(
+                    "({}) AND {}",
+                    missing.join(" OR "),
+                    possible.join(" AND ")
+                ));
+            }
         }
     }
-    Ok(probes.join(" OR "))
+    if probes.is_empty() {
+        return Ok(String::new());
+    }
+    let select = format!(
+        "SELECT {} AS displaced FROM {} AS candidate WHERE",
+        key_json(c, "candidate."),
+        quoted(&c.table)
+    );
+    let mut sql = format!("{select} {}", probes.join(" OR "));
+    // BEFORE sees an explicit NULL before REPLACE evaluates a required
+    // column's default. The default can be volatile. Look at all rows
+    // matching the other terms, without executing it ourselves. Keep the
+    // fallback separate so ordinary writes still use the unique indexes.
+    for predicate in substitutions {
+        sql.push_str(&format!(" UNION ALL {select} {predicate}"));
+    }
+    Ok(sql)
 }
 
 /// Returns the conflict lookup for each collection that needs one.
@@ -786,7 +823,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
                  at most {allowed} to a statement (SQLITE_LIMIT_VARIABLE_NUMBER)"
             ));
         }
-        let probe = conflicts(db, c, &indexed, rowid)?;
+        let probe = conflicts(db, c, &info, &indexed, rowid)?;
         if !probe.is_empty() {
             probes.insert(c.name.clone(), probe);
         }
@@ -846,6 +883,7 @@ struct ColumnInfo {
     name: String,
     declared: String,
     primary: bool,
+    required_default: bool,
 }
 
 fn in_main(db: &Db, table: &str) -> Result<bool> {
@@ -867,7 +905,7 @@ fn hidden(db: &Db, table: &str) -> Result<bool> {
 
 fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
     db.query(
-        "SELECT name, type, pk FROM main.pragma_table_info(?1, 'main')",
+        r#"SELECT name, type, pk, "notnull" AND dflt_value IS NOT NULL FROM main.pragma_table_info(?1, 'main')"#,
         &[Value::Text(table.into())],
     )?
     .iter()
@@ -876,6 +914,7 @@ fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
             name: as_text(&row[0])?.to_string(),
             declared: as_text(&row[1])?.to_string(),
             primary: as_int(&row[2])? > 0,
+            required_default: as_int(&row[3])? != 0,
         })
     })
     .collect()

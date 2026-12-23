@@ -3919,3 +3919,72 @@ async fn replace_marks_every_conflict_but_sends_only_actual_deletions() {
     settle(&mut peers, &mut hub).await;
     assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["x two"]);
 }
+
+/// A BEFORE trigger sees the supplied NULL. SQLite substitutes the default
+/// later and can evict the row already holding it without firing DELETE.
+#[tokio::test]
+async fn replace_with_null_can_displace_the_row_holding_a_default() {
+    for statement in [
+        "INSERT OR REPLACE INTO items VALUES (2, NULL, 'new')",
+        "UPDATE OR REPLACE items SET code = NULL, title = 'new' WHERE id = 2",
+    ] {
+        let schema = &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT (lower('X')) UNIQUE, title TEXT)",
+        ];
+        let world = World::new(7);
+        let mut peers = peers_in(&world, 2, schema, items).await;
+        let mut hub = Vec::new();
+        peers[0].run("PRAGMA recursive_triggers = OFF").await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1,'x','old'), (2,'y','kept'), (3,'z','other')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        let p = &mut peers[0];
+        let removed = p.gid("items", 1).await;
+        let survivor = p.gid("items", 2).await;
+        p.run(statement).await;
+        assert_eq!(p.lines(ITEM_ROWS).await, ["x new", "z other"]);
+        let sent = p.push_in_steps(&mut hub, 1).await;
+        assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+        assert!(sent.iter().all(|c| c.gid == removed || c.gid == survivor));
+        assert_eq!(p.gid("items", 2).await, survivor);
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ITEM_ROWS).await,
+            ["x new", "z other"]
+        );
+    }
+}
+
+/// Only a supplied NULL needs the conservative lookup. In a composite
+/// index, values known before the write still restrict the candidates.
+#[tokio::test]
+async fn required_defaults_keep_normal_writes_indexed_and_conflicts_scoped() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'x', title TEXT,
+                             UNIQUE(title, code COLLATE NOCASE))",
+    ];
+    let world = World::new(8);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+           INSERT INTO items SELECT i, 'X', 'group' || i FROM n",
+    )
+    .await;
+    p.push(&mut Vec::new()).await;
+    let work = p.count_work().await;
+    p.run("INSERT INTO items VALUES (2001, 'y', 'group1')")
+        .await;
+    p.run("UPDATE items SET code = 'z' WHERE id = 2001").await;
+    support::lock(&mut p.conn).await.remove_progress_handler();
+    assert!(
+        work.load(Ordering::Relaxed) < 5,
+        "ordinary writes scanned the table"
+    );
+    p.run("UPDATE OR REPLACE items SET code = NULL WHERE id = 2001")
+        .await;
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+    assert_eq!(p.int("SELECT count(*) FROM items WHERE id = 1").await, 0);
+}

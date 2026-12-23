@@ -372,6 +372,12 @@ be displaced. Collection checks which rows actually disappeared. Install
 again after changing indexes or opening a database installed by an older
 build, before making these writes.
 
+If a write explicitly supplies `NULL` for a `NOT NULL` column with a default,
+SQLite can substitute the default after capture runs. Capture checks every
+row matching the other columns in that unique index, which can mean the
+whole table for a single-column index. For large imports, omit the column
+on insert or supply the intended value directly to keep the lookup indexed.
+
 For partial unique indexes, indexes on expressions, or explicit writes to
 an unnamed rowid, enable recursive triggers on the writing connection to
 capture every removal. Otherwise a deletion can go unsent. If the same key
