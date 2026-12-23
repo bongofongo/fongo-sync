@@ -1479,7 +1479,30 @@ completed since; one this device queued as it sealed it or as a claim found it m
 claim already told the server that this device named it; or one queued under an earlier layout.
 `may_drop` asks the server about the contents named, and so shows it which contents this device
 holds and may let go of; retiring asks about contents nothing refers to, among them those this
-device uploaded. An application using it implements `FileStore` over its own storage and:
+device uploaded.
+
+On Unix, `fongo-sync-app` includes `DirectoryStore`. Create a private directory for
+each library on a local filesystem that supports atomic rename and directory
+sync. Keep its location fixed and reserve its contents for the store. Files
+are plaintext. Use a separate directory from the database and identity files.
+
+```rust
+use fongo_sync_app::DirectoryStore;
+use fongo_sync_client::FileStore;
+
+let store = DirectoryStore::new(&attachment_dir).await?;
+let file = store.import(std::io::Cursor::new(cover_bytes)).await?;
+// Save file.encode() in the cover column. Pass &store to upload and download.
+let reader = store.open(&file).await?;
+```
+
+`import` streams any owned blocking reader, including an open `std::fs::File`,
+on a Tokio blocking thread. A cancelled import may finish in the background.
+A crash can leave an unfinished `.import-` file. Only remove those files when
+no imports are running. Use the same directory after reopening the library.
+The store retains published attachments until the application removes them.
+
+An application uses this store or implements `FileStore` over its own storage and:
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);

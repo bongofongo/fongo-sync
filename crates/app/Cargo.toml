@@ -14,7 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time", "sync"] }
+tokio = { workspace = true, features = ["time", "sync", "fs", "io-util"] }
 tracing = "0.1"
 zeroize.workspace = true
 keyring-core = { version = "1", optional = true }

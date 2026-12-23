@@ -1355,3 +1355,243 @@ async fn a_purge_stops_where_its_library_was_left_between_its_steps() {
         "the other library's deleted rows were left to its own purge"
     );
 }
+
+#[cfg(unix)]
+mod directory_store {
+    use super::*;
+    use fongo_sync_app::{DirectoryPartial, DirectoryReader, DirectoryStore};
+    use fongo_sync_client::{FileReader, FileStore, PartialToken, StoreError};
+    use std::io::{self, Cursor, Read};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct BeforePublish<'a> {
+        store: &'a DirectoryStore,
+        marked: tokio::sync::mpsc::Sender<PartialToken>,
+    }
+
+    impl FileStore for BeforePublish<'_> {
+        type Reader = DirectoryReader;
+        type Partial = DirectoryPartial;
+
+        async fn open(&self, file: &FileRef) -> Result<Option<DirectoryReader>, StoreError> {
+            self.store.open(file).await
+        }
+        async fn partial(
+            &self,
+            file: &FileRef,
+            token: &PartialToken,
+        ) -> Result<DirectoryPartial, StoreError> {
+            self.store.partial(file, token).await
+        }
+        async fn reopen_partial(
+            &self,
+            file: &FileRef,
+            token: &PartialToken,
+        ) -> Result<Option<DirectoryPartial>, StoreError> {
+            self.store.reopen_partial(file, token).await
+        }
+        async fn accept(&self, _: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
+            self.marked.send(*token).await.unwrap();
+            std::future::pending().await
+        }
+        async fn discard(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
+            self.store.discard(file, token).await
+        }
+    }
+
+    async fn contents(store: &DirectoryStore, file: FileRef) -> Vec<u8> {
+        let mut reader = store.open(&file).await.unwrap().unwrap();
+        let mut result = Vec::new();
+        let mut buf = vec![0; 65536];
+        loop {
+            let n = reader.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return result;
+            }
+            result.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_a_verified_file_from_disk_without_the_server() {
+        let bytes = vec![51; fongo_sync_client::protocol::FILE_CHUNK_LEN + 13];
+        let (server, a, b, _, file) = synced_cover(&bytes).await;
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source = DirectoryStore::new(source_dir.path()).await.unwrap();
+        assert_eq!(
+            source.import(Cursor::new(bytes.clone())).await.unwrap(),
+            file
+        );
+        let clock = || server.time();
+        let sent = upload(
+            &mut a.conn().await,
+            a.library.replica(),
+            &server,
+            &a.credentials,
+            &source,
+            clock,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.done, 1);
+        b.sync(&server).await.unwrap();
+
+        let token = {
+            let target = DirectoryStore::new(target_dir.path()).await.unwrap();
+            let (marked, mut events) = tokio::sync::mpsc::channel(1);
+            let gate = BeforePublish {
+                store: &target,
+                marked,
+            };
+            let mut conn = b.conn().await;
+            let token = tokio::select! {
+                result = download(&mut conn, b.library.replica(), &server, &b.credentials, &gate, clock, 1) =>
+                    panic!("expected a verified partial file: {result:?}"),
+                token = events.recv() => token.unwrap(),
+            };
+            conn.close().await.unwrap();
+            assert!(target.open(&file).await.unwrap().is_none());
+            assert!(
+                target
+                    .reopen_partial(&file, &token)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            token
+        };
+        let requests = server.requests();
+        server.advance(601);
+        let (library, credentials) = b.reopen().await;
+        let target = DirectoryStore::new(target_dir.path()).await.unwrap();
+        let page = library
+            .recover_downloads(credentials.library_id(), &target, clock, None, 8)
+            .await
+            .unwrap();
+        assert_eq!(page, [(file, FileStatus::Idle)]);
+        assert_eq!(server.requests(), requests);
+        assert!(
+            target
+                .reopen_partial(&file, &token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        target.accept(&file, &token).await.unwrap();
+        target.discard(&file, &token).await.unwrap();
+        assert_eq!(contents(&target, file).await, bytes);
+        let entries: Vec<_> = std::fs::read_dir(target_dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]
+                .as_ref()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn reopen_a_partial_on_disk_and_resume_only_the_missing_chunk() {
+        let bytes = vec![27; fongo_sync_client::protocol::FILE_CHUNK_LEN + 17];
+        let (server, a, b, source, file) = synced_cover(&bytes).await;
+        let clock = || server.time();
+        let sent = upload(
+            &mut a.conn().await,
+            a.library.replica(),
+            &server,
+            &a.credentials,
+            &source,
+            clock,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.done, 1);
+        b.sync(&server).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let target = DirectoryStore::new(dir.path()).await.unwrap();
+            let mut conn = b.conn().await;
+            server.hold_nth_on(Endpoint::ChunkDown, 2);
+            tokio::select! {
+                result = download(&mut conn, b.library.replica(), &server, &b.credentials, &target, clock, 1) =>
+                    panic!("expected a second chunk request: {result:?}"),
+                () = server.held() => {}
+            }
+            server.release();
+            conn.close().await.unwrap();
+        }
+        let requests = server.requests();
+        server.advance(601);
+        let (library, credentials) = b.reopen().await;
+        {
+            let target = DirectoryStore::new(dir.path()).await.unwrap();
+            let page = library
+                .recover_downloads(credentials.library_id(), &target, clock, None, 1)
+                .await
+                .unwrap();
+            assert!(
+                matches!(page.as_slice(), [(found, FileStatus::ToDownload { chunks_done: 1, chunks: 2, .. })] if *found == file)
+            );
+            assert!(target.open(&file).await.unwrap().is_none());
+            assert_eq!(server.requests(), requests);
+        }
+        let target = DirectoryStore::new(dir.path()).await.unwrap();
+        let received = download(
+            &mut library.connect().await.unwrap(),
+            library.replica(),
+            &server,
+            &credentials,
+            &target,
+            clock,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(received.done, 1);
+        assert_eq!(
+            received.bytes,
+            file.layout().unwrap().stored_chunk_len(1).unwrap()
+        );
+        assert_eq!(server.count(Endpoint::ChunkDown), 2);
+        assert_eq!(contents(&target, file).await, bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_import_cleans_up_and_a_missing_store_is_not_an_empty_store() {
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("source interrupted"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::new(dir.path()).await.unwrap();
+        assert!(
+            store
+                .import(Cursor::new(b"prefix").chain(Fails))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let first = store.import(io::empty()).await.unwrap();
+        let second = store.import(Cursor::new(b"book")).await.unwrap();
+        assert_eq!(contents(&store, second).await, b"book");
+        assert!(contents(&store, first).await.is_empty());
+        let other = FileRef {
+            size: first.size + 1,
+            ..first
+        };
+        assert!(store.open(&other).await.unwrap().is_none());
+        dir.close().unwrap();
+        assert!(matches!(store.open(&first).await, Err(e) if e.is_not_now()));
+    }
+}
