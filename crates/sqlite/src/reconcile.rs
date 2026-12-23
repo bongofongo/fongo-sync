@@ -11,7 +11,7 @@ use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
 use crate::collect::marked_at;
 use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted, refused};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::image;
 use crate::registry::{Key, LocalDefault};
 use crate::replica::{Ctx, Replica, mapping, rows_of, same};
@@ -518,21 +518,40 @@ impl Replica {
         Some(out)
     }
 
-    /// What a row holds after a write, as the table stores it: a value of another kind than its
-    /// column's may have been converted. The image records that, so a collect never takes the
-    /// conversion for an edit.
-    fn stored_row(&self, db: &Db, idx: usize, key: &str, image: Row, wrote: &Row) -> Result<Row> {
+    /// The local key and image after SQLite applied the columns' affinities. An edit
+    /// must find the mapping under the key the capture triggers will record, even if
+    /// another replica stores a key field as a different type.
+    fn stored_row(
+        &self,
+        db: &Db,
+        idx: usize,
+        mut key: String,
+        mut image: Row,
+        wrote: &Row,
+    ) -> Result<(String, Row)> {
         let c = self.collection(idx);
-        let Some(row) = tables::read_row(db, c, key)? else {
-            return Ok(image);
+        let Some(row) = tables::read_row(db, c, &key)? else {
+            return Ok((key, image));
         };
-        let mut image = image;
+        if let Key::Natural { fields } = &c.key
+            && fields.iter().any(|f| {
+                wrote
+                    .get(f)
+                    .zip(row.get(f))
+                    .is_some_and(|(v, stored)| !same(v, stored))
+            })
+        {
+            let parts: Vec<_> = fields.iter().map(|f| row[f].clone()).collect();
+            key = tables::natural_key(db, c, &parts)?.ok_or_else(|| {
+                Error::Registry(format!("the stored key of `{}` cannot be recorded", c.name))
+            })?;
+        }
         for f in wrote.keys() {
             if let Some(v) = row.get(f) {
                 image.insert(f.clone(), v.clone());
             }
         }
-        Ok(image)
+        Ok((key, image))
     }
 
     /// A local id for a row of minted collection `c` that no row holds and no mapping names:
@@ -697,7 +716,8 @@ impl Replica {
             Err(e) => return Err(e),
         }
         let report = rows.slots[i].report;
-        let values = self.stored_row(db, idx, &key, values.clone(), &values)?;
+        let (key, values) = self.stored_row(db, idx, key, values.clone(), &values)?;
+        cx.looked_at(&c.name, &key);
         db.exec(
             "INSERT OR REPLACE INTO main.fongo_ids (collection, key, gid, local, image, doomed)
              VALUES (?1, ?2, ?3, ?4, ?5, 0)",
@@ -813,7 +833,9 @@ impl Replica {
             Err(e) if refused(&e) => return Ok(false),
             Err(e) => return Err(e),
         }
+        let (now, image) = self.stored_row(db, idx, now, image, &values)?;
         if now != key {
+            cx.looked_at(&c.name, &now);
             for table in ["fongo_ids", "fongo_pins"] {
                 db.exec(
                     &format!("UPDATE main.{table} SET key = ?3 WHERE collection = ?1 AND key = ?2"),
@@ -826,7 +848,6 @@ impl Replica {
             }
             rows.existing.insert((idx, now.clone()), i);
         }
-        let image = self.stored_row(db, idx, &now, image, &values)?;
         self.write_image(db, &c.name, &now, &image)?;
         let s = &mut rows.slots[i];
         s.key = Some(now.clone());

@@ -216,7 +216,14 @@ async fn a_real_met_in_a_key_of_another_affinity_is_refused_under_a_sqlite_writi
 /// own key.
 #[tokio::test]
 async fn a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_as_the_kernel() {
-    use fongo_sync_sqlite::core::{DELETED, Gid, Hlc, Value};
+    arriving_real_key(Value::Real(0.1 + 0.2), "[0.30000000000000004]").await;
+    // NUMERIC affinity converts this text only when SQLite stores the row. The
+    // real-key check must cover that conversion before committing the apply.
+    arriving_real_key(Value::Text("0.5".into()), "[0.5]").await;
+}
+
+async fn arriving_real_key(x: Value, key: &str) {
+    use fongo_sync_sqlite::core::{DELETED, Hlc};
     let mut conn = World::new(5).connect(0).await;
     run(
         &mut conn,
@@ -232,8 +239,7 @@ async fn a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_a
         .unwrap(),
     );
     replica.install(&mut conn).await.unwrap();
-    let x = 0.1 + 0.2;
-    let gid = Gid::derive("q", &[Value::Real(x)]);
+    let gid = Gid::derive("q", std::slice::from_ref(&x));
     let clock = Hlc {
         wall_ms: 1_700_000_000_000,
         counter: 0,
@@ -241,7 +247,7 @@ async fn a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_a
     };
     let changes: Vec<Change> = [
         (DELETED, Value::Int(0)),
-        ("x", Value::Real(x)),
+        ("x", x),
         ("label", Value::Text("b".into())),
     ]
     .into_iter()
@@ -258,7 +264,15 @@ async fn a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_a
         applied.unwrap();
         assert_eq!(
             lines(&mut conn, "SELECT label || json_array(x) FROM q").await,
-            ["b[0.30000000000000004]"]
+            [format!("b{key}")]
+        );
+        assert_eq!(
+            replica
+                .key_for_gid(&mut conn, "q", gid)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(key)
         );
     } else {
         refused_for(applied, "q");

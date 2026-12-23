@@ -195,6 +195,15 @@ takes in the collection's rows, and when the capture triggers on its table are n
 lays, as after a build that let blobs through; a resume looks in those of every collection it
 compares with its images. Neither looks otherwise.
 
+When SQLite converts an incoming natural key, the local mapping uses the values the table
+stores. For example, a text `'42'` received in an integer column is recorded locally as `[42]`.
+Editing or deleting that row still addresses the original record. Use the same column affinities
+on every device. Independently created text and integer keys are distinct in the model, and if
+two keys such as `'042'` and `'42'` need the same unique integer, one row waits. Earlier builds
+could record the incoming key before conversion. A later remote write of the key can correct
+that mapping. Replaying an identical change leaves it alone, and records already created
+separately are not merged by this correction.
+
 A natural key is recorded as the JSON array of its values, in the text SQLite 3.54.1's
 `json_array` writes: a real as `printf("%!0.17g")`, seventeen significant digits, or the fewest of
 fifteen or sixteen that read back as the same real where the seventeenth falls on a rounding edge.

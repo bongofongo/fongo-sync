@@ -742,8 +742,14 @@ fn model_rows(peers: &[Peer], collection: &str) -> Vec<model::Row> {
 /// A key written as text where another replica's column holds integers. The model compares the
 /// key exactly, so the check is on what each table shows and what the model makes live.
 #[tokio::test]
-#[ignore = "known fault: where two replicas' schemas give a natural key column different types, the kernel records the key it binds and the triggers the one the column stores, so an edit makes a second entity"]
 async fn a_key_one_replica_holds_as_text_and_another_as_an_integer_is_one_entity() {
+    for from in [0, 1] {
+        converted_key(from, false).await;
+        converted_key(from, true).await;
+    }
+}
+
+async fn converted_key(from: usize, legacy: bool) {
     let world = World::new(13);
     let mut hub = Vec::new();
     let mut peers = vec![
@@ -765,12 +771,67 @@ async fn a_key_one_replica_holds_as_text_and_another_as_an_integer_is_one_entity
     for peer in &mut peers {
         peer.checking = false;
     }
-    peers[0]
+    let to = 1 - from;
+    peers[from]
         .run("INSERT INTO codes (code, label) VALUES ('42', 'a')")
         .await;
-    settle(&mut peers, &mut hub).await;
+    let sent = peers[from].push(&mut hub).await;
+    let gid = sent[0].gid;
+    let applied = peers[to].pull(&hub).await;
+    let local = [r#"["42"]"#, "[42]"][to];
+    assert!(applied.held.is_empty());
+    assert_eq!(applied.touched.len(), 1);
+    assert_eq!(applied.touched[0].key, local);
+    assert_eq!(applied.touched[0].gid, gid);
+    // A duplicate delivery leaves the mapping under the stored key.
+    let applied = peers[to].apply(&sent).await;
+    assert!(applied.touched.is_empty());
+    assert_eq!(peers[to].lines("SELECT key FROM fongo_ids").await, [local]);
+    // Earlier versions kept the key as bound alongside an image of the actual
+    // values. A new remote edit before any local edit repairs such a mapping.
+    if legacy {
+        let bound = [r#"["42"]"#, "[42]"][from];
+        sqlx::query("UPDATE fongo_ids SET key = ? WHERE collection = 'codes'")
+            .bind(bound)
+            .execute(&mut peers[to].conn)
+            .await
+            .unwrap();
+    }
     world.later(5);
-    peers[1].run("UPDATE codes SET label = 'b'").await;
+    peers[from].run("UPDATE codes SET label = 'remote'").await;
+    peers[from].push(&mut hub).await;
+    let peer = &mut peers[to];
+    let repaired = peer.pull(&hub).await;
+    assert!(repaired.held.is_empty());
+    assert_eq!(peer.lines("SELECT label FROM codes").await, ["remote"]);
+    assert!(
+        repaired
+            .touched
+            .iter()
+            .any(|t| t.key == local && !t.deleted)
+    );
+    assert_eq!(peer.int("SELECT count(*) FROM fongo_ids").await, 1);
+    assert_eq!(
+        peer.replica
+            .key_for_gid(&mut peer.conn, "codes", gid)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(local)
+    );
+    assert_eq!(
+        peer.replica
+            .gid_for_key(&mut peer.conn, "codes", local)
+            .await
+            .unwrap(),
+        Some(gid)
+    );
+    world.later(5);
+    peer.run("UPDATE codes SET label = 'b'").await;
+    let edit = peer.push_in_steps(&mut hub, 1).await;
+    assert_eq!(edit.len(), 1, "{edit:?}");
+    assert_eq!(edit[0].field, "label");
+    assert_eq!(edit[0].gid, gid);
     settle(&mut peers, &mut hub).await;
     for (i, peer) in peers.iter_mut().enumerate() {
         assert_eq!(
@@ -781,6 +842,77 @@ async fn a_key_one_replica_holds_as_text_and_another_as_an_integer_is_one_entity
     }
     let live = model_rows(&peers, "codes");
     assert_eq!(live.len(), 1, "the model shows {live:?}");
+    world.later(5);
+    peers[to].run("DELETE FROM codes").await;
+    let gone = peers[to].push(&mut hub).await;
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].field, DELETED);
+    assert_eq!(gone[0].gid, gid);
+    settle(&mut peers, &mut hub).await;
+    assert!(model_rows(&peers, "codes").is_empty());
+    for peer in &mut peers {
+        assert_eq!(peer.int("SELECT count(*) FROM codes").await, 0);
+    }
+}
+
+/// Two distinct text keys can have the same local representation. The second
+/// entity must wait for the first one's key, never take over its mapping.
+#[tokio::test]
+async fn two_text_keys_converted_to_one_integer_keep_their_own_entities() {
+    let world = World::new(13);
+    let mut a = Peer::in_world(
+        &world,
+        0,
+        &["CREATE TABLE codes (code TEXT NOT NULL UNIQUE, label TEXT)"],
+        codes(),
+    )
+    .await;
+    let mut b = Peer::in_world(
+        &world,
+        1,
+        &["CREATE TABLE codes (code INTEGER NOT NULL UNIQUE, label TEXT)"],
+        codes(),
+    )
+    .await;
+    b.checking = false; // The model holds text where this table shows an integer.
+    let mut hub = Vec::new();
+    a.run("INSERT INTO codes VALUES ('042', 'first')").await;
+    let first = a.push(&mut hub).await[0].gid;
+    assert!(b.pull(&hub).await.held.is_empty());
+    a.run("INSERT INTO codes VALUES ('42', 'second')").await;
+    let second = a.push(&mut hub).await[0].gid;
+    assert_ne!(first, second);
+    let applied = b.pull(&hub).await;
+    assert_eq!(applied.held.len(), 1);
+    assert_eq!(applied.held[0].gid, second);
+    assert_eq!(
+        b.replica
+            .gid_for_key(&mut b.conn, "codes", "[42]")
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    b.run("UPDATE codes SET label = 'edited'").await;
+    let edits = b.push(&mut hub).await;
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].gid, first);
+    a.pull(&hub).await;
+    assert_eq!(
+        a.lines("SELECT code || ' ' || label FROM codes ORDER BY code")
+            .await,
+        ["042 edited", "42 second"]
+    );
+    a.run("DELETE FROM codes WHERE code = '042'").await;
+    a.push(&mut hub).await;
+    assert!(b.pull(&hub).await.held.is_empty());
+    assert_eq!(b.lines("SELECT label FROM codes").await, ["second"]);
+    assert_eq!(
+        b.replica
+            .gid_for_key(&mut b.conn, "codes", "[42]")
+            .await
+            .unwrap(),
+        Some(second)
+    );
 }
 
 // The application's triggers during its own writes.
