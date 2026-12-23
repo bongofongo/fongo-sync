@@ -210,6 +210,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unknown_tags_are_distinct_from_invalid_text_and_blobs_accept_any_bytes() {
+        // One change with empty collection and field names and a zero gid.
+        let mut bytes = vec![BATCH_FORMAT, 0, 1, 0];
+        bytes.extend([0; 16]);
+        bytes.push(0);
+        let tag = bytes.len();
+        bytes.extend([3, 1, 0xff]);
+        bytes.extend([0; 28]); // clock
+
+        assert_eq!(decode_batch(&bytes), Err(DecodeError::InvalidUtf8));
+        bytes[tag] = 4;
+        assert_eq!(
+            decode_batch(&bytes).unwrap()[0].value,
+            Value::Blob(vec![0xff])
+        );
+
+        for unknown in 6..=u8::MAX {
+            bytes[tag] = unknown;
+            assert_eq!(
+                decode_batch(&bytes),
+                Err(DecodeError::UnknownValueTag(unknown))
+            );
+        }
+    }
+
+    #[test]
     fn trailing_bytes_unknown_versions_and_flags_are_refused() {
         let mut bytes = encode_batch(&[]);
         assert_eq!(decode_batch(&bytes), Ok(vec![]));
