@@ -828,6 +828,9 @@ and pass the result to `Run::end`. In both cases the run handles the schedule
 change. Calling `Scheduler::anew` again can erase the destination’s refusal.
 A successful switch leaves an opening sync due because the new library may
 use another server. A schedule already started by another process takes precedence.
+After `Run::switched_to`, calling `Scheduler::stop` or `Scheduler::forget` saves
+the decision for the destination immediately, even while its first sync runs.
+Resuming a stop from the previous library has no effect on the destination.
 
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using

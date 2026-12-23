@@ -371,6 +371,9 @@ struct State {
     /// Whether the database holds the kernel's tables, once looked at.
     installed: Option<bool>,
     running: bool,
+    /// Destination confirmed by the running sync and the notification count
+    /// then. A stop or leave can need the new identity before the run ends.
+    switched: Option<(LibraryId, u64)>,
     /// A run begun before a join, forget or successful resume ends without effect.
     epoch: u64,
     /// A run may clear or replace only a stop recorded before it began.
@@ -643,6 +646,9 @@ impl Scheduler {
     fn stop_under(&self, stop: Stop, lock: &Lock) {
         let mut state = self.state();
         self.take_in(&mut state, lock);
+        if let Some((library, before)) = state.switched.take() {
+            self.start_destination(&mut state, lock, library, before);
+        }
         state.kept.failures = 0;
         state.kept.stopped = Some(KeptStop::of(stop, &self.version));
         state.kept.stopped_at = Some(self.now());
@@ -662,7 +668,9 @@ impl Scheduler {
     fn resume_under(&self, solved: impl FnOnce(Stop) -> bool, lock: &Lock) {
         let mut state = self.state();
         self.take_in(&mut state, lock);
-        if !self.stop_of(&state.kept).is_some_and(solved) {
+        // Until the switch is recorded, any stop here belongs to the
+        // library we left. A destination stop records the switch itself.
+        if state.switched.is_some() || !self.stop_of(&state.kept).is_some_and(solved) {
             self.publish(&state);
             return;
         }
@@ -718,6 +726,9 @@ impl Scheduler {
     fn forget_under(&self, lock: &Lock) -> std::io::Result<()> {
         let mut state = self.state();
         self.take_in(&mut state, lock);
+        if let Some((library, before)) = state.switched.take() {
+            self.start_destination(&mut state, lock, library, before);
+        }
         let mut forgotten = State::new(state.library);
         forgotten.kept.forgotten = true;
         forgotten.kept.reset_generation = Some(state.next_generation());
@@ -762,11 +773,36 @@ impl Scheduler {
         };
         state.library = library;
         state.seen = Seen::default();
+        state.switched = None;
         state.epoch += 1;
         state.named = false;
         if state.file == FileState::LeftBehind {
             state.file = FileState::Written;
         }
+    }
+
+    /// Called under the schedule lock after reading the source schedule.
+    /// Only a fresh destination can take the running sync's outcome. Respect
+    /// an existing destination schedule and a later join to a third library.
+    fn start_destination(
+        &self,
+        state: &mut State,
+        lock: &Lock,
+        library: LibraryId,
+        before: u64,
+    ) -> bool {
+        let mut destination = state.clone();
+        self.start_anew(&mut destination, library);
+        if self.take_in(&mut destination, lock) {
+            *state = destination;
+            return false;
+        }
+        if matches!(state.file, FileState::LeftBehind | FileState::Newer) {
+            return false;
+        }
+        destination.seen.notices = state.seen.notices.saturating_sub(before);
+        *state = destination;
+        true
     }
 
     /// Another handle on this scheduler's schedule, for work that outlives a borrow of it.
@@ -903,6 +939,7 @@ impl Scheduler {
             state.seen.last_unsent = None;
         }
         if restarted {
+            state.switched = None;
             state.epoch += 1;
         } else if kept.stopped.is_some()
             && (changed
@@ -942,7 +979,6 @@ impl Scheduler {
         self.publish(state);
         Run {
             scheduler: self.handle(),
-            switched: None,
             started: None,
             began: false,
             ended: false,
@@ -1200,6 +1236,7 @@ impl State {
             seen: Seen::default(),
             installed: None,
             running: false,
+            switched: None,
             epoch: 0,
             stops: 0,
         }
@@ -1274,8 +1311,6 @@ fn normalize(kept: &mut Kept, now: i64) -> bool {
 #[must_use = "a run dropped without its end counts as failed"]
 pub struct Run {
     scheduler: Scheduler,
-    /// Destination and the notification count when the switch was confirmed.
-    switched: Option<Box<(LibraryId, u64)>>,
     /// The mark of the local writes as the sync began.
     started: Option<Mark>,
     /// Whether the sync began: a run dropped before counts as none.
@@ -1300,12 +1335,16 @@ impl Run {
     }
 
     /// Use as the callback of [`crate::Library::sync_stored_with_switch`].
-    /// At the end of this run, start the destination schedule as [`Scheduler::anew`]
+    /// At the end of this run, or sooner if the app calls [`Scheduler::stop`]
+    /// or [`Scheduler::forget`], start the destination schedule as [`Scheduler::anew`]
     /// would and keep any refusal or retry delay there, including on cancellation.
     /// A successful switch leaves an opening sync due since a destination on
     /// another server may still need its first sync. Do not also call `anew`.
     pub fn switched_to(&mut self, library: LibraryId) {
-        self.switched = Some(Box::new((library, self.scheduler.state().seen.notices)));
+        let mut state = self.scheduler.state();
+        if state.epoch == self.epoch {
+            state.switched = Some((library, state.seen.notices));
+        }
     }
 
     /// Records how the sync ended: a success resets the back-off and ends a stop recorded before
@@ -1340,22 +1379,11 @@ impl Run {
         }
         let mut notices = self.notices;
         let mut newer_stop = state.stops != self.stops;
-        if let Some(&(library, before)) = self.switched.as_deref() {
-            // Adopt a destination another process already scheduled. A
-            // subsequent join to a third library must also survive this run.
-            let mut destination = state.clone();
-            scheduler.start_anew(&mut destination, library);
-            if scheduler.take_in(&mut destination, lock) {
-                *state = destination;
+        if let Some((library, before)) = state.switched.take() {
+            if !scheduler.start_destination(&mut state, lock, library, before) {
                 scheduler.publish(&state);
                 return;
             }
-            if matches!(state.file, FileState::LeftBehind | FileState::Newer) {
-                scheduler.publish(&state);
-                return;
-            }
-            destination.seen.notices = state.seen.notices.saturating_sub(before);
-            *state = destination;
             notices = 0;
             newer_stop = false;
             if matches!(ended, None | Some(Ended::NoAttempt)) {
@@ -1419,7 +1447,6 @@ impl Drop for Run {
             Ok(runtime) => {
                 let run = Run {
                     scheduler: self.scheduler.handle(),
-                    switched: self.switched.take(),
                     started: self.started,
                     began: self.began,
                     ended: true,

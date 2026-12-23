@@ -1213,6 +1213,63 @@ async fn a_cancelled_switched_run_keeps_its_destination_while_waiting_for_the_lo
     assert_eq!(kept(&d)["failures"], 1);
 }
 
+/// An explicit stop after the identity switch is already the new library's,
+/// even if its first sync is still in flight when the app shuts down.
+#[tokio::test]
+async fn a_stop_after_the_switch_is_saved_immediately_and_survives_the_run() {
+    let server = TestServer::new();
+    for cancel in [false, true] {
+        let mut d = opened_and_synced(&server, "switch-stop", base()).await;
+        let joined = LibraryId([5; 16]);
+        let Device { conn, replica, .. } = &mut d.device;
+        let mut run = d.scheduler.begin(conn, replica).await.unwrap();
+        run.switched_to(joined);
+        d.scheduler.stop(Stop::DeviceRemoved).await;
+        let saved = kept(&d);
+        if cancel {
+            drop(run);
+        } else {
+            run.end(&Ok::<_, Error>(())).await;
+        }
+        assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+        assert_eq!(saved["library"], joined.to_hex());
+        assert_eq!(saved["stopped"]["stop"], "device_removed");
+        assert_eq!(kept(&d), saved);
+    }
+}
+
+#[tokio::test]
+async fn forgetting_after_the_switch_names_the_destination_and_outlives_the_run() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "switch-forget", base()).await;
+    let joined = LibraryId([5; 16]);
+    let Device { conn, replica, .. } = &mut d.device;
+    let mut run = d.scheduler.begin(conn, replica).await.unwrap();
+    run.switched_to(joined);
+    d.scheduler.forget().await.unwrap();
+    let saved = kept(&d);
+    assert_eq!(saved["library"], joined.to_hex());
+    assert_eq!(saved["forgotten"], true);
+    drop(run);
+    assert_eq!(kept(&d), saved);
+}
+
+#[tokio::test]
+async fn resuming_an_old_stop_after_the_switch_cannot_lose_the_destination() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "switch-resume", base()).await;
+    let joined = LibraryId([5; 16]);
+    d.scheduler.stop(Stop::LibraryDeleted).await;
+    let Device { conn, replica, .. } = &mut d.device;
+    let mut run = d.scheduler.begin(conn, replica).await.unwrap();
+    run.switched_to(joined);
+    d.scheduler.resume(|_| true).await;
+    run.end(&Err::<(), _>(Chosen(Ended::Stopped(Stop::DeviceRemoved))))
+        .await;
+    assert_eq!(kept(&d)["library"], joined.to_hex());
+    assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+}
+
 #[tokio::test]
 async fn a_successful_switched_run_preserves_the_setting_and_opens_the_destination() {
     let server = TestServer::new();
