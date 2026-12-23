@@ -89,7 +89,7 @@ test-sqlite-reals: check-sqlite-source
 STAGE := cargo test --quiet --locked -p fongo-sync-sqlite --test sqlite_releases -- --ignored
 test-sqlite-pair: $(SQLITE_LIB)/libsqlite3.a
 	@set -e; dir=$$(mktemp -d); export FONGO_RELEASES_DIR=$$dir; echo "in $$dir"; \
-	for stage in 1 2 3 4; do \
+	for stage in 1 2 3 4 5; do \
 		if [ $$(( stage % 2 )) = 1 ]; then FONGO_RELEASES_STAGE=$$stage $(SQLITE_OTHER) $(STAGE); \
 		else FONGO_RELEASES_STAGE=$$stage $(STAGE); fi; \
 	done

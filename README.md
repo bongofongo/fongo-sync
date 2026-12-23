@@ -577,7 +577,10 @@ recovery tests need loopback access.
 
 With a release that writes reals as 3.54.1 does, `make test-sqlite-pair SQLITE_SRC=<dir>`
 also passes the same database files back and forth between that release and the
-bundled one. All three targets check the linked SQLite's source ID against the
+bundled one. On the second round trip, each device edits two rows whose keys
+the bundled SQLite rounds to the same text. The test checks that both devices
+recover the edits and a deletion on returning to the newer SQLite without
+reinstalling the sync tables. All three targets check the linked SQLite's source ID against the
 requested header, even on a host with a system SQLite that prints the same keys.
 
 For a longer comparison of real keys, run

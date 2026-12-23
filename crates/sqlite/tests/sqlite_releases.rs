@@ -13,7 +13,9 @@
 //!    sends; the second takes it and edits rows of the pairs. Both show the same rows, the ones
 //!    the application kept, with its edits on the rows it made them to, and hold one record for
 //!    each row under its key.
-//! 4. Under fifteen digits both refuse again, changing nothing.
+//! 4. Under fifteen digits each device edits two rows that share a single dirty mark.
+//!    Both refuse sync and preserve those marks.
+//! 5. Back under 3.54.1, collect and apply recover both pairs without another install.
 
 mod support;
 
@@ -351,6 +353,31 @@ async fn stage() {
         4 => {
             u.refuses().await;
             v.refuses().await;
+            u.run(
+                "UPDATE p SET label = 'a3' WHERE label = 'a2!';
+                   UPDATE p SET label = 'b3' WHERE label = 'b2!'",
+            )
+            .await;
+            v.run(
+                "DELETE FROM m WHERE label = 'ma!';
+                   UPDATE m SET label = 'mb3' WHERE label = 'mb2!'",
+            )
+            .await;
+            let marks = "SELECT collection || key FROM fongo_dirty";
+            assert_eq!(u.lines(marks).await, ["p[0.3]"]);
+            assert_eq!(v.lines(marks).await, [r#"m["a",0.3,1]"#]);
+            u.refuses().await;
+            v.refuses().await;
+        }
+        5 => {
+            assert_ne!(u.rows().await, v.rows().await);
+            settle(&mut u, &mut v).await;
+            assert_eq!(u.rows().await, v.rows().await);
+            assert_eq!(
+                u.labels().await,
+                ["mb3", "md!", "b3", "a3", "g", "h", "f", "e2!", "d!"]
+            );
+            assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
         }
         _ => panic!("no stage {stage}"),
     }
