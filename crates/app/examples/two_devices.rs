@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use fongo_sync_app::{
-    BoxError, Config, Hooks, IdentityFile, Library, Migrations, NewerSchema, Notice, SyncError,
-    Told,
+    BoxError, Config, CredentialStore, Due, Hooks, IdentityFile, IfDue, Library, Migrations,
+    NewerSchema, Notice, Scheduler, SyncError, Synced, Told,
 };
 use fongo_sync_client::sqlite::{Collection, Registry};
 use fongo_sync_client::{Credentials, Error as ClientError};
@@ -126,6 +126,33 @@ impl Device {
         Ok(())
     }
 
+    async fn scheduler(&self, dir: &Path, server: &TestServer) -> Result<Scheduler, BoxError> {
+        let saved = self
+            .identity
+            .load()
+            .await?
+            .ok_or("missing device identity")?;
+        let version = match self.library.hooks() {
+            Schema::V1 => "1.0",
+            Schema::V2 => "2.0",
+        };
+        // Only the example needs a controllable clock. Scheduler::new uses
+        // system milliseconds, while testkit's clock counts seconds.
+        let clock = server.clone();
+        Ok(Scheduler::new(dir, saved.credentials.library_id(), version)
+            .with_clock(move || (clock.time() * 1_000) as i64))
+    }
+
+    async fn check(
+        &self,
+        scheduler: &Scheduler,
+        server: &TestServer,
+    ) -> Result<IfDue<Synced>, SyncError> {
+        self.library
+            .sync_stored_if_due(scheduler, server, &self.identity, || server.time(), &mut ())
+            .await
+    }
+
     async fn unseen_conflicts(&self) -> Result<Vec<Notice>, BoxError> {
         const PAGE: usize = 20;
         let mut conflicts = Vec::new();
@@ -234,13 +261,17 @@ async fn main() -> Result<(), BoxError> {
         .edit(sqlx::query("UPDATE books SET author = 'Eliot'"))
         .await?;
     let before = server.log_len();
+    server.set_time(Some(server.time()));
+    let scheduler = phone.scheduler(phone_dir.path(), &server).await?;
     server.reset_after(Endpoint::Append, 1);
-    match phone.sync(&server).await {
+    match phone.check(&scheduler, &server).await {
         Err(SyncError::Client(ClientError::Transport(_))) => {}
         Err(other) => return Err(other.into()),
-        Ok(()) => return Err("expected a lost append reply".into()),
+        Ok(_) => return Err("expected a lost append reply".into()),
     }
     assert!(server.log_len() > before);
+    let expected_retry = server.time() + scheduler.policy().backoff(1).as_secs();
+    drop(scheduler);
     drop(phone);
 
     // An error does not tell the phone whether its write landed. The
@@ -254,12 +285,42 @@ async fn main() -> Result<(), BoxError> {
         .await?;
     desktop.sync(&server).await?;
 
+    // Ten seconds of the original retry delay pass while the phone is closed.
+    server.advance(10);
     // Retry sync from the saved state. Replaying the SQL UPDATE here
     // would create a fresh edit and could overwrite the desktop's change.
     let accepted = server.log_len();
     let appends = server.count(Endpoint::Append);
     let phone = Device::open(phone_dir.path(), Schema::V1).await?;
-    phone.sync(&server).await?;
+    let scheduler = phone.scheduler(phone_dir.path(), &server).await?;
+    // A notification about the desktop edit cannot bypass the saved retry delay.
+    scheduler.notified();
+    let requests = server.requests();
+    let IfDue::NotDue {
+        why: Due::Retry,
+        next_at: Some(retry_at),
+    } = phone.check(&scheduler, &server).await?
+    else {
+        return Err("expected the retry deadline to survive reopening".into());
+    };
+    assert_eq!(server.requests(), requests);
+    assert_eq!(u64::try_from(retry_at)?, expected_retry * 1_000);
+    let wait = u64::try_from(retry_at)?.div_ceil(1_000) - server.time();
+    assert!(wait > 0);
+    println!("The reopened phone waits {wait}s before retrying despite a notification.");
+    // A real background worker would ask the OS to wake it at retry_at.
+    server.advance(wait);
+    assert!(matches!(
+        phone.check(&scheduler, &server).await?,
+        IfDue::Ran(_)
+    ));
+    let requests = server.requests();
+    assert!(matches!(
+        phone.check(&scheduler, &server).await?,
+        IfDue::NotDue { why: Due::Idle, .. }
+    ));
+    assert_eq!(server.requests(), requests);
+    drop(scheduler);
     desktop.sync(&server).await?;
     let recovered = phone.books().await?;
     assert_eq!(recovered, [(title.clone(), "Eliot, George".into())]);
@@ -332,7 +393,7 @@ async fn share_cover(
     phone_dir: &Path,
     server: &TestServer,
 ) -> Result<Device, BoxError> {
-    use fongo_sync_app::{CredentialStore, DirectoryStore};
+    use fongo_sync_app::DirectoryStore;
     use fongo_sync_client::{FileReader, FileStore, protocol::FileRef};
     use std::io::Cursor;
 
@@ -847,7 +908,7 @@ async fn a_restored_older_database_requires_reopening_before_edits() -> Result<(
 
 #[tokio::test]
 async fn a_schema_upgrade_stops_automatic_sync_until_the_app_updates() -> Result<(), BoxError> {
-    use fongo_sync_app::{Due, Scheduler, Status, Stop};
+    use fongo_sync_app::{Status, Stop};
 
     let desktop_dir = tempfile::tempdir()?;
     let phone_dir = tempfile::tempdir()?;
@@ -863,9 +924,7 @@ async fn a_schema_upgrade_stops_automatic_sync_until_the_app_updates() -> Result
     let scheduler = |version| Scheduler::new(phone_dir.path(), id, version);
     let old = scheduler("2.0");
     let requests = server.requests();
-    let result = old
-        .sync_if_due(&mut db, replica, async |_| phone.sync(&server).await)
-        .await;
+    let result = phone.check(&old, &server).await;
     assert!(matches!(
         result,
         Err(SyncError::Prepare(fongo_sync_app::Problem::Hook(_)))

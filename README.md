@@ -23,10 +23,17 @@ identity and checks that both copies contain both edits in one book.
 
 The example then simulates a lost reply after the server accepts a phone
 edit. The desktop reads that edit and revises the same field while the
-phone is closed. On reopening, the phone retries `Library::sync_stored`
-using the saved identity. Both devices keep the desktop’s newer value.
-Retrying the original SQL statement could create a new edit and overwrite
-that value.
+phone is closed. Ten seconds later the phone reopens its database and
+recreates the scheduler from the saved identity. A notification prompts
+a check with `Library::sync_stored_if_due`. The phone has 20 seconds
+left on its original 30-second retry delay and makes no server requests.
+
+The example advances the test clock to the returned `next_at` deadline.
+The retry picks up the desktop’s newer value without uploading the
+phone’s edit twice. A subsequent check reports `Due::Idle`. In an app,
+use the system clock supplied by `Scheduler::new` and arrange a wakeup
+at `next_at` (Unix milliseconds). Retry sync itself. Replaying the SQL
+statement could create a new edit and overwrite the desktop’s change.
 
 Next, the desktop upgrades to version two and adds a book’s ISBN.
 The phone still runs version one. It syncs the book and edits its author
