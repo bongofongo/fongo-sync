@@ -637,7 +637,9 @@ the same limit. If a value or a whole set is too large, the row waits, including
 values the upgrade found and any local edit still to collect. The row's image keeps the clocks
 of the pending values across opens. A later edit replaces the pending value of the field or
 set it changes. Untouched values keep their original clocks, so shortening one field cannot
-make another field found at upgrade outrank a newer edit from elsewhere. Earlier builds
+make another field found at upgrade outrank a newer edit from elsewhere. With
+`Resume::Baseline`, a pending upgrade alone does not count as a captured edit. A value kept
+local while the upgrade waits stays local when the original value is sent. Earlier builds
 could already have put an oversized change in the outbox. Upgrading leaves it there.
 
 A row of a natural collection moved to another key is

@@ -332,6 +332,11 @@ impl Replica {
                     &[Value::Text(c.name.clone()), Value::Text(key.clone())],
                 )? {
                     let field = as_text(&r[0])?.to_string();
+                    // The write a baseline is pinned against may still be
+                    // waiting for release. Compare once it has been merged.
+                    if image.as_ref().is_some_and(|im| image::deferred(im).any(|f| f == field)) {
+                        continue;
+                    }
                     let against = loaded(&r[1], &r[2])?;
                     let stands = row.get(&field).is_some_and(|now| same(now, &against));
                     match image_rids.as_ref().and_then(|im| im.get(&field)) {

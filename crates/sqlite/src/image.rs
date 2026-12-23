@@ -12,6 +12,10 @@ use crate::replica::same;
 const CLOCK: &str = "$clock:";
 const LOCAL: &str = "$local:";
 const SHARED: &str = "$shared:";
+const PINNED: &str = "$pinned:";
+// A trigger replaces the sequence number when the application edits the row.
+// Until then this mark only asks the kernel to retry an upgrade.
+pub(crate) const RETRY: &str = "$retry";
 
 pub(crate) fn deferred(row: &Row) -> impl Iterator<Item = &str> {
     row.keys().map_while(|k| k.strip_prefix(CLOCK))
@@ -44,14 +48,29 @@ pub(crate) fn pending(row: &Row, field: &str) -> Result<Option<(Value, Hlc)>> {
     Ok(Some((value.clone(), clock)))
 }
 
+/// A new local baseline can replace the image's only copy of a value that
+/// still has to be sent. Keep that value apart from what the row shows.
+pub(crate) fn baseline(row: &mut Row, field: &str, shown: Value) -> Result<Option<Value>> {
+    let pending = pending(row, field)?.map(|(value, _)| value);
+    if let Some(value) = &pending {
+        row.insert(format!("{SHARED}{field}"), value.clone());
+        row.insert(format!("{PINNED}{field}"), Value::Null);
+    }
+    row.insert(field.into(), shown);
+    Ok(pending)
+}
+
 pub(crate) fn encode(row: &Row) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(row.len() as u32).to_be_bytes());
     let holding = deferred(row).next().is_some();
     for (field, value) in row {
-        // A reader predating deferred upgrades must still see the local value
-        // as uncollected, even though this reader knows its original clock.
-        if holding && row.contains_key(&format!("{CLOCK}{field}")) {
+        // Older readers see a found value as uncollected. A local baseline
+        // must keep its ordinary name so they never send it as an edit.
+        if holding
+            && row.contains_key(&format!("{CLOCK}{field}"))
+            && !row.contains_key(&format!("{PINNED}{field}"))
+        {
             put(&mut out, format!("{LOCAL}{field}").as_bytes());
         } else {
             put(&mut out, field.as_bytes());
@@ -150,6 +169,24 @@ mod tests {
             Some((change.value, change.clock))
         );
         assert_eq!(pending(&back, "title").unwrap(), None);
+    }
+
+    #[test]
+    fn a_baseline_keeps_its_field_name_for_readers_before_deferred_upgrades() {
+        let mut row = Row::from([("title".to_string(), Value::Text("found".into()))]);
+        let clock = Hlc::zero(Gid([1; 16]));
+        row.insert(format!("{CLOCK}title"), Value::Text(clock.encode()));
+        let hidden = b"$local:title";
+        assert!(encode(&row).windows(hidden.len()).any(|w| w == hidden));
+        baseline(&mut row, "title", Value::Text("local".into())).unwrap();
+        let bytes = encode(&row);
+        assert!(!bytes.windows(hidden.len()).any(|w| w == hidden));
+        let back = decode(&bytes).unwrap();
+        assert_eq!(back["title"], Value::Text("local".into()));
+        assert_eq!(
+            pending(&back, "title").unwrap(),
+            Some((Value::Text("found".into()), clock))
+        );
     }
 
     #[test]

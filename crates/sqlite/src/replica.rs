@@ -2867,8 +2867,10 @@ impl Replica {
                 return Err(Error::Corrupt("an upgrade lost its row".into()));
             };
             image::defer(&mut m.image, &changes);
+            if let Some(seq) = self.leave_marked(db, &c.name, &key)? {
+                m.image.insert(image::RETRY.into(), Value::Int(seq));
+            }
             self.write_image(db, &c.name, &key, &m.image)?;
-            self.leave_marked(db, &c.name, &key)?;
         }
         Ok(())
     }
@@ -2877,9 +2879,10 @@ impl Replica {
     /// that holds text read altered, whose values no change may carry, is left for a
     /// collect to hold ([`Unsendable`]); what a field new to the registry holds in it is then
     /// sent as an edit once the application has rewritten the text.
-    fn leave_marked(&self, db: &Db, collection: &str, key: &str) -> Result<()> {
+    /// Returns the number of the mark only when it made one.
+    fn leave_marked(&self, db: &Db, collection: &str, key: &str) -> Result<Option<i64>> {
         if marked_at(db, collection, key)?.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let written = tables::next_write(db)?;
         db.exec(
@@ -2892,7 +2895,7 @@ impl Replica {
                 Value::Int(written),
             ],
         )?;
-        Ok(())
+        Ok(Some(written))
     }
 
     pub(crate) fn write_image(
@@ -3202,8 +3205,12 @@ impl Replica {
                 };
                 // A rebuild can invalidate every trigger's mark. The image
                 // still establishes that the kernel owes an adoption.
-                if image::deferred(&image).next().is_some() {
+                if image::deferred(&image).next().is_some()
+                    && marked_at(db, &c.name, &key)?.is_none()
+                {
                     mark(&c.name, &key, false)?;
+                    image.insert(image::RETRY.into(), written.clone());
+                    self.write_image(db, &c.name, &key, &image)?;
                 }
                 let changed: Vec<&str> = c
                     .fields
@@ -3214,11 +3221,17 @@ impl Replica {
                 if changed.is_empty() {
                     continue;
                 }
-                // A marked row holds an edit the triggers captured, which no baseline takes.
-                let captured = marked_at(db, &c.name, &key)?.is_some();
+                // A mark made only to retry an upgrade is no evidence of an
+                // application edit. A later trigger gives it another number.
+                let captured = marked_at(db, &c.name, &key)?.is_some_and(|(seq, gone)| {
+                    gone || image.get(image::RETRY) != Some(&Value::Int(seq))
+                });
                 match how {
                     Resume::Send => {
                         mark(&c.name, &key, false)?;
+                        if image.remove(image::RETRY).is_some() {
+                            self.write_image(db, &c.name, &key, &image)?;
+                        }
                     }
                     Resume::Baseline if captured => {
                         mark(&c.name, &key, false)?;
@@ -3226,11 +3239,8 @@ impl Replica {
                     Resume::Baseline => {
                         let target = session.target(&c.name, as_gid(&r[1])?).ok();
                         for f in changed {
-                            let against = target
-                                .as_ref()
-                                .and_then(|t| t.row.as_ref())
-                                .and_then(|row| row.get(f))
-                                .cloned()
+                            let against = image::baseline(&mut image, f, row[f].clone())?
+                                .or_else(|| target.as_ref()?.row.as_ref()?.get(f).cloned())
                                 .unwrap_or(Value::Null);
                             let (against, kind) = stored(&against);
                             db.exec(
@@ -3245,7 +3255,6 @@ impl Replica {
                                     stored(&row[f]).0,
                                 ],
                             )?;
-                            image.insert(f.to_string(), row[f].clone());
                         }
                         self.write_image(db, &c.name, &key, &image)?;
                     }

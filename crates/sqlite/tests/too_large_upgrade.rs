@@ -370,3 +370,81 @@ async fn a_second_field_adopted_while_an_ordinary_edit_is_too_large_waits_with_i
     );
     no_long(&hub);
 }
+
+/// A mark made solely to retry an adoption is not a captured application edit.
+/// Baseline keeps changes made while suspended local, including changes to a
+/// field whose original value is still waiting to be sent.
+#[tokio::test]
+async fn a_held_upgrade_does_not_publish_a_local_baseline() {
+    for already_held in [false, true] {
+        let mut p = Peer::new(SCHEMA, before()).await;
+        p.checking = false;
+        let mut hub = Vec::new();
+        p.run("INSERT INTO books (title) VALUES ('Emma')").await;
+        p.push(&mut hub).await;
+        p.replica
+            .record_max_envelope(&mut p.conn, Some(MAX))
+            .await
+            .unwrap();
+        p.run(&format!(
+            "UPDATE books SET status = '{}', finished = '1815'",
+            "s".repeat(500)
+        ))
+        .await;
+        assert!(p.push(&mut hub).await.is_empty());
+        assert_eq!(p.replica.uncollected_rows(&mut p.conn, 1).await.unwrap(), 0);
+        if already_held {
+            p.upgrade(after(false)).await;
+        }
+        p.suspend().await;
+        p.run("UPDATE books SET title = 'local'").await;
+        if already_held {
+            p.run("UPDATE books SET finished = 'private'").await;
+        } else {
+            p.replica = Replica::new(after(false));
+        }
+        p.resume(fongo_sync_sqlite::Resume::Baseline).await;
+        assert!(p.push(&mut hub).await.is_empty());
+        p.run("UPDATE books SET status = 'read'").await;
+        let sent = p.push(&mut hub).await;
+        assert_eq!(sent.len(), 2, "already held {already_held}: {sent:?}");
+        assert!(sent.iter().any(|ch| ch.value == Value::Text("1815".into())));
+        assert!(sent.iter().any(|ch| ch.value == Value::Text("read".into())));
+        let shown = if already_held { "private" } else { "1815" };
+        assert_eq!(p.lines(BOOKS).await, [format!("local read {shown}")]);
+    }
+}
+
+/// The application's next write replaces the retry mark, so a later baseline
+/// must still send the captured row, including edits made while suspended.
+#[tokio::test]
+async fn a_captured_edit_after_a_held_upgrade_is_sent_on_resume() {
+    let mut p = Peer::new(SCHEMA, before()).await;
+    p.checking = false;
+    let mut hub = Vec::new();
+    p.run(&format!(
+        "INSERT INTO books (title, status) VALUES ('Emma', '{}')",
+        "s".repeat(500)
+    ))
+    .await;
+    p.push(&mut hub).await;
+    p.replica
+        .record_max_envelope(&mut p.conn, Some(MAX))
+        .await
+        .unwrap();
+    p.upgrade(after(false)).await;
+    p.run("UPDATE books SET title = 'captured'").await;
+    p.suspend().await;
+    p.run("UPDATE books SET finished = '1815'").await;
+    p.resume(fongo_sync_sqlite::Resume::Baseline).await;
+    assert!(p.push(&mut hub).await.is_empty());
+    p.run("UPDATE books SET status = 'read'").await;
+    let sent = p.push(&mut hub).await;
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(
+        sent.iter()
+            .any(|ch| ch.value == Value::Text("captured".into()))
+    );
+    assert!(sent.iter().any(|ch| ch.value == Value::Text("1815".into())));
+    no_long(&hub);
+}
