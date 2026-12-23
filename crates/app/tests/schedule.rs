@@ -2779,6 +2779,95 @@ async fn an_overlapping_update_stop_for_another_version_keeps_this_runs_result()
     }
 }
 
+/// The older build finishes last. Its update warning belongs to that
+/// version, while the other process already saved a result for this library.
+#[tokio::test]
+async fn a_late_update_warning_keeps_an_overlapping_success_or_retry() {
+    let server = TestServer::new();
+    for outcome in ["failed", "success"] {
+        let t = base();
+        let mut d = opened_and_synced(&server, "late-update", t).await;
+        let mut current = Other::start(&d);
+        d.reopen("0.9");
+        d.write_at("INSERT INTO books (title) VALUES ('Romola')", t)
+            .await;
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        current.tell(outcome);
+        current.tell("off");
+        current.tell("on");
+        let saved = kept(&d);
+        d.set_clock(t + 1000);
+        run.end(&Err::<(), _>(Chosen(Ended::Stopped(Stop::NeedsUpdate))))
+            .await;
+        assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+        let after = kept(&d);
+        assert_eq!(after["stopped"]["version"], "0.9");
+        assert_eq!(after["stopped_at"], t + 1000);
+        for field in ["failures", "ended_at", "started", "success_generation"] {
+            assert_eq!(after[field], saved[field], "{outcome}: {field}");
+        }
+
+        d.reopen("1.0");
+        if outcome == "failed" {
+            let deadline = t + ms(d.scheduler.policy().first_backoff);
+            assert_eq!(d.not_due(&server).await, (Some(deadline), Due::Retry));
+        } else {
+            assert_eq!(d.schedule().await.why, Some(Due::Open));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_settings_change_alone_does_not_preserve_failures_before_an_update_warning() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "update-after-setting", base()).await;
+    d.scheduler.notified();
+    d.ending(Ended::Failed).await.unwrap_err();
+    let mut current = Other::start(&d);
+    d.reopen("0.9");
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    current.tell("off");
+    current.tell("on");
+    run.end(&Err::<(), _>(Chosen(Ended::Stopped(Stop::NeedsUpdate))))
+        .await;
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    d.reopen("1.0");
+    assert_eq!(d.schedule().await.why, Some(Due::Open));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_update_warning_before_the_first_read_keeps_the_saved_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "update-before-read", t).await;
+    d.scheduler.notified();
+    d.ending(Ended::Failed).await.unwrap_err();
+    let saved = kept(&d);
+    let path = d.dir.join(SCHEDULE_FILE);
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    d.reopen("0.9");
+    d.set_clock(t + 1000);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    run.end(&Err::<(), _>(Chosen(Ended::Stopped(Stop::NeedsUpdate))))
+        .await;
+    std::fs::set_permissions(&path, original).unwrap();
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    let after = kept(&d);
+    assert_eq!(after["stopped"]["version"], "0.9");
+    assert_eq!(after["started"], saved["started"]);
+    assert_eq!(after["ended_at"], saved["ended_at"]);
+    d.reopen("1.0");
+    let deadline = t + ms(d.scheduler.policy().first_backoff);
+    assert_eq!(d.not_due(&server).await, (Some(deadline), Due::Retry));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_success_before_the_first_read_preserves_another_versions_update_stop() {

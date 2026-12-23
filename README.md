@@ -1032,8 +1032,10 @@ removed regardless of which process saves its result first. A lapse cleared
 by another process cannot mask a device removal reported by a running sync.
 An update warning applies only to the refused app version. If two versions
 share the same schedule, a successful sync on the other version leaves the
-warning in place. An overlapping warning for one version still lets the
-other record its success or retry deadline. A successful manual sync on
+warning in place. When syncs overlap, the other version keeps its write
+mark, completion time and retry deadline regardless of which result is
+saved first. A settings change alone does not count as an overlapping
+sync. A successful manual sync on
 the refused version can clear its warning. A stop that
 survives an update, such as device removal, takes precedence over that
 warning when syncs overlap, a manual retry fails, or the running scheduler
@@ -1069,6 +1071,8 @@ the preference alongside any recovered stop or retry deadline. A
 pending request to enable sync cannot override a saved opt-out in
 this case. The scheduler also keeps a stop learned before that first
 read if the file has no active stop or the new refusal takes precedence.
+An update warning learned before that read preserves the saved retry
+deadline for other versions.
 For example, a device removal overrides a subscription lapse or update
 warning while preserving the saved write count.
 If a manual sync failed before the first successful read, the retry

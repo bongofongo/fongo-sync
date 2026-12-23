@@ -1052,7 +1052,11 @@ impl Scheduler {
                 .stop_of(kept)
                 .is_none_or(|saved| stop.takes_precedence_over(saved))
         {
-            kept.failures = 0;
+            // This version never saw the saved retry. Its update warning
+            // must leave the deadline intact for a compatible version.
+            if stop != Stop::NeedsUpdate {
+                kept.failures = 0;
+            }
             kept.stopped = state.kept.stopped.clone();
             kept.stopped_at = state.kept.stopped_at;
             kept.stop_generation = Some(state.file_generation + 1);
@@ -1119,6 +1123,7 @@ impl Scheduler {
             on_drop: Some(Ended::NoAttempt),
             ended: false,
             generation: state.kept.generation,
+            initial_failures: state.kept.failures,
             epoch: state.epoch,
             stops: state.stops,
             renewal: if self.stop_of(&state.kept).is_some_and(Stop::rechecks) {
@@ -1517,6 +1522,8 @@ pub struct Run {
     ended: bool,
     /// Schedule generation seen before this attempt began.
     generation: u64,
+    /// Distinguish a concurrent retry from a settings-only write.
+    initial_failures: u32,
     epoch: u64,
     stops: u64,
     renewal: RenewalCheck,
@@ -1579,6 +1586,8 @@ impl Run {
     /// automatic checks takes precedence over one that schedules another check.
     /// A stop that persists across versions also takes precedence over
     /// [`Stop::NeedsUpdate`], including on a failed manual retry.
+    /// An update warning preserves a success or retry recorded during
+    /// this run so another app version can still use that schedule.
     /// A failure to record is logged. Once the future is
     /// first polled the end is recorded, even if it is then dropped.
     pub fn end<T, E: SyncFailure>(
@@ -1623,6 +1632,11 @@ impl Run {
             .await;
     }
 
+    fn another_succeeded(&self, kept: &Kept) -> bool {
+        kept.success_generation
+            .is_some_and(|saved| saved.get() > self.generation)
+    }
+
     /// Whether to keep the schedule another process recorded while this
     /// run was in progress. A setting change alone advances only generation.
     fn superseded(&self, state: &State, ended: Option<Ended>) -> bool {
@@ -1644,9 +1658,7 @@ impl Run {
                 _ => true,
             };
         }
-        let other_succeeded = kept
-            .success_generation
-            .is_some_and(|saved| saved.get() > self.generation);
+        let other_succeeded = self.another_succeeded(kept);
         let renewed = self.renewal != RenewalCheck::None && kept.stopped.is_none();
         match ended {
             // A retry after an intervening success belongs to a subsequent
@@ -1695,13 +1707,21 @@ impl Run {
         let now = scheduler.now();
         let next = state.next_generation();
         let kept = &mut state.kept;
-        if let Some(mark) = self.started {
-            kept.started = Some(KeptMark::of(mark));
+        // An update warning is version-specific. Keep the other run's
+        // mark, time and retry count together, even if both clocks agree.
+        let keep_result = matches!(ended, Some(Ended::Stopped(Stop::NeedsUpdate)))
+            && (self.another_succeeded(kept) || kept.failures > self.initial_failures);
+        if !keep_result {
+            if let Some(mark) = self.started {
+                kept.started = Some(KeptMark::of(mark));
+            }
+            kept.ended_at = Some(now);
         }
-        kept.ended_at = Some(now);
         match ended {
             Some(Ended::Stopped(stop)) => {
-                kept.failures = 0;
+                if !keep_result {
+                    kept.failures = 0;
+                }
                 kept.stopped = Some(KeptStop::of(stop, &scheduler.version));
                 kept.stopped_at = Some(now);
                 kept.stop_generation = Some(next);
@@ -1755,6 +1775,7 @@ impl Drop for Run {
                     on_drop: ended,
                     ended: true,
                     generation: self.generation,
+                    initial_failures: self.initial_failures,
                     epoch: self.epoch,
                     stops: self.stops,
                     renewal: self.renewal,
