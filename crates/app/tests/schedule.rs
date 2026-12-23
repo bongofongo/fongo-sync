@@ -411,10 +411,15 @@ async fn a_disconnected_renewal_check_waits_another_interval_even_after_reopen()
         d.set_clock(start + interval);
         server.drop_at(fongo_sync_testkit::Endpoint::Read, 1);
         assert!(matches!(d.if_due(&server).await, Err(Error::Transport(_))));
-        let requests = server.requests();
         let next = start + 2 * interval;
         assert_eq!(d.schedule().await.next_at, Some(next));
         assert_eq!(d.status(), Status::Stopped(stop));
+        d.reopen("1.0");
+        d.set_clock(next - interval / 2);
+        server.drop_at(fongo_sync_testkit::Endpoint::Read, 1);
+        assert!(matches!(d.asked(&server).await, Err(Error::Transport(_))));
+        assert_eq!(d.schedule().await.next_at, Some(next));
+        let requests = server.requests();
         d.reopen("1.0");
         d.scheduler.notified();
         d.set_clock(next - 1);
@@ -1944,7 +1949,7 @@ async fn another_process() {
             ["resume"] => scheduler.resume(|_| true).await,
             ["forget"] => scheduler.forget().await.unwrap(),
             ["anew", library] => scheduler.anew(LibraryId::from_hex(library).unwrap()).await,
-            ["success"] => {
+            ["success" | "failed"] => {
                 let mut db = SqliteConnectOptions::new()
                     .in_memory(true)
                     .connect()
@@ -1954,7 +1959,11 @@ async fn another_process() {
                 let replica = replica();
                 replica.install(&mut db).await.unwrap();
                 let run = scheduler.begin(&mut db, &replica).await.unwrap();
-                run.end(&Ok::<_, Error>(())).await;
+                if line == "failed" {
+                    run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+                } else {
+                    run.end(&Ok::<_, Error>(())).await;
+                }
             }
             ["look"] => scheduler.resume(|_| false).await,
             ["quit"] => return,
@@ -2069,6 +2078,26 @@ async fn a_change_takes_in_what_another_process_wrote_first() {
     other.tell("off");
     d.scheduler.anew(d.library()).await;
     assert_eq!(kept(&d)["only_when_asked"], true);
+}
+
+/// A transient failure in another process is not a new refusal.
+#[tokio::test]
+async fn a_success_clears_a_lapse_even_if_another_process_failed_its_renewal_check() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "other-renewal", t).await;
+    d.scheduler.stop(Stop::LibraryLapsed).await;
+    let interval = ms(SchedulePolicy::default().interval);
+    d.set_clock(t + interval);
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("failed");
+    assert_eq!(d.schedule().await.next_at, Some(t + 2 * interval));
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(d.status(), Status::Idle);
+    d.reopen("1.0");
+    assert_eq!(d.schedule().await.stopped_by, None);
 }
 
 /// A stop another process recorded while a sync ran here outlives the sync's success.

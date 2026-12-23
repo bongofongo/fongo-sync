@@ -944,7 +944,10 @@ impl Scheduler {
             state.epoch += 1;
         } else if kept.stopped.is_some()
             && (changed
-                || (&kept.stopped, kept.stopped_at) != (&state.kept.stopped, state.kept.stopped_at))
+                || kept.stopped != state.kept.stopped
+                // A current writer can advance the recheck time without
+                // receiving a new refusal. Only older writers need this fallback.
+                || (kept.stop_generation.is_none() && kept.stopped_at != state.kept.stopped_at))
         {
             state.stops += 1;
         }
@@ -1034,17 +1037,9 @@ impl Scheduler {
         if let Some(stop) = self.stop_of(kept) {
             return Next {
                 at: stop.rechecks().then(|| {
-                    let interval = ms(policy.interval);
-                    let due = kept.stopped_at.unwrap_or(now).saturating_add(interval);
-                    // A failed recheck leaves the refusal in force. Its original
-                    // deadline has passed, so time the next check from this attempt.
-                    // Manual failures before the first deadline leave it alone.
-                    match kept.ended_at {
-                        Some(end) if kept.failures > 0 && end >= due => {
-                            end.saturating_add(interval)
-                        }
-                        _ => due,
-                    }
+                    kept.stopped_at
+                        .unwrap_or(now)
+                        .saturating_add(ms(policy.interval))
                 }),
                 why: Due::Stopped,
                 backoff: None,
@@ -1428,7 +1423,18 @@ impl Run {
                 kept.stopped_at = Some(now);
                 kept.stop_generation = Some(next);
             }
-            Some(_) => kept.failures = kept.failures.saturating_add(1),
+            Some(_) => {
+                kept.failures = kept.failures.saturating_add(1);
+                // Count a failed check only once due. An earlier manual failure
+                // updates ended_at but must not postpone the automatic check.
+                if scheduler.stop_of(kept).is_some_and(Stop::rechecks)
+                    && kept
+                        .stopped_at
+                        .is_none_or(|at| now >= at.saturating_add(ms(scheduler.policy.interval)))
+                {
+                    kept.stopped_at = Some(now);
+                }
+            }
         }
         scheduler.keep(&mut state, "could not record when to sync next");
     }
@@ -1517,6 +1523,7 @@ struct Kept {
     ended_at: Option<i64>,
     failures: u32,
     stopped: Option<KeptStop>,
+    /// Start of the current wait, initially the time of the refusal.
     stopped_at: Option<i64>,
     /// Generation of the last refusal or explicit resume. Two refusals can
     /// share both reason and time, and a setting change advances only generation.
