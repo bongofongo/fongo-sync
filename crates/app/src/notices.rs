@@ -230,6 +230,7 @@ pub(crate) struct Telling {
     key: String,
     data: String,
     again: Again,
+    legacy_conflict_key: Option<String>,
     /// A field replayed by the client may already be covered by a set
     /// notice. Match both the key and the full stored summary.
     covered_by: Option<(String, Box<Told>)>,
@@ -389,6 +390,7 @@ impl Telling {
             key,
             data: serde_json::to_string(&stored).unwrap_or_default(),
             again,
+            legacy_conflict_key: None,
             covered_by: None,
         }
     }
@@ -510,6 +512,13 @@ fn conflicts(applied: &Applied, replay: Option<&Registry>, out: &mut Vec<Telling
             remote_won: c.remote_won,
         };
         let mut telling = Telling::of(&told, again);
+        // Local keys can be absent or reused. Keep them in the public
+        // summary, but use a distinct key shape for entity identity.
+        let key = serde_json::json!([c.collection, {"gid": c.gid.to_hex()}, c.field]).to_string();
+        let legacy = std::mem::replace(&mut telling.key, key);
+        if replay.is_some() {
+            telling.legacy_conflict_key = Some(legacy);
+        }
         // After a failed send the client can replay the reporting fields
         // individually. A new partial conflict from an apply must always
         // be told, even if a previous whole set had the same winner.
@@ -825,6 +834,21 @@ pub(crate) async fn keep(
             if saved.as_deref().and_then(decode).as_ref() == Some(expected.as_ref()) {
                 continue;
             }
+        }
+        if let Some(legacy) = &t.legacy_conflict_key {
+            // A previous build may have kept this conflict before a failed
+            // send. Adopt an exact replay once, preserving id, rev and seen.
+            // Fresh applies cannot safely infer an old notice's entity.
+            sqlx::query(&format!(
+                "UPDATE OR IGNORE main.{NOTICES} SET key = ?1
+                 WHERE kind = 'conflict' AND key = ?2 AND data = ?3"
+            ))
+            .bind(&t.key)
+            .bind(legacy)
+            .bind(&t.data)
+            .execute(&mut *conn)
+            .await
+            .map_err(NoticesError::Database)?;
         }
         let only_changed = match t.again {
             Again::Retell => "",
@@ -1414,6 +1438,55 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn keyless_replays_adopt_a_seen_legacy_conflict_only_once() {
+        use fongo_sync_client::sqlite::{Conflict, core::Value};
+
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        create(&mut conn).await.unwrap();
+        let legacy = Telling::of(
+            &Told::Conflict {
+                collection: "books".into(),
+                key: None,
+                field: "title".into(),
+                remote_won: true,
+            },
+            Again::Retell,
+        );
+        keep(&mut conn, &[legacy], 1).await.unwrap();
+        sqlx::query("UPDATE fongo_app_notices SET seen = rev")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let before = list(&mut conn, None, 10, Listing::All).await.unwrap();
+        let mut applied = Applied::default();
+        for id in [1, 2] {
+            applied.conflicts.push(Conflict {
+                collection: "books".into(),
+                gid: Gid([id; 16]),
+                key: None,
+                field: "title".into(),
+                base: None,
+                local: Value::Null,
+                remote: Value::Null,
+                remote_won: true,
+            });
+        }
+        let mut replay = Vec::new();
+        conflicts(&applied, Some(&Registry::new(vec![]).unwrap()), &mut replay);
+        assert_eq!(keep(&mut conn, &replay[..1], 2).await.unwrap(), None);
+        assert_eq!(
+            list(&mut conn, None, 10, Listing::All).await.unwrap(),
+            before
+        );
+        keep(&mut conn, &replay, 3).await.unwrap();
+        assert_eq!(keep(&mut conn, &replay, 4).await.unwrap(), None);
+        let both = list(&mut conn, None, 10, Listing::All).await.unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[1], before[0]);
+        assert!(!both[0].seen);
+    }
 
     async fn count_instructions(conn: &mut SqliteConnection) -> Arc<AtomicUsize> {
         let work = Arc::new(AtomicUsize::new(0));

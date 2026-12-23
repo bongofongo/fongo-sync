@@ -157,6 +157,42 @@ async fn an_applys_conflicts_outlive_a_round_that_fails_after_it() {
     assert_eq!(a.notices().await, notices);
 }
 
+#[tokio::test]
+async fn a_reused_local_key_keeps_both_books_conflicts() {
+    let (server, a, b) = two_shelves("reused-conflict", 1).await;
+    b.exec("UPDATE books SET title = 'Remote'").await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Local'").await;
+    a.sync(&server).await.unwrap();
+    let original = a.notices().await;
+    assert_eq!(conflicts(&original), 1);
+
+    a.exec("DELETE FROM books").await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    a.exec("INSERT INTO books(id, title) VALUES (1, 'Replacement')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.exec("UPDATE books SET title = 'Remote replacement'")
+        .await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Local replacement'").await;
+    server.refuse_appends(Some(ErrorCode::Internal));
+    assert!(a.sync(&server).await.is_err());
+    let both = a.library.unseen_notices_page(None, 10).await.unwrap();
+    assert_eq!(conflicts(&both), 2);
+    assert_eq!(both[1], original[0]);
+    assert_ne!(both[0].id, both[1].id);
+    a.library.mark_seen_if_unchanged(&original).await.unwrap();
+    server.refuse_appends(None);
+    a.sync(&server).await.unwrap();
+    assert_eq!(
+        a.library.unseen_notices_page(None, 10).await.unwrap(),
+        both[..1]
+    );
+}
+
 /// A conflict met again on the same field, after the first was seen, is told again, once.
 #[tokio::test]
 async fn a_conflict_met_again_is_told_again() {
