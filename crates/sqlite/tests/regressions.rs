@@ -1466,8 +1466,8 @@ async fn a_cover_keyed_by_its_owner_alone_lives_by_its_owner_s_group() {
 }
 
 /// An older sender can cut a set across envelopes. One receiver gets
-/// both parts together, the other gets them separately after the owner
-/// deletion. A replay must not keep producing copies.
+/// both parts together, two get them separately after the owner
+/// deletion, and one gets forwarded copies first. A replay must not keep producing copies.
 #[tokio::test]
 async fn a_split_late_edit_reaches_the_surviving_twin_in_either_order() {
     let registry = || {
@@ -1495,8 +1495,8 @@ async fn a_split_late_edit_reaches_the_surviving_twin_in_either_order() {
         change("books", lost, "title", Value::Text("new".into()), 5),
         change("books", lost, "isbn", Value::Text("second".into()), 5),
     ];
-    let mut peers = make(3, SHELVED, registry).await;
-    for (index, peer) in peers.iter_mut().enumerate() {
+    let mut peers = make(4, SHELVED, registry).await;
+    for (index, peer) in peers[..3].iter_mut().enumerate() {
         let mut sent = Vec::new();
         peer.apply(&initial).await;
         peer.push(&mut sent).await;
@@ -1520,6 +1520,29 @@ async fn a_split_late_edit_reaches_the_surviving_twin_in_either_order() {
         peer.apply(&write).await;
         assert!(peer.push(&mut sent).await.is_empty());
     }
+    // A fourth receiver got a complete copy on the first survivor
+    // and only its title on another before it got the original edit.
+    let peer = &mut peers[3];
+    let other = Gid([5; 16]);
+    let on = |index: usize, gid| Change {
+        gid,
+        ..write[index].clone()
+    };
+    peer.apply(&initial).await;
+    peer.apply(&[
+        change("books", other, "shelf_id", Value::Ref(here), 2),
+        change("books", other, ALIAS, Value::Ref(kept), 3),
+        on(0, kept),
+        on(1, kept),
+        on(0, other),
+    ])
+    .await;
+    let mut sent = Vec::new();
+    peer.push(&mut sent).await;
+    peer.apply(&write).await;
+    assert_eq!(peer.push(&mut sent).await, [on(1, other)]);
+    peer.apply(&write).await;
+    assert!(peer.push(&mut sent).await.is_empty());
     assert_eq!(
         same_everywhere(&mut peers, "SELECT title || ' ' || isbn FROM books").await,
         ["new second"]

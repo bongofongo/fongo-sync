@@ -312,6 +312,20 @@ fn a_late_set_only_completes_matching_partial_copies() {
             std::slice::from_ref(&missing)
         );
     }
+    // When the first survivor has the full set, a matching partial
+    // copy on another survivor still needs its missing field.
+    for (full, partial) in [(kept, other), (other, kept)] {
+        let mut before = store(&schema, &initial);
+        for c in [
+            change("bits", other, ALIAS, Value::Ref(kept), 2),
+            change("bits", other, "x", Value::Null, 5),
+            change("bits", full, "y", Value::Int(7), 5),
+        ] {
+            before.merge(&schema, &c);
+        }
+        let repair = change("bits", partial, "y", Value::Int(7), 5);
+        assert_eq!(ev.rehomed(&before, &batch).moved, [repair]);
+    }
     // The first dead member by gid holds a stale partial copy. The
     // matching clock alone must not make it the source of the repair.
     let first = wide(0);

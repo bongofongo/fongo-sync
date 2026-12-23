@@ -239,29 +239,22 @@ fn lent<'a, S: Source>(
         if at(now).is_some_and(|k| k > at_was) {
             continue;
         }
-        // A split write can share its clock with the surviving member's
-        // partial copy. Only fill holes in that copy. A stored NULL is a
-        // value, unlike a field that has not arrived at this clock.
-        if at(now) == Some(at_was) {
-            let mut missing = false;
-            let compatible = shown
+        // At the same clock the visible set must agree wherever it
+        // has a value, including an explicit NULL. Even if it is
+        // complete, another survivor may need a repair. Let due check
+        // for missing fields on each member separately.
+        if at(now) == Some(at_was)
+            && shown
                 .iter()
                 .zip(now)
-                .all(|((f, value, _), (_, current, _))| {
-                    if !set.contains(&f.name) {
-                        return true;
-                    }
-                    match current {
-                        Some(v) => value.as_ref().is_some_and(|w| v.total_cmp(w).is_eq()),
-                        None => {
-                            missing |= value.is_some();
-                            true
-                        }
-                    }
-                });
-            if !compatible || !missing {
-                continue;
-            }
+                .any(|((f, value, _), (_, current, _))| {
+                    set.contains(&f.name)
+                        && current
+                            .as_ref()
+                            .is_some_and(|v| value.as_ref().is_none_or(|w| !v.total_cmp(w).is_eq()))
+                })
+        {
+            continue;
         }
         // A different holder can have only the first part at the same
         // clock. Use the holder of the actual winning set.

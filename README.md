@@ -341,7 +341,8 @@ row that comes back to its key after one is sent as a new record. A collection c
   left live. If a newer edit reaches a book with or after the deletion of its
   shelf, the surviving copies of the book also receive that edit with its
   original clock. If an older sender splits a grouped edit across batches,
-  the next part can fill missing fields on a surviving copy at that clock.
+  the next part can fill missing fields on each surviving copy at that clock,
+  even when the copy shown to the application is already complete.
   Values already present must agree, including explicit NULLs. A newer
   grouped edit takes precedence. An explicit deletion of the book itself
   prevents it from contributing edits this way.
