@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use fongo_sync_client::SyncReport;
 use fongo_sync_client::sqlite::core::Gid;
-use fongo_sync_client::sqlite::{Applied, Collected, TooLarge, Unsendable, Unsent};
+use fongo_sync_client::sqlite::{Applied, Collected, Registry, TooLarge, Unsendable, Unsent};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection, Row};
@@ -32,6 +32,16 @@ pub enum Told {
         collection: String,
         key: Option<String>,
         field: String,
+        remote_won: bool,
+    },
+    /// Concurrent writes to fields that change together. One notice names
+    /// every field in registry order, including those that do not report
+    /// conflicts individually. The winning write applies to the whole set.
+    SetConflict {
+        collection: String,
+        gid: Gid,
+        key: Option<String>,
+        fields: Vec<String>,
         remote_won: bool,
     },
     /// An entity whose row could not be written yet, as the kernel's `Held` reports it; later
@@ -155,6 +165,13 @@ enum Stored {
         field: String,
         remote_won: bool,
     },
+    SetConflict {
+        collection: String,
+        gid: String,
+        key: Option<String>,
+        fields: Vec<String>,
+        remote_won: bool,
+    },
     Held {
         collection: String,
         gid: String,
@@ -204,6 +221,9 @@ pub(crate) struct Telling {
     key: String,
     data: String,
     again: Again,
+    /// A field replayed by the client may already be covered by a set
+    /// notice. Match both the key and the full stored summary.
+    covered_by: Option<(String, String)>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -255,6 +275,25 @@ impl Telling {
                     collection,
                     key,
                     field,
+                    remote_won,
+                },
+            ),
+            // Share the retention rule for unseen conflicts. An array of
+            // fields in the key is distinct from a single field's string.
+            Told::SetConflict {
+                collection,
+                gid,
+                key,
+                fields,
+                remote_won,
+            } => (
+                "conflict".to_string(),
+                serde_json::json!([collection, gid.to_hex(), fields]).to_string(),
+                Stored::SetConflict {
+                    collection,
+                    gid: gid.to_hex(),
+                    key,
+                    fields,
                     remote_won,
                 },
             ),
@@ -332,6 +371,7 @@ impl Telling {
             key,
             data: serde_json::to_string(&stored).unwrap_or_default(),
             again,
+            covered_by: None,
         }
     }
 }
@@ -347,6 +387,19 @@ fn told_from(stored: Stored) -> Option<Told> {
             collection,
             key,
             field,
+            remote_won,
+        },
+        Stored::SetConflict {
+            collection,
+            gid,
+            key,
+            fields,
+            remote_won,
+        } => Told::SetConflict {
+            collection,
+            gid: Gid::from_hex(&gid)?,
+            key,
+            fields,
             remote_won,
         },
         Stored::Held {
@@ -417,13 +470,52 @@ fn unsendable(rows: &[Unsendable], out: &mut Vec<Telling>) {
     }
 }
 
-fn conflicts(applied: &Applied, again: Again, out: &mut Vec<Telling>) {
+fn conflicts(applied: &Applied, replay: Option<&Registry>, out: &mut Vec<Telling>) {
+    let again = if replay.is_some() {
+        Again::Keep
+    } else {
+        Again::Retell
+    };
     for c in &applied.conflicts {
         let told = Told::Conflict {
             collection: c.collection.clone(),
             key: c.key.clone(),
             field: c.field.clone(),
             remote_won: c.remote_won,
+        };
+        let mut telling = Telling::of(&told, again);
+        // After a failed send the client can replay the reporting fields
+        // individually. A new partial conflict from an apply must always
+        // be told, even if a previous whole set had the same winner.
+        if let Some(fields) = replay
+            .and_then(|r| {
+                r.collections()
+                    .iter()
+                    .find(|group| group.name == c.collection)
+            })
+            .and_then(|group| group.together.iter().find(|set| set.contains(&c.field)))
+        {
+            let set = Telling::of(
+                &Told::SetConflict {
+                    collection: c.collection.clone(),
+                    gid: c.gid,
+                    key: c.key.clone(),
+                    fields: fields.clone(),
+                    remote_won: c.remote_won,
+                },
+                Again::Keep,
+            );
+            telling.covered_by = Some((set.key, set.data));
+        }
+        out.push(telling);
+    }
+    for set in &applied.set_conflicts {
+        let told = Told::SetConflict {
+            collection: set.collection.clone(),
+            gid: set.gid,
+            key: set.key.clone(),
+            fields: set.fields.iter().map(|f| f.field.clone()).collect(),
+            remote_won: set.remote_won,
         };
         out.push(Telling::of(&told, again));
     }
@@ -432,7 +524,7 @@ fn conflicts(applied: &Applied, again: Again, out: &mut Vec<Telling>) {
 /// What one apply tells, kept in its transaction.
 pub(crate) fn of_applied(applied: &Applied) -> Vec<Telling> {
     let mut out = Vec::new();
-    conflicts(applied, Again::Retell, &mut out);
+    conflicts(applied, None, &mut out);
     for held in &applied.held {
         let told = Told::Held {
             collection: held.collection.clone(),
@@ -464,9 +556,9 @@ pub(crate) fn of_collected(collected: &Collected) -> Vec<Telling> {
 /// What a round that succeeded tells beyond its applies: its conflicts as it leaves them, which
 /// the applies kept already unless the client kept them, or an apply's key for one has changed
 /// since; and files that failed.
-pub(crate) fn of_round(report: &SyncReport) -> Vec<Telling> {
+pub(crate) fn of_round(report: &SyncReport, registry: &Registry) -> Vec<Telling> {
     let mut out = Vec::new();
-    conflicts(&report.applied, Again::Keep, &mut out);
+    conflicts(&report.applied, Some(registry), &mut out);
     if let Some(message) = &report.files.failed {
         let told = Told::FilesFailed {
             message: message.clone(),
@@ -668,6 +760,20 @@ pub(crate) async fn keep(
     let mut changed = 0;
     let mut kinds: Vec<&str> = Vec::new();
     for t in tellings {
+        if let Some((key, data)) = &t.covered_by {
+            let covered: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS(SELECT 1 FROM main.{NOTICES}
+                  WHERE kind = 'conflict' AND key = ?1 AND data = ?2)"
+            ))
+            .bind(key)
+            .bind(data)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(NoticesError::Database)?;
+            if covered {
+                continue;
+            }
+        }
         let only_changed = match t.again {
             Again::Retell => "",
             Again::Keep => "WHERE data IS NOT excluded.data",

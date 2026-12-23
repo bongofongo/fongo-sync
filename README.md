@@ -344,6 +344,13 @@ the set's fields that report no conflicts, or, through the client, after a sync 
 its pull: the next sync reports what that one kept of a set conflict field by field, without the
 fields that report no conflicts.
 
+The app library saves one `Told::SetConflict` notice per entity and set in the transaction
+that applied the write. It names the fields in registry order and says which side won.
+Use `Applied::set_conflicts` for the values needed to merge the edits. If a failed send
+causes the client to replay individual fields, a matching set notice stays as it was,
+including its read status. A new conflict over a partial write still gets its own
+`Told::Conflict` notice.
+
 Adding a field to an existing set, merging two sets, or grouping fields written apart changes
 what the set means. On upgrade each device records such a set again where its writes so far hold
 only part of it, at the clock just past the set's latest write the device holds, with the values

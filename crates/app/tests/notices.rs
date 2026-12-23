@@ -842,3 +842,138 @@ async fn a_new_notice_watcher_starts_with_the_reopened_count() {
         }
     );
 }
+
+async fn grouped_shelf(name: &str, credentials: Credentials) -> Shelf {
+    let dir = scratch(name);
+    let database = options(&dir.join("library.db"));
+    let mut conn = database.connect().await.unwrap();
+    sqlx::query("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, source TEXT)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let registry = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field_reporting_conflicts("title")
+            .field("source")
+            .together(&["title", "source"]),
+    ])
+    .unwrap();
+    Replica::new(registry.clone())
+        .install(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let mut config = Config::new(database, registry);
+    config.state_dir = Some(dir.clone());
+    let library = Library::open(config, (), &()).await.unwrap().library;
+    Shelf {
+        dir,
+        library,
+        credentials,
+    }
+}
+
+#[tokio::test]
+async fn a_conflict_on_fields_written_together_is_one_notice_even_if_sending_fails() {
+    for replay in [false, true] {
+        grouped_conflict(replay).await;
+    }
+}
+
+async fn grouped_conflict(replay: bool) {
+    struct Replay(bool);
+    impl fongo_sync_client::Apply for Replay {
+        fn keeps_conflicts(&self) -> bool {
+            self.0
+        }
+    }
+
+    let server = TestServer::new();
+    let a = grouped_shelf("group-a", new_library(&server).await.unwrap()).await;
+    let b = grouped_shelf("group-b", join(&server, &a.credentials).await.unwrap()).await;
+    a.exec("INSERT INTO books VALUES (1, 'Middlemarch', 'shelf')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.exec("UPDATE books SET title = 'Romola', source = 'publisher'")
+        .await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Silas Marner', source = 'reader'")
+        .await;
+    server.refuse_appends(Some(ErrorCode::Internal));
+    assert!(
+        a.library
+            .sync(
+                &server,
+                &a.credentials,
+                || server.time(),
+                &mut Replay(replay)
+            )
+            .await
+            .is_err()
+    );
+    let notices = a.notices().await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        matches!(&notices[0].told, Told::SetConflict { collection, key: Some(key), fields, .. }
+        if collection == "books" && key == "[1]" && fields == &["title", "source"])
+    );
+    assert_eq!(a.unseen().await, 1);
+    a.library.mark_seen(&[notices[0].shown()]).await.unwrap();
+    server.refuse_appends(None);
+    let retried = a.sync(&server).await.unwrap();
+    assert_eq!(
+        retried.last().unwrap().applied.conflicts.len(),
+        usize::from(replay)
+    );
+    assert_eq!(a.unseen().await, 0);
+    assert_eq!(a.notices().await[0].shown(), notices[0].shown());
+
+    // A fresh conflict retells the set once, even though the round also
+    // reports it. An acknowledgement from the old listing is now stale.
+    b.sync(&server).await.unwrap();
+    b.exec("UPDATE books SET title = 'Adam Bede'").await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Felix Holt'").await;
+    let before = a.library.unseen().await.unwrap().version;
+    let synced = a.sync(&server).await.unwrap();
+    let [set] = synced.last().unwrap().applied.set_conflicts.as_slice() else {
+        panic!("{synced:?}");
+    };
+    a.library.mark_seen(&[notices[0].shown()]).await.unwrap();
+    let again = a.notices().await;
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].id, notices[0].id);
+    assert_eq!(again[0].rev, before + 1);
+    assert!(!again[0].seen);
+    assert_eq!(
+        again[0].told,
+        Told::SetConflict {
+            collection: set.collection.clone(),
+            gid: set.gid,
+            key: set.key.clone(),
+            fields: vec!["title".into(), "source".into()],
+            remote_won: set.remote_won,
+        }
+    );
+
+    // A device with an earlier registry writes only the title. This
+    // conflict must still be told even when the earlier set is seen.
+    a.library.mark_seen(&[again[0].shown()]).await.unwrap();
+    let older = shelf("group-older", join(&server, &a.credentials).await.unwrap()).await;
+    older.sync(&server).await.unwrap();
+    older
+        .exec("UPDATE books SET title = 'Daniel Deronda'")
+        .await;
+    older.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'The Mill on the Floss'")
+        .await;
+    let partial = a.sync(&server).await.unwrap();
+    let applied = &partial.last().unwrap().applied;
+    assert_eq!(applied.conflicts.len(), 1);
+    assert!(applied.set_conflicts.is_empty());
+    let listing = a.notices().await;
+    assert_eq!(listing.len(), 2);
+    assert!(matches!(&listing[0].told, Told::Conflict { field, .. } if field == "title"));
+    assert!(!listing[0].seen && listing[1].seen);
+}

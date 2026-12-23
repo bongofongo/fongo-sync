@@ -399,7 +399,10 @@ impl<H: Hooks> Library<H> {
         match report {
             Ok(report) => {
                 pacer.synced(report.held);
-                let retries = match save_report(conn, &report, at, self.rounds_policy()).await {
+                let tellings = notices::of_round(&report, self.replica().registry());
+                let found = notices::found_of(&report, at);
+                let retries = match save_report(conn, &tellings, &found, self.rounds_policy()).await
+                {
                     Ok(retries) => retries,
                     Err(error) => return Tried::Failed(SyncError::Report(error)),
                 };
@@ -423,14 +426,14 @@ impl<H: Hooks> Library<H> {
 /// conflict. Keep the original report and retry only its transaction.
 async fn save_report(
     conn: &mut SqliteConnection,
-    report: &SyncReport,
-    at: i64,
+    tellings: &[notices::Telling],
+    found: &notices::Found,
     policy: Rounds,
 ) -> Result<u32, NoticesError> {
     let mut backoff = policy.busy_backoff;
     let mut retries = 0;
     loop {
-        match keep_round(conn, report, at).await {
+        match keep_round(conn, tellings, found).await {
             Ok(()) => return Ok(retries),
             Err(NoticesError::Database(e)) if retries < policy.busy_retries && sqlx_busy(&e) => {
                 tokio::time::sleep(backoff).await;
@@ -446,15 +449,15 @@ async fn save_report(
 /// what it found standing.
 async fn keep_round(
     conn: &mut SqliteConnection,
-    report: &SyncReport,
-    at: i64,
+    tellings: &[notices::Telling],
+    found: &notices::Found,
 ) -> Result<(), NoticesError> {
     let mut tx = conn
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(NoticesError::Database)?;
-    notices::keep(&mut tx, &notices::of_round(report), at).await?;
-    notices::keep_found(&mut tx, &notices::found_of(report, at)).await?;
+    notices::keep(&mut tx, tellings, found.at).await?;
+    notices::keep_found(&mut tx, found).await?;
     tx.commit().await.map_err(NoticesError::Database)
 }
 
@@ -507,13 +510,16 @@ mod tests {
             .unwrap();
         let mut report = SyncReport::default();
         report.files.failed = Some("offline".into());
+        let registry = sqlite::Registry::new(vec![]).unwrap();
+        let tellings = notices::of_round(&report, &registry);
+        let found = notices::found_of(&report, 42);
         let policy = Rounds {
             busy_retries: 2,
             busy_backoff: Duration::from_secs(1),
             ..Rounds::default()
         };
         let start = tokio::time::Instant::now();
-        let error = save_report(&mut conn, &report, 42, policy)
+        let error = save_report(&mut conn, &tellings, &found, policy)
             .await
             .unwrap_err();
         assert!(
@@ -530,7 +536,9 @@ mod tests {
         };
         assert_eq!(counts().fetch_one(&mut conn).await.unwrap(), (0, 0));
         assert_eq!(
-            save_report(&mut conn, &report, 42, policy).await.unwrap(),
+            save_report(&mut conn, &tellings, &found, policy)
+                .await
+                .unwrap(),
             0
         );
         assert_eq!(counts().fetch_one(&mut conn).await.unwrap(), (1, 1));
