@@ -1201,6 +1201,8 @@ that queue counts the saved delay from the corrected time. Polling again
 does not extend it. This keeps the original wait even when the server changes
 how long it keeps an incomplete upload. For a wait recorded by an older client,
 the delay can include time spent transferring since the last lease renewal.
+On first use each queue builds an index of retries without a current owner.
+Later runs use it to check for clock corrections without scanning all waiting files.
 
 A file's state is idle (held, not wanted, or on demand and not asked for), waiting to upload,
 waiting to download with its progress, or being downloaded by another run (said by `fetch`),

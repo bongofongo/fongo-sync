@@ -498,10 +498,20 @@ pub(crate) async fn correct_retries(
     library: LibraryId,
     now: u64,
 ) -> Result<(), Error> {
+    // Existing queues predate this optional index. Install it on first
+    // use so an ordinary poll never scans every file waiting for a retry.
+    let table = queue.table().trim_start_matches("main.");
     sqlx::query(&format!(
-        "UPDATE {} SET retry_at = max(?2, retry_at - (lease_until - ?3)), lease_until = ?3
-          WHERE library = ?1 AND retry_at > ?2 AND lease_owner IS NULL AND lease_until > ?3",
-        queue.table()
+        "CREATE INDEX IF NOT EXISTS main.{table}_retry_clock
+            ON {table} (library, lease_until) WHERE lease_owner IS NULL AND retry_at > 0"
+    ))
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(&format!(
+        "UPDATE main.{table} INDEXED BY {table}_retry_clock
+            SET retry_at = max(?2, retry_at - (lease_until - ?3)), lease_until = ?3
+          WHERE library = ?1 AND lease_owner IS NULL AND retry_at > 0
+            AND lease_until > ?3 AND retry_at > ?2"
     ))
     .bind(&library.0[..])
     .bind(at(now))

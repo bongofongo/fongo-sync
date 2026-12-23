@@ -2282,6 +2282,47 @@ async fn a_clock_correction_preserves_a_retry_across_offline_recovery() {
     }));
 }
 
+/// The retry index can be installed on an already populated queue. A
+/// correction touches only parked rows in this library and direction.
+#[tokio::test]
+async fn retry_clock_changes_only_released_rows_in_the_selected_queue() {
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    let other = [99u8; 16];
+    let now = server.time() as i64;
+    let later = now + 10 * DAY as i64;
+    let tables = ["fongo_client_uploads", "fongo_client_downloads"];
+    for table in tables {
+        for (size, id, owner, start) in [
+            (1, library.0, None, later),
+            (2, other, None, later),
+            (3, library.0, Some(vec![9u8; 16]), later),
+            (4, library.0, None, now - 1),
+        ] {
+            sqlx::query(&format!(
+                "INSERT INTO {table} (library, hash, size, queued_at, lease_owner, lease_until, retry_at)
+                 VALUES (?, zeroblob(32), ?, 1, ?, ?, ?)"
+            ))
+            .bind(&id[..]).bind(size).bind(owner).bind(start + 600).bind(start + 3600)
+            .execute(&mut a.conn).await.unwrap();
+        }
+    }
+    let times = async |a: &mut Dev, table: &str| -> Vec<i64> {
+        sqlx::query_scalar(&format!("SELECT retry_at FROM {table} ORDER BY size"))
+            .fetch_all(&mut a.conn)
+            .await
+            .unwrap()
+    };
+    let original = [later + 3600, later + 3600, later + 3600, now + 3599];
+    let adjusted = [now + 3600, later + 3600, later + 3600, now + 3599];
+    a.upload_up_to(&server, 0).await.unwrap();
+    assert_eq!(times(&mut a, tables[0]).await, adjusted);
+    assert_eq!(times(&mut a, tables[1]).await, original);
+    a.download_up_to(&server, 0).await.unwrap();
+    assert_eq!(times(&mut a, tables[1]).await, adjusted);
+}
+
 /// A dropped upload taken while the clock was fast must not prevent a
 /// later run sending the file after the clock has been corrected.
 #[tokio::test]
