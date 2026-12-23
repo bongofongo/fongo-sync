@@ -1552,8 +1552,8 @@ holds and may let go of; retiring asks about contents nothing refers to, among t
 device uploaded.
 
 On Unix, `fongo-sync-app` includes `DirectoryStore`. Create a private directory for
-each library on a local filesystem that supports atomic rename, directory
-locking and directory sync. Keep its location fixed and reserve its contents for the store. Files
+each library on a local filesystem that supports atomic rename, file and
+directory locking, and directory sync. Keep its location fixed and reserve its contents for the store. Files
 are plaintext. Use a separate directory from the database and identity files.
 
 ```rust
@@ -1621,6 +1621,13 @@ publish into the replacement. Existing readers can keep reading their open files
 The store expects regular files for published attachments, partial downloads and
 the ID marker. Opening a directory or named pipe in place of one of these files
 returns a storage error. Restore the original file before retrying recovery.
+
+Publication and removal lock the individual partial file and check that
+its name still points to the same file. If another recovery has already
+published the download, a repeated acceptance leaves the completed file
+intact even if a wrapper recreated an empty partial. When wrapping
+`DirectoryStore`, forward `FileStore::reopen_partial` to avoid creating
+that extra file. The client still verifies the content before publication.
 
 To recognize the store across restarts, save the `DirectoryId` from
 `ensure_id()` outside the attachment directory, separately for each local

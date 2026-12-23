@@ -25,7 +25,7 @@ pub struct DirectoryId(pub [u8; 16]);
 ///
 /// Use an existing directory reserved for one library, accessible only to
 /// trusted code. Its location must stay fixed and its filesystem must support
-/// atomic rename, directory locks and syncing directories. Files are plaintext. Requires Tokio.
+/// atomic rename, file and directory locks, and syncing directories. Files are plaintext. Requires Tokio.
 ///
 /// ```
 /// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
@@ -99,6 +99,32 @@ fn open_file(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {
     Ok(file)
 }
 
+// A repeated accept or discard may have opened the old partial before
+// its publication. Lock that inode, then check the name still identifies
+// it. Never rename or unlink a replacement created by a later reopen.
+fn locked_partial(dir: &File, path: &str) -> io::Result<Option<File>> {
+    let open = || open_file(dir, path, OFlags::RDONLY);
+    let file = match open() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    file.lock()?;
+    let current = match open() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?.metadata()?,
+    };
+    let held = file.metadata()?;
+    Ok(((held.dev(), held.ino()) == (current.dev(), current.ino())).then_some(file))
+}
+
+fn discard_partial(dir: &File, path: &str) -> io::Result<bool> {
+    let Some(_guard) = locked_partial(dir, path)? else {
+        return Ok(false);
+    };
+    unlinkat(dir, path, AtFlags::empty())?;
+    Ok(true)
+}
+
 // Open independently. Duplicating the store handle would share its lock
 // across clones and keep the lock alive after the writer finished.
 fn lock_handle(dir: &File) -> io::Result<File> {
@@ -142,18 +168,27 @@ fn read_id(dir: &File) -> io::Result<Option<DirectoryId>> {
 }
 
 #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "redox")))]
-fn remove_matching(dir: &File, matches: impl Fn(&str) -> bool) -> io::Result<usize> {
+fn remove_matching(
+    dir: &File,
+    matches: impl Fn(&str) -> bool,
+    remove: impl Fn(&File, &str) -> io::Result<bool>,
+) -> io::Result<usize> {
     use rustix::fs::{Dir, FileType, statat};
     let mut removed = 0;
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
-        let name = entry.file_name();
-        if !name.to_str().is_ok_and(&matches) {
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if !matches(name) {
             continue;
         }
-        let metadata = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(metadata.st_mode) == FileType::RegularFile {
-            unlinkat(dir, name, AtFlags::empty())?;
+        let metadata = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => continue,
+            result => result?,
+        };
+        if FileType::from_raw_mode(metadata.st_mode) == FileType::RegularFile && remove(dir, name)?
+        {
             removed += 1;
         }
     }
@@ -298,7 +333,15 @@ impl DirectoryStore {
                 Err(TryLockError::WouldBlock) => return Ok(None),
                 Err(TryLockError::Error(e)) => return Err(e),
             }
-            remove_matching(dir, |name| crate::temporary::matches(name.as_ref(), IMPORT)).map(Some)
+            remove_matching(
+                dir,
+                |name| crate::temporary::matches(name.as_ref(), IMPORT),
+                |dir, name| {
+                    unlinkat(dir, name, AtFlags::empty())?;
+                    Ok(true)
+                },
+            )
+            .map(Some)
         })
         .await
     }
@@ -317,7 +360,11 @@ impl DirectoryStore {
                 .iter()
                 .map(|(file, token)| part(file, token))
                 .collect();
-            remove_matching(dir, |name| partial_name(name) && !keep.contains(name))
+            remove_matching(
+                dir,
+                |name| partial_name(name) && !keep.contains(name),
+                discard_partial,
+            )
         })
         .await
     }
@@ -457,22 +504,27 @@ impl FileStore for DirectoryStore {
     async fn accept(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
         let part = part(file, token);
         let target = name(file);
+        let expected = file.size;
         self.run(move |dir| {
             // A cancelled download may release its transfer guard before
             // this blocking publication finishes. Serialize with eviction.
             let guard = lock_handle(dir)?;
             guard.lock_shared()?;
-            // Another recovery may publish between opening the partial and renaming it.
-            let publish = open_file(dir, &part, OFlags::RDONLY)
-                .and_then(|f| f.sync_all())
-                .and_then(|_| {
-                    renameat(dir, part.as_str(), dir, target.as_str()).map_err(io::Error::from)
-                });
-            match publish {
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    open_file(dir, &target, OFlags::RDONLY)?;
+            if let Some(source) = locked_partial(dir, &part)?
+                && source.metadata()?.len() == expected
+            {
+                source.sync_all()?;
+                renameat(dir, part.as_str(), dir, target.as_str())?;
+            } else {
+                // A wrapper using FileStore's default reopen_partial can
+                // recreate an empty partial after another run published.
+                let published = open_file(dir, &target, OFlags::RDONLY)?;
+                if published.metadata()?.len() != expected {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "wrong published file length",
+                    ));
                 }
-                result => result?,
             }
             dir.sync_all()
         })
@@ -481,11 +533,8 @@ impl FileStore for DirectoryStore {
 
     async fn discard(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
         let path = part(file, token);
-        self.run(move |dir| match unlinkat(dir, path, AtFlags::empty()) {
-            Err(rustix::io::Errno::NOENT) => Ok(()),
-            result => result.map_err(io::Error::from),
-        })
-        .await
+        self.run(move |dir| discard_partial(dir, &path).map(drop))
+            .await
     }
 }
 

@@ -3082,6 +3082,11 @@ mod directory_store {
             assert!(target.accept(&file, &token).await.is_err());
             assert!(target.open(&file).await.unwrap().is_none());
             std::fs::remove_dir(&partial).unwrap();
+            // A short replacement has no published copy to fall back to.
+            std::fs::write(&partial, b"short").unwrap();
+            assert!(target.accept(&file, &token).await.is_err());
+            assert!(target.open(&file).await.unwrap().is_none());
+            target.discard(&file, &token).await.unwrap();
             std::fs::rename(&saved, &partial).unwrap();
 
             // A different directory at the same location must never receive
@@ -3115,8 +3120,17 @@ mod directory_store {
                 .unwrap()
                 .is_none()
         );
+        // A wrapper using FileStore's default reopen_partial can recreate
+        // an empty partial after publication. A late accept of the original
+        // verified token must leave the published bytes intact.
+        drop(target.partial(&file, &token).await.unwrap());
         target.accept(&file, &token).await.unwrap();
-        target.discard(&file, &token).await.unwrap();
+        assert_eq!(contents(&target, file).await, bytes);
+        let (accepted, discarded) =
+            tokio::join!(target.accept(&file, &token), target.discard(&file, &token));
+        accepted.unwrap();
+        discarded.unwrap();
+        target.accept(&file, &token).await.unwrap();
         assert_eq!(contents(&target, file).await, bytes);
         let entries: Vec<_> = std::fs::read_dir(&target_dir).unwrap().collect();
         assert_eq!(entries.len(), 2); // The published file and its store's ID.
