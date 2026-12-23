@@ -1521,24 +1521,17 @@ async fn unsent(
             if since.examined {
                 after.written = 0;
             }
-            let (current, times) = replica.unsent_since_with_mark(conn, &after).await?;
-            // A future timestamp on one row can remain the maximum while
-            // other rows change after a clock correction. Only in that case
-            // look up the dates of the newly counted edits separately.
-            let mut newer = None;
-            if let Some(old) = waiting
-                && old.last < old.dated
-                && current > old.mark
-                && times.is_some_and(|(_, last)| last == old.dated)
-            {
-                let (latest, edits) = replica.unsent_since_with_mark(conn, &old.mark).await?;
-                if latest == current {
-                    newer = edits.map(|(_, last)| (old.mark, last));
-                }
-            }
+            // A previously seen future date can still sort after every
+            // new edit, even when another row with a later date changed.
+            let observed = waiting
+                .filter(|old| old.last < old.dated)
+                .map_or(after, |old| old.mark);
+            let (current, times) = replica
+                .unsent_since_observed(conn, &after, &observed)
+                .await?;
             Ok(PendingWrites {
-                newer,
-                times: times.map(|(first, last)| (current, first, last)),
+                newer: times.and_then(|t| t.latest_new.map(|last| (observed, last))),
+                times: times.map(|t| (current, t.first, t.last)),
                 rewound: current < since.mark,
             })
         }
@@ -1554,19 +1547,12 @@ fn observe_writes(seen: &mut Seen, found: &PendingWrites, now: i64) {
         // still ahead of the last sync. A new node is incomparable too.
         let previous = seen.waiting.filter(|old| mark >= old.mark);
         let first = previous.map_or(first, |old| old.first.min(first)).min(now);
-        let last = previous
-            .filter(|old| old.dated == dated)
-            .map_or(dated, |old| {
-                if mark == old.mark {
-                    old.last
-                } else {
-                    found
-                        .newer
-                        .filter(|(since, _)| *since == old.mark)
-                        .map_or(dated, |(_, last)| old.last.max(last))
-                }
-            })
-            .min(now);
+        let last = match (previous, found.newer) {
+            (Some(old), _) if mark == old.mark && dated == old.dated => old.last,
+            (Some(old), Some((since, last))) if old.mark == since => old.last.min(dated).max(last),
+            _ => dated,
+        }
+        .min(now);
         Waiting {
             mark,
             first,

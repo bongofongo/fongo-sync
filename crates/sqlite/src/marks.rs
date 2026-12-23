@@ -33,6 +33,19 @@ pub struct Mark {
     pub written: i64,
 }
 
+/// Capture timestamps of uncollected writes, in milliseconds since the
+/// Unix epoch. The clock can move backwards between writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WriteTimes {
+    /// Earliest timestamp among the writes since the starting mark.
+    pub first: i64,
+    /// Latest timestamp among the same writes.
+    pub last: i64,
+    /// Latest timestamp among those also counted after the observation mark.
+    pub latest_new: Option<i64>,
+}
+
 impl PartialOrd for Mark {
     fn partial_cmp(&self, other: &Mark) -> Option<Ordering> {
         (self.node == other.node).then(|| self.written.cmp(&other.written))
@@ -137,17 +150,52 @@ impl Replica {
         conn: &mut SqliteConnection,
         since: &Mark,
     ) -> Result<(Mark, Option<(i64, i64)>)> {
+        let (mark, times) = self.unsent_since_observed(conn, since, since).await?;
+        Ok((mark, times.map(|t| (t.first, t.last))))
+    }
+
+    /// Like [`Self::unsent_since_with_mark`], also identifying edits counted
+    /// after `observed`, the mark from an earlier check. Read both sets of
+    /// timestamps and the current mark in one snapshot. This distinguishes
+    /// newer edits even when an earlier edit has the largest timestamp.
+    /// A mark from another node or ahead of the current count excludes
+    /// nothing. Both marks still exclude writes examined by collection.
+    pub async fn unsent_since_observed(
+        &self,
+        conn: &mut SqliteConnection,
+        since: &Mark,
+        observed: &Mark,
+    ) -> Result<(Mark, Option<WriteTimes>)> {
         with_db(conn, |db| {
             db.reading(|db| {
                 state(db)?.current()?;
                 let current = current_mark(db)?;
-                let after = after(current, since).max(examined(db, current.written)?);
-                let rows = db.query(
-                    "SELECT min(at), max(at) FROM main.fongo_dirty WHERE seq > ?1",
-                    &[Value::Int(after)],
-                )?;
-                let times = match rows.first().map(|r| (&r[0], &r[1])) {
-                    Some((Value::Int(first), Value::Int(last))) => Some((*first, *last)),
+                let start = after(current, since).max(examined(db, current.written)?);
+                let seen = after(current, observed);
+                // Only compute a third aggregate if the observation splits
+                // the range. Ordinary unsent_since calls keep their query.
+                let rows = if start < seen && seen < current.written {
+                    db.query(
+                        "SELECT min(at), max(at), max(CASE WHEN seq > ?2 THEN at END)
+                         FROM main.fongo_dirty WHERE seq > ?1",
+                        &[Value::Int(start), Value::Int(seen)],
+                    )?
+                } else {
+                    db.query(
+                        "SELECT min(at), max(at) FROM main.fongo_dirty WHERE seq > ?1",
+                        &[Value::Int(start)],
+                    )?
+                };
+                let times = match rows.first().map(Vec::as_slice) {
+                    Some([Value::Int(first), Value::Int(last), rest @ ..]) => Some(WriteTimes {
+                        first: *first,
+                        last: *last,
+                        latest_new: match rest {
+                            [Value::Int(new)] => Some(*new),
+                            [] if seen <= start => Some(*last),
+                            _ => None,
+                        },
+                    }),
                     _ => None,
                 };
                 Ok((current, times))

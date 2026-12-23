@@ -208,7 +208,12 @@ starts: the database's node and the number of the last write counted, which it m
 compare across restarts. `Replica::unsent_since(conn, &mark)` then gives when the triggers stamped
 the first and the last of the writes counted after the mark that no collect has taken.
 `Replica::unsent_since_with_mark` also returns the current write mark from
-that same SQLite snapshot. `Replica::examined_mark` gives the last write
+that same SQLite snapshot. To track writes across a clock correction, pass
+the sync's starting mark and the previous check's mark to
+`Replica::unsent_since_observed`. It returns the current mark and, when
+edits are pending, their earliest and latest timestamps and the latest
+timestamp among edits counted after the previous check (`latest_new`).
+All three dates come from one snapshot. `Replica::examined_mark` gives the last write
 through which collection has examined every edit. A row a collect held back, such as one that cannot be sent as written or one waiting on another, is left
 out until the application writes it again, whatever the mark, so a row that waits does not keep a
 sync due. A mark past the count, as after the database was put back from an older copy, counts
@@ -1225,9 +1230,9 @@ A running scheduler keeps the first edit’s deadline when another process chang
 the automatic sync setting. If a sync finishes elsewhere while the scheduler checks
 for local edits, it checks again from the updated write count. A write dated ahead
 of the clock starts its settling period when first observed, even if the clock
-catches up during that period. If that timestamp still sorts last after
-another edit, the scheduler uses the write count to find the newer edits
-and time their settling period separately. The first edit still sets the
+catches up during that period. The scheduler uses the write count to time
+new edits separately, even if an older edit still has a later timestamp
+or the edit with the latest timestamp gets overwritten. The first edit still sets the
 maximum wait. Time waiting for the schedule lock counts
 toward settling. The scheduler uses the current time after the wait to
 check deadlines and preserves retry delays recorded during the wait.

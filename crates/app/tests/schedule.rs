@@ -3786,6 +3786,44 @@ async fn a_future_edit_does_not_hide_later_writes_to_other_rows() {
     assert_eq!(d.not_due(&server).await.1, Due::Idle);
 }
 
+/// Replacing the furthest-ahead timestamp exposes an older future
+/// timestamp. Both rows were already seen before the new edit.
+#[tokio::test]
+async fn overwriting_one_future_edit_does_not_restart_the_other_rows_wait() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "overwritten-future", t).await;
+    let settle = ms(d.scheduler.policy().settle);
+    d.write_at("UPDATE books SET title = 'Romola'", t + DAY)
+        .await;
+    d.write_at(
+        "INSERT INTO books (title) VALUES ('Adam Bede')",
+        t + 2 * DAY,
+    )
+    .await;
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(t + settle), Due::LocalChanges)
+    );
+
+    let edit = t + 5_000;
+    d.write_at(
+        "UPDATE books SET title = 'Silas Marner' WHERE title = 'Adam Bede'",
+        edit,
+    )
+    .await;
+    let deadline = edit + settle;
+    d.set_clock(deadline - 1);
+    assert_eq!(d.schedule().await.next_at, Some(deadline));
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(deadline), Due::LocalChanges)
+    );
+    d.set_clock(deadline);
+    assert!(d.ran(&server).await);
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
 #[tokio::test]
 async fn repeated_future_dates_keep_the_first_deadline_and_retry_after_reopen() {
     let server = TestServer::new();

@@ -483,3 +483,85 @@ async fn a_test_places_the_writes_after_a_mark_in_time() {
         Some((1_000, 5_000))
     );
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn observed_writes_use_one_snapshot_even_when_dates_run_backwards() {
+    let dir = scratch("observed");
+    let options = SqliteConnectOptions::new()
+        .filename(dir.join("a.db"))
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .create_if_missing(true);
+    let mut writer = options.connect().await.unwrap();
+    run(&mut writer, SCHEMA).await;
+    let r = replica();
+    r.install(&mut writer).await.unwrap();
+    let start = r.mark(&mut writer).await.unwrap();
+    run(&mut writer, "INSERT INTO books (title) VALUES ('Romola')").await;
+    r.date_writes(&mut writer, &start, 9000).await.unwrap();
+    let observed = r.mark(&mut writer).await.unwrap();
+    let mut reader = options.connect().await.unwrap();
+    let mut tx = reader.begin().await.unwrap();
+    assert_eq!(r.mark(&mut tx).await.unwrap(), observed);
+
+    run(
+        &mut writer,
+        "INSERT INTO books (title) VALUES ('Middlemarch')",
+    )
+    .await;
+    r.date_writes(&mut writer, &observed, 2000).await.unwrap();
+    let current = r.mark(&mut writer).await.unwrap();
+    let (mark, times) = r
+        .unsent_since_observed(&mut tx, &start, &observed)
+        .await
+        .unwrap();
+    let times = times.unwrap();
+    assert_eq!(mark, observed);
+    assert_eq!(
+        (times.first, times.last, times.latest_new),
+        (9000, 9000, None)
+    );
+    tx.rollback().await.unwrap();
+
+    let mut foreign = observed;
+    foreign.node[0] ^= 1;
+    let ahead = Mark {
+        written: current.written + 1,
+        ..current
+    };
+    for (cut, expected) in [
+        (observed, Some(2000)),
+        (current, None),
+        (start, Some(9000)),
+        (foreign, Some(9000)),
+        (ahead, Some(9000)),
+    ] {
+        let (mark, times) = r
+            .unsent_since_observed(&mut reader, &start, &cut)
+            .await
+            .unwrap();
+        let times = times.unwrap();
+        assert_eq!(mark, current);
+        assert_eq!(
+            (times.first, times.last, times.latest_new),
+            (2000, 9000, expected)
+        );
+    }
+    let (_, times) = r
+        .unsent_since_observed(&mut reader, &observed, &start)
+        .await
+        .unwrap();
+    let times = times.unwrap();
+    assert_eq!(
+        (times.first, times.last, times.latest_new),
+        (2000, 2000, Some(2000))
+    );
+    sync(&r, &mut writer, false).await;
+    assert_eq!(
+        r.unsent_since_observed(&mut reader, &start, &observed)
+            .await
+            .unwrap()
+            .1,
+        None
+    );
+}
