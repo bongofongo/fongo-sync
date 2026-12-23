@@ -119,10 +119,14 @@ impl Queue {
         conn: &mut SqliteConnection,
     ) -> Result<(), Error> {
         let table = self.name();
-        for (suffix, condition) in [("ready", "<= 0"), ("retries", "> 0")] {
+        for (suffix, condition) in [
+            ("free_ready", "lease_owner IS NULL AND retry_at <= 0"),
+            ("free_retries", "lease_owner IS NULL AND retry_at > 0"),
+            ("held_order", "lease_owner IS NOT NULL"),
+        ] {
             sqlx::query(&format!(
-                "CREATE INDEX IF NOT EXISTS main.{table}_free_{suffix}
-                    ON {table} (library, {}) WHERE lease_owner IS NULL AND retry_at {condition}",
+                "CREATE INDEX IF NOT EXISTS main.{table}_{suffix}
+                    ON {table} (library, {}) WHERE {condition}",
                 self.order()
             ))
             .execute(&mut *conn)
@@ -325,6 +329,18 @@ pub(crate) async fn due(
         "SELECT {columns}, retry_at FROM main.{table} INDEXED BY {table}_free_retries
           WHERE library = ?1 AND lease_owner IS NULL AND retry_at > 0"
     ));
+    let end = match (queue, after) {
+        (_, None) => 4,
+        (Queue::Uploads, Some(_)) => 7,
+        (Queue::Downloads, Some(_)) => 8,
+    };
+    // A crash can leave a backlog of expired leases. Sample in transfer order
+    // so a dense backlog needs no repeated sort, while live leases can still
+    // be skipped by deadline when only a few files are available.
+    let leased = ordered(format!(
+        "SELECT {columns}, retry_at, lease_until FROM main.{table} INDEXED BY {table}_held_order
+          WHERE library = ?1 AND lease_owner IS NOT NULL"
+    ));
     let probe = format!(
         "SELECT CASE
             WHEN NOT EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_due
@@ -333,12 +349,24 @@ pub(crate) async fn due(
                  WHERE library = ?1 AND retry_at > ?2) THEN 1
             ELSE (SELECT count(*) < ?3 OR 16 * count(*) FILTER (WHERE retry_at <= ?2) >= ?3
                     FROM ({sample} ORDER BY {order} LIMIT ?3))
+         END,
+         CASE
+            WHEN EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_leases
+                        WHERE library = ?1 AND lease_owner IS NOT NULL AND lease_until <= ?2)
+              OR EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_leases
+                        WHERE library = ?1 AND lease_owner IS NOT NULL AND lease_until > ?{end})
+            THEN (SELECT 16 * count(*) FILTER (WHERE retry_at <= ?2
+                       AND (lease_until <= ?2 OR lease_until > ?{end})) >= ?3
+                    FROM ({leased} ORDER BY {order} LIMIT ?3))
+            ELSE 0
          END"
     );
-    let in_order: bool = query(&probe, crate::transfer::READ_ON)?
+    let plan = query(&probe, crate::transfer::READ_ON)?
+        .bind(lease_end(now))
         .fetch_one(&mut *conn)
-        .await?
-        .try_get(0)?;
+        .await?;
+    let in_order: bool = plan.try_get(0)?;
+    let leases_in_order: bool = plan.try_get(1)?;
     let ready = ordered(format!(
         "SELECT {columns} FROM main.{table} INDEXED BY {table}_free_ready
           WHERE library = ?1 AND lease_owner IS NULL AND retry_at <= 0"
@@ -355,21 +383,20 @@ pub(crate) async fn due(
     };
     // Seek both sides of the live interval separately. A clock correction
     // can put a stale deadline more than one lease into the future.
-    let end = match (queue, after) {
-        (_, None) => 4,
-        (Queue::Uploads, Some(_)) => 7,
-        (Queue::Downloads, Some(_)) => 8,
+    let held = if leases_in_order {
+        ordered(format!(
+            "SELECT {columns} FROM main.{table} INDEXED BY {table}_held_order
+              WHERE library = ?1 AND lease_owner IS NOT NULL AND retry_at <= ?2
+                AND (lease_until <= ?2 OR lease_until > ?{end})"
+        ))
+    } else {
+        let held = format!(
+            "SELECT {columns} FROM main.{table} INDEXED BY {table}_leases
+              WHERE library = ?1 AND lease_owner IS NOT NULL AND retry_at <= ?2 {past}"
+        );
+        format!("{held} AND lease_until <= ?2 UNION ALL {held} AND lease_until > ?{end}")
     };
-    let held = format!(
-        "SELECT {columns} FROM main.{table} INDEXED BY {table}_leases
-          WHERE library = ?1 AND lease_owner IS NOT NULL AND retry_at <= ?2 {past}"
-    );
-    let sql = format!(
-        "{ready} UNION ALL {retries}
-         UNION ALL {held} AND lease_until <= ?2
-         UNION ALL {held} AND lease_until > ?{end}
-         ORDER BY {order} LIMIT ?3"
-    );
+    let sql = format!("{ready} UNION ALL {retries} UNION ALL {held} ORDER BY {order} LIMIT ?3");
     let rows = query(&sql, max)?
         .bind(lease_end(now))
         .fetch_all(&mut *conn)

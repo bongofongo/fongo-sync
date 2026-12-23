@@ -2784,8 +2784,30 @@ async fn an_unlimited_transfer_starts_before_reading_the_whole_queue() {
         .execute(&mut a.conn)
         .await
         .unwrap();
-        for mix in ["new", "all due", "last 101", "one in three"] {
-            if mix != "new" {
+        for mix in [
+            "new",
+            "all due",
+            "last 101",
+            "one in three",
+            "expired",
+            "clock reset",
+            "few expired",
+        ] {
+            if matches!(mix, "expired" | "clock reset" | "few expired") {
+                sqlx::query(&format!(
+                    "UPDATE {table} SET lease_owner = zeroblob(16), retry_at = 0,
+                       lease_until = CASE
+                         WHEN ?2 = 'clock reset' THEN ?1 + 601
+                         WHEN ?2 = 'few expired' AND hash <= CAST(printf('%032x', 19899) AS BLOB)
+                           THEN ?1 + 600
+                         ELSE ?1 END"
+                ))
+                .bind(server.time() as i64)
+                .bind(mix)
+                .execute(&mut a.conn)
+                .await
+                .unwrap();
+            } else if mix != "new" {
                 // The last 101 exceed a page but sit behind 19,899 waiting
                 // rows. Interleaved retries should still use transfer order.
                 sqlx::query(&format!(
@@ -2855,6 +2877,15 @@ async fn an_unlimited_transfer_visits_every_due_file_once_in_order() {
         ))
         .bind(&a.credentials.library_id().0[..])
         .bind(!uploading)
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+        // Mix both kinds of stale lease with unclaimed files across page boundaries.
+        sqlx::query(&format!(
+            "UPDATE {table} SET lease_owner = zeroblob(16),
+                lease_until = CASE WHEN size = 0 THEN ?1 ELSE ?1 + 601 END WHERE size < 2"
+        ))
+        .bind(server.time() as i64)
         .execute(&mut a.conn)
         .await
         .unwrap();
