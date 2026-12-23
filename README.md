@@ -864,7 +864,9 @@ refusal, timeout or cancellation of the other check leaves the successful
 schedule intact. A new attempt that fails still triggers backoff. A separate
 refusal such as device removal still stops automatic sync. If overlapping
 checks report both a subscription lapse and device removal, the device stays
-removed regardless of which process saves its result first.
+removed regardless of which process saves its result first. Pass sync results
+to `Run::end` for this behavior. An explicit `Scheduler::stop` reports a new
+refusal outside a sync and replaces the previous reason.
 
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
@@ -893,7 +895,9 @@ A running scheduler keeps the first edit’s deadline when another process chang
 the automatic sync setting. If a sync finishes elsewhere while the scheduler checks
 for local edits, it checks again from the updated write count. A write dated ahead
 of the clock starts its settling period when first observed, even if the clock
-catches up during that period.
+catches up during that period. Time waiting for the schedule lock counts
+toward settling. The scheduler uses the current time after the wait to
+check deadlines and preserves retry delays recorded during the wait.
 
 An app can call `Library::settle` while offline and check `Library::notices` for rows held
 back because a value exceeds the last known server limit or contains invalid text. Each

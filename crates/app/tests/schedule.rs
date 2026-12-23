@@ -2960,6 +2960,66 @@ async fn a_new_mark_during_an_ask_invalidates_the_waiting_writes() {
     assert_eq!(d.not_due(&server).await, (Some(now + interval), Due::Idle));
 }
 
+/// The service records a failure between reading SQLite and reading the
+/// schedule. Its later end time is ordinary elapsed time, not a clock reset.
+#[tokio::test]
+async fn waiting_for_a_schedule_cannot_shorten_a_new_retry() {
+    let server = TestServer::new();
+    let t = base();
+    for preview in [false, true] {
+        let mut d = opened_and_synced(&server, &format!("retry-during-ask-{preview}"), t).await;
+        let ended = t + 2_000;
+        let deadline = ended + ms(d.scheduler.policy().first_backoff);
+        let mut saved = kept(&d);
+        saved["generation"] = (saved["generation"].as_u64().unwrap() + 1).into();
+        saved["ended_at"] = ended.into();
+        saved["failures"] = 1.into();
+        let path = d.dir.join(SCHEDULE_FILE);
+        let clock = d.clock.clone();
+        let bytes = saved.to_string();
+        let once = std::sync::Once::new();
+        d.scheduler = d.scheduler.with_clock(move || {
+            let at = clock.load(Ordering::SeqCst);
+            once.call_once(|| {
+                std::fs::write(&path, &bytes).unwrap();
+                clock.store(ended + 100, Ordering::SeqCst);
+            });
+            at
+        });
+        if preview {
+            let shown = d.schedule().await;
+            assert_eq!(
+                (shown.next_at, shown.why),
+                (Some(deadline), Some(Due::Retry))
+            );
+        }
+        assert_eq!(d.not_due(&server).await, (Some(deadline), Due::Retry));
+        assert_eq!(kept(&d), saved);
+        d.set_clock(deadline - 1);
+        assert_eq!(d.not_due(&server).await, (Some(deadline), Due::Retry));
+        d.set_clock(deadline);
+        assert!(d.ran(&server).await);
+    }
+}
+
+/// A future-dated edit starts settling at the SQLite read. The deadline
+/// can pass while the scheduler waits for the schedule lock.
+#[tokio::test]
+async fn an_edit_that_settled_during_the_schedule_wait_runs_now() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "settled-during-wait", t).await;
+    let deadline = t + ms(d.scheduler.policy().settle);
+    d.write_at("UPDATE books SET title = 'Romola'", deadline + 1000)
+        .await;
+    let clock = d.clock.clone();
+    d.scheduler = d
+        .scheduler
+        .with_clock(move || clock.swap(deadline, Ordering::SeqCst));
+    assert!(d.ran(&server).await);
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
 /// The clock catches up to the edit during the settling period. The
 /// deadline already shown to the window must stay put.
 #[tokio::test]

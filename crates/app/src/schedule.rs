@@ -510,9 +510,9 @@ impl Scheduler {
             // Keep the schedule lock free during the database read. If the
             // mark moved meanwhile, read again from the new position.
             let found = unsent(conn, replica, &mark).await?;
-            let now = self.now();
+            let observed_at = self.now();
             match self
-                .locked(move |s, lock| s.begin_if_due(lock, mark, found, now))
+                .locked(move |s, lock| s.begin_if_due(lock, mark, found, observed_at))
                 .await
             {
                 Begun::Recheck => continue,
@@ -546,14 +546,14 @@ impl Scheduler {
             return Ok(None);
         }
         let mut mark = since(&self.state().kept);
-        let (mut state, found, now) = loop {
+        let (mut state, found, observed_at) = loop {
             let found = unsent(conn, replica, &mark).await?;
-            let now = self.now();
+            let observed_at = self.now();
             let mut preview = self.state().clone();
             self.read_into(&mut preview);
             let latest = since(&preview.kept);
             if latest == mark || preview.running || !automatic(&preview) {
-                break (preview, found, now);
+                break (preview, found, observed_at);
             }
             // A sync covered some of the writes we looked at. Use the
             // same starting point as the next sync_if_due decision.
@@ -570,8 +570,9 @@ impl Scheduler {
                 stopped_by,
             }));
         }
+        let now = self.now();
         if !state.running {
-            observe_writes(&mut state.seen, found, now);
+            observe_writes(&mut state.seen, found, observed_at.min(now));
         }
         normalize(&mut state.kept, now);
         let next = self.decide(&state.kept, &state.seen, now);
@@ -641,8 +642,9 @@ impl Scheduler {
 
     /// Records a refusal that stands, learned outside a sync; it ends the count of failures, as
     /// one a sync ends with does. It outlives a sync running as it is recorded, even one that
-    /// succeeds. A refusal that requires manual intervention takes precedence
-    /// over a subscription check that would keep polling. A failure to record is logged.
+    /// succeeds. Each explicit call replaces the previous reason. For a refusal
+    /// from a sync, use [`Run::end`] so overlapping checks are reconciled.
+    /// A failure to record is logged.
     pub async fn stop(&self, stop: Stop) {
         self.locked(move |s, lock| s.stop_under(stop, lock)).await;
     }
@@ -1024,7 +1026,13 @@ impl Scheduler {
     /// the next asks measure from the same times (writes waiting, and times recorded after `now`,
     /// as when the clock was set back, which count from `now`), and starts a run where a sync is
     /// due by what it then knows.
-    fn begin_if_due(&self, lock: &Lock, mark: Mark, found: Option<(i64, i64)>, now: i64) -> Begun {
+    fn begin_if_due(
+        &self,
+        lock: &Lock,
+        mark: Mark,
+        found: Option<(i64, i64)>,
+        observed_at: i64,
+    ) -> Begun {
         let mut state = self.state();
         if state.running {
             return Begun::Running;
@@ -1038,7 +1046,10 @@ impl Scheduler {
             self.publish(&state);
             return Begun::Recheck;
         }
-        observe_writes(&mut state.seen, found, now);
+        // Waiting for the lock counts toward settling. Compare saved times
+        // with the clock now, since another writer can finish during the wait.
+        let now = self.now();
+        observe_writes(&mut state.seen, found, observed_at.min(now));
         if normalize(&mut state.kept, now) {
             self.keep(&mut state, "could not record when to sync next");
         }
