@@ -1252,6 +1252,85 @@ impl Transport for Gated {
     }
 }
 
+#[tokio::test]
+async fn a_schema_upgrade_during_a_pull_leaves_the_batch_for_the_new_app() {
+    struct Guard;
+    impl Hooks for Guard {
+        async fn check_schema(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(conn)
+                .await?;
+            if version > 1 {
+                return Err("newer books schema".into());
+            }
+            Ok(())
+        }
+    }
+
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let second = join(&server, &first).await.unwrap();
+    let sender = shelf("upgrade-sender", first).await;
+    let receiver = shelf_with("upgrade-receiver", second, Guard, |_| {}).await;
+    receiver.sync(&server).await.unwrap();
+    let id = receiver.credentials.library_id();
+    let mut db = receiver.conn().await;
+    let before = fongo_sync_client::cursor(&mut db, id).await.unwrap();
+    sender
+        .exec("INSERT INTO books (title) VALUES ('Romola')")
+        .await;
+    sender.sync(&server).await.unwrap();
+
+    let gated = Gated {
+        server: server.clone(),
+        armed: AtomicBool::new(true),
+        entered: Notify::new(),
+        open: Notify::new(),
+    };
+    let mut apply = ();
+    let pull = receiver
+        .library
+        .sync(&gated, &receiver.credentials, || server.time(), &mut apply);
+    tokio::pin!(pull);
+    tokio::select! {
+        result = &mut pull => panic!("sync ended before reading the log: {result:?}"),
+        _ = gated.entered.notified() => {}
+    }
+    receiver.exec("PRAGMA user_version = 2").await;
+    gated.open.notify_one();
+    let result = pull.await;
+    assert!(
+        matches!(&result, Err(SyncError::Client(fongo_sync_client::Error::Application(e))) if e.to_string() == "newer books schema"),
+        "{result:?}"
+    );
+    assert_eq!(
+        fongo_sync_client::cursor(&mut db, id).await.unwrap(),
+        before
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM books")
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // A compatible opening can still read the same envelope and commit it once.
+    let current = open(config(&receiver.dir), ()).await;
+    current
+        .sync(&server, &receiver.credentials, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(fongo_sync_client::cursor(&mut db, id).await.unwrap() > before);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT title FROM books")
+            .fetch_all(&mut db)
+            .await
+            .unwrap(),
+        ["Romola"]
+    );
+}
+
 /// Runs, on a second opening of one library's database, a sync that finds the changes it would
 /// send claimed by a sync of the first opening still sending them: how its rounds went.
 async fn sync_beside_another(name: &str, elsewhere_rounds: u32) -> Synced {

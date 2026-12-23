@@ -66,7 +66,7 @@ impl Config {
     }
 }
 
-/// What the application derives from rows the kernel writes. Both are called on the connection
+/// What the application derives from rows the kernel writes. Before and after run on the connection
 /// inside a transaction the library opened, around each install step, resume, rescan and collect step it
 /// takes, and must neither commit nor roll it back: what they write is committed with the
 /// kernel's work or not at all. A failure rolls the step back. By default they do nothing.
@@ -77,6 +77,24 @@ impl Config {
 ///
 /// Implement them with `async fn`; the futures must be `Send`.
 pub trait Hooks: Send + Sync + 'static {
+    /// Check that this build can work with the application's current schema.
+    /// Called under the write lock before [`Self::before`], before each purge
+    /// step and before the client's [`fongo_sync_client::Apply`] callbacks
+    /// for collection, apply and caught-up work. A migration can commit
+    /// between these transactions, including while a request is in flight.
+    ///
+    /// Read only. Allow the old schema during collection before migrations.
+    /// An error aborts the step as [`Problem::Hook`] or, inside a client
+    /// transaction, [`fongo_sync_client::Error::Application`]. Earlier
+    /// commits stand. Direct application SQL must do its own checks.
+    fn check_schema(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> impl Future<Output = Result<(), BoxError>> + Send {
+        let _ = conn;
+        async { Ok(()) }
+    }
+
     /// Before the kernel writes, such as to lay temporary triggers that record what it changes.
     fn before(
         &self,
@@ -1092,6 +1110,7 @@ impl<H: Hooks> Library<H> {
         if matches!(step, Step::Open | Step::Install { .. } | Step::Baseline) {
             notices::create(conn).await.map_err(Problem::of_sql)?;
         }
+        self.hooks.check_schema(conn).await.map_err(Problem::Hook)?;
         self.hooks.before(conn).await.map_err(Problem::Hook)?;
         let collected = self
             .kernel_step(conn, step, kernel)

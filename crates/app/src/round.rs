@@ -177,8 +177,9 @@ impl SyncLock {
 
 /// The application's [`Apply`] with the pace the library's pacer gives the round, keeping what
 /// each of its transactions tells as notices in that transaction, at `at`.
-struct Paced<'a, A> {
+struct Paced<'a, A, H> {
     apply: &'a mut A,
+    hooks: &'a H,
     pace: Pace,
     at: i64,
 }
@@ -190,13 +191,17 @@ fn noticed(error: NoticesError) -> ClientError {
     }
 }
 
-impl<A: Apply> Apply for Paced<'_, A> {
+impl<A: Apply, H: Hooks> Apply for Paced<'_, A, H> {
     async fn apply(
         &mut self,
         conn: &mut SqliteConnection,
         replica: &Replica,
         changes: &[Change],
     ) -> Result<Applied, ClientError> {
+        self.hooks
+            .check_schema(conn)
+            .await
+            .map_err(ClientError::Application)?;
         let applied = self.apply.apply(conn, replica, changes).await?;
         notices::keep(conn, &notices::of_applied(&applied), self.at)
             .await
@@ -210,6 +215,10 @@ impl<A: Apply> Apply for Paced<'_, A> {
         replica: &Replica,
         rows: usize,
     ) -> Result<Collected, ClientError> {
+        self.hooks
+            .check_schema(conn)
+            .await
+            .map_err(ClientError::Application)?;
         let collected = self.apply.collect(conn, replica, rows).await?;
         notices::keep(conn, &notices::of_collected(&collected), self.at)
             .await
@@ -222,6 +231,10 @@ impl<A: Apply> Apply for Paced<'_, A> {
         conn: &mut SqliteConnection,
         replica: &Replica,
     ) -> Result<Option<Applied>, ClientError> {
+        self.hooks
+            .check_schema(conn)
+            .await
+            .map_err(ClientError::Application)?;
         let applied = self.apply.caught_up(conn, replica).await?;
         if let Some(applied) = &applied {
             notices::keep(conn, &notices::of_applied(applied), self.at)
@@ -405,7 +418,12 @@ impl<H: Hooks> Library<H> {
         let pace = pacer.pace_for_sync(apply.pace());
         let held_before = pace.held;
         let at = i64::try_from(now()).unwrap_or(i64::MAX);
-        let mut paced = Paced { apply, pace, at };
+        let mut paced = Paced {
+            apply,
+            hooks: self.hooks(),
+            pace,
+            at,
+        };
         let report = fongo_sync_client::sync_with(
             conn,
             self.replica(),
@@ -506,6 +524,34 @@ mod tests {
     use super::*;
     use sqlx::ConnectOptions;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+
+    #[tokio::test]
+    async fn schema_rejection_precedes_each_transactional_apply_callback() {
+        struct Refuse;
+        impl Hooks for Refuse {
+            async fn check_schema(&self, _: &mut SqliteConnection) -> Result<(), crate::BoxError> {
+                Err("schema changed".into())
+            }
+        }
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let replica = Replica::new(sqlite::Registry::new(vec![]).unwrap());
+        let mut paced = Paced {
+            apply: &mut (),
+            hooks: &Refuse,
+            pace: Pace::default(),
+            at: 0,
+        };
+        for result in [
+            paced.collect(&mut conn, &replica, 1).await.map(drop),
+            paced.apply(&mut conn, &replica, &[]).await.map(drop),
+            paced.caught_up(&mut conn, &replica).await.map(drop),
+        ] {
+            assert!(
+                matches!(&result, Err(ClientError::Application(e)) if e.to_string() == "schema changed"),
+                "{result:?}"
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_busy_report_commit_retries_only_its_transaction() {

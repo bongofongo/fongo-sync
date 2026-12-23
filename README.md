@@ -38,9 +38,18 @@ registry. The example checks `PRAGMA user_version` in `Migrations::pending`
 so an older build refuses to open an upgraded database. Another process
 can also upgrade a database after the app opens it. A change to a local
 table can leave the sync registry unchanged, so the example repeats the
-version check in `Hooks::before` under SQLite’s write lock. If the version
-is too new, sync preparation, rescan and offline collection fail with
+version check in `Hooks::check_schema` under SQLite’s write lock. If the version
+is too new, sync preparation, rescan, purge and offline collection fail with
 `Problem::Hook` and leave pending edits for the newer app.
+
+The same check runs inside the client transactions for `Apply::collect`,
+`Apply::apply` and `Apply::caught_up`. If another process upgrades while
+the app waits for a download, a failed check returns
+`SyncError::Client` with `Error::Application`. The rejected batch and its
+cursor update roll back together, so a compatible app can download the
+batch again. Earlier committed batches stay committed. The check is
+optional and defaults to doing nothing. Implement it as a read-only
+check that also allows collection from the old schema before migrations.
 
 Direct SQL writes bypass sync hooks. The example routes book edits
 through `Device::edit`, which takes SQLite’s write lock with

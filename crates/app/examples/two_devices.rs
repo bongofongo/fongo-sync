@@ -53,7 +53,7 @@ impl Migrations for Schema {
 }
 
 impl Hooks for Schema {
-    async fn before(&self, db: &mut SqliteConnection) -> Result<(), BoxError> {
+    async fn check_schema(&self, db: &mut SqliteConnection) -> Result<(), BoxError> {
         // Recheck under the write lock in case another process upgraded
         // after open. An older schema is expected during pre-migration collection.
         self.pending(db).await.map(drop)
@@ -430,7 +430,11 @@ async fn an_open_device_stops_before_syncing_a_newer_app_schema() -> Result<(), 
         .library
         .rescan(credentials.library_id(), || server.time(), None)
         .await;
-    for result in [desktop.sync(&server).await, scan.map(drop)] {
+    let purge = desktop
+        .library
+        .purge(credentials.library_id(), u64::MAX, || server.time())
+        .await;
+    for result in [desktop.sync(&server).await, scan.map(drop), purge.map(drop)] {
         assert!(
             matches!(&result, Err(SyncError::Prepare(fongo_sync_app::Problem::Hook(e)))
                 if e.to_string() == "unsupported books schema version 3"),
