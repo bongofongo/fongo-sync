@@ -138,7 +138,20 @@ async fn queued(a: &Shelf, library: fongo_sync_client::protocol::LibraryId, file
 /// download, and reopens with only its database and durable store available.
 #[tokio::test]
 async fn two_libraries_recover_a_cover_offline_after_reopening() {
+    recover_cover(b"cover 1").await;
+}
+
+/// Interrupt the second chunk, recover the first offline, then resume online.
+#[tokio::test]
+async fn two_libraries_recover_a_cover_prefix_and_fetch_only_the_missing_chunk() {
+    let mut bytes = vec![42; fongo_sync_client::protocol::FILE_CHUNK_LEN];
+    bytes.extend_from_slice(b"last chunk");
+    recover_cover(&bytes).await;
+}
+
+async fn recover_cover(bytes: &[u8]) {
     use fongo_sync_client::{FileStatus, download, finish_download, recoverable_downloads, upload};
+    use fongo_sync_testkit::Endpoint;
     use store::{MemStore, Step};
 
     let server = TestServer::new();
@@ -154,8 +167,13 @@ async fn two_libraries_recover_a_cover_offline_after_reopening() {
     let library = b.credentials.library_id();
     let source = MemStore::new();
     let target = MemStore::new();
-    let file = source.put(b"cover 1");
-    a.shelve(1).await;
+    let file = source.put(bytes);
+    let resume = file.layout().unwrap().chunk_count() > 1;
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)")
+        .bind(file.encode())
+        .execute(&mut a.conn().await)
+        .await
+        .unwrap();
     a.sync(&server).await.unwrap();
     let clock = || server.time();
     upload(
@@ -176,20 +194,43 @@ async fn two_libraries_recover_a_cover_offline_after_reopening() {
         .await
         .unwrap();
     assert_eq!(cover, file.encode());
-    let gate = target.gate(Step::Accept);
-    tokio::select! {
-        result = download(&mut conn, b.library.replica(), &server, &b.credentials, &target, clock, 1) =>
-            panic!("download did not reach acceptance: {result:?}"),
-        () = gate.reached() => {}
+    {
+        let mut transfer = Box::pin(download(
+            &mut conn,
+            b.library.replica(),
+            &server,
+            &b.credentials,
+            &target,
+            clock,
+            1,
+        ));
+        if resume {
+            server.hold_nth_on(Endpoint::ChunkDown, 2);
+            tokio::select! {
+                result = &mut transfer => panic!("download did not request chunk two: {result:?}"),
+                () = server.held() => {}
+            }
+            drop(transfer);
+            server.release();
+            assert_eq!(server.count(Endpoint::ChunkDown), 1);
+        } else {
+            let gate = target.gate(Step::Accept);
+            tokio::select! {
+                result = &mut transfer => panic!("download did not reach acceptance: {result:?}"),
+                () = gate.reached() => {}
+            }
+        }
     }
     conn.close().await.unwrap();
     let mut config = Config::new(options(&b.dir.join("library.db")), registry());
     config.state_dir = Some(b.dir.clone());
-    drop(b);
+    let credentials = b.credentials;
+    drop(b.library);
     target.crash(false);
     assert!(!target.holds(&file));
     let requests = server.requests();
-    let now = server.time() + 601;
+    server.advance(601);
+    let now = server.time();
     let opened = Library::open(config, (), &()).await.unwrap();
     assert!(opened.problem.is_none(), "{:?}", opened.problem);
     let mut conn = opened.library.connect().await.unwrap();
@@ -207,8 +248,49 @@ async fn two_libraries_recover_a_cover_offline_after_reopening() {
     )
     .await
     .unwrap();
-    assert_eq!(status, FileStatus::Idle);
-    assert_eq!(target.get(&file).as_deref(), Some(b"cover 1".as_slice()));
+    assert_eq!(server.requests(), requests);
+    if resume {
+        assert!(
+            matches!(
+                status,
+                FileStatus::ToDownload {
+                    chunks_done: 1,
+                    chunks: 2,
+                    ..
+                }
+            ),
+            "{status:?}"
+        );
+        assert!(!target.holds(&file));
+        // A second store restart must preserve the recovered prefix too.
+        target.crash(false);
+        let report = download(
+            &mut conn,
+            opened.library.replica(),
+            &server,
+            &credentials,
+            &target,
+            clock,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!((report.done, report.waiting), (1, 0));
+        assert_eq!(server.count(Endpoint::ChunkDown), 2);
+        assert_eq!(
+            report.bytes,
+            file.layout().unwrap().stored_chunk_len(1).unwrap()
+        );
+    } else {
+        assert_eq!(status, FileStatus::Idle);
+    }
+    assert_eq!(
+        fongo_sync_client::file_status(&mut conn, library, &[file])
+            .await
+            .unwrap(),
+        [FileStatus::Idle]
+    );
+    assert_eq!(target.get(&file).as_deref(), Some(bytes));
     assert!(target.partials_of(&file).is_empty());
     assert!(
         recoverable_downloads(&mut conn, library, now, None, 10)
@@ -216,7 +298,6 @@ async fn two_libraries_recover_a_cover_offline_after_reopening() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(server.requests(), requests);
 }
 
 #[tokio::test]

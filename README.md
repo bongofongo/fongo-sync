@@ -1167,10 +1167,12 @@ transfer makes progress or finishes during copying, recovery discards the
 extra copy.
 
 Run `cargo test --locked -p fongo-sync-app --test purge two_libraries_recover`
-to exercise offline attachment recovery across two simulated devices. The test syncs
-a book cover, interrupts the receiving device before acceptance, reopens its SQLite
-database and checks that recovery restores the exact bytes without another request.
-It uses in-memory file stores and the testkit server.
+to exercise attachment recovery across two simulated devices with SQLite databases,
+in-memory file stores and the testkit server. One test interrupts the receiving device
+before acceptance and checks that it restores the complete cover offline after reopening.
+The other uses `server.hold_nth_on(Endpoint::ChunkDown, 2)` to interrupt a two-chunk
+download. It recovers the first chunk offline, restarts the store and verifies that only
+the second chunk transfers on reconnect. Both check the final bytes and queue.
 
 On Unix, run `cargo test --locked -p fongo-sync-client --test races -- recover_after_process_exit`
 to check offline recovery on disk. A child process exits after syncing a one-chunk file,
