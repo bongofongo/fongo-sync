@@ -783,3 +783,65 @@ async fn a_fresh_id_still_creates_once_another_library_is_deleted() {
     let answer = server.send(signed(&server, &kept, [3; 16])).await.unwrap();
     assert_eq!(answer.status, 200);
 }
+
+#[tokio::test]
+async fn convergence_allows_unmapped_in_a_title_but_requires_actual_ids() {
+    let server = TestServer::new();
+    let mut pair = devices(&server, 2).await;
+    pair[0]
+        .execute("INSERT INTO books (title) VALUES ('UNMAPPED roads')")
+        .await
+        .unwrap();
+    settle(&mut pair, &server).await.unwrap();
+    assert_converged(&mut pair).await;
+    for device in &mut pair {
+        device
+            .execute("INSERT INTO books (title) VALUES ('new')")
+            .await
+            .unwrap();
+    }
+    assert!(!converged(pair).await);
+}
+
+#[tokio::test]
+async fn convergence_reads_the_synced_table_even_with_a_temporary_namesake() {
+    let server = TestServer::new();
+    let mut pair = devices(&server, 2).await;
+    pair[0]
+        .execute("INSERT INTO books (title) VALUES ('Emma')")
+        .await
+        .unwrap();
+    settle(&mut pair, &server).await.unwrap();
+    for device in &mut pair {
+        device
+            .execute("CREATE TEMP TABLE books AS SELECT * FROM main.books")
+            .await
+            .unwrap();
+    }
+    pair[0]
+        .execute("UPDATE main.books SET title = 'Persuasion'")
+        .await
+        .unwrap();
+    assert!(!converged(pair).await);
+}
+
+#[tokio::test]
+async fn convergence_distinguishes_adjacent_real_values() {
+    let server = TestServer::new();
+    let mut pair = devices(&server, 2).await;
+    pair[0]
+        .execute("INSERT INTO books (year) VALUES (0.1)")
+        .await
+        .unwrap();
+    settle(&mut pair, &server).await.unwrap();
+    assert_converged(&mut pair).await;
+    sqlx::query("UPDATE books SET year = ?")
+        .bind(0.1_f64.next_up())
+        .execute(&mut pair[0].conn)
+        .await
+        .unwrap();
+    let left = pair[0].exact_rows().await.unwrap();
+    let right = pair[1].exact_rows().await.unwrap();
+    assert_ne!(left, right);
+    assert!(!converged(pair).await);
+}

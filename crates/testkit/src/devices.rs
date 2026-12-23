@@ -6,7 +6,7 @@ use std::str::FromStr;
 use fongo_sync_client::sqlite::{Key, Kind, Replica};
 use fongo_sync_client::{Apply, Credentials, Error, SyncReport};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow};
-use sqlx::{ConnectOptions, Row};
+use sqlx::{ConnectOptions, Row, TypeInfo, ValueRef};
 
 use crate::TestServer;
 
@@ -99,18 +99,20 @@ impl Device {
     /// them, which ends a text at a NUL character. Only the fields the registry declares are
     /// shown.
     pub async fn rows(&mut self) -> Result<Vec<String>, Error> {
-        self.lines(false).await
+        Ok(self.lines(false).await?.0)
     }
 
     /// [`Device::rows`] with each value other than a key or a reference shown as its type and
-    /// its bytes in hex: what two values that read alike still differ by.
+    /// its bytes in hex. Reals use their IEEE 754 bits, since SQLite's hex()
+    /// first rounds a number to its text representation.
     pub async fn exact_rows(&mut self) -> Result<Vec<String>, Error> {
-        self.lines(true).await
+        Ok(self.lines(true).await?.0)
     }
 
-    async fn lines(&mut self, exact: bool) -> Result<Vec<String>, Error> {
+    async fn lines(&mut self, exact: bool) -> Result<(Vec<String>, bool), Error> {
         let collections = self.replica.registry().collections().to_vec();
         let mut lines = Vec::new();
+        let mut unmapped = false;
         for c in &collections {
             let key = match &c.key {
                 Key::Minted { column } => quoted(column),
@@ -121,11 +123,17 @@ impl Device {
                 let name = quoted(&field.name);
                 columns.push(match field.kind {
                     Kind::Ref { .. } => name,
-                    _ if exact => format!("typeof({name}) || ':' || hex({name})"),
+                    _ if exact => format!(
+                        "CASE WHEN typeof({name}) = 'real' THEN {name} ELSE typeof({name}) || ':' || hex({name}) END"
+                    ),
                     _ => format!("quote({name})"),
                 });
             }
-            let query = format!("SELECT {} FROM {}", columns.join(", "), quoted(&c.table));
+            let query = format!(
+                "SELECT {} FROM main.{}",
+                columns.join(", "),
+                quoted(&c.table)
+            );
             let rows: Vec<SqliteRow> = sqlx::query(&query)
                 .fetch_all(&mut self.conn)
                 .await
@@ -135,13 +143,20 @@ impl Device {
                 if let Key::Minted { .. } = c.key {
                     let local: i64 = row.try_get(0).map_err(sql)?;
                     line.push(' ');
-                    line.push_str(&self.gid(&c.name, Some(local)).await?);
+                    line.push_str(&self.gid(&c.name, Some(local), &mut unmapped).await?);
                 }
                 for (i, field) in c.fields.iter().enumerate() {
                     let value = match &field.kind {
                         Kind::Ref { collection, .. } => {
                             let local: Option<i64> = row.try_get(i + 1).map_err(sql)?;
-                            self.gid(collection, local).await?
+                            self.gid(collection, local, &mut unmapped).await?
+                        }
+                        _ if exact
+                            && row.try_get_raw(i + 1).map_err(sql)?.type_info().name()
+                                == "REAL" =>
+                        {
+                            let value: f64 = row.try_get(i + 1).map_err(sql)?;
+                            format!("real:{:016X}", value.to_bits())
                         }
                         _ => row.try_get(i + 1).map_err(sql)?,
                     };
@@ -151,10 +166,15 @@ impl Device {
             }
         }
         lines.sort();
-        Ok(lines)
+        Ok((lines, unmapped))
     }
 
-    async fn gid(&mut self, collection: &str, local: Option<i64>) -> Result<String, Error> {
+    async fn gid(
+        &mut self,
+        collection: &str,
+        local: Option<i64>,
+        unmapped: &mut bool,
+    ) -> Result<String, Error> {
         let Some(local) = local else {
             return Ok("NULL".to_owned());
         };
@@ -162,6 +182,7 @@ impl Device {
             .replica
             .gid_of(&mut self.conn, collection, local)
             .await?;
+        *unmapped |= gid.is_none();
         Ok(gid.map_or_else(|| "UNMAPPED".to_owned(), |g| g.to_hex()))
     }
 
@@ -220,18 +241,20 @@ pub async fn assert_converged(devices: &mut [Device]) -> Vec<String> {
     let (first, rest) = devices
         .split_first_mut()
         .expect("convergence needs at least one device");
-    let rows = first.rows().await.expect("the first device's rows");
+    let (rows, unmapped) = first.lines(false).await.expect("the first device's rows");
     let exact = first.exact_rows().await.expect("the first device's rows");
     let merged = first
         .merged()
         .await
         .expect("the first device's merged state");
-    assert!(
-        rows.iter().all(|r| !r.contains("UNMAPPED")),
-        "a row has no id on the first device:\n{rows:#?}"
-    );
+    assert!(!unmapped, "a row has no id on the first device:\n{rows:#?}");
     for (i, device) in rest.iter_mut().enumerate() {
-        let theirs = device.rows().await.expect("a device's rows");
+        let (theirs, unmapped) = device.lines(false).await.expect("a device's rows");
+        assert!(
+            !unmapped,
+            "a row has no id on device {}:\n{theirs:#?}",
+            i + 1
+        );
         assert_eq!(
             theirs,
             rows,
