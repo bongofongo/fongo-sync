@@ -203,8 +203,8 @@ pub enum Problem {
     /// The step could not keep a notice for a row it held back.
     #[error("a notice about a row that cannot be sent could not be kept")]
     Notices(#[source] NoticesError),
-    /// Local collection could not save the accompanying file changes.
-    #[error("the library's file queues could not be updated")]
+    /// The client layout could not be used or local file changes could not be queued.
+    #[error("the library's client state could not be read or updated")]
     Files(#[source] fongo_sync_client::Error),
     /// Anything else the kernel refused.
     #[error("sync could not bring this library up to date")]
@@ -362,6 +362,19 @@ async fn kernel_state(conn: &mut SqliteConnection, replica: &Replica) -> Result<
     }
 }
 
+/// Check both layouts under the offline step's write lock. A migration can
+/// upgrade an older kernel during suspension without first collecting any
+/// rows, so checking only when there are files to queue would be too late.
+async fn offline_state(conn: &mut SqliteConnection, replica: &Replica) -> Result<Kernel, Problem> {
+    let kernel = kernel_state(conn, replica).await?;
+    if !matches!(kernel, Kernel::Absent) {
+        fongo_sync_client::check_client_layout(conn)
+            .await
+            .map_err(Problem::Files)?;
+    }
+    Ok(kernel)
+}
+
 /// Whether the database has any of the kernel's tables, of whatever layout.
 pub(crate) async fn kernel_present(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     match installed(conn).await {
@@ -502,6 +515,8 @@ impl<H: Hooks> Library<H> {
     ///   [`OPEN_STEP_ROWS`], which also takes the first step of an upgrade of the kernel's
     ///   tables. [`Opened::more`] says whether steps remain for [`Library::settle`].
     ///
+    /// On a synced library a newer client layout stops collection before hooks
+    /// with [`Problem::Files`]. Pending migrations fail with [`OpenError::CannotPause`].
     /// Where the database records exactly one client library, open and migration
     /// steps save file changes in that library's queues in the same transaction.
     ///
@@ -711,7 +726,7 @@ impl<H: Hooks> Library<H> {
             ));
         }
         if opened.synced {
-            let kernel = kernel_state(tx, &self.replica)
+            let kernel = offline_state(tx, &self.replica)
                 .await
                 .map_err(OpenError::CannotResume)?;
             let resumed = self
@@ -730,7 +745,7 @@ impl<H: Hooks> Library<H> {
         tx: &mut SqliteConnection,
         opened: &mut Opened<H>,
     ) -> Result<(), Problem> {
-        let kernel = kernel_state(tx, &self.replica).await?;
+        let kernel = offline_state(tx, &self.replica).await?;
         if self
             .replica
             .suspended(tx)
@@ -967,7 +982,7 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(Problem::of_sql)?;
         let hold = self.pacer.begin();
-        let kernel = kernel_state(&mut tx, &self.replica).await?;
+        let kernel = offline_state(&mut tx, &self.replica).await?;
         if (matches!(kernel, Kernel::Absent) && !matches!(step, Step::Install { .. }))
             || matches!((step, kernel), (Step::Collect, Kernel::Older))
         {

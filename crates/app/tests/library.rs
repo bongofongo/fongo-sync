@@ -632,6 +632,94 @@ async fn a_newer_kernel_stops_sync_and_the_migrations_but_not_the_open() {
     assert_eq!(migrations.ran.load(Ordering::Relaxed), 0);
 }
 
+/// A client upgrade can leave the kernel and app schema unchanged.
+async fn future_client(conn: &mut SqliteConnection) {
+    exec(
+        conn,
+        "CREATE TABLE fongo_client_meta (layout INTEGER NOT NULL)",
+    )
+    .await;
+    exec(conn, "INSERT INTO fongo_client_meta VALUES (9999)").await;
+}
+
+#[tokio::test]
+async fn newer_client_layout_keeps_plain_edits_pending_before_open_and_settle_hooks() {
+    use fongo_sync_client::Error::NewerClientTables;
+
+    struct Count(Arc<AtomicUsize>);
+    impl Hooks for Count {
+        async fn before(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let (path, mut conn) = database("client-open", Some(registry(vec![books()]))).await;
+    exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+    future_client(&mut conn).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let opened = open(&path, registry(vec![books()]), Count(calls.clone()), &())
+        .await
+        .unwrap();
+    let settled = opened.library.settle().await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(opened.synced);
+    assert!(matches!(
+        opened.problem,
+        Some(Problem::Files(NewerClientTables { found: 9999, .. }))
+    ));
+    assert!(matches!(
+        settled,
+        Err(Problem::Files(NewerClientTables { found: 9999, .. }))
+    ));
+    let replica = opened.library.replica();
+    assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+    exec(&mut conn, "DROP TABLE fongo_client_meta").await;
+    opened.library.settle().await.unwrap();
+    assert_eq!(
+        sent(&mut conn, replica, "books", "title").await,
+        [text("Romola")]
+    );
+}
+
+#[tokio::test]
+async fn newer_client_layout_stops_migrations_even_before_a_kernel_upgrade() {
+    use fongo_sync_client::Error::NewerClientTables;
+
+    for older in [false, true] {
+        let (path, mut conn) = database("client-migrate", Some(registry(vec![books()]))).await;
+        if older {
+            support::layout_5(&mut conn).await;
+        }
+        exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+        future_client(&mut conn).await;
+        let migrations = Upper::default();
+        let result = open(&path, registry(vec![books()]), (), &migrations).await;
+        assert_eq!(migrations.ran.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            result,
+            Err(OpenError::CannotPause(Problem::Files(NewerClientTables {
+                found: 9999,
+                ..
+            })))
+        ));
+        assert!(!exists(&mut conn, "table", "shelves").await);
+        assert!(capture_installed(&mut conn).await);
+
+        exec(&mut conn, "DROP TABLE fongo_client_meta").await;
+        let opened = open(&path, registry(vec![books()]), (), &migrations)
+            .await
+            .unwrap();
+        assert!(opened.migrated);
+        assert_eq!(migrations.ran.load(Ordering::Relaxed), 1);
+        let expected = if older { "ROMOLA" } else { "Romola" };
+        assert_eq!(
+            sent(&mut conn, opened.library.replica(), "books", "title").await,
+            [text(expected)]
+        );
+    }
+}
+
 /// Records each step it sees in a table of the application's, then fails if told to.
 struct Record {
     fail: bool,
