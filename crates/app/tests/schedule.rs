@@ -1076,6 +1076,49 @@ async fn a_lapse_recorded_before_any_sync_ended_is_checked_again() {
     assert!(!Stop::DeviceRemoved.rechecks());
 }
 
+/// Cancel at the first suspension after the automatic callback returns
+/// success. The collection check and schedule write are both bookkeeping.
+#[tokio::test]
+async fn cancellation_after_the_sync_returns_success_does_not_back_off() {
+    let server = TestServer::new();
+    let t = base();
+    for busy in [false, true] {
+        let mut d = opened_and_synced(&server, &format!("cancel-success-{busy}"), t).await;
+        d.scheduler.notified();
+        d.set_clock(t + 1000);
+        let lock = std::fs::File::create(d.dir.join(SCHEDULE_LOCK_FILE)).unwrap();
+        let returned = std::cell::Cell::new(false);
+        {
+            let Device { conn, replica, .. } = &mut d.device;
+            let mut sync = Box::pin(d.scheduler.sync_if_due(conn, replica, async |_| {
+                if busy {
+                    lock.lock().unwrap();
+                }
+                returned.set(true);
+                Ok::<_, Error>(())
+            }));
+            std::future::poll_fn(|cx| {
+                let result = sync.as_mut().poll(cx);
+                if returned.get() {
+                    std::task::Poll::Ready(())
+                } else {
+                    assert!(result.is_pending(), "sync did not run");
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if busy {
+            lock.unlock().unwrap();
+        }
+        eventually(|| d.status() != Status::Syncing).await;
+        assert_eq!(d.status(), Status::Idle);
+        assert_eq!(kept(&d)["failures"], 0);
+        assert_eq!(kept(&d)["ended_at"], t + 1000);
+        assert_eq!(d.schedule().await.why, Some(Due::Idle));
+    }
+}
+
 /// Syncs a timeout drops count as failed, so a server that hangs is asked again only once the
 /// back-off has passed.
 #[tokio::test]

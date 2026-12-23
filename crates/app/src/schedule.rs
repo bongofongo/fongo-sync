@@ -474,7 +474,9 @@ impl Scheduler {
     /// Runs `sync` on `conn` if a sync is due, and answers what it did. Never waits for a sync
     /// in progress: one begun through the library's scheduler answers [`IfDue::Running`]. A sync
     /// that ran and failed fails so, and the schedule counts it as [`SyncFailure::ended`] says;
-    /// one dropped part-way, as by a timeout around this call, counts as failed.
+    /// one dropped while the callback runs, as by a timeout, counts as failed.
+    /// Once the callback succeeds, cancellation during the collection check
+    /// still records success, using the starting mark if the check is incomplete.
     pub async fn sync_if_due<T, E>(
         &self,
         conn: &mut SqliteConnection,
@@ -537,6 +539,9 @@ impl Scheduler {
         let mut run = run.started(conn, replica).await;
         let result = sync(conn, &mut run).await;
         if result.is_ok() {
+            // The callback has finished. A timeout during the optional
+            // SQLite read must not start a retry or undo a renewal.
+            run.on_drop = None;
             run.confirm_collection(conn, replica).await;
         }
         run.end(&result).await;
@@ -1009,7 +1014,7 @@ impl Scheduler {
         Run {
             scheduler: self.handle(),
             started: None,
-            began: false,
+            on_drop: Some(Ended::NoAttempt),
             ended: false,
             epoch: state.epoch,
             stops: state.stops,
@@ -1395,8 +1400,8 @@ pub struct Run {
     scheduler: Scheduler,
     /// The mark of the local writes as the sync began.
     started: Option<Start>,
-    /// Whether the sync began: a run dropped before counts as none.
-    began: bool,
+    /// What to record on cancellation. As in record(), None means success.
+    on_drop: Option<Ended>,
     ended: bool,
     epoch: u64,
     stops: u64,
@@ -1416,7 +1421,7 @@ impl Run {
                 None
             }
         };
-        self.began = true;
+        self.on_drop = Some(Ended::Failed);
         self
     }
 
@@ -1567,11 +1572,7 @@ impl Drop for Run {
             return;
         }
         self.ended = true;
-        let ended = Some(if self.began {
-            Ended::Failed
-        } else {
-            Ended::NoAttempt
-        });
+        let ended = self.on_drop;
         let file = match Lock::try_now(&self.scheduler.shared.dir) {
             Ok(lock) => return self.record(ended, &lock),
             Err(file) => file,
@@ -1582,7 +1583,7 @@ impl Drop for Run {
                 let run = Run {
                     scheduler: self.scheduler.handle(),
                     started: self.started,
-                    began: self.began,
+                    on_drop: ended,
                     ended: true,
                     epoch: self.epoch,
                     stops: self.stops,
