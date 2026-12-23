@@ -332,8 +332,13 @@ pub struct Scheduler {
 
 /// What [`Scheduler::begin_if_due`] found under the lock.
 enum Begun {
+    /// The last sync's mark changed while SQLite was being read.
+    Recheck,
     Due(Run),
-    NotDue { next_at: Option<i64>, why: Due },
+    NotDue {
+        next_at: Option<i64>,
+        why: Due,
+    },
     Running,
     Off,
 }
@@ -474,26 +479,31 @@ impl Scheduler {
         if !self.installed(conn, replica).await? {
             return Ok(IfDue::Off);
         }
-        let since = {
-            let state = self.state();
-            if !automatic(&state) {
-                return Ok(IfDue::Off);
+        let run = loop {
+            let mark = {
+                let state = self.state();
+                if !automatic(&state) {
+                    return Ok(IfDue::Off);
+                }
+                if state.running {
+                    return Ok(IfDue::Running);
+                }
+                since(&state.kept)
+            };
+            // Keep the schedule lock free during the database read. If the
+            // mark moved meanwhile, read again from the new position.
+            let found = unsent(conn, replica, &mark).await?;
+            let now = self.now();
+            match self
+                .locked(move |s, lock| s.begin_if_due(lock, mark, found, now))
+                .await
+            {
+                Begun::Recheck => continue,
+                Begun::Due(run) => break run,
+                Begun::NotDue { next_at, why } => return Ok(IfDue::NotDue { next_at, why }),
+                Begun::Running => return Ok(IfDue::Running),
+                Begun::Off => return Ok(IfDue::Off),
             }
-            if state.running {
-                return Ok(IfDue::Running);
-            }
-            since(&state.kept)
-        };
-        let found = unsent(conn, replica, &since).await?;
-        let now = self.now();
-        let run = match self
-            .locked(move |s, lock| s.begin_if_due(lock, found, now))
-            .await
-        {
-            Begun::Due(run) => run,
-            Begun::NotDue { next_at, why } => return Ok(IfDue::NotDue { next_at, why }),
-            Begun::Running => return Ok(IfDue::Running),
-            Begun::Off => return Ok(IfDue::Off),
         };
         let run = run.started(conn, replica).await;
         let result = sync(conn).await;
@@ -843,7 +853,14 @@ impl Scheduler {
         // replaced the first file written after the reset.
         let reset =
             kept.reset_generation.is_some() && kept.reset_generation != state.kept.reset_generation;
-        if reset || kept.forgotten || resumed {
+        let restarted = reset || kept.forgotten || resumed;
+        // A settings change does not start a new wait. Keep the first
+        // observation of a repeatedly edited row until a sync covers it.
+        if restarted || since(&kept) != since(&state.kept) {
+            state.seen.first_unsent = None;
+            state.seen.last_unsent = None;
+        }
+        if restarted {
             state.epoch += 1;
         } else if kept.stopped.is_some()
             && (changed
@@ -858,8 +875,6 @@ impl Scheduler {
         state.file = FileState::Written;
         state.last_seen = Some(bytes);
         state.named = true;
-        state.seen.first_unsent = None;
-        state.seen.last_unsent = None;
         true
     }
 
@@ -899,7 +914,7 @@ impl Scheduler {
     /// the next asks measure from the same times (writes waiting, and times recorded after `now`,
     /// as when the clock was set back, which count from `now`), and starts a run where a sync is
     /// due by what it then knows.
-    fn begin_if_due(&self, lock: &Lock, found: Option<(i64, i64)>, now: i64) -> Begun {
+    fn begin_if_due(&self, lock: &Lock, mark: Mark, found: Option<(i64, i64)>, now: i64) -> Begun {
         let mut state = self.state();
         if state.running {
             return Begun::Running;
@@ -908,6 +923,10 @@ impl Scheduler {
         if !automatic(&state) {
             self.publish(&state);
             return Begun::Off;
+        }
+        if since(&state.kept) != mark {
+            self.publish(&state);
+            return Begun::Recheck;
         }
         observe_writes(&mut state.seen, found, now);
         if normalize(&mut state.kept, now) {

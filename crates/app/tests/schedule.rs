@@ -2567,3 +2567,52 @@ async fn opened_on_no_file_then_joined_elsewhere(unreadable: bool) {
     assert_eq!(kept(&d)["stopped"]["stop"], "not_entitled");
     assert_eq!(kept(&d)["library"], joined.to_hex());
 }
+
+/// A setting written by another window does not start a fresh wait for
+/// a row that has been edited since the last sync.
+#[tokio::test]
+async fn a_setting_change_elsewhere_preserves_the_first_edit_deadline() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "setting-deadline", t).await;
+    let mut other = Other::start(&d);
+    let first = t + 1000;
+    let deadline = first + ms(d.scheduler.policy().max_wait);
+    d.write_at("UPDATE books SET title = 'Romola'", first).await;
+    d.set_clock(first);
+    assert_eq!(d.not_due(&server).await.1, Due::LocalChanges);
+    d.write_at("UPDATE books SET title = 'Adam Bede'", deadline - 1)
+        .await;
+    other.tell("off");
+    other.tell("on");
+    d.set_clock(deadline);
+    assert!(
+        d.ran(&server).await,
+        "the first edit has waited the maximum"
+    );
+}
+
+/// Another process finishes a sync between reading the waiting writes
+/// and taking the schedule lock. Only writes after its mark still count.
+#[tokio::test]
+async fn a_new_mark_during_an_ask_invalidates_the_waiting_writes() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "mark-during-ask", t).await;
+    d.write_at("UPDATE books SET title = 'Romola'", t + 1000)
+        .await;
+    let mark = d.device.replica.mark(&mut d.device.conn).await.unwrap();
+    let now = t + 60_000;
+    let mut saved = kept(&d);
+    saved["generation"] = (saved["generation"].as_u64().unwrap() + 1).into();
+    saved["started"]["written"] = mark.written.into();
+    saved["ended_at"] = now.into();
+    let path = d.dir.join(SCHEDULE_FILE);
+    let once = std::sync::Once::new();
+    d.scheduler = d.scheduler.with_clock(move || {
+        once.call_once(|| std::fs::write(&path, saved.to_string()).unwrap());
+        now
+    });
+    let interval = ms(d.scheduler.policy().interval);
+    assert_eq!(d.not_due(&server).await, (Some(now + interval), Due::Idle));
+}
