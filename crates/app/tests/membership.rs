@@ -63,6 +63,7 @@ struct Store {
     forgetful: AtomicBool,
     pause_load: AtomicBool,
     loading: tokio::sync::Notify,
+    resume_load: tokio::sync::Notify,
     keeps_on_remove: AtomicBool,
     fail_empty_load: AtomicBool,
     fail_remove: AtomicBool,
@@ -82,7 +83,7 @@ impl CredentialStore for Store {
     async fn load(&self) -> Result<Option<Identity>, BoxError> {
         if self.pause_load.swap(false, Ordering::SeqCst) {
             self.loading.notify_one();
-            std::future::pending::<()>().await;
+            self.resume_load.notified().await;
         }
         if self.forgetful.load(Ordering::SeqCst) {
             return Ok(None);
@@ -1641,6 +1642,60 @@ async fn a_stored_sync_holds_the_sync_lock_while_reading_the_identity() {
     drop(syncing);
     assert_eq!(server.requests(), requests);
     shelf.library.leave(&shelf.store).await.unwrap();
+}
+
+/// A slow identity read may outlast a switch in another scheduler. The
+/// stored identity still names the original library when the read finishes.
+#[tokio::test]
+async fn a_schedule_switch_during_identity_loading_cancels_the_old_job() {
+    use fongo_sync_app::{Ended, SCHEDULE_FILE, Scheduler, Stop, SyncFailure};
+
+    for elsewhere in [false, true] {
+        let server = TestServer::new();
+        let a = shelf("switch-during-load", &["Middlemarch"]).await;
+        let id = library_of(&a.create(&server).await.unwrap());
+        let scheduler = Scheduler::new(&a.dir, id, "1");
+        let requests = server.requests();
+        let mut destination = id;
+        destination.0[0] ^= 1;
+        a.store.pause_load.store(true, Ordering::SeqCst);
+        let mut apply = ();
+        let sync = a.library.sync_stored_if_due(
+            &scheduler,
+            &server,
+            &a.store,
+            || server.time(),
+            &mut apply,
+        );
+        tokio::pin!(sync);
+        tokio::select! {
+            result = &mut sync => panic!("sync ended before the read: {result:?}"),
+            () = a.store.loading.notified() => {}
+        }
+        let file = a.dir.join(SCHEDULE_FILE);
+        if elsewhere {
+            let other = scratch("switch-during-load-other");
+            Scheduler::new(&other, destination, "1")
+                .stop(Stop::NeedsUpdate)
+                .await;
+            std::fs::copy(other.join(SCHEDULE_FILE), &file).unwrap();
+        } else {
+            scheduler.anew(destination).await;
+            scheduler.stop(Stop::NeedsUpdate).await;
+        }
+        let saved = std::fs::read(&file).unwrap();
+        a.store.resume_load.notify_one();
+        let outcome = sync.await;
+        assert_eq!(server.requests(), requests);
+        let error = outcome.unwrap_err();
+        assert!(
+            matches!(&error, SyncError::Identity(e) if matches!(**e, MembershipError::LibraryChanged)),
+            "{error:?}"
+        );
+        assert_eq!(error.ended(), Ended::NoAttempt);
+        assert_eq!(std::fs::read(file).unwrap(), saved);
+        assert_eq!(library_of(&a.store.kept().unwrap()), id);
+    }
 }
 
 /// A leave can temporarily remove the identity before putting it back.

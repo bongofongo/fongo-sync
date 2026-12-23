@@ -50,9 +50,7 @@ pub(crate) struct StoredTurn<'a, E> {
 
 impl<E> StoredTurn<'_, E> {
     fn stale(&self, state: &State) -> bool {
-        // A switch in this process updates the library. A different process
-        // leaves the old ID in memory and marks the schedule left behind.
-        state.library != self.library || state.file == FileState::LeftBehind
+        !state.still_on(self.library)
     }
 }
 
@@ -543,6 +541,14 @@ impl Scheduler {
     {
         self.sync_if_due_with_turn(conn, replica, None, || Ok(None), sync)
             .await
+    }
+
+    /// Recheck after an asynchronous identity lookup. Preview the schedule
+    /// as in schedule() so a replacement on disk is visible without writing it.
+    pub(crate) fn still_on(&self, library: LibraryId) -> bool {
+        let mut preview = self.state().clone();
+        self.read_into(&mut preview);
+        preview.still_on(library)
     }
 
     /// Capture the library before even opening the round's database connection.
@@ -1653,6 +1659,12 @@ impl Shared {
 }
 
 impl State {
+    fn still_on(&self, library: LibraryId) -> bool {
+        // A switch in this process updates the library. A different process
+        // leaves the old ID in memory and marks the schedule left behind.
+        self.library == library && self.file != FileState::LeftBehind
+    }
+
     fn next_generation(&self) -> u64 {
         self.kept
             .generation

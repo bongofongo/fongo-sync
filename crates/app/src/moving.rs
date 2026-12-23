@@ -242,7 +242,7 @@ impl<H: Hooks> Library<H> {
     /// An interrupted move updates the scheduler as soon as the identity
     /// switches, even if syncing the destination then fails. The job selects
     /// the scheduler's library before opening the database. If the schedule
-    /// switches libraries during admission, the stored identity names a
+    /// switches libraries during admission or identity loading, the stored identity names a
     /// different library at sync time, or the local replica was reinstalled
     /// after the pending write check, the job
     /// returns [`SyncError::Identity`] with [`MembershipError::LibraryChanged`]
@@ -277,9 +277,14 @@ impl<H: Hooks> Library<H> {
                 || self.sync_lock(),
                 async |_, run| {
                     let synced = self
-                        .sync_stored_held(transport, store, now, apply, Some(run.library), |id| {
-                            run.switched_to(id)
-                        })
+                        .sync_stored_held(
+                            transport,
+                            store,
+                            now,
+                            apply,
+                            Some((scheduler, run.library)),
+                            |id| run.switched_to(id),
+                        )
                         .await?;
                     run.follow_up = synced.needs_another_round();
                     Ok(synced)
@@ -321,7 +326,7 @@ impl<H: Hooks> Library<H> {
         store: &S,
         now: impl Fn() -> u64 + Sync,
         apply: &mut A,
-        expected: Option<LibraryId>,
+        expected: Option<(&Scheduler, LibraryId)>,
         switched: impl FnOnce(LibraryId),
     ) -> Result<Synced, SyncError> {
         let identity = |e| SyncError::Identity(Box::new(e));
@@ -331,7 +336,9 @@ impl<H: Hooks> Library<H> {
             .map_err(|e| identity(MembershipError::Store(e)))?
             .ok_or(identity(MembershipError::NoIdentity))?;
         let from = current.credentials.library_id();
-        if expected.is_some_and(|library| library != from) {
+        if expected
+            .is_some_and(|(scheduler, library)| library != from || !scheduler.still_on(library))
+        {
             return Err(identity(MembershipError::LibraryChanged));
         }
         let refused = match self
