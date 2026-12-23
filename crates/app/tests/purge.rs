@@ -299,7 +299,9 @@ async fn a_purge_takes_its_time_in_seconds() {
     a.sync(&server).await.unwrap();
     a.exec("DELETE FROM books").await;
     a.sync(&server).await.unwrap();
+    // A tick between calls turns the first refused second into an allowed one.
     let now = server.time();
+    server.set_time(Some(now));
     let day = 24 * 60 * 60;
     assert_eq!(a.purge(&server, now - day).await.unwrap(), 0);
     for ahead in [now * 1000, now + day + 1] {
