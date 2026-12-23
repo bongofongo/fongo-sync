@@ -738,7 +738,7 @@ impl Scheduler {
 
     fn start_anew(&self, state: &mut State, library: LibraryId) {
         state.kept = Kept {
-            library: Some(library.to_hex()),
+            library: Some(library),
             only_when_asked: state.kept.only_when_asked,
             generation: state.kept.generation,
             reset_generation: Some(state.next_generation()),
@@ -1051,7 +1051,7 @@ impl Scheduler {
 
     fn write(&self, state: &mut State) -> std::io::Result<()> {
         let kept = Kept {
-            library: Some(state.library.to_hex()),
+            library: Some(state.library),
             ..state.kept.clone()
         };
         match write(&self.shared.dir, &kept) {
@@ -1172,7 +1172,7 @@ impl State {
         State {
             library,
             kept: Kept {
-                library: Some(library.to_hex()),
+                library: Some(library),
                 ..Kept::default()
             },
             file: FileState::Written,
@@ -1411,7 +1411,7 @@ impl Next {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Kept {
     /// The library the schedule is of, in hex.
-    library: Option<String>,
+    library: Option<LibraryId>,
     /// The library's schedule was forgotten, as when the device left it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     forgotten: bool,
@@ -1439,9 +1439,7 @@ struct Kept {
 impl Kept {
     /// Whether this is `library`'s schedule; one that names none is taken as the library's.
     fn names(&self, library: LibraryId) -> bool {
-        self.library
-            .as_deref()
-            .is_none_or(|named| LibraryId::from_hex(named) == Some(library))
+        self.library.is_none_or(|named| named == library)
     }
 }
 
@@ -1541,19 +1539,34 @@ fn read(dir: &Path) -> Read {
     let bytes = match std::fs::read(dir.join(SCHEDULE_FILE)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
-        Err(_) => return unreadable(Vec::new()),
+        Err(_) => return unreadable(Vec::new(), 0),
     };
     let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&bytes) else {
-        return unreadable(bytes);
+        return unreadable(bytes, 0);
     };
     match fields.get("layout").and_then(Value::as_u64) {
         Some(LAYOUT) => {}
         Some(layout) if layout > LAYOUT => return Read::Newer,
-        _ => return unreadable(bytes),
+        _ => return unreadable(bytes, 0),
     }
     let mut whole = true;
+    let library = parse(&fields, "library", &mut whole);
+    let invalid_library = !whole;
+    let generation = match parse(&fields, "generation", &mut whole) {
+        Some(generation) if generation >= HIGHEST_GENERATION => {
+            whole = false;
+            0
+        }
+        generation => generation.unwrap_or(0),
+    };
+    // An absent name is valid in older schedules. A malformed name
+    // cannot establish which library a stop or write mark belongs to.
+    // Keep only the generation so a later repair can write past it.
+    if invalid_library {
+        return unreadable(bytes, generation);
+    }
     let kept = Kept {
-        library: parse(&fields, "library", &mut whole),
+        library,
         forgotten: match fields.get("forgotten") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(forgotten)) => *forgotten,
@@ -1562,13 +1575,7 @@ fn read(dir: &Path) -> Read {
                 false
             }
         },
-        generation: match parse(&fields, "generation", &mut whole) {
-            Some(generation) if generation >= HIGHEST_GENERATION => {
-                whole = false;
-                0
-            }
-            generation => generation.unwrap_or(0),
-        },
+        generation,
         only_when_asked: match fields.get("only_when_asked") {
             None => false,
             Some(Value::Bool(off)) => *off,
@@ -1589,9 +1596,10 @@ fn read(dir: &Path) -> Read {
 }
 
 /// The schedule when its file, `bytes`, could not be read: automatic sync off.
-fn unreadable(bytes: Vec<u8>) -> Read {
+fn unreadable(bytes: Vec<u8>, generation: u64) -> Read {
     Read::Kept {
         kept: Kept {
+            generation,
             only_when_asked: true,
             ..Kept::default()
         },

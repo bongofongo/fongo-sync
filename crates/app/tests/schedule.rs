@@ -2750,3 +2750,51 @@ async fn switching_to_a_schedule_seen_before_the_join_keeps_its_stop() {
     assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
     assert_eq!(d.file(), theirs);
 }
+
+/// Legacy schedules may omit the library. A damaged identifier does
+/// not establish which library's sync stopped, or when it last ran.
+#[tokio::test]
+async fn a_damaged_library_identifier_pauses_sync_until_repaired() {
+    let server = TestServer::new();
+    for (case, value) in [
+        ("short", serde_json::json!("1234")),
+        (
+            "invalid",
+            serde_json::json!("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+        ),
+        ("number", serde_json::json!(1234)),
+    ] {
+        let mut d = opened_and_synced(&server, &format!("bad-id-{case}"), base()).await;
+        let path = d.dir.join(SCHEDULE_FILE);
+        let original = d.file().unwrap();
+        let mut damaged = kept(&d);
+        damaged["library"] = value;
+        damaged["stopped"] = serde_json::json!({"stop":"device_removed"});
+        let bytes = serde_json::to_vec(&damaged).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        d.scheduler.notified();
+        assert_eq!(d.idle_sync().await, IfDue::Off, "{case}");
+        assert_eq!(
+            d.scheduler.health().borrow().file,
+            FileState::Unreadable,
+            "{case}"
+        );
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(d.idle_sync().await, IfDue::Ran(()), "{case}");
+
+        std::fs::write(&path, &bytes).unwrap();
+        d.reopen("1.0");
+        let health = d.scheduler.health().borrow().clone();
+        assert_eq!(
+            (health.file, health.automatic),
+            (FileState::Unreadable, false),
+            "{case}"
+        );
+        assert_eq!(health.ended_at, None, "{case}");
+        assert_eq!(d.schedule().await.stopped_by, None, "{case}");
+        assert_eq!(d.idle_sync().await, IfDue::Off, "{case}");
+        assert_eq!(d.file().unwrap(), bytes);
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(d.idle_sync().await, IfDue::Ran(()), "{case}");
+    }
+}
