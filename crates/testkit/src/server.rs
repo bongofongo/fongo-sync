@@ -263,6 +263,7 @@ struct State {
     drop_at: Option<(Endpoint, usize)>,
     unreachable_at: Option<(Endpoint, usize)>,
     reset_after: Option<(Endpoint, usize)>,
+    cut_http_body: Option<(Endpoint, usize, usize)>,
     refuse_appends: Option<ErrorCode>,
     refuse_adds: Option<ErrorCode>,
     refuse_files: Option<(u16, String)>,
@@ -298,6 +299,7 @@ impl Default for State {
             drop_at: None,
             unreachable_at: None,
             reset_after: None,
+            cut_http_body: None,
             refuse_appends: None,
             refuse_adds: None,
             refuse_files: None,
@@ -694,6 +696,20 @@ impl TestServer {
         });
     }
 
+    /// On the `n`-th HTTP response for `endpoint` from now, announce the full
+    /// content length but send at most `bytes` of the body before closing.
+    /// Counts responses as they become ready, across all [`Self::serve`]
+    /// listeners. Direct transport calls and lost replies do not count.
+    /// [`Self::behave`] cancels a pending cut.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is zero. Responses are counted from one.
+    pub fn cut_http_body(&self, endpoint: Endpoint, n: usize, bytes: usize) {
+        assert!(n > 0, "responses are counted from one");
+        self.with(|s| s.cut_http_body = Some((endpoint, n, bytes)));
+    }
+
     /// The `n`-th request to arrive from now on, counted from 1, waits until
     /// [`TestServer::release`].
     pub fn hold_at(&self, n: usize) {
@@ -802,6 +818,7 @@ impl TestServer {
             s.drop_at = None;
             s.unreachable_at = None;
             s.reset_after = None;
+            s.cut_http_body = None;
             s.refuse_appends = None;
             s.refuse_adds = None;
             s.refuse_files = None;
@@ -816,14 +833,14 @@ impl TestServer {
     /// connection closed with no answer, so that its thread ends.
     pub fn serve(&self) -> std::io::Result<HttpServer> {
         let server = self.clone();
-        crate::http::serve(move |request| server.answer_http(request))
+        crate::http::serve_limited(move |request| server.answer_http(request))
     }
 
-    fn answer_http(&self, request: HttpRequest) -> Option<HttpResponse> {
+    fn answer_http(&self, request: HttpRequest) -> Option<(HttpResponse, usize)> {
         let method = match request.method.as_str() {
             "GET" => Method::Get,
             "POST" => Method::Post,
-            _ => return Some(to_http(refusal(ErrorCode::MethodNotAllowed))),
+            _ => return Some((to_http(refusal(ErrorCode::MethodNotAllowed)), usize::MAX)),
         };
         let known = [
             HEADER_DEVICE,
@@ -846,7 +863,22 @@ impl TestServer {
             headers,
             body: request.body,
         };
-        block_on_for(self.send(request), GIVE_UP)?.ok().map(to_http)
+        let endpoint = Endpoint::of(&request);
+        let response = block_on_for(self.send(request), GIVE_UP)?.ok()?;
+        let limit = self.with(|s| {
+            if let Some((wanted, remaining, bytes)) = &mut s.cut_http_body
+                && *wanted == endpoint
+            {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    let limit = *bytes;
+                    s.cut_http_body = None;
+                    return limit;
+                }
+            }
+            usize::MAX
+        });
+        Some((to_http(response), limit))
     }
 }
 

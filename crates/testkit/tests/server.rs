@@ -381,6 +381,39 @@ fn exchange(addr: std::net::SocketAddr, raw: &[u8]) -> String {
     answer
 }
 
+#[tokio::test]
+async fn a_cut_http_body_keeps_its_length_and_counts_only_matching_responses() {
+    let server = TestServer::new();
+    let http = server.serve().unwrap();
+    let get = || {
+        exchange(
+            http.addr(),
+            b"GET /v1/capabilities HTTP/1.1\r\nhost: x\r\n\r\n",
+        )
+    };
+    let full = get();
+    let (head, body) = full.split_once("\r\n\r\n").unwrap();
+    assert!(body.len() > 7);
+    server.cut_http_body(Endpoint::Capabilities, 2, 7);
+    let direct = server
+        .send(Request {
+            method: Method::Get,
+            target: fongo_sync_client::protocol::api::CAPABILITIES_PATH.to_owned(),
+            headers: vec![],
+            body: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(direct.body, body.as_bytes());
+    exchange(http.addr(), b"GET /other HTTP/1.1\r\nhost: x\r\n\r\n");
+    assert_eq!(get(), full);
+    assert_eq!(get(), format!("{head}\r\n\r\n{}", &body[..7]));
+    assert_eq!(get(), full);
+    server.cut_http_body(Endpoint::Capabilities, 1, 0);
+    server.behave();
+    assert_eq!(get(), full);
+}
+
 #[test]
 fn the_server_answers_over_http_on_loopback() {
     let server = TestServer::new();
