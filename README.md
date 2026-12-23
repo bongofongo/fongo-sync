@@ -2386,8 +2386,10 @@ One chain, each link checked against the one above it:
    most a little over ten times as much for ten times the rows, idle work no more in a library
    ten times as large, and opening a library a few passes over its schema for each collection;
    and fixed scenarios at 1,000 rows hold their counts to
-   `crates/client/tests/speed/baseline.json`. `make speed-bench` times the scenarios at 1,000
-   and 20,000 rows.
+   `crates/client/tests/speed/baseline.json`. For a single write synced between devices,
+   random IDs affect how many index pages SQLite visits. The baseline uses the median page
+   count and the highest statement, step and scan counts across five independent libraries.
+   `make speed-bench` times the scenarios at 1,000 and 20,000 rows.
    Where the core plans no write (rows that wait on each other through columns none of which
    accepts NULL), rows wait for the application: ignored tests in `crates/core/tests/plan.rs`,
    `tests/converge.rs` and `tests/property.rs` show it.

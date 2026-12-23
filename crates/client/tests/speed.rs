@@ -10,9 +10,9 @@
 //! `ABOVE` per cent over its baseline fails; so does one more than `BELOW` per cent under it, until
 //! `make speed SPEED_RECORD=1` records the gain, so that the baseline follows every gain and a
 //! later loss shows. Counts answer the same on any machine and at any load; times do not, so they
-//! are printed and never checked. The ids the kernel mints are random, and move a count by up to
-//! half a per cent from run to run, and the few hundred pages of the smallest scenario by up to one
-//! per cent: well inside `ABOVE`. `make speed-bench` prints the table at 1,000 and 20,000 rows in a
+//! are printed and never checked. Random minted ids can move the page count for a single write
+//! past the limit, so the baseline uses the median page count of five independent libraries.
+//! `make speed-bench` prints the table at 1,000 and 20,000 rows in a
 //! release build, with the machine and its load.
 
 #[allow(dead_code)]
@@ -299,11 +299,11 @@ async fn send_and_join(table: &mut Table) {
 
 /// A write on one device until a second device holds it: the first device's sync, then the
 /// second's, in a library both hold.
-async fn sight(table: &mut Table) {
+async fn sight(rows: u32) -> (Cost, Duration) {
     let server = server();
     let (made, joined) = library(&server).await;
     let (mut a, mut b) = (Peer::new(made).await, Peer::new(joined).await);
-    write_books(&mut a.conn, 1, table.rows).await;
+    write_books(&mut a.conn, 1, rows).await;
     a.sync(&server).await.unwrap();
     b.sync(&server).await.unwrap();
     let (on_a, on_b) = (
@@ -320,18 +320,64 @@ async fn sight(table: &mut Table) {
     for (text, cost) in on_b.take().0 {
         *tally.0.entry(text).or_default() += cost;
     }
-    table.lines.push(Line {
-        what: "a write, until another device holds it".into(),
-        rows: table.rows,
-        cost: tally.total(),
-        took,
-    });
     let held = count(
         &mut b.conn,
         "SELECT count(*) FROM books WHERE title = 'Felix Holt'",
     )
     .await;
     assert_eq!(held, 1);
+    (tally.total(), took)
+}
+
+/// Only pages vary with the layout of the indexes. Keep the highest work counts for the
+/// other metrics so even one extra scan shows up. Timings are descriptive only.
+fn sight_cost(samples: &[Cost; 5]) -> Cost {
+    let mut pages = samples.map(|c| c.pages);
+    pages.sort_unstable();
+    Cost {
+        pages: pages[2],
+        statements: samples.iter().map(|c| c.statements).max().unwrap(),
+        steps: samples.iter().map(|c| c.steps).max().unwrap(),
+        scanned: samples.iter().map(|c| c.scanned).max().unwrap(),
+    }
+}
+
+#[test]
+fn single_write_suppresses_page_outliers_but_keeps_repeated_growth_and_extra_scans() {
+    let mut samples = [790, 772, 778, 772, 784].map(|pages| Cost {
+        pages,
+        ..Cost::default()
+    });
+    samples[0].scanned = 1;
+    assert_eq!(sight_cost(&samples).pages, 778);
+    assert_eq!(sight_cost(&samples).scanned, 1);
+    samples[1].pages = 790;
+    samples[3].pages = 790;
+    assert_eq!(sight_cost(&samples).pages, 790);
+}
+
+async fn single_write(table: &mut Table, baseline: bool) {
+    let (cost, took) = if baseline {
+        let mut samples = [Cost::default(); 5];
+        let mut times = [Duration::ZERO; 5];
+        for (cost, time) in samples.iter_mut().zip(&mut times) {
+            (*cost, *time) = sight(table.rows).await;
+        }
+        table.notes.push(format!(
+            "Single write pages across five libraries: {:?}",
+            samples.map(|c| c.pages)
+        ));
+        times.sort_unstable();
+        (sight_cost(&samples), times[2])
+    } else {
+        sight(table.rows).await
+    };
+    table.lines.push(Line {
+        what: "a write, until another device holds it".into(),
+        rows: table.rows,
+        cost,
+        took,
+    });
 }
 
 /// The memory SQLite holds in this process, in bytes.
@@ -512,7 +558,7 @@ fn files(table: &mut Table) {
 }
 
 /// Every scenario at `rows` rows.
-async fn scenarios(rows: u32) -> Table {
+async fn scenarios(rows: u32, baseline: bool) -> Table {
     let mut table = Table {
         rows,
         lines: Vec::new(),
@@ -523,7 +569,7 @@ async fn scenarios(rows: u32) -> Table {
     one_owner(&mut table).await;
     send_and_join(&mut table).await;
     identity(&mut table).await;
-    sight(&mut table).await;
+    single_write(&mut table, baseline).await;
     idle_libraries(&mut table).await;
     files(&mut table);
     table
@@ -596,7 +642,7 @@ async fn speed_table() {
         .unwrap_or_else(|| vec![1_000, 20_000]);
     let mut tables = Vec::new();
     for rows in sizes {
-        tables.push(scenarios(rows).await);
+        tables.push(scenarios(rows, false).await);
     }
     print(&tables, &started);
 }
@@ -624,7 +670,7 @@ fn recording() -> bool {
 async fn speed_counts_stay_within_the_baseline() {
     let record = recording();
     let started = load();
-    let table = scenarios(BASELINE_ROWS).await;
+    let table = scenarios(BASELINE_ROWS, true).await;
     let counted: BTreeMap<&str, Cost> = table
         .lines
         .iter()
