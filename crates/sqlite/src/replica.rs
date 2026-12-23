@@ -1038,7 +1038,66 @@ pub enum Suspension {
     CaptureLost(Vec<String>),
 }
 
+/// How SQLite replacements are captured on one writing connection.
+/// See [`Replica::replace_capture`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReplaceCapture {
+    /// This connection's current PRAGMA recursive_triggers setting.
+    pub recursive_triggers: bool,
+    /// Unique indexes on registered tables whose expressions capture cannot
+    /// probe, sorted by index name. Listed even with recursive triggers on.
+    pub unsupported_indexes: Vec<String>,
+    /// Collections missing an expected trigger definition for the current
+    /// registry and indexes, sorted by name. Install again before writing.
+    pub stale_collections: Vec<String>,
+}
+
 impl Replica {
+    /// Checks an installed database before a REPLACE or UPDATE OR REPLACE.
+    /// Run this read on the connection that will write, after schema changes
+    /// and before the edit. It neither installs triggers nor changes pragmas.
+    /// Like [`Self::collect`], it requires running capture.
+    ///
+    /// With recursive triggers off, a conflict on an unsupported index may
+    /// silently delete another row. Enable recursive triggers before writing
+    /// or [`Self::rescan`] before syncing. Turning them on also changes
+    /// same-key replacements from edits to deletes and creates.
+    ///
+    /// This compares expected trigger definitions, not past writes or the
+    /// effects of application triggers. It cannot detect a missed deletion.
+    pub async fn replace_capture(&self, conn: &mut SqliteConnection) -> Result<ReplaceCapture> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                self.ready(db)?.state.current()?;
+                let plan = tables::check(db, &self.registry)?;
+                let triggers = named_fongo(db, "trigger")?;
+                let texts: BTreeSet<_> = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
+                let mut stale_collections = Vec::new();
+                for c in self.registry.collections() {
+                    if plan
+                        .triggers(c)
+                        .iter()
+                        .any(|sql| !texts.contains(sql.as_str()))
+                    {
+                        stale_collections.push(c.name.clone());
+                    }
+                }
+                stale_collections.sort();
+                let rows = db.query("PRAGMA recursive_triggers", &[])?;
+                let setting = rows
+                    .first()
+                    .ok_or_else(|| Error::Corrupt("missing recursive_triggers setting".into()))?;
+                Ok(ReplaceCapture {
+                    recursive_triggers: as_int(&setting[0])? != 0,
+                    unsupported_indexes: plan.unsupported.into_iter().collect(),
+                    stale_collections,
+                })
+            })
+        })
+        .await
+    }
+
     /// Like [`crate::installed`], also checking this registry against recorded
     /// declarations before an application runs its own hooks. A read only, even
     /// when capture is suspended. Returns false on an uninstalled database.
@@ -2317,7 +2376,7 @@ impl Replica {
             }
         };
         let only_capture = capture_names_free(db, &self.registry)?;
-        let probes = tables::check(db, &self.registry)?;
+        let plan = tables::check(db, &self.registry)?;
         if kernel.state != State::Absent {
             self.kinds_kept(db)?;
         }
@@ -2348,7 +2407,7 @@ impl Replica {
                 Some((_, Some(only))) => only.contains(&idx),
                 None => false,
             };
-            let capture = tables::triggers(c, probes.get(&c.name).map(String::as_str));
+            let capture = plan.triggers(c);
             // Each definition includes its trigger name and target table.
             let laid = capture.iter().all(|sql| texts.contains(sql.as_str()));
             if matches!(c.key, Key::Natural { .. }) && !compared && !laid {

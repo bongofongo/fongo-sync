@@ -4596,3 +4596,53 @@ async fn generated_columns_used_in_expressions_remain_unwritable_keys() {
     .unwrap();
     refused(schema, registry).await;
 }
+
+/// Check the writing connection without installing, collecting pending
+/// edits or changing how the app handles same-key replacements.
+#[tokio::test]
+async fn replace_capture_reports_unsupported_indexes_and_stale_triggers() {
+    let mut p = Peer::bare(ITEMS, items()).await;
+    assert!(matches!(
+        p.replica.replace_capture(&mut p.conn).await,
+        Err(Error::NotInstalled)
+    ));
+    p.install().await;
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run("INSERT INTO items VALUES (1,'x','one')").await;
+    p.run("CREATE UNIQUE INDEX folded ON items(lower(title))")
+        .await;
+    p.run("CREATE UNIQUE INDEX z ON items(code, substr(title,1,2))")
+        .await;
+    p.run("CREATE UNIQUE INDEX [a b] ON items(abs(id)) WHERE title IS NOT NULL")
+        .await;
+    p.run("CREATE INDEX ordinary ON items(abs(id))").await;
+    p.run("CREATE TEMP TABLE other(id INTEGER)").await;
+    p.run("CREATE UNIQUE INDEX temp.ignored ON other(abs(id))")
+        .await;
+    let schema = p.int("PRAGMA schema_version").await;
+    p.run("PRAGMA query_only = ON").await;
+    let report = p.replica.replace_capture(&mut p.conn).await.unwrap();
+    assert!(!report.recursive_triggers);
+    assert_eq!(report.unsupported_indexes, ["a b", "z"]);
+    assert_eq!(report.stale_collections, ["items"]);
+    assert_eq!(p.int("PRAGMA recursive_triggers").await, 0);
+    assert_eq!(p.int("PRAGMA schema_version").await, schema);
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 1);
+    p.run("PRAGMA query_only = OFF").await;
+    p.install().await;
+    p.run("PRAGMA recursive_triggers = ON").await;
+    let current = p.replica.replace_capture(&mut p.conn).await.unwrap();
+    assert!(current.recursive_triggers);
+    assert_eq!(current.unsupported_indexes, report.unsupported_indexes);
+    assert!(current.stale_collections.is_empty());
+    p.run("DROP INDEX z").await;
+    p.run("DROP INDEX [a b]").await;
+    let supported = p.replica.replace_capture(&mut p.conn).await.unwrap();
+    assert!(supported.unsupported_indexes.is_empty());
+    assert!(supported.stale_collections.is_empty());
+    p.suspend().await;
+    assert!(matches!(
+        p.replica.replace_capture(&mut p.conn).await,
+        Err(Error::Suspended)
+    ));
+}

@@ -197,6 +197,19 @@ async fn rescan_recovers_a_missed_delete_offline_then_delivers_to_a_second_app()
         .execute(&mut conn)
         .await
         .unwrap();
+    let mut other_writer = a.library.connect().await.unwrap();
+    sqlx::query("PRAGMA recursive_triggers = ON")
+        .execute(&mut other_writer)
+        .await
+        .unwrap();
+    let other_capture = replica.replace_capture(&mut other_writer).await.unwrap();
+    assert!(other_capture.recursive_triggers);
+    assert_eq!(other_capture.unsupported_indexes, ["by_year"]);
+    drop(other_writer);
+    let capture = replica.replace_capture(&mut conn).await.unwrap();
+    assert!(!capture.recursive_triggers);
+    assert_eq!(capture.unsupported_indexes, ["by_year"]);
+    assert!(capture.stale_collections.is_empty());
     sqlx::query("REPLACE INTO books (id, title, year) VALUES (2, 'changed', 1)")
         .execute(&mut conn)
         .await

@@ -411,6 +411,28 @@ Otherwise a deletion can go unsent. If the same key is reused before
 collection with recursive triggers off, capture can see only the final
 row at that key.
 
+Before a replacement or bulk import, check the installed database on the
+connection that will do the writing. For example, an app can read the
+report after opening its library.
+
+```rust
+let mut conn = library.connect().await?;
+let capture = library.replica().replace_capture(&mut conn).await?;
+if !capture.stale_collections.is_empty() {
+    eprintln!("Reinstall capture before writing to {:?}", capture.stale_collections);
+}
+if !capture.recursive_triggers && !capture.unsupported_indexes.is_empty() {
+    eprintln!("REPLACE can miss deletions through {:?}", capture.unsupported_indexes);
+}
+```
+
+`Replica::replace_capture` reads the schema and connection settings without
+changing them or collecting pending edits. Run it after index changes.
+If capture is stale, install again before writing. Unsupported indexes
+remain listed even with recursive triggers on. With them off, use
+`edit_and_rescan` for replacements that can conflict on those indexes.
+The report cannot tell whether a past write already missed a deletion.
+
 When applying incoming changes to a table declared with `ON CONFLICT REPLACE`,
 the replica uses `INSERT OR ABORT` and `UPDATE OR ABORT`. A unique conflict
 leaves the existing row and its dependents intact. The incoming write waits in

@@ -712,6 +712,7 @@ fn conflicts(
     indexes: &[Vec<Value>],
     rowid: Option<&str>,
     table_sql: &str,
+    unsupported: &mut BTreeSet<String>,
 ) -> Result<String> {
     // Indexes can name columns and collations outside the registry.
     let quote = |s: &str| quoted(&s.replace('"', "\"\""));
@@ -761,10 +762,10 @@ fn conflicts(
         for part in &parts {
             let coll = as_text(&part[1])?;
             let (name, calls, close) = if part[0] == Value::Null {
-                let Some(tokens) = index_term(&definition, as_int(&part[2])?) else {
-                    continue 'indexes;
-                };
-                let Some(expression) = unary_term(&tokens, info) else {
+                let Some(expression) = index_term(&definition, as_int(&part[2])?)
+                    .and_then(|tokens| unary_term(&tokens, info))
+                else {
+                    unsupported.insert(as_text(&index[0])?.to_owned());
                     continue 'indexes;
                 };
                 expression
@@ -850,6 +851,19 @@ fn conflicts(
     Ok(lookups.join(" UNION ALL "))
 }
 
+/// Installation and diagnostics use the same index and trigger decisions.
+#[derive(Default)]
+pub(crate) struct CapturePlan {
+    probes: BTreeMap<String, String>,
+    pub(crate) unsupported: BTreeSet<String>,
+}
+
+impl CapturePlan {
+    pub(crate) fn triggers(&self, c: &Collection) -> Vec<String> {
+        triggers(c, self.probes.get(&c.name).map(String::as_str))
+    }
+}
+
 /// Returns the conflict lookup for each collection that needs one.
 /// Refuses a registry the tables cannot carry, before anything is laid down. Every table is one
 /// of the main database that no temporary table hides, and no two collections share one. A
@@ -860,7 +874,7 @@ fn conflicts(
 /// affinity. A local dependent names a column that exists, and a local default given as SQL
 /// prepares. The connection binds to a statement as many variables as the kernel's own statements
 /// and a write of a row of each collection bind.
-pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, String>> {
+pub(crate) fn check(db: &Db, registry: &Registry) -> Result<CapturePlan> {
     let bad = |message: String| Err(Error::Registry(message));
     let allowed = db.variable_limit();
     if allowed < KERNEL_VARIABLES {
@@ -870,7 +884,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
         ));
     }
     let mut tables = BTreeSet::new();
-    let mut probes = BTreeMap::new();
+    let mut plan = CapturePlan::default();
     for c in registry.collections() {
         let table = &c.table;
         let Some(table_sql) = table_definition(db, table)? else {
@@ -1035,12 +1049,20 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
             Some(alias) => Some(alias),
             None => unnamed_rowid(db, table, &info)?,
         };
-        let probe = conflicts(db, c, &info, &indexed, storage_id, &table_sql)?;
+        let probe = conflicts(
+            db,
+            c,
+            &info,
+            &indexed,
+            storage_id,
+            &table_sql,
+            &mut plan.unsupported,
+        )?;
         if !probe.is_empty() {
-            probes.insert(c.name.clone(), probe);
+            plan.probes.insert(c.name.clone(), probe);
         }
     }
-    Ok(probes)
+    Ok(plan)
 }
 
 /// The most variables a statement of the kernel's own binds, whatever the registry: recording the
