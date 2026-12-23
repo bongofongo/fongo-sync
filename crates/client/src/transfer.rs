@@ -39,9 +39,8 @@ pub(crate) const READ_LEN: usize = 1 << 16;
 /// Lists of contents the state refers to that one upload run looks at, each as long as the server
 /// takes in one query.
 const NAMED_LISTS: usize = 4;
-/// Rows a run reads from its queue at a time, at least, once files the store cannot serve now
-/// took the place of others: however few are left to take, such files are passed over in
-/// batches.
+/// Maximum queue rows buffered at a time, even when the app requests
+/// every file. After skipping unavailable files, keep reading in batches.
 pub(crate) const READ_ON: usize = 100;
 
 /// What one [`upload`] or [`crate::download`] run did.
@@ -515,7 +514,7 @@ pub async fn upload<T: Transport, S: FileStore>(
     let (asked, done) = heal(&run, conn, store).await?;
     report.done += done;
     let (library, token) = (run.library, &run.token);
-    let (mut taken, mut after, mut read) = (0, None, max_files);
+    let (mut taken, mut after, mut read) = (0, None, max_files.min(READ_ON));
     'run: while taken < max_files {
         let rows = queue::due(
             conn,
@@ -612,7 +611,7 @@ pub async fn upload<T: Transport, S: FileStore>(
         if rows.len() < read {
             break;
         }
-        read = (max_files - taken).max(id_limit(&run.caps).min(READ_ON));
+        read = (max_files - taken).clamp(id_limit(&run.caps).min(READ_ON), READ_ON);
     }
     report.waiting = queue::count_due(conn, Queue::Uploads, library, run.now()).await?;
     Ok(report)

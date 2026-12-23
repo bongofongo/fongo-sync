@@ -596,7 +596,7 @@ pub async fn download<T: Transport, S: FileStore>(
     if !run.caps.blobs {
         return Ok(report);
     }
-    let (mut taken, mut after, mut read) = (0, None, max_files);
+    let (mut taken, mut after, mut read) = (0, None, max_files.min(READ_ON));
     'run: while taken < max_files {
         let rows = queue::due(
             conn,
@@ -632,7 +632,7 @@ pub async fn download<T: Transport, S: FileStore>(
         if rows.len() < read {
             break;
         }
-        read = (max_files - taken).max(READ_ON);
+        read = READ_ON;
     }
     report.waiting = queue::count_due(conn, Queue::Downloads, run.library, run.now()).await?;
     Ok(report)

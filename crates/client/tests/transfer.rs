@@ -2616,6 +2616,98 @@ async fn selecting_one_file_does_not_sort_the_whole_ready_queue() {
     assert!(costs.iter().all(|(_, baseline, one)| *one < baseline + 100));
 }
 
+/// Even a run taking the whole queue should open its first file after
+/// a bounded read. Stop before the final count of files still waiting.
+#[tokio::test]
+async fn an_unlimited_transfer_starts_before_reading_the_whole_queue() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    a.upload_up_to(&server, 0).await.unwrap();
+    a.download_up_to(&server, 0).await.unwrap();
+    let mut costs = Vec::new();
+    for table in ["fongo_client_uploads", "fongo_client_downloads"] {
+        sqlx::query(&format!(
+            "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n < 20000)
+             INSERT INTO {table} (library, hash, size, queued_at)
+             SELECT ?1, CAST(printf('%032x', n) AS BLOB), 100, 1 FROM files"
+        ))
+        .bind(&a.credentials.library_id().0[..])
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+        let work = Arc::new(AtomicUsize::new(0));
+        let count = work.clone();
+        a.conn
+            .lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(100, move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        a.store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+        let gate = a.store.gate(Step::Open);
+        let run = async {
+            if table == "fongo_client_uploads" {
+                a.upload_up_to(&server, usize::MAX).await
+            } else {
+                a.download_up_to(&server, usize::MAX).await
+            }
+        };
+        tokio::select! {
+            result = run => panic!("did not reach store: {result:?}"),
+            () = gate.reached() => {}
+        }
+        a.conn
+            .lock_handle()
+            .await
+            .unwrap()
+            .remove_progress_handler();
+        costs.push((table, work.load(Ordering::Relaxed)));
+    }
+    eprintln!("SQLite ticks before first open: {costs:?}");
+    assert!(costs.iter().all(|(_, ticks)| *ticks < 150));
+}
+
+/// Exercise page boundaries within and between download priorities, with
+/// tied timestamps, ready files and retries interleaved in both queues.
+#[tokio::test]
+async fn an_unlimited_transfer_visits_every_due_file_once_in_order() {
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    for table in ["fongo_client_uploads", "fongo_client_downloads"] {
+        let uploading = table == "fongo_client_uploads";
+        let flag = if uploading { "heal" } else { "requested" };
+        sqlx::query(&format!(
+            "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n < 237)
+             INSERT INTO {table} (library, hash, size, queued_at, retry_at, {flag})
+             SELECT ?1, CAST(printf('%032x', n) AS BLOB), n % 5, n % 3, n % 2, ?2 AND n % 4 < 2
+             FROM files"
+        ))
+        .bind(&a.credentials.library_id().0[..])
+        .bind(!uploading)
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+        let expected: Vec<_> = a
+            .queue(table)
+            .await
+            .into_iter()
+            .map(|row| row.file)
+            .collect();
+        a.store.with(|s| s.opened.clear());
+        let report = if uploading {
+            a.upload_up_to(&server, usize::MAX).await.unwrap()
+        } else {
+            a.download_up_to(&server, usize::MAX).await.unwrap()
+        };
+        assert_eq!(report.waiting, 0);
+        assert_eq!(a.store.with(|s| s.opened.clone()), expected, "{table}");
+    }
+}
+
 /// Files the store cannot serve now are left due as they were, with no try counted, and the run
 /// takes the next in their place; once the store can serve them, the next run sends them.
 #[tokio::test]

@@ -1131,6 +1131,8 @@ On first use, each transfer queue builds an index for files ready without
 a retry delay. Uploads take the oldest first. Downloads take requested files
 first, then smaller files, then older ones. Each page merges those ready
 files with retries whose wait has elapsed. Only those retries need sorting.
+The client reads at most 100 queue entries per page, even when the app
+passes `usize::MAX` for `max_files`. The client applies `max_files` across all pages.
 The report still counts every due file left in the queue.
 
 A store that cannot serve a file now, as when the folder holding it is away, answers
