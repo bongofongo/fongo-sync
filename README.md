@@ -1196,6 +1196,13 @@ take or renew a lease for ten minutes. If the device clock moves back and a leas
 ends more than ten minutes in the future, the client treats it as expired. This
 also applies when finding and finishing downloads offline.
 
+The client records each transfer failure and schedules its retry in one
+transaction. For failures with exponential backoff, the first wait is one
+hour. Each further failure doubles the wait up to a day, or a week for a
+damaged download. Overlapping runs use the attempt count at the time the
+failure is recorded, even if another run has retried the file since the
+queue was read.
+
 When the clock moves back past the start of a retry wait, the next run of
 that queue counts the saved delay from the corrected time. Polling again
 does not extend it. This keeps the original wait even when the server changes

@@ -181,7 +181,6 @@ pub(crate) async fn add_heals(
 pub(crate) struct Queued {
     pub(crate) file: FileRef,
     pub(crate) queued_at: i64,
-    pub(crate) tries: i64,
     pub(crate) added: i64,
     pub(crate) refusal: Option<FileRefusal>,
     pub(crate) chunks_done: u64,
@@ -209,23 +208,22 @@ fn row_of(queue: Queue, r: &sqlx::sqlite::SqliteRow) -> Result<Queued, Error> {
     Ok(Queued {
         file: file_of(r.try_get(0)?, r.try_get(1)?)?,
         queued_at: r.try_get(2)?,
-        tries: r.try_get(3)?,
-        added: r.try_get(4)?,
-        refusal: FileRefusal::of_code(r.try_get(5)?)?,
+        added: r.try_get(3)?,
+        refusal: FileRefusal::of_code(r.try_get(4)?)?,
         chunks_done: if downloads {
-            count_of(r.try_get(6)?)?
+            count_of(r.try_get(5)?)?
         } else {
             0
         },
-        requested: downloads && r.try_get::<bool, _>(7)?,
-        heal: !downloads && r.try_get::<bool, _>(6)?,
+        requested: downloads && r.try_get::<bool, _>(6)?,
+        heal: !downloads && r.try_get::<bool, _>(5)?,
     })
 }
 
 fn columns(queue: Queue) -> &'static str {
     match queue {
-        Queue::Uploads => "hash, size, queued_at, tries, added, refusal, heal",
-        Queue::Downloads => "hash, size, queued_at, tries, added, refusal, chunks_done, requested",
+        Queue::Uploads => "hash, size, queued_at, added, refusal, heal",
+        Queue::Downloads => "hash, size, queued_at, added, refusal, chunks_done, requested",
     }
 }
 
@@ -488,25 +486,32 @@ pub(crate) async fn release(
 
 const FIRST_RETRY: u64 = 3_600;
 const MAX_DOUBLINGS: i64 = 30;
-pub(crate) const DAMAGED_WAIT: u64 = 7 * crate::transfer::DAY;
+const DAMAGED_WAIT: u64 = 7 * crate::transfer::DAY;
 
-/// Download waits depend only on the failure and the recorded try count.
-/// Offline recovery can renew the lease during a wait, so its expiry cannot
-/// tell us when the wait began. Use the same expression for the index, the
-/// clock correction and the single-row read when recovering offline.
-pub(crate) fn download_wait_sql() -> &'static str {
+/// An ordinary failure doubles the wait from one hour up to the cap for
+/// its refusal. Some outcomes specify a fixed delay instead.
+pub(crate) enum Retry {
+    Backoff,
+    After(u64),
+}
+
+/// Use the same calculation when parking a file and when reconstructing
+/// the start of a download wait after a clock correction.
+fn wait_sql(refusal: &str, previous: &str) -> String {
     use crate::transfer::DAY;
-    // tries includes the failure that started this wait. The shift is
-    // bounded as in backoff, even for a file refused for years.
-    static WAIT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!(
-            "CASE WHEN refusal = {large} THEN {DAY}
-              ELSE min({FIRST_RETRY} << min({MAX_DOUBLINGS}, max(0, tries - 1)),
-                       CASE WHEN refusal = {damaged} THEN {DAMAGED_WAIT} ELSE {DAY} END) END",
-            large = FileRefusal::TooLarge.code().expect("stored refusal"),
-            damaged = FileRefusal::Damaged.code().expect("stored refusal"),
-        )
-    });
+    format!(
+        "CASE WHEN {refusal} = {large} THEN {DAY}
+              ELSE min({FIRST_RETRY} << min({MAX_DOUBLINGS}, max(0, {previous})),
+                       CASE WHEN {refusal} = {damaged} THEN {DAMAGED_WAIT} ELSE {DAY} END) END",
+        large = FileRefusal::TooLarge.code().expect("stored refusal"),
+        damaged = FileRefusal::Damaged.code().expect("stored refusal"),
+    )
+}
+
+/// The recorded count includes the failure that started the wait.
+pub(crate) fn download_wait_sql() -> &'static str {
+    static WAIT: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| wait_sql("refusal", "tries - 1"));
     &WAIT
 }
 
@@ -574,13 +579,7 @@ pub(crate) async fn correct_retries(
     Ok(())
 }
 
-/// Seconds to wait after another failure following `tries` earlier ones.
-pub(crate) fn backoff(tries: i64, cap: u64) -> u64 {
-    let doublings = u32::try_from(tries.clamp(0, MAX_DOUBLINGS)).unwrap_or_default();
-    FIRST_RETRY.saturating_mul(1 << doublings).min(cap)
-}
-
-/// Sets `row.file` aside in `queue` with `refusal` for `delay` seconds, counting a try, and lets go
+/// Sets `row.file` aside in `queue` with `refusal` and `retry`, counting a try, and lets go
 /// of `token`'s hold on it. A row queued again since it was read stays due; a row another run
 /// holds is left alone.
 #[allow(clippy::too_many_arguments)]
@@ -591,23 +590,31 @@ pub(crate) async fn park(
     row: &Queued,
     refusal: Option<FileRefusal>,
     now: u64,
-    delay: u64,
+    retry: Retry,
     token: &[u8; 16],
 ) -> Result<(), Error> {
+    // Another run may have failed between reading the page and claiming
+    // this file. SQLite evaluates the wait with the count before this
+    // increment, in the same update that checks ownership and requeueing.
+    let delay = match retry {
+        Retry::Backoff => None,
+        Retry::After(seconds) => Some(at(seconds)),
+    };
+    let wait = wait_sql("?1", "tries");
     sqlx::query(&format!(
-        "UPDATE {} SET refusal = ?, tries = tries + 1,
-            retry_at = CASE WHEN added = ? THEN ? ELSE retry_at END,
-            lease_owner = NULL, lease_until = ?
-         WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
+        "UPDATE {} SET refusal = ?1, tries = tries + 1,
+            retry_at = CASE WHEN added != ?2 THEN retry_at
+                            WHEN ?3 = 0 THEN 0
+                            ELSE ?4 + min(?5, coalesce(?3, {wait})) END,
+            lease_owner = NULL, lease_until = ?6
+         WHERE library = ?7 AND hash = ?8 AND size = ?9 AND lease_owner IS ?10",
         queue.table()
     ))
     .bind(refusal.and_then(FileRefusal::code))
     .bind(row.added)
-    .bind(if delay == 0 {
-        0
-    } else {
-        at(now.saturating_add(delay))
-    })
+    .bind(delay)
+    .bind(at(now))
+    .bind(i64::MAX - at(now))
     .bind(lease_end(now))
     .bind(&library.0[..])
     .bind(&row.file.hash.0[..])

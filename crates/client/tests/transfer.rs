@@ -3236,6 +3236,73 @@ async fn a_stale_partial_file_the_store_will_not_discard_holds_up_nothing() {
     }
 }
 
+/// The first run has read both rows when the second run parks the
+/// second file. By the time the first run claims it, its first wait is
+/// over. The next failure must use the second wait.
+#[tokio::test]
+async fn a_retry_after_an_overlapping_failure_uses_the_current_attempt_count() {
+    for uploading in [true, false] {
+        let server = Server::new();
+        server.set_blobs(true);
+        let made = create_library(&server, now).await.unwrap();
+        let path = support::scratch("overlapping-retries").join("a.db");
+        let mut a = Dev::at(path.to_str().unwrap(), made).await;
+        for n in [1, 2] {
+            a.book(&format!("Book {n}"), "cover", FileRef::of(&[n]))
+                .await;
+        }
+        a.sync(&server).await.unwrap();
+        a.download_up_to(&server, 0).await.unwrap();
+        let mut other = Dev {
+            conn: SqliteConnectOptions::new()
+                .filename(path)
+                .connect()
+                .await
+                .unwrap(),
+            replica: Replica::new(registry(Fetch::Automatic)),
+            credentials: a.credentials.clone(),
+            store: a.store.clone(),
+        };
+        let table = if uploading {
+            "fongo_client_uploads"
+        } else {
+            "fongo_client_downloads"
+        };
+        let rows = a.queue(table).await;
+        assert_eq!(rows.len(), 2);
+        let transfer = async |dev: &mut Dev| {
+            if uploading {
+                dev.upload(&server).await.unwrap()
+            } else {
+                dev.download(&server).await.unwrap()
+            }
+        };
+        a.store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+        let gate = a.store.gate(Step::Open);
+        let first = transfer(&mut a);
+        tokio::pin!(first);
+        tokio::select! {
+            _ = gate.reached() => {}
+            report = &mut first => panic!("first transfer did not stop: {report:?}"),
+        }
+        assert_eq!(transfer(&mut other).await.parked, 1);
+        let parked = other.queue(table).await;
+        assert!(parked[0].held);
+        assert_eq!(parked[1].tries, 1);
+        server.advance(3_600);
+        gate.release();
+        assert_eq!(first.await.parked, 2);
+        let parked = other.queue(table).await;
+        assert_eq!(parked[1].file, rows[1].file);
+        assert_eq!(parked[1].tries, 2);
+        assert_eq!(
+            parked[1].retry_at,
+            (server.time() + 7_200) as i64,
+            "{table}"
+        );
+    }
+}
+
 /// A run reads the queue ahead of where it works, passing over rows whose files the store cannot
 /// serve now. A row it read that another run or connection then set aside or finished is not
 /// taken and does not count, so the run takes the next due row instead; one another run holds is

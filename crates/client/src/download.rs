@@ -51,7 +51,7 @@ use sqlx::{Row, SqliteConnection};
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::queue::{
-    self, DAMAGED_WAIT, FileRefusal, FileStatus, Queue, Queued, at, lease_end, lease_live, size_of,
+    self, FileRefusal, FileStatus, Queue, Queued, Retry, at, lease_end, lease_live, size_of,
 };
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
@@ -842,7 +842,7 @@ async fn record(
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) if not_now(&error) => Outcome::Away,
-        Err(error) if file_failure(&error) => Outcome::Park(None, queue::backoff(row.tries, DAY)),
+        Err(error) if file_failure(&error) => Outcome::Park(None, Retry::Backoff),
         Err(error) => {
             // A run that ends lets the file go at once; one dropped holds it until its lease
             // runs out.
@@ -861,7 +861,7 @@ async fn record(
             // A row kept because the file was queued again meanwhile is due at once.
             queue::release(conn, Queue::Downloads, library, &row.file, owner).await?;
         }
-        Outcome::Park(refusal, delay) => {
+        Outcome::Park(refusal, retry) => {
             report.parked += 1;
             let row = Queued {
                 added: claim.added,
@@ -875,7 +875,7 @@ async fn record(
                     &row,
                     refusal,
                     run.now(),
-                    delay,
+                    retry,
                     owner,
                 )
                 .await
@@ -901,20 +901,13 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         Prepared::Ended(outcome) => return Ok(outcome),
         Prepared::Continue(local, done) => (local, done),
     };
-    let damaged = || {
-        Outcome::Park(
-            Some(FileRefusal::Damaged),
-            queue::backoff(row.tries, DAMAGED_WAIT),
-        )
-    };
-    let not_on_server = || {
-        Outcome::Park(
-            Some(FileRefusal::NotOnServer),
-            queue::backoff(row.tries, DAY),
-        )
-    };
+    let damaged = || Outcome::Park(Some(FileRefusal::Damaged), Retry::Backoff);
+    let not_on_server = || Outcome::Park(Some(FileRefusal::NotOnServer), Retry::Backoff);
     let Ok(layout) = file.layout() else {
-        return Ok(Outcome::Park(Some(FileRefusal::TooLarge), DAY));
+        return Ok(Outcome::Park(
+            Some(FileRefusal::TooLarge),
+            Retry::After(DAY),
+        ));
     };
     let info = BlobInfo::from(layout);
     let id = remote.id(&file);
@@ -1059,12 +1052,7 @@ async fn finish<S: FileStore>(
     save_on_error: bool,
 ) -> Result<Outcome, Error> {
     let (file, library, token) = (row.file, run.library, &claim.token);
-    let damaged = || {
-        Outcome::Park(
-            Some(FileRefusal::Damaged),
-            queue::backoff(row.tries, DAMAGED_WAIT),
-        )
-    };
+    let damaged = || Outcome::Park(Some(FileRefusal::Damaged), Retry::Backoff);
     // This run alone writes through `token`, and writes nothing more from here on.
     let whole = verified(&mut partial, &file).await;
     drop(partial);
@@ -1228,7 +1216,7 @@ async fn accept_marked<S: FileStore>(
             return Ok(Outcome::Done);
         }
         let_go(conn, store, run.library, file, &claim.token, None).await?;
-        return Ok(Outcome::Park(None, 0));
+        return Ok(Outcome::Park(None, Retry::After(0)));
     }
     store
         .accept(file, &claim.token)
