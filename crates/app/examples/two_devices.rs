@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use fongo_sync_app::{BoxError, Config, IdentityFile, Library, Migrations, SyncError};
+use fongo_sync_app::{BoxError, Config, Hooks, IdentityFile, Library, Migrations, SyncError};
 use fongo_sync_client::sqlite::{Collection, Registry};
 use fongo_sync_client::{Credentials, Error as ClientError};
 use fongo_sync_testkit::{Endpoint, TestServer};
@@ -50,8 +50,16 @@ impl Migrations for Schema {
     }
 }
 
+impl Hooks for Schema {
+    async fn before(&self, db: &mut SqliteConnection) -> Result<(), BoxError> {
+        // Recheck under the write lock in case another process upgraded
+        // after open. An older schema is expected during pre-migration collection.
+        self.pending(db).await.map(drop)
+    }
+}
+
 struct Device {
-    library: Library,
+    library: Library<Schema>,
     identity: IdentityFile,
 }
 
@@ -69,7 +77,7 @@ impl Device {
         }
         let mut config = Config::new(db, Registry::new(vec![books])?);
         config.state_dir = Some(dir.to_owned());
-        let opened = Library::open(config, (), &schema).await?;
+        let opened = Library::open(config, schema, &schema).await?;
         if let Some(problem) = opened.problem {
             return Err(problem.into());
         }
@@ -347,6 +355,58 @@ async fn upgrade_between_a_lost_reply_and_retry_keeps_only_the_new_edit_pending(
     assert_eq!(
         edit.gid,
         prior.iter().find(|c| c.field == "title").unwrap().gid
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_open_device_stops_before_syncing_a_newer_app_schema() -> Result<(), BoxError> {
+    let desktop_dir = tempfile::tempdir()?;
+    let phone_dir = tempfile::tempdir()?;
+    let server = TestServer::new();
+    let desktop = Device::open(desktop_dir.path(), Schema::V2).await?;
+    let phone = Device::open(phone_dir.path(), Schema::V2).await?;
+    let credentials = pair(&desktop, &phone, &server).await?;
+    desktop.sync(&server).await?;
+
+    // A newer app changes a local table without adding any synced fields.
+    // The registry alone cannot detect the upgrade.
+    let mut db = desktop.library.connect().await?;
+    sqlx::raw_sql(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE reading_progress (book_id INTEGER PRIMARY KEY, page INTEGER);
+         PRAGMA user_version = 3;
+         COMMIT;",
+    )
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO books (title, author) VALUES ('Romola', 'George Eliot')")
+        .execute(&mut db)
+        .await?;
+    let requests = server.requests();
+    assert!(matches!(
+        desktop.library.settle().await,
+        Err(fongo_sync_app::Problem::Hook(_))
+    ));
+    let scan = desktop
+        .library
+        .rescan(credentials.library_id(), || server.time(), None)
+        .await;
+    for result in [desktop.sync(&server).await, scan.map(drop)] {
+        assert!(
+            matches!(&result, Err(SyncError::Prepare(fongo_sync_app::Problem::Hook(e)))
+                if e.to_string() == "unsupported books schema version 3"),
+            "{result:?}"
+        );
+    }
+    assert_eq!(server.requests(), requests);
+    assert_eq!(
+        desktop
+            .library
+            .replica()
+            .uncollected_rows(&mut db, 10)
+            .await?,
+        1
     );
     Ok(())
 }

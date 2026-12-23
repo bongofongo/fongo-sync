@@ -35,7 +35,14 @@ without knowing about the ISBN column. When the phone upgrades offline,
 that the ISBN is visible without another download. The next sync sends
 no migration edits. Each version pairs its SQLite schema with the matching
 registry. The example checks `PRAGMA user_version` in `Migrations::pending`
-so an older build refuses to open an upgraded database.
+so an older build refuses to open an upgraded database. Another process
+can also upgrade a database after the app opens it. A change to a local
+table can leave the sync registry unchanged, so the example repeats the
+version check in `Hooks::before` under SQLite’s write lock. If the version
+is too new, sync preparation, rescan and offline collection fail with
+`Problem::Hook` and leave pending edits for the newer app. This check
+only covers steps that call the hook. Apps sharing a database across
+versions must also guard their own SQL writes.
 
 To test an upgrade while a sync is still unresolved, run
 
