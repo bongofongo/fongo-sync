@@ -28,13 +28,25 @@ using the saved identity. Both devices keep the desktop’s newer value.
 Retrying the original SQL statement could create a new edit and overwrite
 that value.
 
-Finally, the desktop upgrades to version two and adds a book’s ISBN.
+Next, the desktop upgrades to version two and adds a book’s ISBN.
 The phone still runs version one. It syncs the book and edits its author
 without knowing about the ISBN column. When the phone upgrades offline,
 `Library::settle` finishes applying local changes and the example checks
 that the ISBN is visible without another download. The next sync sends
-no migration edits. Each version pairs its SQLite schema with the matching
-registry. The example checks `PRAGMA user_version` in `Migrations::pending`
+no migration edits.
+
+Finally, both devices edit the same title offline. The example declares
+`title` with `Collection::field_reporting_conflicts`. The desktop syncs
+first. The phone discovers the conflict during its pull, then loses the
+reply to its own upload. After reopening offline, the phone reads
+`Told::Conflict` from `Library::notices`. The notice’s `remote_won` flag
+tells the phone whether the desktop’s title won. The example marks just
+that notice seen with `Library::mark_seen` and `Notice::shown`. Retrying
+sync leaves the notice marked seen, sends no duplicate append and gives
+both devices the same title.
+
+Each version pairs its SQLite schema with the matching registry.
+The example checks `PRAGMA user_version` in `Migrations::pending`
 so an older build refuses to open an upgraded database. Another process
 can also upgrade a database after the app opens it. A change to a local
 table can leave the sync registry unchanged, so the example repeats the
@@ -72,13 +84,17 @@ that transaction. A newer schema requires updating the app. If the
 database was restored to an older schema, reopen it to run migrations
 before editing. This works even when sync is off.
 
-To test an upgrade while a sync is still unresolved, run
+To test both edit orders and an upgrade while a sync is unresolved, run
 
 ```sh
 cargo test --locked -p fongo-sync-app --example two_devices
 ```
 
-In this test the phone loses the reply to an author edit, changes the
+The conflict tests include a phone that collects its edit first and uploads
+second. They compare both devices’ titles with the phone’s notice
+without assuming that upload order determines the winner.
+
+In the upgrade test the phone loses the reply to an author edit, changes the
 title offline and upgrades before retrying. The desktop has already
 corrected the author. The test checks that the upgraded phone can read
 the ISBN offline and that only the new title reaches the server on retry.

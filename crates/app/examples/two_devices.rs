@@ -4,7 +4,8 @@
 use std::path::Path;
 
 use fongo_sync_app::{
-    BoxError, Config, Hooks, IdentityFile, Library, Migrations, NewerSchema, SyncError,
+    BoxError, Config, Hooks, IdentityFile, Library, Migrations, NewerSchema, Notice, SyncError,
+    Told,
 };
 use fongo_sync_client::sqlite::{Collection, Registry};
 use fongo_sync_client::{Credentials, Error as ClientError};
@@ -82,7 +83,7 @@ impl Device {
             .create_if_missing(true);
         // SQLite assigns local IDs. Sync gives each book a cross-device identity.
         let mut books = Collection::minted("books", "books", "id")
-            .field("title")
+            .field_reporting_conflicts("title")
             .field("author");
         if schema == Schema::V2 {
             books = books.field("isbn");
@@ -120,6 +121,14 @@ impl Device {
             .sync_stored(server, &self.identity, || server.time(), &mut ())
             .await?;
         Ok(())
+    }
+
+    async fn conflicts(&self) -> Result<Vec<Notice>, BoxError> {
+        // Other notices, such as where the disposable identity is stored,
+        // are independent of the edits and must stay unacknowledged.
+        let mut notices = self.library.notices().await?;
+        notices.retain(|n| matches!(n.told, Told::Conflict { .. }));
+        Ok(notices)
     }
 
     async fn books(&self) -> Result<Vec<(String, String)>, BoxError> {
@@ -276,12 +285,119 @@ async fn main() -> Result<(), BoxError> {
     phone.sync(&server).await?;
     assert_eq!(server.count(Endpoint::Append), appends);
     println!("Both devices kept the ISBN and the older phone's author edit.");
+
+    desktop
+        .edit(sqlx::query("UPDATE books SET title = 'Middlemarch'"))
+        .await?;
+    phone
+        .edit(sqlx::query(
+            "UPDATE books SET title = 'Middlemarch: A Study of Provincial Life'",
+        ))
+        .await?;
+    conflicting_titles(&desktop, phone, phone_dir.path(), &server).await
+}
+
+/// The second device to sync discovers the concurrent edits on pull.
+/// Its conflict notice must survive a lost reply to the subsequent append.
+async fn conflicting_titles(
+    desktop: &Device,
+    phone: Device,
+    phone_dir: &Path,
+    server: &TestServer,
+) -> Result<(), BoxError> {
+    let desktop_title = desktop.books().await?.remove(0).0;
+    let phone_title = phone.books().await?.remove(0).0;
+    assert_ne!(desktop_title, phone_title);
+    desktop.sync(server).await?;
+    let before = server.log_len();
+    server.reset_after(Endpoint::Append, 1);
+    assert!(matches!(
+        phone.sync(server).await,
+        Err(SyncError::Client(ClientError::Transport(_)))
+    ));
+    assert!(server.log_len() > before);
+    let appends = server.count(Endpoint::Append);
+    drop(phone);
+
+    // Show the saved conflict offline. The notice describes the winner
+    // from the phone's point of view, regardless of the order of edits.
+    let requests = server.requests();
+    let phone = Device::open(phone_dir, Schema::V2).await?;
+    let notices = phone.conflicts().await?;
+    let [notice] = notices.as_slice() else {
+        return Err(format!("expected one title conflict, got {notices:?}").into());
+    };
+    let Told::Conflict {
+        collection,
+        field,
+        remote_won,
+        ..
+    } = &notice.told
+    else {
+        return Err("expected a field conflict".into());
+    };
+    assert_eq!((collection.as_str(), field.as_str()), ("books", "title"));
+    assert!(!notice.seen);
+    let winner = if *remote_won {
+        desktop_title
+    } else {
+        phone_title
+    };
+    println!("Both devices edited the title. Sync kept {winner:?}.");
+    phone.library.mark_seen(&[notice.shown()]).await?;
+    assert_eq!(server.requests(), requests);
+
+    // Retrying acknowledges the accepted edit without telling the user twice.
+    phone.sync(server).await?;
+    desktop.sync(server).await?;
+    drop(phone);
+    let phone = Device::open(phone_dir, Schema::V2).await?;
+    phone.sync(server).await?;
+    for device in [desktop, &phone] {
+        assert_eq!(
+            device.books().await?,
+            [(winner.clone(), "George Eliot".into())]
+        );
+    }
+    let mut expected = notices;
+    expected[0].seen = true;
+    assert_eq!(phone.conflicts().await?, expected);
+    assert!(desktop.conflicts().await?.is_empty());
+    assert_eq!(server.count(Endpoint::Append), appends);
+    println!("Both devices agree after retry. The phone kept the conflict marked as seen.");
     Ok(())
 }
 
 #[test]
 fn offline_edits_and_a_lost_reply_survive_reopening() -> Result<(), BoxError> {
     main()
+}
+
+/// The device that uploads second need not have made the later edit.
+#[tokio::test]
+async fn the_phone_collects_its_title_first_but_uploads_second() -> Result<(), BoxError> {
+    let desktop_dir = tempfile::tempdir()?;
+    let phone_dir = tempfile::tempdir()?;
+    let server = TestServer::new();
+    let desktop = Device::open(desktop_dir.path(), Schema::V2).await?;
+    let phone = Device::open(phone_dir.path(), Schema::V2).await?;
+    pair(&desktop, &phone, &server).await?;
+    desktop
+        .edit(sqlx::query(
+            "INSERT INTO books (title, author) VALUES ('Draft', 'George Eliot')",
+        ))
+        .await?;
+    desktop.sync(&server).await?;
+    phone.sync(&server).await?;
+
+    phone
+        .edit(sqlx::query("UPDATE books SET title = 'Phone title'"))
+        .await?;
+    phone.library.settle().await?;
+    desktop
+        .edit(sqlx::query("UPDATE books SET title = 'Desktop title'"))
+        .await?;
+    conflicting_titles(&desktop, phone, phone_dir.path(), &server).await
 }
 
 #[tokio::test]
