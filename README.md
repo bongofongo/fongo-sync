@@ -900,8 +900,11 @@ refusal, timeout or cancellation of the other check leaves the successful
 schedule intact. A new attempt that fails still triggers backoff. A separate
 refusal such as device removal still stops automatic sync. If overlapping
 checks report both a subscription lapse and device removal, the device stays
-removed regardless of which process saves its result first. Pass sync results
-to `Run::end` for this behavior. An explicit `Scheduler::stop` reports a new
+removed regardless of which process saves its result first. A lapse cleared
+by another process cannot mask a device removal reported by a running sync.
+When a newer stop takes precedence, the scheduler preserves its saved write
+count and timing. Pass sync results to `Run::end` or `Run::end_with_collection`
+for this behavior. An explicit `Scheduler::stop` reports a new
 refusal outside a sync and replaces the previous reason.
 
 On Unix the scheduler syncs the state directory after replacing the schedule

@@ -2681,6 +2681,52 @@ async fn overlapping_renewal_checks_keep_device_removal_in_either_order() {
     }
 }
 
+/// The scheduler may have seen a lapse that another process has since
+/// cleared. Remembering that stop must not hide a device removal.
+#[tokio::test]
+async fn an_observed_then_cleared_lapse_does_not_mask_device_removal() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "lapse-cleared-removal", base()).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("lapsed");
+    d.scheduler.set_automatic(true).await.unwrap();
+    assert_eq!(d.schedule().await.stopped_by, Some(Stop::LibraryLapsed));
+    other.tell("success");
+    run.end(&Err::<(), _>(Chosen(Ended::Stopped(Stop::DeviceRemoved))))
+        .await;
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+    d.reopen("1.0");
+    d.scheduler.notified();
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+}
+
+/// A superseded run must not replace the write mark saved with a newer
+/// refusal, even when the reason for the refusal is preserved.
+#[tokio::test]
+async fn a_newer_refusal_keeps_its_saved_write_mark() {
+    let server = TestServer::new();
+    for outcome in [
+        Ok(()),
+        Err(Ended::Failed),
+        Err(Ended::Stopped(Stop::LibraryLapsed)),
+    ] {
+        let t = base();
+        let mut d = opened_and_synced(&server, &format!("saved-stop-{outcome:?}"), t).await;
+        let mut other = Other::start(&d);
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        other.tell("removed");
+        let saved = kept(&d);
+        d.set_clock(t + 1_000);
+        run.end(&outcome.map_err(Chosen)).await;
+        assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+        assert_eq!(kept(&d), saved);
+    }
+}
+
 /// A stop another process recorded while a sync ran here outlives the sync's success.
 #[tokio::test]
 async fn a_stop_another_process_recorded_during_a_run_outlives_its_success() {

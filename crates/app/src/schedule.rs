@@ -1507,7 +1507,20 @@ impl Run {
 
     /// Whether to keep the schedule another process recorded while this
     /// run was in progress. A setting change alone advances only generation.
-    fn superseded(&self, kept: &Kept, ended: Option<Ended>) -> bool {
+    fn superseded(&self, state: &State, ended: Option<Ended>) -> bool {
+        let kept = &state.kept;
+        if state.stops != self.stops {
+            // Preserve the whole newer schedule, including its write mark.
+            // A permanent refusal still wins over a lapse, even if another
+            // process cleared that lapse after we observed it.
+            return match ended {
+                Some(Ended::Stopped(stop)) if !stop.rechecks() => self
+                    .scheduler
+                    .stop_of(kept)
+                    .is_some_and(|current| !current.rechecks()),
+                _ => true,
+            };
+        }
         let other_succeeded = kept
             .success_generation
             .is_some_and(|saved| saved.get() > self.generation);
@@ -1532,19 +1545,17 @@ impl Run {
             return;
         }
         let mut notices = self.notices;
-        let mut newer_stop = state.stops != self.stops;
         if let Some((library, before)) = state.switched.take() {
             if !scheduler.start_destination(&mut state, lock, library, before) {
                 scheduler.publish(&state);
                 return;
             }
             notices = 0;
-            newer_stop = false;
             if matches!(ended, None | Some(Ended::NoAttempt)) {
                 scheduler.keep(&mut state, "could not record the new library's schedule");
                 return;
             }
-        } else if self.superseded(&state.kept, ended) {
+        } else if self.superseded(&state, ended) {
             scheduler.publish(&state);
             return;
         }
@@ -1560,19 +1571,12 @@ impl Run {
         }
         kept.ended_at = Some(now);
         match ended {
-            // A concurrent renewal refusal can move the next check, but
-            // must never keep a removed device polling.
-            Some(Ended::Stopped(stop))
-                if !newer_stop
-                    || (!stop.rechecks()
-                        && scheduler.stop_of(kept).is_some_and(Stop::rechecks)) =>
-            {
+            Some(Ended::Stopped(stop)) => {
                 kept.failures = 0;
                 kept.stopped = Some(KeptStop::of(stop, &scheduler.version));
                 kept.stopped_at = Some(now);
                 kept.stop_generation = Some(next);
             }
-            _ if newer_stop => {}
             None => {
                 kept.success_generation = NonZeroU64::new(next);
                 kept.failures = 0;
