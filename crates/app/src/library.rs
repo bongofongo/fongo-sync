@@ -14,7 +14,7 @@ use sqlx::{ConnectOptions, Connection, Sqlite, Transaction};
 use crate::fence::{self, Refused};
 use crate::hosted::{Abandoning, PendingLink, Shown};
 use crate::notices::{self, NoticesError, Unseen};
-use crate::round::{Rounds, SyncError};
+use crate::round::{Rounds, SyncError, sqlx_busy};
 use crate::{Pacer, Scheduler};
 
 /// An error of the application's, from its [`Hooks`] or [`Migrations`].
@@ -426,8 +426,8 @@ async fn note_local_files(
     fongo_sync_client::note_files(conn, library, files, notices::now() as u64).await
 }
 
-/// Check the layout before interpreting the membership table. The caller
-/// holds the write transaction through the maintenance step.
+/// Check the layout and membership in the same transaction. A maintenance
+/// step holds its write transaction through the work that follows.
 pub(crate) async fn require_synced(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -449,6 +449,25 @@ pub(crate) async fn require_synced(
         return Err(SyncError::Off);
     }
     Ok(())
+}
+
+/// A competing writer can prevent a rescan or purge from checking membership.
+/// Only a consistent read confirming the library is gone supersedes that error.
+pub(crate) async fn maintenance_result<T>(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    result: Result<T, SyncError>,
+) -> Result<T, SyncError> {
+    if matches!(&result, Err(SyncError::Database(e)) if sqlx_busy(e))
+        && let Ok(mut read) = conn.begin().await
+        && matches!(
+            require_synced(&mut read, library).await,
+            Err(SyncError::Off)
+        )
+    {
+        return Err(SyncError::Off);
+    }
+    result
 }
 
 async fn foreign_keys(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
@@ -806,6 +825,7 @@ impl<H: Hooks> Library<H> {
     /// Pass the active library's ID and optionally its scheduler, which gets
     /// a notification only after new outbox changes commit. Returns
     /// [`SyncError::Off`] before the first sync or after leaving that library.
+    /// This also applies during write contention if membership remains readable.
     /// Capture must be running. No network requests are made.
     pub async fn rescan(
         &self,
@@ -819,8 +839,10 @@ impl<H: Hooks> Library<H> {
             .connect_for_round()
             .await
             .map_err(SyncError::Database)?;
-        self.file_step(&mut conn, Step::Rescan, library, now, scheduler)
-            .await
+        let result = self
+            .file_step(&mut conn, Step::Rescan, library, now, scheduler)
+            .await;
+        maintenance_result(&mut conn, library, result).await
     }
 
     /// A sync or explicit rescan knows which library owns the file queues.

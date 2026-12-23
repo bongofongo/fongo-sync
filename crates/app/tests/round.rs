@@ -1149,6 +1149,56 @@ async fn a_disconnected_library_stays_off_while_another_connection_writes() {
     assert_eq!(server.requests(), requests);
 }
 
+#[tokio::test]
+async fn maintenance_distinguishes_stale_membership_from_a_busy_active_library() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let a = shelf_with("maintenance-busy", first, Stamps::default(), |config| {
+        config.rounds.busy_timeout = Duration::ZERO;
+    })
+    .await;
+    a.sync(&server).await.unwrap();
+    a.library.hooks().0.lock().unwrap().clear();
+    let active = a.credentials.library_id();
+    let stale = Credentials::for_new_library().unwrap().library_id();
+    let mut writer = a.conn().await;
+    let mut tx = writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    // The writer's uncommitted departure must not make the active library look off.
+    let deleted = sqlx::query("DELETE FROM fongo_client_state WHERE library = ?")
+        .bind(&active.0[..])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    let requests = server.requests();
+    for id in [active, stale] {
+        let scan = a
+            .library
+            .rescan(id, || server.time(), None)
+            .await
+            .unwrap_err();
+        let purge = a
+            .library
+            .purge(id, u64::MAX, || server.time())
+            .await
+            .unwrap_err();
+        for error in [scan, purge] {
+            if id == stale {
+                assert!(matches!(error, SyncError::Off), "{error:?}");
+            } else {
+                assert!(
+                    matches!(&error, SyncError::Database(sqlx::Error::Database(e))
+                        if e.code().as_deref() == Some("5")),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+    tx.rollback().await.unwrap();
+    assert!(a.library.hooks().0.lock().unwrap().is_empty());
+    assert_eq!(server.requests(), requests);
+}
+
 /// The server, with the first read of a sync stopped until the test lets it go.
 struct Gated {
     server: TestServer,

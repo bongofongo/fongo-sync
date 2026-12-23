@@ -4,7 +4,7 @@ use fongo_sync_client::protocol::LibraryId;
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
-use crate::library::{Hooks, Library, kernel_present, require_synced};
+use crate::library::{Hooks, Library, kernel_present, maintenance_result, require_synced};
 use crate::round::SyncError;
 
 /// About how many deleted rows one step of a purge looks at.
@@ -32,7 +32,8 @@ impl<H: Hooks> Library<H> {
     /// device to retire ([`fongo_sync_client::note_files`]), for `library`, the library's id;
     /// `now` is the current Unix time in seconds. Each step stops the purge with
     /// [`SyncError::Off`] where the kernel holds nothing of `library`, as before its first sync,
-    /// and after a leave, though another library was made or joined since. A purge that fails
+    /// and after a leave, though another library was made or joined since. This also applies
+    /// during write contention if membership remains readable. A purge that fails
     /// keeps the steps before; running it again finishes it.
     pub async fn purge(
         &self,
@@ -45,6 +46,7 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(SyncError::Database)?;
         let purged = self.purge_on(&mut conn, library, before, &now).await;
+        let purged = maintenance_result(&mut conn, library, purged).await;
         let _ = conn.close().await;
         purged
     }

@@ -483,7 +483,7 @@ fn sqlite_busy(code: i32) -> bool {
     matches!(code & 0xff, 5 | 6)
 }
 
-fn sqlx_busy(e: &sqlx::Error) -> bool {
+pub(crate) fn sqlx_busy(e: &sqlx::Error) -> bool {
     e.as_database_error()
         .and_then(|d| d.code())
         .and_then(|c| c.parse::<i32>().ok())
