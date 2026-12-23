@@ -3,9 +3,10 @@
 
 use std::path::Path;
 
-use fongo_sync_app::{BoxError, Config, IdentityFile, Library, Migrations};
+use fongo_sync_app::{BoxError, Config, IdentityFile, Library, Migrations, SyncError};
+use fongo_sync_client::Error as ClientError;
 use fongo_sync_client::sqlite::{Collection, Registry};
-use fongo_sync_testkit::TestServer;
+use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
 struct Schema;
@@ -53,7 +54,7 @@ impl Device {
         })
     }
 
-    async fn sync(&self, server: &TestServer) -> Result<(), BoxError> {
+    async fn sync(&self, server: &TestServer) -> Result<(), SyncError> {
         self.library
             .sync_stored(server, &self.identity, || server.time(), &mut ())
             .await?;
@@ -131,10 +132,50 @@ async fn main() -> Result<(), BoxError> {
     assert_eq!(phone.books().await?, merged);
     assert_eq!(server.devices(), 2);
     println!("Both devices now have {merged:?}");
+
+    // The server accepts the phone's edit, but the reply never reaches it.
+    sqlx::query("UPDATE books SET author = 'Eliot'")
+        .execute(&mut phone.library.connect().await?)
+        .await?;
+    let before = server.log_len();
+    server.reset_after(Endpoint::Append, 1);
+    match phone.sync(&server).await {
+        Err(SyncError::Client(ClientError::Transport(_))) => {}
+        Err(other) => return Err(other.into()),
+        Ok(()) => return Err("expected a lost append reply".into()),
+    }
+    assert!(server.log_len() > before);
+    drop(phone);
+
+    // An error does not tell the phone whether its write landed. The
+    // desktop can already read it and make a newer edit to the same field.
+    desktop.sync(&server).await?;
+    let title = &merged[0].0;
+    assert_eq!(desktop.books().await?, [(title.clone(), "Eliot".into())]);
+    println!("The phone lost the reply, but the desktop received the author edit.");
+    sqlx::query("UPDATE books SET author = 'Eliot, George'")
+        .execute(&mut desktop.library.connect().await?)
+        .await?;
+    desktop.sync(&server).await?;
+
+    // Retry sync from the saved state. Replaying the SQL UPDATE here
+    // would create a fresh edit and could overwrite the desktop's change.
+    let accepted = server.log_len();
+    let appends = server.count(Endpoint::Append);
+    let phone = Device::open(phone_dir.path()).await?;
+    phone.sync(&server).await?;
+    desktop.sync(&server).await?;
+    let recovered = phone.books().await?;
+    assert_eq!(recovered, [(title.clone(), "Eliot, George".into())]);
+    assert_eq!(desktop.books().await?, recovered);
+    assert_eq!(server.log_len(), accepted);
+    assert_eq!(server.count(Endpoint::Append), appends);
+    assert_eq!(server.devices(), 2);
+    println!("After reopening and retrying, both devices have {recovered:?}");
     Ok(())
 }
 
 #[test]
-fn offline_edits_survive_reopening() -> Result<(), BoxError> {
+fn offline_edits_and_a_lost_reply_survive_reopening() -> Result<(), BoxError> {
     main()
 }

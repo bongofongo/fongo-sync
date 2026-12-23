@@ -21,6 +21,13 @@ the first sync, the desktop edits a book’s title offline and the phone edits
 its author. The example reopens the phone database, syncs using its saved
 identity and checks that both copies contain both edits in one book.
 
+The example then simulates a lost reply after the server accepts a phone
+edit. The desktop reads that edit and revises the same field while the
+phone is closed. On reopening, the phone retries `Library::sync_stored`
+using the saved identity. Both devices keep the desktop’s newer value.
+Retrying the original SQL statement could create a new edit and overwrite
+that value.
+
 Each device has its own temporary directory for its database, lock and
 file-based identity. The example passes the recovery code in memory and
 uses `TestServer` directly. It needs no server setup or network connection
