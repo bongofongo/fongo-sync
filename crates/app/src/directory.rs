@@ -2,11 +2,13 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fongo_sync_client::protocol::{FileHasher, FileRef};
 use fongo_sync_client::{FileReader, FileStore, PartialFile, PartialToken, StoreError};
+use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 /// A [`FileStore`] for a private local Unix directory. Each published file
@@ -34,7 +36,24 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 /// ```
 #[derive(Clone)]
 pub struct DirectoryStore {
-    root: PathBuf,
+    root: Arc<Root>,
+}
+
+struct Root {
+    path: PathBuf,
+    dir: File,
+    dev: u64,
+    ino: u64,
+}
+
+impl Root {
+    fn check(&self) -> Result<(), StoreError> {
+        let current = fs::metadata(&self.path).map_err(StoreError::not_now)?;
+        if (current.dev(), current.ino()) != (self.dev, self.ino) {
+            return Err(StoreError::not_now("attachment directory was replaced"));
+        }
+        Ok(())
+    }
 }
 
 /// A sequential reader returned by [`DirectoryStore::open`].
@@ -43,36 +62,64 @@ pub struct DirectoryReader(tokio::fs::File);
 /// A partial download in a [`DirectoryStore`].
 pub struct DirectoryPartial {
     file: tokio::fs::File,
-    root: PathBuf,
+    store: DirectoryStore,
 }
 
 fn name(file: &FileRef) -> String {
     file.encode().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> Result<T, StoreError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(StoreError::new)?
-        .map_err(StoreError::new)
+fn open_file(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {
+    let fd = openat(
+        dir,
+        name,
+        flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    Ok(File::from(fd))
 }
 
 impl DirectoryStore {
     /// Opens an existing store. A missing directory is never created implicitly.
+    /// The store and its clones keep the directory open. While its path is
+    /// missing or points elsewhere, lookups return [`StoreError::not_now`].
     pub async fn new(root: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let root = tokio::fs::canonicalize(root)
+        let path = tokio::fs::canonicalize(root)
             .await
             .map_err(StoreError::new)?;
-        if !tokio::fs::metadata(&root)
+        let dir = tokio::fs::File::open(&path)
             .await
-            .map_err(StoreError::new)?
-            .is_dir()
-        {
+            .map_err(StoreError::new)?;
+        let meta = dir.metadata().await.map_err(StoreError::new)?;
+        if !meta.is_dir() {
             return Err(StoreError::new("attachment store must be a directory"));
         }
-        Ok(Self { root })
+        Ok(Self {
+            root: Arc::new(Root {
+                path,
+                dir: dir.into_std().await,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }),
+        })
+    }
+
+    // All names are relative to the open directory, even if the path is
+    // replaced mid-operation. The checks keep an unavailable store from
+    // looking empty or reporting a successful publication at the new path.
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&File) -> io::Result<T> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            root.check()?;
+            let result = work(&root.dir);
+            root.check()?;
+            result.map_err(StoreError::new)
+        })
+        .await
+        .map_err(StoreError::new)?
     }
 
     /// Streams a local file or other blocking reader into the store. Commit
@@ -82,10 +129,14 @@ impl DirectoryStore {
         &self,
         mut source: impl Read + Send + 'static,
     ) -> Result<FileRef, StoreError> {
-        let root = self.root.clone();
-        blocking(move || {
-            let (path, mut out) =
-                crate::temporary::create(&root, ".import-", File::options().mode(0o600))?;
+        self.run(move |dir| {
+            let (path, mut out) = loop {
+                let path = crate::temporary::next_name(".import-");
+                match open_file(dir, &path, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY) {
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    result => break (path, result?),
+                }
+            };
             let result: io::Result<FileRef> = (|| {
                 let mut hash = FileHasher::new();
                 let mut buf = vec![0; 64 * 1024];
@@ -102,37 +153,31 @@ impl DirectoryStore {
                 }
                 let file = hash.finish();
                 out.sync_all()?;
-                fs::rename(&path, root.join(name(&file)))?;
+                renameat(dir, path.as_str(), dir, name(&file))?;
                 Ok(file)
             })();
             if result.is_err() {
-                let _ = fs::remove_file(&path);
+                let _ = unlinkat(dir, path.as_str(), AtFlags::empty());
             }
             let file = result?;
-            File::open(root)?.sync_all()?;
+            dir.sync_all()?;
             Ok(file)
         })
         .await
     }
 
-    fn part(&self, file: &FileRef, token: &PartialToken) -> PathBuf {
-        self.root
-            .join(format!("{}.{}.part", name(file), token.to_hex()))
+    async fn existing(&self, path: String) -> Result<Option<tokio::fs::File>, StoreError> {
+        self.run(move |dir| match open_file(dir, &path, OFlags::RDONLY) {
+            Ok(file) => Ok(Some(tokio::fs::File::from_std(file))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        })
+        .await
     }
+}
 
-    async fn existing(&self, path: PathBuf) -> Result<Option<tokio::fs::File>, StoreError> {
-        match tokio::fs::File::open(path).await {
-            Ok(file) => Ok(Some(file)),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                // An unavailable volume must not look like a missing attachment.
-                tokio::fs::metadata(&self.root)
-                    .await
-                    .map_err(StoreError::not_now)?;
-                Ok(None)
-            }
-            Err(e) => Err(StoreError::new(e)),
-        }
-    }
+fn part(file: &FileRef, token: &PartialToken) -> String {
+    format!("{}.{}.part", name(file), token.to_hex())
 }
 
 impl FileStore for DirectoryStore {
@@ -140,10 +185,7 @@ impl FileStore for DirectoryStore {
     type Partial = DirectoryPartial;
 
     async fn open(&self, file: &FileRef) -> Result<Option<DirectoryReader>, StoreError> {
-        Ok(self
-            .existing(self.root.join(name(file)))
-            .await?
-            .map(DirectoryReader))
+        Ok(self.existing(name(file)).await?.map(DirectoryReader))
     }
 
     async fn partial(
@@ -151,18 +193,13 @@ impl FileStore for DirectoryStore {
         file: &FileRef,
         token: &PartialToken,
     ) -> Result<DirectoryPartial, StoreError> {
-        let file = tokio::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.part(file, token))
-            .await
-            .map_err(StoreError::new)?;
+        let path = part(file, token);
+        let file = self
+            .run(move |dir| open_file(dir, &path, OFlags::RDWR | OFlags::CREATE))
+            .await?;
         Ok(DirectoryPartial {
-            file,
-            root: self.root.clone(),
+            file: tokio::fs::File::from_std(file),
+            store: self.clone(),
         })
     }
 
@@ -172,37 +209,47 @@ impl FileStore for DirectoryStore {
         token: &PartialToken,
     ) -> Result<Option<DirectoryPartial>, StoreError> {
         Ok(self
-            .existing(self.part(file, token))
+            .existing(part(file, token))
             .await?
             .map(|file| DirectoryPartial {
                 file,
-                root: self.root.clone(),
+                store: self.clone(),
             }))
     }
 
     async fn accept(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
-        let root = self.root.clone();
-        let part = self.part(file, token);
-        let target = root.join(name(file));
-        blocking(move || {
-            // Another recovery may have published this token between open and rename.
-            let publish = File::open(&part)
+        let part = part(file, token);
+        let target = name(file);
+        self.run(move |dir| {
+            // Another recovery may publish between opening the partial and renaming it.
+            let publish = open_file(dir, &part, OFlags::RDONLY)
                 .and_then(|f| f.sync_all())
-                .and_then(|_| fs::rename(&part, &target));
+                .and_then(|_| {
+                    renameat(dir, part.as_str(), dir, target.as_str()).map_err(io::Error::from)
+                });
             match publish {
-                Err(e) if e.kind() == ErrorKind::NotFound && target.is_file() => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if !open_file(dir, &target, OFlags::RDONLY)?
+                        .metadata()?
+                        .is_file()
+                    {
+                        return Err(e);
+                    }
+                }
                 result => result?,
             }
-            File::open(root)?.sync_all()
+            dir.sync_all()
         })
         .await
     }
 
     async fn discard(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
-        match tokio::fs::remove_file(self.part(file, token)).await {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(StoreError::new(e)),
-            _ => Ok(()),
-        }
+        let path = part(file, token);
+        self.run(move |dir| match unlinkat(dir, path, AtFlags::empty()) {
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            result => result.map_err(io::Error::from),
+        })
+        .await
     }
 }
 
@@ -240,7 +287,6 @@ impl PartialFile for DirectoryPartial {
 
     async fn sync(&mut self) -> Result<(), StoreError> {
         self.file.sync_all().await.map_err(StoreError::new)?;
-        let root = self.root.clone();
-        blocking(move || File::open(root)?.sync_all()).await
+        self.store.run(File::sync_all).await
     }
 }

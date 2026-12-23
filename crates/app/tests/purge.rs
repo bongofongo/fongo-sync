@@ -1413,11 +1413,62 @@ mod directory_store {
     }
 
     #[tokio::test]
+    async fn a_replacement_directory_cannot_take_over_an_open_store() {
+        let root = tempfile::tempdir().unwrap();
+        let location = root.path().join("attachments");
+        let moved = root.path().join("moved");
+        std::fs::create_dir(&location).unwrap();
+        let store = DirectoryStore::new(&location).await.unwrap();
+        let file = store.import(Cursor::new(b"original")).await.unwrap();
+        let clone = store.clone();
+        std::fs::rename(&location, &moved).unwrap();
+        std::fs::create_dir(&location).unwrap();
+        assert!(matches!(clone.open(&file).await, Err(e) if e.is_not_now()));
+        assert!(matches!(store.import(io::empty()).await, Err(e) if e.is_not_now()));
+        assert_eq!(std::fs::read_dir(&location).unwrap().count(), 0);
+        std::fs::remove_dir(&location).unwrap();
+        std::fs::rename(&moved, &location).unwrap();
+        assert_eq!(contents(&clone, file).await, b"original");
+    }
+
+    #[tokio::test]
+    async fn moving_the_store_during_import_leaves_the_replacement_untouched() {
+        struct MoveDuringRead {
+            root: PathBuf,
+        }
+        impl Read for MoveDuringRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                let path = self.root.join("attachments");
+                let staged = std::fs::read_dir(&path)?.next().unwrap()?.file_name();
+                std::fs::rename(&path, self.root.join("old"))?;
+                std::fs::create_dir(&path)?;
+                std::fs::write(path.join(staged), b"other import")?;
+                Ok(0)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("attachments");
+        std::fs::create_dir(&path).unwrap();
+        let store = DirectoryStore::new(&path).await.unwrap();
+        let result = store
+            .import(MoveDuringRead {
+                root: root.path().to_owned(),
+            })
+            .await;
+        assert!(matches!(result, Err(e) if e.is_not_now()));
+        let entry = std::fs::read_dir(path).unwrap().next().unwrap().unwrap();
+        assert!(entry.file_name().to_str().unwrap().starts_with(".import-"));
+        assert_eq!(std::fs::read(entry.path()).unwrap(), b"other import");
+    }
+
+    #[tokio::test]
     async fn recover_a_verified_file_from_disk_without_the_server() {
         let bytes = vec![51; fongo_sync_client::protocol::FILE_CHUNK_LEN + 13];
         let (server, a, b, _, file) = synced_cover(&bytes).await;
         let source_dir = tempfile::tempdir().unwrap();
-        let target_dir = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let target_dir = parent.path().join("attachments");
+        std::fs::create_dir(&target_dir).unwrap();
         let source = DirectoryStore::new(source_dir.path()).await.unwrap();
         assert_eq!(
             source.import(Cursor::new(bytes.clone())).await.unwrap(),
@@ -1439,7 +1490,7 @@ mod directory_store {
         b.sync(&server).await.unwrap();
 
         let token = {
-            let target = DirectoryStore::new(target_dir.path()).await.unwrap();
+            let target = DirectoryStore::new(&target_dir).await.unwrap();
             let (marked, mut events) = tokio::sync::mpsc::channel(1);
             let gate = BeforePublish {
                 store: &target,
@@ -1460,12 +1511,24 @@ mod directory_store {
                     .unwrap()
                     .is_some()
             );
+            // A different directory at the same location must never receive
+            // a partial file or cause a successful discard or acceptance.
+            let moved = parent.path().join("moved");
+            std::fs::rename(&target_dir, &moved).unwrap();
+            std::fs::create_dir(&target_dir).unwrap();
+            assert!(matches!(target.reopen_partial(&file, &token).await, Err(e) if e.is_not_now()));
+            assert!(matches!(target.partial(&file, &token).await, Err(e) if e.is_not_now()));
+            assert!(matches!(target.accept(&file, &token).await, Err(e) if e.is_not_now()));
+            assert!(matches!(target.discard(&file, &token).await, Err(e) if e.is_not_now()));
+            assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 0);
+            std::fs::remove_dir(&target_dir).unwrap();
+            std::fs::rename(&moved, &target_dir).unwrap();
             token
         };
         let requests = server.requests();
         server.advance(601);
         let (library, credentials) = b.reopen().await;
-        let target = DirectoryStore::new(target_dir.path()).await.unwrap();
+        let target = DirectoryStore::new(&target_dir).await.unwrap();
         let page = library
             .recover_downloads(credentials.library_id(), &target, clock, None, 8)
             .await
@@ -1482,7 +1545,7 @@ mod directory_store {
         target.accept(&file, &token).await.unwrap();
         target.discard(&file, &token).await.unwrap();
         assert_eq!(contents(&target, file).await, bytes);
-        let entries: Vec<_> = std::fs::read_dir(target_dir.path()).unwrap().collect();
+        let entries: Vec<_> = std::fs::read_dir(&target_dir).unwrap().collect();
         assert_eq!(entries.len(), 1);
         assert_eq!(
             entries[0]

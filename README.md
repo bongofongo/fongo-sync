@@ -1502,6 +1502,14 @@ A crash can leave an unfinished `.import-` file. Only remove those files when
 no imports are running. Use the same directory after reopening the library.
 The store retains published attachments until the application removes them.
 
+An open store and its clones share a directory handle. If the original directory
+disappears or another directory takes its place at the resolved path, store
+operations report `StoreError::not_now`. Restore the original directory and retry.
+An operation already underway can finish in the original directory. It cannot
+publish into the replacement. Existing readers can keep reading their open files.
+After an app restart, make sure the correct volume is present before opening
+the store. Directory identity is checked only for the lifetime of the handle.
+
 An application uses this store or implements `FileStore` over its own storage and:
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference

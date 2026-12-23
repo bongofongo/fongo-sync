@@ -13,17 +13,22 @@ pub(crate) fn create(
     prefix: &str,
     options: &mut OpenOptions,
 ) -> io::Result<(PathBuf, File)> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     options.write(true).create_new(true);
     loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("{prefix}{}.{n}", std::process::id()));
+        let path = dir.join(next_name(prefix));
         match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Callers must create exclusively and retry on a collision.
+pub(crate) fn next_name(prefix: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}{}.{n}", std::process::id())
 }
 
 /// Recognize exactly the decimal process id and counter emitted by create.

@@ -19,6 +19,9 @@ tracing = "0.1"
 zeroize.workspace = true
 keyring-core = { version = "1", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [features]
 # `SystemKeychain`, the system's keychain through keyring-core: the Security framework's store
 # on macOS and the Secret Service over D-Bus, in pure Rust, on Linux. Without it nothing of

@@ -779,6 +779,7 @@ dependencies = [
  "fongo-sync-testkit",
  "keyring-core",
  "libsqlite3-sys",
+ "rustix",
  "serde",
  "serde_json",
  "sqlx",
