@@ -1189,6 +1189,20 @@ async fn offline_recovery_pages_survive_removal_of_completed_rows() {
     server.advance(601);
     let (reader, credentials) = b.reopen().await;
     let library = credentials.library_id();
+    // The queue records all verified chunks, but the file is still
+    // awaiting publication. Keep the display cursor across recovery.
+    let pending = reader
+        .queued_downloads_page(library, None, 2)
+        .await
+        .unwrap();
+    let verified = FileStatus::ToDownload {
+        chunks_done: 1,
+        chunks: 1,
+        requested: false,
+        refused: None,
+    };
+    assert_eq!(pending, [(files[0], verified), (files[1], verified)]);
+    assert!(files.iter().all(|file| !target.holds(file)));
     let page = reader
         .recover_downloads(library, &target, clock, None, 2)
         .await
@@ -1198,11 +1212,25 @@ async fn offline_recovery_pages_survive_removal_of_completed_rows() {
         [(files[0], FileStatus::Idle), (files[1], FileStatus::Idle)]
     );
     assert!(!target.holds(&files[2]));
+    assert_eq!(
+        reader
+            .queued_downloads_page(library, Some(pending[1].0), 2)
+            .await
+            .unwrap(),
+        [(files[2], verified)]
+    );
     let next = reader
         .recover_downloads(library, &target, clock, Some(page[1].0), 2)
         .await
         .unwrap();
     assert_eq!(next, [(files[2], FileStatus::Idle)]);
+    assert!(
+        reader
+            .queued_downloads_page(library, None, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         reader
             .recover_downloads(library, &target, clock, None, 2)

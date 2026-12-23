@@ -527,8 +527,14 @@ async fn mark(
             }
             return Ok(Marked::Unwanted);
         }
+        // A single chunk skips the intermediate progress write. Recovery
+        // can also verify bytes that reached disk before the last update.
+        // Record all verified chunks atomically with the acceptance mark.
+        let chunks = i64::try_from(queue::chunks_of(file))
+            .map_err(|_| state::corrupt("a chunk count exceeds i64"))?;
         sqlx::query(&format!(
-            "UPDATE main.fongo_client_downloads SET accepting = 1, lease_owner = ?5, lease_until = ?6
+            "UPDATE main.fongo_client_downloads
+                SET accepting = 1, lease_owner = ?5, lease_until = ?6, chunks_done = ?7
               WHERE {KEY} AND partial IS ?4"
         ))
         .bind(&library.0[..])
@@ -537,6 +543,7 @@ async fn mark(
         .bind(&claim.token.0[..])
         .bind(&owner[..])
         .bind(until)
+        .bind(chunks)
         .execute(&mut *tx)
         .await?;
         Ok(Marked::Yes)

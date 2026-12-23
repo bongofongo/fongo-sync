@@ -628,10 +628,13 @@ async fn offline_recovery_respects_the_lease_then_finishes_a_marked_download() {
             .await
             .unwrap()
         };
-        assert!(matches!(
+        assert_eq!(
             finish(&mut b).await,
-            FileStatus::Downloading { .. }
-        ));
+            FileStatus::Downloading {
+                chunks_done: 1,
+                chunks: 1
+            }
+        );
         assert_eq!(b.token(&file).await, Some(token));
         server.advance(STALL);
         assert_eq!(candidates(&mut b).await, [file]);

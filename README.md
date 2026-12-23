@@ -2240,7 +2240,9 @@ loop {
 Pages are ordered by hash and size. Each page reads a fresh snapshot.
 Refresh from the start for changes behind the cursor. The listing shows
 saved chunk counts, whether the file was requested and the latest refusal.
-It includes retries, files held by another worker and downloads that also
+A verified download can show all chunks complete while the store still
+needs to publish the file. Check `FileStore::open` before displaying it.
+The listing includes retries, files held by another worker and downloads that also
 have a pending upload. Use `recoverable_downloads` to select candidates
 for offline recovery.
 

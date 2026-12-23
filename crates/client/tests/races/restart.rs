@@ -334,8 +334,8 @@ async fn recover_after_process_exit() {
         .await
         .unwrap();
         assert_eq!(marked, matches!(stop, MARKED | PUBLISHED));
-        if size(stop) == TWO_CHUNKS {
-            assert_eq!(done, 1);
+        if size(stop) == TWO_CHUNKS || marked {
+            assert_eq!(done, 1, "stop {stop}");
         }
         let library = LibraryId(id.try_into().unwrap());
         let now = || u64::try_from(until).unwrap() + STALL;
