@@ -157,7 +157,8 @@ fn writer(
             let (mut writes, mut failed, mut worst) = (0, 0, Duration::ZERO);
             while !stop.load(Ordering::Relaxed) {
                 let began = Instant::now();
-                let done = sqlx::query("INSERT INTO w (at) VALUES (1)")
+                // Count in the write itself so the observation and the insert share the lock.
+                let done = sqlx::query("INSERT INTO w (at) SELECT count(*) FROM fongo_dirty")
                     .execute(&mut conn)
                     .await;
                 writes += 1;
@@ -173,7 +174,7 @@ fn writer(
 /// A device with 3,000 rows to collect syncs with steps of 200 rows. No transaction of the sync
 /// collects more than a step, each apply finds fewer rows left than a step, `between` runs in
 /// the gaps between steps, and a writer on another connection with a busy timeout of 2 s never
-/// fails. Everything written is sent once.
+/// fails and makes progress while rows remain. Everything written is sent once.
 #[tokio::test]
 async fn a_backlog_is_collected_in_paced_steps() {
     let dir = scratch("backlog");
@@ -188,7 +189,7 @@ async fn a_backlog_is_collected_in_paced_steps() {
         pace: Pace {
             collect: 200,
             hold: Duration::ZERO,
-            pause: Duration::from_millis(30),
+            // Use the default pause. SQLite can sleep 100 ms between lock attempts.
             ..Pace::default()
         },
         replica: a.replica.clone(),
@@ -205,7 +206,6 @@ async fn a_backlog_is_collected_in_paced_steps() {
     )
     .await
     .unwrap();
-    std::thread::sleep(Duration::from_millis(50));
     stop.store(true, Ordering::Relaxed);
     let (writes, failed, worst) = other.join().unwrap();
     assert_eq!(report.sent, 6 * 1_500);
@@ -223,6 +223,15 @@ async fn a_backlog_is_collected_in_paced_steps() {
     assert!(watched.gaps.len() >= collecting.len() - 1, "{at}");
     assert!(watched.gaps.windows(2).all(|w| w[0] >= w[1]), "{at}");
     assert_eq!(failed, 0, "{writes} writes, worst {worst:?}");
+    let between: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM w WHERE at > 0 AND at < 3000)")
+            .fetch_one(&mut a.conn)
+            .await
+            .unwrap();
+    assert!(
+        between,
+        "no writer committed between steps in {writes} writes"
+    );
     support::assert_no_change_sent_twice(&server, a.credentials.library());
     let _ = std::fs::remove_dir_all(dir);
 }
