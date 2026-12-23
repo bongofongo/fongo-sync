@@ -455,7 +455,9 @@ impl<H: Hooks> Library<H> {
         };
         let mut conn = library.connect().await.map_err(OpenError::Database)?;
         let opened = library.open_on(&mut conn, migrations).await;
-        if opened.as_ref().is_ok_and(|o| o.migrated && o.synced) {
+        // A new subscriber needs the persisted count before the first sync,
+        // even with sync off. Unreadable notices do not prevent an open.
+        if opened.is_ok() {
             library.publish_unseen(&mut conn).await;
         }
         let _ = conn.close().await;
@@ -740,7 +742,9 @@ impl<H: Hooks> Library<H> {
         let collected = self.work(&mut tx, step, kernel).await?;
         tx.commit().await.map_err(Problem::of_sql)?;
         hold.end();
-        if !collected.too_large.is_empty() || !collected.unsendable.is_empty() {
+        if !matches!(step, Step::Open | Step::Collect)
+            && (!collected.too_large.is_empty() || !collected.unsendable.is_empty())
+        {
             self.publish_unseen(conn).await;
         }
         Ok(Some(collected))

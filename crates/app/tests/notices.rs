@@ -777,3 +777,35 @@ async fn an_offline_collection_and_its_warnings_commit_together() {
     assert_eq!(reopened.notices().await, a.notices().await);
     assert_eq!(reopened.unseen().await, 1);
 }
+
+/// The first badge a window displays comes from the database, before it
+/// requests a refresh or runs a sync. An unchanged refresh sends no event.
+#[tokio::test]
+async fn a_new_notice_watcher_starts_with_the_reopened_count() {
+    let server = TestServer::new();
+    let a = shelf("initial-badge", new_library(&server).await.unwrap()).await;
+    let old = a.library.tell("book", "first", "read").await.unwrap();
+    a.library.tell("book", "second", "unread").await.unwrap();
+    a.library.mark_seen(&[old]).await.unwrap();
+    let expected = a.library.unseen().await.unwrap();
+    assert_eq!(expected.count, 1);
+
+    let b = open(a.dir.clone(), a.credentials.clone()).await;
+    let watcher = b.library.notices_changed();
+    assert_eq!(*watcher.borrow(), expected);
+    assert_eq!(b.library.unseen().await.unwrap(), expected);
+    assert!(!watcher.has_changed().unwrap());
+
+    b.library
+        .leave(&fongo_sync_app::IdentityFile::new(&b.dir))
+        .await
+        .unwrap();
+    let c = open(a.dir.clone(), a.credentials.clone()).await;
+    assert_eq!(
+        *c.library.notices_changed().borrow(),
+        Unseen {
+            version: expected.version,
+            count: 0
+        }
+    );
+}

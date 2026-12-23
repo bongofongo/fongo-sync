@@ -836,8 +836,10 @@ impl<H: Hooks> Library<H> {
         read
     }
 
-    /// The stream of [`Unseen`]: it changes when this process tells, marks or syncs, and when
-    /// [`Library::unseen`] reads what another process changed.
+    /// Starts with the count and revision read at open, or zeroes when they could
+    /// not be read. This library and its clones update the stream when they tell,
+    /// mark, collect, sync or leave. Call [`Library::unseen`] to refresh after
+    /// changes by another opening or process, or to check for a read error.
     pub fn notices_changed(&self) -> tokio::sync::watch::Receiver<Unseen> {
         self.unseen_sender().subscribe()
     }
