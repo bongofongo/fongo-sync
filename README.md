@@ -1283,6 +1283,14 @@ without a state directory. If another opener has already migrated, the
 remaining preparation steps stop. A schema error leaves earlier committed
 steps intact and stops the open before the current step runs its hooks.
 
+Each preparation step commits its collected edits and hook writes together.
+The final collection, suspension of capture, schema changes and resumption
+of capture share one later transaction. If the migration fails, that
+transaction rolls back and the earlier edits stay queued. If the app stops
+during commit, reopen with `Library::open` to check what remains. Record
+the schema version inside `Migrations::run` and read it in
+`Migrations::pending`. Replaying the original edits can duplicate them.
+
 With a state directory and a pending migration, `Library::open` takes `sync.lock` and then
 `transfers.lock` in `Config::state_dir` before collecting edits. It holds
 both through the migration transaction. After acquiring both locks it

@@ -161,11 +161,16 @@ pub trait Migrations: Send + Sync {
         conn: &mut SqliteConnection,
     ) -> impl Future<Output = Result<bool, BoxError>> + Send;
 
-    /// Runs every waiting migration, inside the open's one transaction, which takes the write
-    /// lock as it begins (`BEGIN IMMEDIATE`) and holds it to its end; on a synced library the
-    /// suspend of capture comes before them in it, and the resume after. It commits whole or not
-    /// at all: where a migration fails, the process ends or the open's future is dropped, the
-    /// database is as it was before the open.
+    /// Runs all waiting migrations in one SQLite transaction. It takes
+    /// the write lock with `BEGIN IMMEDIATE` and holds it through commit
+    /// or rollback. On a synced library this transaction also suspends
+    /// capture before the migrations and resumes it afterwards.
+    ///
+    /// Earlier preparation steps commit independently. Their collected
+    /// edits and hook writes survive a migration failure. If the process
+    /// exits or the open is cancelled during commit, reopen to find out
+    /// whether the migration transaction committed. Record the schema
+    /// version in this transaction so [`Migrations::pending`] can tell.
     ///
     /// `run` must pass every error on. Where it goes on past one that ended the transaction, such
     /// as a statement's `OR ROLLBACK`, a trigger's `RAISE(ROLLBACK)` or a full disk, every write
@@ -185,10 +190,10 @@ pub trait Migrations: Send + Sync {
     /// own (from [`Config::database`]) at each step before the migrations, again as its
     /// transaction begins, and, in rollback-journal mode, again as it commits, until every reader
     /// has finished, since a commit there needs the database to itself; readers that start
-    /// meanwhile wait for it. In WAL mode the commit waits for no reader, and readers go on
-    /// reading the database as it was before the open, but every other writer waits out the
-    /// migrations, on its own busy timeout. A rewrite of 100,000 rows can take seconds: give the
-    /// application's other connections a busy timeout longer than its longest migration.
+    /// meanwhile wait for it. In WAL mode readers keep their own snapshots
+    /// while the migration commits. Other writers wait on their own busy
+    /// timeout. Rewriting 100,000 rows can take seconds. Give other
+    /// connections a busy timeout longer than the longest migration.
     fn run(&self, conn: &mut SqliteConnection)
     -> impl Future<Output = Result<(), BoxError>> + Send;
 
@@ -295,7 +300,8 @@ fn busy(code: i32) -> bool {
     matches!(code & 0xff, 5 | 6)
 }
 
-/// Why [`Library::open`] failed.
+/// Why [`Library::open`] failed. Any preparation steps that committed
+/// before the failure keep their changes, including writes by [`Hooks`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OpenError {
@@ -309,17 +315,17 @@ pub enum OpenError {
     Lock(#[source] std::io::Error),
     #[error("the library's database could not be opened")]
     Database(#[source] sqlx::Error),
-    /// Change capture could not be suspended before the migrations, so none ran: they would have
-    /// been sent to every device as edits. The database is as it was before the open.
+    /// Preparation inside the migration transaction failed before
+    /// [`Migrations::run`] could start.
     #[error("the library could not be prepared for its update")]
     CannotPause(#[source] Problem),
-    /// The application's migrations failed, or, run with foreign keys off, left a row that breaks
-    /// one. Nothing of theirs was kept: the database is as it was before the open, and the next
-    /// open runs them again, if still waiting.
+    /// A schema check failed, the migration returned an error, or the
+    /// foreign key check rejected the result. Any migration writes roll
+    /// back. The next open checks again for pending migrations.
     #[error("the library could not be updated")]
     Migrations(#[source] BoxError),
-    /// Capture could not be resumed after the migrations, so nothing of them was kept: the
-    /// database is as it was before the open, and the next open tries again.
+    /// Resuming capture failed. The migration transaction rolls back,
+    /// including the schema changes and the suspension of capture.
     #[error("the library could not be made ready to sync after its update")]
     CannotResume(#[source] Problem),
 }
@@ -592,10 +598,12 @@ impl<H: Hooks> Library<H> {
     ///   migration waits, since another process may have changed either meanwhile, collects what
     ///   was written since the steps, suspends change capture, runs the migrations, and resumes
     ///   capture with what they wrote as this device's baseline ([`Resume::Baseline`]), since
-    ///   every device runs them for itself. It commits whole or not at all: a failure to suspend
-    ///   ([`OpenError::CannotPause`]), migrations that fail ([`OpenError::Migrations`]), a failure
-    ///   to resume ([`OpenError::CannotResume`]), the end of the process and a dropped future each
-    ///   leave the database as it was before the open. What collecting could not do is
+    ///   every device runs them for itself. A failure to suspend
+    ///   ([`OpenError::CannotPause`]), migrate ([`OpenError::Migrations`])
+    ///   or resume ([`OpenError::CannotResume`]) rolls back this transaction.
+    ///   Earlier steps keep their committed edits and hook writes, even
+    ///   if the open is cancelled. After an interruption, reopen to check
+    ///   which migrations remain. Problems collecting edits appear in
     ///   [`Opened::collect_before`]. Kernel tables of an earlier layout are upgraded by the
     ///   suspend, whole; nothing can be collected from them before.
     /// - Where one is waiting on a library that does not sync, the transaction only runs them.

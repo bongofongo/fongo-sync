@@ -408,7 +408,7 @@ async fn titles(conn: &mut SqliteConnection) -> Vec<String> {
         .unwrap()
 }
 
-/// Rewrites every title, commits, then fails.
+/// Rewrites every title, then fails before the migration commits.
 struct UpperThenFail;
 
 impl Migrations for UpperThenFail {
@@ -463,6 +463,88 @@ async fn migrations_that_fail_part_way_keep_nothing() {
             sent(&mut conn, &replica, "books", "publisher").await,
             [text("Blackwood")],
             "still pending: {still_pending}"
+        );
+    }
+}
+
+/// Stop after the migration has changed both schema and data. Preparation
+/// already committed two separate steps, each with an application hook.
+#[tokio::test]
+async fn failed_and_cancelled_migrations_keep_only_committed_preparation_steps() {
+    struct Interrupted {
+        cancel: bool,
+        reached: tokio::sync::Notify,
+    }
+
+    impl Migrations for Interrupted {
+        async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+            Upper::default().pending(conn).await
+        }
+
+        async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            Upper::default().run(conn).await?;
+            if self.cancel {
+                self.reached.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Err("migration interrupted".into())
+        }
+    }
+
+    for cancel in [false, true] {
+        let (path, mut conn) = database("interrupted", Some(registry(vec![books()]))).await;
+        exec(
+            &mut conn,
+            "INSERT INTO books (title) VALUES ('Romola'), ('Middlemarch')",
+        )
+        .await;
+        let mut config = Config::new(options(&path), registry(vec![books()]));
+        config.collect_rows = 1;
+        config.state_dir = Some(path.parent().unwrap().to_owned());
+        let migration = Interrupted {
+            cancel,
+            reached: tokio::sync::Notify::new(),
+        };
+        let mut opening = Box::pin(Library::open(
+            config.clone(),
+            Record { fail: false },
+            &migration,
+        ));
+        if cancel {
+            tokio::select! {
+                result = &mut opening => panic!("expected migration to pause: {result:?}"),
+                () = migration.reached.notified() => {}
+            }
+            drop(opening);
+            // Wait for the dropped connection to release the write lock.
+            exec(&mut conn, "BEGIN IMMEDIATE").await;
+            exec(&mut conn, "ROLLBACK").await;
+        } else {
+            assert!(
+                matches!(opening.await, Err(OpenError::Migrations(e)) if e.to_string() == "migration interrupted")
+            );
+        }
+
+        let replica = Replica::new(registry(vec![books()]));
+        assert!(!exists(&mut conn, "table", "shelves").await);
+        assert_eq!(titles(&mut conn).await, ["Romola", "Middlemarch"]);
+        assert!(!replica.suspended(&mut conn).await.unwrap());
+        // The final collection inside the failed transaction also ran the
+        // hook, but only the two earlier one-row steps can have survived.
+        let seen: Vec<i64> = sqlx::query_scalar("SELECT rows FROM seen ORDER BY rowid")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(seen, [1, 1]);
+        let queued = replica.outbox(&mut conn, u32::MAX).await.unwrap().changes;
+        assert_eq!(queued.iter().filter(|c| c.field == "title").count(), 2);
+        let opened = Library::open(config, (), &Upper::default()).await.unwrap();
+        assert!(opened.migrated);
+        opened.library.settle().await.unwrap();
+        assert_eq!(titles(&mut conn).await, ["ROMOLA", "MIDDLEMARCH"]);
+        assert_eq!(
+            replica.outbox(&mut conn, u32::MAX).await.unwrap().changes,
+            queued
         );
     }
 }
@@ -803,6 +885,7 @@ async fn schema_refusal_after_migration_rolls_back_the_rewrite_and_restores_capt
 }
 
 /// Records each step it sees in a table of the application's, then fails if told to.
+#[derive(Debug)]
 struct Record {
     fail: bool,
 }
@@ -1556,9 +1639,8 @@ async fn poll_then_drop(call: impl std::future::Future, polls: usize) -> bool {
     false
 }
 
-/// An open dropped wherever it waits, as by a timeout around it, leaves the library as it was
-/// before the open or as the open leaves it, never with capture suspended: what another
-/// connection writes after it is sent as written, and what the migrations rewrote never is.
+/// Dropping the open at any wait leaves the migration wholly committed
+/// or rolled back. Capture stays active and only application edits are sent.
 #[tokio::test]
 async fn an_open_dropped_part_way_leaves_the_library_as_before_or_opened() {
     for journal in ["wal", "delete"] {
