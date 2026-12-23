@@ -375,10 +375,17 @@ disappeared. Install again after changing indexes or opening a database
 installed by an older build, before making these writes.
 
 If a write explicitly supplies `NULL` for a `NOT NULL` column with a default,
-SQLite can substitute the default after capture runs. Capture checks every
-row matching the other columns in that unique index, which can mean the
-whole table for a single-column index. For large imports, omit the column
-on insert or supply the intended value directly to keep the lookup indexed.
+SQLite can substitute the default and recompute generated columns after
+capture runs. In that case capture checks every row matching the remaining
+ordinary columns in the unique index. SQLite does not list which inputs a
+generated column uses, so even an unrelated substitution can cause a full
+scan for an index on a generated column alone. For large imports, omit the
+column on insert or supply the intended value directly to keep the lookup
+indexed.
+
+If a unique generated column depends on an automatically assigned
+`INTEGER PRIMARY KEY`, enable recursive triggers on the writing connection.
+The final id can be unknown when capture looks for displaced rows.
 
 Capture also handles unique index terms such as `lower(email)` and
 `trim(upper(code))`. Each term can nest the one-argument SQLite functions

@@ -4317,3 +4317,105 @@ async fn unsupported_expression_indexes_leave_application_writes_alone() {
                     WHERE type='trigger' AND name GLOB 'fongo_items$replace_*'";
     assert_eq!(p.int(triggers).await, 0);
 }
+
+/// SQLite can recompute a generated index key after a BEFORE trigger
+/// has seen a non-null placeholder in place of the final default.
+#[tokio::test]
+async fn replace_recomputes_generated_unique_columns_after_default_substitution() {
+    for mode in ["VIRTUAL", "STORED"] {
+        for write in [
+            "INSERT OR REPLACE INTO items VALUES (2, NULL, 'live')",
+            "UPDATE OR REPLACE items SET code=NULL WHERE id=2",
+        ] {
+            let table = format!(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'x',
+                 title TEXT, normalized TEXT AS (lower(coalesce(code, 'pending'))) {mode})"
+            );
+            let schema = &[
+                table.as_str(),
+                "CREATE UNIQUE INDEX codes ON items(title, normalized) WHERE title IS NOT NULL",
+            ];
+            let world = World::new(18);
+            let mut peers = peers_in(&world, 2, schema, items).await;
+            let mut hub = Vec::new();
+            peers[0].run("PRAGMA recursive_triggers = OFF").await;
+            peers[0]
+                .run("INSERT INTO items VALUES (1,'X','live'), (2,'y','live'), (3,'X','other')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            world.later(5);
+            let p = &mut peers[0];
+            let removed = p.gid("items", 1).await;
+            p.run(write).await;
+            assert_eq!(p.lines(ITEM_ROWS).await, ["X other", "x live"]);
+            assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+            let sent = p.push_in_steps(&mut hub, 1).await;
+            assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, ITEM_ROWS).await,
+                ["X other", "x live"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn generated_unique_key_keeps_writes_without_substitution_indexed() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'x', title TEXT,
+                            normalized TEXT AS (lower(code)) UNIQUE)",
+    ];
+    let world = World::new(19);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run("INSERT INTO items VALUES (1,'X','old'), (2,'y','live')")
+        .await;
+    p.push(&mut Vec::new()).await;
+    p.run("BEGIN").await;
+    p.run(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+           INSERT INTO items(code,title) SELECT 'code' || i, 'live' FROM n",
+    )
+    .await;
+    let work = p.count_work().await;
+    p.run("INSERT INTO items(code,title) VALUES ('ordinary','new')")
+        .await;
+    p.run("UPDATE OR REPLACE items SET code='x' WHERE id=2")
+        .await;
+    support::lock(&mut p.conn).await.remove_progress_handler();
+    assert!(
+        work.load(Ordering::Relaxed) < 5,
+        "ordinary writes scanned the table"
+    );
+    p.run("ROLLBACK").await;
+
+    p.run("UPDATE OR REPLACE items SET code=NULL WHERE id=2")
+        .await;
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+    assert_eq!(p.lines(ITEM_ROWS).await, ["x live"]);
+}
+
+/// A BEFORE INSERT trigger cannot predict the allocated id. Recursive
+/// triggers report the actual deletion after SQLite has chosen it.
+#[tokio::test]
+async fn recursive_triggers_capture_generated_keys_based_on_an_allocated_id() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT, title TEXT,
+                            slot INTEGER AS (id % 2) UNIQUE)",
+    ];
+    let world = World::new(20);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    let mut hub = Vec::new();
+    p.run("PRAGMA recursive_triggers = ON").await;
+    p.run("INSERT INTO items(code,title) VALUES ('x','old'), ('y','kept')")
+        .await;
+    p.push(&mut hub).await;
+    let removed = p.gid("items", 1).await;
+    world.later(5);
+    p.run("REPLACE INTO items(code,title) VALUES ('z','new')")
+        .await;
+    assert_eq!(p.lines(ITEM_ROWS).await, ["y kept", "z new"]);
+    let sent = p.push_in_steps(&mut hub, 1).await;
+    assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+}

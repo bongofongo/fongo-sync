@@ -697,6 +697,7 @@ fn conflicts(
         let mut terms = Vec::new();
         let mut missing = Vec::new();
         let mut possible = Vec::new();
+        let mut generated = false;
         for part in &parts {
             let coll = as_text(&part[1])?;
             let (name, calls, close) = if part[0] == Value::Null {
@@ -724,15 +725,16 @@ fn conflicts(
                 quote(name),
                 quote(coll)
             );
-            if info
-                .iter()
-                .any(|col| col.name == name && col.required_default)
-            {
-                let null = format!("NEW.{} IS NULL", quote(name));
-                possible.push(format!("({null} OR {term})"));
-                missing.push(null);
-            } else {
-                possible.push(term.clone());
+            match info.iter().find(|col| col.name == name) {
+                Some(col) if col.required_default => {
+                    let null = format!("NEW.{} IS NULL", quote(name));
+                    possible.push(format!("({null} OR {term})"));
+                    missing.push(null);
+                }
+                Some(_) => possible.push(term.clone()),
+                // table_info omits generated columns. Even a non-NULL
+                // generated value can change after default substitution.
+                None => generated = true,
             }
             terms.push(term);
         }
@@ -757,8 +759,18 @@ fn conflicts(
         // column's default. The default can be volatile. Look at all rows
         // matching the other terms, without executing it ourselves. Keep the
         // fallback separate so ordinary writes still use the unique indexes.
+        if generated {
+            // SQLite does not list dependencies. Any required column
+            // with a default could feed the generated key.
+            missing = info
+                .iter()
+                .filter(|col| col.required_default)
+                .map(|col| format!("NEW.{} IS NULL", quote(&col.name)))
+                .collect();
+        }
         if !missing.is_empty() {
-            let fallback = format!("({}) AND {}", missing.join(" OR "), possible.join(" AND "));
+            possible.insert(0, format!("({})", missing.join(" OR ")));
+            let fallback = possible.join(" AND ");
             lookups.push(select(&source, &fallback));
         }
     }
