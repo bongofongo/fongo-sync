@@ -107,15 +107,40 @@ fn token_of(bytes: Option<Vec<u8>>) -> Result<Option<PartialToken>, Error> {
 
 const KEY: &str = "library = ?1 AND hash = ?2 AND size = ?3";
 
-/// Claims `file`'s row for the run `owner`, by the rule in the module documentation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Due,
+    Requested,
+    Local,
+}
+
+/// The local part of a download, also used without a transport or credentials.
+struct Local<'a> {
+    replica: &'a Replica,
+    library: LibraryId,
+    token: [u8; 16],
+    clock: &'a (dyn Fn() -> u64 + Sync),
+}
+
+impl Local<'_> {
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    fn backoff(&self, tries: i64, cap: u64) -> u64 {
+        self.now()
+            .saturating_add(queue::backoff(tries.saturating_add(1), cap))
+    }
+}
+
+/// Claims `file`'s row by the rule in the module documentation.
 async fn claim(
     conn: &mut SqliteConnection,
-    library: LibraryId,
+    run: &Local<'_>,
     file: &FileRef,
-    owner: &[u8; 16],
-    now: u64,
-    due_only: bool,
+    selection: Selection,
 ) -> Result<Claimed, Error> {
+    let (library, owner, now) = (run.library, &run.token, run.now());
     let fresh = PartialToken(random_request_nonce().map_err(|_| Error::Randomness)?);
     let size = size_of(file)?;
     write(conn, async |tx: &mut SqliteConnection| {
@@ -133,7 +158,7 @@ async fn claim(
             return Ok(Claimed::Gone);
         };
         let retry_at: i64 = r.try_get(7)?;
-        if due_only && retry_at > at(now) {
+        if selection == Selection::Due && retry_at > at(now) {
             return Ok(Claimed::Gone);
         }
         let chunks_done = queue::count_of(r.try_get(2)?)?;
@@ -144,6 +169,13 @@ async fn claim(
         let other = holder.is_some_and(|h| h != owner[..]);
         if other && until > at(now) {
             return Ok(Claimed::Busy { chunks_done });
+        }
+        // Local recovery cannot replace a possibly live writer or fetch
+        // missing chunks. A marked token is immutable even past its lease.
+        if selection == Selection::Local
+            && (partial.is_none() || (!accepting && (other || chunks_done == 0)))
+        {
+            return Ok(Claimed::Gone);
         }
         let (token, chunks_done, stale) = match partial {
             Some(token) if accepting || !other => (token, chunks_done, None),
@@ -177,8 +209,8 @@ async fn claim(
 
 /// Records that `chunks` chunks of `token`'s partial file are written and durable, renewing the
 /// lease; whether the row still names `token`, and so recorded anything.
-async fn progress<T: Transport, N: Fn() -> u64 + Sync>(
-    run: &Run<'_, T, N>,
+async fn progress(
+    run: &Local<'_>,
     conn: &mut SqliteConnection,
     file: &FileRef,
     token: &PartialToken,
@@ -266,8 +298,8 @@ enum Marked {
 /// In one transaction: whether the row still names `token` and the file is still wanted, and if
 /// so marks the row as being accepted with `token`. An unwanted file's row is deleted, guarded by
 /// `added`, or else stops naming `token`.
-async fn mark<T: Transport, N: Fn() -> u64 + Sync>(
-    run: &Run<'_, T, N>,
+async fn mark(
+    run: &Local<'_>,
     conn: &mut SqliteConnection,
     file: &FileRef,
     claim: &Claim,
@@ -324,8 +356,8 @@ async fn mark<T: Transport, N: Fn() -> u64 + Sync>(
 
 /// Forgets the row after the store accepted `token`'s partial file: deleted while queued no
 /// more times than the claim found, and otherwise left with no token, to be found held.
-async fn accepted<T: Transport, N: Fn() -> u64 + Sync>(
-    run: &Run<'_, T, N>,
+async fn accepted(
+    run: &Local<'_>,
     conn: &mut SqliteConnection,
     file: &FileRef,
     claim: &Claim,
@@ -420,7 +452,7 @@ pub async fn download<T: Transport, S: FileStore>(
                 break 'run;
             }
             let away = report.away;
-            let came = download_row(&run, conn, store, row, &mut report, true).await?;
+            let came = download_row(&run, conn, store, row, &mut report, Selection::Due).await?;
             if !matches!(came, Came::Gone) && report.away == away {
                 taken += 1;
             }
@@ -479,7 +511,7 @@ pub async fn fetch<T: Transport, S: FileStore>(
             store,
             &row,
             &mut TransferReport::default(),
-            false,
+            Selection::Requested,
         )
         .await?
     {
@@ -488,6 +520,78 @@ pub async fn fetch<T: Transport, S: FileStore>(
             chunks: queue::chunks_of(&file),
         });
     }
+    status(conn, library, file).await
+}
+
+/// Tries to finish a queued download using only local bytes, even during
+/// backoff. No request is sent or queued. Use the active library's ID and
+/// a clock giving Unix seconds. As with [`fetch`], the result describes the
+/// queue. Check [`FileStore::open`] for availability since [`FileStatus::Idle`]
+/// can also mean nothing wants the file.
+///
+/// A released partial keeps its complete chunks. If any are missing,
+/// [`download`] or [`fetch`] can resume it later. A live lease returns
+/// [`FileStatus::Downloading`]. After a crash only a token already marked
+/// for acceptance can be finished offline once the lease expires. The store
+/// must still pass the whole-file check. Store failures are handled as in
+/// [`download`].
+pub async fn finish_download<S: FileStore>(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    library: LibraryId,
+    store: &S,
+    now: impl Fn() -> u64 + Sync,
+    file: FileRef,
+) -> Result<FileStatus, Error> {
+    write(conn, async |tx: &mut SqliteConnection| {
+        state::ensure(tx, library).await
+    })
+    .await?;
+    let run = Local {
+        replica,
+        library,
+        clock: &now,
+        token: random_request_nonce().map_err(|_| Error::Randomness)?,
+    };
+    if let Some(row) = queue::row(conn, Queue::Downloads, library, &file).await? {
+        match claim(conn, &run, &file, Selection::Local).await? {
+            Claimed::Gone => {}
+            Claimed::Busy { chunks_done } => {
+                return Ok(FileStatus::Downloading {
+                    chunks_done,
+                    chunks: queue::chunks_of(&file),
+                });
+            }
+            Claimed::Mine(claim) => {
+                let result = match prepare(&run, conn, store, &row, &claim).await {
+                    Ok(Prepared::Ended(outcome)) => Ok(outcome),
+                    Ok(Prepared::Continue(..)) => {
+                        // Need more bytes. Preserve the original wait and try count.
+                        queue::release(conn, Queue::Downloads, library, &file, &run.token).await?;
+                        return status(conn, library, file).await;
+                    }
+                    Err(error) => Err(error),
+                };
+                record(
+                    &run,
+                    conn,
+                    &row,
+                    &claim,
+                    result,
+                    &mut TransferReport::default(),
+                )
+                .await?;
+            }
+        }
+    }
+    status(conn, library, file).await
+}
+
+async fn status(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    file: FileRef,
+) -> Result<FileStatus, Error> {
     Ok(queue::file_status(conn, library, &[file])
         .await?
         .pop()
@@ -504,22 +608,41 @@ enum Came {
     Worked,
 }
 
-/// Works on one row, where it is due or `due_only` is false.
+/// Works on a due row or one requested explicitly by the app.
 async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
     row: &Queued,
     report: &mut TransferReport,
-    due_only: bool,
+    selection: Selection,
 ) -> Result<Came, Error> {
-    let (library, owner) = (run.library, &run.token);
-    let claim = match claim(conn, library, &row.file, owner, run.now(), due_only).await? {
+    let local = Local {
+        replica: run.replica,
+        library: run.library,
+        token: run.token,
+        clock: run.rpc.now,
+    };
+    let claim = match claim(conn, &local, &row.file, selection).await? {
         Claimed::Gone => return Ok(Came::Gone),
         Claimed::Busy { chunks_done } => return Ok(Came::Busy(chunks_done)),
         Claimed::Mine(claim) => claim,
     };
-    let outcome = match download_one(run, conn, store, row, &claim, report).await {
+    let result = download_one(run, &local, conn, store, row, &claim, report).await;
+    record(&local, conn, row, &claim, result, report).await?;
+    Ok(Came::Worked)
+}
+
+async fn record(
+    run: &Local<'_>,
+    conn: &mut SqliteConnection,
+    row: &Queued,
+    claim: &Claim,
+    result: Result<Outcome, Error>,
+    report: &mut TransferReport,
+) -> Result<(), Error> {
+    let (library, owner) = (run.library, &run.token);
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) if not_now(&error) => Outcome::Away,
         Err(error) if file_failure(&error) => Outcome::Park(None, run.backoff(row.tries, DAY)),
@@ -554,11 +677,12 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         }
         Outcome::Stop(refusal) => report.stopped = Some(refusal),
     }
-    Ok(Came::Worked)
+    Ok(())
 }
 
 async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
-    run: &Run<'_, T, N>,
+    remote: &Run<'_, T, N>,
+    run: &Local<'_>,
     conn: &mut SqliteConnection,
     store: &S,
     row: &Queued,
@@ -566,78 +690,44 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     report: &mut TransferReport,
 ) -> Result<Outcome, Error> {
     let (file, library, token) = (row.file, run.library, &claim.token);
-    if let Some(stale) = &claim.stale {
-        discard_unnamed(store, &file, stale).await;
-    }
-    if store.open(&file).await.map_err(store_error)?.is_some() {
-        let_go(conn, store, library, &file, token, Some(claim.added)).await?;
-        return Ok(Outcome::Done);
-    }
-    if claim.accepting {
-        return accept_marked(run, conn, store, &file, claim).await;
-    }
-    let mode = run.replica.fetch_of(conn, &[file.hash]).await?[0];
-    if !wanted(mode, claim.requested) {
-        let_go(conn, store, library, &file, token, Some(claim.added)).await?;
-        return Ok(Outcome::Done);
-    }
+    let (local, done) = match prepare(run, conn, store, row, claim).await? {
+        Prepared::Ended(outcome) => return Ok(outcome),
+        Prepared::Continue(local, done) => (local, done),
+    };
     let damaged = || Outcome::Park(Some(FileRefusal::Damaged), run.backoff(row.tries, WEEK));
     let not_on_server =
         || Outcome::Park(Some(FileRefusal::NotOnServer), run.backoff(row.tries, DAY));
     let Ok(layout) = file.layout() else {
-        return Ok(Outcome::Park(Some(FileRefusal::TooLarge), run.now() + DAY));
+        return Ok(Outcome::Park(
+            Some(FileRefusal::TooLarge),
+            run.now().saturating_add(DAY),
+        ));
     };
     let info = BlobInfo::from(layout);
-    let id = run.id(&file);
-    let open_partial = async || {
-        let mut partial = store.partial(&file, token).await.map_err(store_error)?;
-        let len = partial.length().await.map_err(store_error)?;
-        Ok::<_, Error>((partial, len))
-    };
+    let id = remote.id(&file);
     let chunk_len = FILE_CHUNK_LEN as u64;
-    let mut done = claim.chunks_done.min(info.chunks);
-    // Reconcile recorded progress before a missing blob or failed request
-    // can leave the queue reporting bytes the store no longer has.
-    let local = if done > 0 {
-        let (partial, len) = open_partial().await?;
-        if len < (done * chunk_len).min(file.size) {
-            done = len / chunk_len;
-            if !progress(run, conn, &file, token, done).await? {
-                drop(partial);
-                discard_unnamed(store, &file, token).await;
-                return Ok(Outcome::Elsewhere);
-            }
-        }
-        Some((partial, len))
-    } else {
-        None
-    };
-    // A complete local copy only needs verification. For new downloads
-    // check the server before creating any partial file.
-    if done < info.chunks {
-        match run.get(Route::Blob(library, id)).await? {
-            Ok(body) => match serde_json::from_slice::<BlobInfo>(&body) {
-                Ok(answered) if answered == info => {}
-                _ => return Ok(damaged()),
-            },
-            Err(ErrorCode::BlobNotFound | ErrorCode::BlobIncomplete) => return Ok(not_on_server()),
-            Err(code) => return Err(refused(code)),
-        }
+    match remote.get(Route::Blob(library, id)).await? {
+        Ok(body) => match serde_json::from_slice::<BlobInfo>(&body) {
+            Ok(answered) if answered == info => {}
+            _ => return Ok(damaged()),
+        },
+        Err(ErrorCode::BlobNotFound | ErrorCode::BlobIncomplete) => return Ok(not_on_server()),
+        Err(code) => return Err(refused(code)),
     }
     let (mut partial, len) = match local {
         Some(opened) => opened,
-        None => open_partial().await?,
+        None => open_partial(store, &file, token).await?,
     };
     let want = (done * chunk_len).min(file.size);
     if len > want {
         partial.truncate(want).await.map_err(store_error)?;
     }
-    let opener = FileOpener::new(run.credentials.library(), file)
+    let opener = FileOpener::new(remote.credentials.library(), file)
         .map_err(|_| refused(ErrorCode::Internal))?;
     for n in done..info.chunks {
         let mut tries = 0;
         let plain = loop {
-            let stored = match run.get(Route::BlobChunk(library, id, n)).await? {
+            let stored = match remote.get(Route::BlobChunk(library, id, n)).await? {
                 Ok(stored) => stored,
                 Err(ErrorCode::BlobNotFound | ErrorCode::BlobIncomplete) => {
                     return Ok(not_on_server());
@@ -662,20 +752,107 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             return Ok(Outcome::Elsewhere);
         }
     }
-    if done == info.chunks {
-        // No chunk write above made a possible truncation durable.
-        partial.sync().await.map_err(store_error)?;
+    finish(
+        run,
+        conn,
+        store,
+        row,
+        claim,
+        partial,
+        info.chunks == 1 && done == 0,
+    )
+    .await
+}
+
+enum Prepared<P> {
+    Ended(Outcome),
+    Continue(Option<(P, u64)>, u64),
+}
+
+async fn open_partial<S: FileStore>(
+    store: &S,
+    file: &FileRef,
+    token: &PartialToken,
+) -> Result<(S::Partial, u64), Error> {
+    let mut partial = store.partial(file, token).await.map_err(store_error)?;
+    let len = partial.length().await.map_err(store_error)?;
+    Ok((partial, len))
+}
+
+async fn prepare<S: FileStore>(
+    run: &Local<'_>,
+    conn: &mut SqliteConnection,
+    store: &S,
+    row: &Queued,
+    claim: &Claim,
+) -> Result<Prepared<S::Partial>, Error> {
+    let (file, library, token) = (row.file, run.library, &claim.token);
+    if let Some(stale) = &claim.stale {
+        discard_unnamed(store, &file, stale).await;
     }
+    if store.open(&file).await.map_err(store_error)?.is_some() {
+        let_go(conn, store, library, &file, token, Some(claim.added)).await?;
+        return Ok(Prepared::Ended(Outcome::Done));
+    }
+    if claim.accepting {
+        return accept_marked(run, conn, store, &file, claim)
+            .await
+            .map(Prepared::Ended);
+    }
+    let mode = run.replica.fetch_of(conn, &[file.hash]).await?[0];
+    if !wanted(mode, claim.requested) {
+        let_go(conn, store, library, &file, token, Some(claim.added)).await?;
+        return Ok(Prepared::Ended(Outcome::Done));
+    }
+    let chunk_len = FILE_CHUNK_LEN as u64;
+    let chunks = queue::chunks_of(&file);
+    let mut done = claim.chunks_done.min(chunks);
+    // Reconcile recorded progress before a missing blob or failed request
+    // can leave the queue reporting bytes the store no longer has.
+    let local = if done > 0 {
+        let (mut partial, len) = open_partial(store, &file, token).await?;
+        if len < (done * chunk_len).min(file.size) {
+            done = len / chunk_len;
+            if !progress(run, conn, &file, token, done).await? {
+                drop(partial);
+                discard_unnamed(store, &file, token).await;
+                return Ok(Prepared::Ended(Outcome::Elsewhere));
+            }
+        }
+        if done == chunks {
+            if len > file.size {
+                partial.truncate(file.size).await.map_err(store_error)?;
+            }
+            // Also flush a truncation left by an earlier failed sync.
+            partial.sync().await.map_err(store_error)?;
+            return finish(run, conn, store, row, claim, partial, false)
+                .await
+                .map(Prepared::Ended);
+        }
+        Some((partial, len))
+    } else {
+        None
+    };
+    Ok(Prepared::Continue(local, done))
+}
+
+async fn finish<S: FileStore>(
+    run: &Local<'_>,
+    conn: &mut SqliteConnection,
+    store: &S,
+    row: &Queued,
+    claim: &Claim,
+    mut partial: S::Partial,
+    save_on_error: bool,
+) -> Result<Outcome, Error> {
+    let (file, library, token) = (row.file, run.library, &claim.token);
+    let damaged = || Outcome::Park(Some(FileRefusal::Damaged), run.backoff(row.tries, WEEK));
     // This run alone writes through `token`, and writes nothing more from here on.
     let whole = verified(&mut partial, &file).await;
     drop(partial);
     // A single chunk normally goes straight to marking the file. Save its
     // progress only on a read failure, avoiding another write on success.
-    if whole.is_err()
-        && info.chunks == 1
-        && done == 0
-        && !progress(run, conn, &file, token, 1).await?
-    {
+    if whole.is_err() && save_on_error && !progress(run, conn, &file, token, 1).await? {
         discard_unnamed(store, &file, token).await;
         return Ok(Outcome::Elsewhere);
     }
@@ -703,8 +880,8 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// after the mark. The partial file was checked whole and nothing wrote it since; it is read
 /// through again, and accepted if it matches. If it does not (the store lost it), the row stops
 /// naming it and the file is tried again from the start. A file no longer wanted is forgotten.
-async fn accept_marked<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
-    run: &Run<'_, T, N>,
+async fn accept_marked<S: FileStore>(
+    run: &Local<'_>,
     conn: &mut SqliteConnection,
     store: &S,
     file: &FileRef,

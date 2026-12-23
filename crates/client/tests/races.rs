@@ -425,6 +425,44 @@ async fn a_run_dropped_around_the_accept_is_finished_by_the_next() {
     }
 }
 
+#[tokio::test]
+async fn offline_recovery_respects_the_lease_then_finishes_a_marked_download() {
+    for step in [Step::Accept, Step::Accepted] {
+        let (server, mut b, file, data) = scene("offline-accept", ONE_CHUNK).await;
+        let gate = b.store.gate(step);
+        tokio::select! {
+            _ = run_download(&mut b, &server) => panic!("the run was not stopped"),
+            () = gate.reached() => {}
+        }
+        b.store.crash(false);
+        let token = b.token(&file).await.unwrap();
+        let before = server.with(|s| s.requests.len());
+        let finish = async |b: &mut Dev| {
+            fongo_sync_client::finish_download(
+                &mut b.other,
+                &b.replica,
+                b.credentials.library_id(),
+                &b.store,
+                || server.time(),
+                file,
+            )
+            .await
+            .unwrap()
+        };
+        assert!(matches!(
+            finish(&mut b).await,
+            FileStatus::Downloading { .. }
+        ));
+        assert_eq!(b.token(&file).await, Some(token));
+        server.advance(STALL);
+        assert_eq!(finish(&mut b).await, FileStatus::Idle);
+        assert_eq!(b.token(&file).await, None);
+        assert_eq!(server.with(|s| s.requests.len()), before);
+        assert_eq!(b.accept_calls(&file).len(), 1);
+        b.holds_only_verified(&file, &data);
+    }
+}
+
 /// A two-chunk download dropped after its first chunk, as in a crash, and taken over once its
 /// lease ran out: the next run starts a partial file of its own from the first chunk and
 /// discards the dropped run's. One that ended with an error instead lets go of the file, and the

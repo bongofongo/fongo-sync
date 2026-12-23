@@ -1082,8 +1082,18 @@ the app sees the remaining progress even if that request fails. Every
 chunk it writes is synced before progress is recorded. The final check covers
 both the retained and newly downloaded bytes. If the store becomes unavailable
 during this check, the next run can verify the complete local copy even if
-the server has since lost the attachment. The run still needs the server’s
-capabilities response with file support enabled.
+the server has since lost the attachment. Both `download` and `fetch` still need
+the server’s capabilities response with file support enabled.
+
+While offline, call `finish_download(conn, replica, library_id, store, now, file)`
+with a clock returning Unix seconds. It checks a queued file without a network
+request, even during backoff. It can finish a complete local copy after the
+store becomes available again. Missing chunks wait for a later online transfer.
+It never requests an on-demand file. Check `FileStore::open` before showing
+the attachment because `FileStatus::Idle` can also mean nothing is queued.
+A live lease returns `FileStatus::Downloading`. After a crash, offline recovery
+can finish a file marked for acceptance once the lease expires. An unmarked
+file left by a potentially active writer needs an online transfer to restart.
 
 A download is assembled in a partial file named by the content and a random token the client
 makes, and recorded on the file's queue row. The store must write a partial file only through

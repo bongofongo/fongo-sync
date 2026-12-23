@@ -86,7 +86,7 @@ pub enum FileStatus {
         refused: Option<FileRefusal>,
     },
     /// Another run is downloading the file now, `chunks_done` of `chunks` so far: only
-    /// [`crate::fetch`] says this, of a file it left to that run.
+    /// [`crate::fetch`] and [`crate::finish_download`] report this when leaving a file to that run.
     Downloading { chunks_done: u64, chunks: u64 },
 }
 

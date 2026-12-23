@@ -168,6 +168,19 @@ impl Dev {
             .collect()
     }
 
+    async fn offline(&mut self, file: FileRef, at: u64) -> FileStatus {
+        fongo_sync_client::finish_download(
+            &mut self.conn,
+            &self.replica,
+            self.credentials.library_id(),
+            &self.store,
+            || at,
+            file,
+        )
+        .await
+        .unwrap()
+    }
+
     async fn fetch(&mut self, server: &Server, file: FileRef) -> Result<FileStatus, Error> {
         fetch(
             &mut self.conn,
@@ -1308,6 +1321,94 @@ async fn a_complete_partial_is_verified_even_after_the_server_loses_the_blob() {
             assert_eq!(report.done, 1, "{size}: {report:?}");
             assert_eq!(b.store.get(&file), Some(content));
             assert_eq!(b.status(&[file]).await, [FileStatus::Idle]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn offline_recovery_does_not_request_an_on_demand_file() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let file = a.write("Romola", "text", &bytes(40, 123)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.offline(file, server.time()).await, FileStatus::Idle);
+    assert!(b.queue("fongo_client_downloads").await.is_empty());
+    assert!(!b.store.holds(&file));
+
+    // An explicit request remains queued if the store goes away during
+    // verification. The same offline call can now finish it.
+    b.store.with(|s| s.away_on_read = true);
+    assert!(matches!(
+        b.fetch(&server, file).await.unwrap(),
+        FileStatus::ToDownload {
+            requested: true,
+            chunks_done: 1,
+            ..
+        }
+    ));
+    b.store.with(|s| s.away_on_read = false);
+    assert_eq!(b.offline(file, server.time()).await, FileStatus::Idle);
+    assert_eq!(b.accepted(), [(file, true)]);
+}
+
+#[tokio::test]
+async fn offline_recovery_verifies_the_file_and_leaves_missing_chunks_for_later() {
+    for case in ["complete", "damaged", "short"] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let content = bytes(
+            39,
+            if case == "short" {
+                FILE_CHUNK_LEN + 75
+            } else {
+                127
+            },
+        );
+        let file = a.write("Romola", "cover", &content).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        b.store.with(|s| s.away_on_read = true);
+        assert_eq!(b.download(&server).await.unwrap().away, 1);
+        b.store.with(|s| {
+            s.away_on_read = false;
+            let (durable, _) = s.partials.values_mut().next().unwrap();
+            match case {
+                "damaged" => durable[1] ^= 1,
+                "short" => durable.truncate(FILE_CHUNK_LEN + 3),
+                _ => {}
+            }
+        });
+        b.store.crash(false);
+        let before = server.with(|s| s.requests.len());
+        let status = b.offline(file, server.time()).await;
+        assert_eq!(server.with(|s| s.requests.len()), before);
+        match case {
+            "damaged" => {
+                assert_eq!(status, to_download(false, Some(FileRefusal::Damaged)));
+                assert!(b.accepted().is_empty());
+            }
+            "short" => {
+                assert!(matches!(
+                    status,
+                    FileStatus::ToDownload {
+                        chunks_done: 1,
+                        chunks: 2,
+                        ..
+                    }
+                ));
+                let row = b.queue("fongo_client_downloads").await[0];
+                assert_eq!((row.tries, row.held), (0, false));
+                assert!(!b.store.holds(&file));
+                assert_eq!(b.download(&server).await.unwrap().done, 1);
+                assert_eq!(b.store.get(&file), Some(content));
+            }
+            _ => {
+                assert_eq!(status, FileStatus::Idle);
+                assert_eq!(b.store.get(&file), Some(content));
+                assert_eq!(b.offline(file, server.time()).await, FileStatus::Idle);
+                assert_eq!(b.accepted(), [(file, true)]);
+            }
         }
     }
 }
