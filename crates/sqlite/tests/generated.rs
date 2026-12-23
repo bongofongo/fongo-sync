@@ -740,50 +740,98 @@ fn replacing_both() -> [(&'static str, Vec<&'static str>, fongo_sync_sqlite::Reg
     ]
 }
 
-/// What each way of replacing a row at its own key sends, with `PRAGMA recursive_triggers` as
-/// given.
-async fn replaced_at_own_key(recursive: &str) -> Vec<String> {
-    let mut sent_by = Vec::new();
+/// With recursive triggers off only the changed field is sent. With them
+/// on, SQLite fires DELETE and INSERT. A minted id changes, but a natural
+/// key derives the same id, so that row is restored without a tombstone.
+async fn replaced_at_own_key(recursive: bool) {
+    use fongo_sync_sqlite::core::{DELETED, Value};
+    use support::peer::{same_everywhere, settle};
+
     for (kind, schema, registry) in replacing_both() {
-        let mut peer = steady_one(&schema, registry).await;
-        peer.run(&format!("PRAGMA recursive_triggers = {recursive}"))
+        let mut peers = steady(2, &schema, || registry.clone()).await;
+        peers[0]
+            .run(if recursive {
+                "PRAGMA recursive_triggers = ON"
+            } else {
+                "PRAGMA recursive_triggers = OFF"
+            })
             .await;
-        peer.run("INSERT INTO t (id, u, v) VALUES (1, 'a', 'x')")
+        peers[0]
+            .run("INSERT INTO t (id, u, v) VALUES (1, 'a', 'x')")
             .await;
         let mut log = Vec::new();
-        peer.push(&mut log).await;
-        for replace in [
-            "INSERT OR REPLACE INTO t (id, u, v) VALUES (1, 'a', 'z')",
-            "REPLACE INTO t (id, u, v) VALUES (1, 'a', 'w')",
+        settle(&mut peers, &mut log).await;
+        let key = if kind == "minted" { "[1]" } else { r#"["a"]"# };
+        let mut old = log[0].gid;
+        for (sql, value, recreated) in [
+            (
+                "INSERT OR REPLACE INTO t VALUES (1, 'a', 'z')",
+                Some("z"),
+                recursive,
+            ),
+            ("REPLACE INTO t VALUES (1, 'a', 'w')", Some("w"), recursive),
+            ("REPLACE INTO t (id,u) VALUES (1,'a')", None, recursive),
+            (
+                "DELETE FROM t WHERE id=1; INSERT INTO t VALUES (1, 'a', 'y')",
+                Some("y"),
+                true,
+            ),
         ] {
-            peer.run(replace).await;
-            let sent = peer.push(&mut log).await;
-            let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
-            sent_by.push(format!("{kind}, {replace}: {fields:?}"));
+            let writer = &mut peers[0];
+            writer.run(sql).await;
+            let sent = writer.push_in_steps(&mut log, 1).await;
+            let new = writer
+                .replica
+                .gid_for_key(&mut writer.conn, "t", key)
+                .await
+                .unwrap()
+                .unwrap();
+            let minted = recreated && kind == "minted";
+            assert_eq!(old != new, minted, "{kind}, {sql}");
+            let mut expected = Vec::new();
+            if minted {
+                expected.push((old, DELETED, Value::Int(1)));
+            }
+            if recreated {
+                expected.push((new, DELETED, Value::Int(0)));
+                expected.push((new, "u", Value::Text("a".into())));
+            }
+            // A fresh minted record can omit a NULL. A known natural
+            // record needs an explicit reset to clear the previous value.
+            if let Some(v) = value {
+                expected.push((new, "v", Value::Text(v.into())));
+            } else if !minted {
+                expected.push((new, "v", Value::Null));
+            }
+            let changes: Vec<_> = sent
+                .iter()
+                .map(|c| (c.gid, c.field.as_str(), c.value.clone()))
+                .collect();
+            assert_eq!(changes, expected, "{kind}, {sql}");
+
+            // Let the new fields arrive before the old row gives up the
+            // unique value. Then replay the whole batch through settle.
+            for change in sent.iter().rev() {
+                peers[1].apply(std::slice::from_ref(change)).await;
+            }
+            settle(&mut peers, &mut log).await;
+            assert_eq!(
+                same_everywhere(&mut peers, "SELECT u || coalesce(v,'-') FROM t").await,
+                [format!("a{}", value.unwrap_or("-"))]
+            );
+            old = new;
         }
     }
-    sent_by
 }
 
-/// A row `REPLACE` writes at its own key, where SQLite runs no delete trigger for the row it
-/// replaces, is an edit of that row: only its changed fields are sent, as for an update, in a
-/// minted collection and a natural one. A permanent rule.
 #[tokio::test]
 async fn a_row_replace_makes_at_its_own_key_is_an_edit_of_the_old_one() {
-    for sent in replaced_at_own_key("OFF").await {
-        assert!(sent.ends_with(r#": ["v"]"#), "{sent}");
-    }
+    replaced_at_own_key(false).await;
 }
 
-/// The same rule where SQLite runs the delete trigger for the row a replace removes, as an
-/// application that replaces rows of a table with a unique index must have it do: the kernel
-/// then collects a removal and a new record, as for a DELETE and an INSERT.
 #[tokio::test]
-#[ignore = "known gap: with recursive_triggers on, a REPLACE at a row's own key is collected as a removal and a new record"]
-async fn a_row_replace_makes_at_its_own_key_with_recursive_triggers_is_an_edit() {
-    for sent in replaced_at_own_key("ON").await {
-        assert!(sent.ends_with(r#": ["v"]"#), "{sent}");
-    }
+async fn a_same_key_replace_with_recursive_triggers_matches_delete_then_insert() {
+    replaced_at_own_key(true).await;
 }
 
 /// At GEN_SEED=424242 a row was made naming another deleted before the next

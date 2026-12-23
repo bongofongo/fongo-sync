@@ -356,12 +356,16 @@ triggers. Reopening an unchanged database can therefore avoid a schema
 change and keep prepared statements valid.
 
 For routine edits use an upsert (`INSERT … ON CONFLICT DO UPDATE`) or an `UPDATE`.
-With `PRAGMA recursive_triggers` off, a row `REPLACE` writes at its own key
-is an edit of the record there, and only its
-changed fields are sent, since SQLite runs no delete trigger for the row it replaces. That rule
-is permanent: later versions keep it. With the pragma on, `REPLACE` at a row's own key is a
-delete and a create: the record there is removed and a new one made at its key, as for a
-`DELETE` and an `INSERT`.
+With `PRAGMA recursive_triggers` off, a `REPLACE` at a row's own key is an
+edit of the record there. SQLite skips the delete trigger, so sync keeps
+the record's ID and sends only changed fields. This rule is permanent.
+
+With recursive triggers on, a same-key `REPLACE` has the effect of a
+`DELETE` and an `INSERT` collected together. For a minted key, sync deletes
+the old record and creates one with a new sync ID even when the local
+integer ID stays the same. A natural key derives the same sync ID again.
+Sync restores that record and sends its replacement values, including
+explicit NULLs to clear old values on ordinary last-write-wins fields.
 
 With recursive triggers off, SQLite skips the delete trigger when another row
 takes a unique value. At install, the replica adds capture for unique indexes
