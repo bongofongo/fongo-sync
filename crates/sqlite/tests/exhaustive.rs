@@ -255,6 +255,19 @@ impl Peer {
         }
     }
 
+    async fn write(&mut self, replica: usize, write: Write) -> Result<(), String> {
+        for sql in write.sql(replica) {
+            sqlx::query(&sql)
+                .execute(&mut self.conn)
+                .await
+                .map_err(|e| format!("replica {replica} executing {sql}: {e}"))?;
+        }
+        if write == Write::Fold {
+            self.fold().await?;
+        }
+        Ok(())
+    }
+
     /// Declares the first and the last shelf one; a refusal must leave everything as it was.
     async fn fold(&mut self) -> Result<(), String> {
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM shelves ORDER BY id")
@@ -389,9 +402,7 @@ async fn run(
     }
     let mut batches: Vec<Vec<Change>> = Vec::new();
     if copied {
-        for sql in Write::MakeShelf.sql(0) {
-            let _ = sqlx::query(&sql).execute(&mut peers[0].conn).await;
-        }
+        peers[0].write(0, Write::MakeShelf).await?;
         peers[0].send(&mut batches).await?;
         peers[0].has = vec![true];
         world.hold(true);
@@ -409,18 +420,10 @@ async fn run(
     let first = batches.len();
     for (step, op) in script.iter().enumerate() {
         let done = match *op {
-            Op::Write(r, w) => {
-                for sql in w.sql(r) {
-                    let _ = sqlx::query(&sql).execute(&mut peers[r].conn).await;
-                }
-                if w == Write::Fold
-                    && let Err(e) = peers[r].fold().await
-                {
-                    Err(e)
-                } else {
-                    peers[r].send(&mut batches).await
-                }
-            }
+            Op::Write(r, w) => match peers[r].write(r, w).await {
+                Ok(()) => peers[r].send(&mut batches).await,
+                Err(e) => Err(e),
+            },
             Op::Take(r, n) => peers[r].take(&batches, first + n, !copied).await,
         };
         done.map_err(|e| format!("after step {step}, {op:?}: {e}"))?;
@@ -564,6 +567,29 @@ fn every_short_script(copied: bool) {
             runs.len()
         );
     }
+}
+
+#[tokio::test]
+async fn a_failed_statement_cannot_pass_as_an_empty_write() {
+    let world = World::new(0);
+    let mut peer = Peer::new(&world, 0, None).await;
+    // A valid edit on an empty shelf can affect no rows.
+    peer.write(0, Write::RenameShelf).await.unwrap();
+    sqlx::query(
+        "CREATE TEMP TRIGGER stop_book BEFORE INSERT ON books
+         BEGIN SELECT RAISE(ABORT, 'book interrupted'); END",
+    )
+    .execute(&mut peer.conn)
+    .await
+    .unwrap();
+    let error = peer.write(0, Write::MakeShelf).await.unwrap_err();
+    assert!(error.contains("book interrupted"), "{error}");
+    assert!(error.contains("INSERT INTO books"), "{error}");
+    let tags: i64 = sqlx::query_scalar("SELECT count(*) FROM tags")
+        .fetch_one(&mut peer.conn)
+        .await
+        .unwrap();
+    assert_eq!(tags, 0, "no statement after the failure should run");
 }
 
 /// What [`canonical`] rests on: a script whose first write, by a replica holding nothing, is any
