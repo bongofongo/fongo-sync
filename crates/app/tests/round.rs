@@ -382,6 +382,144 @@ async fn rescan_after_reopening_recovers_both_unique_conflicts_and_their_childre
 }
 
 #[tokio::test]
+async fn bulk_edit_and_rescan_commit_together_or_leave_no_changes() {
+    use fongo_sync_app::{Due, Scheduler};
+    use fongo_sync_client::sqlite::Collected;
+
+    struct Reject(AtomicBool);
+    impl Hooks for Reject {
+        async fn after(&self, _: &mut SqliteConnection, _: &Collected) -> Result<(), BoxError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err("reject scan".into());
+            }
+            Ok(())
+        }
+    }
+    async fn replace(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+        sqlx::query("PRAGMA recursive_triggers = OFF")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE OR REPLACE books SET title = 'winner', year = 1 WHERE id = 2")
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let peer = shelf("bulk-peer", join(&server, &first).await.unwrap()).await;
+    let a = shelf_with("bulk", first, Reject(AtomicBool::new(false)), |_| {}).await;
+    let id = a.credentials.library_id();
+    let mut db = a.conn().await;
+    let replica = a.library.replica();
+    let scheduler = Scheduler::new(&a.dir, id, "1").with_clock(|| 1_700_000_000_000);
+    let now = || server.time();
+    assert!(matches!(
+        a.library
+            .edit_and_rescan(id, now, None, async |_| panic!("sync is off"))
+            .await,
+        Err(SyncError::Off)
+    ));
+    a.exec("CREATE UNIQUE INDEX by_year ON books(year)").await;
+    a.exec("INSERT INTO books VALUES (1, 'one', 1), (2, 'two', 2)")
+        .await;
+    scheduler
+        .sync_if_due(&mut db, replica, async |_| a.sync(&server).await)
+        .await
+        .unwrap();
+    peer.sync(&server).await.unwrap();
+    let requests = server.requests();
+    a.library.hooks().0.store(true, Ordering::SeqCst);
+    let result = a
+        .library
+        .edit_and_rescan(id, now, Some(&scheduler), replace)
+        .await;
+    assert!(matches!(result, Err(SyncError::Prepare(Problem::Hook(_)))));
+    a.library.hooks().0.store(false, Ordering::SeqCst);
+    assert_eq!(titles(&peer).await, ["one", "two"]);
+    assert_eq!(
+        scheduler
+            .schedule(&mut db, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .why,
+        Some(Due::Idle)
+    );
+    assert!(
+        replica
+            .outbox(&mut db, u32::MAX)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+
+    let result = a
+        .library
+        .edit_and_rescan(id, now, None, async |conn| {
+            replace(conn).await?;
+            sqlx::query("INSERT OR ROLLBACK INTO books (year) VALUES (1)")
+                .execute(conn)
+                .await?;
+            Ok(())
+        })
+        .await;
+    assert!(
+        matches!(&result, Err(SyncError::Prepare(Problem::Database(sqlx::Error::Database(e))))
+        if e.is_unique_violation()),
+        "{result:?}"
+    );
+
+    let result = a
+        .library
+        .edit_and_rescan(id, now, None, async |conn| {
+            replace(conn).await?;
+            let _ = sqlx::query("COMMIT").execute(conn).await;
+            Ok(())
+        })
+        .await;
+    assert!(matches!(result, Err(SyncError::Prepare(Problem::Hook(_)))));
+    let reached = Notify::new();
+    let mut editing = Box::pin(a.library.edit_and_rescan(id, now, None, async |conn| {
+        replace(conn).await?;
+        reached.notify_one();
+        std::future::pending().await
+    }));
+    tokio::select! {
+        result = &mut editing => panic!("expected a paused edit: {result:?}"),
+        () = reached.notified() => {}
+    }
+    drop(editing);
+    let local: Vec<String> = sqlx::query_scalar("SELECT title FROM books ORDER BY id")
+        .fetch_all(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(local, ["one", "two"]);
+    let report = a
+        .library
+        .edit_and_rescan(id, now, Some(&scheduler), replace)
+        .await
+        .unwrap();
+    assert!(report.produced > 0);
+    assert_eq!(
+        scheduler
+            .schedule(&mut db, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .why,
+        Some(Due::Notified)
+    );
+    assert_eq!(server.requests(), requests);
+    scheduler
+        .sync_if_due(&mut db, replica, async |_| a.sync(&server).await)
+        .await
+        .unwrap();
+    peer.sync(&server).await.unwrap();
+    assert_eq!(titles(&peer).await, ["winner"]);
+}
+
+#[tokio::test]
 async fn rescan_checks_capture_and_client_layout_before_hooks() {
     let server = TestServer::new();
     let a = shelf_with(
@@ -1438,6 +1576,20 @@ async fn a_schema_upgrade_during_a_pull_leaves_the_batch_for_the_new_app() {
     assert_eq!(
         result.unwrap_err().ended(),
         Ended::Stopped(fongo_sync_app::Stop::NeedsUpdate)
+    );
+    let refused = receiver
+        .library
+        .edit_and_rescan(
+            id,
+            || server.time(),
+            None,
+            async |_| panic!("the app schema is too new"),
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(SyncError::Prepare(Problem::Hook(e)))
+        if e.is::<fongo_sync_app::NewerSchema>()),
+        "{refused:?}"
     );
     assert_eq!(
         fongo_sync_client::cursor(&mut db, id).await.unwrap(),

@@ -405,7 +405,14 @@ impl<H: Hooks> Library<H> {
         let pacer = self.pacer();
         pacer.ready().await;
         let prepared = match self
-            .file_step(conn, Step::Prepare, credentials.library_id(), now, None)
+            .file_step(
+                conn,
+                Step::Prepare,
+                credentials.library_id(),
+                now,
+                None,
+                async |_| Ok(()),
+            )
             .await
         {
             Ok(collected) => collected,

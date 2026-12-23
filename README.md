@@ -320,17 +320,37 @@ names key columns without changing them (`SET k = k, n = n + 1`, a write of ever
 minted key moved costs 8% more; and an install costs 43% more at each open, for 40
 collections, and 28% more the first time.
 
-An application edits a row with an upsert (`INSERT … ON CONFLICT DO UPDATE`) or an `UPDATE`, not
-with `REPLACE`. The rule for `REPLACE` is stated for `PRAGMA recursive_triggers` off, SQLite's
-default: a row `REPLACE` writes at its own key is an edit of the record there, and only its
+For routine edits use an upsert (`INSERT … ON CONFLICT DO UPDATE`) or an `UPDATE`.
+With `PRAGMA recursive_triggers` off, a row `REPLACE` writes at its own key
+is an edit of the record there, and only its
 changed fields are sent, since SQLite runs no delete trigger for the row it replaces. That rule
 is permanent: later versions keep it. With the pragma on, `REPLACE` at a row's own key is a
 delete and a create: the record there is removed and a new one made at its key, as for a
-`DELETE` and an `INSERT`. An application that uses `REPLACE`, or an insert or update
-`OR REPLACE`, on a synced table with a unique index all the same must write with the pragma on:
-with it off SQLite runs no trigger for a row such a statement removes because another row takes
-its value, so the removal is never collected and the row stays on the other devices. With it on
-the removal is sent as a delete.
+`DELETE` and an `INSERT`. Enable recursive triggers on the writing connection
+for automatic capture of rows removed by `REPLACE` or `OR REPLACE` at a
+different key. With recursive triggers off, SQLite skips the delete trigger
+when another row takes a unique value. The deleted row can remain on peers.
+
+For a bulk import that needs same-key edits with recursive triggers off,
+an app that has already synced can run the edit and scan in one transaction.
+
+```rust
+let report = library.edit_and_rescan(library_id, now, Some(&scheduler), async |db| {
+    sqlx::query("UPDATE OR REPLACE books SET year = ? WHERE id = ?")
+        .bind(year)
+        .bind(book_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}).await?;
+```
+
+Use the supplied connection and let the library commit. The callback runs
+under SQLite’s write lock after the schema check. A failed scan rolls back
+the import too. This operation scans all registered tables and collects
+unrelated pending edits. Use it only when the resulting rows, including
+any cascading deletes, reflect the intended changes. If interrupted during
+commit, check the stored rows before repeating the import.
 
 If a write already bypassed capture, use `Replica::rescan` with the installed registry
 before the next sync. For example, after a `REPLACE` removed a different row without

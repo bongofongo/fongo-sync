@@ -998,6 +998,57 @@ impl<H: Hooks> Library<H> {
         now: impl Fn() -> u64,
         scheduler: Option<&Scheduler>,
     ) -> Result<Collected, SyncError> {
+        self.rescan_with(library, now, scheduler, async |_| Ok(()))
+            .await
+    }
+
+    /// Runs a bulk edit and [`Self::rescan`] in one write transaction.
+    /// Use this for imports that can bypass capture, such as SQLite
+    /// `UPDATE OR REPLACE` with recursive triggers off. The scan compares
+    /// all registered tables, including unrelated pending edits. Prefer
+    /// ordinary captured writes for routine edits.
+    ///
+    /// The callback runs once after membership, capture and schema checks,
+    /// before the scan's hooks. Use the supplied connection for application
+    /// data only and propagate SQL errors. Leave transaction management to
+    /// the library. A failed edit, hook, scan or file queue update rolls
+    /// back the edit. If interrupted during commit, inspect the local rows
+    /// before retrying. No network requests are made by the library.
+    pub async fn edit_and_rescan(
+        &self,
+        library: LibraryId,
+        now: impl Fn() -> u64,
+        scheduler: Option<&Scheduler>,
+        edit: impl AsyncFnOnce(&mut SqliteConnection) -> Result<(), sqlx::Error>,
+    ) -> Result<Collected, SyncError> {
+        self.rescan_with(library, now, scheduler, async move |conn| {
+            self.hooks
+                .check_schema(conn)
+                .await
+                .map_err(|e| SyncError::Prepare(Problem::Hook(e)))?;
+            let guard = fence::raise(conn).await.map_err(SyncError::Database)?;
+            let result = edit(conn).await;
+            let refused = guard.lift(conn).await.map_err(SyncError::Database)?;
+            // An OR ROLLBACK error also ends the transaction. Preserve the
+            // original SQL error when the callback passed it through.
+            result.map_err(|e| SyncError::Prepare(Problem::of_sql(e)))?;
+            if refused.is_some() {
+                return Err(SyncError::Prepare(Problem::Hook(
+                    "the bulk edit attempted a forbidden transaction or connection change".into(),
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn rescan_with(
+        &self,
+        library: LibraryId,
+        now: impl Fn() -> u64,
+        scheduler: Option<&Scheduler>,
+        edit: impl AsyncFnOnce(&mut SqliteConnection) -> Result<(), SyncError>,
+    ) -> Result<Collected, SyncError> {
         let _turn = self.paced_turn().await;
         let _lock = self.sync_lock()?;
         let mut conn = self
@@ -1005,7 +1056,7 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(SyncError::Database)?;
         let result = self
-            .file_step(&mut conn, Step::Rescan, library, now, scheduler)
+            .file_step(&mut conn, Step::Rescan, library, now, scheduler, edit)
             .await;
         maintenance_result(&mut conn, library, result).await
     }
@@ -1019,6 +1070,7 @@ impl<H: Hooks> Library<H> {
         library: LibraryId,
         now: impl Fn() -> u64,
         scheduler: Option<&Scheduler>,
+        edit: impl AsyncFnOnce(&mut SqliteConnection) -> Result<(), SyncError>,
     ) -> Result<Collected, SyncError> {
         let database = |error| match step {
             Step::Prepare => SyncError::Prepare(Problem::of_sql(error)),
@@ -1051,6 +1103,7 @@ impl<H: Hooks> Library<H> {
             fongo_sync_client::cursor(&mut tx, library)
                 .await
                 .map_err(SyncError::Client)?;
+            edit(&mut tx).await?;
             Kernel::Current
         } else {
             match kernel_state(&mut tx, &self.replica)
