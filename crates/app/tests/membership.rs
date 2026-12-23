@@ -364,6 +364,178 @@ async fn two_apps_recover_a_lost_append_over_http_after_reopening() {
     assert_eq!(server.devices(), 2);
 }
 
+/// Stop the child without dropping its scheduler, database or sync lock.
+/// The second exit is after acceptance but before the client sees the reply.
+struct ExitAtAppend {
+    http: HttpTransport,
+    phase: String,
+}
+
+impl Transport for ExitAtAppend {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let append = Endpoint::of(&request) == Endpoint::Append;
+        if append && self.phase == "before" {
+            std::process::exit(71);
+        }
+        let response = self.http.send(request).await?;
+        if append && self.phase == "after" {
+            assert!((200..300).contains(&response.status));
+            std::process::exit(72);
+        }
+        Ok(response)
+    }
+}
+
+/// One cold start of one device. Only the directory, loopback address and
+/// fault point cross the process boundary. The app loads its identity from disk.
+async fn sync_child(dir: PathBuf) {
+    use fongo_sync_app::{IfDue, Scheduler};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let addr: std::net::SocketAddr = std::env::var("FONGO_HTTP_ADDR").unwrap().parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    let url = format!("http://{addr}");
+    let store = IdentityFile::new(&dir);
+    let own = store.peek().await.unwrap().unwrap();
+    assert_eq!(own.server, url);
+    let scheduler = Scheduler::new(&dir, own.library, "1.0");
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir);
+    let opened = Library::open(config, (), &()).await.unwrap();
+    assert!(opened.problem.is_none(), "{:?}", opened.problem);
+    let library = opened.library;
+    let mut conn = library.connect().await.unwrap();
+    let transport = ExitAtAppend {
+        http: HttpTransport::new(Origin::parse(&url).unwrap()).unwrap(),
+        phase: std::env::var("FONGO_HTTP_PHASE").unwrap(),
+    };
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let result = scheduler
+        .sync_if_due(&mut conn, library.replica(), async |_| {
+            library.sync_stored(&transport, &store, now, &mut ()).await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(result, IfDue::Ran(_)));
+    assert!(
+        library
+            .replica()
+            .undelivered(&mut conn)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn two_apps_recover_across_process_exits_over_http() {
+    if let Some(dir) = std::env::var_os("FONGO_HTTP_CHILD_DIR") {
+        return sync_child(dir.into()).await;
+    }
+
+    let server = TestServer::new();
+    let listener = server.serve().unwrap();
+    let url = listener.url();
+    let http = HttpTransport::new(Origin::parse(&url).unwrap()).unwrap();
+    let now = || server.time();
+    let first = shelf("http-exit-a", &["Middlemarch"]).await;
+    let second = shelf("http-exit-b", &[]).await;
+    let a = IdentityFile::new(&first.dir);
+    let b = IdentityFile::new(&second.dir);
+    let created = first
+        .library
+        .create(&http, &url, &a, None, now)
+        .await
+        .unwrap();
+    let code = created.credentials.recovery_code();
+    second
+        .library
+        .join(&http, &url, &b, &code, now)
+        .await
+        .unwrap();
+    for (device, store) in [(&first, &a), (&second, &b)] {
+        device
+            .library
+            .sync_stored(&http, store, now, &mut ())
+            .await
+            .unwrap();
+        assert_eq!(device.titles().await, ["Middlemarch"]);
+    }
+
+    // Offline inserts collide on the local key and refer to the same synced owner.
+    let offline = server.requests();
+    for (device, body) in [(&first, "chapter one"), (&second, "chapter two")] {
+        sqlx::query("INSERT INTO notes (id, body, book_id) SELECT 1, ?, id FROM books")
+            .bind(body)
+            .execute(&mut device.conn().await)
+            .await
+            .unwrap();
+        device.library.settle().await.unwrap();
+    }
+    assert_eq!(server.requests(), offline);
+    let dirs = [first.dir, second.dir];
+    drop((first.library, second.library, a, b, http));
+    let run = |dir: &Path, phase: &str, expected: i32| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "two_apps_recover_across_process_exits_over_http",
+                "--nocapture",
+            ])
+            .env("FONGO_HTTP_CHILD_DIR", dir)
+            .env("FONGO_HTTP_ADDR", listener.addr().to_string())
+            .env("FONGO_HTTP_PHASE", phase)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{phase}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let initial = server.log_len();
+    run(&dirs[0], "before", 71);
+    assert_eq!(server.log_len(), initial);
+    run(&dirs[0], "after", 72);
+    assert!(server.log_len() > initial);
+    // The protocol permits the server to keep a repeated envelope.
+    server.repeat_last(1);
+    let accepted = server.log_len();
+    run(&dirs[1], "sync", 0);
+    let both = server.log_len();
+    assert!(both > accepted);
+    for dir in &dirs {
+        run(dir, "sync", 0);
+        let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT title, body FROM notes LEFT JOIN books ON books.id = notes.book_id ORDER BY body"
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("Middlemarch".to_owned(), "chapter one".to_owned()),
+                ("Middlemarch".to_owned(), "chapter two".to_owned()),
+            ]
+        );
+        let books: i64 = sqlx::query_scalar("SELECT count(*) FROM books")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(books, 1);
+    }
+    assert_eq!(server.log_len(), both);
+    assert_eq!(server.devices(), 2);
+}
+
 /// A join keeps the rows here and sends them, brings in the library's, and is repeated with the
 /// same credentials when its answer was lost.
 #[tokio::test]

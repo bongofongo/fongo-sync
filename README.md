@@ -893,10 +893,17 @@ resume from the committed changes.
 
 To try two app instances on one machine, run
 `cargo test --locked -p fongo-sync-app --test membership two_apps_recover`.
-The [test](crates/app/tests/membership.rs) needs a loopback port. Each instance has its own
-database and identity file. Both write offline, the server accepts a write and drops the reply,
-and the first instance reopens. The test checks that both see each book once and that retrying
-leaves the server log unchanged.
+The [tests](crates/app/tests/membership.rs) use a loopback HTTP server and separate
+SQLite databases and identity files. One drops the reply to a successful append
+and checks that retrying leaves the server log unchanged.
+
+The other runs automatic sync in fresh child processes. Both devices add a note
+offline using the same local ID for different notes on one shared book. The
+first app exits before sending, restarts and exits after the server accepts its
+write but before the client records the reply. The server repeats that entry.
+On restart, both apps must have one book with both notes, empty outboxes and no
+further growth in the server log. This exercises process restarts on one host.
+Physical devices and a deployed server are separate tests.
 
 ```
 make check
