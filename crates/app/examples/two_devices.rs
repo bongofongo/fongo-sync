@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use fongo_sync_app::{BoxError, Config, Hooks, IdentityFile, Library, Migrations, SyncError};
+use fongo_sync_app::{
+    BoxError, Config, Hooks, IdentityFile, Library, Migrations, NewerSchema, SyncError,
+};
 use fongo_sync_client::sqlite::{Collection, Registry};
 use fongo_sync_client::{Credentials, Error as ClientError};
 use fongo_sync_testkit::{Endpoint, TestServer};
@@ -26,10 +28,18 @@ async fn version(db: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
 impl Migrations for Schema {
     async fn pending(&self, db: &mut SqliteConnection) -> Result<bool, BoxError> {
         let current = version(db).await?;
-        if !(0..=*self as i64).contains(&current) {
+        let known = *self as i64;
+        if current > known {
+            return Err(NewerSchema {
+                found: current,
+                known,
+            }
+            .into());
+        }
+        if current < 0 {
             return Err(format!("unsupported books schema version {current}").into());
         }
-        Ok(current < *self as i64)
+        Ok(current < known)
     }
 
     async fn run(&self, db: &mut SqliteConnection) -> Result<(), BoxError> {
@@ -415,8 +425,8 @@ async fn an_open_device_stops_before_syncing_a_newer_app_schema() -> Result<(), 
     let requests = server.requests();
     let stale = desktop.edit(sqlx::query("DELETE FROM books")).await;
     assert_eq!(
-        stale.unwrap_err().to_string(),
-        "unsupported books schema version 3"
+        stale.unwrap_err().downcast_ref::<NewerSchema>(),
+        Some(&NewerSchema { found: 3, known: 2 })
     );
     assert_eq!(
         desktop.books().await?,
@@ -437,7 +447,7 @@ async fn an_open_device_stops_before_syncing_a_newer_app_schema() -> Result<(), 
     for result in [desktop.sync(&server).await, scan.map(drop), purge.map(drop)] {
         assert!(
             matches!(&result, Err(SyncError::Prepare(fongo_sync_app::Problem::Hook(e)))
-                if e.to_string() == "unsupported books schema version 3"),
+                if e.downcast_ref::<NewerSchema>() == Some(&NewerSchema { found: 3, known: 2 })),
             "{result:?}"
         );
     }
@@ -477,8 +487,8 @@ async fn an_older_open_app_cannot_overwrite_an_edit_after_upgrade() -> Result<()
         [("Romola".into(), "George Eliot".into())]
     );
     assert_eq!(
-        stale.unwrap_err().to_string(),
-        "unsupported books schema version 2"
+        stale.unwrap_err().downcast_ref::<NewerSchema>(),
+        Some(&NewerSchema { found: 2, known: 1 })
     );
     Ok(())
 }
@@ -504,5 +514,55 @@ async fn a_restored_older_database_requires_reopening_before_edits() -> Result<(
         reopened.books().await?,
         [("Romola".into(), "George Eliot".into())]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_schema_upgrade_stops_automatic_sync_until_the_app_updates() -> Result<(), BoxError> {
+    use fongo_sync_app::{Due, Scheduler, Status, Stop};
+
+    let desktop_dir = tempfile::tempdir()?;
+    let phone_dir = tempfile::tempdir()?;
+    let server = TestServer::new();
+    let desktop = Device::open(desktop_dir.path(), Schema::V2).await?;
+    let phone = Device::open(phone_dir.path(), Schema::V2).await?;
+    let id = pair(&desktop, &phone, &server).await?.library_id();
+    let mut db = phone.library.connect().await?;
+    sqlx::query("PRAGMA user_version = 3")
+        .execute(&mut db)
+        .await?;
+    let replica = phone.library.replica();
+    let scheduler = |version| Scheduler::new(phone_dir.path(), id, version);
+    let old = scheduler("2.0");
+    let requests = server.requests();
+    let result = old
+        .sync_if_due(&mut db, replica, async |_| phone.sync(&server).await)
+        .await;
+    assert!(matches!(
+        result,
+        Err(SyncError::Prepare(fongo_sync_app::Problem::Hook(_)))
+    ));
+    assert_eq!(server.requests(), requests);
+    assert_eq!(
+        old.health().borrow().status,
+        Status::Stopped(Stop::NeedsUpdate)
+    );
+    drop(old);
+
+    let same = scheduler("2.0")
+        .schedule(&mut db, replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (same.why, same.next_at, same.backoff),
+        (Some(Due::Stopped), None, None)
+    );
+    let updated = scheduler("3.0")
+        .schedule(&mut db, replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.why, Some(Due::Open));
     Ok(())
 }

@@ -134,6 +134,7 @@ impl SyncFailure for SyncError {
         let stop = match self {
             SyncError::Busy => return Ended::NoAttempt,
             SyncError::Client(e) => return e.ended(),
+            SyncError::Prepare(Problem::Hook(e)) => Stop::of_application(e.as_ref()),
             SyncError::Prepare(Problem::NewerKernel { .. } | Problem::NewerApplication { .. }) => {
                 Some(Stop::NeedsUpdate)
             }

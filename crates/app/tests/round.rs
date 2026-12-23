@@ -972,7 +972,13 @@ fn a_newer_database_also_stops_a_sync_finishing_a_move() {
         field: "review".into(),
     };
     let identity = |error| SyncError::Identity(Box::new(error));
+    let schema = || {
+        fongo_sync_client::Error::Application(
+            fongo_sync_app::NewerSchema { found: 2, known: 1 }.into(),
+        )
+    };
     for error in [
+        identity(MembershipError::Move(schema())),
         SyncError::Kernel(newer()),
         identity(MembershipError::NewerKernel { found: 1000 }),
         identity(MembershipError::Kernel(newer())),
@@ -987,6 +993,17 @@ fn a_newer_database_also_stops_a_sync_finishing_a_move() {
         );
     }
     assert_eq!(identity(MembershipError::NoIdentity).ended(), Ended::Failed);
+}
+
+#[test]
+fn an_ordinary_hook_error_still_backs_off_even_with_the_same_message() {
+    let message = fongo_sync_app::NewerSchema { found: 2, known: 1 }.to_string();
+    for error in [
+        SyncError::Prepare(Problem::Hook(message.clone().into())),
+        SyncError::Client(fongo_sync_client::Error::Application(message.into())),
+    ] {
+        assert_eq!(error.ended(), Ended::Failed);
+    }
 }
 
 /// A database locked through every try fails the sync as busy, a failure the schedule backs off
@@ -1261,7 +1278,11 @@ async fn a_schema_upgrade_during_a_pull_leaves_the_batch_for_the_new_app() {
                 .fetch_one(conn)
                 .await?;
             if version > 1 {
-                return Err("newer books schema".into());
+                return Err(fongo_sync_app::NewerSchema {
+                    found: version,
+                    known: 1,
+                }
+                .into());
             }
             Ok(())
         }
@@ -1300,8 +1321,12 @@ async fn a_schema_upgrade_during_a_pull_leaves_the_batch_for_the_new_app() {
     gated.open.notify_one();
     let result = pull.await;
     assert!(
-        matches!(&result, Err(SyncError::Client(fongo_sync_client::Error::Application(e))) if e.to_string() == "newer books schema"),
+        matches!(&result, Err(SyncError::Client(fongo_sync_client::Error::Application(e))) if e.is::<fongo_sync_app::NewerSchema>()),
         "{result:?}"
+    );
+    assert_eq!(
+        result.unwrap_err().ended(),
+        Ended::Stopped(fongo_sync_app::Stop::NeedsUpdate)
     );
     assert_eq!(
         fongo_sync_client::cursor(&mut db, id).await.unwrap(),

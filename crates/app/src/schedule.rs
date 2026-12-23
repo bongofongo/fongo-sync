@@ -145,7 +145,8 @@ pub enum Stop {
     /// renewed, which another device may do.
     LibraryLapsed,
     /// This build cannot sync the library: the server serves only newer protocols, or a newer
-    /// build wrote the database's sync tables or a registry with fields this one lacks. It ends
+    /// build wrote the database's sync tables or a registry with fields this one lacks,
+    /// or the app reported [`crate::NewerSchema`]. It ends
     /// once the application runs as another version than the one refused
     /// ([`Scheduler::new`]).
     NeedsUpdate,
@@ -173,9 +174,16 @@ impl Stop {
                 Some(Stop::NeedsUpdate)
             }
             ClientError::Database(error) => Self::of_kernel(error),
+            ClientError::Application(error) => Self::of_application(error.as_ref()),
             ClientError::LogFault(fault) => Some(Stop::LogFault { at: fault.seq() }),
             _ => None,
         }
+    }
+
+    pub(crate) fn of_application(error: &(dyn std::error::Error + 'static)) -> Option<Stop> {
+        error
+            .is::<crate::NewerSchema>()
+            .then_some(Stop::NeedsUpdate)
     }
 
     pub(crate) fn of_kernel(error: &sqlite::Error) -> Option<Stop> {

@@ -20,6 +20,19 @@ use crate::{Pacer, Scheduler};
 /// An error of the application's, from its [`Hooks`] or [`Migrations`].
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// A newer application schema that this build cannot sync. Return this
+/// error directly in a [`BoxError`] from [`Hooks::check_schema`] to stop
+/// scheduled syncs with [`crate::Stop::NeedsUpdate`]. For a transient
+/// failure reading the version, return the underlying error instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("application schema version {found} is newer than supported version {known}")]
+pub struct NewerSchema {
+    /// Schema version recorded in the database.
+    pub found: i64,
+    /// Latest schema version supported by this build.
+    pub known: i64,
+}
+
 /// Rows the install at open collects: it is there to install, and leaves collecting to
 /// [`Library::settle`] and to syncs, which pace their steps.
 pub const OPEN_STEP_ROWS: usize = 1;
@@ -94,7 +107,8 @@ pub trait Hooks: Send + Sync + 'static {
     /// [`OpenError::CannotResume`], respectively.
     /// An error aborts the step as [`Problem::Hook`] or, inside a client
     /// transaction, [`fongo_sync_client::Error::Application`]. Earlier
-    /// commits stand. Direct application SQL must do its own checks.
+    /// commits stand. Return [`NewerSchema`] when sync requires an app
+    /// update. Direct application SQL must do its own checks.
     fn check_schema(
         &self,
         conn: &mut SqliteConnection,

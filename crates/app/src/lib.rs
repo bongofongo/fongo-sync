@@ -55,8 +55,8 @@ pub use identity::{
 pub use keychain::SystemKeychain;
 pub use keychain::{Keychain, KeychainError, MemoryKeychain};
 pub use library::{
-    BoxError, Config, Hooks, Library, Migrations, OPEN_STEP_ROWS, OpenError, Opened, Problem,
-    Settled,
+    BoxError, Config, Hooks, Library, Migrations, NewerSchema, OPEN_STEP_ROWS, OpenError, Opened,
+    Problem, Settled,
 };
 pub use membership::{CredentialStore, Identity, MembershipError, Peeked, Purpose, Registration};
 pub use moving::Remake;

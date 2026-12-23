@@ -51,6 +51,14 @@ batch again. Earlier committed batches stay committed. The check is
 optional and defaults to doing nothing. Implement it as a read-only
 check that also allows collection from the old schema before migrations.
 
+When an app update is required, return `Err(NewerSchema { found, known }.into())`
+from `Hooks::check_schema`, as the example does for a newer `user_version`.
+The scheduler recognizes the boxed `fongo_sync_app::NewerSchema` during
+preparation, a pull or completion of a stored move. It records
+`Stop::NeedsUpdate` across restarts of the same app version. Pass the
+updated app version to `Scheduler::new` to clear that stop. Return other
+errors directly for temporary failures so automatic sync can retry.
+
 On a synced database the migration transaction checks the source schema
 even when the kernel layout is too old to collect pending edits. A refusal
 returns `OpenError::CannotPause` before the migration runs. A second check
