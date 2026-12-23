@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 
-use fongo_sync_client::protocol::{FileRef, LibraryId};
+use fongo_sync_client::protocol::{ContentHash, FileRef, LibraryId};
 use fongo_sync_client::{
     Credentials, Error, FileStatus, FileStore, TransferReport, Transport, finish_download,
     recoverable_downloads,
@@ -165,6 +165,48 @@ impl<H: Hooks> Library<H> {
             store,
             now,
             file,
+        )
+        .await;
+        let _ = conn.close().await;
+        result.map_err(SyncError::Client)
+    }
+
+    /// Lists distinct content hashes still awaiting upload, including parked
+    /// uploads, in hash order. This local snapshot needs no network. Keep
+    /// these contents even if no current row names them. Absence from this
+    /// list alone never authorizes deletion. See [`Self::may_drop`].
+    pub async fn queued_uploads(&self, library: LibraryId) -> Result<Vec<ContentHash>, Error> {
+        let mut conn = self.connect().await?;
+        let result = fongo_sync_client::queued_uploads(&mut conn, library).await;
+        let _ = conn.close().await;
+        result
+    }
+
+    /// Checks which completed local copies the application may remove now.
+    /// Answers follow the input order, including duplicates. This may query
+    /// the server and never deletes files. Uses the same clock and membership
+    /// rules as [`Self::upload`].
+    ///
+    /// Keep the bytes on error or a false answer. Coordinate local edits
+    /// with removal and never cache a positive answer. A new reference can
+    /// still race with server deletion after this check. See
+    /// [`fongo_sync_client::may_drop`] for the full conditions and limits.
+    pub async fn may_drop<T: Transport>(
+        &self,
+        transport: &T,
+        credentials: &Credentials,
+        now: impl Fn() -> u64 + Sync,
+        hashes: &[ContentHash],
+    ) -> Result<Vec<bool>, SyncError> {
+        let _guard = self.transfer_guard()?;
+        let mut conn = self.transfer_connection(credentials.library_id()).await?;
+        let result = fongo_sync_client::may_drop(
+            &mut conn,
+            self.replica(),
+            transport,
+            credentials,
+            now,
+            hashes,
         )
         .await;
         let _ = conn.close().await;

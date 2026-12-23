@@ -1559,6 +1559,20 @@ and clears the entry without requesting its chunks. The three methods return
 `SyncError::Off` before network access if the database lacks sync state for
 the supplied library.
 
+To manage space used by completed files, check the upload queue locally and
+ask which copies can be removed now. Both methods leave the files in place.
+
+```rust
+let pending = library.queued_uploads(credentials.library_id()).await?;
+let allowed = library.may_drop(&transport, &credentials, &now, &[file.hash]).await?;
+```
+
+Keep all contents in `pending`, including parked uploads. An empty queue alone
+does not authorize deletion. `may_drop` uses the same transfer lock and
+membership checks as `upload` and can contact the server. Keep the copy on
+error or a false answer. Coordinate edits and removal in the app and never
+cache a positive answer. Use `fetch` to restore an on-demand copy later.
+
 App transfers and offline recovery share access while leave and library moves
 require exclusive access. A conflict returns `MembershipError::Busy` for a
 membership change or `SyncError::Busy` for an online transfer. Offline recovery

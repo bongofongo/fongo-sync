@@ -189,6 +189,19 @@ async fn app_transfers_require_local_sync_state_before_contacting_the_server() {
     let requests = server.requests();
     let clock = || server.time();
     for (library, credentials) in [(&a.library, &foreign), (&b.library, &b.credentials)] {
+        assert!(
+            library
+                .queued_uploads(credentials.library_id())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            library
+                .may_drop(&server, credentials, clock, &[file.hash])
+                .await,
+            Err(SyncError::Off)
+        ));
         assert!(matches!(
             library
                 .upload(&server, credentials, &source, clock, 1)
@@ -280,12 +293,32 @@ async fn app_fetch_on_demand_can_publish_alongside_row_sync() {
 
     let (server, a, b, source, file) = synced_cover(b"on demand").await;
     let clock = || server.time();
+    let id = a.credentials.library_id();
+    let requests = server.requests();
+    assert_eq!(a.library.queued_uploads(id).await.unwrap(), [file.hash]);
+    assert_eq!(
+        a.library
+            .may_drop(&server, &a.credentials, clock, &[file.hash])
+            .await
+            .unwrap(),
+        [false]
+    );
+    assert_eq!(server.requests(), requests);
     let sent = a
         .library
         .upload(&server, &a.credentials, &source, clock, 1)
         .await
         .unwrap();
     assert_eq!(sent.done, 1);
+    // The writer still names this cover in an automatic field.
+    assert!(a.library.queued_uploads(id).await.unwrap().is_empty());
+    assert_eq!(
+        a.library
+            .may_drop(&server, &a.credentials, clock, &[file.hash])
+            .await
+            .unwrap(),
+        [false]
+    );
     let registry = Registry::new(vec![
         Collection::minted("books", "books", "id")
             .field("title")
@@ -293,7 +326,7 @@ async fn app_fetch_on_demand_can_publish_alongside_row_sync() {
     ])
     .unwrap();
     let mut config = Config::new(options(&b.dir.join("library.db")), registry);
-    config.state_dir = Some(b.dir);
+    config.state_dir = Some(b.dir.clone());
     drop(b.library);
     let reader = Library::open(config, (), &()).await.unwrap().library;
     reader
@@ -332,6 +365,49 @@ async fn app_fetch_on_demand_can_publish_alongside_row_sync() {
     gate.release();
     assert_eq!(fetch.await.unwrap(), FileStatus::Idle);
     assert_eq!(target.get(&file).as_deref(), Some(b"on demand".as_slice()));
+
+    // Only the on-demand reader may let go of its copy. An unknown
+    // file between two identical requests must stay on the device.
+    let hashes = [file.hash, FileRef::of(b"never uploaded").hash, file.hash];
+    assert_eq!(
+        reader
+            .may_drop(&server, &b.credentials, clock, &hashes)
+            .await
+            .unwrap(),
+        [true, false, true]
+    );
+    assert!(target.holds(&file));
+    target.evict(&file);
+    assert_eq!(
+        reader
+            .fetch(&server, &b.credentials, &target, clock, file)
+            .await
+            .unwrap(),
+        FileStatus::Idle
+    );
+    assert_eq!(target.get(&file).as_deref(), Some(b"on demand".as_slice()));
+
+    // A concurrent edit invalidates the entire answer. The server
+    // request must exclude leave, without holding a SQLite write lock.
+    let identity = fongo_sync_app::IdentityFile::new(&b.dir);
+    server.hold_nth_on(Endpoint::Query, 1);
+    let mut advice = Box::pin(reader.may_drop(&server, &b.credentials, clock, &hashes));
+    tokio::select! {
+        result = &mut advice => panic!("expected server check: {result:?}"),
+        () = server.held() => {}
+    }
+    assert!(matches!(
+        reader.leave(&identity).await,
+        Err(fongo_sync_app::MembershipError::Busy)
+    ));
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Romola', ?)")
+        .bind(file.encode())
+        .execute(&mut reader.connect().await.unwrap())
+        .await
+        .unwrap();
+    server.release();
+    assert_eq!(advice.await.unwrap(), [false; 3]);
+    assert!(target.holds(&file));
 }
 
 /// Use the app's HTTP transport for membership, sync and file transfers.
