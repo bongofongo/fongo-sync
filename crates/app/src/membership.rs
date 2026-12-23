@@ -294,6 +294,10 @@ pub enum MembershipError {
     /// destination can be reused on retry.
     #[error("the library could not be moved")]
     Move(#[source] ClientError),
+    /// The application rejected the schema before registration. A stored
+    /// attempt or hosted approval remains available to a compatible build.
+    #[error("the application's schema check prevented registration")]
+    Schema(#[source] BoxError),
     /// The server registered the device, but the first step of change capture failed: sync is
     /// off, with the identity still stored as an attempt; calling again registers the same
     /// credentials, which registers nothing twice, and installs.
@@ -370,6 +374,9 @@ impl<H: Hooks> Library<H> {
     /// own, through [`Library::settle`] or each sync's rounds. From the first step on the library
     /// syncs; start its schedule anew ([`crate::Scheduler::anew`]). Takes the turn and the sync
     /// lock as [`Library::sync`] does.
+    /// [`Hooks::check_schema`] runs before storing the attempt or asking
+    /// the server ([`MembershipError::Schema`]) and again under the install
+    /// lock ([`MembershipError::Install`] with [`Problem::Hook`]).
     pub async fn create<T: Transport, S: CredentialStore>(
         &self,
         transport: &T,
@@ -556,6 +563,18 @@ impl<H: Hooks> Library<H> {
             .map_err(MembershipError::Kernel)
     }
 
+    /// Release the snapshot before any store or network calls. Installation
+    /// checks the schema again in its own write transaction.
+    pub(crate) async fn check_registration_schema(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<(), MembershipError> {
+        let mut read = conn.begin().await.map_err(MembershipError::Database)?;
+        let result = self.hooks().check_schema(&mut read).await;
+        read.rollback().await.map_err(MembershipError::Database)?;
+        result.map_err(MembershipError::Schema)
+    }
+
     async fn register<T: Transport, S: CredentialStore>(
         &self,
         transport: &T,
@@ -589,6 +608,7 @@ impl<H: Hooks> Library<H> {
         if self.installed(conn).await? {
             return Err(MembershipError::AlreadySyncs);
         }
+        self.check_registration_schema(conn).await?;
         drop_next(store).await?;
         let purpose = match ask {
             Ask::Create { .. } => Purpose::Create,

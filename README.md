@@ -914,6 +914,18 @@ before replacing or removing its identity file. The same applies when a
 filesystem error prevents reading that file. Fix the I/O problem and retry.
 Explicit removal still works for files that can be read but cannot be decoded.
 
+Before `Library::create` or `Library::join` stores an attempt or contacts
+the server, it calls `Hooks::check_schema` in a read transaction. A refusal
+returns `MembershipError::Schema` and preserves any previous attempt. For
+a hosted create, the app also checks before starting a link and before
+requesting an entitlement. If the schema changes while approval is pending,
+a compatible app can resume from the saved grant with `Library::poll_link`.
+
+Installation repeats the check under the write lock. If the server has
+already registered the device and this check fails, the app returns
+`MembershipError::Install` with `Problem::Hook`. Retry the same operation
+from a compatible build to reuse the saved identity.
+
 With sync installed, `Library::leave` checks both the kernel and client
 table layouts before touching the credential store. A newer client layout
 returns `MembershipError::Client` with `NewerClientTables`. The app checks

@@ -618,6 +618,7 @@ impl<H: Hooks> Library<H> {
                 }
                 identity.credentials.library_id()
             } else {
+                self.check_registration_schema(&mut conn).await?;
                 drop_next(store).await?;
                 let stored = store.load().await.map_err(MembershipError::Store)?;
                 if let Some(stored) = &stored {
@@ -1193,6 +1194,7 @@ impl<H: Hooks> Library<H> {
         if identity.purpose != Purpose::Create {
             return Err(MembershipError::NotLinked);
         }
+        self.check_registration_schema(&mut conn).await?;
         let token = self
             .token_for(site, store, &identity, &grant, false)
             .await?;

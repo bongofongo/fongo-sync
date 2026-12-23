@@ -802,6 +802,63 @@ fn linked(polled: Result<LinkPolled, MembershipError>) -> Identity {
     }
 }
 
+#[tokio::test]
+async fn a_newer_schema_blocks_hosted_creation_and_keeps_an_approved_grant_for_retry() {
+    struct Guard;
+    impl fongo_sync_app::Hooks for Guard {
+        async fn check_schema(&self, conn: &mut sqlx::SqliteConnection) -> Result<(), BoxError> {
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(conn)
+                .await?;
+            if version > 1 {
+                return Err("unsupported books schema".into());
+            }
+            Ok(())
+        }
+    }
+
+    let h = Hosting::new();
+    let d = device("schema-link").await;
+    let mut config = Config::new(options(&d.dir.join("library.db")), registry());
+    config.state_dir = Some(d.dir.clone());
+    let old = Library::open(config, Guard, &()).await.unwrap().library;
+    let mut conn = d.library.connect().await.unwrap();
+    sqlx::query("PRAGMA user_version = 2")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let start = || old.start_link(&h.hosted, SERVER, &d.store, "Study");
+    assert!(matches!(start().await, Err(MembershipError::Schema(_))));
+    assert!(d.store.load().await.unwrap().is_none());
+    assert!(h.site.started().is_empty());
+
+    sqlx::query("PRAGMA user_version = 1")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    start().await.unwrap();
+    let id = h.site.started()[0];
+    sqlx::query("PRAGMA user_version = 2")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    h.site.approve();
+    let result = old
+        .poll_link(&h.hosted, &*h.server, &d.store, || h.time())
+        .await;
+    assert!(
+        matches!(result, Err(MembershipError::Schema(_))),
+        "{result:?}"
+    );
+    assert_eq!(h.site.count(Step::Entitlement), 0);
+    assert!(h.server.libraries().is_empty());
+    assert_eq!(d.stage().await, Some(LinkStage::Confirmed));
+    let created = linked(d.poll(&h).await);
+    assert_eq!(created.credentials.library_id(), id);
+    assert_eq!(h.site.count(Step::Entitlement), 1);
+    assert_eq!(h.site.started(), [id]);
+}
+
 /// The whole flow: a code to show, pending until the user confirms, then the library created
 /// with a token the grant fetched, and renewed through the grant later. The polling code, the
 /// grant and the tokens are in no file and nothing shown; the grant is in the keychain, with the

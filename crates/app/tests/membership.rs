@@ -1022,6 +1022,84 @@ async fn only_an_unfinished_attempt_of_the_same_kind_is_repeated() {
     );
 }
 
+struct BooksSchema;
+
+impl Hooks for BooksSchema {
+    async fn check_schema(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(conn)
+            .await?;
+        if version > 1 {
+            return Err("unsupported books schema".into());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_newer_app_schema_blocks_create_and_join_before_storage_or_registration() {
+    let server = TestServer::new();
+    let owner = shelf("schema-owner", &[]).await;
+    let code = owner
+        .create(&server)
+        .await
+        .unwrap()
+        .credentials
+        .recovery_code();
+    let d = shelf_with("schema-before-register", &["Romola"], BooksSchema).await;
+    sqlx::query("PRAGMA user_version = 2")
+        .execute(&mut d.conn().await)
+        .await
+        .unwrap();
+    let requests = server.requests();
+    for result in [d.create(&server).await, d.join(&server, &code).await] {
+        assert!(matches!(result, Err(MembershipError::Schema(_))));
+    }
+    assert_eq!(server.requests(), requests);
+    assert_eq!(d.store.writes.load(Ordering::SeqCst), 0);
+    assert!(d.store.kept().is_none());
+    assert_eq!(d.installed().await, Installed::Absent);
+}
+
+#[tokio::test]
+async fn a_schema_change_during_create_preserves_the_attempt_for_a_compatible_app() {
+    let server = TestServer::new();
+    let d = shelf_with("schema-during-register", &["Romola"], BooksSchema).await;
+    server.hold_on(Endpoint::Create);
+    let upgrade = async {
+        server.held().await;
+        sqlx::query("PRAGMA user_version = 2")
+            .execute(&mut d.conn().await)
+            .await
+            .unwrap();
+        server.release();
+    };
+    let (result, ()) = tokio::join!(d.create(&server), upgrade);
+    assert!(matches!(
+        result,
+        Err(MembershipError::Install(Problem::Hook(_)))
+    ));
+    let saved = d.store.kept().unwrap();
+    assert_eq!(saved.registration, Registration::Pending);
+    assert_eq!(d.installed().await, Installed::Absent);
+    let requests = server.requests();
+    assert!(matches!(
+        d.create(&server).await,
+        Err(MembershipError::Schema(_))
+    ));
+    assert_eq!(server.requests(), requests);
+    let mut config = Config::new(options(&d.dir.join("library.db")), registry());
+    config.state_dir = Some(d.dir.clone());
+    let updated = Library::open(config, (), &()).await.unwrap().library;
+    let created = updated
+        .create(&server, SERVER, &d.store, None, || server.time())
+        .await
+        .unwrap();
+    assert_eq!(library_of(&created), library_of(&saved));
+    assert_eq!((server.libraries().len(), server.devices()), (1, 1));
+    assert_ne!(d.installed().await, Installed::Absent);
+}
+
 /// Fails the first install step once.
 #[derive(Default)]
 struct FailsOnce {
