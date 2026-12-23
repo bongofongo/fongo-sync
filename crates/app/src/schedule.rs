@@ -146,9 +146,9 @@ pub enum Stop {
     LibraryLapsed,
     /// This build cannot sync the library: the server serves only newer protocols, or a newer
     /// build wrote the database's sync tables or a registry with fields this one lacks,
-    /// or the app reported [`crate::NewerSchema`]. It ends
-    /// once the application runs as another version than the one refused
-    /// ([`Scheduler::new`]).
+    /// or the app reported [`crate::NewerSchema`]. Only the refused
+    /// application version is stopped ([`Scheduler::new`]). A success
+    /// on another version leaves that warning in place.
     NeedsUpdate,
     /// The server's log is not the one this device read or wrote
     /// ([`fongo_sync_client::LogFault`]), found at position `at`.
@@ -437,7 +437,7 @@ impl Scheduler {
     /// The schedule of `library` kept in `state_dir`, a directory of the application's that
     /// holds nothing else of this library's. A schedule found there for another library is not
     /// this one's, but for the per-device setting. `version` is the application's own: a refusal
-    /// for want of an update ([`Stop::NeedsUpdate`]) ends once it changes. With the default
+    /// for want of an update ([`Stop::NeedsUpdate`]) applies only to that version. With the default
     /// policy and the system clock.
     pub fn new(
         state_dir: impl Into<PathBuf>,
@@ -1071,8 +1071,8 @@ impl Scheduler {
             kept.ended_at = Some(finished);
             kept.success_generation = NonZeroU64::new(state.file_generation + 1);
             kept.failures = 0;
-            kept.stopped = None;
-            kept.stopped_at = None;
+            // No stop applies to this build. Preserve any update warning
+            // for a different build that still uses the same directory.
             retry = true;
         } else if state.kept.failures > 0
             && let Some(failed_at) = state.kept.ended_at
@@ -1135,7 +1135,7 @@ impl Scheduler {
         }
     }
 
-    /// The stop that still stands: one for want of an update ends with the update.
+    /// The stop that applies to this version of the application.
     fn stop_of(&self, kept: &Kept) -> Option<Stop> {
         kept.stopped.as_ref().and_then(|s| s.stop(&self.version))
     }
@@ -1627,7 +1627,12 @@ impl Run {
     /// run was in progress. A setting change alone advances only generation.
     fn superseded(&self, state: &State, ended: Option<Ended>) -> bool {
         let kept = &state.kept;
-        if state.stops != self.stops {
+        // A warning for another version can coexist with our success or
+        // retry. Still check for intervening successes and newer retries.
+        let other_version = kept.stopped.is_some() && self.scheduler.stop_of(kept).is_none();
+        if state.stops != self.stops
+            && !(other_version && matches!(ended, None | Some(Ended::Failed)))
+        {
             // Preserve the whole newer schedule, including its write mark.
             // A stronger refusal still wins, even if another process
             // cleared a lapse after we observed it.
@@ -1704,8 +1709,10 @@ impl Run {
             None => {
                 kept.success_generation = NonZeroU64::new(next);
                 kept.failures = 0;
-                kept.stopped = None;
-                kept.stopped_at = None;
+                if scheduler.stop_of(kept).is_some() {
+                    kept.stopped = None;
+                    kept.stopped_at = None;
+                }
             }
             Some(_) => {
                 kept.failures = kept.failures.saturating_add(1);

@@ -56,7 +56,7 @@ from `Hooks::check_schema`, as the example does for a newer `user_version`.
 The scheduler recognizes the boxed `fongo_sync_app::NewerSchema` during
 preparation, a pull or completion of a stored move. It records
 `Stop::NeedsUpdate` across restarts of the same app version. Pass the
-updated app version to `Scheduler::new` to clear that stop. Return other
+updated app version to `Scheduler::new` so that build can sync. Return other
 errors directly for temporary failures so automatic sync can retry.
 
 On a synced database the migration transaction checks the source schema
@@ -1030,7 +1030,11 @@ refusal such as device removal still stops automatic sync. If overlapping
 checks report both a subscription lapse and device removal, the device stays
 removed regardless of which process saves its result first. A lapse cleared
 by another process cannot mask a device removal reported by a running sync.
-An update warning applies only to the refused app version. A stop that
+An update warning applies only to the refused app version. If two versions
+share the same schedule, a successful sync on the other version leaves the
+warning in place. An overlapping warning for one version still lets the
+other record its success or retry deadline. A successful manual sync on
+the refused version can clear its warning. A stop that
 survives an update, such as device removal, takes precedence over that
 warning when syncs overlap, a manual retry fails, or the running scheduler
 reads a damaged schedule. A successful manual sync can still clear a stop

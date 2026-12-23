@@ -2728,6 +2728,82 @@ async fn a_newer_refusal_keeps_its_saved_write_mark() {
     }
 }
 
+#[tokio::test]
+async fn a_success_on_another_version_keeps_the_refused_versions_update_stop() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "version-specific-success", base()).await;
+    let mut old = Other::start(&d);
+    old.tell("update");
+    d.reopen("2.0");
+    assert!(d.ran(&server).await);
+    assert_eq!(d.schedule().await.why, Some(Due::Idle));
+    d.reopen("1.0");
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    assert_eq!(d.status(), Status::Stopped(Stop::NeedsUpdate));
+
+    // A successful manual retry on the refused version still clears it.
+    d.asked(&server).await.unwrap();
+    assert_eq!(d.schedule().await.stopped_by, None);
+    assert_eq!(kept(&d)["stopped"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn an_overlapping_update_stop_for_another_version_keeps_this_runs_result() {
+    let server = TestServer::new();
+    for success in [false, true] {
+        let mut d = opened_and_synced(&server, "version-specific-overlap", base()).await;
+        let mut old = Other::start(&d);
+        d.reopen("2.0");
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        old.tell("update");
+        let saved = kept(&d);
+        let result = if success {
+            Ok(())
+        } else {
+            Err(Chosen(Ended::Failed))
+        };
+        run.end(&result).await;
+        let after = kept(&d);
+        assert_eq!(after["stopped"], saved["stopped"]);
+        assert_eq!(after["stop_generation"], saved["stop_generation"]);
+        if success {
+            assert_eq!(d.schedule().await.why, Some(Due::Idle));
+            assert_eq!(after["success_generation"], after["generation"]);
+        } else {
+            assert_eq!(d.schedule().await.why, Some(Due::Retry));
+            assert_eq!(after["failures"], 1);
+        }
+        d.reopen("1.0");
+        assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_success_before_the_first_read_preserves_another_versions_update_stop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "version-specific-recovery", t).await;
+    d.scheduler.stop(Stop::NeedsUpdate).await;
+    let path = d.dir.join(SCHEDULE_FILE);
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    d.reopen("2.0");
+    d.set_clock(t + 1000);
+    d.asked(&server).await.unwrap();
+    std::fs::set_permissions(&path, original).unwrap();
+
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+    let saved = kept(&d);
+    assert_eq!(saved["ended_at"], t + 1000);
+    assert_eq!(saved["stopped"]["version"], "1.0");
+    d.reopen("1.0");
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+}
+
 /// Updating the app cannot reinstate a device removed by the server.
 #[tokio::test]
 async fn overlapping_update_and_removal_stay_stopped_across_versions() {
