@@ -297,7 +297,8 @@ pub struct Settled {
     pub steps: usize,
     /// Rows they collected.
     pub rows: usize,
-    /// Rows written meanwhile, or held back, still wait; the next sync collects them.
+    /// Rows written meanwhile or held back still wait for the next sync.
+    /// False if a later step found that another connection uninstalled sync.
     pub more: bool,
 }
 
@@ -931,9 +932,17 @@ impl<H: Hooks> Library<H> {
         // Not known while capture is suspended or the kernel's tables are of an earlier layout:
         // taken once the steps that resume or upgrade them have.
         let mut left = self.settle_budget(conn).await?;
+        // Zero can mean no kernel at all. Avoid taking the write lock
+        // then, but still run the step on an installed library, where
+        // adoption or work held back may remain even with no dirty rows.
+        if left == Some(0) && !kernel_present(conn).await.map_err(Problem::of_sql)? {
+            return Ok(settled);
+        }
         loop {
             self.pacer.ready().await;
             let Some(collected) = self.step_with(conn, Step::Next, scheduler).await? else {
+                // Another connection left sync between committed steps.
+                settled.more = false;
                 return Ok(settled);
             };
             settled.steps += 1;

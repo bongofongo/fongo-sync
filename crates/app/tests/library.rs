@@ -108,7 +108,7 @@ async fn sent(
     field: &str,
 ) -> Vec<Value> {
     replica
-        .outbox(conn, 10_000)
+        .outbox(conn, u32::MAX)
         .await
         .unwrap()
         .changes
@@ -892,6 +892,77 @@ async fn a_registry_that_does_not_fit_keeps_sync_off_but_the_library_open() {
     );
 }
 
+/// Once another connection leaves sync, the last committed step still
+/// counts but its remaining queue no longer exists.
+#[tokio::test]
+async fn leaving_sync_between_settle_steps_clears_more() {
+    struct Pause {
+        pacer: Arc<Pacer>,
+        collecting: Arc<tokio::sync::Notify>,
+    }
+
+    impl Hooks for Pause {
+        async fn after(&self, _: &mut SqliteConnection, step: &Collected) -> Result<(), BoxError> {
+            if step.more {
+                self.pacer.after_another_writer();
+                self.collecting.notify_one();
+            }
+            Ok(())
+        }
+    }
+
+    let (path, mut conn) = database("leave-between-steps", Some(registry(vec![books()]))).await;
+    let mut config = Config::new(options(&path), registry(vec![books()]));
+    config.collect_rows = 1;
+    config.pacer = Arc::new(Pacer::new(Duration::MAX, Duration::from_secs(60)));
+    let collecting = Arc::new(tokio::sync::Notify::new());
+    let hooks = Pause {
+        pacer: config.pacer.clone(),
+        collecting: collecting.clone(),
+    };
+    let library = Library::open(config, hooks, &()).await.unwrap().library;
+    exec(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('one'), ('two'), ('three')",
+    )
+    .await;
+    let settle = library.settle();
+    tokio::pin!(settle);
+    tokio::select! {
+        result = &mut settle => panic!("collection finished before uninstall: {result:?}"),
+        () = async {
+            collecting.notified().await;
+            library.replica().uninstall(&mut conn).await.unwrap();
+        } => {}
+    }
+    // Advance the pacer's pause only after uninstall has committed.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let settled = settle.await.unwrap();
+    assert_eq!((settled.steps, settled.rows), (1, 1));
+    assert!(!settled.more);
+    assert!(!exists(&mut conn, "table", "fongo_meta").await);
+    assert_eq!(titles(&mut conn).await.len(), 3);
+}
+
+/// After leaving sync, an ordinary local writer may hold the write
+/// lock. A settle with no kernel tables needs only a read.
+#[tokio::test]
+async fn settling_after_leaving_sync_needs_no_write_lock() {
+    let (path, mut conn) = database("left-busy", Some(registry(vec![books()]))).await;
+    let config = Config::new(
+        options(&path).busy_timeout(Duration::ZERO),
+        registry(vec![books()]),
+    );
+    let opened = Library::open(config, (), &()).await.unwrap();
+    assert!(opened.synced);
+    opened.library.replica().uninstall(&mut conn).await.unwrap();
+    exec(&mut conn, "BEGIN IMMEDIATE").await;
+    let settled = opened.library.settle().await.unwrap();
+    assert_eq!((settled.steps, settled.rows, settled.more), (0, 0, false));
+    exec(&mut conn, "ROLLBACK").await;
+}
+
 /// A library with no kernel tables, as after another connection left sync, gets none from an
 /// open or a settle.
 #[tokio::test]
@@ -1540,22 +1611,34 @@ async fn an_open_beside_a_writer_that_never_stops_sends_nothing_the_migrations_r
     let mut conn = options(&path).connect().await.unwrap();
     let replica = opened.library.replica();
     replica.collect(&mut conn).await.unwrap();
-    let sent = sent(&mut conn, replica, "books", "title").await;
+    // The writer may produce more than one page of changes. Check
+    // distinct books as well as the count, since every title is alike.
+    let outbox = replica.outbox(&mut conn, u32::MAX).await.unwrap();
+    let titles: Vec<_> = outbox
+        .changes
+        .iter()
+        .filter(|c| c.collection == "books" && c.field == "title")
+        .collect();
     let (written, rewritten): (i64, i64) =
         sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE title = 'FELIX HOLT') FROM books")
             .fetch_one(&mut conn)
             .await
             .unwrap();
     assert!(rewritten > 0);
-    assert_eq!(sent.len() as i64, written, "every row written is sent once");
-    assert!(
-        sent.iter().all(|title| *title == text("Felix Holt")),
-        "{:?}",
-        sent.iter()
-            .filter(|t| **t != text("Felix Holt"))
-            .take(3)
-            .collect::<Vec<_>>()
+    assert_eq!(
+        titles.len() as i64,
+        written,
+        "every row written is sent once"
     );
+    let distinct: std::collections::BTreeSet<_> = titles.iter().map(|c| c.gid).collect();
+    assert_eq!(
+        distinct.len(),
+        titles.len(),
+        "every book has one title write"
+    );
+    for change in titles {
+        assert_eq!(change.value, text("Felix Holt"), "{:?}", change.gid);
+    }
 }
 
 /// Sets every publisher, rewrites every title, runs `statements`, then makes the table that ends

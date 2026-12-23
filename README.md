@@ -1127,6 +1127,11 @@ that check, open can install the current registry even when the schema
 is already up to date. If sync was removed before the opening step acquired
 the write lock, `Opened::synced` is false.
 
+After sync is uninstalled, `Library::settle` can return without taking
+SQLite’s write lock. If a step finds that another connection uninstalled
+sync between steps, the result counts the steps and rows already committed
+and sets `Settled::more` to false.
+
 `Library::open`, migration steps and `Library::settle` also record file changes
 when the database has sync state for exactly one library. Each step checks the
 library ID under the write lock, so a completed move redirects subsequent work.
