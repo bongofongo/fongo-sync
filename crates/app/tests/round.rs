@@ -1431,6 +1431,54 @@ async fn an_interrupted_long_pull_records_more_until_the_last_page_arrives() {
     assert_eq!(complete.more, Some(false));
 }
 
+/// A background caller can yield the sync lock while a busy library is
+/// still growing and a foreground caller can resume where it left off.
+#[tokio::test]
+async fn a_limited_sync_yields_between_rounds_and_resumes_on_a_growing_log() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let id = first.library_id();
+    let a = shelf("growing-a", first.clone()).await;
+    let b = shelf("growing-b", join(&server, &first).await.unwrap()).await;
+    a.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.sync(&server).await.unwrap();
+    for _ in server.log_len()..1_001 {
+        server.append_raw(&[0; 8]);
+    }
+    server.page_batches(1);
+    let background = b.library.with_round_limit(1).clone();
+    let partial = background
+        .sync(&server, &b.credentials, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert_eq!(partial.rounds.len(), 1);
+    assert!(partial.needs_another_round());
+    assert!(partial.last().unwrap().more);
+    assert_eq!(
+        b.library.found_for(id).await.unwrap().unwrap().more,
+        Some(true)
+    );
+    assert_eq!(titles(&b).await, ["Middlemarch"]);
+    let lock = SyncLock::take(&b.dir).unwrap();
+    drop(lock);
+
+    server.page_batches(100);
+    a.exec("INSERT INTO books (title) VALUES ('Romola')").await;
+    a.sync(&server).await.unwrap();
+    server.page_batches(1);
+    let reads = server.count(Endpoint::Read);
+    let done = b.sync(&server).await.unwrap();
+    assert!(!done.needs_another_round());
+    // The cursor, the remaining envelope and the book added after yielding.
+    assert_eq!(server.count(Endpoint::Read) - reads, 3);
+    assert_eq!(titles(&b).await, ["Middlemarch", "Romola"]);
+    assert_eq!(
+        background.found_for(id).await.unwrap().unwrap().more,
+        Some(false)
+    );
+}
+
 /// Capture left suspended, as by an open stopped before it resumed it, is resumed by the round,
 /// and what was written meanwhile is sent.
 #[tokio::test]
@@ -1695,7 +1743,7 @@ async fn a_schema_upgrade_during_a_pull_leaves_the_batch_for_the_new_app() {
 
 /// Runs, on a second opening of one library's database, a sync that finds the changes it would
 /// send claimed by a sync of the first opening still sending them: how its rounds went.
-async fn sync_beside_another(name: &str, elsewhere_rounds: u32) -> Synced {
+async fn sync_beside_another(name: &str, elsewhere_rounds: u32, limit: usize) -> Synced {
     let server = TestServer::new();
     let first = new_library(&server).await.unwrap();
     let dir = synced_database(name).await;
@@ -1706,7 +1754,7 @@ async fn sync_beside_another(name: &str, elsewhere_rounds: u32) -> Synced {
         open(config, ())
     };
     let one = opening(|_| {}).await;
-    let two = opening(quick).await;
+    let two = opening(quick).await.with_round_limit(limit);
     let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
     sqlx::query("INSERT INTO books (title) VALUES ('Middlemarch')")
         .execute(&mut conn)
@@ -1755,14 +1803,20 @@ async fn sync_beside_another(name: &str, elsewhere_rounds: u32) -> Synced {
 /// as many rounds as allowed, rather than seal them twice.
 #[tokio::test]
 async fn a_sync_beside_another_that_is_sending_runs_again() {
-    let again = sync_beside_another("elsewhere", 2).await;
+    let again = sync_beside_another("elsewhere", 2, 2).await;
     assert!(again.rounds[0].report.sending_elsewhere, "{again:#?}");
     assert_eq!(again.rounds.len(), 2, "{again:#?}");
     assert!(!again.rounds[1].report.sending_elsewhere);
 
-    let once = sync_beside_another("elsewhere-once", 0).await;
+    let once = sync_beside_another("elsewhere-once", 0, usize::MAX).await;
     assert_eq!(once.rounds.len(), 1, "{once:#?}");
     assert!(once.rounds[0].report.sending_elsewhere);
+    assert!(!again.needs_another_round());
+    assert!(once.needs_another_round());
+
+    let limited = sync_beside_another("elsewhere-limited", 2, 0).await;
+    assert_eq!(limited.rounds.len(), 1);
+    assert!(limited.needs_another_round());
 }
 
 /// A caller that already paces writes can choose many immediate retries.

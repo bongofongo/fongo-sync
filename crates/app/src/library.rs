@@ -374,6 +374,7 @@ pub struct Library<H: Hooks = ()> {
     hooks: Arc<H>,
     collect_rows: usize,
     rounds: Rounds,
+    pub(crate) round_limit: usize,
     state_dir: Option<Arc<Path>>,
     unseen: Arc<tokio::sync::watch::Sender<Unseen>>,
     /// Queue application notice writes with leave so a stream of short
@@ -398,6 +399,7 @@ impl<H: Hooks> Clone for Library<H> {
             hooks: self.hooks.clone(),
             collect_rows: self.collect_rows,
             rounds: self.rounds,
+            round_limit: self.round_limit,
             state_dir: self.state_dir.clone(),
             unseen: self.unseen.clone(),
             notice_turn: self.notice_turn.clone(),
@@ -666,6 +668,7 @@ impl<H: Hooks> Library<H> {
             hooks: Arc::new(hooks),
             collect_rows: config.collect_rows.max(1),
             rounds: config.rounds,
+            round_limit: usize::MAX,
             state_dir: config.state_dir.map(Arc::from),
             unseen: Arc::new(tokio::sync::watch::Sender::new(Unseen::default())),
             notice_turn: Arc::default(),

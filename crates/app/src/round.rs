@@ -76,6 +76,14 @@ impl Synced {
         self.rounds.last().map(|r| &r.report)
     }
 
+    /// Whether the last round needed to continue reading the log or left
+    /// sending to another sync. Call sync again soon in either case. A false
+    /// result does not rule out blocked changes or rows waiting on constraints.
+    pub fn needs_another_round(&self) -> bool {
+        self.last()
+            .is_some_and(|report| report.more || report.sending_elsewhere)
+    }
+
     /// Changes received over every round.
     pub fn received(&self) -> usize {
         self.rounds.iter().map(|r| r.report.received).sum()
@@ -271,10 +279,28 @@ enum Tried {
 }
 
 impl<H: Hooks> Library<H> {
+    /// Returns a clone that runs at most `limit` successful rounds per library
+    /// per call to [`Self::sync`] or [`Self::sync_stored`] and its switch variant.
+    /// Zero counts as one. The original handle is unchanged. Clones still
+    /// share the sync turn, pacer and notice stream.
+    ///
+    /// Use this to yield between rounds on a growing log. The sync saves
+    /// the last round as usual and releases the lock on return. Check
+    /// [`Synced::needs_another_round`] and arrange another call if needed.
+    /// With automatic sync, signal [`crate::Scheduler::notified`] after the run.
+    /// The limit does not bound time, busy retries or work within a round.
+    /// A stored sync that switches libraries starts a fresh limit at the destination.
+    #[must_use]
+    pub fn with_round_limit(&self, limit: usize) -> Self {
+        let mut limited = self.clone();
+        limited.round_limit = limit.max(1);
+        limited
+    }
+
     /// Syncs the library with the server `transport` reaches, as `credentials`, in as many rounds
-    /// as it takes, one at a time on the library: the turn in this process, and where the library
-    /// has a state directory ([`crate::Config::state_dir`]), its [`SyncLock`] across processes,
-    /// which fails at once with [`SyncError::Busy`] where another holds it.
+    /// as it takes, subject to [`Self::with_round_limit`]. Calls take turns in this process.
+    /// With a state directory ([`crate::Config::state_dir`]), each also takes the library's
+    /// [`SyncLock`] across processes, failing at once with [`SyncError::Busy`] if held.
     ///
     /// Each try opens a connection of its own with [`Rounds::busy_timeout`] and closes it before
     /// the next, so nothing that might hold the write lock outlives the try. A round first takes,
@@ -329,8 +355,9 @@ impl<H: Hooks> Library<H> {
                     busy = 0;
                     backoff = policy.busy_backoff;
                     let report = &round.report;
-                    let again = report.more
-                        || (report.sending_elsewhere && elsewhere < policy.elsewhere_rounds);
+                    let again = synced.rounds.len() + 1 < self.round_limit
+                        && (report.more
+                            || (report.sending_elsewhere && elsewhere < policy.elsewhere_rounds));
                     if report.sending_elsewhere {
                         elsewhere = elsewhere.saturating_add(1);
                         if again {

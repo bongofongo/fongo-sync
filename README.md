@@ -1607,11 +1607,38 @@ commit changes without updating this snapshot.
 
 Check `Found::more` separately. Even with zero waiting rows, `Some(true)`
 means the client needed another round to read or check the log. The app
-runs it automatically during sync. If interrupted, sync again to continue
+runs it automatically by default. If interrupted, sync again to continue
 from the saved cursor. `Found::sending_elsewhere == Some(true)` means
 another sync had claimed the upload. Retry soon in case that sender
 stopped. Both flags describe the saved round and are `None` for older
 reports. Neither flag guarantees the device is up to date.
+
+On a busy library, new log entries can arrive faster than a device reads
+them. A background job can use `library.with_round_limit(1)` to release
+the sync lock after one successful round. This returns a clone with the
+same locks and pacer. The original handle still runs until the pull ends.
+The limit applies per library during a move. It does not cap elapsed time,
+busy retries or the work within a round.
+
+```rust
+let background = library.with_round_limit(1);
+let outcome = scheduler
+    .sync_if_due_with_run(&mut conn, library.replica(), async |_, run| {
+        background
+            .sync_stored_with_switch(&server, &store, now, &mut apply, |id| run.switched_to(id))
+            .await
+    })
+    .await?;
+if let IfDue::Ran(synced) = outcome {
+    if synced.needs_another_round() {
+        scheduler.notified();
+    }
+}
+```
+
+Check again on the next background turn. Allow time for another sender
+to finish if `sending_elsewhere` was set. The notification is in memory.
+After a restart, the next sync resumes from the saved cursor.
 
 To try two app instances on one machine, run
 `cargo test --locked -p fongo-sync-app --test membership two_apps_recover`.
