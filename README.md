@@ -1482,8 +1482,8 @@ holds and may let go of; retiring asks about contents nothing refers to, among t
 device uploaded.
 
 On Unix, `fongo-sync-app` includes `DirectoryStore`. Create a private directory for
-each library on a local filesystem that supports atomic rename and directory
-sync. Keep its location fixed and reserve its contents for the store. Files
+each library on a local filesystem that supports atomic rename, directory
+locking and directory sync. Keep its location fixed and reserve its contents for the store. Files
 are plaintext. Use a separate directory from the database and identity files.
 
 ```rust
@@ -1500,8 +1500,16 @@ let reader = store.open(&file).await?;
 
 `import` streams any owned blocking reader, including an open `std::fs::File`,
 on a Tokio blocking thread. A cancelled import may finish in the background.
-A crash can leave an unfinished `.import-` file. Only remove those files when
-no imports are running. Use the same directory after reopening the library.
+A crash can leave unfinished files named `.import-<pid>.<counter>`. Once all
+writers use a version with directory locking, call `store.cleanup_imports().await?`
+at startup or during maintenance. It returns `Some(count)` for the number of
+temporary files removed, or `None` if an import, ID setup or another cleanup
+holds the lock. Retry later in that case. Imports can run together and wait
+for an ongoing cleanup to finish. Cleanup skips symlinks, directories,
+partial downloads and published files. It is unavailable on ESP-IDF,
+Horizon and Redox.
+
+Use the same directory after reopening the library.
 The store retains published attachments until the application removes them.
 
 An open store and its clones share a directory handle. If the original directory

@@ -11,6 +11,7 @@ use fongo_sync_client::{FileReader, FileStore, PartialFile, PartialToken, StoreE
 use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, renameat, unlinkat};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+const IMPORT: &str = ".import-";
 const MARKER: &str = ".fongo-directory-id";
 
 /// A persistent label for one local attachment store. Save it outside the
@@ -24,7 +25,7 @@ pub struct DirectoryId(pub [u8; 16]);
 ///
 /// Use an existing directory reserved for one library, accessible only to
 /// trusted code. Its location must stay fixed and its filesystem must support
-/// atomic rename and syncing directories. Files are plaintext. Requires Tokio.
+/// atomic rename, directory locks and syncing directories. Files are plaintext. Requires Tokio.
 ///
 /// ```
 /// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
@@ -98,12 +99,28 @@ fn open_file(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {
     Ok(file)
 }
 
-fn stage(dir: &File) -> io::Result<(String, File)> {
+// Open independently. Duplicating the store handle would share its lock
+// across clones and keep the lock alive after the writer finished.
+fn lock_handle(dir: &File) -> io::Result<File> {
+    Ok(openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+fn stage(dir: &File) -> io::Result<(String, File, File)> {
+    // Hold from before creation until publication or cleanup, even when
+    // the calling future is cancelled while its blocking reader is running.
+    let guard = lock_handle(dir)?;
+    guard.lock_shared()?;
     loop {
-        let path = crate::temporary::next_name(".import-");
+        let path = crate::temporary::next_name(IMPORT);
         match open_file(dir, &path, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            result => return Ok((path, result?)),
+            result => return Ok((path, result?, guard)),
         }
     }
 }
@@ -185,7 +202,7 @@ impl DirectoryStore {
             }
             let mut bytes = [0; 16];
             getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
-            let (path, mut out) = stage(dir)?;
+            let (path, mut out, _guard) = stage(dir)?;
             let installed = (|| -> io::Result<()> {
                 out.write_all(&bytes)?;
                 out.sync_all()?;
@@ -224,6 +241,45 @@ impl DirectoryStore {
         Ok(store)
     }
 
+    /// Removes temporary files left by interrupted imports and ID setup.
+    /// Returns the count, or `None` without waiting if a writer or another
+    /// cleanup holds the directory lock. A failed pass may be retried.
+    ///
+    /// Use only when every process writing this store supports the directory
+    /// lock. Published attachments and partial downloads are left alone.
+    #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "redox")))]
+    pub async fn cleanup_imports(&self) -> Result<Option<usize>, StoreError> {
+        use rustix::fs::{Dir, FileType, statat};
+        use std::ffi::OsStr;
+        use std::fs::TryLockError;
+        use std::os::unix::ffi::OsStrExt;
+
+        self.run(|dir| {
+            let guard = lock_handle(dir)?;
+            match guard.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+            let mut removed = 0;
+            for entry in Dir::read_from(dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if !crate::temporary::matches(OsStr::from_bytes(name.to_bytes()), IMPORT) {
+                    continue;
+                }
+                let metadata = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                if FileType::from_raw_mode(metadata.st_mode) == FileType::RegularFile {
+                    unlinkat(dir, name, AtFlags::empty())?;
+                    removed += 1;
+                }
+            }
+            dir.sync_all()?;
+            Ok(Some(removed))
+        })
+        .await
+    }
+
     /// Streams a local file or other blocking reader into the store. Commit
     /// the returned reference to the database after this succeeds. Cancellation
     /// can leave a complete, unreferenced file as the blocking task finishes.
@@ -232,7 +288,7 @@ impl DirectoryStore {
         mut source: impl Read + Send + 'static,
     ) -> Result<FileRef, StoreError> {
         self.run(move |dir| {
-            let (path, mut out) = stage(dir)?;
+            let (path, mut out, _guard) = stage(dir)?;
             let result: io::Result<FileRef> = (|| {
                 let mut hash = FileHasher::new();
                 let mut buf = vec![0; 64 * 1024];

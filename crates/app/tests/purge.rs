@@ -1676,6 +1676,82 @@ mod directory_store {
 
     const CHILD: &str = "FONGO_TRANSFER_PROCESS_DIR";
 
+    #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "redox")))]
+    #[tokio::test]
+    async fn cleanup_imports_waits_for_a_writer_process_to_exit() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::symlink;
+
+        struct ExitDuringRead;
+        impl Read for ExitDuringRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                println!("import staged");
+                io::stdout().flush()?;
+                // Parent closes stdin after trying cleanup on the live file.
+                assert_eq!(io::stdin().read(&mut [0])?, 0);
+                std::process::exit(75);
+            }
+        }
+        if let Some(path) = std::env::var_os(CHILD) {
+            let store = DirectoryStore::new(Path::new(&path)).await.unwrap();
+            let result = store
+                .import(Cursor::new(b"unfinished").chain(ExitDuringRead))
+                .await;
+            panic!("expected interrupted import: {result:?}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = DirectoryStore::new(root).await.unwrap();
+        let id = store.ensure_id().await.unwrap();
+        let file = store.import(Cursor::new(b"published")).await.unwrap();
+        let keep = [
+            ".import-01.2",
+            ".import-1.2.bak",
+            ".import-3.00",
+            "download.part",
+        ];
+        for name in keep {
+            std::fs::write(root.join(name), b"keep").unwrap();
+        }
+        std::fs::create_dir(root.join(".import-1.3")).unwrap();
+        symlink("download.part", root.join(".import-1.4")).unwrap();
+        std::fs::write(root.join(".import-1.5"), b"abandoned").unwrap();
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "directory_store::cleanup_imports_waits_for_a_writer_process_to_exit",
+                "--nocapture",
+            ])
+            .env(CHILD, root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        assert!(
+            output
+                .lines()
+                .any(|line| line.unwrap().ends_with("import staged"))
+        );
+        assert_eq!(store.cleanup_imports().await.unwrap(), None);
+        assert!(root.join(".import-1.5").exists());
+        drop(child.stdin.take());
+        assert_eq!(child.wait().unwrap().code(), Some(75));
+
+        let store = DirectoryStore::reopen(root, id).await.unwrap();
+        assert_eq!(store.cleanup_imports().await.unwrap(), Some(2));
+        assert_eq!(store.cleanup_imports().await.unwrap(), Some(0));
+        assert_eq!(contents(&store, file).await, b"published");
+        for name in keep {
+            assert_eq!(std::fs::read(root.join(name)).unwrap(), b"keep");
+        }
+        assert!(root.join(".import-1.3").is_dir());
+        assert!(root.join(".import-1.4").is_symlink());
+        DirectoryStore::reopen(root, id).await.unwrap();
+    }
+
     fn child_command(
         test: &str,
         dir: &Path,
