@@ -644,6 +644,159 @@ async fn offline_recovery_respects_the_lease_then_finishes_a_marked_download() {
     }
 }
 
+/// A backup can contain a different length than the already verified
+/// download. Never edit or publish that marked token in place.
+#[tokio::test]
+async fn marked_recovery_salvages_restored_bytes_under_a_new_token() {
+    for short in [false, true] {
+        let (server, mut b, file, data) = scene("marked-restore", TWO_CHUNKS).await;
+        let gate = b.store.gate(Step::Accept);
+        tokio::select! {
+            _ = run_download(&mut b, &server) => panic!("download did not reach acceptance"),
+            () = gate.reached() => {}
+        }
+        let original = b.store.partials_of(&file)[0].0;
+        b.store.with(|s| {
+            let durable = &mut s.partials.get_mut(&(file, original)).unwrap().0;
+            if short {
+                durable.truncate(FILE_CHUNK_LEN + 7);
+            } else {
+                durable.extend_from_slice(b"stale tail");
+            }
+        });
+        b.store.crash(false);
+        server.advance(STALL);
+        let before = server.with(|s| s.requests.len());
+        let finish = async |b: &mut Dev| {
+            fongo_sync_client::finish_download(
+                &mut b.other,
+                &b.replica,
+                b.credentials.library_id(),
+                &b.store,
+                || server.time(),
+                file,
+            )
+            .await
+            .unwrap()
+        };
+        // A bad local write must not lose the only surviving copy.
+        b.store.with(|s| s.write_wrong = true);
+        let _ = finish(&mut b).await;
+        assert_eq!(
+            b.token(&file).await.as_deref(),
+            Some(original.as_bytes().as_slice())
+        );
+        assert_eq!(b.store.partials_of(&file).len(), 1);
+        assert!(b.accept_calls(&file).is_empty());
+        b.store.with(|s| s.write_wrong = false);
+        let status = finish(&mut b).await;
+        assert_eq!(server.with(|s| s.requests.len()), before);
+        if short {
+            assert!(
+                matches!(status, FileStatus::ToDownload { chunks_done: 1, .. }),
+                "{status:?}"
+            );
+            assert!(!b.store.holds(&file));
+            b.store.crash(false);
+            // The failed write parked this file for an hour. Offline
+            // recovery must leave that deadline intact.
+            server.advance(3599);
+            assert_eq!(run_download(&mut b, &server).await.unwrap().done, 0);
+            server.advance(1);
+            assert_eq!(run_download(&mut b, &server).await.unwrap().done, 1);
+            assert_eq!(chunk_gets(&server, before), 1);
+        } else {
+            assert_eq!(status, FileStatus::Idle);
+        }
+        assert_ne!(b.accept_calls(&file)[0], original);
+        b.holds_only_verified(&file, &data);
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_marked_file_with_a_stale_tail_restarts_from_the_server() {
+    let (server, mut b, file, data) = scene("marked-bad-tail", ONE_CHUNK).await;
+    let gate = b.store.gate(Step::Accept);
+    tokio::select! {
+        _ = run_download(&mut b, &server) => panic!("download did not reach acceptance"),
+        () = gate.reached() => {}
+    }
+    b.store.with(|s| {
+        let durable = &mut s.partials.values_mut().next().unwrap().0;
+        durable[0] ^= 1;
+        durable.push(42);
+    });
+    b.store.crash(false);
+    server.advance(STALL);
+    let before = server.with(|s| s.requests.len());
+    let status = fongo_sync_client::finish_download(
+        &mut b.other,
+        &b.replica,
+        b.credentials.library_id(),
+        &b.store,
+        || server.time(),
+        file,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        status,
+        FileStatus::ToDownload { chunks_done: 0, .. }
+    ));
+    assert_eq!(server.with(|s| s.requests.len()), before);
+    assert!(b.accept_calls(&file).is_empty());
+    assert_eq!(b.token(&file).await, None);
+    assert!(b.store.partials_of(&file).is_empty());
+    assert_eq!(run_download(&mut b, &server).await.unwrap().done, 1);
+    assert_eq!(chunk_gets(&server, before), 1);
+    b.holds_only_verified(&file, &data);
+}
+
+#[tokio::test]
+async fn marked_repair_discards_its_copy_after_another_run_takes_over() {
+    let (server, mut b, file, data) = scene("marked-repair-race", ONE_CHUNK).await;
+    let gate = b.store.gate(Step::Accept);
+    tokio::select! {
+        _ = run_download(&mut b, &server) => panic!("download did not reach acceptance"),
+        () = gate.reached() => {}
+    }
+    b.store
+        .with(|s| s.partials.values_mut().next().unwrap().0.push(42));
+    b.store.crash(false);
+    server.advance(STALL);
+    let finish = |conn| {
+        fongo_sync_client::finish_download(
+            conn,
+            &b.replica,
+            b.credentials.library_id(),
+            &b.store,
+            || server.time(),
+            file,
+        )
+    };
+    let checked = b.store.gate(Step::ReadToEnd);
+    let mut first = Box::pin(finish(&mut b.conn));
+    tokio::select! {
+        result = &mut first => panic!("copy was not checked: {result:?}"),
+        () = checked.reached() => {}
+    }
+    server.advance(STALL);
+    // Both runs still see the same marked token. Only the lease owner
+    // may replace it, even if the first copy finishes sooner.
+    let second_check = b.store.gate(Step::ReadToEnd);
+    let mut second = Box::pin(finish(&mut b.other));
+    tokio::select! {
+        result = &mut second => panic!("replacement was not checked: {result:?}"),
+        () = second_check.reached() => {}
+    }
+    checked.release();
+    first.await.unwrap();
+    assert!(!b.store.holds(&file));
+    second_check.release();
+    assert_eq!(second.await.unwrap(), FileStatus::Idle);
+    b.holds_only_verified(&file, &data);
+}
+
 /// A crash or a slow reader can leave every byte durable but the row
 /// unmarked. Only the recovering run's independent copy may be accepted.
 #[tokio::test]

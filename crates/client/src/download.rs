@@ -824,10 +824,11 @@ pub async fn fetch<T: Transport, S: FileStore>(
 /// A released partial keeps its complete chunks. If any are missing,
 /// [`download`] or [`fetch`] can resume it later. A live lease returns
 /// [`FileStatus::Downloading`]. After expiry, a marked file is rechecked
-/// directly. An unmarked file may still have a writer, so this operation
-/// copies it into a new partial file and verifies the copy before taking
-/// over. It copies at most the referenced length, ignoring any stale tail
-/// on the source. This may require temporary space for one additional copy. When only
+/// directly when its length matches. For a marked file restored at a
+/// different length or an unmarked file whose writer may still run, this
+/// operation verifies a separate copy before taking over. It copies at most
+/// the referenced length, ignoring any stale tail on the source. This may
+/// require temporary space for one additional copy. When only
 /// part survives, complete recorded chunks are copied for a later online
 /// transfer. A missing source or one with no complete recorded chunk
 /// resets progress to zero. A failed copy leaves the expired writer's row intact. Store errors
@@ -1246,6 +1247,8 @@ enum Copied {
     Prefix(u64),
     /// The source has no complete recorded chunk left to copy.
     Missing,
+    /// The expected bytes of an oversized source failed verification.
+    Damaged,
     Unusable,
 }
 
@@ -1264,19 +1267,30 @@ async fn copy_verified<S: FileStore>(
     else {
         return Ok(Copied::Missing);
     };
-    // A restore can leave a stale tail. Bound the independent copy and
-    // verify it against the full reference without trimming a live writer.
-    let mut len = src.length().await.map_err(store_error)?.min(file.size);
-    let mut prefix = None;
-    if len < file.size {
-        // Copy only whole chunks known to have been synced before the crash.
-        let chunks = source.chunks_done.min(len / FILE_CHUNK_LEN as u64);
+    let len = src.length().await.map_err(store_error)?;
+    copy_restored(store, file, src, len, source.chunks_done, target).await
+}
+
+/// Never trim a source another run can still use. Copy only the expected
+/// bytes, or the complete durable chunks when fewer bytes survived.
+async fn copy_restored<S: FileStore>(
+    store: &S,
+    file: &FileRef,
+    mut src: S::Partial,
+    len: u64,
+    chunks_done: u64,
+    target: &PartialToken,
+) -> Result<Copied, Error> {
+    let mut digest = (len != file.size).then(FileHasher::new);
+    let len = if len < file.size {
+        let chunks = chunks_done.min(len / FILE_CHUNK_LEN as u64);
         if chunks == 0 {
             return Ok(Copied::Missing);
         }
-        len = chunks * FILE_CHUNK_LEN as u64;
-        prefix = Some((chunks, FileHasher::new()));
-    }
+        chunks * FILE_CHUNK_LEN as u64
+    } else {
+        file.size
+    };
     let mut dst = store.partial(file, target).await.map_err(store_error)?;
     let mut buf = vec![0; READ_LEN];
     let mut offset = 0;
@@ -1290,20 +1304,24 @@ async fn copy_verified<S: FileStore>(
         if n == 0 {
             return Ok(Copied::Unusable);
         }
-        if let Some((_, hash)) = &mut prefix {
+        if let Some(hash) = &mut digest {
             hash.update(&buf[..n]);
         }
         dst.write_at(offset, &buf[..n]).await.map_err(store_error)?;
         offset += n as u64;
     }
     drop(src);
-    dst.sync().await.map_err(store_error)?;
-    // A prefix can only be checked against the bytes read here. The next
-    // transfer checks the entire file against the reference before acceptance.
-    let (expected, copied) = match prefix {
-        Some((chunks, hash)) => (hash.finish(), Copied::Prefix(chunks)),
-        None => (*file, Copied::Whole),
+    // A prefix can only be checked against the bytes read here. For an
+    // oversized source distinguish bad input from a failed local copy.
+    let expected = digest.map_or(*file, FileHasher::finish);
+    let copied = if len < file.size {
+        Copied::Prefix(len / FILE_CHUNK_LEN as u64)
+    } else if expected != *file {
+        return Ok(Copied::Damaged);
+    } else {
+        Copied::Whole
     };
+    dst.sync().await.map_err(store_error)?;
     Ok(if verified(&mut dst, &expected).await? {
         copied
     } else {
@@ -1344,10 +1362,76 @@ async fn accept_verified<S: FileStore>(
     Ok(Outcome::Done)
 }
 
+// A marked token can still be in an earlier call to accept. Replace
+// it only after verifying an independent copy and checking ownership.
+// None means the source itself cannot be salvaged.
+async fn repair_marked<S: FileStore>(
+    run: &Local<'_>,
+    conn: &mut SqliteConnection,
+    store: &S,
+    file: &FileRef,
+    claim: &Claim,
+    src: S::Partial,
+    len: u64,
+) -> Result<Option<Outcome>, Error> {
+    if len < file.size && len < FILE_CHUNK_LEN as u64 {
+        return Ok(None);
+    }
+    let token = PartialToken(random_request_nonce().map_err(|_| Error::Randomness)?);
+    let chunks = queue::chunks_of(file);
+    let result = copy_restored(store, file, src, len, chunks, &token).await;
+    let (whole, done) = match result {
+        Ok(Copied::Whole) => (true, chunks),
+        Ok(Copied::Prefix(done)) => (false, done),
+        other => {
+            discard_unnamed(store, file, &token).await;
+            return match other? {
+                Copied::Unusable => Err(Error::Store(crate::StoreError::new(
+                    "could not verify restored partial copy",
+                ))),
+                _ => Ok(None),
+            };
+        }
+    };
+    let changed = sqlx::query(&format!(
+        "UPDATE main.fongo_client_downloads
+            SET partial = ?6, chunks_done = ?7, accepting = ?8,
+                lease_owner = CASE WHEN ?8 THEN lease_owner ELSE NULL END
+          WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5 AND accepting = 1"
+    ))
+    .bind(&run.library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .bind(&claim.token.0[..])
+    .bind(&run.token[..])
+    .bind(&token.0[..])
+    .bind(i64::try_from(done).map_err(|_| state::corrupt("a chunk count exceeds i64"))?)
+    .bind(whole)
+    .execute(&mut *conn)
+    .await?;
+    if changed.rows_affected() == 0 {
+        discard_unnamed(store, file, &token).await;
+        return Ok(Some(Outcome::Elsewhere));
+    }
+    discard_unnamed(store, file, &claim.token).await;
+    if !whole {
+        // The switch released the verified prefix for the next transfer.
+        // Leave any existing retry deadline and try count alone.
+        return Ok(Some(Outcome::Elsewhere));
+    }
+    let copy = Claim {
+        token,
+        chunks_done: done,
+        ..*claim
+    };
+    accept_verified(run, conn, store, file, &copy, None)
+        .await
+        .map(Some)
+}
+
 /// Finishes a row another run marked and did not forget: it crashed, or stalled past its lease,
-/// after the mark. The partial file was checked whole and nothing wrote it since; it is read
-/// through again, and accepted if it matches. If it does not (the store lost it), the row stops
-/// naming it and the file is tried again from the start. A file no longer wanted is forgotten.
+/// after the mark. Recheck the file, salvaging a separate copy if a restore changed
+/// its length. A missing or damaged file starts over. Forget unwanted files.
 async fn accept_marked<S: FileStore>(
     run: &Local<'_>,
     conn: &mut SqliteConnection,
@@ -1365,7 +1449,19 @@ async fn accept_marked<S: FileStore>(
         .await
         .map_err(store_error)?
     {
-        Some(mut partial) => verified(&mut partial, file).await?,
+        Some(mut partial) => {
+            let len = partial.length().await.map_err(store_error)?;
+            if len == file.size {
+                verified_bytes(&mut partial, file).await?
+            } else {
+                if let Some(outcome) =
+                    repair_marked(run, conn, store, file, claim, partial, len).await?
+                {
+                    return Ok(outcome);
+                }
+                false
+            }
+        }
         None => false,
     };
     if !whole {
@@ -1385,6 +1481,10 @@ async fn verified<P: PartialFile>(partial: &mut P, file: &FileRef) -> Result<boo
     if partial.length().await.map_err(store_error)? != file.size {
         return Ok(false);
     }
+    verified_bytes(partial, file).await
+}
+
+async fn verified_bytes<P: PartialFile>(partial: &mut P, file: &FileRef) -> Result<bool, Error> {
     let mut hasher = FileHasher::new();
     let mut buf = vec![0; READ_LEN];
     let mut at = 0;

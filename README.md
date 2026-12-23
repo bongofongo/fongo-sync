@@ -1908,12 +1908,14 @@ It never requests an on-demand file or creates state for a new library.
 An existing queue from an older build may need a layout upgrade. Check `FileStore::open` before showing
 the attachment because `FileStatus::Idle` can also mean nothing is queued.
 A live lease returns `FileStatus::Downloading`. After a crash, offline recovery
-rechecks a marked file once the lease expires. For an unmarked file, the old
-writer could still resume. Recovery copies the bytes to a separate partial
-file, which can require temporary space for one extra copy. If a restore
-left trailing bytes on the unmarked file, recovery copies only the expected
-length and verifies the copy against the attachment reference. It never
-truncates the old writer’s file. When only part of the file survives,
+rechecks a marked file once the lease expires. If a restore changed its
+length, recovery works on a separate copy because another run could still
+publish the original. An unmarked file is always copied because the old
+writer could still resume. Allow space for one extra copy.
+
+If a restore left trailing bytes, recovery copies only the expected length
+and verifies the copy against the attachment reference. It never truncates
+the original in place. When only part of the file survives,
 it copies complete chunks up to the recorded progress and
 checks the copy against those bytes. The next online transfer downloads the
 rest and verifies the entire file before acceptance. Call `finish_download`
