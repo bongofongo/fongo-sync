@@ -51,8 +51,10 @@ use crate::transport::{Method, Transport};
 
 /// Seconds between two retirements, or two queries, of one candidate.
 pub(crate) const RESEND_SECS: u64 = 86_400;
-/// Ids per list where the server states no maximum.
-const DEFAULT_IDS: usize = 1_000;
+/// Bound standalone requests and the local work sized from them, even
+/// if the server allows a much larger list. Claiming appends use the
+/// server limit directly because their claims travel with the envelope.
+const MAX_IDS: usize = 1_000;
 /// Lists of candidates one sync looks at.
 const DUE_LISTS: usize = 4;
 
@@ -87,8 +89,8 @@ pub struct FilesReport {
 /// Ids per list, at least one.
 pub(crate) fn id_limit(caps: &Capabilities) -> usize {
     caps.max_query_ids
-        .map_or(DEFAULT_IDS, |n| usize::try_from(n).unwrap_or(usize::MAX))
-        .max(1)
+        .map_or(MAX_IDS, |n| usize::try_from(n).unwrap_or(MAX_IDS))
+        .clamp(1, MAX_IDS)
 }
 
 /// The ids of `files`, once each, in their order.

@@ -1074,6 +1074,11 @@ walk pending. Once a transfer records different modes, an older walk stops addin
 A download already claimed can finish under the old modes, but that run takes no
 further files while the new modes are in effect.
 
+The client sends at most 1,000 file IDs per standalone query, claim or
+retirement request, respecting smaller server limits. Each sync considers
+up to four such lists of retirement candidates. Claims attached to an
+outgoing batch still use the server’s limit for that batch.
+
 The look makes sure the server holds every such content the store holds, whoever
 named it, so that a file another device named and could not upload, because it named it without
 its bytes or was removed first, is not lost while this device holds it: the client asks the

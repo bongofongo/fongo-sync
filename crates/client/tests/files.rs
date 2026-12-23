@@ -2840,6 +2840,48 @@ async fn resolving_a_fault_by_resending_everything_counts_as_having_skipped() {
     assert!(report.files.skipped, "{report:?}");
 }
 
+/// A server can allow more ids than fit comfortably in one request or
+/// one SQLite read. Leave the rest of the candidates for the next sync.
+#[tokio::test]
+async fn a_large_server_limit_keeps_retirement_checks_bounded() {
+    let mut w = library(Some(u32::MAX), 1018).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')", None)
+        .await;
+    a.sync(&server).await.unwrap();
+    sqlx::query(
+        "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n < 4001)
+         INSERT INTO fongo_client_retiring (library, hash, since)
+         SELECT ?1, CAST(printf('%032x', n) AS BLOB), ?2 FROM files",
+    )
+    .bind(&a.library().0[..])
+    .bind(server.time() as i64)
+    .execute(&mut a.conn)
+    .await
+    .unwrap();
+    let sizes = Arc::new(Mutex::new(Vec::new()));
+    let seen = sizes.clone();
+    server.respond(move |request| {
+        if request.target.ends_with("/blobs/query") {
+            let list: fongo_sync_client::protocol::api::BlobIds =
+                serde_json::from_slice(&request.body).unwrap();
+            seen.lock().unwrap().push(list.ids.len());
+        }
+        None
+    });
+    a.sync(&server).await.unwrap();
+    assert_eq!(*sizes.lock().unwrap(), [1000; 4]);
+    a.sync(&server).await.unwrap();
+    assert_eq!(*sizes.lock().unwrap(), [1000, 1000, 1000, 1000, 1]);
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM fongo_client_retiring WHERE sent_at IS NULL")
+            .fetch_one(&mut a.conn)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+}
+
 /// Compare SQLite work on the same idle library before and after filling
 /// its retirement queue. Exclude the one-time cost of building the index.
 #[tokio::test]

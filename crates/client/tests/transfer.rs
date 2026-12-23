@@ -3270,6 +3270,26 @@ async fn a_download_or_fetch_cut_anywhere_finishes_with_the_files_bytes() {
     }
 }
 
+#[tokio::test]
+async fn may_drop_batches_large_queries_and_preserves_input_order() {
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let files: Vec<_> = (0..1003u32)
+        .map(|n| FileRef::of(&n.to_be_bytes()))
+        .collect();
+    let mut expected = vec![false; files.len()];
+    for i in [0, 999, 1001] {
+        server.complete_directly(a.credentials.library_id(), id_of(&a, &files[i]));
+        expected[i] = true;
+    }
+    for (limit, requests) in [(u32::MAX, 2), (500, 3)] {
+        server.with(|s| s.caps.max_query_ids = Some(limit));
+        let before = queries(&server);
+        assert_eq!(a.may_drop(&server, &files).await, expected);
+        assert_eq!(queries(&server) - before, requests);
+    }
+}
+
 /// `may_drop`: never while an upload is queued or for an automatic content named; otherwise only
 /// once the server holds the content complete.
 #[tokio::test]

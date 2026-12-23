@@ -36,8 +36,7 @@ use crate::transport::{Method, Transport};
 pub(crate) const DAY: u64 = 86_400;
 /// Bytes read from the store at a time.
 pub(crate) const READ_LEN: usize = 1 << 16;
-/// Lists of contents the state refers to that one upload run looks at, each as long as the server
-/// takes in one query.
+/// Lists of contents the state refers to that one upload run looks at.
 const NAMED_LISTS: usize = 4;
 /// Maximum queue rows buffered at a time, even when the app requests
 /// every file. After skipping unavailable files, keep reading in batches.
@@ -444,8 +443,9 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// upload, such as one it named without its bytes or one of a device removed before it uploaded,
 /// is not lost while this device holds it. It asks the server about each content the state refers
 /// to in the next run after it is named anew and again a day after it last asked, in lists of at
-/// most [`Capabilities::max_query_ids`], whatever the store holds and whatever is queued, and
-/// queues those the server lacks that the store holds; a file queued already keeps its wait and
+/// most 1,000 ids or the smaller [`Capabilities::max_query_ids`]. The lists are independent of
+/// what the store holds and what is queued. It queues those the server lacks that the store
+/// holds. A file queued already keeps its wait and
 /// its refusal, and one the server holds is done. An upload queued only so is forgotten once the
 /// store no longer holds its file or the state no longer refers to it, as it was not this device
 /// that named it.
