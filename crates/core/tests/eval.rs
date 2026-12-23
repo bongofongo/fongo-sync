@@ -276,16 +276,97 @@ fn a_late_write_moves_once_only_from_a_member_dead_through_its_owner() {
     assert!(ev.rehomed(&before, &incoming).moved.is_empty());
 }
 
-#[test]
-fn a_partial_twin_does_not_hide_a_complete_edit_when_both_lose_their_owner() {
-    let schema = Schema::new(vec![
+fn grouped_bits() -> Schema {
+    Schema::new(vec![
         Collection::minted("things").plain("name", Merge::Lww),
         Collection::minted("bits")
             .owner("thing", "things")
             .plain("x", Merge::Lww)
             .plain("y", Merge::Lww)
             .together(&["x", "y"]),
-    ]);
+    ])
+}
+
+#[test]
+fn a_split_edit_survives_every_batching_of_an_alias_and_two_owner_deletions() {
+    let schema = grouped_bits();
+    let ev = Evaluator::new(&schema).unwrap();
+    let (a, b, first, second, kept) = (wide(1), wide(2), wide(3), wide(4), wide(5));
+    let initial = [
+        change("things", a, DELETED, Value::Int(0), 1),
+        change("things", b, DELETED, Value::Int(0), 1),
+        change("bits", first, "thing", Value::Ref(a), 1),
+        change("bits", second, "thing", Value::Ref(b), 1),
+        change("bits", first, ALIAS, Value::Ref(second), 2),
+        change("bits", kept, "y", Value::Int(9), 2),
+    ];
+    let x = |gid| change("bits", gid, "x", Value::Null, 5);
+    let y = |gid| change("bits", gid, "y", Value::Int(7), 5);
+    for full in [first, second] {
+        let events = [
+            change("bits", second, ALIAS, Value::Ref(kept), 3),
+            x(first),
+            x(second),
+            y(full),
+            change("things", a, DELETED, Value::Int(1), 6),
+            change("things", b, DELETED, Value::Int(1), 7),
+        ];
+        // Assign each event to a round. Skip gaps so every ordered
+        // partition is checked once, including all singleton rounds.
+        let mut checked = 0;
+        let n = events.len();
+        for mut code in 0..n.pow(n as u32) {
+            let rounds = events.each_ref().map(|_| {
+                let round = code % n;
+                code /= n;
+                round
+            });
+            let last = *rounds.iter().max().unwrap();
+            if (0..last).any(|i| !rounds.contains(&i)) {
+                continue;
+            }
+            checked += 1;
+            let mut state = store(&schema, &initial);
+            for i in 0..=last {
+                let batch: Vec<_> = events
+                    .iter()
+                    .zip(rounds)
+                    .filter(|(_, r)| *r == i)
+                    .map(|(c, _)| c.clone())
+                    .collect();
+                let moved = ev.rehomed(&state, &batch).moved;
+                for c in &batch {
+                    state.merge(&schema, c);
+                }
+                for c in &moved {
+                    assert!(
+                        state.merge(&schema, c),
+                        "{full:?} {rounds:?} redundant {c:?}"
+                    );
+                }
+                assert!(
+                    ev.rehomed(&state, &batch).moved.is_empty(),
+                    "{full:?} {rounds:?} replayed round {i}"
+                );
+            }
+            let entries = state.entries("bits", kept);
+            for expected in [x(kept), y(kept)] {
+                assert!(
+                    entries.iter().any(|e| e.field == expected.field
+                        && e.value == expected.value
+                        && e.clock == expected.clock),
+                    "{full:?} {rounds:?} missing {expected:?}"
+                );
+            }
+            assert!(ev.rehomed(&state, &events).moved.is_empty());
+        }
+        assert_eq!(checked, 4683);
+    }
+}
+
+#[test]
+fn a_partial_twin_does_not_hide_a_complete_edit_when_both_lose_their_owner() {
+    let schema = grouped_bits();
     let ev = Evaluator::new(&schema).unwrap();
     let (owner, first, second, kept) = (wide(1), wide(2), wide(3), wide(4));
     let initial = [
@@ -333,14 +414,7 @@ fn a_partial_twin_does_not_hide_a_complete_edit_when_both_lose_their_owner() {
 
 #[test]
 fn a_late_set_only_completes_matching_partial_copies() {
-    let schema = Schema::new(vec![
-        Collection::minted("things").plain("name", Merge::Lww),
-        Collection::minted("bits")
-            .owner("thing", "things")
-            .plain("x", Merge::Lww)
-            .plain("y", Merge::Lww)
-            .together(&["x", "y"]),
-    ]);
+    let schema = grouped_bits();
     let ev = Evaluator::new(&schema).unwrap();
     let (owner, lost, kept, other) = (wide(1), wide(2), wide(3), wide(4));
     let batch = [
