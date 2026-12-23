@@ -3988,3 +3988,80 @@ async fn required_defaults_keep_normal_writes_indexed_and_conflicts_scoped() {
     assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
     assert_eq!(p.int("SELECT count(*) FROM items WHERE id = 1").await, 0);
 }
+
+/// A partial index can contain just one of many rows with the same value.
+/// Capture must use its predicate and collation when finding that row.
+#[tokio::test]
+async fn replace_displaces_only_the_row_in_a_partial_unique_index() {
+    for statement in [
+        "INSERT OR REPLACE INTO items VALUES (3, 'x', 'new')",
+        "UPDATE OR REPLACE items SET code = 'x', title = 'new' WHERE id = 3",
+    ] {
+        let schema = &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT, title TEXT)",
+            r#"CREATE UNIQUE INDEX "where ""WHERE""" ON items (code COLLATE NOCASE)
+                /* WHERE 0 */ wHeRe items.title <> 'inactive' AND title <> 'WHERE' -- trailing"#,
+        ];
+        let world = World::new(9);
+        let mut peers = peers_in(&world, 2, schema, items).await;
+        let mut hub = Vec::new();
+        peers[0].run("PRAGMA recursive_triggers = OFF").await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1,'X','old'), (2,'x','inactive'), (3,'y','kept')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        let p = &mut peers[0];
+        let removed = p.gid("items", 1).await;
+        let survivor = p.gid("items", 3).await;
+        p.run(statement).await;
+        assert_eq!(p.lines(ITEM_ROWS).await, ["x inactive", "x new"]);
+        assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+        let sent = p.push_in_steps(&mut hub, 1).await;
+        assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+        assert!(sent.iter().all(|c| c.gid == removed || c.gid == survivor));
+        assert_eq!(p.gid("items", 3).await, survivor);
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ITEM_ROWS).await,
+            ["x inactive", "x new"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_replace_probes_stay_indexed_and_ignore_inactive_duplicates() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT, title TEXT)",
+        "CREATE UNIQUE INDEX active ON items(code) WHERE title <> 'inactive'",
+    ];
+    let world = World::new(10);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run("INSERT INTO items VALUES (2001,'x','active')").await;
+    let mut hub = Vec::new();
+    p.push(&mut hub).await;
+    let existing = p.gid("items", 2001).await;
+    // Exercise the lookup at scale without syncing the padding rows.
+    p.run("BEGIN").await;
+    p.run(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+           INSERT INTO items SELECT i, 'x', 'inactive' FROM n",
+    )
+    .await;
+    let insert = "REPLACE INTO items VALUES (2002,'x','inactive')";
+    let work = p.count_work().await;
+    p.run(insert).await;
+    support::lock(&mut p.conn).await.remove_progress_handler();
+    assert!(
+        work.load(Ordering::Relaxed) < 5,
+        "replacement scanned inactive duplicates"
+    );
+    p.run("ROLLBACK").await;
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 0);
+    p.run(insert).await;
+    let sent = p.push(&mut hub).await;
+    assert_eq!(p.gid("items", 2001).await, existing);
+    let inserted = p.gid("items", 2002).await;
+    assert!(!sent.is_empty() && sent.iter().all(|c| c.gid == inserted));
+}

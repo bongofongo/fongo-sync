@@ -365,12 +365,13 @@ delete and a create: the record there is removed and a new one made at its key, 
 `DELETE` and an `INSERT`.
 
 With recursive triggers off, SQLite skips the delete trigger when another row
-takes a unique value. At install, the replica adds capture for ordinary unique
-indexes on columns and named `INTEGER PRIMARY KEY` columns that can displace
-a different key. Before an insert or update it looks up the keys that could
-be displaced. Collection checks which rows actually disappeared. Install
-again after changing indexes or opening a database installed by an older
-build, before making these writes.
+takes a unique value. At install, the replica adds capture for unique indexes
+on columns, including partial indexes, and named `INTEGER PRIMARY KEY` columns
+that can displace a different key. Before an insert or update, capture looks
+up the keys that could be displaced. For partial indexes it uses the index's
+`WHERE` clause to find the existing row. Collection checks which rows actually
+disappeared. Install again after changing indexes or opening a database
+installed by an older build, before making these writes.
 
 If a write explicitly supplies `NULL` for a `NOT NULL` column with a default,
 SQLite can substitute the default after capture runs. Capture checks every
@@ -378,7 +379,7 @@ row matching the other columns in that unique index, which can mean the
 whole table for a single-column index. For large imports, omit the column
 on insert or supply the intended value directly to keep the lookup indexed.
 
-For partial unique indexes, indexes on expressions, or explicit writes to
+For unique indexes on expressions or explicit writes to
 an unnamed rowid, enable recursive triggers on the writing connection to
 capture every removal. Otherwise a deletion can go unsent. If the same key
 is reused before collection with recursive triggers off, capture can see
@@ -413,7 +414,7 @@ any cascading deletes, reflect the intended changes. If interrupted during
 commit, check the stored rows before repeating the import.
 
 If a write already bypassed capture, use `Replica::rescan` with the installed registry
-before the next sync. For example, after a `REPLACE` on a partial unique index removed a row without
+before the next sync. For example, after a `REPLACE` on a unique expression index removed a row without
 running its delete trigger, a rescan collects the deletion and the surviving row's edits.
 It compares all registered tables with their stored images, reinstalls capture triggers
 and collects pending edits in one write transaction. Handle the returned `Collected`

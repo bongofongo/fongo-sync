@@ -180,8 +180,6 @@ pub fn allows(spec: &Spec, ci: usize, kind: WriteKind) -> bool {
         WriteKind::Swap => !unique_fields(c).is_empty(),
         WriteKind::SelfRef => !self_refs(spec, ci).is_empty(),
         WriteKind::Dependent => !c.dependents.is_empty(),
-        // Partial indexes need recursive triggers to capture replacements.
-        WriteKind::Replace => c.partial.is_empty(),
         // Beside a unique constraint outside the identity, the values a join merges can clash
         // with another row's, which only an application's resolver settles.
         WriteKind::Join => {

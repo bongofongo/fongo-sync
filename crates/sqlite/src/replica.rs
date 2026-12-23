@@ -2269,8 +2269,8 @@ impl Replica {
     /// Compares every registered table with its stored images and collects
     /// local differences as edits in one write transaction. Use this before
     /// the next sync if a write bypassed capture, for example when SQLite
-    /// silently removed another row during a `REPLACE` on a partial unique
-    /// index with recursive triggers off. A missing row is a
+    /// silently removed another row during a `REPLACE` on a unique
+    /// expression index with recursive triggers off. A missing row is a
     /// deletion, and a reused key is an edit unless capture recorded the
     /// deletion. Intermediate writes cannot be reconstructed.
     ///

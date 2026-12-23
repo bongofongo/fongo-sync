@@ -177,7 +177,7 @@ async fn rescan_recovers_a_missed_delete_offline_then_delivers_to_a_second_app()
         a.library.rescan(id, || server.time(), None).await,
         Err(SyncError::Off)
     ));
-    a.exec("CREATE UNIQUE INDEX by_year ON books(year) WHERE year IS NOT NULL")
+    a.exec("CREATE UNIQUE INDEX by_year ON books(abs(year)) WHERE year IS NOT NULL")
         .await;
     a.exec("INSERT INTO books (id, title, year) VALUES (1, 'one', 1), (2, 'two', 2)")
         .await;
@@ -279,7 +279,7 @@ async fn rescan_after_reopening_recovers_both_unique_conflicts_and_their_childre
     let mut devices = shelves(&server, "rescan-multiple", 3).await;
     for device in &devices {
         device
-            .exec("CREATE UNIQUE INDEX by_year ON books(year) WHERE year IS NOT NULL")
+            .exec("CREATE UNIQUE INDEX by_year ON books(abs(year)) WHERE year IS NOT NULL")
             .await;
         device
             .exec("CREATE UNIQUE INDEX by_title ON books(lower(title))")

@@ -559,9 +559,8 @@ pub(crate) fn triggers(c: &Collection, conflicts: Option<&str>) -> Vec<String> {
     capture
 }
 
-/// Look up other keys a write can displace, using each ordinary unique
-/// index's own collations. NULL never conflicts. An expression or partial
-/// index would need the application's expression or predicate.
+/// Look up other keys a write can displace, using each unique column
+/// index's own collations and predicate. NULL never conflicts.
 fn conflicts(
     db: &Db,
     c: &Collection,
@@ -573,7 +572,14 @@ fn conflicts(
     let quote = |s: &str| quoted(&s.replace('"', "\"\""));
     let keys = c.key_columns();
     let mut probes = Vec::new();
-    let mut substitutions = Vec::new();
+    let mut lookups = Vec::new();
+    let select = |source: &str, predicate: &str| {
+        format!(
+            "SELECT {} AS displaced FROM {source} AS candidate WHERE {predicate}",
+            key_json(c, "candidate.")
+        )
+    };
+    let table = quoted(&c.table);
     if let Some(alias) = rowid
         && !keys.contains(&alias)
     {
@@ -614,34 +620,45 @@ fn conflicts(
             }
             terms.push(term);
         }
-        if !keys.iter().all(|k| binary.contains(k)) {
-            probes.push(terms.join(" AND "));
-            if !missing.is_empty() {
-                substitutions.push(format!(
-                    "({}) AND {}",
-                    missing.join(" OR "),
-                    possible.join(" AND ")
-                ));
-            }
+        if keys.iter().all(|k| binary.contains(k)) {
+            continue;
+        }
+        let terms = terms.join(" AND ");
+        let source = if as_int(&index[2])? != 0 {
+            let rows = db.query(
+                "SELECT sql FROM main.sqlite_master WHERE type = 'index' AND name = ?1",
+                &index[..1],
+            )?;
+            let predicate = rows
+                .first()
+                .and_then(|r| match &r[0] {
+                    Value::Text(sql) => index_predicate(sql),
+                    _ => None,
+                })
+                .ok_or_else(|| Error::Corrupt("missing partial index predicate".into()))?;
+            // Keep the table's own name in scope for qualified columns.
+            // Check the existing row only. An incoming row outside the index
+            // can mark a candidate, but collection sees it is still there.
+            let subset = format!("(SELECT * FROM {table} WHERE {predicate})");
+            lookups.push(select(&subset, &terms));
+            subset
+        } else {
+            probes.push(terms);
+            table.clone()
+        };
+        // BEFORE sees an explicit NULL before REPLACE evaluates a required
+        // column's default. The default can be volatile. Look at all rows
+        // matching the other terms, without executing it ourselves. Keep the
+        // fallback separate so ordinary writes still use the unique indexes.
+        if !missing.is_empty() {
+            let fallback = format!("({}) AND {}", missing.join(" OR "), possible.join(" AND "));
+            lookups.push(select(&source, &fallback));
         }
     }
-    if probes.is_empty() {
-        return Ok(String::new());
+    if !probes.is_empty() {
+        lookups.insert(0, select(&table, &probes.join(" OR ")));
     }
-    let select = format!(
-        "SELECT {} AS displaced FROM {} AS candidate WHERE",
-        key_json(c, "candidate."),
-        quoted(&c.table)
-    );
-    let mut sql = format!("{select} {}", probes.join(" OR "));
-    // BEFORE sees an explicit NULL before REPLACE evaluates a required
-    // column's default. The default can be volatile. Look at all rows
-    // matching the other terms, without executing it ourselves. Keep the
-    // fallback separate so ordinary writes still use the unique indexes.
-    for predicate in substitutions {
-        sql.push_str(&format!(" UNION ALL {select} {predicate}"));
-    }
-    Ok(sql)
+    Ok(lookups.join(" UNION ALL "))
 }
 
 /// Returns the conflict lookup for each collection that needs one.
@@ -687,7 +704,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
         let declared = |column: &str| info.iter().find(|i| i.name == column);
         let primary: Vec<&ColumnInfo> = info.iter().filter(|i| i.primary).collect();
         let indexed = db.query(
-            r#"SELECT name, origin FROM main.pragma_index_list(?1, 'main') WHERE "unique" AND NOT partial"#,
+            r#"SELECT name, origin, partial FROM main.pragma_index_list(?1, 'main') WHERE "unique""#,
             &[Value::Text(table.clone())],
         )?;
         let rowid = match primary[..] {
@@ -1023,52 +1040,82 @@ fn sql_text(name: &str) -> String {
     format!("'{name}'")
 }
 
-/// SQLite exposes a constraint's conflict policy in the CREATE TABLE text.
-/// Match the three keywords across whitespace and comments, skipping quoted
-/// names and literals so a default value cannot change how the kernel writes.
-pub(crate) fn replaces_on_conflict(sql: &str) -> bool {
-    let mut rest = sql.as_bytes();
-    let mut words = 0;
-    while let Some((&first, tail)) = rest.split_first() {
-        match first {
-            b'-' if tail.starts_with(b"-") => {
-                rest = tail.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default();
-            }
-            b'/' if tail.starts_with(b"*") => {
-                let Some(end) = tail[1..].windows(2).position(|w| w == b"*/") else {
-                    break;
-                };
-                rest = &tail[end + 3..];
-            }
-            b'\'' | b'"' | b'`' | b'[' => {
-                // A doubled quote closes one span and opens the next.
-                let close = if first == b'[' { b']' } else { first };
-                rest = tail.splitn(2, |&b| b == close).nth(1).unwrap_or_default();
-                words = 0;
-            }
-            b if b.is_ascii_whitespace() => rest = tail,
-            0xef if tail.starts_with(&[0xbb, 0xbf]) => rest = &tail[2..],
-            b if b.is_ascii_alphabetic() => {
-                let len = rest
-                    .iter()
-                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
-                    .count();
-                let token = &rest[..len];
-                rest = &rest[len..];
-                words = match words {
-                    2 if token.eq_ignore_ascii_case(b"REPLACE") => return true,
-                    1 if token.eq_ignore_ascii_case(b"CONFLICT") => 2,
-                    _ if token.eq_ignore_ascii_case(b"ON") => 1,
-                    _ => 0,
-                };
-            }
-            _ => {
-                rest = tail;
-                words = 0;
-            }
+/// Read one SQL token, skipping comments and whitespace and leaving quoted
+/// names and literals intact. Only keywords outside quotes matter here.
+fn sql_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    loop {
+        let sql = *rest;
+        let bytes = sql.as_bytes();
+        let first = *bytes.first()?;
+        if first.is_ascii_whitespace() {
+            *rest = &sql[1..];
+        } else if let Some(after) = sql.strip_prefix('\u{feff}') {
+            *rest = after;
+        } else if let Some(comment) = sql.strip_prefix("--") {
+            *rest = comment.split_once('\n')?.1;
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            *rest = comment.split_once("*/")?.1;
+        } else {
+            let identifier = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 128..);
+            let len = match first {
+                b'\'' | b'"' | b'`' | b'[' => {
+                    // A doubled quote ends one span and starts the next.
+                    let close = if first == b'[' { b']' } else { first };
+                    bytes[1..].iter().position(|&b| b == close)? + 2
+                }
+                b if identifier(b) => bytes.iter().take_while(|&&b| identifier(b)).count(),
+                _ => 1,
+            };
+            let (token, after) = sql.split_at(len);
+            *rest = after;
+            return Some(token);
         }
     }
+}
+
+/// SQLite exposes a constraint's conflict policy in the CREATE TABLE text.
+pub(crate) fn replaces_on_conflict(mut sql: &str) -> bool {
+    let mut words = 0;
+    while let Some(token) = sql_token(&mut sql) {
+        words = match words {
+            2 if token.eq_ignore_ascii_case("REPLACE") => return true,
+            1 if token.eq_ignore_ascii_case("CONFLICT") => 2,
+            _ if token.eq_ignore_ascii_case("ON") => 1,
+            _ => 0,
+        };
+    }
     false
+}
+
+/// Keep the predicate verbatim so SQLite can use the partial index. Leave
+/// trailing comments out so they cannot consume the surrounding trigger SQL.
+fn index_predicate(mut sql: &str) -> Option<&str> {
+    while let Some(token) = sql_token(&mut sql) {
+        if token.eq_ignore_ascii_case("WHERE") {
+            let predicate = sql;
+            let mut end = None;
+            while sql_token(&mut sql).is_some() {
+                end = Some(predicate.len() - sql.len());
+            }
+            return Some(predicate[..end?].trim_ascii());
+        }
+    }
+    None
+}
+
+#[test]
+fn only_the_index_predicate_is_copied_into_the_lookup() {
+    for sql in [
+        "CREATE UNIQUE INDEX idx$where ON t (x) WHERE y = 'where' -- comment",
+        "CREATE UNIQUE INDEX [where] ON t (x) /* WHERE */ WHERE y = 'where' /* end */",
+        "CREATE UNIQUE INDEX \"where\" ON t (x) -- WHERE\n wHeRe y = 'where'",
+    ] {
+        assert_eq!(index_predicate(sql), Some("y = 'where'"));
+    }
+    assert_eq!(
+        index_predicate("CREATE UNIQUE INDEX i ON t ([where])"),
+        None
+    );
 }
 
 #[test]
