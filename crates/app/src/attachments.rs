@@ -9,12 +9,19 @@ use fongo_sync_client::{
 };
 use sqlx::{Connection, SqliteConnection};
 
-use crate::library::{kernel_present, require_synced};
-use crate::{Hooks, Library, MembershipError, SyncError};
+use crate::library::require_synced;
+use crate::{Hooks, Library, MembershipError, Problem, SyncError};
 
 /// Shared by app attachment transfers and held exclusively during a leave or
 /// move. Keep this file in place for the lifetime of the state directory.
 pub const TRANSFER_LOCK_FILE: &str = "transfers.lock";
+
+async fn data_version(conn: &mut SqliteConnection) -> Result<i64, SyncError> {
+    sqlx::query_scalar("PRAGMA main.data_version")
+        .fetch_one(conn)
+        .await
+        .map_err(SyncError::Database)
+}
 
 impl<H: Hooks> Library<H> {
     // A separate lock lets ordinary row sync run alongside attachment I/O.
@@ -64,20 +71,56 @@ impl<H: Hooks> Library<H> {
         Ok((local, file))
     }
 
-    // The client can initialize state for new libraries. At the app layer
-    // require a prior sync and release the read snapshot before any file I/O.
-    async fn transfer_connection(&self, library: LibraryId) -> Result<SqliteConnection, SyncError> {
+    // Check the registry before invoking application code. An import can
+    // precede sync installation. Recovery also works without credentials.
+    async fn check_attachment_schema(
+        &self,
+        conn: &mut SqliteConnection,
+        library: Option<LibraryId>,
+    ) -> Result<(), SyncError> {
+        let installed = self
+            .replica()
+            .installed(conn)
+            .await
+            .map_err(Problem::of_kernel)
+            .map_err(SyncError::Prepare)?;
+        if let Some(id) = library {
+            if !installed {
+                return Err(SyncError::Off);
+            }
+            require_synced(conn, id).await?;
+        } else if installed {
+            fongo_sync_client::check_client_layout(conn)
+                .await
+                .map_err(SyncError::Client)?;
+        }
+        if installed && self.replica().suspended(conn).await? {
+            return Err(SyncError::Kernel(
+                fongo_sync_client::sqlite::Error::Suspended,
+            ));
+        }
+        self.hooks()
+            .check_schema(conn)
+            .await
+            .map_err(Problem::Hook)
+            .map_err(SyncError::Prepare)
+    }
+
+    // Keep the version from the same snapshot as the schema check. A
+    // migration can commit before the client starts checking references.
+    async fn transfer_connection(
+        &self,
+        library: LibraryId,
+    ) -> Result<(SqliteConnection, i64), SyncError> {
         let mut conn = self
             .connect_for_round()
             .await
             .map_err(SyncError::Database)?;
         let mut tx = conn.begin().await.map_err(SyncError::Database)?;
-        if !kernel_present(&mut tx).await.map_err(SyncError::Database)? {
-            return Err(SyncError::Off);
-        }
-        require_synced(&mut tx, library).await?;
+        let version = data_version(&mut tx).await?;
+        self.check_attachment_schema(&mut tx, Some(library)).await?;
         tx.rollback().await.map_err(SyncError::Database)?;
-        Ok(conn)
+        Ok((conn, version))
     }
 
     /// Imports bytes into this library's private Unix store and saves their
@@ -111,11 +154,7 @@ impl<H: Hooks> Library<H> {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(SyncError::Database)?;
-        self.hooks()
-            .check_schema(&mut tx)
-            .await
-            .map_err(crate::Problem::Hook)
-            .map_err(SyncError::Prepare)?;
+        self.check_attachment_schema(&mut tx, None).await?;
         let result: Result<_, Error> = async {
             let saved = save(&mut tx, file).await?;
             tx.commit().await?;
@@ -146,7 +185,7 @@ impl<H: Hooks> Library<H> {
         max_files: usize,
     ) -> Result<TransferReport, SyncError> {
         let _guard = self.transfer_guard()?;
-        let mut conn = self.transfer_connection(credentials.library_id()).await?;
+        let (mut conn, _) = self.transfer_connection(credentials.library_id()).await?;
         let result = fongo_sync_client::upload(
             &mut conn,
             self.replica(),
@@ -173,7 +212,7 @@ impl<H: Hooks> Library<H> {
         max_files: usize,
     ) -> Result<TransferReport, SyncError> {
         let _guard = self.transfer_guard()?;
-        let mut conn = self.transfer_connection(credentials.library_id()).await?;
+        let (mut conn, _) = self.transfer_connection(credentials.library_id()).await?;
         let result = fongo_sync_client::download(
             &mut conn,
             self.replica(),
@@ -202,7 +241,7 @@ impl<H: Hooks> Library<H> {
         file: FileRef,
     ) -> Result<FileStatus, SyncError> {
         let _guard = self.transfer_guard()?;
-        let mut conn = self.transfer_connection(credentials.library_id()).await?;
+        let (mut conn, _) = self.transfer_connection(credentials.library_id()).await?;
         let result = fongo_sync_client::fetch(
             &mut conn,
             self.replica(),
@@ -245,8 +284,8 @@ impl<H: Hooks> Library<H> {
         hashes: &[ContentHash],
     ) -> Result<Vec<bool>, SyncError> {
         let _guard = self.transfer_guard()?;
-        let mut conn = self.transfer_connection(credentials.library_id()).await?;
-        let result = fongo_sync_client::may_drop(
+        let (mut conn, version) = self.transfer_connection(credentials.library_id()).await?;
+        let mut advice = fongo_sync_client::may_drop(
             &mut conn,
             self.replica(),
             transport,
@@ -254,9 +293,13 @@ impl<H: Hooks> Library<H> {
             now,
             hashes,
         )
-        .await;
+        .await
+        .map_err(SyncError::Client)?;
+        if advice.contains(&true) && data_version(&mut conn).await? != version {
+            advice.fill(false);
+        }
         let _ = conn.close().await;
-        result.map_err(SyncError::Client)
+        Ok(advice)
     }
 
     /// Removes one completed attachment from this library's private Unix store
@@ -285,7 +328,7 @@ impl<H: Hooks> Library<H> {
             .try_write_owned()
             .map_err(|_| SyncError::Busy)?;
         let guard = (local, self.transfer_lock(true)?);
-        let mut conn = self.transfer_connection(credentials.library_id()).await?;
+        let (mut conn, version) = self.transfer_connection(credentials.library_id()).await?;
         let Some(original) = store
             .pin(file)
             .await
@@ -293,12 +336,6 @@ impl<H: Hooks> Library<H> {
         else {
             return Ok(false);
         };
-        // On this connection only commits from other connections change
-        // data_version. Cover the gap after may_drop's own final check.
-        let version = sqlx::query_scalar::<_, i64>("PRAGMA main.data_version")
-            .fetch_one(&mut conn)
-            .await
-            .map_err(SyncError::Database)?;
         let allowed = fongo_sync_client::may_drop(
             &mut conn,
             self.replica(),
@@ -322,10 +359,7 @@ impl<H: Hooks> Library<H> {
                     .begin_with("BEGIN IMMEDIATE")
                     .await
                     .map_err(SyncError::Database)?;
-                let current = sqlx::query_scalar::<_, i64>("PRAGMA main.data_version")
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(SyncError::Database)?;
+                let current = data_version(&mut tx).await?;
                 let removed = if current == version {
                     store
                         .remove_pinned(file, original)
@@ -380,7 +414,7 @@ impl<H: Hooks> Library<H> {
             .try_write_owned()
             .map_err(|_| SyncError::Busy)?;
         let guard = (local, self.transfer_lock(true)?);
-        let mut conn = self.transfer_connection(library).await?;
+        let (mut conn, _) = self.transfer_connection(library).await?;
         let queued = fongo_sync_client::queued_partials(&mut conn, library).await;
         let _ = conn.close().await;
         store
@@ -418,7 +452,15 @@ impl<H: Hooks> Library<H> {
             .map_err(|e| Error::Application(Box::new(e)))?;
         let mut conn = self.connect_for_round().await?;
         let result = async {
-            let files = recoverable_downloads(&mut conn, library, now(), after, limit).await?;
+            let mut tx = conn.begin().await?;
+            self.check_attachment_schema(&mut tx, None)
+                .await
+                .map_err(|e| match e {
+                    SyncError::Client(error) => error,
+                    other => Error::Application(Box::new(other)),
+                })?;
+            let files = recoverable_downloads(&mut tx, library, now(), after, limit).await?;
+            tx.rollback().await?;
             let mut results = Vec::with_capacity(files.len());
             for file in files {
                 let status =

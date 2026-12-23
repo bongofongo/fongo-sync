@@ -287,7 +287,7 @@ async fn an_active_upload_excludes_leave_and_move_until_cancelled() {
     }
 }
 
-async fn on_demand_reader(dir: &Path) -> Library {
+fn on_demand_config(dir: &Path) -> Config {
     use fongo_sync_client::sqlite::Fetch;
     let registry = Registry::new(vec![
         Collection::minted("books", "books", "id")
@@ -297,7 +297,62 @@ async fn on_demand_reader(dir: &Path) -> Library {
     .unwrap();
     let mut config = Config::new(options(&dir.join("library.db")), registry);
     config.state_dir = Some(dir.to_owned());
-    Library::open(config, (), &()).await.unwrap().library
+    config
+}
+
+async fn on_demand_reader(dir: &Path) -> Library {
+    Library::open(on_demand_config(dir), (), &())
+        .await
+        .unwrap()
+        .library
+}
+
+#[tokio::test]
+async fn attachment_transfers_reject_an_obsolete_registry_before_network_access() {
+    let (server, a, _, source, file) = synced_cover(b"old registry").await;
+    let mut conn = a.conn().await;
+    sqlx::query("ALTER TABLE books ADD COLUMN review TEXT")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let books = registry().collections()[0].clone().field("review");
+    Replica::new(Registry::new(vec![books]).unwrap())
+        .install(&mut conn)
+        .await
+        .unwrap();
+    let requests = server.requests();
+    let clock = || server.time();
+    for error in [
+        a.library
+            .upload(&server, &a.credentials, &source, clock, 1)
+            .await
+            .unwrap_err(),
+        a.library
+            .download(&server, &a.credentials, &source, clock, 1)
+            .await
+            .unwrap_err(),
+        a.library
+            .fetch(&server, &a.credentials, &source, clock, file)
+            .await
+            .unwrap_err(),
+        a.library
+            .may_drop(&server, &a.credentials, clock, &[file.hash])
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, SyncError::Prepare(fongo_sync_app::Problem::NewerApplication { field, .. }) if field == "review"),
+            "{error:?}"
+        );
+    }
+    assert_eq!(server.requests(), requests);
+    assert_eq!(
+        a.library
+            .queued_uploads(a.credentials.library_id())
+            .await
+            .unwrap(),
+        [file.hash]
+    );
 }
 
 #[tokio::test]
@@ -1729,6 +1784,88 @@ mod directory_store {
         );
         tx.rollback().await.unwrap();
         assert_eq!(contents(&store, file).await, bytes);
+    }
+
+    #[tokio::test]
+    async fn a_commit_during_the_schema_check_invalidates_removal() {
+        use fongo_sync_app::{BoxError, Hooks};
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct Pause {
+            armed: std::sync::atomic::AtomicBool,
+            reached: Notify,
+            resume: Notify,
+        }
+        impl Hooks for Pause {
+            async fn check_schema(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    self.reached.notify_one();
+                    self.resume.notified().await;
+                }
+                Ok(())
+            }
+        }
+
+        let (server, a, b, source, file) = synced_cover(b"cover").await;
+        let now = || server.time();
+        a.library
+            .upload(&server, &a.credentials, &source, now, 1)
+            .await
+            .unwrap();
+        drop(b.library);
+        let mut writer = options(&b.dir.join("library.db"))
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .connect()
+            .await
+            .unwrap();
+        let reader = Library::open(on_demand_config(&b.dir), Pause::default(), &())
+            .await
+            .unwrap()
+            .library;
+        reader
+            .sync(&server, &b.credentials, now, &mut ())
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::new(dir.path()).await.unwrap();
+        reader
+            .fetch(&server, &b.credentials, &store, now, file)
+            .await
+            .unwrap();
+        let hashes = [file.hash];
+        let advice = || reader.may_drop(&server, &b.credentials, now, &hashes);
+        assert_eq!(advice().await.unwrap(), [true]);
+        for evict in [false, true] {
+            let gate = reader.hooks();
+            gate.armed.store(true, Ordering::SeqCst);
+            let mut check = Box::pin(async {
+                if evict {
+                    reader
+                        .evict(&server, &b.credentials, &store, now, file)
+                        .await
+                        .unwrap()
+                } else {
+                    advice().await.unwrap()[0]
+                }
+            });
+            tokio::select! {
+                result = &mut check => panic!("missed schema check: {result}"),
+                () = gate.reached.notified() => {}
+            }
+            // WAL lets a second opener upgrade while the first still sees
+            // the old schema. No pending book edits would prevent eviction.
+            let change = if evict {
+                "PRAGMA user_version = 2"
+            } else {
+                "PRAGMA user_version = 1"
+            };
+            sqlx::query(change).execute(&mut writer).await.unwrap();
+            gate.resume.notify_one();
+            assert!(!check.await);
+            assert_eq!(contents(&store, file).await, b"cover");
+            assert_eq!(advice().await.unwrap(), [true]);
+        }
     }
 
     #[tokio::test]

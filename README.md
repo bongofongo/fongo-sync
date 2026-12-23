@@ -1591,6 +1591,15 @@ and clears the entry without requesting its chunks. The three methods return
 `SyncError::Off` before network access if the database lacks sync state for
 the supplied library.
 
+At the start of an app transfer, removal check, eviction or download cleanup,
+the library checks the installed registry, client layout, membership and
+`Hooks::check_schema` in a single read transaction. Offline recovery checks
+the registry, layout and schema before selecting a page. A schema hook refusal
+returns `SyncError::Prepare(Problem::Hook(_))`. Recovery wraps that error in
+`fongo_sync_client::Error::Application`. These checks release the snapshot
+before file or network I/O. They do not prevent a later migration. Coordinate
+migrations with ongoing transfers across app processes.
+
 To manage space used by completed files, check the upload queue locally and
 ask which copies can be removed now. Both methods leave the files in place.
 
@@ -1615,6 +1624,9 @@ Use the private store for this database and library. `evict` runs its own
 `may_drop` check and returns true only when it removes the file. It keeps
 the original file open across the server request, then takes a SQLite write
 lock to check for intervening commits and remove only that same file.
+Both `Library::may_drop` and `Library::evict` reject removal if another
+connection commits between the initial schema snapshot and the final
+database version check. Retry to evaluate the new state.
 A missing file, failed eligibility check, busy directory or replacement can
 return false. Existing readers can finish. The final local step may finish
 after cancellation. If an error occurs during removal, check `store.open`

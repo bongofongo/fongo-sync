@@ -94,7 +94,9 @@ pub trait Hooks: Send + Sync + 'static {
     /// Called under the write lock before [`Self::before`], before each purge
     /// step, before an imported attachment's save callback and before
     /// the client's [`fongo_sync_client::Apply`] callbacks
-    /// for collection, apply and caught-up work. Create and join also
+    /// for collection, apply and caught-up work. Attachment transfers, recovery,
+    /// removal checks and download cleanup check in a read transaction
+    /// before starting. Create and join also
     /// check in a read transaction before registration, including before
     /// starting a hosted create link or fetching its token. Moves check in a
     /// read transaction before registration or finishing a pending move
@@ -253,7 +255,7 @@ pub enum Problem {
 }
 
 impl Problem {
-    fn of_kernel(error: KernelError) -> Problem {
+    pub(crate) fn of_kernel(error: KernelError) -> Problem {
         match error {
             KernelError::NewerLayout { found, known } => Problem::NewerKernel { found, known },
             KernelError::UnknownLayout { .. } | KernelError::Corrupt(_) => {

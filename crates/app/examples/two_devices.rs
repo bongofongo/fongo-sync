@@ -677,6 +677,49 @@ async fn an_open_device_stops_before_syncing_a_newer_app_schema() -> Result<(), 
             "{result:?}"
         );
     }
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir()?;
+        let store = fongo_sync_app::DirectoryStore::new(dir.path()).await?;
+        let file = store.import(std::io::empty()).await?;
+        let now = || server.time();
+        let library = &desktop.library;
+        let id = credentials.library_id();
+        for error in [
+            library
+                .upload(&server, &credentials, &store, now, 1)
+                .await
+                .unwrap_err(),
+            library
+                .download(&server, &credentials, &store, now, 1)
+                .await
+                .unwrap_err(),
+            library
+                .fetch(&server, &credentials, &store, now, file)
+                .await
+                .unwrap_err(),
+            library
+                .may_drop(&server, &credentials, now, &[file.hash])
+                .await
+                .unwrap_err(),
+            library
+                .evict(&server, &credentials, &store, now, file)
+                .await
+                .unwrap_err(),
+            #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "redox")))]
+            library.cleanup_downloads(id, &store).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, SyncError::Prepare(fongo_sync_app::Problem::Hook(e))
+                if e.downcast_ref::<NewerSchema>() == Some(&NewerSchema { found: 3, known: 2 })),
+                "{error:?}"
+            );
+        }
+        assert!(
+            matches!(library.recover_downloads(id, &store, now, None, 1).await,
+            Err(ClientError::Application(e)) if matches!(e.downcast_ref::<SyncError>(), Some(SyncError::Prepare(fongo_sync_app::Problem::Hook(_)))))
+        );
+    }
     assert_eq!(server.requests(), requests);
     assert_eq!(
         desktop
