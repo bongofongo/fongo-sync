@@ -262,6 +262,18 @@ pub trait Replicas {
         replica: usize,
         server: &TestServer,
     ) -> impl Future<Output = Result<bool, Self::Error>>;
+
+    /// One sync during settling. The first result is the answer of [`Replicas::sync`].
+    /// Where a pull still has pages to read, return its durable log position as
+    /// well, so advancing through a long backlog does not exhaust the pass limit.
+    /// The default makes one ordinary sync with no position to report.
+    fn settling_sync(
+        &mut self,
+        replica: usize,
+        server: &TestServer,
+    ) -> impl Future<Output = Result<(bool, Option<u64>), Self::Error>> {
+        async move { Ok((self.sync(replica, server).await?, None)) }
+    }
 }
 
 /// What [`play`] saw.
@@ -308,12 +320,54 @@ impl<E: fmt::Debug> fmt::Display for Failed<E> {
     }
 }
 
-pub(crate) const SETTLING_PASSES: usize = 16;
+/// A device can spend many passes just reading pages. Credit each position
+/// once per device, up to a fixed horizon so a writer that appends on every
+/// pass cannot keep the test alive. Include uploads made in the first pass.
+pub(crate) struct Passes {
+    through: Option<u64>,
+    furthest: Vec<u64>,
+    advanced: bool,
+    remaining: usize,
+}
+
+impl Passes {
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            through: None,
+            furthest: vec![0; count],
+            advanced: false,
+            remaining: 16,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, replica: usize, position: Option<u64>) {
+        if let Some(position) = position {
+            let at = position.min(self.through.unwrap_or(u64::MAX));
+            if at > self.furthest[replica] {
+                self.furthest[replica] = at;
+                self.advanced = true;
+            }
+        }
+    }
+
+    pub(crate) fn exhausted(&mut self, server: &TestServer) -> bool {
+        self.through.get_or_insert_with(|| server.log_len() as u64);
+        if !std::mem::take(&mut self.advanced) {
+            self.remaining -= 1;
+        }
+        self.remaining == 0
+    }
+}
 
 /// Plays `schedule` against `replicas` through `server`, then, with the server behaving, syncs
 /// every replica in turn until none needs another pass. What a replica writes is drawn from a
 /// stream of the schedule's seed, so a run is a function of the seed as far as the replicas'
 /// own writes are.
+///
+/// Settling allows sixteen active passes, plus any passes where a replica
+/// reports progress through the log as it stood after the first pass.
+/// [`Writes`] reports this automatically. Other implementations can use
+/// [`Replicas::settling_sync`] to report their positions.
 pub async fn play<R: Replicas>(
     schedule: &Schedule,
     server: &TestServer,
@@ -390,21 +444,26 @@ async fn settle<R: Replicas>(
     played: &mut Played,
     seen: &mut [usize],
 ) -> Result<usize, Failed<R::Error>> {
-    for pass in 1..=SETTLING_PASSES {
+    let mut passes = Passes::new(replicas.count());
+    let mut pass = 0;
+    loop {
+        pass += 1;
         let mut again = false;
         for r in (0..replicas.count()).filter(|&r| Some(r) != left_out) {
             played.syncs += 1;
-            let synced = replicas.sync(r, server).await;
+            let synced = replicas.settling_sync(r, server).await;
             seen[r] = server.log_len();
-            again |= synced.map_err(|error| Failed::Settling { pass, error })?;
+            let (active, position) = synced.map_err(|error| Failed::Settling { pass, error })?;
+            again |= active;
+            passes.observe(r, position);
         }
         if !again {
             return Ok(pass);
         }
+        if passes.exhausted(server) {
+            return Err(Failed::NeverSettled { passes: pass });
+        }
     }
-    Err(Failed::NeverSettled {
-        passes: SETTLING_PASSES,
-    })
 }
 
 /// [`Replicas`] over devices that write the statement `write` draws for them, and sync with
@@ -429,6 +488,14 @@ impl<F: FnMut(usize, &mut Rng) -> String> Replicas for Writes<'_, F> {
     async fn sync(&mut self, replica: usize, server: &TestServer) -> Result<bool, Error> {
         let report = self.devices[replica].sync(server).await?;
         Ok(needs_another_pass(&report))
+    }
+
+    async fn settling_sync(
+        &mut self,
+        replica: usize,
+        server: &TestServer,
+    ) -> Result<(bool, Option<u64>), Error> {
+        self.devices[replica].settling_sync(server).await
     }
 }
 
@@ -481,4 +548,44 @@ pub async fn assert_settled(
     let twice = server.sealed_twice(keys);
     assert!(twice.is_empty(), "changes sealed twice:\n{twice:#?}");
     assert_converged(devices).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_new_positions_in_the_initial_backlog_extend_settling() {
+        let server = TestServer::new();
+        crate::new_library(&server).await.unwrap();
+        let mut passes = Passes::new(2);
+        // The first pass uploaded the backlog. Both devices may read it,
+        // even one well behind the other.
+        server.append_raw(&[0; 8]);
+        server.repeat_last(19);
+        for device in 0..2 {
+            for position in 1..=20 {
+                passes.observe(device, Some(position));
+                assert!(!passes.exhausted(&server));
+            }
+        }
+        // One device rereads earlier pages, the other follows a log that
+        // never stops growing. Neither can extend settling any further.
+        for pass in 1..=16 {
+            server.append_raw(&[0; 8]);
+            passes.observe(0, Some(19 + pass % 2));
+            passes.observe(1, Some(20 + pass));
+            assert_eq!(passes.exhausted(&server), pass == 16);
+        }
+    }
+
+    #[test]
+    fn without_positions_settling_still_has_sixteen_passes() {
+        let server = TestServer::new();
+        let mut passes = Passes::new(1);
+        for pass in 1..=16 {
+            passes.observe(0, None);
+            assert_eq!(passes.exhausted(&server), pass == 16);
+        }
+    }
 }

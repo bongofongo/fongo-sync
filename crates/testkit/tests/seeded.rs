@@ -288,3 +288,38 @@ async fn settling_reads_past_a_round_of_refused_envelopes() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0].contains("title='Emma'"));
 }
+
+/// A device reading one envelope per page can need more than sixteen
+/// syncs just to read the backlog it started with.
+#[tokio::test]
+async fn a_long_log_keeps_settling_while_the_device_reads_on() {
+    let server = TestServer::new();
+    let mut pair = devices(&server, 2).await;
+    server.page_batches(1);
+    server.append_raw(&[0; 8]);
+    server.repeat_last(16_000);
+    let passes = fongo_sync_testkit::settle(&mut pair[..1], &server)
+        .await
+        .unwrap();
+    assert!(passes > 16);
+    let played = play(
+        &Schedule {
+            seed: 0,
+            steps: vec![],
+        },
+        &server,
+        &mut Writes {
+            devices: &mut pair[1..],
+            write,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(played.passes, passes);
+    for device in &mut pair {
+        let seq = fongo_sync_client::cursor(&mut device.conn, device.credentials.library_id())
+            .await
+            .unwrap();
+        assert_eq!(seq, 16_001);
+    }
+}

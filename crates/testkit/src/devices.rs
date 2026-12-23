@@ -76,6 +76,24 @@ impl Device {
         .await
     }
 
+    /// A long pull or a rehash can advance without delivering a single change.
+    pub(crate) async fn settling_sync(
+        &mut self,
+        server: &TestServer,
+    ) -> Result<(bool, Option<u64>), Error> {
+        let report = self.sync(server).await?;
+        let position = if report.more {
+            Some(
+                fongo_sync_client::fingerprint(&mut self.conn, self.credentials.library_id())
+                    .await?
+                    .seq,
+            )
+        } else {
+            None
+        };
+        Ok((crate::seeded::needs_another_pass(&report), position))
+    }
+
     /// [`Device::sync`] with the application's own step around applying and collecting.
     pub async fn sync_with<A: Apply>(
         &mut self,
@@ -219,19 +237,27 @@ pub async fn join(server: &TestServer, credentials: &Credentials) -> Result<Cred
 
 /// Syncs every device in turn until a whole round moves no changes and no
 /// device asks for another sync. Returns the number of rounds, the quiet one
-/// included. Panics if the devices have not settled after sixteen rounds.
+/// included. Panics after sixteen rounds without progress through the backlog
+/// present at the end of the first round.
 pub async fn settle(devices: &mut [Device], server: &TestServer) -> Result<usize, Error> {
-    for round in 1..=crate::seeded::SETTLING_PASSES {
+    let mut passes = crate::seeded::Passes::new(devices.len());
+    let mut round = 0;
+    loop {
+        round += 1;
         let mut again = false;
-        for device in devices.iter_mut() {
-            let report = device.sync(server).await?;
-            again |= crate::seeded::needs_another_pass(&report);
+        for (i, device) in devices.iter_mut().enumerate() {
+            let (active, position) = device.settling_sync(server).await?;
+            again |= active;
+            passes.observe(i, position);
         }
         if !again {
             return Ok(round);
         }
+        assert!(
+            !passes.exhausted(server),
+            "the devices did not settle after {round} rounds"
+        );
     }
-    panic!("the devices did not settle after sixteen rounds");
 }
 
 /// Panics unless every device holds the same rows, value for value ([`Device::rows`] and
