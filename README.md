@@ -559,8 +559,9 @@ release that writes a real otherwise, as SQLite 3.46 does with fifteen digits, w
 every real within half a unit of the fifteenth digit, and one rounding without a wider float may
 write it a unit off: its marks would name another row, or none. So every device that syncs a
 natural key holding reals must link a SQLite that writes reals in JSON as SQLite 3.54.1 does.
-3.54.1 and 3.55.0 were checked to, byte for byte over about 650,000 reals; 3.53.1 and the
-releases before it write fifteen digits; any release is checked when it is linked. The kernel
+SQLite 3.54.1 passed the extended comparison below. SQLite 3.55.0 was checked
+byte for byte over about 650,000 reals. SQLite 3.53.1 and earlier releases write
+fifteen digits. Each linked release is checked at runtime. The kernel
 reads, once in a process, how the SQLite linked writes a few hundred reals that tell the ways
 apart, and under one that writes them otherwise an install refuses a registry keying a
 collection by a column of `REAL` affinity (declared `REAL`, `FLOAT` or `DOUBLE`, say), and every
@@ -592,6 +593,14 @@ checks. Together the parts cover the original random streams and all
 single-precision bit patterns exactly once. `FONGO_REAL_TEXT_CASES` sets
 the total number of random draws across all parts. Keep it fixed across
 the run. A single part checks only a subset.
+
+The 64-part run on x86-64 Linux used the comparator from commit
+`5f698c3` and SQLite 3.54.1
+(source ID beginning `2026-10-16 14:45:20 555e07ef33f69a09`). All parts
+matched byte for byte over the boundary cases, the finite results from
+400 million random draws and all 4,278,190,080 finite single-precision
+bit patterns converted to double precision. The random draws sample the
+much larger double-precision range.
 
 A database kept under a release writing fifteen digits, by an earlier build or by the capture
 triggers while this one refused, holds records and marks under that text, and two rows it writes
