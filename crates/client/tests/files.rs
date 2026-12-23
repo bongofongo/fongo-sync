@@ -2840,6 +2840,43 @@ async fn resolving_a_fault_by_resending_everything_counts_as_having_skipped() {
     assert!(report.files.skipped, "{report:?}");
 }
 
+/// The server may finish an upload after the last reference went away.
+/// A check made on a fast clock must not hide that file for years.
+#[tokio::test]
+async fn a_clock_correction_rechecks_a_missing_retirement_candidate() {
+    let mut w = library(None, 1016).await;
+    let server = w.server.clone();
+    let file = content(1);
+    let id = w.keys.file_name_key().blob_id(&file.hash);
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(file),
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    a.run("UPDATE books SET cover = NULL", None).await;
+    assert_eq!(a.sync(&server).await.unwrap().files.retired, 0);
+    let now = server.time();
+    server.advance(365 * DAY);
+    assert_eq!(a.sync(&server).await.unwrap().files.retired, 0);
+    let checked: i64 =
+        sqlx::query_scalar("SELECT sent_at FROM fongo_client_retiring WHERE hash = ?")
+            .bind(&file.hash.0[..])
+            .fetch_one(&mut a.conn)
+            .await
+            .unwrap();
+    assert_eq!(checked, server.time() as i64);
+    server.with(|s| s.now = now);
+    server.complete_directly(w.keys.id, id);
+    assert_eq!(a.sync(&server).await.unwrap().files.retired, 1);
+    assert!(server.files(w.keys.id).retirements.contains_key(&id));
+    server.advance(DAY - 1);
+    assert_eq!(a.sync(&server).await.unwrap().files.retired, 0);
+    server.advance(1);
+    assert_eq!(a.sync(&server).await.unwrap().files.retired, 1);
+}
+
 /// A temporary limit met partway through retiring keeps the retirements the server accepted
 /// before it: the next sync sends only the rest.
 #[tokio::test]

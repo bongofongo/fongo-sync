@@ -1047,7 +1047,9 @@ any value held names it, at any size.
   such that it has merged every envelope at or before it and nothing past it: never while an
   envelope of its own lies past one it has not merged, and never with a `through` at or above
   an envelope it skipped, refused or stepped past. The replica does not know where envelopes
-  landed; the device that sends them does.
+  landed; the device that sends them does. If the device clock moves back
+  past the last check of a retirement candidate, the next sync can check it
+  again under the same rules. The daily interval resumes from that check.
 - Deleting a row does not clear its file fields, which would change what is sent and merged: a
   deleted row refers to its file until the field is written. `Replica::purge_step` clears, in
   bounded steps, the file fields of minted entities deleted before a time the application

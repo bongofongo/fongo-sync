@@ -467,14 +467,17 @@ async fn snapshot(
             .fetch_one(&mut *tx)
             .await?;
         let settling = replica.settling(&mut tx).await?;
+        // A future check came from a fast clock. Reconsider the candidate
+        // under the same reference and cursor checks as any other due file.
         let cutoff = i64::try_from(now.saturating_sub(RESEND_SECS)).unwrap_or(i64::MAX);
         let rows = sqlx::query(
             "SELECT hash, sent_through IS NOT NULL, added FROM main.fongo_client_retiring
-              WHERE library = ? AND (sent_at IS NULL OR sent_at <= ?)
+              WHERE library = ? AND (sent_at IS NULL OR sent_at <= ? OR sent_at > ?)
               ORDER BY sent_at IS NOT NULL, sent_at, hash LIMIT ?",
         )
         .bind(&library.0[..])
         .bind(cutoff)
+        .bind(queue::at(now))
         .bind(i64::try_from(due).unwrap_or(i64::MAX))
         .fetch_all(&mut *tx)
         .await?;
