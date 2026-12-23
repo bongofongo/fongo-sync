@@ -340,7 +340,9 @@ impl<H: Hooks> Library<H> {
         {
             return Err(MembershipError::Kernel(KernelError::Suspended));
         }
-        Ok(())
+        fongo_sync_client::check_client_layout(conn)
+            .await
+            .map_err(MembershipError::Move)
     }
 
     /// The move from `current`'s library, under the turn and the sync lock.

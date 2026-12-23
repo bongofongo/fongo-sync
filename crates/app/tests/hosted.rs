@@ -1919,6 +1919,53 @@ async fn suspended_capture_during_a_hosted_remake_keeps_the_grant_for_retry() {
 }
 
 #[tokio::test]
+async fn newer_client_tables_after_approval_preserve_the_grant_without_requesting_entitlement() {
+    let h = Hosting::new();
+    let d = device("client-upgrade-remake-link").await;
+    d.linked(&h).await;
+    d.sync(&h).await;
+    let old = d.on().await;
+    h.server.delete(old);
+    d.remake_link(&h, old).await.unwrap();
+    let new = *h.site.started().last().unwrap();
+    let mut conn = d.library.connect().await.unwrap();
+    let layout: i64 = sqlx::query_scalar("SELECT layout FROM fongo_client_meta")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fongo_client_meta SET layout = 1000")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let tokens = h.site.count(Step::Entitlement);
+    h.site.approve();
+    let got = d.settle(&h).await;
+    assert_eq!(h.site.count(Step::Entitlement), tokens);
+    assert!(
+        matches!(
+            got,
+            Err(MembershipError::Move(
+                fongo_sync_client::Error::NewerClientTables { found: 1000, .. }
+            ))
+        ),
+        "{got:?}"
+    );
+    assert_eq!(d.stage().await, Some(LinkStage::Confirmed));
+    assert_eq!(d.on().await, old);
+    assert_eq!(h.server.libraries().len(), 1);
+
+    sqlx::query("UPDATE fongo_client_meta SET layout = ?")
+        .bind(layout)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    linked(d.poll(&h).await);
+    assert_eq!(d.on().await, new);
+    assert_eq!(h.site.count(Step::Entitlement), tokens + 1);
+    assert_eq!(h.server.libraries().len(), 2);
+}
+
+#[tokio::test]
 async fn a_newer_registry_during_a_remake_link_stops_before_requesting_entitlement() {
     use fongo_sync_client::sqlite::{Error, Replica};
     let h = Hosting::new();

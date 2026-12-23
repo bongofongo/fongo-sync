@@ -1668,6 +1668,80 @@ async fn upgrade_registry(a: &Shelf) -> Registry {
 }
 
 #[tokio::test]
+async fn newer_client_tables_prevent_destination_registration_and_preserve_a_pending_switch() {
+    use fongo_sync_app::{Ended, Stop as SyncStop, SyncFailure};
+
+    let server = Server::default();
+    let (a, b) = pair(&server, "client-upgrade-move").await;
+    let from = a.on().await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let to = a.next().await.credentials.library_id();
+    let code = a.next().await.credentials.recovery_code();
+    b.exec("UPDATE fongo_client_meta SET layout = 1000").await;
+    let mut conn = a.conn().await;
+    let layout: i64 = sqlx::query_scalar("SELECT layout FROM fongo_client_meta")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    a.exec("UPDATE fongo_client_meta SET layout = 1000").await;
+    let requests = server.requests();
+    let refused = |result: Result<Identity, MembershipError>| {
+        assert!(
+            matches!(
+                &result,
+                Err(MembershipError::Move(ClientError::NewerClientTables {
+                    found: 1000,
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+    };
+    refused(b.followed(&server, &code).await);
+    assert!(b.store.load_next().await.unwrap().is_none());
+    assert_eq!(b.on().await, from);
+    refused(a.followed(&server, &code).await);
+    refused(
+        a.remake_as(
+            &server,
+            Remake {
+                force: true,
+                ..asked(from)
+            },
+        )
+        .await,
+    );
+    refused(a.finish(to).await);
+    let error = a
+        .library
+        .sync_stored(&server, &a.store, || server.time(), &mut ())
+        .await
+        .unwrap_err();
+    assert_eq!(error.ended(), Ended::Stopped(SyncStop::NeedsUpdate));
+    assert_eq!(server.requests(), requests);
+    assert_eq!(a.on().await, from);
+    assert_eq!(a.next().await.credentials.library_id(), to);
+
+    sqlx::query("UPDATE fongo_client_meta SET layout = ?")
+        .bind(layout)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    a.finish(to).await.unwrap();
+    assert_eq!(a.on().await, to);
+    assert_eq!(server.requests(), requests);
+    sqlx::query("UPDATE fongo_client_meta SET layout = ?")
+        .bind(layout)
+        .execute(&mut b.conn().await)
+        .await
+        .unwrap();
+    b.follow(&server, &code).await;
+    assert_eq!(b.on().await, to);
+    converge(&[&a, &b], &server).await;
+}
+
+#[tokio::test]
 async fn a_newer_registry_during_registration_preserves_the_destination_for_retry() {
     use fongo_sync_client::sqlite::Error;
 

@@ -843,9 +843,11 @@ stores can implement `CredentialStore::remove_unloaded` for similar recovery.
 By default they remove the identity without restoring it. If the process
 stops partway through removal, retry `leave` to finish.
 
-Before remaking a library, following another device or finishing an interrupted
-move, the app checks that its registry is compatible with the database. If a
-newer app added a field this version lacks, update the app before retrying.
+The app checks the registry and client table layout before registering a
+destination for a remake or follow, and before finishing an interrupted move.
+If a newer app added a field this version lacks or upgraded
+the client tables beyond this version, update the app before retrying.
+A newer client layout returns `MembershipError::Move` with `NewerClientTables`.
 A hosted remake checks again after approval, before requesting an entitlement.
 The move transaction repeats the check in case the database changed during
 registration. A destination already registered stays saved alongside the current

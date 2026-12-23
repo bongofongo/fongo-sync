@@ -289,9 +289,9 @@ pub enum MembershipError {
     /// make it anew again.
     #[error("the move cannot be finished with the credentials stored")]
     MoveUnfinished,
-    /// The database could not be moved to the library made or followed, whose credentials are
-    /// stored and registered: nothing of the move was kept. Call again, which registers nothing
-    /// twice.
+    /// The client could not prepare or commit the move. A newer client layout
+    /// requires an app update. If registration already succeeded, the stored
+    /// destination can be reused on retry.
     #[error("the library could not be moved")]
     Move(#[source] ClientError),
     /// The server registered the device, but the first step of change capture failed: sync is
