@@ -160,6 +160,105 @@ async fn titles(shelf: &Shelf) -> Vec<String> {
     titles
 }
 
+#[tokio::test]
+async fn offline_collection_can_request_delivery_before_the_idle_interval() {
+    use fongo_sync_app::{Due, IfDue, Scheduler};
+
+    let server = TestServer::new();
+    let devices = shelves(&server, "offline-delivery", 2).await;
+    let [a, b] = devices.as_slice() else {
+        unreachable!()
+    };
+    let scheduler =
+        Scheduler::new(&a.dir, a.credentials.library_id(), "1.0").with_clock(|| 1_700_000_000_000);
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    let first = scheduler
+        .sync_if_due(&mut conn, replica, async |_| a.sync(&server).await)
+        .await
+        .unwrap();
+    assert!(matches!(first, IfDue::Ran(_)));
+
+    let requests = server.requests();
+    a.exec("INSERT INTO books (title) VALUES ('Romola')").await;
+    let settled = a.library.settle_and_notify(&scheduler).await.unwrap();
+    assert_eq!(settled.rows, 1);
+    assert_eq!(server.requests(), requests);
+    let due = scheduler
+        .schedule(&mut conn, replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(due.why, Some(Due::Notified));
+    let delivery = scheduler
+        .sync_if_due(&mut conn, replica, async |_| a.sync(&server).await)
+        .await
+        .unwrap();
+    assert!(matches!(delivery, IfDue::Ran(_)));
+    b.sync(&server).await.unwrap();
+    assert_eq!(titles(b).await, ["Romola"]);
+
+    a.exec("UPDATE books SET title = 'Romola'").await;
+    a.library.settle_and_notify(&scheduler).await.unwrap();
+    let after = scheduler
+        .schedule(&mut conn, replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.why, Some(Due::Idle));
+}
+
+#[tokio::test]
+async fn offline_collection_only_notifies_for_committed_steps() {
+    use fongo_sync_app::{Due, Scheduler};
+    use fongo_sync_client::sqlite::Collected;
+
+    struct FailAt(AtomicUsize);
+    impl Hooks for FailAt {
+        async fn after(
+            &self,
+            _: &mut SqliteConnection,
+            collected: &Collected,
+        ) -> Result<(), BoxError> {
+            if collected.produced > 0 && self.0.fetch_sub(1, Ordering::Relaxed) == 1 {
+                return Err("reject this step".into());
+            }
+            Ok(())
+        }
+    }
+
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let a = shelf_with(
+        "partial-delivery",
+        first,
+        FailAt(AtomicUsize::new(1)),
+        |config| config.collect_rows = 1,
+    )
+    .await;
+    let scheduler =
+        Scheduler::new(&a.dir, a.credentials.library_id(), "1.0").with_clock(|| 1_700_000_000_000);
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    scheduler
+        .sync_if_due(&mut conn, replica, async |_| a.sync(&server).await)
+        .await
+        .unwrap();
+    a.exec("INSERT INTO books (title) VALUES ('Romola'), ('Middlemarch')")
+        .await;
+    for (fail_at, expected) in [(1, Due::LocalChanges), (2, Due::Notified)] {
+        a.library.hooks().0.store(fail_at, Ordering::Relaxed);
+        let result = a.library.settle_and_notify(&scheduler).await;
+        assert!(matches!(result, Err(Problem::Hook(_))), "{result:?}");
+        let due = scheduler
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(due.why, Some(expected));
+    }
+}
+
 /// One device upgrades while the other still runs the previous schema. A
 /// migration's local title stays local across a restart and the release of a
 /// review too large to send. The older device learns the review on upgrade.

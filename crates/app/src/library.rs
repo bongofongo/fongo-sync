@@ -9,11 +9,11 @@ use fongo_sync_client::sqlite::{
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection, Sqlite, Transaction};
 
-use crate::Pacer;
 use crate::fence::{self, Refused};
 use crate::hosted::{Abandoning, PendingLink, Shown};
 use crate::notices::{self, NoticesError, Unseen};
 use crate::round::Rounds;
+use crate::{Pacer, Scheduler};
 
 /// An error of the application's, from its [`Hooks`] or [`Migrations`].
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -680,22 +680,39 @@ impl<H: Hooks> Library<H> {
     /// takes its install steps, and rows waiting are collected, as many as waited when it began,
     /// so that writes made meanwhile cannot keep it going. Does nothing on a library that does
     /// not sync. A sync takes the same steps first; calling this after an open spares the first
-    /// sync the work.
+    /// sync the work. To request early delivery of edits collected here, use
+    /// [`Self::settle_and_notify`].
     pub async fn settle(&self) -> Result<Settled, Problem> {
+        self.settle_with(None).await
+    }
+
+    /// Like [`Self::settle`], calling [`Scheduler::notified`] on this library's scheduler
+    /// after each committed step that produced changes, even if a later step fails.
+    /// This makes no network requests. Check [`Scheduler::sync_if_due`] when online again.
+    /// The notification lives in this scheduler only and respects stops and backoff.
+    pub async fn settle_and_notify(&self, scheduler: &Scheduler) -> Result<Settled, Problem> {
+        self.settle_with(Some(scheduler)).await
+    }
+
+    async fn settle_with(&self, scheduler: Option<&Scheduler>) -> Result<Settled, Problem> {
         let mut conn = self.connect().await.map_err(Problem::of_sql)?;
-        let settled = self.settle_on(&mut conn).await;
+        let settled = self.settle_on(&mut conn, scheduler).await;
         let _ = conn.close().await;
         settled
     }
 
-    async fn settle_on(&self, conn: &mut SqliteConnection) -> Result<Settled, Problem> {
+    async fn settle_on(
+        &self,
+        conn: &mut SqliteConnection,
+        scheduler: Option<&Scheduler>,
+    ) -> Result<Settled, Problem> {
         let mut settled = Settled::default();
         // Not known while capture is suspended or the kernel's tables are of an earlier layout:
         // taken once the steps that resume or upgrade them have.
         let mut left = self.uncollected(conn).await;
         loop {
             self.pacer.ready().await;
-            let Some(collected) = self.step(conn, Step::Next).await? else {
+            let Some(collected) = self.step_with(conn, Step::Next, scheduler).await? else {
                 return Ok(settled);
             };
             settled.steps += 1;
@@ -728,6 +745,15 @@ impl<H: Hooks> Library<H> {
         conn: &mut SqliteConnection,
         step: Step,
     ) -> Result<Option<Collected>, Problem> {
+        self.step_with(conn, step, None).await
+    }
+
+    async fn step_with(
+        &self,
+        conn: &mut SqliteConnection,
+        step: Step,
+        scheduler: Option<&Scheduler>,
+    ) -> Result<Option<Collected>, Problem> {
         let mut tx = conn
             .begin_with("BEGIN IMMEDIATE")
             .await
@@ -742,6 +768,11 @@ impl<H: Hooks> Library<H> {
         let collected = self.work(&mut tx, step, kernel).await?;
         tx.commit().await.map_err(Problem::of_sql)?;
         hold.end();
+        if collected.produced > 0
+            && let Some(scheduler) = scheduler
+        {
+            scheduler.notified();
+        }
         if !matches!(step, Step::Open | Step::Collect)
             && (!collected.too_large.is_empty() || !collected.unsendable.is_empty())
         {

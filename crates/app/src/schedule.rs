@@ -3,7 +3,7 @@
 //! a stream.
 //!
 //! A sync is due at the first ask after the scheduler is made, as when the library opens; when
-//! something changed elsewhere ([`Scheduler::notified`]); once local writes settle
+//! the application requests prompt delivery ([`Scheduler::notified`]); once local writes settle
 //! ([`SchedulePolicy::settle`] after the last, or [`SchedulePolicy::max_wait`] after the first
 //! while writes go on); every [`SchedulePolicy::interval`] otherwise, to bring in what other
 //! devices sent; and, after a failure, once its back-off has passed. A refusal that stands
@@ -103,7 +103,7 @@ impl SchedulePolicy {
 pub enum Due {
     /// No sync has ended since the scheduler was made, or since automatic syncs started again.
     Open,
-    /// [`Scheduler::notified`] said something changed elsewhere.
+    /// [`Scheduler::notified`] signalled remote changes or edits collected offline.
     Notified,
     /// Something written here since the last sync began is yet to be collected. Changes a sync
     /// collected and left in the outbox go with the next sync, on its own schedule: a sync that
@@ -610,9 +610,10 @@ impl Scheduler {
         self.write_past(&mut state)
     }
 
-    /// Says that something changed elsewhere, as a notification channel does: a sync is due at
-    /// once, unless automatic syncs back off or are stopped. The next sync that begins after it
-    /// and ends as an attempt takes it.
+    /// Signals a remote change or edits collected by [`crate::Library::settle_and_notify`].
+    /// A sync is due on the next check if automatic sync is enabled and neither stopped
+    /// nor backing off. The next sync that begins after the signal and counts as an
+    /// attempt consumes it.
     pub fn notified(&self) {
         self.state().seen.notices += 1;
     }

@@ -811,6 +811,15 @@ collection step saves these warnings in the same transaction as its outbox chang
 If a later network request fails, the warnings remain. Marking one seen keeps it seen
 until the warning changes.
 
+Collection takes edits out of the scheduler’s local write count. If the app collects
+edits offline and wants to send them as soon as it reconnects, call
+`library.settle_and_notify(&scheduler).await` and check `scheduler.sync_if_due` with
+the same scheduler when online. Each step that commits new outbox changes signals
+that scheduler, even if a later step fails. This makes no network requests and
+respects the automatic sync setting, stops and retry delays. The signal is in memory.
+A fresh scheduler already checks for work on open. Plain `Library::settle` leaves
+delivery to the next scheduled or manual sync.
+
 After the client finishes a round, the app library saves its remaining notices and
 the status returned by `Library::found` together. If SQLite is busy, the library retries
 that local transaction using `Rounds` without repeating the network requests. On
