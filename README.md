@@ -901,8 +901,12 @@ The other runs automatic sync in fresh child processes. Both devices add a note
 offline using the same local ID for different notes on one shared book. The
 first app exits before sending, restarts and exits after the server accepts its
 write but before the client records the reply. The server repeats that entry.
-On restart, both apps must have one book with both notes, empty outboxes and no
-further growth in the server log. This exercises process restarts on one host.
+The receiving app exits once during apply and once after the pull commits.
+The test checks that the remote note, the app’s own receipt and the sync cursor
+commit together. The receiving app’s local edit must stay queued through both
+exits. Once both apps restart, each must have one book with both notes, one
+receipt for the remote note and an empty outbox. Retrying must leave the server
+log unchanged. This runs in SQLite’s DELETE and WAL journal modes on one host.
 Physical devices and a deployed server are separate tests.
 
 ```

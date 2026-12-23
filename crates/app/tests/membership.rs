@@ -11,7 +11,8 @@ use fongo_sync_app::{
     Told,
 };
 use fongo_sync_client::protocol::api::{ErrorBody, ErrorCode};
-use fongo_sync_client::sqlite::{Collected, Collection, Installed, Registry};
+use fongo_sync_client::sqlite::core::Change;
+use fongo_sync_client::sqlite::{Applied, Collected, Collection, Installed, Registry, Replica};
 use fongo_sync_client::{Credentials, Request, Response, Transport, TransportError};
 use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::{Endpoint, TestServer};
@@ -386,6 +387,50 @@ impl Transport for ExitAtAppend {
     }
 }
 
+/// Record each remote note the app saw written. This table belongs to the
+/// app and shares the transaction that applies a batch and advances its cursor.
+struct ExitAtApply<'a>(&'a str);
+
+impl fongo_sync_client::Apply for ExitAtApply<'_> {
+    async fn apply(
+        &mut self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        changes: &[Change],
+    ) -> Result<Applied, fongo_sync_client::Error> {
+        let applied = replica.apply(conn, changes).await?;
+        for row in &applied.touched {
+            if row.collection == "notes" && !row.deleted {
+                sqlx::query("INSERT INTO received (note_key) VALUES (?)")
+                    .bind(&row.key)
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                if self.0 == "applying" {
+                    std::process::exit(73);
+                }
+            }
+        }
+        Ok(applied)
+    }
+
+    async fn caught_up(
+        &mut self,
+        conn: &mut SqliteConnection,
+        _: &Replica,
+    ) -> Result<Option<Applied>, fongo_sync_client::Error> {
+        if self.0 == "committed" {
+            // This next transaction must roll back independently.
+            sqlx::query("INSERT INTO received (note_key) VALUES ('unfinished')")
+                .execute(conn)
+                .await
+                .unwrap();
+            std::process::exit(74);
+        }
+        Ok(None)
+    }
+}
+
 /// One cold start of one device. Only the directory, loopback address and
 /// fault point cross the process boundary. The app loads its identity from disk.
 async fn sync_child(dir: PathBuf) {
@@ -417,7 +462,9 @@ async fn sync_child(dir: PathBuf) {
     };
     let result = scheduler
         .sync_if_due(&mut conn, library.replica(), async |_| {
-            library.sync_stored(&transport, &store, now, &mut ()).await
+            library
+                .sync_stored(&transport, &store, now, &mut ExitAtApply(&transport.phase))
+                .await
         })
         .await
         .unwrap();
@@ -438,6 +485,12 @@ async fn two_apps_recover_across_process_exits_over_http() {
         return sync_child(dir.into()).await;
     }
 
+    for journal in ["delete", "wal"] {
+        recover_across_exits(journal).await;
+    }
+}
+
+async fn recover_across_exits(journal: &str) {
     let server = TestServer::new();
     let listener = server.serve().unwrap();
     let url = listener.url();
@@ -445,6 +498,15 @@ async fn two_apps_recover_across_process_exits_over_http() {
     let now = || server.time();
     let first = shelf("http-exit-a", &["Middlemarch"]).await;
     let second = shelf("http-exit-b", &[]).await;
+    for device in [&first, &second] {
+        let mut conn = device.conn().await;
+        let mode: String = sqlx::query_scalar(&format!("PRAGMA journal_mode = {journal}"))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(mode, journal);
+        conn.close().await.unwrap();
+    }
     let a = IdentityFile::new(&first.dir);
     let b = IdentityFile::new(&second.dir);
     let created = first
@@ -470,6 +532,10 @@ async fn two_apps_recover_across_process_exits_over_http() {
     // Offline inserts collide on the local key and refer to the same synced owner.
     let offline = server.requests();
     for (device, body) in [(&first, "chapter one"), (&second, "chapter two")] {
+        sqlx::query("CREATE TABLE received (note_key TEXT NOT NULL)")
+            .execute(&mut device.conn().await)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO notes (id, body, book_id) SELECT 1, ?, id FROM books")
             .bind(body)
             .execute(&mut device.conn().await)
@@ -507,10 +573,46 @@ async fn two_apps_recover_across_process_exits_over_http() {
     // The protocol permits the server to keep a repeated envelope.
     server.repeat_last(1);
     let accepted = server.log_len();
+    // Crash on both sides of the receive commit. The local edit must
+    // stay queued until the next start, even once the remote one is durable.
+    for (phase, code, cursor, rows, receipts) in [
+        ("applying", 73, initial, 1, 0),
+        ("committed", 74, accepted, 2, 1),
+    ] {
+        run(&dirs[1], phase, code);
+        let mut conn = options(&dirs[1].join("library.db"))
+            .connect()
+            .await
+            .unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(mode, journal, "{phase}");
+        let saved = fongo_sync_client::cursor(&mut conn, library_of(&created))
+            .await
+            .unwrap();
+        assert_eq!(saved, cursor as u64, "{phase}");
+        let counts: (i64, i64) =
+            sqlx::query_as("SELECT (SELECT count(*) FROM notes), (SELECT count(*) FROM received)")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(counts, (rows, receipts), "{phase}");
+        assert!(
+            Replica::new(registry())
+                .undelivered(&mut conn)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(server.log_len(), accepted);
+        conn.close().await.unwrap();
+    }
     run(&dirs[1], "sync", 0);
     let both = server.log_len();
     assert!(both > accepted);
-    for dir in &dirs {
+    for (dir, remote) in dirs.iter().zip(["chapter two", "chapter one"]) {
         run(dir, "sync", 0);
         let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
         let rows: Vec<(String, String)> = sqlx::query_as(
@@ -526,6 +628,13 @@ async fn two_apps_recover_across_process_exits_over_http() {
                 ("Middlemarch".to_owned(), "chapter two".to_owned()),
             ]
         );
+        let receipts: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM received LEFT JOIN notes ON note_key = json_array(notes.id)",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(receipts, [remote]);
         let books: i64 = sqlx::query_scalar("SELECT count(*) FROM books")
             .fetch_one(&mut conn)
             .await
