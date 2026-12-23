@@ -486,7 +486,60 @@ pub(crate) async fn release(
     Ok(())
 }
 
-/// When a file is parked we keep its last lease deadline, without an
+const FIRST_RETRY: u64 = 3_600;
+const MAX_DOUBLINGS: i64 = 30;
+pub(crate) const DAMAGED_WAIT: u64 = 7 * crate::transfer::DAY;
+
+/// Download waits depend only on the failure and the recorded try count.
+/// Offline recovery can renew the lease during a wait, so its expiry cannot
+/// tell us when the wait began. Use the same expression for the index, the
+/// clock correction and the single-row read when recovering offline.
+pub(crate) fn download_wait_sql() -> &'static str {
+    use crate::transfer::DAY;
+    // tries includes the failure that started this wait. The shift is
+    // bounded as in backoff, even for a file refused for years.
+    static WAIT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "CASE WHEN refusal = {large} THEN {DAY}
+              ELSE min({FIRST_RETRY} << min({MAX_DOUBLINGS}, max(0, tries - 1)),
+                       CASE WHEN refusal = {damaged} THEN {DAMAGED_WAIT} ELSE {DAY} END) END",
+            large = FileRefusal::TooLarge.code().expect("stored refusal"),
+            damaged = FileRefusal::Damaged.code().expect("stored refusal"),
+        )
+    });
+    &WAIT
+}
+
+async fn correct_download_retries(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    now: u64,
+) -> Result<(), Error> {
+    let wait = download_wait_sql();
+    sqlx::query(&format!(
+        "CREATE INDEX IF NOT EXISTS main.fongo_client_downloads_retry_start
+            ON fongo_client_downloads (library, retry_at - ({wait})) WHERE retry_at > 0"
+    ))
+    .execute(&mut *conn)
+    .await?;
+    // A cancelled offline check may still own the partial. Adjust its
+    // retry only after expiry, without taking its token or its lease.
+    sqlx::query(&format!(
+        "UPDATE main.fongo_client_downloads INDEXED BY fongo_client_downloads_retry_start
+            SET retry_at = ?2 + ({wait}),
+                lease_until = CASE WHEN lease_owner IS NULL THEN ?3 ELSE lease_until END
+          WHERE library = ?1 AND retry_at > 0 AND retry_at - ({wait}) > ?2
+            AND (lease_owner IS NULL OR (partial IS NOT NULL AND lease_until > ?3))"
+    ))
+    .bind(&library.0[..])
+    .bind(at(now))
+    .bind(lease_end(now))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// For uploads we keep the last lease deadline, without an
 /// owner, ten minutes after the start of the wait. If even the start is
 /// ahead of the clock, move both timestamps back together. This preserves
 /// the original wait (including server-specific incomplete blob lifetimes)
@@ -498,21 +551,21 @@ pub(crate) async fn correct_retries(
     library: LibraryId,
     now: u64,
 ) -> Result<(), Error> {
-    // Existing queues predate this optional index. Install it on first
-    // use so an ordinary poll never scans every file waiting for a retry.
-    let table = queue.table().trim_start_matches("main.");
-    sqlx::query(&format!(
-        "CREATE INDEX IF NOT EXISTS main.{table}_retry_clock
-            ON {table} (library, lease_until) WHERE lease_owner IS NULL AND retry_at > 0"
-    ))
+    if queue == Queue::Downloads {
+        return correct_download_retries(conn, library, now).await;
+    }
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS main.fongo_client_uploads_retry_clock
+            ON fongo_client_uploads (library, lease_until) WHERE lease_owner IS NULL AND retry_at > 0",
+    )
     .execute(&mut *conn)
     .await?;
-    sqlx::query(&format!(
-        "UPDATE main.{table} INDEXED BY {table}_retry_clock
+    sqlx::query(
+        "UPDATE main.fongo_client_uploads INDEXED BY fongo_client_uploads_retry_clock
             SET retry_at = max(?2, retry_at - (lease_until - ?3)), lease_until = ?3
           WHERE library = ?1 AND lease_owner IS NULL AND retry_at > 0
-            AND lease_until > ?3 AND retry_at > ?2"
-    ))
+            AND lease_until > ?3 AND retry_at > ?2",
+    )
     .bind(&library.0[..])
     .bind(at(now))
     .bind(lease_end(now))
@@ -523,8 +576,8 @@ pub(crate) async fn correct_retries(
 
 /// Seconds to wait after another failure following `tries` earlier ones.
 pub(crate) fn backoff(tries: i64, cap: u64) -> u64 {
-    let doublings = u32::try_from(tries.clamp(0, 30)).unwrap_or(30);
-    3_600u64.saturating_mul(1 << doublings).min(cap)
+    let doublings = u32::try_from(tries.clamp(0, MAX_DOUBLINGS)).unwrap_or_default();
+    FIRST_RETRY.saturating_mul(1 << doublings).min(cap)
 }
 
 /// Sets `row.file` aside in `queue` with `refusal` for `delay` seconds, counting a try, and lets go
@@ -550,7 +603,11 @@ pub(crate) async fn park(
     ))
     .bind(refusal.and_then(FileRefusal::code))
     .bind(row.added)
-    .bind(at(now.saturating_add(delay)))
+    .bind(if delay == 0 {
+        0
+    } else {
+        at(now.saturating_add(delay))
+    })
     .bind(lease_end(now))
     .bind(&library.0[..])
     .bind(&row.file.hash.0[..])

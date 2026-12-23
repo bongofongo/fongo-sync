@@ -51,7 +51,7 @@ use sqlx::{Row, SqliteConnection};
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::queue::{
-    self, FileRefusal, FileStatus, Queue, Queued, at, lease_end, lease_live, size_of,
+    self, DAMAGED_WAIT, FileRefusal, FileStatus, Queue, Queued, at, lease_end, lease_live, size_of,
 };
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
@@ -60,10 +60,6 @@ use crate::transfer::{
     file_failure, not_now, refused, store_error, write,
 };
 use crate::transport::Transport;
-
-/// Seconds a file whose bytes failed verification waits at most: a complete blob never changes,
-/// so trying sooner only fetches the same bytes again.
-const WEEK: u64 = 7 * DAY;
 
 /// Whether a file is wanted by the state now: something refers to it through a field fetched
 /// automatically, or through any field and the application asked for it.
@@ -167,8 +163,9 @@ async fn claim(
         }
         let found = sqlx::query(&format!(
             "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until,
-                    retry_at
-               FROM main.fongo_client_downloads WHERE {KEY}"
+                    retry_at, {}
+               FROM main.fongo_client_downloads WHERE {KEY}",
+            queue::download_wait_sql()
         ))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
@@ -225,13 +222,9 @@ async fn claim(
             Some(token) if accepting || other.is_none() => (token, chunks_done, None),
             stale => (fresh, 0, stale),
         };
-        // Offline recovery can take a parked row before the first online
-        // run corrects the clock. Preserve its wait before replacing the lease.
-        let retry_at = if retry_at > at(now) && until > lease_end(now) {
-            (retry_at - (until - lease_end(now))).max(at(now))
-        } else {
-            retry_at
-        };
+        // Offline recovery may precede the first online clock check.
+        let wait: i64 = r.try_get(8)?;
+        let retry_at = retry_at.min(at(now).saturating_add(wait));
         sqlx::query(&format!(
             "UPDATE main.fongo_client_downloads
                 SET partial = ?4, chunks_done = ?5, lease_owner = ?6, lease_until = ?7, retry_at = ?8
@@ -359,13 +352,16 @@ async fn replace_expired(
 ) -> Result<bool, Error> {
     // The clock may have changed again while the copy was made. The
     // update below also requires the exact expiry checked here.
-    if lease_live(source.until, run.now()) {
+    let now = run.now();
+    if lease_live(source.until, now) {
         return Ok(false);
     }
     let chunks = copy.map_or(0, |claim| claim.chunks_done);
+    let wait = queue::download_wait_sql();
     let changed = sqlx::query(&format!(
         "UPDATE main.fongo_client_downloads SET partial = ?5, chunks_done = ?6,
-                lease_owner = NULL, lease_until = 0
+                lease_owner = NULL, lease_until = ?10,
+                retry_at = CASE WHEN retry_at - ({wait}) > ?11 THEN ?11 + ({wait}) ELSE retry_at END
          WHERE {KEY} AND partial IS ?4 AND accepting = 0 AND lease_owner IS ?9
            AND lease_until = ?7 AND chunks_done = ?8"
     ))
@@ -381,6 +377,8 @@ async fn replace_expired(
             .map_err(|_| state::corrupt("a chunk count exceeds i64"))?,
     )
     .bind(&source.owner[..])
+    .bind(lease_end(now))
+    .bind(at(now))
     .execute(conn)
     .await?;
     Ok(changed.rows_affected() == 1)
@@ -903,7 +901,12 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         Prepared::Ended(outcome) => return Ok(outcome),
         Prepared::Continue(local, done) => (local, done),
     };
-    let damaged = || Outcome::Park(Some(FileRefusal::Damaged), queue::backoff(row.tries, WEEK));
+    let damaged = || {
+        Outcome::Park(
+            Some(FileRefusal::Damaged),
+            queue::backoff(row.tries, DAMAGED_WAIT),
+        )
+    };
     let not_on_server = || {
         Outcome::Park(
             Some(FileRefusal::NotOnServer),
@@ -1056,7 +1059,12 @@ async fn finish<S: FileStore>(
     save_on_error: bool,
 ) -> Result<Outcome, Error> {
     let (file, library, token) = (row.file, run.library, &claim.token);
-    let damaged = || Outcome::Park(Some(FileRefusal::Damaged), queue::backoff(row.tries, WEEK));
+    let damaged = || {
+        Outcome::Park(
+            Some(FileRefusal::Damaged),
+            queue::backoff(row.tries, DAMAGED_WAIT),
+        )
+    };
     // This run alone writes through `token`, and writes nothing more from here on.
     let whole = verified(&mut partial, &file).await;
     drop(partial);

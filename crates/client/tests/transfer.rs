@@ -2282,6 +2282,101 @@ async fn a_clock_correction_preserves_a_retry_across_offline_recovery() {
     }));
 }
 
+/// A local check halfway through a retry must not become the start of
+/// that wait when the clock moves back. A cancelled check must not leave
+/// the online queue waiting for the wrong date either.
+#[tokio::test]
+async fn checking_a_partial_does_not_shift_the_start_of_its_retry() {
+    for check_result in ["finished", "cancelled", "recovered"] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let data = bytes(15, FILE_CHUNK_LEN + 10);
+        let file = a.write("Middlemarch", "cover", &data).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        let now = server.time();
+        server.advance(10 * DAY);
+        server.tamper_chunk(|_, n, chunk| if n == 1 { vec![] } else { chunk });
+        assert_eq!(b.download(&server).await.unwrap().parked, 1);
+        server.behave();
+        let check = server.time() + 1_800;
+        if check_result != "finished" {
+            b.store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+            let gate = b.store.gate(Step::Open);
+            tokio::select! {
+                result = b.offline(file, check) => panic!("recovery did not stop: {result:?}"),
+                () = gate.reached() => {}
+            }
+        } else {
+            b.offline(file, check).await;
+        }
+        server.with(|s| s.now = now);
+        if check_result == "recovered" {
+            b.offline(file, now).await;
+            assert_eq!(
+                b.queue("fongo_client_downloads").await[0].retry_at,
+                (now + 3_600) as i64
+            );
+        }
+        assert_eq!(b.download(&server).await.unwrap().done, 0);
+        let row = b.queue("fongo_client_downloads").await[0];
+        assert_eq!(row.retry_at, (now + 3_600) as i64, "{check_result}");
+        assert_eq!((row.progress, row.tries), (1, 1));
+        server.advance(3_599);
+        assert_eq!(b.download(&server).await.unwrap().done, 0);
+        server.advance(1);
+        assert_eq!(b.download(&server).await.unwrap().done, 1);
+        assert_eq!(b.store.get(&file), Some(data));
+    }
+}
+
+/// Clock correction must match each download wait, including the two
+/// different exponential caps and the fixed delay for files too large.
+#[tokio::test]
+async fn download_retry_clock_uses_the_failure_and_attempt_count() {
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    let now = server.time() as i64;
+    let day = DAY as i64;
+    let mut expected = Vec::new();
+    for (tries, refusal, wait) in [
+        (1, None, 3600),
+        (2, Some(5), 7200),
+        (1, Some(4), day),
+        (9, Some(5), day),
+        (7, Some(6), 64 * 3600),
+        (100, Some(6), 7 * day),
+    ] {
+        let size = expected.len() as i64 + 1;
+        sqlx::query(
+            "INSERT INTO fongo_client_downloads
+             (library, hash, size, queued_at, tries, refusal, retry_at)
+             VALUES (?, zeroblob(32), ?, 1, ?, ?, ?)",
+        )
+        .bind(&library.0[..])
+        .bind(size)
+        .bind(tries)
+        .bind(refusal)
+        .bind(now + 10 * day + wait)
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+        expected.push(now + wait);
+    }
+    for _ in 0..2 {
+        a.download_up_to(&server, 0).await.unwrap();
+        let deadlines: Vec<_> = a
+            .queue("fongo_client_downloads")
+            .await
+            .into_iter()
+            .map(|row| row.retry_at)
+            .collect();
+        assert_eq!(deadlines, expected);
+        server.advance(10);
+    }
+}
+
 /// The retry index can be installed on an already populated queue. A
 /// correction touches only parked rows in this library and direction.
 #[tokio::test]
