@@ -2156,43 +2156,57 @@ async fn a_scheduled_sync_queued_behind_a_move_leaves_the_destination_alone() {
     assert!(matches!(retry, IfDue::Ran(synced) if synced.sent() > 0));
 }
 
-/// Turning off automatic sync during a manual upload should leave that
-/// upload alone and stop an automatic job still queued behind it.
-#[tokio::test]
-async fn opting_out_while_a_stored_sync_waits_skips_the_queued_job() {
-    use fongo_sync_app::{IfDue, Scheduler, Status};
+/// Change the schedule after a job is admitted but before it gets the
+/// library turn. Only the manual upload should contact the server.
+async fn queued_after_upload(
+    a: &Shelf,
+    server: &Server,
+    scheduler: &fongo_sync_app::Scheduler,
+    change: impl AsyncFnOnce(),
+) -> fongo_sync_app::IfDue<fongo_sync_app::Synced> {
+    use fongo_sync_app::Status;
 
-    let server = Server::default();
-    let a = shelf("queued-opt-out", &["Middlemarch"]).await;
-    let id = a.create(&server).await.credentials.library_id();
-    let scheduler = Scheduler::new(&a.dir, id, "1");
     let mut health = scheduler.health();
     server.hold_on(Endpoint::Append);
     let queued = async {
         server.held().await;
         let mut apply = ();
-        let sync = a.library.sync_stored_if_due(
-            &scheduler,
-            &server,
-            &a.store,
-            || server.time(),
-            &mut apply,
-        );
+        let sync =
+            a.library
+                .sync_stored_if_due(scheduler, server, &a.store, || server.time(), &mut apply);
         tokio::pin!(sync);
         tokio::select! {
             result = &mut sync => panic!("sync did not wait for the upload: {result:?}"),
             result = health.wait_for(|h| h.status == Status::Syncing) => { drop(result.unwrap()); }
         }
-        scheduler.set_automatic(false).await.unwrap();
+        change().await;
         server.release();
         sync.await.unwrap()
     };
     let manual = async {
-        a.sync(&server).await.unwrap();
+        a.sync(server).await.unwrap();
         server.requests()
     };
     let (after_upload, outcome) = tokio::join!(manual, queued);
     assert_eq!(server.requests(), after_upload);
+    outcome
+}
+
+/// Turning off automatic sync during a manual upload should leave that
+/// upload alone and stop an automatic job still queued behind it.
+#[tokio::test]
+async fn opting_out_while_a_stored_sync_waits_skips_the_queued_job() {
+    use fongo_sync_app::{IfDue, Scheduler};
+
+    let server = Server::default();
+    let a = shelf("queued-opt-out", &["Middlemarch"]).await;
+    let id = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1");
+    let health = scheduler.health();
+    let outcome = queued_after_upload(&a, &server, &scheduler, async || {
+        scheduler.set_automatic(false).await.unwrap();
+    })
+    .await;
     assert!(matches!(outcome, IfDue::Off), "{outcome:?}");
     assert_eq!(health.borrow().ended_at, None);
     assert!(!health.borrow().automatic);
@@ -2203,4 +2217,76 @@ async fn opting_out_while_a_stored_sync_waits_skips_the_queued_job() {
         .await
         .unwrap();
     assert!(matches!(resumed, IfDue::Ran(_)), "{resumed:?}");
+}
+
+#[tokio::test]
+async fn a_queued_job_respects_a_new_stop_until_resumed() {
+    use fongo_sync_app::{Due, IfDue, Scheduler, Stop};
+
+    let server = Server::default();
+    let a = shelf("queued-stop", &["Middlemarch"]).await;
+    let id = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1");
+    let outcome = queued_after_upload(&a, &server, &scheduler, async || {
+        scheduler.stop(Stop::NeedsUpdate).await;
+    })
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            IfDue::NotDue {
+                why: Due::Stopped,
+                next_at: None
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(scheduler.health().borrow().ended_at, None);
+    scheduler.resume(|stop| stop == Stop::NeedsUpdate).await;
+    let resumed = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(matches!(resumed, IfDue::Ran(_)));
+}
+
+#[tokio::test]
+async fn a_queued_job_respects_a_retry_saved_while_it_waited() {
+    use fongo_sync_app::{Due, IfDue, SCHEDULE_FILE, Scheduler};
+
+    let server = Server::default();
+    let a = shelf("queued-retry", &["Middlemarch"]).await;
+    let id = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1").with_clock(|| 1000);
+    // Produce a real schedule file with a separate scheduler, then install
+    // it while this process is waiting, as another process would.
+    let other = scratch("queued-retry-other");
+    let writer = Scheduler::new(&other, id, "1").with_clock(|| 1000);
+    let run = writer
+        .begin(&mut a.conn().await, a.library.replica())
+        .await
+        .unwrap();
+    run.end(&Err::<(), _>(SyncError::Off)).await;
+    let outcome = queued_after_upload(&a, &server, &scheduler, async || {
+        std::fs::copy(other.join(SCHEDULE_FILE), a.dir.join(SCHEDULE_FILE)).unwrap();
+    })
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            IfDue::NotDue {
+                why: Due::Retry,
+                next_at: Some(31_000)
+            }
+        ),
+        "{outcome:?}"
+    );
+    let next = scheduler
+        .schedule(&mut a.conn().await, a.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.backoff.unwrap().failures, 1);
+    assert_eq!(next.next_at, Some(31_000));
 }

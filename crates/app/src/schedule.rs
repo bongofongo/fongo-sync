@@ -526,19 +526,19 @@ impl Scheduler {
     where
         E: SyncFailure + From<sqlite::Error>,
     {
-        self.sync_if_due_unless_off(conn, replica, async move |conn, run| {
-            sync(conn, run).await.map(Some)
+        self.sync_if_due_with_recheck(conn, replica, async move |conn, run| {
+            sync(conn, run).await.map(IfDue::Ran)
         })
         .await
     }
 
-    /// A stored sync can still find automatic sync off after waiting
-    /// for the library turn. In that case the callback returns no attempt.
-    pub(crate) async fn sync_if_due_unless_off<T, E>(
+    /// A stored sync may have to defer after waiting for the library turn.
+    /// Only a callback that actually ran the sync can record success.
+    pub(crate) async fn sync_if_due_with_recheck<T, E>(
         &self,
         conn: &mut SqliteConnection,
         replica: &Replica,
-        sync: impl AsyncFnOnce(&mut SqliteConnection, &mut Run) -> Result<Option<T>, E>,
+        sync: impl AsyncFnOnce(&mut SqliteConnection, &mut Run) -> Result<IfDue<T>, E>,
     ) -> Result<IfDue<T>, E>
     where
         E: SyncFailure + From<sqlite::Error>,
@@ -580,24 +580,37 @@ impl Scheduler {
         };
         let mut run = run.started(conn, replica).await;
         let result = match sync(conn, &mut run).await {
-            Ok(None) => {
+            Ok(IfDue::Ran(value)) => Ok(value),
+            Ok(skipped) => {
                 run.finish(Some(Ended::NoAttempt), None).await;
-                return Ok(IfDue::Off);
+                return Ok(skipped);
             }
-            Ok(Some(value)) => Ok(value),
             Err(error) => Err(error),
         };
         run.end_with_collection(&result, conn, replica).await;
         result.map(IfDue::Ran)
     }
 
-    /// Pick up an opt-out from this process or another while a job was queued.
-    pub(crate) async fn automatic_after_wait(&self) -> bool {
-        self.locked(|s, lock| {
-            s.refresh(lock);
-            automatic(&s.state())
-        })
-        .await
+    /// Refresh after acquiring the library turn. A stop or backoff can
+    /// supersede an already due job. Its original local write mark may
+    /// have changed, so do not reschedule it on the basis of idle time.
+    pub(crate) async fn deferred_after_wait<T>(&self) -> Option<IfDue<T>> {
+        self.locked(|s, lock| s.refresh(lock)).await;
+        let state = self.state();
+        if !automatic(&state) {
+            return Some(IfDue::Off);
+        }
+        let now = self.now();
+        let mut kept = state.kept.clone();
+        normalize(&mut kept, now);
+        let next = self.decide(&kept, &state.seen, now);
+        if matches!(next.why, Due::Stopped | Due::Retry) && next.at.is_none_or(|at| at > now) {
+            return Some(IfDue::NotDue {
+                next_at: next.at,
+                why: next.why,
+            });
+        }
+        None
     }
 
     /// When this device syncs next on its own, and why; `None` when the database holds no

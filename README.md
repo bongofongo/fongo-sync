@@ -1315,7 +1315,9 @@ identity and select its scheduler and server before checking again.
 
 If the user turns off automatic sync while `sync_stored_if_due` waits
 for the library turn, the queued job returns `IfDue::Off` without contacting
-the server or counting an attempt. A sync already underway can finish.
+the server or counting an attempt. If a stop or retry delay now prevents
+the queued job from starting, it returns `IfDue::NotDue` with the reason
+and the next allowed check time, if any. A sync already underway can finish.
 
 If you supply your own callback to the scheduler, pass the
 switch to the running scheduler so the destination keeps its own retry

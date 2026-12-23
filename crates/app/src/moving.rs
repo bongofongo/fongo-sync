@@ -234,7 +234,8 @@ impl<H: Hooks> Library<H> {
     /// Runs [`Self::sync_stored`] when the scheduler for this library says
     /// it is due. Pass the scheduler for the active identity and its server.
     /// If automatic sync is turned off while waiting for the library turn,
-    /// returns [`IfDue::Off`] without starting the sync.
+    /// returns [`IfDue::Off`] without starting the sync. A stop or retry
+    /// delay that now prevents the attempt returns [`IfDue::NotDue`].
     /// An interrupted move updates the scheduler as soon as the identity
     /// switches, even if syncing the destination then fails. If the stored
     /// library already differs when the run acquires the sync lock, it
@@ -260,10 +261,10 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(SyncError::Database)?;
         let result = scheduler
-            .sync_if_due_unless_off(&mut conn, self.replica(), async |_, run| {
+            .sync_if_due_with_recheck(&mut conn, self.replica(), async |_, run| {
                 let _turn = self.turn.lock().await;
-                if !scheduler.automatic_after_wait().await {
-                    return Ok(None);
+                if let Some(skipped) = scheduler.deferred_after_wait().await {
+                    return Ok(skipped);
                 }
                 let synced = self
                     .sync_stored_held(transport, store, now, apply, Some(run.library), |id| {
@@ -271,7 +272,7 @@ impl<H: Hooks> Library<H> {
                     })
                     .await?;
                 run.follow_up = synced.needs_another_round();
-                Ok(Some(synced))
+                Ok(IfDue::Ran(synced))
             })
             .await;
         let _ = conn.close().await;
