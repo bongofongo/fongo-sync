@@ -171,7 +171,13 @@ async fn recover_after_process_exit() {
 
     let data = bytes(SEED, ONE_CHUNK);
     let file = FileRef::of(&data);
-    for stop in [SYNCED, MARKED, PUBLISHED] {
+    for (stop, lost) in [
+        (SYNCED, false),
+        (MARKED, false),
+        (PUBLISHED, false),
+        (SYNCED, true),
+        (MARKED, true),
+    ] {
         let dir = support::scratch("restart");
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -202,13 +208,27 @@ async fn recover_after_process_exit() {
                 .unwrap(),
             [file]
         );
-        assert_eq!(
-            finish_download(&mut conn, &replica, library, &disk, now, file)
-                .await
-                .unwrap(),
-            FileStatus::Idle
-        );
-        assert_eq!(fs::read(dir.join("cover")).unwrap(), data);
+        if lost {
+            let partial = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "part"))
+                .unwrap();
+            fs::remove_file(partial).unwrap();
+        }
+        let status = finish_download(&mut conn, &replica, library, &disk, now, file)
+            .await
+            .unwrap();
+        if lost {
+            assert!(
+                matches!(status, FileStatus::ToDownload { chunks_done: 0, .. }),
+                "{status:?}"
+            );
+            assert!(disk.open(&file).await.unwrap().is_none());
+        } else {
+            assert_eq!(status, FileStatus::Idle);
+            assert_eq!(fs::read(dir.join("cover")).unwrap(), data);
+        }
         assert!(
             recoverable_downloads(&mut conn, library, now(), None, 1)
                 .await

@@ -335,7 +335,7 @@ enum Marked {
     Lost,
 }
 
-/// Publish an independent copy only while the same writer still has the
+/// Replace or clear a partial only while the same writer still has the
 /// same expired lease and progress. A partial copy is immediately available
 /// to resume. A complete copy is marked in this same transaction.
 async fn replace_expired(
@@ -343,8 +343,9 @@ async fn replace_expired(
     run: &Local<'_>,
     file: &FileRef,
     source: Expired,
-    copy: &Claim,
+    copy: Option<&Claim>,
 ) -> Result<bool, Error> {
+    let chunks = copy.map_or(0, |claim| claim.chunks_done);
     let changed = sqlx::query(&format!(
         "UPDATE main.fongo_client_downloads SET partial = ?5, chunks_done = ?6,
                 lease_owner = NULL, lease_until = 0
@@ -355,8 +356,8 @@ async fn replace_expired(
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
     .bind(&source.token.0[..])
-    .bind(&copy.token.0[..])
-    .bind(i64::try_from(copy.chunks_done).map_err(|_| state::corrupt("a chunk count exceeds i64"))?)
+    .bind(copy.map(|claim| &claim.token.0[..]))
+    .bind(i64::try_from(chunks).map_err(|_| state::corrupt("a chunk count exceeds i64"))?)
     .bind(source.until)
     .bind(at(run.now()))
     .bind(
@@ -385,7 +386,7 @@ async fn mark(
         let now = run.now();
         let until = now.saturating_add(LEASE_SECS);
         if let Some(source) = replace
-            && !replace_expired(tx, run, file, source, claim).await?
+            && !replace_expired(tx, run, file, source, Some(claim)).await?
         {
             return Ok(Marked::Lost);
         }
@@ -625,7 +626,8 @@ pub async fn fetch<T: Transport, S: FileStore>(
 /// copies it into a new partial file and verifies the copy before taking
 /// over. This may require temporary space for one additional copy. When only
 /// part survives, complete recorded chunks are copied for a later online
-/// transfer. A failed copy leaves the expired writer's row intact. Store errors
+/// transfer. A missing source or one with no complete recorded chunk
+/// resets progress to zero. A failed copy leaves the expired writer's row intact. Store errors
 /// during copying are returned directly except for [`crate::StoreError::not_now`],
 /// which leaves the file queued. Other store failures are handled as in [`download`].
 ///
@@ -675,14 +677,23 @@ pub async fn finish_download<S: FileStore>(
                     Ok(Copied::Prefix(chunks)) => {
                         copy.chunks_done = chunks;
                         let replaced = write(conn, async |tx: &mut SqliteConnection| {
-                            replace_expired(tx, &run, &file, source, &copy).await
+                            replace_expired(tx, &run, &file, source, Some(&copy)).await
                         })
                         .await?;
                         let unused = if replaced { source.token } else { copy.token };
                         discard_unnamed(store, &file, &unused).await;
                     }
                     result => {
-                        discard_unnamed(store, &file, &copy.token).await;
+                        if matches!(result, Ok(Copied::Missing)) {
+                            // No copy was started. Forget stale progress only
+                            // if the original writer has not advanced.
+                            write(conn, async |tx: &mut SqliteConnection| {
+                                replace_expired(tx, &run, &file, source, None).await
+                            })
+                            .await?;
+                        } else {
+                            discard_unnamed(store, &file, &copy.token).await;
+                        }
                         // A store using the default reopen_partial may have
                         // recreated the source after the writer published it.
                         // Tokens never return to the queue once removed.
@@ -1012,6 +1023,8 @@ async fn finish<S: FileStore>(
 enum Copied {
     Whole,
     Prefix(u64),
+    /// The source has no complete recorded chunk left to copy.
+    Missing,
     Unusable,
 }
 
@@ -1028,7 +1041,7 @@ async fn copy_verified<S: FileStore>(
         .await
         .map_err(store_error)?
     else {
-        return Ok(Copied::Unusable);
+        return Ok(Copied::Missing);
     };
     let mut len = src.length().await.map_err(store_error)?;
     let mut prefix = None;
@@ -1036,7 +1049,7 @@ async fn copy_verified<S: FileStore>(
         // Copy only whole chunks known to have been synced before the crash.
         let chunks = source.chunks_done.min(len / FILE_CHUNK_LEN as u64);
         if chunks == 0 {
-            return Ok(Copied::Unusable);
+            return Ok(Copied::Missing);
         }
         len = chunks * FILE_CHUNK_LEN as u64;
         prefix = Some((chunks, FileHasher::new()));

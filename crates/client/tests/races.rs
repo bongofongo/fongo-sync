@@ -674,6 +674,77 @@ async fn offline_recovery_preserves_the_source_when_the_copy_fails_verification(
     b.holds_only_verified(&file, &data);
 }
 
+/// The expired lease still records a durable chunk, but a restore lost it.
+/// A temporarily unavailable store must not be confused with that loss.
+#[tokio::test]
+async fn offline_recovery_forgets_missing_progress_and_restarts_online() {
+    let (server, mut b, file, data) = scene("offline-missing", TWO_CHUNKS).await;
+    let hold = server.hold_if(|r| r.target.ends_with("/chunks/1"), false);
+    tokio::select! {
+        _ = run_download(&mut b, &server) => panic!("the run was not stopped"),
+        () = hold.reached() => {}
+    }
+    server.behave();
+    server.advance(STALL);
+    let before = server.with(|s| s.requests.len());
+    let original = b.token(&file).await.unwrap();
+    let library = b.credentials.library_id();
+    let finish = async |b: &mut Dev| {
+        fongo_sync_client::finish_download(
+            &mut b.other,
+            &b.replica,
+            library,
+            &b.store,
+            || server.time(),
+            file,
+        )
+        .await
+        .unwrap()
+    };
+    b.store.set_away(&file, true);
+    assert!(matches!(
+        finish(&mut b).await,
+        FileStatus::ToDownload { chunks_done: 1, .. }
+    ));
+    assert_eq!(b.token(&file).await, Some(original));
+    b.store.set_away(&file, false);
+    b.store.with(|s| {
+        s.partials
+            .values_mut()
+            .next()
+            .unwrap()
+            .0
+            .truncate(FILE_CHUNK_LEN - 1)
+    });
+    b.store.crash(false);
+    for _ in 0..2 {
+        let status = finish(&mut b).await;
+        assert!(
+            matches!(
+                status,
+                FileStatus::ToDownload {
+                    chunks_done: 0,
+                    chunks: 2,
+                    ..
+                }
+            ),
+            "{status:?}"
+        );
+        assert_eq!(b.token(&file).await, None);
+        assert!(b.store.partials_of(&file).is_empty());
+        assert!(
+            fongo_sync_client::recoverable_downloads(&mut b.other, library, server.time(), None, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(server.with(|s| s.requests.len()), before);
+    assert_eq!(run_download(&mut b, &server).await.unwrap().done, 1);
+    assert_eq!(chunk_gets(&server, before), 2);
+    b.holds_only_verified(&file, &data);
+}
+
 /// After a crash a new writer may resume from an independent copy of
 /// complete chunks. No partial file is shown before the final check.
 #[tokio::test]

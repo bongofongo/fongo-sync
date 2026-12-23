@@ -1114,6 +1114,10 @@ rest and verifies the entire file before acceptance. Call `finish_download`
 before reconnecting to retain these chunks. Starting an online transfer
 directly after lease expiry starts the unmarked file afresh.
 
+If the expired writer's partial file is missing or too short to recover any
+recorded chunk, recovery resets progress to zero and keeps the download queued.
+The file drops out of recovery scans until a new transfer starts. A temporarily
+unavailable store should return `StoreError::not_now` to preserve progress.
 If the copy fails verification, the original stays queued. If the original
 transfer makes progress or finishes during copying, recovery discards the
 extra copy.
@@ -1121,7 +1125,8 @@ extra copy.
 On Unix, run `cargo test --locked -p fongo-sync-client --test races -- recover_after_process_exit`
 to check offline recovery on disk. A child process exits after syncing a one-chunk file,
 after marking it verified in SQLite, or after publishing it by rename. The parent reopens
-the database and store after each exit and checks the final bytes and queue. This covers
+the database and store after each exit and checks the final bytes and queue. It also
+checks recovery after the partial file disappears. This covers
 process termination with a test store. Test your own store on the target filesystem too.
 
 For a filesystem store, implement `FileStore::reopen_partial` by opening the existing
