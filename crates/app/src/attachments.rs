@@ -187,6 +187,38 @@ impl<H: Hooks> Library<H> {
         result
     }
 
+    /// Removes abandoned partial downloads from this library's private directory.
+    /// Keeps every partial named by the queue regardless of its lease or progress.
+    /// Returns the number removed. A failed pass may be retried.
+    ///
+    /// Pass only the store belonging to this database and library. All openers
+    /// must use the same state directory or be clones of this handle. Exclude
+    /// direct client transfers yourself. A concurrent app transfer, recovery,
+    /// leave or move returns [`SyncError::Busy`] before inspecting the store.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "espidf", target_os = "horizon", target_os = "redox"))
+    ))]
+    pub async fn cleanup_downloads(
+        &self,
+        library: LibraryId,
+        store: &crate::DirectoryStore,
+    ) -> Result<usize, SyncError> {
+        let local = self
+            .transfers
+            .clone()
+            .try_write_owned()
+            .map_err(|_| SyncError::Busy)?;
+        let guard = (local, self.transfer_lock(true)?);
+        let mut conn = self.transfer_connection(library).await?;
+        let queued = fongo_sync_client::queued_partials(&mut conn, library).await;
+        let _ = conn.close().await;
+        store
+            .cleanup_partials(queued.map_err(SyncError::Client)?, guard)
+            .await
+            .map_err(|e| SyncError::Client(Error::Store(e)))
+    }
+
     /// Attempts offline recovery of at most `limit` downloads after a restart.
     /// Pass a clock returning Unix seconds, the library's file store and
     /// `None` for the first page. With a positive limit, continue from the

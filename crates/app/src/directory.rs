@@ -141,6 +141,46 @@ fn read_id(dir: &File) -> io::Result<Option<DirectoryId>> {
     Ok(Some(DirectoryId(id)))
 }
 
+#[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "redox")))]
+fn remove_matching(dir: &File, matches: impl Fn(&str) -> bool) -> io::Result<usize> {
+    use rustix::fs::{Dir, FileType, statat};
+    let mut removed = 0;
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_str().is_ok_and(&matches) {
+            continue;
+        }
+        let metadata = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(metadata.st_mode) == FileType::RegularFile {
+            unlinkat(dir, name, AtFlags::empty())?;
+            removed += 1;
+        }
+    }
+    dir.sync_all()?;
+    Ok(removed)
+}
+
+#[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "redox")))]
+fn partial_name(name: &str) -> bool {
+    let Some((reference, token)) = name.strip_suffix(".part").and_then(|s| s.split_once('.'))
+    else {
+        return false;
+    };
+    let hex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if token.len() != 32 || !hex(token) || !reference.len().is_multiple_of(2) || !hex(reference) {
+        return false;
+    }
+    let bytes: Vec<_> = (0..reference.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&reference[i..i + 2], 16).expect("checked hex"))
+        .collect();
+    FileRef::decode(&bytes).is_ok()
+}
+
 impl DirectoryStore {
     /// Opens an existing store. A missing directory is never created implicitly.
     /// The store and its clones keep the directory open. While its path is
@@ -249,10 +289,7 @@ impl DirectoryStore {
     /// lock. Published attachments and partial downloads are left alone.
     #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "redox")))]
     pub async fn cleanup_imports(&self) -> Result<Option<usize>, StoreError> {
-        use rustix::fs::{Dir, FileType, statat};
-        use std::ffi::OsStr;
         use std::fs::TryLockError;
-        use std::os::unix::ffi::OsStrExt;
 
         self.run(|dir| {
             let guard = lock_handle(dir)?;
@@ -261,21 +298,26 @@ impl DirectoryStore {
                 Err(TryLockError::WouldBlock) => return Ok(None),
                 Err(TryLockError::Error(e)) => return Err(e),
             }
-            let mut removed = 0;
-            for entry in Dir::read_from(dir)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                if !crate::temporary::matches(OsStr::from_bytes(name.to_bytes()), IMPORT) {
-                    continue;
-                }
-                let metadata = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-                if FileType::from_raw_mode(metadata.st_mode) == FileType::RegularFile {
-                    unlinkat(dir, name, AtFlags::empty())?;
-                    removed += 1;
-                }
-            }
-            dir.sync_all()?;
-            Ok(Some(removed))
+            remove_matching(dir, |name| crate::temporary::matches(name.as_ref(), IMPORT)).map(Some)
+        })
+        .await
+    }
+
+    #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "redox")))]
+    pub(crate) async fn cleanup_partials(
+        &self,
+        queued: Vec<(FileRef, PartialToken)>,
+        guard: (tokio::sync::OwnedRwLockWriteGuard<()>, Option<File>),
+    ) -> Result<usize, StoreError> {
+        self.run(move |dir| {
+            // The blocking scan can outlive a cancelled caller. No new
+            // transfer may create a partial using this stale snapshot.
+            let _guard = guard;
+            let keep: std::collections::HashSet<_> = queued
+                .iter()
+                .map(|(file, token)| part(file, token))
+                .collect();
+            remove_matching(dir, |name| partial_name(name) && !keep.contains(name))
         })
         .await
     }

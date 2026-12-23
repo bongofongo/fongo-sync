@@ -2062,6 +2062,14 @@ mod directory_store {
                 }
             } => panic!("downloader exited before the second request: {status}"),
         }
+        #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "redox")))]
+        {
+            let target = DirectoryStore::reopen(dir.join("files"), id).await.unwrap();
+            assert!(matches!(
+                reader.cleanup_downloads(library, &target).await,
+                Err(SyncError::Busy)
+            ));
+        }
         assert!(matches!(
             reader.leave(&identity).await,
             Err(MembershipError::Busy)
@@ -2097,6 +2105,40 @@ mod directory_store {
                 .unwrap()
                 .is_empty()
         );
+        #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "redox")))]
+        {
+            // The live lease hides this file from recovery, but the queue
+            // still owns its exact token. Only the abandoned copy may go.
+            let root = dir.join("files");
+            let partial = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "part"))
+                .unwrap();
+            let reference = partial
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split_once('.')
+                .unwrap()
+                .0;
+            let orphan = root.join(format!("{reference}.{}.part", "ab".repeat(16)));
+            let malformed = root.join(format!("00.{}.part", "ab".repeat(16)));
+            std::fs::write(&orphan, b"stale").unwrap();
+            std::fs::write(&malformed, b"keep").unwrap();
+            let other = fongo_sync_client::protocol::LibraryId([9; 16]);
+            assert!(matches!(
+                reader.cleanup_downloads(other, &target).await,
+                Err(SyncError::Off)
+            ));
+            assert!(orphan.exists());
+            assert_eq!(reader.cleanup_downloads(library, &target).await.unwrap(), 1);
+            assert!(!orphan.exists());
+            assert!(partial.exists());
+            assert!(malformed.exists());
+            assert_eq!(reader.cleanup_downloads(library, &target).await.unwrap(), 0);
+        }
         server.advance(601);
         let page = reader
             .recover_downloads(library, &target, clock, None, 1)

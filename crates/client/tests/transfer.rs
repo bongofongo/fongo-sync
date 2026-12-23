@@ -1498,6 +1498,14 @@ async fn recoverable_downloads_page_by_hash_and_size_without_writing() {
             .execute(&mut a.conn)
             .await
             .unwrap();
+        let keep = fongo_sync_client::queued_partials(&mut a.conn, id)
+            .await
+            .unwrap();
+        assert_eq!(
+            keep.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
+            [first, second, third, file(3, 1)]
+        );
+        assert!(keep.iter().all(|(_, token)| token.as_bytes() == &[7; 16]));
         let page = async |a: &mut Dev, time, after, limit| {
             recoverable_downloads(&mut a.conn, id, time, after, limit)
                 .await
@@ -1513,6 +1521,15 @@ async fn recoverable_downloads_page_by_hash_and_size_without_writing() {
             .await
             .unwrap();
     }
+    sqlx::query("DELETE FROM fongo_client_meta")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    assert!(
+        fongo_sync_client::queued_partials(&mut a.conn, id)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

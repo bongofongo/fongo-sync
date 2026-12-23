@@ -123,6 +123,51 @@ fn token_of(bytes: Option<Vec<u8>>) -> Result<Option<PartialToken>, Error> {
         .transpose()
 }
 
+/// All partial files still named by this library's download queue, including
+/// live leases, zero recorded chunks and files awaiting acceptance. Unlike
+/// [`crate::recoverable_downloads`], this does not filter by readiness.
+///
+/// To reclaim unlisted partials, exclude transfers and recovery from before
+/// this snapshot until deletion finishes. A run can be copying verified
+/// bytes into a new file before the queue names its token. Use a separate
+/// store for each library. This read does not upgrade client tables.
+pub async fn queued_partials(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<Vec<(FileRef, PartialToken)>, Error> {
+    let mut tx = crate::begin::reading(conn).await?;
+    let read = async {
+        if !state::has_partials(&mut tx, library).await? {
+            // A damaged layout marker must never turn a populated queue
+            // into permission to remove every partial in the store.
+            if state::has_column(&mut tx, "fongo_client_downloads", "partial").await? {
+                return Err(state::corrupt(
+                    "partial downloads without a matching client layout",
+                ));
+            }
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT hash, size, partial FROM main.fongo_client_downloads
+             WHERE library = ? AND partial IS NOT NULL ORDER BY hash, size",
+        )
+        .bind(&library.0[..])
+        .fetch_all(&mut *tx)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let file = queue::file_of(row.try_get(0)?, row.try_get(1)?)?;
+                let token = token_of(row.try_get(2)?)?
+                    .ok_or_else(|| state::corrupt("missing partial token"))?;
+                Ok((file, token))
+            })
+            .collect()
+    }
+    .await;
+    tx.rollback().await?;
+    read
+}
+
 const KEY: &str = "library = ?1 AND hash = ?2 AND size = ?3";
 
 #[derive(Clone, Copy)]

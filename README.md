@@ -1566,8 +1566,22 @@ wraps the busy error in `fongo_sync_client::Error::Application`. Retry after the
 other operation finishes or is cancelled. Ordinary row sync can still run.
 Give independent opens the same `Config::state_dir` and keep its `transfers.lock`
 file in place. Without that directory only clones of one open coordinate.
-When calling the underlying client directly, stop transfers before leaving or
-moving a library.
+When calling the underlying client directly, stop transfers and recovery
+before leaving, moving a library or cleaning up its downloads.
+
+After a crash, `library.cleanup_downloads(library_id, &store).await?` removes
+abandoned partial downloads from that library's private `DirectoryStore`.
+Use the same database and store as the downloader. This call returns the
+number removed and can be retried after an error. It takes exclusive transfer
+access, returning `SyncError::Busy` on conflict, and needs no network. Like
+`cleanup_imports`, it is available on Unix except ESP-IDF, Horizon and Redox.
+If cancelled during the directory scan, the scan finishes in the background
+with the lock held.
+
+For a custom store, `fongo_sync_client::queued_partials` lists every
+`(FileRef, PartialToken)` to keep. Exclude transfers and recovery from before
+the query until deletion finishes. The recovery page alone skips files with
+live leases or no recorded progress that the queue can still need.
 
 The application manages the file lifecycle as follows.
 
