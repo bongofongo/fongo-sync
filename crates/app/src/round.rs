@@ -11,7 +11,7 @@ use sqlx::sqlite::SqliteConnection;
 
 use crate::library::{Hooks, Library, Problem, Step};
 use crate::notices::{self, NoticesError};
-use crate::schedule::{Ended, SyncFailure};
+use crate::schedule::{Ended, Stop, SyncFailure};
 
 /// The file in a library's state directory whose OS lock is the turn of the one sync of the
 /// library at a time across processes. It is never removed: two holders could then lock two
@@ -119,13 +119,28 @@ pub enum SyncError {
     Identity(#[source] Box<crate::MembershipError>),
 }
 
+/// A newer database can be discovered before the client runs, or while a
+/// stored sync finishes a move. All three paths stop until the app updates.
 impl SyncFailure for SyncError {
     fn ended(&self) -> Ended {
-        match self {
-            SyncError::Busy => Ended::NoAttempt,
-            SyncError::Client(e) => e.ended(),
-            _ => Ended::Failed,
-        }
+        use crate::MembershipError;
+
+        let stop = match self {
+            SyncError::Busy => return Ended::NoAttempt,
+            SyncError::Client(e) => return e.ended(),
+            SyncError::Prepare(Problem::NewerKernel { .. } | Problem::NewerApplication { .. }) => {
+                Some(Stop::NeedsUpdate)
+            }
+            SyncError::Kernel(e) => Stop::of_kernel(e),
+            SyncError::Identity(e) => match e.as_ref() {
+                MembershipError::NewerKernel { .. } => Some(Stop::NeedsUpdate),
+                MembershipError::Kernel(e) => Stop::of_kernel(e),
+                MembershipError::Move(e) => Stop::of(e),
+                _ => None,
+            },
+            _ => None,
+        };
+        stop.map_or(Ended::Failed, Ended::Stopped)
     }
 }
 

@@ -168,12 +168,20 @@ impl Stop {
             };
         }
         match error {
-            ClientError::NewerProtocol { .. }
-            | ClientError::NewerClientTables { .. }
-            | ClientError::Database(
-                sqlite::Error::NewerLayout { .. } | sqlite::Error::NewerRegistry { .. },
-            ) => Some(Stop::NeedsUpdate),
+            ClientError::NewerProtocol { .. } | ClientError::NewerClientTables { .. } => {
+                Some(Stop::NeedsUpdate)
+            }
+            ClientError::Database(error) => Self::of_kernel(error),
             ClientError::LogFault(fault) => Some(Stop::LogFault { at: fault.seq() }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn of_kernel(error: &sqlite::Error) -> Option<Stop> {
+        match error {
+            sqlite::Error::NewerLayout { .. } | sqlite::Error::NewerRegistry { .. } => {
+                Some(Stop::NeedsUpdate)
+            }
             _ => None,
         }
     }

@@ -456,6 +456,91 @@ async fn a_sync_while_another_connection_writes_tries_again_and_loses_nothing() 
     assert_eq!(titles(&b).await, ["Middlemarch", "Romola"]);
 }
 
+/// An older app discovers an incompatible database during preparation, before
+/// the client makes a request. Retrying on a timer cannot change that result.
+#[tokio::test]
+async fn a_newer_database_stops_scheduled_app_sync_until_an_update() {
+    use fongo_sync_app::{Due, Scheduler, Status, Stop};
+
+    let server = TestServer::new();
+    for layout in [true, false] {
+        let a = shelf("update-required", new_library(&server).await.unwrap()).await;
+        let mut conn = a.conn().await;
+        if layout {
+            a.exec("UPDATE fongo_meta SET value = 1000 WHERE key = 'layout'")
+                .await;
+        } else {
+            a.exec("ALTER TABLE books ADD COLUMN review TEXT").await;
+            let mut collections = registry().collections().to_vec();
+            let books = collections.iter_mut().find(|c| c.name == "books").unwrap();
+            *books = books.clone().field("review");
+            Replica::new(Registry::new(collections).unwrap())
+                .install(&mut conn)
+                .await
+                .unwrap();
+        }
+        let requests = server.requests();
+        let scheduler = |version| Scheduler::new(&a.dir, a.credentials.library_id(), version);
+        let old = scheduler("1.0");
+        let replica = a.library.replica();
+        let refused = old
+            .sync_if_due(&mut conn, replica, async |_| a.sync(&server).await)
+            .await;
+        match (&refused, layout) {
+            (Err(SyncError::Prepare(Problem::NewerKernel { found: 1000, .. })), true) => {}
+            (Err(SyncError::Prepare(Problem::NewerApplication { field, .. })), false)
+                if field == "review" => {}
+            _ => panic!("{refused:?}"),
+        }
+        assert_eq!(server.requests(), requests);
+        assert_eq!(
+            old.health().borrow().status,
+            Status::Stopped(Stop::NeedsUpdate)
+        );
+        drop(old);
+        let same = scheduler("1.0");
+        let stopped = same.schedule(&mut conn, replica).await.unwrap().unwrap();
+        assert_eq!(
+            (stopped.why, stopped.next_at, stopped.backoff),
+            (Some(Due::Stopped), None, None)
+        );
+        drop(same);
+        let updated = scheduler("1.1")
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.why, Some(Due::Open));
+    }
+}
+
+#[test]
+fn a_newer_database_also_stops_a_sync_finishing_a_move() {
+    use fongo_sync_app::{MembershipError, Stop};
+    use fongo_sync_client::sqlite::Error as Kernel;
+
+    let newer = || Kernel::NewerRegistry {
+        collection: "books".into(),
+        field: "review".into(),
+    };
+    let identity = |error| SyncError::Identity(Box::new(error));
+    for error in [
+        SyncError::Kernel(newer()),
+        identity(MembershipError::NewerKernel { found: 1000 }),
+        identity(MembershipError::Kernel(newer())),
+        identity(MembershipError::Move(
+            fongo_sync_client::Error::NewerClientTables { found: 9, known: 1 },
+        )),
+    ] {
+        assert_eq!(
+            error.ended(),
+            Ended::Stopped(Stop::NeedsUpdate),
+            "{error:?}"
+        );
+    }
+    assert_eq!(identity(MembershipError::NoIdentity).ended(), Ended::Failed);
+}
+
 /// A database locked through every try fails the sync as busy, a failure the schedule backs off
 /// from, after the tries allowed.
 #[tokio::test]
