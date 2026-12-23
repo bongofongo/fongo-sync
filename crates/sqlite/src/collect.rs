@@ -368,7 +368,8 @@ impl Replica {
         // A row that cannot be sent as written, or with a change too large to send, waits
         // whole, as a new row's referrers learn before they record a reference to it.
         let max = self.envelope_limit(db)?;
-        for item in items.iter_mut() {
+        for i in 0..items.len() {
+            let item = &items[i];
             if let Some(why) = item.unsendable {
                 cx.unsendable.push(Unsendable {
                     collection: self.collection(item.idx).name.clone(),
@@ -376,14 +377,17 @@ impl Replica {
                     key_bytes: item.key.clone().into_bytes(),
                     why,
                 });
-                item.waits = true;
-            }
-            if item.waits {
+                items[i].waits = true;
                 continue;
             }
-            if let Some(too) = self.too_large(item, max) {
+            if !item.waits
+                && let Some(max) = max
+                && let Some(too) = self.too_large(item, max, |t, k| {
+                    self.will(db, &items, &index, &mut names, t, k)
+                })?
+            {
                 cx.too_large.push(too);
-                item.waits = true;
+                items[i].waits = true;
             }
         }
         // An entity whose target cannot be determined waits, and so does every row naming a row
@@ -607,6 +611,33 @@ impl Replica {
                     },
                     None => None,
                 };
+                let new = match item.new {
+                    Some(gid) => Some(NewEntity {
+                        gid,
+                        known: facts
+                            .facts
+                            .claims_of(gid)?
+                            .iter()
+                            .any(|k| k.collection == name),
+                    }),
+                    None => None,
+                };
+                // Recreating a known entity also clears fields omitted from the
+                // edits. A whole set of these NULLs may be too large on its own.
+                // Ask the planner for them before advancing the clock.
+                if max.is_some() && new.is_some_and(|n| n.known) {
+                    let resets: Vec<_> =
+                        plan::record(&self.schema, &name, &found, None, new, Hlc::zero(cx.node))
+                            .into_iter()
+                            .filter(|ch| ch.value == Value::Null)
+                            .map(|ch| FieldEdit::Set(ch.field, Value::Null))
+                            .collect();
+                    if let Some(too) = self.too_large_of(&name, &item.key, &resets, max) {
+                        cx.too_large.push(too);
+                        items[i].waits = true;
+                        continue;
+                    }
+                }
                 let clock = if let Some(seq) = item.recorded {
                     Hlc {
                         wall_ms: 0,
@@ -619,17 +650,6 @@ impl Replica {
                     cx.adoption_clock()?
                 } else {
                     cx.clock.tick(u64::try_from(item.at).unwrap_or(0))
-                };
-                let new = match item.new {
-                    Some(gid) => Some(NewEntity {
-                        gid,
-                        known: facts
-                            .facts
-                            .claims_of(gid)?
-                            .iter()
-                            .any(|k| k.collection == name),
-                    }),
-                    None => None,
                 };
                 let mut recorded =
                     plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
@@ -1226,20 +1246,45 @@ impl Replica {
         }
     }
 
-    /// The first change of `item`'s pending write, in the registry's field order, too large to
-    /// send, read from the row and its image as stored, before references are read as gids.
-    fn too_large(&self, item: &Item, max: Option<u64>) -> Option<TooLarge> {
-        max?;
-        let row = item.row.as_ref()?;
+    /// Check the pending write before another row can take this row's new gid.
+    /// A reference takes sixteen bytes on the wire, even if the local id fits in
+    /// eight. Resolve it now only if the limit could distinguish the two.
+    fn too_large(
+        &self,
+        item: &Item,
+        max: u64,
+        mut will: impl FnMut(usize, i64) -> Result<Named>,
+    ) -> Result<Option<TooLarge>> {
         let c = self.collection(item.idx);
+        let Some(row) = item.row.as_ref() else {
+            return Ok(item.old.and_then(|_| {
+                self.too_large_of(&c.name, &item.key, &[FieldEdit::Deleted], Some(max))
+            }));
+        };
         let image = match &item.mapped {
             Some(m) if item.recorded.is_none() && item.new.is_none() && !item.removed => {
                 Some(&m.image)
             }
             _ => None,
         };
-        let found = plan::edits(&self.schema, &c.name, image, Some(row));
-        self.too_large_of(&c.name, &item.key, &found, max)
+        let mut found = plan::edits(&self.schema, &c.name, image, Some(row));
+        for i in (0..found.len()).rev() {
+            if let FieldEdit::Set(field, value) = &mut found[i]
+                && let Value::Int(k) = *value
+                && (c.name.len() + field.len() + 300) as u64 > max
+                && let Some(t) = self.target_of(c, field)
+            {
+                match will(t, k)? {
+                    Named::Gid(gid) => *value = Value::Ref(gid),
+                    // A missing target can mean no edit at all. Check the actual
+                    // edits once all the rows have decided what they name.
+                    Named::Nothing | Named::Waits => {
+                        found.remove(i);
+                    }
+                }
+            }
+        }
+        Ok(self.too_large_of(&c.name, &item.key, &found, Some(max)))
     }
 
     /// The first of `found` that seals, alone, to an envelope longer than `max`, or failing
@@ -1253,22 +1298,23 @@ impl Replica {
     ) -> Option<TooLarge> {
         let max = max?;
         let alone = found.iter().find_map(|edit| {
-            let FieldEdit::Set(field, value) = edit else {
-                return None;
+            let (field, value) = match edit {
+                FieldEdit::Set(field, value) => (field.as_str(), value),
+                FieldEdit::Created | FieldEdit::Deleted => (DELETED, &Value::Int(0)),
             };
             let long = match value {
                 Value::Text(t) => t.len(),
                 Value::Blob(b) => b.len(),
-                _ => return None,
+                _ => 0,
             };
-            // Header, signature, tag, clock, gid and lengths take less than 300 bytes.
+            // The envelope, lengths and any fixed-width value take less than 300 bytes.
             if (long + collection.len() + field.len() + 300) as u64 <= max {
                 return None;
             }
             let change = Change {
                 collection: collection.into(),
                 gid: Gid([0; 16]),
-                field: field.clone(),
+                field: field.into(),
                 value: value.clone(),
                 clock: Hlc::zero(Gid([0; 16])),
             };
@@ -1278,7 +1324,7 @@ impl Replica {
             (bytes as u64 > max).then(|| TooLarge {
                 collection: collection.into(),
                 key: key.into(),
-                field: field.clone(),
+                field: field.into(),
                 bytes,
                 max,
             })

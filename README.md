@@ -617,8 +617,11 @@ seals to an envelope larger than the server's largest, such as a very long text 
 back whole by every collect: none of that row's write is put in the outbox, so other devices see
 none of it, rows naming a new row held so wait with it, keeping what the application wrote to
 them as the held row keeps its own, and everything else is sent. The sync
-succeeds and names the row and field in `SyncReport::applied.too_large`; once the application
-shortens the value, the next collect takes the row whole. The sync records the server's limit in
+succeeds and names the row and field in `SyncReport::applied.too_large`. The size includes
+the collection and field names, a reference as its sixteen-byte global id, and the envelope
+itself. Even a creation or removal (`$deleted`) can exceed a small limit. Once the write fits,
+whether the application shortens a value or the server raises its limit, the next collect takes
+the row whole. The sync records the server's limit in
 the database as it begins (`Replica::record_max_envelope`), so every later collect there, by any
 replica, the application's own install, resume, suspend and declarations included, holds rows
 back by it; a replica can also be given a limit of its own (`Replica::with_max_envelope`), and

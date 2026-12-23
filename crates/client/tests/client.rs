@@ -2091,6 +2091,45 @@ async fn a_row_with_a_change_too_large_to_send_is_not_shown_in_part() {
     );
 }
 
+#[tokio::test]
+async fn a_note_waits_until_the_server_accepts_its_reference() {
+    use fongo_sync_client::protocol::{encode_batch, sealed_len};
+
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let reference = Change {
+        collection: "notes".into(),
+        gid: Gid([0; 16]),
+        field: "book_id".into(),
+        value: Value::Ref(Gid([0; 16])),
+        clock: Hlc::zero(Gid([0; 16])),
+    };
+    let bytes = sealed_len(encode_batch(&[reference]).len());
+    server.with(|s| s.caps.max_batch_bytes = Some(bytes as u64 - 1));
+    a.run("INSERT INTO books (title) VALUES ('Emma')").await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'note')")
+        .await;
+    for _ in 0..2 {
+        let report = a.sync(&server).await.unwrap();
+        let held = &report.applied.too_large;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].field, "book_id");
+        assert_eq!(held[0].bytes, bytes);
+        b.sync(&server).await.unwrap();
+        assert_eq!(b.lines("SELECT title FROM books").await, ["Emma"]);
+        assert!(b.lines("SELECT body FROM notes").await.is_empty());
+    }
+    server.with(|s| s.caps.max_batch_bytes = Some(bytes as u64));
+    assert!(a.sync(&server).await.unwrap().applied.too_large.is_empty());
+    b.sync(&server).await.unwrap();
+    assert_eq!(
+        b.lines("SELECT title || ' ' || body FROM notes JOIN books ON books.id = book_id")
+            .await,
+        ["Emma note"]
+    );
+    assert_converged(&mut [a, b]).await;
+}
+
 /// A row that cannot be sent as written is named in the report of every sync until the
 /// application rewrites it, and everything else is sent meanwhile.
 #[tokio::test]

@@ -90,11 +90,11 @@ pub struct Collected {
 /// row's pending write seals, alone, to an envelope longer than the most
 /// [`Replica::with_max_envelope`] allows, so it could never be sent. None of the row's pending
 /// changes is put in the outbox: the row stays marked as written, other devices see none of
-/// that write, and every later collect looks at it again. Once the application shortens the
-/// value, the next collect takes the row whole. Rows that name a new row held so wait with it,
-/// as rows naming a row that cannot be collected yet do, and an apply keeps what the application
-/// wrote to them as it keeps the held row's write; a row naming one that was sent before is
-/// collected as usual. A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
+/// that write, and every later collect looks at it again. Once the write fits, for example
+/// after the server raises its limit, the next collect takes the row whole. Rows that name
+/// a new row held so wait with it. An apply keeps what the application wrote to them as it
+/// keeps the held row's write. A row naming one that was sent before is collected as usual.
+/// A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
 /// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
 /// reported in [`Applied::held`], until the write fits; a delete then removes the row. A field a
 /// registry upgrade declares over a column already holding such a value does not hold the row
@@ -104,16 +104,18 @@ pub struct Collected {
 ///
 /// While a row is held the database has a write not yet sent, so the device never settles: no
 /// file retired anywhere in the library is deleted, and `fongo-sync-client`'s `may_drop`
-/// answers no on this device, until the value is shortened.
+/// answers no on this device, until the write fits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TooLarge {
     pub collection: String,
     /// The row's key, as [`Touched::key`] writes keys.
     pub key: String,
-    /// The first field, in the registry's order, whose change is too large.
+    /// The first field whose change is too large, including `$deleted` for a
+    /// creation or removal. For a set too large together, the field with the
+    /// longest text or blob, breaking ties in registry order.
     pub field: String,
-    /// The length of the envelope that change seals to alone.
+    /// The length of the envelope that change or set seals to alone.
     pub bytes: usize,
     /// The longest envelope allowed.
     pub max: u64,
