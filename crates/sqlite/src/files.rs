@@ -945,7 +945,7 @@ impl Replica {
     }
 
     fn pending(&self, db: &Db) -> Result<bool> {
-        if let Err(e) = self.ready(db).and_then(|s| s.current()) {
+        if let Err(e) = self.ready(db).and_then(|s| s.state.current()) {
             return match e {
                 Error::Suspended => Ok(true),
                 e => Err(e),
@@ -1017,8 +1017,9 @@ impl Replica {
     ) -> Result<Purged> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
-                let mut cx = Ctx::begin(db)?;
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                let mut cx = Ctx::begin(db, &kernel)?;
                 self.watch_files(&mut cx)?;
                 let mut purged = self.purge_in(&mut cx, before, from, rows.max(1))?;
                 purged.files = self.file_changes(&mut cx)?;

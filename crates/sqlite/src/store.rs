@@ -301,6 +301,8 @@ pub(crate) struct Kernel {
     pub state: State,
     /// Whether a suspension is recorded, whatever the layout.
     pub flagged: bool,
+    /// Application tables whose constraints can silently replace another row.
+    pub replacing: BTreeSet<String>,
     /// The collections ever adopted.
     adopted: BTreeSet<String>,
     /// The kernel's triggers, by name, with the table each is on.
@@ -367,6 +369,22 @@ impl Kernel {
 /// Reads [`Kernel`] in one statement: indexed reads of `fongo_meta` and one pass over the
 /// schema for the kernel's tables and triggers.
 pub(crate) fn read(db: &Db) -> Result<Kernel> {
+    let schema = format!(
+        "SELECT type, name, tbl_name,
+                CASE WHEN type = 'table' THEN
+                    CASE WHEN name NOT LIKE 'fongo!_%' ESCAPE '!' THEN sql END
+                ELSE name LIKE '%!_au' ESCAPE '!' AND instr(sql, '{LEAVES}') > 0 END
+           FROM main.sqlite_master
+          WHERE type = 'table' OR (type = 'trigger' AND name LIKE 'fongo!_%' ESCAPE '!')"
+    );
+    let mut replacing = BTreeSet::new();
+    let mut table = |name: &str, definition: &Value| {
+        if let Value::Text(sql) = definition
+            && crate::tables::replaces_on_conflict(sql)
+        {
+            replacing.insert(name.to_ascii_lowercase());
+        }
+    };
     let rows = match db.query(
         &format!(
             "SELECT 'meta', key, value, 0 FROM main.fongo_meta WHERE key IN ('layout', 'suspended')
@@ -374,22 +392,19 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
              SELECT 'meta', key, value, 0 FROM main.fongo_meta
               WHERE key > 'adopted:' AND key < 'adopted;'
              UNION ALL
-             SELECT type, name, tbl_name,
-                    type = 'trigger' AND name LIKE '%!_au' ESCAPE '!' AND instr(sql, '{LEAVES}') > 0
-               FROM sqlite_master
-              WHERE type IN ('table', 'trigger') AND name LIKE 'fongo!_%' ESCAPE '!'"
+             {schema}"
         ),
         &[],
     ) {
         Ok(rows) => rows,
         Err(e) => {
-            let tables = db.query(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'fongo!_%' ESCAPE '!'",
-                &[],
-            )?;
             let mut there = BTreeSet::new();
-            for r in &tables {
-                there.insert(as_text(&r[0])?.to_string());
+            for r in db.query(&schema, &[])? {
+                if as_text(&r[0])? == "table" {
+                    let name = as_text(&r[1])?;
+                    table(name, &r[3]);
+                    there.insert(name.to_string());
+                }
             }
             if there.contains("fongo_meta") {
                 return Err(e);
@@ -402,6 +417,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
             return Ok(Kernel {
                 state,
                 flagged: false,
+                replacing,
                 adopted: BTreeSet::new(),
                 triggers: BTreeMap::new(),
                 leaving: BTreeSet::new(),
@@ -424,6 +440,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
                 }
             }
             "table" => {
+                table(name, &r[3]);
                 tables.insert(name.to_string());
             }
             _ => {
@@ -437,6 +454,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
     Ok(Kernel {
         state: laid_out(layout, flagged, &tables),
         flagged,
+        replacing,
         adopted,
         triggers,
         leaving,

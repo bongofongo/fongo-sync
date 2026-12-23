@@ -499,7 +499,7 @@ async fn an_ignored_delete_waits_without_giving_up_the_id() {
 async fn an_insert_skipped_by_a_unique_constraint_waits_for_the_value() {
     let schema = &[
         "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT,
-                     slot INTEGER DEFAULT 1 UNIQUE ON CONFLICT IGNORE)",
+                     slot INTEGER DEFAULT 1 UNIQUE ON CONFLICT IGNORE /* ON CONFLICT REPLACE */)",
     ];
     let world = World::new(5);
     let mut hub = Vec::new();
@@ -3822,4 +3822,63 @@ async fn a_failing_trigger_cannot_leak_side_effects_into_the_callers_transaction
     receiver.run("DROP TRIGGER check_write").await;
     assert!(receiver.apply(&changes).await.held.is_empty());
     assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a one"]);
+}
+
+/// A table's default conflict policy must not delete a second entity and
+/// cascade to its children while applying the first entity's write.
+#[tokio::test]
+async fn a_replace_policy_cannot_evict_another_record_during_apply() {
+    for update in [false, true] {
+        let schema = &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE ON /*policy*/ CONFLICT RePlAcE, title TEXT)",
+            "CREATE TABLE pins (item_id INTEGER REFERENCES items(id) ON DELETE CASCADE)",
+        ];
+        let world = World::new(5);
+        let mut peers = peers_in(&world, 2, schema, items).await;
+        let mut hub = Vec::new();
+        if update {
+            peers[0]
+                .run("INSERT INTO items VALUES (1, 'b', 'theirs')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+        }
+        peers[1]
+            .run("INSERT INTO items VALUES (2, 'a', 'ours')")
+            .await;
+        peers[1].run("INSERT INTO pins VALUES (2)").await;
+        peers[1].push(&mut hub).await;
+        let ours = peers[1].gid("items", 2).await;
+        peers[0]
+            .run(if update {
+                "UPDATE items SET code = 'a'"
+            } else {
+                "INSERT INTO items VALUES (1, 'a', 'theirs')"
+            })
+            .await;
+        let changes = peers[0].push(&mut hub).await;
+        let applied = peers[1].apply(&changes).await;
+        assert_eq!(
+            peers[1].int("SELECT count(*) FROM pins").await,
+            1,
+            "{applied:?}"
+        );
+        assert_eq!(peers[1].gid("items", 2).await, ours);
+        assert_eq!(applied.held.len(), 1);
+        assert_eq!(
+            applied.held[0].reason,
+            Some(HeldReason::Sqlite {
+                code: ffi::SQLITE_CONSTRAINT_UNIQUE
+            })
+        );
+        assert!(applied.touched.is_empty());
+        peers[1]
+            .run("UPDATE items SET code = 'c' WHERE id = 2")
+            .await;
+        assert!(peers[1].apply(&[]).await.held.is_empty());
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ITEM_ROWS).await,
+            ["a theirs", "c ours"]
+        );
+    }
 }

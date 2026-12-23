@@ -367,6 +367,13 @@ for automatic capture of rows removed by `REPLACE` or `OR REPLACE` at a
 different key. With recursive triggers off, SQLite skips the delete trigger
 when another row takes a unique value. The deleted row can remain on peers.
 
+When applying incoming changes to a table declared with `ON CONFLICT REPLACE`,
+the replica uses `INSERT OR ABORT` and `UPDATE OR ABORT`. A unique conflict
+leaves the existing row and its dependents intact. The incoming write waits in
+`Applied::held`. Free the value and apply again, even with no new changes.
+This override covers the whole statement, including other constraint policies
+on the table and writes in its triggers. It leaves the app's own SQL unchanged.
+
 For a bulk import that needs same-key edits with recursive triggers off,
 an app that has already synced can run the edit and scan in one transaction.
 

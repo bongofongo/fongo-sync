@@ -898,3 +898,73 @@ fn has_primary_key_index(db: &Db, table: &str) -> Result<bool> {
 fn sql_text(name: &str) -> String {
     format!("'{name}'")
 }
+
+/// SQLite exposes a constraint's conflict policy in the CREATE TABLE text.
+/// Match the three keywords across whitespace and comments, skipping quoted
+/// names and literals so a default value cannot change how the kernel writes.
+pub(crate) fn replaces_on_conflict(sql: &str) -> bool {
+    let mut rest = sql.as_bytes();
+    let mut words = 0;
+    while let Some((&first, tail)) = rest.split_first() {
+        match first {
+            b'-' if tail.starts_with(b"-") => {
+                rest = tail.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default();
+            }
+            b'/' if tail.starts_with(b"*") => {
+                let Some(end) = tail[1..].windows(2).position(|w| w == b"*/") else {
+                    break;
+                };
+                rest = &tail[end + 3..];
+            }
+            b'\'' | b'"' | b'`' | b'[' => {
+                // A doubled quote closes one span and opens the next.
+                let close = if first == b'[' { b']' } else { first };
+                rest = tail.splitn(2, |&b| b == close).nth(1).unwrap_or_default();
+                words = 0;
+            }
+            b if b.is_ascii_whitespace() => rest = tail,
+            0xef if tail.starts_with(&[0xbb, 0xbf]) => rest = &tail[2..],
+            b if b.is_ascii_alphabetic() => {
+                let len = rest
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                    .count();
+                let token = &rest[..len];
+                rest = &rest[len..];
+                words = match words {
+                    2 if token.eq_ignore_ascii_case(b"REPLACE") => return true,
+                    1 if token.eq_ignore_ascii_case(b"CONFLICT") => 2,
+                    _ if token.eq_ignore_ascii_case(b"ON") => 1,
+                    _ => 0,
+                };
+            }
+            _ => {
+                rest = tail;
+                words = 0;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn only_unquoted_conflict_clauses_select_replace() {
+    for sql in [
+        "UNIQUE ON CONFLICT REPLACE",
+        "UNIQUE oN/**/coNflict -- choose\n REPLACE",
+        "UNIQUE ON \u{feff}CONFLICT /* comment */ REPLACE",
+    ] {
+        assert!(replaces_on_conflict(sql), "{sql}");
+    }
+    for sql in [
+        "UNIQUE ON CONFLICT IGNORE /* ON CONFLICT REPLACE */",
+        "DEFAULT 'it''s ON CONFLICT REPLACE'",
+        "DEFAULT (replace('on conflict', 'a', 'b'))",
+        "CONSTRAINT [on conflict replace] UNIQUE",
+        "CONSTRAINT `on conflict replace` UNIQUE",
+        "CONSTRAINT \"on conflict replace\" UNIQUE",
+        "-- ON CONFLICT REPLACE\n UNIQUE ON CONFLICT ROLLBACK",
+    ] {
+        assert!(!replaces_on_conflict(sql), "{sql}");
+    }
+}

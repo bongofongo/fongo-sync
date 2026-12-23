@@ -1155,6 +1155,7 @@ type Kept = BTreeMap<(String, Gid), BTreeMap<String, Vec<(Value, Hlc)>>>;
 /// State of one operation.
 pub(crate) struct Ctx<'d> {
     pub db: &'d Db,
+    replacing: &'d BTreeSet<String>,
     pub clock: Clock,
     pub node: Gid,
     pub wall: u64,
@@ -1235,7 +1236,17 @@ pub(crate) struct Base {
 }
 
 impl<'d> Ctx<'d> {
-    pub(crate) fn begin(db: &'d Db) -> Result<Ctx<'d>> {
+    /// A merge may give up a row only through a planned delete. Override
+    /// REPLACE on these tables so a conflicting insert or update waits.
+    pub(crate) fn conflict_clause(&self, table: &str) -> &'static str {
+        if !self.replacing.is_empty() && self.replacing.contains(&table.to_ascii_lowercase()) {
+            " OR ABORT"
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn begin(db: &'d Db, kernel: &'d Kernel) -> Result<Ctx<'d>> {
         let node = node_of(db)?;
         let clock = match meta_get(db, "clock")? {
             Some(clock) => Clock::resume(as_clock(&clock)?),
@@ -1244,6 +1255,7 @@ impl<'d> Ctx<'d> {
         meta_set(db, "applying", Value::Int(1))?;
         Ok(Ctx {
             db,
+            replacing: &kernel.replacing,
             issued: clock.last(),
             shared: BTreeMap::new(),
             clock,
@@ -2334,7 +2346,7 @@ impl Replica {
                 db.exec(&sql, &[])?;
             }
         }
-        let mut cx = Ctx::begin(db)?;
+        let mut cx = Ctx::begin(db, &kernel)?;
         self.watch_files(&mut cx)?;
         let mut set = BTreeSet::new();
         let mut adopted = Vec::new();
@@ -3043,7 +3055,7 @@ impl Replica {
                 self.kinds_kept(db)?;
                 let mut files = FileChanges::default();
                 if adopt::recorded(db)? {
-                    let mut cx = Ctx::begin(db)?;
+                    let mut cx = Ctx::begin(db, &kernel)?;
                     self.watch_files(&mut cx)?;
                     cx.collected += self.adopt_as_recorded(&mut cx)?;
                     cx.collected += self.adopt(&mut cx, None)?;
@@ -3106,16 +3118,16 @@ impl Replica {
     /// Fails unless the kernel's tables are of this build's layout with capture running: not
     /// suspended, and every collection ever adopted with its triggers in place; or there are
     /// none, which it returns for the caller to decide.
-    pub(crate) fn ready(&self, db: &Db) -> Result<State> {
+    pub(crate) fn ready(&self, db: &Db) -> Result<Kernel> {
         let kernel = read(db)?;
         if kernel.state == State::Absent {
-            return Ok(kernel.state);
+            return Ok(kernel);
         }
         if kernel.state.current()? || !self.lost(&kernel).is_empty() {
             return Err(Error::Suspended);
         }
         self.kinds_kept(db)?;
-        Ok(kernel.state)
+        Ok(kernel)
     }
 
     /// Puts the triggers back after [`Replica::suspend`], installing again so that collections
@@ -3396,8 +3408,9 @@ impl Replica {
     pub async fn collect_reported(&self, conn: &mut SqliteConnection) -> Result<Collected> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
-                let mut cx = Ctx::begin(db)?;
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                let mut cx = Ctx::begin(db, &kernel)?;
                 self.watch_files(&mut cx)?;
                 self.step(&mut cx, &[], BTreeSet::new(), None)?;
                 let files = self.file_changes(&mut cx)?;
@@ -3484,8 +3497,9 @@ impl Replica {
     ) -> Result<Collected> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
-                let mut cx = Ctx::begin(db)?;
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                let mut cx = Ctx::begin(db, &kernel)?;
                 self.watch_files(&mut cx)?;
                 let more = self.step(&mut cx, &[], BTreeSet::new(), Some(rows))?;
                 let files = self.file_changes(&mut cx)?;
@@ -3517,7 +3531,7 @@ impl Replica {
     ) -> Result<usize> {
         with_db(conn, |db| {
             db.reading(|db| {
-                if self.ready(db)? == State::Absent {
+                if self.ready(db)?.state == State::Absent {
                     return Ok(0);
                 }
                 let limit = i64::try_from(at_most).unwrap_or(i64::MAX);
@@ -3650,7 +3664,8 @@ impl Replica {
     pub async fn resend(&self, conn: &mut SqliteConnection) -> Result<usize> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
                 let mut sent = 0;
                 for table in ["fongo_shadow", "fongo_foreign"] {
                     let n = db.exec(
@@ -3712,15 +3727,16 @@ impl Replica {
     pub async fn apply(&self, conn: &mut SqliteConnection, changes: &[Change]) -> Result<Applied> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
-                self.apply_in(db, changes)
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                self.apply_in(db, changes, &kernel)
             })
         })
         .await
     }
 
-    fn apply_in(&self, db: &Db, changes: &[Change]) -> Result<Applied> {
-        let mut cx = Ctx::begin(db)?;
+    fn apply_in(&self, db: &Db, changes: &[Change], kernel: &Kernel) -> Result<Applied> {
+        let mut cx = Ctx::begin(db, kernel)?;
         self.watch_files(&mut cx)?;
         self.step(&mut cx, changes, BTreeSet::new(), None)?;
         let (conflicts, set_conflicts) = self.conflicts(&mut cx, changes)?;
@@ -3852,14 +3868,22 @@ impl Replica {
     ) -> Result<Declared> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
-                self.declare_in(db, collection, keep, fold)
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                self.declare_in(db, collection, keep, fold, &kernel)
             })
         })
         .await
     }
 
-    fn declare_in(&self, db: &Db, collection: &str, keep: &str, fold: &str) -> Result<Declared> {
+    fn declare_in(
+        &self,
+        db: &Db,
+        collection: &str,
+        keep: &str,
+        fold: &str,
+        kernel: &Kernel,
+    ) -> Result<Declared> {
         let Some(idx) = self.registry.index(collection) else {
             return Err(Error::Registry(format!(
                 "no collection is named {collection}"
@@ -3872,7 +3896,7 @@ impl Replica {
             }
             .into());
         }
-        let mut cx = Ctx::begin(db)?;
+        let mut cx = Ctx::begin(db, kernel)?;
         self.watch_files(&mut cx)?;
         self.step(&mut cx, &[], BTreeSet::new(), None)?;
         for key in [keep, fold] {

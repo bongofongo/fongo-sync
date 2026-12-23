@@ -730,11 +730,15 @@ impl Replica {
                 LocalDefault::Sql(sql) => marks.push(format!("({sql})")),
             }
         }
+        let conflict = cx.conflict_clause(&c.table);
         let sql = if names.is_empty() {
-            format!("INSERT INTO {} DEFAULT VALUES", main_table(&c.table))
+            format!(
+                "INSERT{conflict} INTO {} DEFAULT VALUES",
+                main_table(&c.table)
+            )
         } else {
             format!(
-                "INSERT INTO {} ({}) VALUES ({})",
+                "INSERT{conflict} INTO {} ({}) VALUES ({})",
                 main_table(&c.table),
                 names.join(", "),
                 marks.join(", ")
@@ -846,7 +850,8 @@ impl Replica {
             sets.push(format!("{} = ?{}", quoted(f), params.len()));
         }
         let sql = format!(
-            "UPDATE {} SET {} WHERE {}",
+            "UPDATE{} {} SET {} WHERE {}",
+            cx.conflict_clause(&c.table),
             main_table(&c.table),
             sets.join(", "),
             where_key(c)
