@@ -35,6 +35,14 @@ without knowing about the ISBN column. When the phone upgrades offline,
 that the ISBN is visible without another download. The next sync sends
 no migration edits.
 
+On Unix, version two also demonstrates sharing a book cover. The desktop
+uses `Library::import_attachment` to save the cover and its reference.
+After row sync the phone can read the reference, but the bytes are still
+on the desktop. The example calls `upload` and `download` with the devices'
+saved identities, closes the phone database and attachment store, then
+reopens both and checks every byte offline. Both devices and the test
+server run locally. The example uses disposable directories.
+
 Finally, both devices edit the same title offline. The example declares
 `title` with `Collection::field_reporting_conflicts`. The desktop syncs
 first. The phone discovers the conflict during its pull, then loses the
@@ -75,7 +83,7 @@ so an older build refuses to open an upgraded database. Another process
 can also upgrade a database after the app opens it. A change to a local
 table can leave the sync registry unchanged, so the example repeats the
 version check in `Hooks::check_schema` under SQLite’s write lock. If the version
-is too new, sync preparation, rescan, purge and offline collection fail with
+is too new, sync preparation, rescan, purge, attachment saves and offline collection fail with
 `Problem::Hook` and leave pending edits for the newer app.
 
 The same check runs inside the client transactions for `Apply::collect`,
@@ -1512,7 +1520,10 @@ let reader = store.open(&file).await?;
 shared transfer access through the SQL commit, so eviction, leave and moves
 cannot intervene. A conflicting lock returns `SyncError::Busy` before reading
 the source. The method starts a write transaction after the file is durable.
-Use the supplied connection and keep the callback short. An error from the
+It runs `Hooks::check_schema` under the write lock before the callback.
+If your hook allows older schemas for migration, check that any required
+migration has finished before writing. Use the supplied connection and
+keep the callback short. An error from the
 callback rolls back its SQL changes. If interrupted during commit, check
 the row before retrying. A failed save can leave a complete file in the
 store. Other rows may use the same bytes, so follow the removal rules below.

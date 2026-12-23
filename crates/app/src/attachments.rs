@@ -88,8 +88,9 @@ impl<H: Hooks> Library<H> {
     /// and moves cannot intervene. Independent openers must share the same
     /// state directory. A conflict returns [`SyncError::Busy`] before import.
     ///
-    /// The transaction starts only after the bytes are durable. Use the
-    /// supplied connection and let this method manage the transaction.
+    /// The transaction starts only after the bytes are durable. It calls
+    /// [`Hooks::check_schema`] under the write lock before invoking `save`.
+    /// Use the supplied connection and let this method manage the transaction.
     /// Returning an error rolls back the SQL changes. Failure or cancellation
     /// can leave an unreferenced file, which may also be in use elsewhere.
     /// If interrupted during commit, check the row before retrying.
@@ -106,8 +107,16 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(|e| SyncError::Client(Error::Store(e)))?;
         let mut conn = self.connect().await.map_err(SyncError::Database)?;
+        let mut tx = conn
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(SyncError::Database)?;
+        self.hooks()
+            .check_schema(&mut tx)
+            .await
+            .map_err(crate::Problem::Hook)
+            .map_err(SyncError::Prepare)?;
         let result: Result<_, Error> = async {
-            let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
             let saved = save(&mut tx, file).await?;
             tx.commit().await?;
             Ok((file, saved))

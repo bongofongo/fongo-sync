@@ -92,7 +92,8 @@ impl Config {
 pub trait Hooks: Send + Sync + 'static {
     /// Check that this build can work with the application's current schema.
     /// Called under the write lock before [`Self::before`], before each purge
-    /// step and before the client's [`fongo_sync_client::Apply`] callbacks
+    /// step, before an imported attachment's save callback and before
+    /// the client's [`fongo_sync_client::Apply`] callbacks
     /// for collection, apply and caught-up work. Create and join also
     /// check in a read transaction before registration, including before
     /// starting a hosted create link or fetching its token. Moves check in a

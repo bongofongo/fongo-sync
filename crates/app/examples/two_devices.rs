@@ -57,6 +57,9 @@ impl Migrations for Schema {
             sqlx::query("ALTER TABLE books ADD COLUMN isbn TEXT")
                 .execute(&mut *db)
                 .await?;
+            sqlx::query("ALTER TABLE books ADD COLUMN cover BLOB")
+                .execute(&mut *db)
+                .await?;
             sqlx::query("PRAGMA user_version = 2").execute(db).await?;
         }
         Ok(())
@@ -86,7 +89,7 @@ impl Device {
             .field_reporting_conflicts("title")
             .field("author");
         if schema == Schema::V2 {
-            books = books.field("isbn");
+            books = books.field("isbn").file("cover");
         }
         let mut config = Config::new(db, Registry::new(vec![books])?);
         config.state_dir = Some(dir.to_owned());
@@ -167,6 +170,7 @@ async fn main() -> Result<(), BoxError> {
     let desktop_dir = tempfile::tempdir()?;
     let phone_dir = tempfile::tempdir()?;
     let server = TestServer::new();
+    server.offer_files(true);
     let desktop = Device::open(desktop_dir.path(), Schema::V1).await?;
     let phone = Device::open(phone_dir.path(), Schema::V1).await?;
     pair(&desktop, &phone, &server).await?;
@@ -286,6 +290,16 @@ async fn main() -> Result<(), BoxError> {
     assert_eq!(server.count(Endpoint::Append), appends);
     println!("Both devices kept the ISBN and the older phone's author edit.");
 
+    #[cfg(unix)]
+    let phone = share_cover(
+        &desktop,
+        desktop_dir.path(),
+        phone,
+        phone_dir.path(),
+        &server,
+    )
+    .await?;
+
     desktop
         .edit(sqlx::query("UPDATE books SET title = 'Middlemarch'"))
         .await?;
@@ -295,6 +309,102 @@ async fn main() -> Result<(), BoxError> {
         ))
         .await?;
     conflicting_titles(&desktop, phone, phone_dir.path(), &server).await
+}
+
+/// Sync the reference separately from the bytes, then read the cover offline.
+#[cfg(unix)]
+async fn share_cover(
+    desktop: &Device,
+    desktop_dir: &Path,
+    phone: Device,
+    phone_dir: &Path,
+    server: &TestServer,
+) -> Result<Device, BoxError> {
+    use fongo_sync_app::{CredentialStore, DirectoryStore};
+    use fongo_sync_client::{FileReader, FileStore, protocol::FileRef};
+    use std::io::Cursor;
+
+    // First setup in fresh, private temporary directories.
+    let source_dir = desktop_dir.join("attachments");
+    let target_dir = phone_dir.join("attachments");
+    std::fs::create_dir(&source_dir)?;
+    std::fs::create_dir(&target_dir)?;
+    let source = DirectoryStore::new(&source_dir).await?;
+    let target = DirectoryStore::new(&target_dir).await?;
+    let saved_id = target.ensure_id().await?;
+    let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="240"><text x="10" y="50">Middlemarch</text></svg>"#;
+    let (file, updated) = desktop
+        .library
+        .import_attachment(&source, Cursor::new(bytes), async |db, cover| {
+            // The hook rejects newer schemas. A restored older one needs migration.
+            if version(db).await? != Schema::V2 as i64 {
+                return Err(sqlx::Error::Protocol("reopen before editing".into()));
+            }
+            let row = sqlx::query("UPDATE books SET cover = ?")
+                .bind(cover.encode())
+                .execute(db)
+                .await?;
+            Ok(row.rows_affected())
+        })
+        .await?;
+    assert_eq!(updated, 1);
+    desktop.sync(server).await?;
+    phone.sync(server).await?;
+    let read_cover = async |device: &Device| -> Result<FileRef, BoxError> {
+        let encoded: Vec<u8> = sqlx::query_scalar("SELECT cover FROM books")
+            .fetch_one(&mut device.library.connect().await?)
+            .await?;
+        Ok(FileRef::decode(&encoded)?)
+    };
+    assert_eq!(read_cover(&phone).await?, file);
+    assert!(target.open(&file).await?.is_none());
+    println!("The phone has the cover reference. Its bytes are still on the desktop.");
+
+    let now = || server.time();
+    let sender = desktop
+        .identity
+        .load()
+        .await?
+        .ok_or("missing desktop identity")?;
+    let receiver = phone
+        .identity
+        .load()
+        .await?
+        .ok_or("missing phone identity")?;
+    let sent = desktop
+        .library
+        .upload(server, &sender.credentials, &source, now, 1)
+        .await?;
+    assert_eq!(sent.done, 1);
+    let received = phone
+        .library
+        .download(server, &receiver.credentials, &target, now, 1)
+        .await?;
+    assert_eq!(received.done, 1);
+    drop((phone, target));
+
+    // A real app persists saved_id in device-local settings outside the store.
+    let requests = server.requests();
+    let phone = Device::open(phone_dir, Schema::V2).await?;
+    let target = DirectoryStore::reopen(&target_dir, saved_id).await?;
+    let reference = read_cover(&phone).await?;
+    let mut reader = target.open(&reference).await?.ok_or("missing cover")?;
+    let mut copy = Vec::new();
+    let mut buf = [0; 64];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        copy.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(copy, bytes);
+    assert_eq!(server.requests(), requests);
+    println!(
+        "After reopening offline, the phone read all {} cover bytes.",
+        copy.len()
+    );
+    Ok(phone)
 }
 
 /// The second device to sync discovers the concurrent edits on pull.
@@ -595,6 +705,21 @@ async fn an_older_open_app_cannot_overwrite_an_edit_after_upgrade() -> Result<()
     current
         .edit(sqlx::query("UPDATE books SET author = ?").bind("George Eliot"))
         .await?;
+    #[cfg(unix)]
+    {
+        let files = tempfile::tempdir()?;
+        let store = fongo_sync_app::DirectoryStore::new(files.path()).await?;
+        let stale = old
+            .library
+            .import_attachment::<()>(&store, std::io::empty(), async |_, _| {
+                panic!("a stale app must not run the save callback")
+            })
+            .await;
+        assert!(
+            matches!(stale, Err(SyncError::Prepare(fongo_sync_app::Problem::Hook(e)))
+            if e.downcast_ref::<NewerSchema>() == Some(&NewerSchema { found: 2, known: 1 }))
+        );
+    }
     let stale = old
         .edit(sqlx::query("UPDATE books SET author = ?").bind("Eliot"))
         .await;
@@ -615,7 +740,7 @@ async fn a_restored_older_database_requires_reopening_before_edits() -> Result<(
     let current = Device::open(dir.path(), Schema::V2).await?;
     let mut db = current.library.connect().await?;
     // Restore the version one schema while the version two app is idle.
-    sqlx::raw_sql("ALTER TABLE books DROP COLUMN isbn; PRAGMA user_version = 1;")
+    sqlx::raw_sql("ALTER TABLE books DROP COLUMN cover; ALTER TABLE books DROP COLUMN isbn; PRAGMA user_version = 1;")
         .execute(&mut db)
         .await?;
     db.close().await?;
