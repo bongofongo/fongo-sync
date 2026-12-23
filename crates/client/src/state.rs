@@ -402,8 +402,11 @@ pub(crate) async fn current(conn: &mut SqliteConnection) -> Result<bool, Error> 
     Ok(matches!(layout(conn).await?, Layout::Current))
 }
 
-/// Refuses client tables of a later layout, reading only.
-pub(crate) async fn check(conn: &mut SqliteConnection) -> Result<(), Error> {
+/// Checks the client table layout without creating or upgrading tables.
+/// Accepts absent tables and layouts this client can upgrade. A later layout
+/// returns [`Error::NewerClientTables`]. To guard local work before a sync,
+/// call this inside the same write transaction as that work.
+pub async fn check(conn: &mut SqliteConnection) -> Result<(), Error> {
     layout(conn).await.map(|_| ())
 }
 

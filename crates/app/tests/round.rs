@@ -737,6 +737,90 @@ async fn a_sync_while_another_connection_writes_tries_again_and_loses_nothing() 
     assert_eq!(titles(&b).await, ["Middlemarch", "Romola"]);
 }
 
+/// A newer client must be detected before old hooks run or a local edit
+/// is collected, even if the kernel itself is still compatible.
+#[tokio::test]
+async fn a_newer_client_layout_stops_sync_before_preparation() {
+    use fongo_sync_app::{Due, Scheduler, Status, Stop};
+
+    #[derive(Default)]
+    struct Obsolete(AtomicBool);
+    impl Hooks for Obsolete {
+        async fn before(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err("obsolete app hook".into());
+            }
+            Ok(())
+        }
+    }
+
+    let server = TestServer::new();
+    let a = shelf_with(
+        "client-upgrade",
+        new_library(&server).await.unwrap(),
+        Obsolete::default(),
+        |_| {},
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    let mark = replica.mark(&mut conn).await.unwrap();
+    a.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    let waiting = replica.unsent_since(&mut conn, &mark).await.unwrap();
+    assert!(waiting.is_some());
+    let layout: i64 = sqlx::query_scalar("SELECT layout FROM fongo_client_meta")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    a.exec("UPDATE fongo_client_meta SET layout = 9999").await;
+    let requests = server.requests();
+    let scheduler = Scheduler::new(&a.dir, a.credentials.library_id(), "1.0");
+    a.library.hooks().0.store(true, Ordering::SeqCst);
+    let result = scheduler
+        .sync_if_due(&mut conn, replica, async |_| a.sync(&server).await)
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(SyncError::Client(
+                fongo_sync_client::Error::NewerClientTables { found: 9999, .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        scheduler.health().borrow().status,
+        Status::Stopped(Stop::NeedsUpdate)
+    );
+    assert_eq!(
+        scheduler
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .why,
+        Some(Due::Stopped)
+    );
+    a.library.hooks().0.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(SyncError::Client(
+            fongo_sync_client::Error::NewerClientTables { .. }
+        ))
+    ));
+    assert_eq!(server.requests(), requests);
+    assert_eq!(
+        replica.unsent_since(&mut conn, &mark).await.unwrap(),
+        waiting
+    );
+    a.exec(&format!("UPDATE fongo_client_meta SET layout = {layout}"))
+        .await;
+    a.sync(&server).await.unwrap();
+    assert_eq!(replica.unsent_since(&mut conn, &mark).await.unwrap(), None);
+}
+
 /// The old hook needs a column removed by the new app. Checking the registry
 /// must precede running that hook, even when capture needs to resume.
 #[tokio::test]

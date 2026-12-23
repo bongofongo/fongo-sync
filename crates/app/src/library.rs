@@ -834,7 +834,14 @@ impl<H: Hooks> Library<H> {
                 .map_err(SyncError::Prepare)?
             {
                 Kernel::Absent => return Err(SyncError::Off),
-                kernel => kernel,
+                kernel => {
+                    // The client checks again in its own round. Guard this
+                    // earlier transaction before hooks or collection can run.
+                    fongo_sync_client::check_client_layout(&mut tx)
+                        .await
+                        .map_err(SyncError::Client)?;
+                    kernel
+                }
             }
         };
         let collected = self

@@ -1000,8 +1000,12 @@ When opening a synced database or preparing a sync, the app checks the stored
 registry under the write lock before calling `Hooks::before`. If a newer app added
 a field this version lacks, automatic sync stops with `Stop::NeedsUpdate`, even
 when capture is suspended. This keeps a hook that uses the old schema from
-obscuring the upgrade. SQLite integrations can use `Replica::installed` for the
-same check. The standalone `installed` function only checks the kernel layout.
+obscuring the upgrade. Sync preparation also calls
+`fongo_sync_client::check_client_layout` in the same transaction before hooks
+or collection. A newer client layout stops automatic sync with
+`Stop::NeedsUpdate` and leaves local edits pending. Absent client tables and
+older supported layouts proceed to the usual sync. SQLite integrations can
+use `Replica::installed` for the registry check. The standalone `installed` function only checks the kernel layout.
 
 Collection takes edits out of the scheduler’s local write count. If the app collects
 edits offline and wants to send them as soon as it reconnects, call
