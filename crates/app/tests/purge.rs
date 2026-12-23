@@ -461,8 +461,82 @@ async fn two_libraries_recover_an_upload_without_resending_stored_chunks() {
     }
 }
 
+/// Finishing a page removes its rows. The next page must still start
+/// after the last reference, even when the store and app both restarted.
+#[tokio::test]
+async fn offline_recovery_pages_survive_removal_of_completed_rows() {
+    let (server, a, b, source, first) = synced_cover(b"first").await;
+    let mut files = vec![first];
+    for title in ["second", "third"] {
+        let file = source.put(title.as_bytes());
+        sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
+            .bind(title)
+            .bind(file.encode())
+            .execute(&mut a.conn().await)
+            .await
+            .unwrap();
+        files.push(file);
+    }
+    files.sort_by_key(|f| (f.hash, f.size));
+    a.sync(&server).await.unwrap();
+    let clock = || server.time();
+    let report = upload(
+        &mut a.conn().await,
+        a.library.replica(),
+        &server,
+        &a.credentials,
+        &source,
+        clock,
+        3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.done, 3);
+    b.sync(&server).await.unwrap();
+    let target = MemStore::new();
+    for &file in &files {
+        let gate = target.gate(store::Step::Accept);
+        let mut conn = b.conn().await;
+        tokio::select! {
+            result = fongo_sync_client::fetch(&mut conn, b.library.replica(), &server, &b.credentials, &target, clock, file) =>
+                panic!("expected a file awaiting acceptance: {result:?}"),
+            () = gate.reached() => {}
+        }
+        conn.close().await.unwrap();
+    }
+    let requests = server.requests();
+    target.crash(false);
+    server.advance(601);
+    let (reader, credentials) = b.reopen().await;
+    let library = credentials.library_id();
+    let page = reader
+        .recover_downloads(library, &target, clock, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        page,
+        [(files[0], FileStatus::Idle), (files[1], FileStatus::Idle)]
+    );
+    assert!(!target.holds(&files[2]));
+    let next = reader
+        .recover_downloads(library, &target, clock, Some(page[1].0), 2)
+        .await
+        .unwrap();
+    assert_eq!(next, [(files[2], FileStatus::Idle)]);
+    assert!(
+        reader
+            .recover_downloads(library, &target, clock, None, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for file in files {
+        assert_eq!(target.get(&file), source.get(&file));
+    }
+    assert_eq!(server.requests(), requests);
+}
+
 async fn recover_cover(bytes: &[u8]) {
-    use fongo_sync_client::{finish_download, recoverable_downloads};
     use store::Step;
 
     let (server, a, b, source, file) = synced_cover(bytes).await;
@@ -519,24 +593,42 @@ async fn recover_cover(bytes: &[u8]) {
     target.crash(false);
     assert!(!target.holds(&file));
     let requests = server.requests();
-    server.advance(601);
-    let now = server.time();
     let (reader, credentials) = b.reopen().await;
-    let mut conn = reader.connect().await.unwrap();
-    let ready = recoverable_downloads(&mut conn, library, now, None, 10)
+    // The interrupted transfer still has a live lease.
+    assert!(
+        reader
+            .recover_downloads(library, &target, clock, None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.advance(601);
+    assert!(
+        reader
+            .recover_downloads(library, &target, clock, None, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let page = reader
+        .recover_downloads(library, &target, clock, None, 1)
         .await
         .unwrap();
-    assert_eq!(ready, [file]);
-    let status = finish_download(
-        &mut conn,
-        reader.replica(),
-        library,
-        &target,
-        || now,
-        ready[0],
-    )
-    .await
-    .unwrap();
+    assert_eq!(page.len(), 1);
+    let (recovered, status) = page[0];
+    assert_eq!(recovered, file);
+    assert!(
+        reader
+            .recover_downloads(library, &target, clock, Some(recovered), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reader.file_status(library, &[file, file]).await.unwrap(),
+        [status; 2]
+    );
+    let mut conn = reader.connect().await.unwrap();
     assert_eq!(server.requests(), requests);
     if resume {
         assert!(
@@ -582,7 +674,8 @@ async fn recover_cover(bytes: &[u8]) {
     assert_eq!(target.get(&file).as_deref(), Some(bytes));
     assert!(target.partials_of(&file).is_empty());
     assert!(
-        recoverable_downloads(&mut conn, library, now, None, 10)
+        reader
+            .recover_downloads(library, &target, clock, None, 10)
             .await
             .unwrap()
             .is_empty()

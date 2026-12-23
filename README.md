@@ -1566,7 +1566,25 @@ Use a connection with no open transaction for `upload`, `download`, `fetch`,
 `Error::ConnectionUnsound` if a transaction is open. This keeps file acceptance
 and server requests outside transactions the caller could roll back.
 
-After a restart, use `recoverable_downloads(conn, library_id, now, after, limit)`
+After a restart, an app using `fongo-sync-app` can recover local downloads
+offline with its open `Library`, file store and a clock returning Unix seconds.
+Use a positive page size and advance even if a file still needs more chunks.
+
+```rust
+let mut after = None;
+loop {
+    let page = library.recover_downloads(library_id, &store, &now, after, 8).await?;
+    let Some(&(last, _)) = page.last() else { break };
+    after = Some(last);
+}
+```
+
+Each page returns pairs of file references and queue statuses. Completed work
+survives an error. Retry from the same cursor and scan from the beginning later
+for leases that expire behind it. To refresh an attachment list separately, use
+`library.file_status(library_id, &files).await?`. Neither method contacts the server.
+
+With a client connection, use `recoverable_downloads(conn, library_id, now, after, limit)`
 to find local files worth checking. Pass Unix seconds, start with `None` and a
 positive page size, then pass the last file of each page as `Some(file)` until
 the page is empty. Advance even when a file stays queued. Each page reads the
