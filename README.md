@@ -1715,6 +1715,13 @@ without sending those uploads again. Each must have one book with all three note
 one receipt per remote note and an empty outbox. Retrying must leave the server
 log unchanged.
 
+Next, the first app exits after the server accepts a title change. The
+second app syncs, then the first edits the same title again offline. On
+restart, the first app reads back its original upload and exits just before
+sending the revision. Only the revision should remain queued, with its
+original clock. The test checks that both apps end up with the revised
+title, each edit reaches the server once and neither app reports a conflict.
+
 The same two apps then edit the book’s title offline twice, reversing
 the edit order in the second round. An exit during SQLite’s conflict
 notice write must leave the original title, notice history and sync cursor

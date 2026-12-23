@@ -988,6 +988,7 @@ async fn recover_across_exits(journal: &str) {
     assert_eq!(server.count(Endpoint::Append), appends);
     assert_eq!(server.log_len(), both);
     assert_eq!(server.devices(), 2);
+    recover_later_edit(&dirs, &server, &created, run).await;
     recover_title_conflicts(&dirs, &server, run).await;
 }
 
@@ -1123,6 +1124,80 @@ async fn recover_title_conflicts(
             assert_eq!(books, [winner]);
         }
         assert_eq!(title_conflict(&reopen_books(&dirs[1]).await).await, notice);
+    }
+}
+
+/// A user edits the same field offline after the server accepts the first
+/// title. Reading back that upload must acknowledge only the older change.
+async fn recover_later_edit(
+    dirs: &[PathBuf; 2],
+    server: &TestServer,
+    identity: &Identity,
+    run: impl Fn(&Path, &str, i32),
+) {
+    use fongo_sync_client::sqlite::core::Value;
+
+    let [writer, reader] = dirs;
+    let start = server.log_len();
+    let appends = server.count(Endpoint::Append);
+    let library = reopen_books(writer).await;
+    let mut conn = library.connect().await.unwrap();
+    sqlx::query("UPDATE books SET title = 'The Mill'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    run(writer, "notified-after", 72);
+    let (cursor, first, _) = pending_upload(writer, identity).await;
+    assert_eq!(cursor, start as u64);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].value, Value::Text("The Mill".into()));
+    assert_eq!(server.log_len(), start + 1);
+    run(reader, "notified-sync", 0);
+
+    let requests = server.requests();
+    let mut conn = library.connect().await.unwrap();
+    sqlx::query("UPDATE books SET title = 'The Mill on the Floss'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    library.settle().await.unwrap();
+    let queued = library.replica().outbox(&mut conn, u32::MAX).await.unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(server.requests(), requests);
+    assert_eq!(queued.changes.len(), 2);
+    assert_eq!(queued.changes[0], first[0]);
+    let later = &queued.changes[1];
+    assert_eq!(later.gid, first[0].gid);
+    assert_eq!(later.field, "title");
+    assert_eq!(later.value, Value::Text("The Mill on the Floss".into()));
+
+    // Stop after committing the old acknowledgement but before the new request.
+    run(writer, "notified-before", 71);
+    let (cursor, remaining, _) = pending_upload(writer, identity).await;
+    assert_eq!(cursor, (start + 1) as u64);
+    assert_eq!(remaining, queued.changes[1..]);
+    assert_eq!(server.count(Endpoint::Append), appends + 1);
+    run(writer, "notified-sync", 0);
+    run(reader, "notified-sync", 0);
+    assert_eq!(server.log_len(), start + 2);
+    assert_eq!(server.count(Endpoint::Append), appends + 2);
+    for dir in dirs {
+        let library = reopen_books(dir).await;
+        let mut conn = library.connect().await.unwrap();
+        let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(titles, ["The Mill on the Floss"]);
+        assert!(
+            library
+                .notices()
+                .await
+                .unwrap()
+                .iter()
+                .all(|n| !matches!(n.told, Told::Conflict { .. }))
+        );
     }
 }
 
