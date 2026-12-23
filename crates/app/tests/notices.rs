@@ -184,7 +184,27 @@ async fn a_reused_local_key_keeps_both_books_conflicts() {
     assert_eq!(conflicts(&both), 2);
     assert_eq!(both[1], original[0]);
     assert_ne!(both[0].id, both[1].id);
+    let mut db = a.conn().await;
+    let mut tx = db.begin().await.unwrap();
+    let old = both[1].conflict_gid(&mut tx).await.unwrap().unwrap();
+    let new = both[0].conflict_gid(&mut tx).await.unwrap().unwrap();
+    assert_ne!(old, new);
+    let replica = a.library.replica();
+    assert_eq!(
+        replica.key_for_gid(&mut tx, "books", old).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        replica
+            .key_for_gid(&mut tx, "books", new)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("[1]")
+    );
+    tx.commit().await.unwrap();
     a.library.mark_seen_if_unchanged(&original).await.unwrap();
+    assert_eq!(original[0].conflict_gid(&mut db).await.unwrap(), Some(old));
     server.refuse_appends(None);
     a.sync(&server).await.unwrap();
     assert_eq!(
@@ -215,6 +235,9 @@ async fn a_conflict_met_again_is_told_again() {
     let [again] = &notices[..] else {
         panic!("{notices:?}")
     };
+    let mut db = a.conn().await;
+    assert_eq!(first.conflict_gid(&mut db).await.unwrap(), None);
+    assert!(again.conflict_gid(&mut db).await.unwrap().is_some());
     assert_eq!((again.id, &again.told), (first.id, &first.told));
     assert!(!again.seen);
     assert_eq!(again.rev, version + 1, "told once by the sync");
@@ -1063,6 +1086,13 @@ async fn grouped_conflict(replay: bool) {
         matches!(&notices[0].told, Told::SetConflict { collection, key: Some(key), fields, .. }
         if collection == "books" && key == "[1]" && fields == &["title", "source"])
     );
+    let Told::SetConflict { gid, .. } = notices[0].told else {
+        unreachable!()
+    };
+    assert_eq!(
+        notices[0].conflict_gid(&mut a.conn().await).await.unwrap(),
+        Some(gid)
+    );
     // The original layout-one reader recognizes a field conflict and
     // ignores extra JSON fields. It must have something to show too.
     #[derive(serde::Deserialize)]
@@ -1556,6 +1586,9 @@ async fn a_restored_database_cannot_acknowledge_a_different_conflict_from_a_stal
     assert_eq!(conflicts(&current), 1);
     assert_eq!(shown[0].shown(), current[0].shown());
     assert_ne!(shown[0].told, current[0].told);
+    let mut db = a.conn().await;
+    assert_eq!(shown[0].conflict_gid(&mut db).await.unwrap(), None);
+    assert!(current[0].conflict_gid(&mut db).await.unwrap().is_some());
     let before = a.library.unseen().await.unwrap();
     a.library.mark_seen_if_unchanged(&shown).await.unwrap();
     assert_eq!(a.notices().await, current);

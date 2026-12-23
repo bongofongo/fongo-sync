@@ -48,10 +48,19 @@ Finally, both devices edit the same title offline. The example declares
 first. The phone discovers the conflict during its pull, then loses the
 reply to its own upload. After reopening offline, the phone reads
 `Told::Conflict` from `Library::unseen_notices_page`. The notice’s `remote_won` flag
-tells the phone whether the desktop’s title won. The example marks just
+tells the phone whether the desktop’s title won. The phone uses the conflict’s
+sync ID to find the book offline and verify the saved title. The example marks just
 that notice seen with `Library::mark_seen_if_unchanged`. Retrying sync
 leaves the notice marked seen, sends no duplicate append and gives both
 devices the same title.
+
+To open a record from a field or set conflict, collect pending local changes
+first. In one SQLite transaction, call `notice.conflict_gid(&mut tx).await?`,
+resolve that ID with `library.replica().key_for_gid(&mut tx, collection, gid).await?`,
+and read the row. A stale notice or an older field notice without an ID
+can return `None`, and a deleted record may have no current row. Show the
+summary in those cases. The local key saved in the notice may now belong
+to another record. Discard open listings when restoring a backup.
 
 For an unread inbox, call `library.unseen_notices_page(None, 50).await?`.
 Reading a page leaves the notices unread. Acknowledging the displayed

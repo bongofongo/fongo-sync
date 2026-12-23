@@ -465,6 +465,28 @@ async fn conflicting_titles(
     } else {
         phone_title
     };
+    // No local writes since sync. Resolve the entity and read the book
+    // in one snapshot, even if the original local ID has been reused.
+    let mut db = phone.library.connect().await?;
+    let mut tx = db.begin().await?;
+    let gid = notice
+        .conflict_gid(&mut tx)
+        .await?
+        .ok_or("missing conflict identity")?;
+    let key = phone
+        .library
+        .replica()
+        .key_for_gid(&mut tx, collection, gid)
+        .await?
+        .ok_or("the book no longer has a local row")?;
+    let title: String =
+        sqlx::query_scalar("SELECT title FROM books WHERE id = json_extract(?1, '$[0]')")
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    db.close().await?;
+    assert_eq!(title, winner);
     println!("Both devices edited the title. Sync kept {winner:?}.");
     phone.library.mark_seen_if_unchanged(&notices).await?;
     assert_eq!(server.requests(), requests);

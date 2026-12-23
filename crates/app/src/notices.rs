@@ -101,6 +101,56 @@ pub struct Notice {
 }
 
 impl Notice {
+    /// Looks up the entity recorded for a field or set conflict in this
+    /// library. Returns `None` for other notices, older field notices without
+    /// an entity ID, or a missing or changed telling. Marking it seen is fine.
+    ///
+    /// A local key in the summary may have been reused. After collecting
+    /// local changes, use [`Replica::key_for_gid`](fongo_sync_client::sqlite::Replica::key_for_gid)
+    /// and read the row in the same transaction as this lookup. The entity
+    /// may no longer have a local row. Discard listings after a restore, as
+    /// a backup can reuse the same numbers, timestamp and summary.
+    pub async fn conflict_gid(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<Option<Gid>, NoticesError> {
+        if !matches!(self.told, Told::Conflict { .. } | Told::SetConflict { .. }) {
+            return Ok(None);
+        }
+        snapshot(conn, async |conn| {
+            if readable(conn).await?.is_none() {
+                return Ok(None);
+            }
+            let row: Option<(String, String)> = sqlx::query_as(&format!(
+                "SELECT key, data FROM main.{NOTICES}
+                 WHERE id = ?1 AND rev = ?2 AND at = ?3 AND kind = 'conflict'"
+            ))
+            .bind(self.id)
+            .bind(self.rev)
+            .bind(self.at)
+            .fetch_optional(conn)
+            .await
+            .map_err(NoticesError::Database)?;
+            let Some((key, data)) = row else {
+                return Ok(None);
+            };
+            if decode(&data).as_ref() != Some(&self.told) {
+                return Ok(None);
+            }
+            Ok(match &self.told {
+                Told::SetConflict { gid, .. } => Some(*gid),
+                Told::Conflict {
+                    collection, field, ..
+                } => serde_json::from_str::<(String, FieldEntity, String)>(&key)
+                    .ok()
+                    .filter(|(c, _, f)| c == collection && f == field)
+                    .and_then(|(_, entity, _)| Gid::from_hex(&entity.gid)),
+                _ => None,
+            })
+        })
+        .await
+    }
+
     /// The notice as it was shown, to mark it seen with [`Library::mark_seen`].
     pub fn shown(&self) -> Shown {
         Shown {
@@ -268,6 +318,11 @@ fn unsent_from(name: &str) -> Option<Unsent> {
         "key_not_utf8" => Some(Unsent::KeyNotUtf8),
         _ => None,
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct FieldEntity {
+    gid: String,
 }
 
 fn set_key(collection: &str, gid: Gid, fields: &[String]) -> String {
@@ -514,7 +569,14 @@ fn conflicts(applied: &Applied, replay: Option<&Registry>, out: &mut Vec<Telling
         let mut telling = Telling::of(&told, again);
         // Local keys can be absent or reused. Keep them in the public
         // summary, but use a distinct key shape for entity identity.
-        let key = serde_json::json!([c.collection, {"gid": c.gid.to_hex()}, c.field]).to_string();
+        let key = serde_json::json!([
+            c.collection,
+            FieldEntity {
+                gid: c.gid.to_hex()
+            },
+            c.field
+        ])
+        .to_string();
         let legacy = std::mem::replace(&mut telling.key, key);
         if replay.is_some() {
             telling.legacy_conflict_key = Some(legacy);
@@ -1460,6 +1522,7 @@ mod tests {
             .await
             .unwrap();
         let before = list(&mut conn, None, 10, Listing::All).await.unwrap();
+        assert_eq!(before[0].conflict_gid(&mut conn).await.unwrap(), None);
         let mut applied = Applied::default();
         for id in [1, 2] {
             applied.conflicts.push(Conflict {
