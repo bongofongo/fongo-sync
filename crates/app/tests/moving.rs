@@ -2163,7 +2163,7 @@ async fn queued_after_upload(
     server: &Server,
     scheduler: &fongo_sync_app::Scheduler,
     change: impl AsyncFnOnce(),
-) -> fongo_sync_app::IfDue<fongo_sync_app::Synced> {
+) -> Result<fongo_sync_app::IfDue<fongo_sync_app::Synced>, SyncError> {
     use fongo_sync_app::Status;
 
     let mut health = scheduler.health();
@@ -2181,7 +2181,7 @@ async fn queued_after_upload(
         }
         change().await;
         server.release();
-        sync.await.unwrap()
+        sync.await
     };
     let manual = async {
         a.sync(server).await.unwrap();
@@ -2206,7 +2206,8 @@ async fn opting_out_while_a_stored_sync_waits_skips_the_queued_job() {
     let outcome = queued_after_upload(&a, &server, &scheduler, async || {
         scheduler.set_automatic(false).await.unwrap();
     })
-    .await;
+    .await
+    .unwrap();
     assert!(matches!(outcome, IfDue::Off), "{outcome:?}");
     assert_eq!(health.borrow().ended_at, None);
     assert!(!health.borrow().automatic);
@@ -2230,7 +2231,8 @@ async fn a_queued_job_respects_a_new_stop_until_resumed() {
     let outcome = queued_after_upload(&a, &server, &scheduler, async || {
         scheduler.stop(Stop::NeedsUpdate).await;
     })
-    .await;
+    .await
+    .unwrap();
     assert!(
         matches!(
             outcome,
@@ -2271,7 +2273,8 @@ async fn a_queued_job_respects_a_retry_saved_while_it_waited() {
     let outcome = queued_after_upload(&a, &server, &scheduler, async || {
         std::fs::copy(other.join(SCHEDULE_FILE), a.dir.join(SCHEDULE_FILE)).unwrap();
     })
-    .await;
+    .await
+    .unwrap();
     assert!(
         matches!(
             outcome,
@@ -2316,7 +2319,8 @@ async fn a_queued_job_keeps_the_corrected_deadline_after_a_clock_change() {
         let outcome = queued_after_upload(&a, &server, &scheduler, async || {
             std::fs::copy(other.join(SCHEDULE_FILE), a.dir.join(SCHEDULE_FILE)).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
         let due = 1000 + delay;
         assert!(
             matches!(outcome, IfDue::NotDue { why: reason, next_at: Some(at) } if reason == why && at == due),
@@ -2331,6 +2335,47 @@ async fn a_queued_job_keeps_the_corrected_deadline_after_a_clock_change() {
             .await
             .unwrap();
         assert!(matches!(result, IfDue::Ran(_)), "{why:?}: {result:?}");
+    }
+}
+
+/// The scheduler can switch while the stored identity is still the old
+/// one. Neither the old transport nor the new library's stop applies.
+#[tokio::test]
+async fn a_queued_job_rejects_a_replaced_schedule_before_using_the_old_identity() {
+    use fongo_sync_app::{Ended, SCHEDULE_FILE, Scheduler, Stop, SyncFailure};
+
+    for (stopped, elsewhere) in [(true, false), (false, false), (true, true)] {
+        let server = Server::default();
+        let a = shelf("queued-replaced", &["Middlemarch"]).await;
+        let id = a.create(&server).await.credentials.library_id();
+        let scheduler = Scheduler::new(&a.dir, id, "1");
+        let mut destination = id;
+        destination.0[0] ^= 1;
+        let file = a.dir.join(SCHEDULE_FILE);
+        let mut saved = Vec::new();
+        let outcome = queued_after_upload(&a, &server, &scheduler, async || {
+            if elsewhere {
+                let other = scratch("queued-replaced-other");
+                let writer = Scheduler::new(&other, destination, "1");
+                writer.stop(Stop::NeedsUpdate).await;
+                std::fs::copy(other.join(SCHEDULE_FILE), &file).unwrap();
+            } else {
+                scheduler.anew(destination).await;
+                if stopped {
+                    scheduler.stop(Stop::NeedsUpdate).await;
+                }
+            }
+            saved = std::fs::read(&file).unwrap();
+        })
+        .await;
+        let error = outcome.unwrap_err();
+        assert!(
+            matches!(&error, SyncError::Identity(e) if matches!(**e, MembershipError::LibraryChanged)),
+            "{error:?}"
+        );
+        assert_eq!(error.ended(), Ended::NoAttempt);
+        assert_eq!(std::fs::read(file).unwrap(), saved);
+        assert_eq!(a.on().await, id);
     }
 }
 

@@ -48,6 +48,14 @@ pub(crate) struct StoredTurn<'a, E> {
     changed: fn() -> E,
 }
 
+impl<E> StoredTurn<'_, E> {
+    fn stale(&self, state: &State) -> bool {
+        // A switch in this process updates the library. A different process
+        // leaves the old ID in memory and marks the schedule left behind.
+        state.library != self.library || state.file == FileState::LeftBehind
+    }
+}
+
 /// The name of the scheduler's file in the state directory.
 pub const SCHEDULE_FILE: &str = "schedule.json";
 
@@ -572,7 +580,7 @@ impl Scheduler {
             let (library, mark, waiting) = {
                 let state = self.state();
                 if let Some(job) = &turn
-                    && state.library != job.library
+                    && job.stale(&state)
                 {
                     return Err((job.changed)());
                 }
@@ -607,17 +615,31 @@ impl Scheduler {
                     });
                 }
                 Err(NotStarted::Running) => return Ok(IfDue::Running),
-                Err(NotStarted::Off) => return Ok(IfDue::Off),
+                Err(NotStarted::Off) => {
+                    if let Some(job) = &turn
+                        && job.stale(&self.state())
+                    {
+                        return Err((job.changed)());
+                    }
+                    return Ok(IfDue::Off);
+                }
             }
         };
         // Until started(), dropping the run records NoAttempt. Keep the
         // scheduler reserved while queued, without holding its file lock.
         let guard = if let Some(job) = &turn {
             let guard = job.mutex.lock().await;
-            if let Some(skipped) = self.deferred_after_wait(run.epoch).await {
+            let deferred = self.deferred_after_wait(run.epoch).await;
+            // A replacement library's stop or retry belongs to its own job.
+            let skipped = if job.stale(&self.state()) {
+                Some(Err((job.changed)()))
+            } else {
+                deferred.map(Ok)
+            };
+            if let Some(result) = skipped {
                 drop(guard);
                 run.finish(Some(Ended::NoAttempt), None).await;
-                return Ok(skipped);
+                return result;
             }
             Some(guard)
         } else {
@@ -645,8 +667,9 @@ impl Scheduler {
         }
         // A leave followed by a rejoin can preserve the remote library ID.
         // Local edits advance the write count but preserve the node.
-        if let (Some(job), Some(node), Ok(start)) = (&turn, observed_node, &mark)
-            && node != start.node
+        if let Some(job) = &turn
+            && (job.stale(&self.state())
+                || matches!((observed_node, &mark), (Some(node), Ok(start)) if node != start.node))
         {
             drop(sync_lock);
             drop(guard);
