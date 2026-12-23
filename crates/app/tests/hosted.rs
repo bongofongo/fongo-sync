@@ -499,6 +499,7 @@ struct Store {
     file: IdentityFile,
     fail: AtomicBool,
     stop_switch: AtomicBool,
+    next_unavailable: AtomicBool,
 }
 
 impl Store {
@@ -557,6 +558,9 @@ impl CredentialStore for Store {
     }
 
     async fn peek_next(&self) -> Result<Option<Peeked>, BoxError> {
+        if self.next_unavailable.load(Ordering::SeqCst) {
+            return Err("destination is temporarily unavailable".into());
+        }
         self.file.peek_next().await
     }
 
@@ -588,6 +592,7 @@ fn store_in(dir: &Path, keys: Option<&Arc<Keys>>) -> Store {
         },
         fail: AtomicBool::new(false),
         stop_switch: AtomicBool::new(false),
+        next_unavailable: AtomicBool::new(false),
     }
 }
 
@@ -1858,6 +1863,29 @@ async fn a_remake_through_the_site_finishes_only_from_the_library_it_was_started
     );
     assert_eq!(h.server.libraries().len(), 1);
     assert_eq!(d.on().await, elsewhere.credentials.library_id());
+}
+
+#[tokio::test]
+async fn an_unavailable_destination_cannot_hide_a_hosted_remake() {
+    let h = Hosting::new();
+    let d = device("retry-remake-status").await;
+    d.linked(&h).await;
+    let old = d.on().await;
+    h.server.delete(old);
+    d.remake_link(&h, old).await.unwrap();
+    let waiting = d.stage().await;
+    assert!(matches!(waiting, Some(LinkStage::Waiting { .. })));
+    d.store.next_unavailable.store(true, Ordering::SeqCst);
+    let status = d.library.link_status(&d.store).await;
+    assert!(
+        matches!(status, Err(MembershipError::Store(_))),
+        "{status:?}"
+    );
+    d.store.next_unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(d.stage().await, waiting);
+    h.site.approve();
+    linked(d.settle(&h).await);
+    assert_ne!(d.on().await, old);
 }
 
 #[tokio::test]

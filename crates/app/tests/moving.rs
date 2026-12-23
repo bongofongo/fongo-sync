@@ -199,6 +199,7 @@ enum Stop {
 /// An [`IdentityFile`] that can be made to fail where a move is to stop.
 struct Stopping {
     file: IdentityFile,
+    next_unavailable: AtomicBool,
     stop: Mutex<Option<Stop>>,
 }
 
@@ -206,6 +207,7 @@ impl Stopping {
     fn new(dir: &Path, keys: &Arc<Keys>) -> Stopping {
         Stopping {
             file: IdentityFile::new(dir).with_keychain(keys.clone()),
+            next_unavailable: AtomicBool::new(false),
             stop: Mutex::new(None),
         }
     }
@@ -229,6 +231,9 @@ impl CredentialStore for Stopping {
     }
 
     async fn load_next(&self) -> Result<Option<Identity>, BoxError> {
+        if self.next_unavailable.load(Ordering::SeqCst) {
+            return Err("destination is temporarily unavailable".into());
+        }
         self.file.load_next().await
     }
 
@@ -682,6 +687,65 @@ async fn a_move_stopped_before_it_commits_syncs_nothing_with_the_new_library() {
             assert_eq!(d.titles().await, ["Felix Holt", "Middlemarch"], "{stop:?}");
             assert_eq!(d.notes().await, ["Dorothea reads Casaubon"], "{stop:?}");
         }
+    }
+}
+
+/// A transient error reading the destination must not turn the old server's
+/// refusal into a permanent stop. The next automatic attempt finishes the move.
+#[tokio::test]
+async fn an_unavailable_destination_retries_after_the_old_library_is_deleted() {
+    use fongo_sync_app::{Due, IfDue, Scheduler};
+    use std::sync::atomic::AtomicI64;
+
+    for stop in [Stop::Registered, Stop::Moved] {
+        let server = Server::default();
+        let (a, _b) = pair(&server, "retry-destination").await;
+        let from = a.on().await;
+        delete(&server, &a).await;
+        a.stopped_at(&server, stop).await;
+        let to = a.next().await.credentials.library_id();
+        let clock = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let scheduler = Scheduler::new(&a.dir, from, "1.0").with_clock({
+            let clock = clock.clone();
+            move || clock.load(Ordering::Relaxed)
+        });
+        let mut conn = a.conn().await;
+        let replica = a.library.replica();
+        a.store.next_unavailable.store(true, Ordering::SeqCst);
+        let failed = scheduler
+            .sync_if_due(&mut conn, replica, async |_| {
+                a.library
+                    .sync_stored(&server, &a.store, || server.time(), &mut ())
+                    .await
+            })
+            .await;
+        let due = scheduler
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(due.why, Some(Due::Retry), "{stop:?}");
+        assert!(
+            matches!(&failed, Err(SyncError::Identity(e)) if matches!(e.as_ref(), MembershipError::Store(_))),
+            "{failed:?}"
+        );
+        assert_eq!(a.on().await, from);
+        a.store.next_unavailable.store(false, Ordering::SeqCst);
+        assert_eq!(a.next().await.credentials.library_id(), to);
+        clock.store(due.next_at.unwrap(), Ordering::Relaxed);
+        let result = scheduler
+            .sync_if_due(&mut conn, replica, async |_| {
+                a.library
+                    .sync_stored(&server, &a.store, || server.time(), &mut ())
+                    .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(result, IfDue::Ran(synced) if synced.moved_to == Some(to)));
+        scheduler.anew(to).await;
+        assert_eq!(a.on().await, to);
+        assert!(!a.next_file().exists());
+        assert_eq!(server.libraries().len(), 2);
     }
 }
 

@@ -795,6 +795,14 @@ For interrupted capture or a missing trigger, call `Library::settle` to resume
 capture and collect edits, then retry the move. A hosted remake that already
 stored its approval can continue with `Library::poll_link` in the same process.
 
+If the old library refuses sync and the credential store cannot check for a
+pending move, `Library::sync_stored` reports `SyncError::Identity`. Automatic
+sync retries after backoff. If the store confirms there is no matching registered
+destination, the original refusal applies. `Library::link_status` reports a store
+error when it cannot check the destination, since a hosted approval may be waiting
+there. A custom `CredentialStore` should return `Ok(None)` for an absent destination
+and an error for a temporary read failure.
+
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
 the settings and write count saved by the service. This leaves pending notifications

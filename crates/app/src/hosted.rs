@@ -906,8 +906,9 @@ impl<H: Hooks> Library<H> {
 
     /// The device's link to a hosted site, if it has one or one is under way: the site, and
     /// where the link stands. `None` when nothing is linked. Never waits for a poll in progress,
-    /// and reads the store only through [`CredentialStore::peek`], so that a keychain is not
-    /// asked.
+    /// and uses [`CredentialStore::peek`] and [`CredentialStore::peek_next`] so a store
+    /// can answer without asking a keychain. A failure to read either identity is
+    /// [`MembershipError::Store`], since a pending link can belong to either one.
     pub async fn link_status<S: CredentialStore>(
         &self,
         store: &S,
@@ -915,7 +916,7 @@ impl<H: Hooks> Library<H> {
         let Some(own) = store.peek().await.map_err(MembershipError::Store)? else {
             return Ok(None);
         };
-        let next = store.peek_next().await.ok().flatten();
+        let next = store.peek_next().await.map_err(MembershipError::Store)?;
         let shown = self
             .shown
             .lock()

@@ -209,7 +209,9 @@ impl<H: Hooks> Library<H> {
     /// ([`Library::finish_move`]) and the library moved to synced: [`Synced::moved_to`] names it.
     /// Where those credentials are for another server, the move is finished and nothing more is
     /// synced; where the sync of the library moved to fails, its error is returned, the move
-    /// finished all the same. Otherwise the refusal is the sync's. Holds the turn and the sync
+    /// finished all the same. A failure to check for a destination returns [`SyncError::Identity`]
+    /// so the scheduler retries. Without a matching registered destination the refusal is
+    /// the sync's. Holds the turn and the sync
     /// lock from before reading `store` through any move and the last round, so a leave or a
     /// change of library cannot intervene between choosing the identity and using it.
     pub async fn sync_stored<T: Transport, S: CredentialStore, A: Apply>(
@@ -245,11 +247,15 @@ impl<H: Hooks> Library<H> {
             }
             _ => return Err(SyncError::Client(refused)),
         };
-        let next = store.peek_next().await.ok().flatten().filter(|next| {
-            next.library != from
-                && next.registration != Registration::Pending
-                && moved_to.is_none_or(|to| to == next.library)
-        });
+        let next = store
+            .peek_next()
+            .await
+            .map_err(|e| identity(MembershipError::Store(e)))?
+            .filter(|next| {
+                next.library != from
+                    && next.registration != Registration::Pending
+                    && moved_to.is_none_or(|to| to == next.library)
+            });
         let Some(next) = next else {
             return Err(SyncError::Client(refused));
         };
