@@ -811,6 +811,12 @@ collection step saves these warnings in the same transaction as its outbox chang
 If a later network request fails, the warnings remain. Marking one seen keeps it seen
 until the warning changes.
 
+To bound the work while other connections write, `Library::settle` counts pending
+rows before collecting. It defers the count while it resumes capture or upgrades
+an older layout. Other count failures reach the caller before that step runs app
+hooks. For example, if the count detects a field added by a newer app version,
+the caller gets `Problem::NewerApplication` even if its hooks need the old schema.
+
 Collection takes edits out of the scheduler’s local write count. If the app collects
 edits offline and wants to send them as soon as it reconnects, call
 `library.settle_and_notify(&scheduler).await` and check `scheduler.sync_if_due` with

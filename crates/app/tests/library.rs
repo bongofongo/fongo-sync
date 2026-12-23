@@ -566,6 +566,40 @@ async fn capture_an_older_registry_lost_resumes_at_open() {
     );
 }
 
+/// Another app version can upgrade the database between open and settle. Once the
+/// count sees the newer registry, a hook using the old schema must not mask that error.
+#[tokio::test]
+async fn settle_reports_a_newer_registry_before_running_old_hooks() {
+    struct CheckNotes;
+    impl Hooks for CheckNotes {
+        async fn before(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            sqlx::query("SELECT body FROM notes LIMIT 1")
+                .execute(conn)
+                .await?;
+            Ok(())
+        }
+    }
+
+    let (path, mut conn) = database("upgrade-between", Some(registry(vec![books()]))).await;
+    let opened = open(&path, registry(vec![books()]), CheckNotes, &())
+        .await
+        .unwrap();
+    assert!(opened.problem.is_none());
+    exec(&mut conn, "ALTER TABLE notes RENAME COLUMN body TO content").await;
+    exec(&mut conn, "ALTER TABLE books ADD COLUMN review TEXT").await;
+    let newer = Replica::new(registry(vec![books().field("review")]));
+    newer.install(&mut conn).await.unwrap();
+    exec(&mut conn, "INSERT INTO books (review) VALUES ('waiting')").await;
+
+    let result = opened.library.settle().await;
+    assert!(
+        matches!(&result, Err(Problem::NewerApplication {collection, field})
+        if collection == "books" && field == "review"),
+        "{result:?}"
+    );
+    assert_eq!(newer.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+}
+
 #[tokio::test]
 async fn a_newer_kernel_stops_sync_and_the_migrations_but_not_the_open() {
     let (path, mut conn) = database("newer", Some(registry(vec![books()]))).await;

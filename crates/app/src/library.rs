@@ -504,6 +504,8 @@ impl<H: Hooks> Library<H> {
         {
             return;
         }
+        // These passes are optional. If counting fails, leave collection to the
+        // migration transaction, which checks the database again under the lock.
         let mut left = self.uncollected(conn).await.unwrap_or(0);
         for _ in 0..PASSES {
             let began = left;
@@ -709,7 +711,7 @@ impl<H: Hooks> Library<H> {
         let mut settled = Settled::default();
         // Not known while capture is suspended or the kernel's tables are of an earlier layout:
         // taken once the steps that resume or upgrade them have.
-        let mut left = self.uncollected(conn).await;
+        let mut left = self.settle_budget(conn).await?;
         loop {
             self.pacer.ready().await;
             let Some(collected) = self.step_with(conn, Step::Next, scheduler).await? else {
@@ -728,13 +730,21 @@ impl<H: Hooks> Library<H> {
                         return Ok(settled);
                     }
                 }
-                None => left = self.uncollected(conn).await,
+                None => left = self.settle_budget(conn).await?,
             }
         }
     }
 
-    async fn uncollected(&self, conn: &mut SqliteConnection) -> Option<usize> {
-        self.replica.uncollected_rows(conn, usize::MAX).await.ok()
+    async fn settle_budget(&self, conn: &mut SqliteConnection) -> Result<Option<usize>, Problem> {
+        match self.uncollected(conn).await {
+            Ok(rows) => Ok(Some(rows)),
+            Err(KernelError::Suspended | KernelError::OlderLayout { .. }) => Ok(None),
+            Err(error) => Err(Problem::of_kernel(error)),
+        }
+    }
+
+    async fn uncollected(&self, conn: &mut SqliteConnection) -> Result<usize, KernelError> {
+        self.replica.uncollected_rows(conn, usize::MAX).await
     }
 
     /// One transaction of the kernel's work, between the application's hooks, counted by the
