@@ -12,13 +12,25 @@ use fongo_sync_client::{
     finish_download, recoverable_downloads,
 };
 
-use super::{ONE_CHUNK, Replica, STALL, bytes, connect, registry, scene_in, support};
+use super::{
+    FILE_CHUNK_LEN, ONE_CHUNK, Replica, STALL, TWO_CHUNKS, bytes, connect, registry, scene_in,
+    support,
+};
 
 const CHILD: &str = "FONGO_TEST_DOWNLOAD_DIR";
 const SEED: u8 = 42;
 const SYNCED: i32 = 71;
 const MARKED: i32 = 72;
 const PUBLISHED: i32 = 73;
+const BEFORE_SECOND: i32 = 74;
+const SECOND_SYNCED: i32 = 75;
+
+fn size(stop: i32) -> usize {
+    match stop {
+        BEFORE_SECOND | SECOND_SYNCED => TWO_CHUNKS,
+        _ => ONE_CHUNK,
+    }
+}
 
 /// A single attachment, with one file per token in a private test directory.
 /// Blocking I/O is intentional so the child exits at the exact operation.
@@ -52,6 +64,9 @@ impl PartialFile for Handle {
     }
 
     async fn write_at(&mut self, at: u64, bytes: &[u8]) -> Result<(), StoreError> {
+        if self.stop == BEFORE_SECOND && at == FILE_CHUNK_LEN as u64 {
+            exit(BEFORE_SECOND);
+        }
         self.file
             .seek(SeekFrom::Start(at))
             .map_err(StoreError::new)?;
@@ -67,6 +82,9 @@ impl PartialFile for Handle {
         sync_dir(&self.dir)?;
         if self.stop == SYNCED {
             exit(SYNCED);
+        }
+        if self.stop == SECOND_SYNCED && self.length().await? == TWO_CHUNKS as u64 {
+            exit(SECOND_SYNCED);
         }
         Ok(())
     }
@@ -85,6 +103,14 @@ impl Disk<'_> {
             dir: self.dir.to_owned(),
             stop: self.stop,
         }
+    }
+
+    fn parts(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "part"))
+            .collect()
     }
 
     fn path(&self, token: &PartialToken) -> PathBuf {
@@ -154,7 +180,7 @@ async fn recover_after_process_exit() {
     if let Some(dir) = std::env::var_os(CHILD) {
         let dir = Path::new(&dir);
         let stop = std::env::var("FONGO_TEST_STOP").unwrap().parse().unwrap();
-        let (server, mut b, _, _) = scene_in(dir, SEED, ONE_CHUNK).await;
+        let (server, mut b, _, _) = scene_in(dir, SEED, size(stop)).await;
         download(
             &mut b.conn,
             &b.replica,
@@ -169,15 +195,17 @@ async fn recover_after_process_exit() {
         panic!("download missed exit point {stop}");
     }
 
-    let data = bytes(SEED, ONE_CHUNK);
-    let file = FileRef::of(&data);
     for (stop, lost) in [
         (SYNCED, false),
+        (BEFORE_SECOND, false),
+        (SECOND_SYNCED, false),
         (MARKED, false),
         (PUBLISHED, false),
         (SYNCED, true),
         (MARKED, true),
     ] {
+        let data = bytes(SEED, size(stop));
+        let file = FileRef::of(&data);
         let dir = support::scratch("restart");
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -193,12 +221,16 @@ async fn recover_after_process_exit() {
         let disk = Disk { dir: &dir, stop: 0 };
         assert_eq!(disk.open(&file).await.unwrap().is_some(), stop == PUBLISHED);
         let mut conn = connect(dir.join("b.db").to_str().unwrap()).await;
-        let (id, until, marked): (Vec<u8>, i64, bool) =
-            sqlx::query_as("SELECT library, lease_until, accepting FROM fongo_client_downloads")
-                .fetch_one(&mut conn)
-                .await
-                .unwrap();
-        assert_eq!(marked, stop != SYNCED);
+        let (id, until, marked, done): (Vec<u8>, i64, bool, i64) = sqlx::query_as(
+            "SELECT library, lease_until, accepting, chunks_done FROM fongo_client_downloads",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(marked, matches!(stop, MARKED | PUBLISHED));
+        if size(stop) == TWO_CHUNKS {
+            assert_eq!(done, 1);
+        }
         let library = LibraryId(id.try_into().unwrap());
         let now = || u64::try_from(until).unwrap() + STALL;
         let replica = Replica::new(registry());
@@ -208,17 +240,42 @@ async fn recover_after_process_exit() {
                 .unwrap(),
             [file]
         );
+        let original = disk.parts();
         if lost {
-            let partial = fs::read_dir(&dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| path.extension().is_some_and(|ext| ext == "part"))
-                .unwrap();
-            fs::remove_file(partial).unwrap();
+            assert_eq!(original.len(), 1);
+            fs::remove_file(&original[0]).unwrap();
         }
         let status = finish_download(&mut conn, &replica, library, &disk, now, file)
             .await
             .unwrap();
+        if stop == BEFORE_SECOND {
+            // Keep the recorded chunk under a new token, even across another reopen.
+            assert_eq!(original.len(), 1);
+            assert!(
+                matches!(status, FileStatus::ToDownload { chunks_done: 1, .. }),
+                "{status:?}"
+            );
+            assert!(!original[0].exists());
+            assert!(disk.open(&file).await.unwrap().is_none());
+            drop(conn);
+            let mut reopened = connect(dir.join("b.db").to_str().unwrap()).await;
+            assert_eq!(
+                recoverable_downloads(&mut reopened, library, now(), None, 1)
+                    .await
+                    .unwrap(),
+                [file]
+            );
+            assert_eq!(
+                finish_download(&mut reopened, &replica, library, &disk, now, file)
+                    .await
+                    .unwrap(),
+                status
+            );
+            let parts = disk.parts();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(fs::read(&parts[0]).unwrap(), &data[..FILE_CHUNK_LEN]);
+            continue;
+        }
         if lost {
             assert!(
                 matches!(status, FileStatus::ToDownload { chunks_done: 0, .. }),
@@ -235,12 +292,6 @@ async fn recover_after_process_exit() {
                 .unwrap()
                 .is_empty()
         );
-        assert!(!fs::read_dir(&dir).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|ext| ext == "part")
-        }));
+        assert!(disk.parts().is_empty());
     }
 }
