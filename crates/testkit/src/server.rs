@@ -252,6 +252,8 @@ struct State {
     arrived: usize,
     requests: usize,
     endpoints: Vec<Endpoint>,
+    // Keep fault scheduling independent of the length of the request log.
+    counts: BTreeMap<Endpoint, usize>,
 
     horizon: Option<usize>,
     hang_at: Option<usize>,
@@ -287,6 +289,7 @@ impl Default for State {
             arrived: 0,
             requests: 0,
             endpoints: Vec::new(),
+            counts: BTreeMap::new(),
             horizon: None,
             hang_at: None,
             hold_at: None,
@@ -476,7 +479,7 @@ impl TestServer {
 
     /// Requests so far to `endpoint`.
     pub fn count(&self, endpoint: Endpoint) -> usize {
-        self.with(|s| s.endpoints.iter().filter(|e| **e == endpoint).count())
+        self.with(|s| s.count(endpoint))
     }
 
     /// The libraries created, in no order.
@@ -667,7 +670,7 @@ impl TestServer {
     /// the transport fails as on a connection reset.
     pub fn drop_at(&self, endpoint: Endpoint, n: usize) {
         self.with(|s| {
-            let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            let seen = s.count(endpoint);
             s.drop_at = Some((endpoint, seen + n));
         });
     }
@@ -677,7 +680,7 @@ impl TestServer {
     /// refused.
     pub fn unreachable_at(&self, endpoint: Endpoint, n: usize) {
         self.with(|s| {
-            let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            let seen = s.count(endpoint);
             s.unreachable_at = Some((endpoint, seen + n));
         });
     }
@@ -686,7 +689,7 @@ impl TestServer {
     /// transport fails as on a connection reset, so the device does not learn that it was.
     pub fn reset_after(&self, endpoint: Endpoint, n: usize) {
         self.with(|s| {
-            let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            let seen = s.count(endpoint);
             s.reset_after = Some((endpoint, seen + n));
         });
     }
@@ -880,7 +883,9 @@ impl Transport for TestServer {
         let response = self.with(|s| {
             s.requests += 1;
             s.endpoints.push(endpoint);
-            let nth = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            let count = s.counts.entry(endpoint).or_default();
+            *count += 1;
+            let nth = *count;
             if s.drop_at == Some((endpoint, nth)) {
                 return Some(Err(TransportError::new("connection reset")));
             }
@@ -1011,6 +1016,10 @@ fn record(
 }
 
 impl State {
+    fn count(&self, endpoint: Endpoint) -> usize {
+        self.counts.get(&endpoint).copied().unwrap_or(0)
+    }
+
     fn now(&self) -> u64 {
         self.clock.unwrap_or_else(|| {
             SystemTime::now()

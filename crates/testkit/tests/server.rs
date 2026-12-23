@@ -875,3 +875,46 @@ async fn convergence_distinguishes_adjacent_real_values() {
     assert_ne!(left, right);
     assert!(!converged(pair).await);
 }
+
+/// Cancelled holds count as arrivals only. Failed sends count toward
+/// later faults, and clearing faults preserves the request history.
+#[tokio::test]
+async fn endpoint_counts_follow_the_log_through_cancellation_and_failures() {
+    let server = TestServer::new();
+    let send = |path: &str| {
+        server.send(Request {
+            method: Method::Get,
+            target: path.to_owned(),
+            headers: vec![],
+            body: vec![],
+        })
+    };
+    let path = fongo_sync_client::protocol::api::CAPABILITIES_PATH;
+    let endpoint = Endpoint::Capabilities;
+    assert_eq!(server.count(endpoint), 0);
+    send(path).await.unwrap();
+    server.hold_on(endpoint);
+    server.unreachable_at(endpoint, 2);
+    tokio::select! {
+        result = send(path) => panic!("hold missed: {result:?}"),
+        () = server.held() => {}
+    }
+    server.release();
+    send("/unknown").await.unwrap();
+    send(path).await.unwrap();
+    assert!(send(path).await.unwrap_err().is_unsent());
+    server.behave();
+    server.drop_at(endpoint, 1);
+    server.reset_after(endpoint, 2);
+    for _ in 0..2 {
+        assert!(!send(path).await.unwrap_err().is_unsent());
+    }
+    send(path).await.unwrap();
+    assert_eq!(server.arrived(), 8);
+    assert_eq!(server.requests(), 7);
+    assert_eq!(server.count(endpoint), 6);
+    assert_eq!(server.count(Endpoint::Other), 1);
+    let mut expected = vec![endpoint; 7];
+    expected[1] = Endpoint::Other;
+    assert_eq!(server.endpoints(), expected);
+}
