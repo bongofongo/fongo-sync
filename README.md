@@ -1700,12 +1700,18 @@ The third runs automatic sync in fresh child processes. The first app sends
 a note while the second is offline. Both then add notes offline using the
 same local ID for different notes on one shared book. The first app exits
 before sending, restarts and exits after the server accepts its write but
-before the client records the reply. The server repeats that entry.
+before the client records the reply. On restart the first app reads back its
+own upload and exits just before SQLite commits the acknowledgement.
+The server repeats that entry.
 
 The second app exits during the first page, during the second page and
 after the pull commits. Each time, the test checks that remote notes, the
 app’s receipts and the sync cursor commit together and the local edit stays
-queued. After recovery each app must have one book with all three notes,
+queued. The second app then sends its edit and exits just before SQLite
+commits the acknowledgement from the server’s reply. After each interrupted
+acknowledgement, the saved cursor, queued changes and exact bytes of the
+pending upload must match their values before sending. Both apps recover
+without sending those uploads again. Each must have one book with all three notes,
 one receipt per remote note and an empty outbox. Retrying must leave the server
 log unchanged.
 

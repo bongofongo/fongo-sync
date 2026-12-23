@@ -684,6 +684,55 @@ impl fongo_sync_client::Apply for ExitAtApply<'_> {
     }
 }
 
+/// Stop immediately before SQLite commits the transaction that drained the
+/// outbox, whether the acknowledgement came from a reply or a later pull.
+struct ExitAtAck(bool);
+
+impl Hooks for ExitAtAck {
+    async fn before(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        if self.0 {
+            let deleted = Arc::new(AtomicBool::new(false));
+            let flag = deleted.clone();
+            let mut handle = conn.lock_handle().await?;
+            handle.set_update_hook(move |change| {
+                if change.table == "fongo_outbox"
+                    && matches!(change.operation, sqlx::sqlite::SqliteOperation::Delete)
+                {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            });
+            handle.set_commit_hook(move || {
+                if deleted.load(Ordering::Relaxed) {
+                    std::process::exit(77);
+                }
+                true
+            });
+        }
+        Ok(())
+    }
+}
+
+async fn pending_upload(dir: &Path, identity: &Identity) -> (u64, Vec<Change>, Vec<u8>) {
+    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+    let cursor = fongo_sync_client::cursor(&mut conn, library_of(identity))
+        .await
+        .unwrap();
+    let outbox = Replica::new(registry())
+        .outbox(&mut conn, u32::MAX)
+        .await
+        .unwrap();
+    assert!(!outbox.changes.is_empty());
+    let (through, envelope): (i64, Vec<u8>) =
+        sqlx::query_as("SELECT sending_through, sending_envelope FROM fongo_client_state")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(through, outbox.through);
+    assert!(!envelope.is_empty());
+    conn.close().await.unwrap();
+    (cursor, outbox.changes, envelope)
+}
+
 /// One cold start of one device. Only the directory, loopback address and
 /// fault point cross the process boundary. The app loads its identity from disk.
 async fn sync_child(dir: PathBuf) {
@@ -699,11 +748,13 @@ async fn sync_child(dir: PathBuf) {
     let scheduler = Scheduler::new(&dir, own.library, "1.0");
     let mut config = Config::new(options(&dir.join("library.db")), registry());
     config.state_dir = Some(dir);
-    let opened = Library::open(config, (), &()).await.unwrap();
+    let phase = std::env::var("FONGO_HTTP_PHASE").unwrap();
+    let opened = Library::open(config, ExitAtAck(phase == "ack"), &())
+        .await
+        .unwrap();
     assert!(opened.problem.is_none(), "{:?}", opened.problem);
     let library = opened.library;
     let mut conn = library.connect().await.unwrap();
-    let phase = std::env::var("FONGO_HTTP_PHASE").unwrap();
     let phase = if let Some(phase) = phase.strip_prefix("notified-") {
         scheduler.notified();
         phase.to_owned()
@@ -842,8 +893,15 @@ async fn recover_across_exits(journal: &str) {
     };
     run(&dirs[0], "before", 71);
     assert_eq!(server.log_len(), initial);
+    let pending = pending_upload(&dirs[0], &created).await;
     run(&dirs[0], "after", 72);
     assert!(server.log_len() > initial);
+    let landed = server.log_len();
+    let appends = server.count(Endpoint::Append);
+    run(&dirs[0], "ack", 77);
+    assert_eq!(pending_upload(&dirs[0], &created).await, pending);
+    assert_eq!(server.count(Endpoint::Append), appends);
+    assert_eq!(server.log_len(), landed);
     // The protocol permits the server to keep a repeated envelope.
     server.repeat_last(1);
     let accepted = server.log_len();
@@ -884,9 +942,16 @@ async fn recover_across_exits(journal: &str) {
         assert_eq!(server.log_len(), accepted);
         conn.close().await.unwrap();
     }
-    run(&dirs[1], "sync", 0);
+    run(&dirs[1], "before", 71);
+    let pending = pending_upload(&dirs[1], &created).await;
+    assert_eq!(pending.0, accepted as u64);
+    run(&dirs[1], "ack", 77);
     let both = server.log_len();
     assert!(both > accepted);
+    assert_eq!(pending_upload(&dirs[1], &created).await, pending);
+    let appends = server.count(Endpoint::Append);
+    run(&dirs[1], "sync", 0);
+    assert_eq!(server.count(Endpoint::Append), appends);
     for (dir, remote) in dirs
         .iter()
         .zip([&["chapter two"][..], &["chapter one", "chapter zero"]])
@@ -920,6 +985,7 @@ async fn recover_across_exits(journal: &str) {
             .unwrap();
         assert_eq!(books, 1);
     }
+    assert_eq!(server.count(Endpoint::Append), appends);
     assert_eq!(server.log_len(), both);
     assert_eq!(server.devices(), 2);
     recover_title_conflicts(&dirs, &server, run).await;
