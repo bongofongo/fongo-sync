@@ -750,6 +750,71 @@ async fn an_unavailable_destination_retries_after_the_old_library_is_deleted() {
 }
 
 #[tokio::test]
+async fn a_limited_stored_sync_is_due_again_and_resumes_after_restart() {
+    use fongo_sync_app::{Due, IfDue, Scheduler};
+
+    let server = Server::default();
+    let a = shelf("scheduled-source", &["Middlemarch"]).await;
+    let b = shelf("scheduled-reader", &[]).await;
+    let first = a.create(&server).await;
+    let id = first.credentials.library_id();
+    b.join(&server, &first.credentials.recovery_code()).await;
+    a.sync(&server).await.unwrap();
+    for _ in server.log_len()..1_001 {
+        server.append_raw(&[0; 8]);
+    }
+    server.page_batches(1);
+    let scheduler = Scheduler::new(&b.dir, id, "1");
+    let limited = b.library.with_round_limit(1);
+    let outcome = limited
+        .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, IfDue::Ran(ref synced) if synced.needs_another_round()),
+        "{outcome:?}"
+    );
+    let mut conn = b.conn().await;
+    let next = scheduler
+        .schedule(&mut conn, b.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Notified));
+    drop(scheduler);
+
+    // The in-memory notification is gone. An opening sync still resumes
+    // from the saved cursor, including the one-page verification read.
+    let reopened = Scheduler::new(&b.dir, id, "1");
+    let next = reopened
+        .schedule(&mut conn, b.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Open));
+    let reads = server.count(Endpoint::Read);
+    let outcome = limited
+        .sync_stored_if_due(&reopened, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, IfDue::Ran(ref synced) if !synced.needs_another_round()),
+        "{outcome:?}"
+    );
+    assert_eq!(server.count(Endpoint::Read) - reads, 2);
+    let requests = server.requests();
+    let outcome = limited
+        .sync_stored_if_due(&reopened, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, IfDue::NotDue { why: Due::Idle, .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(server.requests(), requests);
+}
+
+#[tokio::test]
 async fn a_destination_stop_survives_the_automatic_switch_and_restart() {
     use fongo_sync_app::{Due, Scheduler};
 
@@ -763,18 +828,9 @@ async fn a_destination_stop_survives_the_automatic_switch_and_restart() {
     let scheduler = Scheduler::new(&a.dir, from, "1.0");
     let mut conn = a.conn().await;
     let replica = a.library.replica();
-    let result = scheduler
-        .sync_if_due_with_run(&mut conn, replica, async |_, run| {
-            a.library
-                .sync_stored_with_switch(
-                    &server,
-                    &a.store,
-                    || server.time(),
-                    &mut (),
-                    |id| run.switched_to(id),
-                )
-                .await
-        })
+    let result = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
         .await;
     assert!(matches!(result, Err(SyncError::Client(_))));
     assert_eq!(a.on().await, to);

@@ -1305,8 +1305,11 @@ Until the destination succeeds, `library.found().await?` can still describe
 the source. The filtered lookup returns `None` for a different library,
 a report saved without an ID by an older build, or no report.
 
-For automatic sync, pass the switch to the running scheduler so the destination
-keeps its own retry delay or stop, including if the sync is cancelled.
+For automatic sync with a stored identity, `library.sync_stored_if_due`
+handles the switch and schedules another check when a round limit leaves
+work pending. If you supply your own callback to the scheduler, pass the
+switch to the running scheduler so the destination keeps its own retry
+delay or stop, including if the sync is cancelled.
 
 ```rust
 let result = scheduler
@@ -1622,23 +1625,18 @@ busy retries or the work within a round.
 
 ```rust
 let background = library.with_round_limit(1);
-let outcome = scheduler
-    .sync_if_due_with_run(&mut conn, library.replica(), async |_, run| {
-        background
-            .sync_stored_with_switch(&server, &store, now, &mut apply, |id| run.switched_to(id))
-            .await
-    })
+let outcome = background
+    .sync_stored_if_due(&scheduler, &server, &store, now, &mut apply)
     .await?;
-if let IfDue::Ran(synced) = outcome {
-    if synced.needs_another_round() {
-        scheduler.notified();
-    }
-}
 ```
 
-Check again on the next background turn. Allow time for another sender
-to finish if `sending_elsewhere` was set. The notification is in memory.
-After a restart, the next sync resumes from the saved cursor.
+When `Synced::needs_another_round()` returns true, this helper schedules
+another sync for the next check. It does not start a background task.
+Allow time for another sender to finish if `sending_elsewhere` was set.
+The notification is in memory. After a restart, the scheduler's opening
+sync resumes from the saved cursor. Stops, backoff and the automatic sync
+setting still apply. With a custom scheduler callback, call
+`scheduler.notified()` yourself when another round is needed.
 
 To try two app instances on one machine, run
 `cargo test --locked -p fongo-sync-app --test membership two_apps_recover`.

@@ -104,7 +104,8 @@ impl SchedulePolicy {
 pub enum Due {
     /// No sync has ended since the scheduler was made, or since automatic syncs started again.
     Open,
-    /// [`Scheduler::notified`] signalled remote changes or edits collected offline.
+    /// [`Scheduler::notified`] signalled changes, or a scheduled stored sync
+    /// returned with another round needed.
     Notified,
     /// Something written here since the last sync began is yet to be collected. Changes a sync
     /// collected and left in the outbox go with the next sync, on its own schedule: a sync that
@@ -1198,6 +1199,7 @@ impl Scheduler {
                 RenewalCheck::None
             },
             notices: state.seen.notices,
+            follow_up: false,
         }
     }
 
@@ -1604,6 +1606,8 @@ pub struct Run {
     stops: u64,
     renewal: RenewalCheck,
     notices: u64,
+    /// Queue another turn only if this run's success still applies.
+    pub(crate) follow_up: bool,
 }
 
 impl Run {
@@ -1780,6 +1784,9 @@ impl Run {
         seen.attempted = true;
         seen.waiting = None;
         seen.notices_taken = seen.notices_taken.max(notices);
+        if ended.is_none() && self.follow_up {
+            seen.notices += 1;
+        }
         let now = scheduler.now();
         let next = state.next_generation();
         let kept = &mut state.kept;
@@ -1856,6 +1863,7 @@ impl Drop for Run {
                     stops: self.stops,
                     renewal: self.renewal,
                     notices: self.notices,
+                    follow_up: self.follow_up,
                 };
                 drop(runtime.spawn_blocking(move || run.record(ended, &Lock::wait(file, wait))));
             }

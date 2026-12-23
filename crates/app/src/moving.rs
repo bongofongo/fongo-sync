@@ -15,6 +15,7 @@ use crate::membership::{
 };
 use crate::notices::Told;
 use crate::round::{SyncError, Synced};
+use crate::schedule::{IfDue, Scheduler};
 
 /// A remake as its caller asked for it.
 #[derive(Debug, Clone, Copy)]
@@ -228,6 +229,41 @@ impl<H: Hooks> Library<H> {
     ) -> Result<Synced, SyncError> {
         self.sync_stored_with_switch(transport, store, now, apply, |_| {})
             .await
+    }
+
+    /// Runs [`Self::sync_stored`] when the scheduler for this library says
+    /// it is due. Pass the scheduler for the active identity and its server.
+    /// An interrupted move updates the scheduler as soon as the identity
+    /// switches, even if syncing the destination then fails.
+    ///
+    /// When [`Synced::needs_another_round`] is true, the next automatic
+    /// check is due without waiting for the idle interval. This lets a
+    /// background job use [`Self::with_round_limit`] and yield between calls.
+    /// The caller controls when to check again. Allow another sender time
+    /// to finish if the last round reported `sending_elsewhere`.
+    pub async fn sync_stored_if_due<T: Transport, S: CredentialStore, A: Apply>(
+        &self,
+        scheduler: &Scheduler,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        apply: &mut A,
+    ) -> Result<IfDue<Synced>, SyncError> {
+        let mut conn = self
+            .connect_for_round()
+            .await
+            .map_err(SyncError::Database)?;
+        let result = scheduler
+            .sync_if_due_with_run(&mut conn, self.replica(), async |_, run| {
+                let synced = self
+                    .sync_stored_with_switch(transport, store, now, apply, |id| run.switched_to(id))
+                    .await?;
+                run.follow_up = synced.needs_another_round();
+                Ok(synced)
+            })
+            .await;
+        let _ = conn.close().await;
+        result
     }
 
     /// Like [`Self::sync_stored`], calling `switched` once if this call successfully
