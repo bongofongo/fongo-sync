@@ -2094,6 +2094,22 @@ mod directory_store {
                     .unwrap()
                     .is_some()
             );
+            // Even a synced directory must not be accepted as a verified file.
+            let partial = std::fs::read_dir(&target_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let saved = parent.path().join("saved-partial");
+            std::fs::rename(&partial, &saved).unwrap();
+            std::fs::create_dir(&partial).unwrap();
+            assert!(target.reopen_partial(&file, &token).await.is_err());
+            assert!(target.accept(&file, &token).await.is_err());
+            assert!(target.open(&file).await.unwrap().is_none());
+            std::fs::remove_dir(&partial).unwrap();
+            std::fs::rename(&saved, &partial).unwrap();
+
             // A different directory at the same location must never receive
             // a partial file or cause a successful discard or acceptance.
             let moved = parent.path().join("moved");
@@ -2204,6 +2220,40 @@ mod directory_store {
         assert_eq!(server.count(Endpoint::ChunkDown), 2);
         assert_eq!(contents(&target, file).await, bytes);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pipe_is_neither_a_store_nor_an_attachment() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::new(dir.path()).await.unwrap();
+        let file = store.import(io::empty()).await.unwrap();
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::remove_file(&path).unwrap();
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+
+        let checks = async {
+            assert!(DirectoryStore::new(&path).await.is_err());
+            assert!(store.open(&file).await.is_err());
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(5), checks)
+            .await
+            .is_err()
+        {
+            // Release any blocked open so the runtime can shut down on failure.
+            let _writer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            panic!("attachment store blocked opening a pipe");
+        }
     }
 
     #[tokio::test]

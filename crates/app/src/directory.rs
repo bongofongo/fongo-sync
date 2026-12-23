@@ -83,10 +83,19 @@ fn open_file(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {
     let fd = openat(
         dir,
         name,
-        flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        flags | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::RUSR | Mode::WUSR,
     )?;
-    Ok(File::from(fd))
+    // A FIFO can stall open itself, before we can check the handle.
+    // Never let a directory be renamed into place as a finished download.
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "expected a regular file in the attachment store",
+        ));
+    }
+    Ok(file)
 }
 
 fn stage(dir: &File) -> io::Result<(String, File)> {
@@ -100,12 +109,11 @@ fn stage(dir: &File) -> io::Result<(String, File)> {
 }
 
 fn read_id(dir: &File) -> io::Result<Option<DirectoryId>> {
-    let mut marker = match open_file(dir, MARKER, OFlags::RDONLY | OFlags::NONBLOCK) {
+    let mut marker = match open_file(dir, MARKER, OFlags::RDONLY) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
-    let meta = marker.metadata()?;
-    if !meta.is_file() || meta.len() != 16 {
+    if marker.metadata()?.len() != 16 {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "invalid attachment directory ID",
@@ -128,14 +136,12 @@ impl DirectoryStore {
 
     async fn open_root(root: &Path) -> io::Result<Self> {
         let path = tokio::fs::canonicalize(root).await?;
-        let dir = tokio::fs::File::open(&path).await?;
+        let dir = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlags::DIRECTORY | OFlags::NONBLOCK).bits() as i32)
+            .open(&path)
+            .await?;
         let meta = dir.metadata().await?;
-        if !meta.is_dir() {
-            return Err(io::Error::new(
-                ErrorKind::NotADirectory,
-                "attachment store must be a directory",
-            ));
-        }
         Ok(Self {
             root: Arc::new(Root {
                 path,
@@ -319,12 +325,7 @@ impl FileStore for DirectoryStore {
                 });
             match publish {
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    if !open_file(dir, &target, OFlags::RDONLY)?
-                        .metadata()?
-                        .is_file()
-                    {
-                        return Err(e);
-                    }
+                    open_file(dir, &target, OFlags::RDONLY)?;
                 }
                 result => result?,
             }

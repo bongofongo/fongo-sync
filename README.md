@@ -1509,6 +1509,9 @@ disappears or another directory takes its place at the resolved path, store
 operations report `StoreError::not_now`. Restore the original directory and retry.
 An operation already underway can finish in the original directory. It cannot
 publish into the replacement. Existing readers can keep reading their open files.
+The store expects regular files for published attachments, partial downloads and
+the ID marker. Opening a directory or named pipe in place of one of these files
+returns a storage error. Restore the original file before retrying recovery.
 
 To recognize the store across restarts, save the `DirectoryId` from
 `ensure_id()` outside the attachment directory, separately for each local
