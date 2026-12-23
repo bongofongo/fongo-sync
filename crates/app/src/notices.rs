@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use fongo_sync_client::SyncReport;
 use fongo_sync_client::sqlite::core::Gid;
-use fongo_sync_client::sqlite::{Applied, Collected, Registry, TooLarge, Unsendable, Unsent};
+use fongo_sync_client::sqlite::{Applied, Collected, Held, Registry, TooLarge, Unsendable, Unsent};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection, Row};
@@ -101,6 +101,27 @@ pub struct Notice {
 }
 
 impl Notice {
+    /// Finds the entity from a [held notice](Told::Held) in a sync report
+    /// from the same library. Use the report from [`crate::Synced::last`]
+    /// for the reason and local key at the end of that sync. The key saved
+    /// in the notice may have changed or been reused.
+    ///
+    /// Returns `None` for other notices or if the report does not list this
+    /// entity. A match can itself have no known [reason](Held::reason).
+    pub fn held_in<'a>(&self, report: &'a SyncReport) -> Option<&'a Held> {
+        let Told::Held {
+            collection, gid, ..
+        } = &self.told
+        else {
+            return None;
+        };
+        report
+            .applied
+            .held
+            .iter()
+            .find(|row| row.collection == *collection && row.gid == *gid)
+    }
+
     /// Looks up the entity recorded for a field or set conflict in this
     /// library. Returns `None` for other notices, older field notices without
     /// an entity ID, or a missing or changed telling. Marking it seen is fine.

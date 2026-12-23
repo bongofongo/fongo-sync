@@ -333,10 +333,11 @@ devices. Once the move has reached them, the name can be changed back.
 The same reason covers rows waiting on a cycle and swaps of required unique
 values. For a swap, sync the intermediate value to every affected device
 before restoring the desired value. A single sync after all the edits can
-leave the other devices waiting again. Check `Synced::last()` after a sync
-and match the entries in `report.applied.held` to `Told::Held` notices by
-collection and sync ID. The report gives the current reason. A saved notice
-can outlast the problem.
+leave the other devices waiting again. After a sync, use
+`synced.last().and_then(|report| notice.held_in(report))` with a notice
+from the same library. This matches a `Told::Held` notice by collection and
+sync ID and returns the entry in `report.applied.held` with the latest key
+and reason. A saved notice can outlast the problem or name an old local key.
 
 An install or resume checks the tables against the registry and refuses, with
 `Error::Registry` and changing nothing, what they cannot carry: a table that is not one of

@@ -1634,20 +1634,37 @@ async fn an_idle_round_and_an_explicit_refresh_observe_other_writers() {
     assert_eq!(*badge.borrow(), read);
 }
 
+async fn device_with_schema(
+    name: &str,
+    credentials: Credentials,
+    schema: &str,
+    registry: Registry,
+) -> Shelf {
+    let dir = scratch(name);
+    let db = options(&dir.join("library.db"));
+    let mut conn = db.connect().await.unwrap();
+    sqlx::raw_sql(schema).execute(&mut conn).await.unwrap();
+    Replica::new(registry.clone())
+        .install(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let mut config = Config::new(db, registry);
+    config.state_dir = Some(dir.clone());
+    let opened = Library::open(config, (), &()).await.unwrap();
+    assert!(opened.problem.is_none());
+    Shelf {
+        dir,
+        library: opened.library,
+        credentials,
+    }
+}
+
 #[tokio::test]
 async fn a_required_identity_swap_reports_why_the_noticed_books_wait() {
     use fongo_sync_client::sqlite::HeldReason;
 
     async fn device(credentials: Credentials) -> Shelf {
-        let dir = scratch("required-swap");
-        let db = options(&dir.join("library.db"));
-        let mut conn = db.connect().await.unwrap();
-        sqlx::query(
-            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT NOT NULL UNIQUE)",
-        )
-        .execute(&mut conn)
-        .await
-        .unwrap();
         let registry = Registry::new(vec![
             Collection::minted("books", "books", "id")
                 .field("title")
@@ -1655,20 +1672,13 @@ async fn a_required_identity_swap_reports_why_the_noticed_books_wait() {
                 .identity(&["isbn"]),
         ])
         .unwrap();
-        Replica::new(registry.clone())
-            .install(&mut conn)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-        let mut config = Config::new(db, registry);
-        config.state_dir = Some(dir.clone());
-        let opened = Library::open(config, (), &()).await.unwrap();
-        assert!(opened.problem.is_none());
-        Shelf {
-            dir,
-            library: opened.library,
+        device_with_schema(
+            "required-swap",
             credentials,
-        }
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT NOT NULL UNIQUE)",
+            registry,
+        )
+        .await
     }
 
     let server = TestServer::new();
@@ -1689,11 +1699,17 @@ async fn a_required_identity_swap_reports_why_the_noticed_books_wait() {
     a.sync(&server).await.unwrap();
     for _ in 0..2 {
         let synced = b.sync(&server).await.unwrap();
-        let held = &synced.last().unwrap().applied.held;
+        let report = synced.last().unwrap();
+        let held = &report.applied.held;
         assert_eq!(held.len(), 2);
         let notices = b.notices().await;
         for row in held {
             assert_eq!(row.reason, Some(HeldReason::ConstraintCycle));
+            assert!(
+                notices
+                    .iter()
+                    .any(|notice| notice.held_in(report) == Some(row))
+            );
             assert!(
                 notices
                     .iter()
@@ -1723,6 +1739,88 @@ async fn a_required_identity_swap_reports_why_the_noticed_books_wait() {
             ))
             .await,
             2
+        );
+    }
+}
+
+#[tokio::test]
+async fn held_notices_follow_the_entity_through_a_blocked_delete_and_recovery() {
+    use fongo_sync_client::sqlite::HeldReason;
+
+    async fn device(credentials: Credentials) -> Shelf {
+        let registry = Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            Collection::minted("books", "books", "id").reference("shelf", "shelves"),
+        ])
+        .unwrap();
+        device_with_schema(
+            "blocked-delete",
+            credentials,
+            "CREATE TABLE shelves(id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE books(id INTEGER PRIMARY KEY, shelf INTEGER NOT NULL
+                REFERENCES shelves(id) ON DELETE CASCADE);",
+            registry,
+        )
+        .await
+    }
+
+    let server = TestServer::new();
+    let a = device(new_library(&server).await.unwrap()).await;
+    let b = device(join(&server, &a.credentials).await.unwrap()).await;
+    a.exec("INSERT INTO shelves VALUES (1, 'old')").await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    a.exec("INSERT INTO books VALUES (1,1)").await;
+    b.exec("DELETE FROM shelves").await;
+    b.sync(&server).await.unwrap();
+    let synced = a.sync(&server).await.unwrap();
+    let report = synced.last().unwrap();
+    let notices = a.notices().await;
+    let find = |name: &str| {
+        notices
+            .iter()
+            .find(|n| matches!(&n.told, Told::Held {collection, ..} if collection == name))
+            .unwrap()
+    };
+    let shelf = find("shelves");
+    let book = find("books");
+    assert_eq!(
+        shelf.held_in(report).unwrap().reason,
+        Some(HeldReason::StillReferenced)
+    );
+    assert_eq!(
+        book.held_in(report).unwrap().reason,
+        Some(HeldReason::Sqlite {
+            code: libsqlite3_sys::SQLITE_CONSTRAINT_NOTNULL
+        })
+    );
+    let mut older = shelf.clone();
+    let Told::Held { key, .. } = &mut older.told else {
+        unreachable!()
+    };
+    *key = None;
+    assert_eq!(older.held_in(report), shelf.held_in(report));
+    let Told::Held { collection, .. } = &mut older.told else {
+        unreachable!()
+    };
+    *collection = "books".into();
+    assert!(older.held_in(report).is_none());
+
+    a.exec("INSERT INTO shelves VALUES (2, 'new')").await;
+    a.exec("UPDATE books SET shelf=2").await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let synced = a.sync(&server).await.unwrap();
+    assert!(shelf.held_in(synced.last().unwrap()).is_none());
+    assert!(book.held_in(synced.last().unwrap()).is_none());
+    for peer in [&a, &b] {
+        assert_eq!(peer.count("SELECT count(*) FROM shelves").await, 1);
+        assert_eq!(
+            peer.count(
+                "SELECT count(*) FROM books JOIN shelves ON shelf=shelves.id WHERE name='new'"
+            )
+            .await,
+            1
         );
     }
 }
