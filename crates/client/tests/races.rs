@@ -432,6 +432,73 @@ async fn a_run_dropped_around_the_accept_is_finished_by_the_next() {
     }
 }
 
+/// A late acknowledgement of publication must not clear the lease or
+/// row of a recovery that already took over and needs to retry.
+#[tokio::test]
+async fn late_publication_keeps_the_recovery_lease_and_retry() {
+    for renewed in [false, true] {
+        let (server, mut b, file, data) = scene("late-publish", ONE_CHUNK).await;
+        let library = b.credentials.library_id();
+        let published = b.store.gate(Step::Accepted);
+        let mut first = Box::pin(download(
+            &mut b.conn,
+            &b.replica,
+            &server,
+            &b.credentials,
+            &b.store,
+            || server.time(),
+            1,
+        ));
+        tokio::select! {
+            result = &mut first => panic!("download did not publish: {result:?}"),
+            () = published.reached() => {}
+        }
+        assert!(b.store.holds(&file));
+        b.store.evict(&file);
+        server.advance(STALL);
+        if renewed {
+            let mut again = fongo_sync_client::sqlite::FileChanges::default();
+            again.automatic.push(file);
+            note_files(&mut b.other, library, &again, server.time())
+                .await
+                .unwrap();
+        }
+        let opening = b.store.gate(Step::Open);
+        b.store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+        let mut recovery = Box::pin(fongo_sync_client::finish_download(
+            &mut b.other,
+            &b.replica,
+            library,
+            &b.store,
+            || server.time(),
+            file,
+        ));
+        tokio::select! {
+            result = &mut recovery => panic!("recovery did not open: {result:?}"),
+            () = opening.reached() => {}
+        }
+        published.release();
+        first.await.unwrap();
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM fongo_client_downloads
+             WHERE accepting = 1 AND lease_owner IS NOT NULL AND partial IS NOT NULL)",
+        )
+        .fetch_one(&mut b.conn)
+        .await
+        .unwrap();
+        assert!(held, "late publication cleared recovery, renewed={renewed}");
+        opening.release();
+        assert!(matches!(
+            recovery.await.unwrap(),
+            FileStatus::ToDownload { chunks_done: 0, .. }
+        ));
+        assert_eq!(run_download(&mut b, &server).await.unwrap().done, 1);
+        assert_eq!(b.store.get(&file), Some(data));
+        assert_eq!(b.status(&file).await, FileStatus::Idle);
+        assert!(b.store.partials_of(&file).is_empty());
+    }
+}
+
 /// A marked file must still be wanted and owned after recovery reads it through.
 #[tokio::test]
 async fn marked_recovery_rechecks_the_reference_and_lease_after_verification() {

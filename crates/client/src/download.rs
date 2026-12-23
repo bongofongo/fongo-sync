@@ -487,8 +487,9 @@ async fn mark(
     .await
 }
 
-/// Forgets the row after the store accepted `token`'s partial file: deleted while queued no
-/// more times than the claim found, and otherwise left with no token, to be found held.
+/// After publication, remove the row or detach the token if queued again.
+/// A recovery can take over the same marked token while the store is
+/// publishing, so both changes must still belong to this run.
 async fn accepted(
     run: &Local<'_>,
     conn: &mut SqliteConnection,
@@ -498,16 +499,18 @@ async fn accepted(
     let library = run.library;
     write(conn, async |tx: &mut SqliteConnection| {
         for sql in [
-            "DELETE FROM main.fongo_client_downloads WHERE {KEY} AND partial IS ?4 AND added = ?5",
+            "DELETE FROM main.fongo_client_downloads
+              WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5 AND added = ?6",
             "UPDATE main.fongo_client_downloads
                 SET partial = NULL, chunks_done = 0, accepting = 0, lease_owner = NULL
-              WHERE {KEY} AND partial IS ?4",
+              WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5",
         ] {
             sqlx::query(&sql.replace("{KEY}", KEY))
                 .bind(&library.0[..])
                 .bind(&file.hash.0[..])
                 .bind(size_of(file)?)
                 .bind(&claim.token.0[..])
+                .bind(&run.token[..])
                 .bind(claim.added)
                 .execute(&mut *tx)
                 .await?;

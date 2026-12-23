@@ -1191,8 +1191,10 @@ and only then asks the store to accept that token. A run that takes up a file an
 still be working on, because its lease ran out, starts a fresh token; the slow run, when it comes
 back, finds its token gone, discards its partial file and accepts nothing. A marked row left by a
 crash keeps its token. Recovery reads the marked file through again, then checks in one
-transaction that it still owns the row and the file is still wanted before acceptance. So the store
-only ever accepts bytes that were checked whole, whatever the timing of runs on other
+transaction that it still owns the row and the file is still wanted before acceptance.
+If another run takes over while the store publishes the file, the original run leaves
+the recovery queue entry and lease intact. The store only ever accepts bytes that were
+checked whole, whatever the timing of runs on other
 connections or processes. A lease only spares duplicate work. Uploads and downloads
 take or renew a lease for ten minutes. If the device clock moves back and a lease
 ends more than ten minutes in the future, the client treats it as expired. This
