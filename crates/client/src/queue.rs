@@ -121,13 +121,19 @@ impl Queue {
         let table = self.name();
         for (suffix, condition) in [("ready", "<= 0"), ("retries", "> 0")] {
             sqlx::query(&format!(
-                "CREATE INDEX IF NOT EXISTS main.{table}_{suffix}
-                    ON {table} (library, {}) WHERE retry_at {condition}",
+                "CREATE INDEX IF NOT EXISTS main.{table}_free_{suffix}
+                    ON {table} (library, {}) WHERE lease_owner IS NULL AND retry_at {condition}",
                 self.order()
             ))
             .execute(&mut *conn)
             .await?;
         }
+        sqlx::query(&format!(
+            "CREATE INDEX IF NOT EXISTS main.{table}_leases
+                ON {table} (library, lease_until) WHERE lease_owner IS NOT NULL"
+        ))
+        .execute(&mut *conn)
+        .await?;
         Ok(())
     }
 }
@@ -316,8 +322,8 @@ pub(crate) async fn due(
     // less than repeatedly sorting a backlog. The probe only chooses an
     // index. The page itself reads one snapshot.
     let sample = ordered(format!(
-        "SELECT {columns}, retry_at FROM main.{table} INDEXED BY {table}_retries
-          WHERE library = ?1 AND retry_at > 0"
+        "SELECT {columns}, retry_at FROM main.{table} INDEXED BY {table}_free_retries
+          WHERE library = ?1 AND lease_owner IS NULL AND retry_at > 0"
     ));
     let probe = format!(
         "SELECT CASE
@@ -334,21 +340,40 @@ pub(crate) async fn due(
         .await?
         .try_get(0)?;
     let ready = ordered(format!(
-        "SELECT {columns} FROM main.{table} INDEXED BY {table}_ready
-          WHERE library = ?1 AND retry_at <= 0"
+        "SELECT {columns} FROM main.{table} INDEXED BY {table}_free_ready
+          WHERE library = ?1 AND lease_owner IS NULL AND retry_at <= 0"
     ));
-    let index = if in_order { "retries" } else { "due" };
+    let index = if in_order { "free_retries" } else { "due" };
     let retries = format!(
         "SELECT {columns} FROM main.{table} INDEXED BY {table}_{index}
-          WHERE library = ?1 AND retry_at > 0 AND retry_at <= ?2"
+          WHERE library = ?1 AND lease_owner IS NULL AND retry_at > 0 AND retry_at <= ?2"
     );
     let retries = if in_order {
         ordered(retries)
     } else {
         format!("{retries} {past}")
     };
-    let sql = format!("{ready} UNION ALL {retries} ORDER BY {order} LIMIT ?3");
-    let rows = query(&sql, max)?.fetch_all(&mut *conn).await?;
+    // Seek both sides of the live interval separately. A clock correction
+    // can put a stale deadline more than one lease into the future.
+    let end = match (queue, after) {
+        (_, None) => 4,
+        (Queue::Uploads, Some(_)) => 7,
+        (Queue::Downloads, Some(_)) => 8,
+    };
+    let held = format!(
+        "SELECT {columns} FROM main.{table} INDEXED BY {table}_leases
+          WHERE library = ?1 AND lease_owner IS NOT NULL AND retry_at <= ?2 {past}"
+    );
+    let sql = format!(
+        "{ready} UNION ALL {retries}
+         UNION ALL {held} AND lease_until <= ?2
+         UNION ALL {held} AND lease_until > ?{end}
+         ORDER BY {order} LIMIT ?3"
+    );
+    let rows = query(&sql, max)?
+        .bind(lease_end(now))
+        .fetch_all(&mut *conn)
+        .await?;
     rows.iter().map(|r| row_of(queue, r)).collect()
 }
 

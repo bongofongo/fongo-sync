@@ -2287,6 +2287,53 @@ async fn bytes_that_arrive_after_their_reference_was_replaced_are_still_uploaded
     assert_eq!(advice, [false], "may_drop advised dropping the only copy");
 }
 
+/// A worker taking one file at a time can make progress while a different
+/// worker owns the head of the queue, even across a page boundary.
+#[tokio::test]
+async fn live_leases_do_not_consume_the_transfer_limit() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    for (n, title) in [(17, "Middlemarch"), (18, "Romola"), (19, "Adam Bede")] {
+        a.write(title, "cover", &bytes(n, 400)).await;
+    }
+    a.sync(&server).await.unwrap();
+    a.download(&server).await.unwrap();
+    for (device, table, sending) in [
+        (&mut a, "fongo_client_uploads", true),
+        (&mut b, "fongo_client_downloads", false),
+    ] {
+        if !sending {
+            device.sync(&server).await.unwrap();
+            device.upload(&server).await.unwrap();
+        }
+        let first = device.queue(table).await[0].file;
+        sqlx::query(&format!(
+            "UPDATE {table} SET lease_owner = ?, lease_until = ? WHERE hash = ?"
+        ))
+        .bind(&[9u8; 16][..])
+        .bind((server.time() + 600) as i64)
+        .bind(&first.hash.0[..])
+        .execute(&mut device.conn)
+        .await
+        .unwrap();
+        let before = device.queue(table).await;
+        assert_eq!(before.len(), 3);
+        let report = if sending {
+            device.upload_up_to(&server, 1).await.unwrap()
+        } else {
+            device.download_up_to(&server, 1).await.unwrap()
+        };
+        assert_eq!((report.done, report.waiting), (1, 2), "{table}: {report:?}");
+        assert_eq!(device.queue(table).await, [before[0], before[2]]);
+        server.advance(600);
+        let rest = if sending {
+            device.upload(&server).await.unwrap()
+        } else {
+            device.download(&server).await.unwrap()
+        };
+        assert_eq!((rest.done, rest.waiting), (2, 0));
+    }
+}
+
 /// A file another run holds is left alone, neither sent nor set aside, until that run's hold
 /// runs out; then it is uploaded.
 #[tokio::test]

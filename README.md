@@ -1511,7 +1511,10 @@ every page. When some files are still waiting, it samples up to 100 retries
 after the current position and uses the deadline index if due retries are sparse.
 The client reads at most 100 queue entries per page, even when the app
 passes `usize::MAX` for `max_files`. The client applies `max_files` across all pages.
-The report still counts every due file left in the queue.
+Page selection skips files with live leases, so even a run taking one file can
+reach later work. If another worker claims a file after selection, it keeps the
+file and the selected slot still counts against the limit. The report counts
+every due file left in the queue, including leased files.
 
 A store that cannot serve a file now, as when the folder holding it is away, answers
 `StoreError::not_now` for it, from any operation: a transfer run lets go of that file and leaves

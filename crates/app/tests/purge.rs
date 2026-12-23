@@ -494,11 +494,11 @@ async fn offline_recovery_pages_survive_removal_of_completed_rows() {
     assert_eq!(report.done, 3);
     b.sync(&server).await.unwrap();
     let target = MemStore::new();
-    for &file in &files {
+    for _ in &files {
         let gate = target.gate(store::Step::Accept);
         let mut conn = b.conn().await;
         tokio::select! {
-            result = fongo_sync_client::fetch(&mut conn, b.library.replica(), &server, &b.credentials, &target, clock, file) =>
+            result = download(&mut conn, b.library.replica(), &server, &b.credentials, &target, clock, 1) =>
                 panic!("expected a file awaiting acceptance: {result:?}"),
             () = gate.reached() => {}
         }
