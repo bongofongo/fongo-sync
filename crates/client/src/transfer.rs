@@ -70,7 +70,7 @@ pub struct TransferReport {
 /// What became of one file.
 pub(crate) enum Outcome {
     Done,
-    /// Set aside until the given time, with the refusal to show, if any.
+    /// Set aside for the given number of seconds, with the refusal to show, if any.
     Park(Option<FileRefusal>, u64),
     /// A refusal for the whole library.
     Stop(FileRefusal),
@@ -221,12 +221,6 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Run<'_, T, N> {
         Ok(out)
     }
 
-    /// When a file parked with `tries` tries before this one may be tried again, waiting at most
-    /// `cap` seconds.
-    pub(crate) fn backoff(&self, tries: i64, cap: u64) -> u64 {
-        self.now() + queue::backoff(tries + 1, cap)
-    }
-
     /// How long a blob begun with another shape may keep its record.
     fn incomplete_wait(&self) -> u64 {
         self.caps
@@ -318,10 +312,12 @@ pub(crate) async fn begin_transfer<'a, T: Transport, N: Fn() -> u64 + Sync, S: F
     credentials: &'a Credentials,
     store: &S,
     now: &'a N,
+    queue: Queue,
 ) -> Result<(Run<'a, T, N>, FetchModes), Error> {
     let (library, digest) = (credentials.library_id(), fetch_digest(replica));
     let (walk, resets) = write(conn, async |tx: &mut SqliteConnection| {
         state::ensure(tx, library).await?;
+        queue::correct_retries(tx, queue, library, now()).await?;
         sqlx::query(
             "UPDATE main.fongo_client_state SET rescan = 1, fetch_digest = ?1
               WHERE library = ?2 AND fetch_digest IS NOT ?1",
@@ -483,7 +479,16 @@ pub async fn upload<T: Transport, S: FileStore>(
     max_files: usize,
 ) -> Result<TransferReport, Error> {
     crate::check_connection(conn).await?;
-    let (run, _) = begin_transfer(conn, replica, transport, credentials, store, &now).await?;
+    let (run, _) = begin_transfer(
+        conn,
+        replica,
+        transport,
+        credentials,
+        store,
+        &now,
+        Queue::Uploads,
+    )
+    .await?;
     let mut report = TransferReport {
         offered: run.caps.blobs,
         ..TransferReport::default()
@@ -533,7 +538,7 @@ pub async fn upload<T: Transport, S: FileStore>(
                     Ok(outcome) => outcome,
                     Err(error) if not_now(&error) => Outcome::Away,
                     Err(error) if file_failure(&error) => {
-                        Outcome::Park(None, run.backoff(row.tries, DAY))
+                        Outcome::Park(None, queue::backoff(row.tries, DAY))
                     }
                     Err(error) => {
                         // A run that ends lets the file go at once; one dropped holds it until
@@ -563,10 +568,20 @@ pub async fn upload<T: Transport, S: FileStore>(
                     })
                     .await?;
                 }
-                Outcome::Park(refusal, until) => {
+                Outcome::Park(refusal, delay) => {
                     report.parked += 1;
                     write(conn, async |tx: &mut SqliteConnection| {
-                        queue::park(tx, Queue::Uploads, library, row, refusal, until, token).await
+                        queue::park(
+                            tx,
+                            Queue::Uploads,
+                            library,
+                            row,
+                            refusal,
+                            run.now(),
+                            delay,
+                            token,
+                        )
+                        .await
                     })
                     .await?;
                 }
@@ -799,10 +814,10 @@ fn refusal_of_begin<T: Transport, N: Fn() -> u64 + Sync>(
         return Ok(Outcome::Stop(refusal));
     }
     match code {
-        ErrorCode::BlobTooLarge => Ok(Outcome::Park(Some(FileRefusal::TooLarge), run.now() + DAY)),
+        ErrorCode::BlobTooLarge => Ok(Outcome::Park(Some(FileRefusal::TooLarge), DAY)),
         // Another shape was begun, by a device holding other bytes under this reference: its
         // record is dropped once idle.
-        ErrorCode::BlobMismatch => Ok(Outcome::Park(None, run.now() + run.incomplete_wait())),
+        ErrorCode::BlobMismatch => Ok(Outcome::Park(None, run.incomplete_wait())),
         code => Err(refused(code)),
     }
 }
@@ -838,13 +853,13 @@ async fn upload_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     report: &mut TransferReport,
 ) -> Result<Outcome, Error> {
     let file = row.file;
-    let not_held = Outcome::Park(Some(FileRefusal::NotHeld), run.backoff(row.tries, DAY));
+    let not_held = Outcome::Park(Some(FileRefusal::NotHeld), queue::backoff(row.tries, DAY));
     // Kept while the store lacks the bytes, whatever this device's state names now: a reference
     // it sent may be named elsewhere, and the bytes may still arrive.
     if store.open(&file).await.map_err(store_error)?.is_none() {
         return Ok(not_held);
     }
-    let too_large = Outcome::Park(Some(FileRefusal::TooLarge), run.now() + DAY);
+    let too_large = Outcome::Park(Some(FileRefusal::TooLarge), DAY);
     let Ok(layout) = file.layout() else {
         return Ok(too_large);
     };
@@ -865,7 +880,7 @@ async fn upload_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             Chunked::Again if restarts < 1 => restarts += 1,
             Chunked::Distrust if trust => trust = false,
             Chunked::Again | Chunked::Distrust => {
-                return Ok(Outcome::Park(None, run.backoff(row.tries, DAY)));
+                return Ok(Outcome::Park(None, queue::backoff(row.tries, DAY)));
             }
         }
     }
@@ -880,7 +895,7 @@ async fn upload_whole<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     report: &mut TransferReport,
 ) -> Result<Outcome, Error> {
     let file = row.file;
-    let not_held = Outcome::Park(Some(FileRefusal::NotHeld), run.backoff(row.tries, DAY));
+    let not_held = Outcome::Park(Some(FileRefusal::NotHeld), queue::backoff(row.tries, DAY));
     let Some(mut reader) = store.open(&file).await.map_err(store_error)? else {
         return Ok(not_held);
     };
@@ -950,7 +965,7 @@ async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let id = run.id(&file);
     let not_held = Chunked::Outcome(Outcome::Park(
         Some(FileRefusal::NotHeld),
-        run.backoff(row.tries, DAY),
+        queue::backoff(row.tries, DAY),
     ));
     let body = serde_json::to_vec(&info).map_err(|_| Error::MalformedResponse("unserialisable"))?;
     let state = match run

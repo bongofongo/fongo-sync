@@ -486,14 +486,38 @@ pub(crate) async fn release(
     Ok(())
 }
 
-/// Seconds a file parked for the `tries`-th time in a row waits: an hour, doubling, at most
-/// `cap`.
+/// When a file is parked we keep its last lease deadline, without an
+/// owner, ten minutes after the start of the wait. If even the start is
+/// ahead of the clock, move both timestamps back together. This preserves
+/// the original wait (including server-specific incomplete blob lifetimes)
+/// and a second poll at the same time does nothing. Older clients left the
+/// last renewal instead, so their wait can include time spent transferring.
+pub(crate) async fn correct_retries(
+    conn: &mut SqliteConnection,
+    queue: Queue,
+    library: LibraryId,
+    now: u64,
+) -> Result<(), Error> {
+    sqlx::query(&format!(
+        "UPDATE {} SET retry_at = max(?2, retry_at - (lease_until - ?3)), lease_until = ?3
+          WHERE library = ?1 AND retry_at > ?2 AND lease_owner IS NULL AND lease_until > ?3",
+        queue.table()
+    ))
+    .bind(&library.0[..])
+    .bind(at(now))
+    .bind(lease_end(now))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Seconds to wait after another failure following `tries` earlier ones.
 pub(crate) fn backoff(tries: i64, cap: u64) -> u64 {
-    let doublings = u32::try_from(tries.saturating_sub(1).clamp(0, 30)).unwrap_or(30);
+    let doublings = u32::try_from(tries.clamp(0, 30)).unwrap_or(30);
     3_600u64.saturating_mul(1 << doublings).min(cap)
 }
 
-/// Sets `row.file` aside in `queue` with `refusal` until `retry_at`, counting a try, and lets go
+/// Sets `row.file` aside in `queue` with `refusal` for `delay` seconds, counting a try, and lets go
 /// of `token`'s hold on it. A row queued again since it was read stays due; a row another run
 /// holds is left alone.
 #[allow(clippy::too_many_arguments)]
@@ -503,18 +527,21 @@ pub(crate) async fn park(
     library: LibraryId,
     row: &Queued,
     refusal: Option<FileRefusal>,
-    retry_at: u64,
+    now: u64,
+    delay: u64,
     token: &[u8; 16],
 ) -> Result<(), Error> {
     sqlx::query(&format!(
         "UPDATE {} SET refusal = ?, tries = tries + 1,
-            retry_at = CASE WHEN added = ? THEN ? ELSE retry_at END, lease_owner = NULL
+            retry_at = CASE WHEN added = ? THEN ? ELSE retry_at END,
+            lease_owner = NULL, lease_until = ?
          WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
         queue.table()
     ))
     .bind(refusal.and_then(FileRefusal::code))
     .bind(row.added)
-    .bind(at(retry_at))
+    .bind(at(now.saturating_add(delay)))
+    .bind(lease_end(now))
     .bind(&library.0[..])
     .bind(&row.file.hash.0[..])
     .bind(size_of(&row.file)?)

@@ -147,11 +147,6 @@ impl Local<'_> {
     fn now(&self) -> u64 {
         (self.clock)()
     }
-
-    fn backoff(&self, tries: i64, cap: u64) -> u64 {
-        self.now()
-            .saturating_add(queue::backoff(tries.saturating_add(1), cap))
-    }
 }
 
 /// Claims `file`'s row by the rule in the module documentation.
@@ -230,9 +225,16 @@ async fn claim(
             Some(token) if accepting || other.is_none() => (token, chunks_done, None),
             stale => (fresh, 0, stale),
         };
+        // Offline recovery can take a parked row before the first online
+        // run corrects the clock. Preserve its wait before replacing the lease.
+        let retry_at = if retry_at > at(now) && until > lease_end(now) {
+            (retry_at - (until - lease_end(now))).max(at(now))
+        } else {
+            retry_at
+        };
         sqlx::query(&format!(
             "UPDATE main.fongo_client_downloads
-                SET partial = ?4, chunks_done = ?5, lease_owner = ?6, lease_until = ?7
+                SET partial = ?4, chunks_done = ?5, lease_owner = ?6, lease_until = ?7, retry_at = ?8
               WHERE {KEY}"
         ))
         .bind(&library.0[..])
@@ -242,6 +244,7 @@ async fn claim(
         .bind(i64::try_from(chunks_done).map_err(|_| state::corrupt("a chunk count exceeds i64"))?)
         .bind(&owner[..])
         .bind(lease_end(now))
+        .bind(retry_at)
         .execute(&mut *tx)
         .await?;
         Ok(Claimed::Mine(Claim {
@@ -529,8 +532,16 @@ pub async fn download<T: Transport, S: FileStore>(
     max_files: usize,
 ) -> Result<TransferReport, Error> {
     crate::check_connection(conn).await?;
-    let (run, observed) =
-        begin_transfer(conn, replica, transport, credentials, store, &now).await?;
+    let (run, observed) = begin_transfer(
+        conn,
+        replica,
+        transport,
+        credentials,
+        store,
+        &now,
+        Queue::Downloads,
+    )
+    .await?;
     let mut report = TransferReport {
         offered: run.caps.blobs,
         ..TransferReport::default()
@@ -833,7 +844,7 @@ async fn record(
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) if not_now(&error) => Outcome::Away,
-        Err(error) if file_failure(&error) => Outcome::Park(None, run.backoff(row.tries, DAY)),
+        Err(error) if file_failure(&error) => Outcome::Park(None, queue::backoff(row.tries, DAY)),
         Err(error) => {
             // A run that ends lets the file go at once; one dropped holds it until its lease
             // runs out.
@@ -852,14 +863,24 @@ async fn record(
             // A row kept because the file was queued again meanwhile is due at once.
             queue::release(conn, Queue::Downloads, library, &row.file, owner).await?;
         }
-        Outcome::Park(refusal, until) => {
+        Outcome::Park(refusal, delay) => {
             report.parked += 1;
             let row = Queued {
                 added: claim.added,
                 ..*row
             };
             write(conn, async |tx: &mut SqliteConnection| {
-                queue::park(tx, Queue::Downloads, library, &row, refusal, until, owner).await
+                queue::park(
+                    tx,
+                    Queue::Downloads,
+                    library,
+                    &row,
+                    refusal,
+                    run.now(),
+                    delay,
+                    owner,
+                )
+                .await
             })
             .await?;
         }
@@ -882,14 +903,15 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         Prepared::Ended(outcome) => return Ok(outcome),
         Prepared::Continue(local, done) => (local, done),
     };
-    let damaged = || Outcome::Park(Some(FileRefusal::Damaged), run.backoff(row.tries, WEEK));
-    let not_on_server =
-        || Outcome::Park(Some(FileRefusal::NotOnServer), run.backoff(row.tries, DAY));
+    let damaged = || Outcome::Park(Some(FileRefusal::Damaged), queue::backoff(row.tries, WEEK));
+    let not_on_server = || {
+        Outcome::Park(
+            Some(FileRefusal::NotOnServer),
+            queue::backoff(row.tries, DAY),
+        )
+    };
     let Ok(layout) = file.layout() else {
-        return Ok(Outcome::Park(
-            Some(FileRefusal::TooLarge),
-            run.now().saturating_add(DAY),
-        ));
+        return Ok(Outcome::Park(Some(FileRefusal::TooLarge), DAY));
     };
     let info = BlobInfo::from(layout);
     let id = remote.id(&file);
@@ -1034,7 +1056,7 @@ async fn finish<S: FileStore>(
     save_on_error: bool,
 ) -> Result<Outcome, Error> {
     let (file, library, token) = (row.file, run.library, &claim.token);
-    let damaged = || Outcome::Park(Some(FileRefusal::Damaged), run.backoff(row.tries, WEEK));
+    let damaged = || Outcome::Park(Some(FileRefusal::Damaged), queue::backoff(row.tries, WEEK));
     // This run alone writes through `token`, and writes nothing more from here on.
     let whole = verified(&mut partial, &file).await;
     drop(partial);
@@ -1198,7 +1220,7 @@ async fn accept_marked<S: FileStore>(
             return Ok(Outcome::Done);
         }
         let_go(conn, store, run.library, file, &claim.token, None).await?;
-        return Ok(Outcome::Park(None, run.now()));
+        return Ok(Outcome::Park(None, 0));
     }
     store
         .accept(file, &claim.token)

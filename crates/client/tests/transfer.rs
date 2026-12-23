@@ -2180,6 +2180,108 @@ async fn a_file_another_run_holds_is_left_to_it_until_its_hold_runs_out() {
     assert!(complete(&server, &a, &file));
 }
 
+/// Correcting a fast clock restarts the wait once. The next poll must not
+/// move the deadline again, even when the server now advertises a shorter wait.
+#[tokio::test]
+async fn a_clock_correction_preserves_upload_retry_delays() {
+    for delay in [3_600, 4 * DAY] {
+        let (server, [mut a, _]) = blob_server().await;
+        let data = bytes(12, 400);
+        let file = FileRef::of(&data);
+        a.book("Middlemarch", "cover", file).await;
+        a.sync(&server).await.unwrap();
+        if delay == 4 * DAY {
+            a.store.put(&data);
+            server.with(|s| s.caps.blob_incomplete_days = Some(4));
+            server.respond(|r| {
+                r.target.ends_with("/whole").then(|| {
+                    let code = ErrorCode::BlobMismatch;
+                    fongo_sync_client::Response {
+                        status: code.status(),
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body: serde_json::to_vec(&ErrorBody::new(code)).unwrap(),
+                    }
+                })
+            });
+        }
+        let now = server.time();
+        server.advance(10 * DAY);
+        assert_eq!(a.upload(&server).await.unwrap().parked, 1);
+        let mut parked = a.queue("fongo_client_uploads").await;
+        assert_eq!(parked[0].retry_at, (server.time() + delay) as i64);
+        server.behave();
+        server.with(|s| {
+            s.now = now;
+            s.caps.blob_incomplete_days = Some(1);
+        });
+        a.store.put(&data);
+        assert_eq!(a.upload(&server).await.unwrap().done, 0);
+        parked[0].retry_at = (now + delay) as i64;
+        assert_eq!(a.queue("fongo_client_uploads").await, parked);
+        server.advance(delay - 1);
+        assert_eq!(a.upload(&server).await.unwrap().done, 0);
+        server.advance(1);
+        assert_eq!(a.upload(&server).await.unwrap().done, 1);
+        assert!(complete(&server, &a, &file));
+    }
+}
+
+#[tokio::test]
+async fn a_clock_correction_preserves_a_requested_download_retry() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let data = bytes(13, 500);
+    let file = a.write("Middlemarch", "text", &data).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let now = server.time();
+    server.advance(10 * DAY);
+    let waiting = b.fetch(&server, file).await.unwrap();
+    assert_eq!(waiting, to_download(true, Some(FileRefusal::NotOnServer)));
+    server.with(|s| s.now = now);
+    a.upload(&server).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 0);
+    server.advance(3_599);
+    assert_eq!(b.download(&server).await.unwrap().done, 0);
+    assert_eq!(b.status(&[file]).await, [waiting]);
+    server.advance(1);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(b.store.get(&file), Some(data));
+}
+
+/// Offline recovery renews the lease before an online run gets a chance
+/// to notice the clock change. Keep the saved prefix and the retry together.
+#[tokio::test]
+async fn a_clock_correction_preserves_a_retry_across_offline_recovery() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let data = bytes(14, FILE_CHUNK_LEN + 10);
+    let file = a.write("Middlemarch", "cover", &data).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let now = server.time();
+    server.advance(10 * DAY);
+    server.tamper_chunk(|_, n, chunk| if n == 1 { vec![] } else { chunk });
+    assert_eq!(b.download(&server).await.unwrap().parked, 1);
+    let mut parked = b.queue("fongo_client_downloads").await;
+    assert_eq!(parked[0].progress, 1);
+    server.behave();
+    server.with(|s| s.now = now);
+    let before = server.with(|s| s.requests.len());
+    b.offline(file, now).await;
+    b.offline(file, now + 10).await;
+    assert_eq!(server.with(|s| s.requests.len()), before);
+    parked[0].retry_at = (now + 3_600) as i64;
+    assert_eq!(b.queue("fongo_client_downloads").await, parked);
+    server.advance(3_600);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(b.store.get(&file), Some(data));
+    assert!(!server.with(|s| {
+        s.requests[before..]
+            .iter()
+            .any(|(_, target)| target.ends_with("/chunks/0"))
+    }));
+}
+
 /// A dropped upload taken while the clock was fast must not prevent a
 /// later run sending the file after the clock has been corrected.
 #[tokio::test]
