@@ -392,6 +392,13 @@ impl Transport for ExitAtAppend {
 struct ExitAtApply<'a>(&'a str);
 
 impl fongo_sync_client::Apply for ExitAtApply<'_> {
+    fn pace(&self) -> fongo_sync_client::Pace {
+        fongo_sync_client::Pace {
+            apply: 1,
+            ..Default::default()
+        }
+    }
+
     async fn apply(
         &mut self,
         conn: &mut SqliteConnection,
@@ -408,6 +415,15 @@ impl fongo_sync_client::Apply for ExitAtApply<'_> {
                     .unwrap();
                 if self.0 == "applying" {
                     std::process::exit(73);
+                }
+                if self.0 == "second-apply" {
+                    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM received")
+                        .fetch_one(&mut *conn)
+                        .await
+                        .unwrap();
+                    if count == 2 {
+                        std::process::exit(75);
+                    }
                 }
             }
         }
@@ -492,6 +508,7 @@ async fn two_apps_recover_across_process_exits_over_http() {
 
 async fn recover_across_exits(journal: &str) {
     let server = TestServer::new();
+    server.page_batches(1);
     let listener = server.serve().unwrap();
     let url = listener.url();
     let http = HttpTransport::new(Origin::parse(&url).unwrap()).unwrap();
@@ -529,6 +546,20 @@ async fn recover_across_exits(journal: &str) {
         assert_eq!(device.titles().await, ["Middlemarch"]);
     }
 
+    // Leave a separate page for the receiver to commit before the repeated entry.
+    let baseline = server.log_len();
+    sqlx::query("INSERT INTO notes (id, body, book_id) SELECT 2, 'chapter zero', id FROM books")
+        .execute(&mut first.conn().await)
+        .await
+        .unwrap();
+    first
+        .library
+        .sync_stored(&http, &a, now, &mut ())
+        .await
+        .unwrap();
+    let initial = server.log_len();
+    assert!(initial > baseline);
+
     // Offline inserts collide on the local key and refer to the same synced owner.
     let offline = server.requests();
     for (device, body) in [(&first, "chapter one"), (&second, "chapter two")] {
@@ -565,7 +596,6 @@ async fn recover_across_exits(journal: &str) {
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    let initial = server.log_len();
     run(&dirs[0], "before", 71);
     assert_eq!(server.log_len(), initial);
     run(&dirs[0], "after", 72);
@@ -574,10 +604,11 @@ async fn recover_across_exits(journal: &str) {
     server.repeat_last(1);
     let accepted = server.log_len();
     // Crash on both sides of the receive commit. The local edit must
-    // stay queued until the next start, even once the remote one is durable.
+    // stay queued until the next start, even once both remote edits are durable.
     for (phase, code, cursor, rows, receipts) in [
-        ("applying", 73, initial, 1, 0),
-        ("committed", 74, accepted, 2, 1),
+        ("applying", 73, baseline, 1, 0),
+        ("second-apply", 75, initial, 2, 1),
+        ("committed", 74, accepted, 3, 2),
     ] {
         run(&dirs[1], phase, code);
         let mut conn = options(&dirs[1].join("library.db"))
@@ -612,7 +643,10 @@ async fn recover_across_exits(journal: &str) {
     run(&dirs[1], "sync", 0);
     let both = server.log_len();
     assert!(both > accepted);
-    for (dir, remote) in dirs.iter().zip(["chapter two", "chapter one"]) {
+    for (dir, remote) in dirs
+        .iter()
+        .zip([&["chapter two"][..], &["chapter one", "chapter zero"]])
+    {
         run(dir, "sync", 0);
         let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
         let rows: Vec<(String, String)> = sqlx::query_as(
@@ -626,15 +660,16 @@ async fn recover_across_exits(journal: &str) {
             [
                 ("Middlemarch".to_owned(), "chapter one".to_owned()),
                 ("Middlemarch".to_owned(), "chapter two".to_owned()),
+                ("Middlemarch".to_owned(), "chapter zero".to_owned()),
             ]
         );
         let receipts: Vec<String> = sqlx::query_scalar(
-            "SELECT body FROM received LEFT JOIN notes ON note_key = json_array(notes.id)",
+            "SELECT body FROM received LEFT JOIN notes ON note_key = json_array(notes.id) ORDER BY body",
         )
         .fetch_all(&mut conn)
         .await
         .unwrap();
-        assert_eq!(receipts, [remote]);
+        assert_eq!(receipts, remote);
         let books: i64 = sqlx::query_scalar("SELECT count(*) FROM books")
             .fetch_one(&mut conn)
             .await

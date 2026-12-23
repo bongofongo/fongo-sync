@@ -897,15 +897,17 @@ The [tests](crates/app/tests/membership.rs) use a loopback HTTP server and separ
 SQLite databases and identity files. One drops the reply to a successful append
 and checks that retrying leaves the server log unchanged.
 
-The other runs automatic sync in fresh child processes. Both devices add a note
-offline using the same local ID for different notes on one shared book. The
-first app exits before sending, restarts and exits after the server accepts its
-write but before the client records the reply. The server repeats that entry.
-The receiving app exits once during apply and once after the pull commits.
-The test checks that the remote note, the app’s own receipt and the sync cursor
-commit together. The receiving app’s local edit must stay queued through both
-exits. Once both apps restart, each must have one book with both notes, one
-receipt for the remote note and an empty outbox. Retrying must leave the server
+The other runs automatic sync in fresh child processes. The first app sends
+a note while the second is offline. Both then add notes offline using the
+same local ID for different notes on one shared book. The first app exits
+before sending, restarts and exits after the server accepts its write but
+before the client records the reply. The server repeats that entry.
+
+The second app exits during the first page, during the second page and
+after the pull commits. Each time, the test checks that remote notes, the
+app’s receipts and the sync cursor commit together and the local edit stays
+queued. After recovery each app must have one book with all three notes,
+one receipt per remote note and an empty outbox. Retrying must leave the server
 log unchanged. This runs in SQLite’s DELETE and WAL journal modes on one host.
 Physical devices and a deployed server are separate tests.
 
