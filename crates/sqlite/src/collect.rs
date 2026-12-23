@@ -547,21 +547,33 @@ impl Replica {
             } else {
                 None
             };
-            if items[i].waits {
+            if item.waits {
                 continue;
             }
-            let c = self.collection(items[i].idx);
+            let c = self.collection(item.idx);
             let name = c.name.clone();
-            let after = match &items[i].row {
+            let (after, dangling) = match &item.row {
                 Some(row) => {
-                    Some(self.row_gids(db, &items, &index, &mut names, items[i].idx, row)?)
+                    let (row, dangling) =
+                        self.row_gids(db, &items, &index, &mut names, item.idx, row)?;
+                    (Some(row), dangling)
                 }
-                None => None,
+                None => (None, Vec::new()),
             };
-            let item = &items[i];
             let found = match (item.keeps, item.mapped.as_ref()) {
                 (Some(_), Some(m)) => {
-                    let before = self.image_gids(db, c, &m.image)?;
+                    let mut before = self.image_gids(db, c, &m.image)?;
+                    // An unchanged local id can read as NULL solely because the target
+                    // disappeared. Its deletion already hides the reference. Sending a
+                    // write here would compete with a remote edit the application never
+                    // made locally. A change to a different missing id still clears it.
+                    if let Some(row) = &item.row {
+                        for &field in &dangling {
+                            if row.get(field) == m.image.get(field) {
+                                before.remove(field);
+                            }
+                        }
+                    }
                     plan::edits(&self.schema, &name, Some(&before), after.as_ref())
                 }
                 _ => {
@@ -661,6 +673,13 @@ impl Replica {
                 if let Some(g) = item.new {
                     touched.insert((name.clone(), g));
                 }
+            } else if !dangling.is_empty()
+                && let Some(g) = item.keeps
+            {
+                // A local id naming no row reads as NULL, so there may be no edit to send.
+                // Reconcile it anyway: leaving that id in the row and its image would make
+                // both name a new entity if the id were taken again.
+                touched.insert((name, g));
             }
             done.push(i);
         }
@@ -1507,29 +1526,35 @@ impl Replica {
         Ok(Gid::derive(&c.name, &values))
     }
 
-    /// A row in gid terms, through the mapping as it will be.
-    fn row_gids(
-        &self,
+    /// A row in gid terms, through the mapping as it will be, and the references
+    /// that read as NULL because their targets were missing.
+    fn row_gids<'a>(
+        &'a self,
         db: &Db,
         items: &[Item],
         index: &BTreeMap<(usize, String), usize>,
         names: &mut Names,
         idx: usize,
         row: &Row,
-    ) -> Result<Row> {
+    ) -> Result<(Row, Vec<&'a str>)> {
         let c = self.collection(idx);
         let mut out = row.clone();
+        let mut dangling = Vec::new();
         for f in &c.fields {
             if let (Some(t), Some(Value::Int(k))) = (self.target_of(c, &f.name), row.get(&f.name)) {
                 let value = match self.will(db, items, index, names, t, *k)? {
                     Named::Gid(g) => Value::Ref(g),
-                    _ => Value::Null,
+                    Named::Nothing => {
+                        dangling.push(f.name.as_str());
+                        Value::Null
+                    }
+                    Named::Waits => Value::Null,
                 };
                 out.insert(f.name.clone(), value);
             }
         }
         let _ = key_fields(c);
-        Ok(out)
+        Ok((out, dangling))
     }
 }
 

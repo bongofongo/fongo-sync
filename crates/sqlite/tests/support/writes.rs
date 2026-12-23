@@ -334,6 +334,24 @@ impl Writes {
                 };
                 if changed {
                     let cell = (at.0.clone(), at.1.clone(), f.name.clone());
+                    // With foreign keys off a write can name a row deleted before this
+                    // collect. The receiver must get NULL for an edit away from a live
+                    // target. On a new row or an already NULL field there is no edit.
+                    let value = match (&f.kind, &value) {
+                        (
+                            Kind::Ref {
+                                collection: t,
+                                owned: false,
+                            },
+                            Value::Int(local),
+                        ) if !current.contains_key(&(t.clone(), format!("[{local}]"))) => {
+                            if new_row || old.is_none_or(|row| held(row) == Value::Null) {
+                                continue;
+                            }
+                            Value::Null
+                        }
+                        _ => value,
+                    };
                     match (&f.kind, &value) {
                         (Kind::Ref { collection: t, .. }, Value::Int(local))
                             if !fresh.contains(&(t.clone(), format!("[{local}]"))) =>

@@ -403,8 +403,9 @@ impl Replica {
         Ok(wrote)
     }
 
-    /// Notes, for a bounded step, the rows a row it writes or removes named: one collected later
-    /// may make one of them again and find the row naming it.
+    /// Notes, for a bounded step, the rows named before and after a write. A later mark may
+    /// give a local id to a different entity. In particular, a merge can restore a reference
+    /// the application just cleared, making that reference point at the new entity.
     fn named_by(&self, cx: &mut Ctx, rows: &Rows, i: usize) {
         let s = &rows.slots[i];
         let (Some(image), true) = (&s.image, cx.watch.is_some()) else {
@@ -495,18 +496,23 @@ impl Replica {
     }
 
     /// A planned row's values as the table takes them: each reference as the local id of the
-    /// row it names. `None` if one names a row that is not there, or is a NaN, which SQLite
-    /// would store as NULL.
-    fn to_local(&self, rows: &Rows, idx: usize, row: &Row) -> Option<Row> {
-        let c = self.collection(idx);
+    /// row it names. A minted row may name itself in the insert that gives it `new_id`.
+    /// Only that insert may use the id until the write succeeds. Return `None` for any
+    /// missing target or a NaN, which SQLite would store as NULL.
+    fn to_local(&self, rows: &Rows, i: usize, row: &Row, new_id: Option<i64>) -> Option<Row> {
+        let c = self.collection(rows.slots[i].idx);
         let mut out = row.clone();
         for (f, value) in row {
             if matches!(value, Value::Real(r) if r.is_nan()) {
                 return None;
             }
             if let (Some(_), Value::Ref(g)) = (self.target_of(c, f), value) {
-                let s = &rows.slots[slot_of(*g)?];
-                out.insert(f.clone(), Value::Int(local_of(s.key.as_ref()?)?));
+                let target = slot_of(*g)?;
+                let local = match new_id {
+                    Some(id) if target == i => id,
+                    _ => local_of(rows.slots[target].key.as_ref()?)?,
+                };
+                out.insert(f.clone(), Value::Int(local));
             }
         }
         Some(out)
@@ -609,13 +615,10 @@ impl Replica {
         let db = cx.db;
         let idx = rows.slots[i].idx;
         let c = self.collection(idx);
-        let Some(values) = self.to_local(rows, idx, row) else {
-            return Ok(false);
-        };
         let mut names = Vec::new();
         let mut marks = Vec::new();
         let mut params = Vec::new();
-        let (key, local) = match &c.key {
+        let (key, local, values) = match &c.key {
             Key::Minted { column } => {
                 // The id depends on the highest mapped one, which collecting a removal lowers:
                 // a step takes every removal above the table's highest id with it.
@@ -637,18 +640,24 @@ impl Replica {
                 let Some(local) = self.free_id(db, &mut cx.sequence, c, column)? else {
                     return Ok(false);
                 };
+                let Some(values) = self.to_local(rows, i, row, Some(local)) else {
+                    return Ok(false);
+                };
                 names.push(quoted(column));
                 marks.push(format!("?{}", params.len() + 1));
                 params.push(Value::Int(local));
-                (minted_key(local), Value::Int(local))
+                (minted_key(local), Value::Int(local), values)
             }
             Key::Natural { fields } => {
+                let Some(values) = self.to_local(rows, i, row, None) else {
+                    return Ok(false);
+                };
                 let key: Vec<Value> = fields
                     .iter()
                     .map(|f| values.get(f).cloned().unwrap_or(Value::Null))
                     .collect();
                 match tables::natural_key(db, c, &key)? {
-                    Some(key) => (key, Value::Null),
+                    Some(key) => (key, Value::Null, values),
                     None => return Ok(false),
                 }
             }
@@ -706,6 +715,7 @@ impl Replica {
         s.image = Some(values);
         rows.existing.insert((idx, key.clone()), i);
         cx.touch(idx, &key, report, false);
+        self.named_by(cx, rows, i);
         Ok(true)
     }
 
@@ -714,9 +724,10 @@ impl Replica {
         let db = cx.db;
         let idx = rows.slots[i].idx;
         let c = self.collection(idx);
-        let (Some(values), Some(key)) =
-            (self.to_local(rows, idx, fields), rows.slots[i].key.clone())
-        else {
+        let (Some(values), Some(key)) = (
+            self.to_local(rows, i, fields, None),
+            rows.slots[i].key.clone(),
+        ) else {
             return Ok(false);
         };
         let mut image = rows.slots[i].image.clone().unwrap_or_default();
@@ -822,6 +833,7 @@ impl Replica {
             cx.touch(idx, &key, report, true);
         }
         cx.touch(idx, &now, report, false);
+        self.named_by(cx, rows, i);
         Ok(true)
     }
 
@@ -855,10 +867,14 @@ impl Replica {
             self.repoint(db, idx, gone, kept)?;
         }
         // A row still named by another waits with it: a table's ON DELETE action would otherwise
-        // remove or change, behind the kernel, a row whose own write was refused.
+        // remove or change, behind the kernel, a row whose own write was refused. A reference
+        // from the row being deleted goes away with it.
         if let (Some(local), Key::Minted { .. }) = (local_of(&key), &c.key) {
             for (referrer, field) in self.referring(idx) {
-                if !tables::rows_naming(db, self.collection(referrer), &field, local)?.is_empty() {
+                if tables::rows_naming(db, self.collection(referrer), &field, local)?
+                    .iter()
+                    .any(|other| referrer != idx || other != &key)
+                {
                     return Ok(false);
                 }
             }

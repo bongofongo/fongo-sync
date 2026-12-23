@@ -787,11 +787,45 @@ async fn a_row_replace_makes_at_its_own_key_with_recursive_triggers_is_an_edit()
     }
 }
 
-/// Found by `two_replicas_on_clocks_of_their_own_match_the_model` at the default seed: a row
-/// whose reference names the row itself. The replica that takes it holds it back for good, and
-/// with it every row that refers to it, while the model shows both.
+/// At GEN_SEED=424242 a row was made naming another deleted before the next
+/// collect. Its missing target reads as NULL, as does an edit to name the same target.
 #[tokio::test]
-#[ignore = "known fault: a row whose reference names itself never arrives on another replica"]
+async fn a_reference_whose_target_is_deleted_before_collect_arrives_as_null() {
+    let schema = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, r INTEGER REFERENCES t(id) ON DELETE SET NULL)",
+    ];
+    let mut peers = steady(2, &schema, || {
+        fongo_sync_sqlite::Registry::new(vec![
+            fongo_sync_sqlite::Collection::minted("t", "t", "id")
+                .field("name")
+                .reference("r", "t"),
+        ])
+        .unwrap()
+    })
+    .await;
+    let mut hub = Vec::new();
+    peers[0].run("PRAGMA foreign_keys = OFF").await;
+    peers[0]
+        .run("INSERT INTO t VALUES (5, 'kept', NULL), (6, 'gone', NULL), (7, 'edited', 5)")
+        .await;
+    support::peer::settle(&mut peers, &mut hub).await;
+    peers[0].run("INSERT INTO t VALUES (15, 'new', 6)").await;
+    peers[0].run("UPDATE t SET r = 6 WHERE id = 7").await;
+    peers[0].run("DELETE FROM t WHERE id = 6").await;
+    peers[0].push_in_steps(&mut hub, 1).await;
+    support::peer::settle(&mut peers, &mut hub).await;
+    let rows = support::peer::same_everywhere(
+        &mut peers,
+        "SELECT name || ' ' || ifnull(r, 'null') FROM t ORDER BY name",
+    )
+    .await;
+    assert_eq!(rows, ["edited null", "kept null", "new null"]);
+}
+
+/// Found by `two_replicas_on_clocks_of_their_own_match_the_model` at the default seed: a row
+/// whose reference names the row itself. The receiving replica used to hold it back for good,
+/// along with every row that referred to it. Give the sender ids the receiver will not use.
+#[tokio::test]
 async fn a_row_referring_to_itself_arrives_on_another_replica() {
     let schema =
         ["CREATE TABLE t (id INTEGER PRIMARY KEY, r INTEGER REFERENCES t(id) ON DELETE SET NULL)"];
@@ -802,11 +836,67 @@ async fn a_row_referring_to_itself_arrives_on_another_replica() {
         .unwrap()
     };
     let mut peers = steady(2, &schema, registry).await;
-    peers[0].run("INSERT INTO t (id, r) VALUES (1, NULL)").await;
-    peers[0].run("UPDATE t SET r = 1 WHERE id = 1").await;
+    peers[0]
+        .run("INSERT INTO t (id, r) VALUES (41, NULL)")
+        .await;
+    peers[0].run("UPDATE t SET r = 41 WHERE id = 41").await;
+    peers[0].run("INSERT INTO t (id, r) VALUES (42, 41)").await;
     let mut hub = Vec::new();
     support::peer::settle(&mut peers, &mut hub).await;
-    support::peer::same_everywhere(&mut peers, "SELECT id = r FROM t").await;
+    let rows = support::peer::same_everywhere(
+        &mut peers,
+        "SELECT CASE WHEN a.id = b.id THEN 'self' ELSE 'child' END
+           FROM t a JOIN t b ON a.r = b.id WHERE b.r = b.id ORDER BY 1",
+    )
+    .await;
+    assert_eq!(rows, ["child", "self"]);
+
+    peers[0].run("DELETE FROM t WHERE id = 41").await;
+    support::peer::settle(&mut peers, &mut hub).await;
+    let rows = support::peer::same_everywhere(&mut peers, "SELECT ifnull(r, 'null') FROM t").await;
+    assert_eq!(rows, ["null"]);
+}
+
+/// A failed insert must not give the row an id that another insert can use. In particular,
+/// the child could take that very id and end up pointing to itself.
+#[tokio::test]
+async fn a_refused_self_reference_keeps_its_child_waiting_until_retry() {
+    let schema = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, r INTEGER REFERENCES t(id) ON DELETE SET NULL)",
+    ];
+    let mut peers = steady(2, &schema, || {
+        fongo_sync_sqlite::Registry::new(vec![
+            fongo_sync_sqlite::Collection::minted("t", "t", "id")
+                .field("name")
+                .reference("r", "t"),
+        ])
+        .unwrap()
+    })
+    .await;
+    peers[0]
+        .run("INSERT INTO t VALUES (41, 'parent', 41), (42, 'child', 41)")
+        .await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER refuse BEFORE INSERT ON t WHEN NEW.name = 'parent'
+              BEGIN SELECT RAISE(ABORT, 'wait'); END",
+        )
+        .await;
+    let mut hub = Vec::new();
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(applied.held.len(), 2);
+    assert_eq!(peers[1].int("SELECT count(*) FROM t").await, 0);
+
+    peers[1].run("DROP TRIGGER refuse").await;
+    assert!(peers[1].apply(&[]).await.held.is_empty());
+    support::peer::settle(&mut peers, &mut hub).await;
+    let rows = support::peer::same_everywhere(
+        &mut peers,
+        "SELECT a.name || ':' || b.name FROM t a JOIN t b ON a.r = b.id ORDER BY a.name",
+    )
+    .await;
+    assert_eq!(rows, ["child:parent", "parent:parent"]);
 }
 
 /// Found by `one_replica_over_drawn_schemas_matches_the_model` at `GEN_SEED=424242`,
@@ -847,10 +937,8 @@ async fn a_natural_row_moved_into_a_key_another_left_is_made_again() {
 
 /// Found by `two_replicas_on_clocks_of_their_own_match_the_model` at `GEN_SEED=424242`,
 /// `GEN_CASES=2000`: a row refers to another, and the two are found to be one entity by their
-/// identity, so the reference comes to name its own group. As with a row naming itself, the
-/// replica that takes it holds it back for good.
+/// identity, so the reference comes to name its own group.
 #[tokio::test]
-#[ignore = "known fault: a reference that comes to name its own group by an identity merge never arrives on another replica"]
 async fn a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_replica() {
     let schema = [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, r INTEGER REFERENCES t(id) ON DELETE SET NULL)",
@@ -870,16 +958,16 @@ async fn a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_re
         .await;
     let mut hub = Vec::new();
     support::peer::settle(&mut peers, &mut hub).await;
-    support::peer::same_everywhere(&mut peers, "SELECT count(*) FROM t").await;
+    let rows =
+        support::peer::same_everywhere(&mut peers, "SELECT CAST(id = r AS TEXT) FROM t").await;
+    assert_eq!(rows, ["1"]);
 }
 
 /// Found by the intent ledger. A greatest-value reference
 /// names a row that is then deleted, which sets the reference to NULL, and made again at the
-/// same id. Collected in steps, the first step writes the old target's local id back into the
-/// referring row, which now names the row made again, and a later step sends that reference,
-/// which the application never made. A whole collect, or a last-writer-wins reference, is right.
+/// same id. A step used to write the old target's local id back into the referring row,
+/// making a later step send a reference to the new row that the application never made.
 #[tokio::test]
-#[ignore = "known fault: a collect in steps writes a greatest-value reference back to a deleted row's id, now another row"]
 async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
     let mut c = fongo_sync_sqlite::Collection::minted("t", "t", "id");
     let mut r = fongo_sync_sqlite::Field::new(

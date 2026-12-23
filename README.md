@@ -4,7 +4,7 @@ A sync kernel for local-first applications. Each device keeps its own SQLite dat
 field-level changes with the others; devices that have seen the same changes hold the same data,
 but for what this README states otherwise: rows a device holds back and reports, rows that wait
 on each other through NOT NULL columns, what an application's own trigger writes while the kernel
-applies a change, and, with foreign keys off, a reference to an id taken again. The kernel knows
+applies a change, and stale references left by older builds with foreign keys off. The kernel knows
 nothing about any particular application.
 
 | crate | holds |
@@ -122,9 +122,27 @@ decides and are not refused.
 Each collection in the registry is a table with a key: minted (a local integer id the kernel maps
 to a global one) or natural (key fields every replica derives the same id from). Its fields are
 plain values or references to minted collections, merged by clock or by greatest value; a
-reference may own its row, which then goes with its target. An install or resume checks the
-tables against the registry and refuses, with `Error::Registry` and changing nothing, what they
-cannot carry: a table that is not one of the main database, that a temporary table or view of
+reference may own its row, which then goes with its target. A reference without ownership may
+name the row itself, even when two rows become one through an identity. Each replica inserts
+such a row with its own local id in the reference.
+
+With foreign keys off, a write can name a row that is gone by the time the write is collected.
+For a nullable reference the collect clears the local id so that a new row at that id
+does not inherit the reference. Changing the reference from a live target to a missing one
+sends NULL. Leaving it unchanged while editing another field sends no write to the reference,
+so a reassignment on another replica still takes effect.
+Older builds could leave the id in the row and its stored image. If the id has already been
+reused, the kernel cannot tell whether the application meant to name the new row.
+
+Keep foreign keys on for tables that rely on `ON DELETE CASCADE`. With cascades off,
+deleting an owner and moving its child to a new primary key can leave the new record with
+no owner to send. If its owner column refuses NULL, both replicas report the child in
+`Applied::held`. Assign it a different, existing owner on the replica that still has the row
+and sync again. Reusing the deleted owner's local id alone does not repair the reference.
+
+An install or resume checks the tables against the registry and refuses, with
+`Error::Registry` and changing nothing, what they cannot carry: a table that is not one of
+the main database, that a temporary table or view of
 the same name hides, or that two collections name; a
 minted key that is not the table's `INTEGER PRIMARY KEY`; a natural key that neither the rowid
 nor a unique index over some of its columns holds unique (a partial index does not count), or

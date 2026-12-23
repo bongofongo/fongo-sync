@@ -322,6 +322,52 @@ async fn an_update_naming_the_key_that_keeps_it_is_an_edit() {
     }
 }
 
+/// GEN_SEED=424242 marked a row for an unrelated write after its target disappeared.
+/// Sending a NULL for the untouched reference would override another replica's edit.
+#[tokio::test]
+async fn editing_another_field_after_deleting_a_target_preserves_a_remote_reassignment() {
+    let schema = &["CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT,
+                     r INTEGER REFERENCES t(id) ON DELETE SET NULL)"];
+    let world = World::new(5);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, || {
+        Registry::new(vec![
+            Collection::minted("t", "t", "id")
+                .field("name")
+                .reference("r", "t"),
+        ])
+        .unwrap()
+    })
+    .await;
+    peers[0].run("PRAGMA foreign_keys = OFF").await;
+    peers[0]
+        .run("INSERT INTO t VALUES (1, 'gone', NULL), (2, 'kept', NULL), (3, 'old', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+
+    world.later(5);
+    peers[1]
+        .run("UPDATE t SET r = (SELECT id FROM t WHERE name = 'kept') WHERE name = 'old'")
+        .await;
+    peers[1].push(&mut hub).await;
+    world.later(5);
+    peers[0].run("DELETE FROM t WHERE id = 1").await;
+    peers[0].run("UPDATE t SET name = 'new' WHERE id = 3").await;
+    let sent = peers[0].push(&mut hub).await;
+    assert!(sent.iter().all(|ch| ch.field != "r"), "{sent:?}");
+    assert_eq!(
+        peers[0].int("SELECT r IS NULL FROM t WHERE id = 3").await,
+        1
+    );
+    settle(&mut peers, &mut hub).await;
+    let rows = same_everywhere(
+        &mut peers,
+        "SELECT a.name || ' on ' || b.name FROM t a JOIN t b ON b.id = a.r",
+    )
+    .await;
+    assert_eq!(rows, ["new on kept"]);
+}
+
 // What the application's triggers write while the kernel writes is not captured. These two
 // state that limit: the write stays on the replica whose trigger made it and is never sent.
 

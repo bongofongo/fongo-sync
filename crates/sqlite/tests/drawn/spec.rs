@@ -12,10 +12,6 @@ use proptest::sample::select;
 pub const KEYWORDS: &[&str] = &["order", "group", "key", "value", "index"];
 const BAD_NAMES: &[&str] = &["bad name", "9lives", "$deleted", "a-b", ""];
 
-/// Foreign keys off with references loses references (an ignored test in `steps.rs`); drawn only
-/// once the kernel refuses such a connection or handles it.
-pub const FOREIGN_KEYS_OFF_WITH_REFERENCES: bool = false;
-
 /// Where every column of a unique index refuses NULL, rows swapping values cannot be written one
 /// at a time and wait for the application
 /// (`rows_swapping_values_of_a_unique_column_refusing_null_arrive`).
@@ -62,11 +58,6 @@ pub const NEGATIVE_IDENTITY_VALUES: bool = false;
 /// application cannot make such a row. Untested: one replica's collect merging rows of a
 /// collection that has both an identity no index enforces and a set written together.
 pub const UNINDEXED_IDENTITY_WITH_SETS: bool = false;
-
-/// A row whose reference names its own group, as one does once an identity merges it with the
-/// row it refers to, never arrives on another replica: a collection that refers to itself has no
-/// identity (`a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_replica`).
-pub const SELF_REFERENCES_WITH_IDENTITIES: bool = false;
 
 /// A limit of the harness, not of the kernel. `support::writes::Writes` takes a reference to a
 /// row remade at its id as naming only the
@@ -395,14 +386,6 @@ impl CollSpec {
     }
 }
 
-impl Spec {
-    pub fn has_references(&self) -> bool {
-        self.collections
-            .iter()
-            .any(|c| c.fields.iter().any(|f| f.reference.is_some()) || !c.dependents.is_empty())
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Drawing.
 
@@ -610,9 +593,8 @@ fn focus(profile: Profile) -> Vec<CollSpec> {
         field("f1", Affinity::Integer, &[0, 1, 3], true, None),
         field("f2", Affinity::Text, &[1, 2], false, None),
     ];
-    // A greatest-value reference, with several replicas only: a replica holding one collects
-    // whole, and one replica's stepped collects need the shape too. A first pick of 0 keeps it
-    // one (see `repair`).
+    // In the two-replica cases the two collections refer to each other. A first pick
+    // of 0 keeps the reference merged by greatest value (see `repair`).
     if profile.replicas > 1 {
         held.fields
             .push(field("f3", Affinity::Integer, &[0], true, Some((1, false))));
@@ -951,13 +933,6 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
                 }
             }
         }
-        let refers_to_itself = c
-            .fields
-            .iter()
-            .any(|f| f.reference.is_some_and(|(t, _)| t == i));
-        if refers_to_itself && !SELF_REFERENCES_WITH_IDENTITIES {
-            c.identities.clear();
-        }
     }
     if !UNINDEXED_IDENTITY_ON_REFERENCED && !spec.focused {
         let referenced: BTreeSet<usize> = spec
@@ -1016,7 +991,15 @@ pub fn repair(mut spec: Spec, profile: Profile) -> Spec {
             }),
         }
     }
-    if spec.has_references() && !FOREIGN_KEYS_OFF_WITH_REFERENCES {
+    // Draw nullable references with foreign keys both on and off. For owners and local
+    // dependents the scripts rely on SQLite carrying out the declared delete actions:
+    // otherwise an application can move a child to a new key after deleting its required
+    // owner, leaving it with no owner the kernel can send.
+    if spec
+        .collections
+        .iter()
+        .any(|c| !c.dependents.is_empty() || (0..c.fields.len()).any(|i| c.owns_through(i)))
+    {
         spec.foreign_keys = true;
     }
     spec
