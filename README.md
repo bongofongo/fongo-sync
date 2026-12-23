@@ -1598,11 +1598,20 @@ resume from the committed changes.
 
 A scheduler can report `Status::Idle` after a successful sync while SQLite
 still has rows waiting. Read `library.found_for(library_id).await?` after
-a background sync or on reopen. Its `Found::waiting` counts entities still held at the
-end of the last successful round, including those whose notices were read.
+a background sync or on reopen. Its `Found::waiting` counts entities still
+held at the end of the last successful round, including those whose notices
+were read.
 `Some(0)` means that round left none waiting. Older builds saved no count
 (`None`). Use the sync report for individual reasons. A failed round can
 commit changes without updating this snapshot.
+
+Check `Found::more` separately. Even with zero waiting rows, `Some(true)`
+means the client needed another round to read or check the log. The app
+runs it automatically during sync. If interrupted, sync again to continue
+from the saved cursor. `Found::sending_elsewhere == Some(true)` means
+another sync had claimed the upload. Retry soon in case that sender
+stopped. Both flags describe the saved round and are `None` for older
+reports. Neither flag guarantees the device is up to date.
 
 To try two app instances on one machine, run
 `cargo test --locked -p fongo-sync-app --test membership two_apps_recover`.

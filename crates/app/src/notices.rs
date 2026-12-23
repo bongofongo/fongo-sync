@@ -219,6 +219,16 @@ pub struct Found {
     /// not change this count. Older builds did not record it (`None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<usize>,
+    /// The client needs another round to continue reading or checking the log
+    /// ([`SyncReport::more`]). The app normally runs it immediately, but it
+    /// may fail or be interrupted. Older reports have no value (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<bool>,
+    /// Another sync was sending local changes when this round tried to send
+    /// ([`SyncReport::sending_elsewhere`]). This describes the saved round,
+    /// not whether a sender is still running. Older reports have no value (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sending_elsewhere: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -701,6 +711,8 @@ pub(crate) fn found_of(report: &SyncReport, at: i64, library: LibraryId) -> Foun
         needs_update: report.newer.is_some(),
         blocked: report.blocked.is_some(),
         waiting: Some(report.applied.waiting),
+        more: Some(report.more),
+        sending_elsewhere: Some(report.sending_elsewhere),
     }
 }
 

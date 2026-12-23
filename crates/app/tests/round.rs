@@ -1376,6 +1376,61 @@ async fn a_long_pull_takes_rounds_each_carrying_what_the_last_held() {
     assert_eq!(titles(&b).await, ["Middlemarch"]);
 }
 
+/// The first round commits even if the next one fails before it reads
+/// anything. Its saved status must tell a reopened app to keep reading.
+#[tokio::test]
+async fn an_interrupted_long_pull_records_more_until_the_last_page_arrives() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let id = first.library_id();
+    let a = shelf("interrupted-long-a", first.clone()).await;
+    let mut b = shelf("interrupted-long-b", join(&server, &first).await.unwrap()).await;
+    a.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.sync(&server).await.unwrap();
+    // Pad the first round with unreadable envelopes. The second book
+    // must only reach the receiver after it resumes at the saved cursor.
+    for _ in server.log_len()..1_000 {
+        server.append_raw(&[0; 8]);
+    }
+    a.exec("INSERT INTO books (title) VALUES ('Romola')").await;
+    a.sync(&server).await.unwrap();
+    server.page_batches(1);
+    server.drop_at(Endpoint::Read, 1_001);
+    let failed = b.sync(&server).await;
+    assert!(
+        matches!(
+            failed,
+            Err(SyncError::Client(fongo_sync_client::Error::Transport(_)))
+        ),
+        "{failed:?}"
+    );
+    b.library = open(config(&b.dir), ()).await;
+    let partial = b.library.found_for(id).await.unwrap().unwrap();
+    assert_eq!(partial.more, Some(true));
+    assert_eq!(partial.waiting, Some(0));
+    assert_eq!(titles(&b).await, ["Middlemarch"]);
+    assert_eq!(
+        fongo_sync_client::cursor(&mut b.conn().await, id)
+            .await
+            .unwrap(),
+        1_000
+    );
+    let reads = server.count(Endpoint::Read);
+    b.sync(&server).await.unwrap();
+    // One page verifies the saved cursor and one delivers the last book.
+    assert_eq!(server.count(Endpoint::Read) - reads, 2);
+    assert_eq!(
+        fongo_sync_client::cursor(&mut b.conn().await, id)
+            .await
+            .unwrap(),
+        1_001
+    );
+    assert_eq!(titles(&b).await, ["Middlemarch", "Romola"]);
+    let complete = b.library.found_for(id).await.unwrap().unwrap();
+    assert_eq!(complete.more, Some(false));
+}
+
 /// Capture left suspended, as by an open stopped before it resumed it, is resumed by the round,
 /// and what was written meanwhile is sent.
 #[tokio::test]
@@ -1665,6 +1720,8 @@ async fn sync_beside_another(name: &str, elsewhere_rounds: u32) -> Synced {
         entered: Notify::new(),
         open: Notify::new(),
     });
+    let id = first.library_id();
+    let observer = opening(quick).await;
     let beside = tokio::spawn({
         let (gated, credentials) = (gated.clone(), first.clone());
         let server = server.clone();
@@ -1682,8 +1739,15 @@ async fn sync_beside_another(name: &str, elsewhere_rounds: u32) -> Synced {
     server.held().await;
     gated.open.notify_one();
     let beside = beside.await.unwrap().unwrap();
+    let found = observer.found_for(id).await.unwrap().unwrap();
+    assert_eq!(
+        found.sending_elsewhere,
+        Some(beside.last().unwrap().sending_elsewhere)
+    );
     server.release();
     sending.await.unwrap().unwrap();
+    let finished = observer.found_for(id).await.unwrap().unwrap();
+    assert_eq!(finished.sending_elsewhere, Some(false));
     beside
 }
 
