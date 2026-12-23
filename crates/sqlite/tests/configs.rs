@@ -4646,3 +4646,122 @@ async fn replace_capture_reports_unsupported_indexes_and_stale_triggers() {
         Err(Error::Suspended)
     ));
 }
+
+/// A child created offline needs a parent that the other device deleted.
+/// Its reference does not imply ownership, so deleting the parent must
+/// wait instead of letting SQLite cascade through the child.
+#[tokio::test]
+async fn a_required_reference_holds_the_delete_until_reassigned() {
+    let schema = &[
+        "CREATE TABLE parents(id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE children(id INTEGER PRIMARY KEY,
+            parent INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("parents", "parents", "id").field("name"),
+            Collection::minted("children", "children", "id").reference("parent", "parents"),
+        ])
+        .unwrap()
+    };
+    let world = World::new(26);
+    let mut peers = peers_in(&world, 2, schema, registry).await;
+    let mut hub = Vec::new();
+    peers[0].run("INSERT INTO parents VALUES (1,'old')").await;
+    settle(&mut peers, &mut hub).await;
+    let old = peers[0].gid("parents", 1).await;
+    world.later(5);
+    peers[0].run("INSERT INTO children VALUES (1,1)").await;
+    peers[0].push(&mut hub).await;
+    let child = peers[0].gid("children", 1).await;
+    peers[1].run("DELETE FROM parents").await;
+    peers[1].push(&mut hub).await;
+    let joined = "SELECT name FROM children JOIN parents ON parent=parents.id";
+    for _ in 0..2 {
+        let kept = peers[0].pull(&hub).await;
+        let absent = peers[1].pull(&hub).await;
+        assert_eq!(kept.waiting, 2, "{kept:?}");
+        assert_eq!(absent.waiting, 1, "{absent:?}");
+        assert!(
+            kept.held
+                .iter()
+                .any(|row| row.gid == old && row.reason == Some(HeldReason::StillReferenced)),
+            "{kept:?}"
+        );
+        for applied in [&kept, &absent] {
+            assert!(
+                applied.held.iter().any(|row| row.gid == child
+                    && row.reason
+                        == Some(HeldReason::Sqlite {
+                            code: libsqlite3_sys::SQLITE_CONSTRAINT_NOTNULL
+                        })),
+                "{applied:?}"
+            );
+        }
+        assert_eq!(peers[0].lines(joined).await, ["old"]);
+        assert!(peers[1].lines(joined).await.is_empty());
+    }
+    world.later(5);
+    peers[0].run("INSERT INTO parents VALUES (2,'new')").await;
+    peers[0].run("UPDATE children SET parent=2").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, joined).await, ["new"]);
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT name FROM parents").await,
+        ["new"]
+    );
+    for p in &mut peers {
+        assert!(p.apply(&[]).await.held.is_empty());
+        assert_eq!(p.gid("children", 1).await, child);
+    }
+}
+
+/// A self-reference vanishes with the deleted row. A second row in the
+/// same table must still block deletion until its own write succeeds.
+#[tokio::test]
+async fn a_self_reference_does_not_hide_another_row_blocking_a_delete() {
+    let schema = &[
+        "CREATE TABLE nodes(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES nodes(id) ON DELETE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("nodes", "nodes", "id").reference("parent", "nodes"),
+        ])
+        .unwrap()
+    };
+    let world = World::new(27);
+    let mut peers = peers_in(&world, 2, schema, registry).await;
+    let mut hub = Vec::new();
+    peers[0].run("INSERT INTO nodes VALUES (1,1)").await;
+    settle(&mut peers, &mut hub).await;
+    let root = peers[0].gid("nodes", 1).await;
+    peers[0].run("INSERT INTO nodes VALUES (2,1)").await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    peers[1]
+        .run(
+            "CREATE TRIGGER keep_parent BEFORE UPDATE OF parent ON nodes
+        WHEN NEW.parent IS NULL BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .await;
+    peers[0]
+        .run("UPDATE nodes SET parent=NULL WHERE id=2")
+        .await;
+    peers[0].run("DELETE FROM nodes WHERE id=1").await;
+    peers[0].push(&mut hub).await;
+    let held = peers[1].pull(&hub).await;
+    assert!(
+        held.held
+            .iter()
+            .any(|row| row.gid == root && row.reason == Some(HeldReason::StillReferenced)),
+        "{held:?}"
+    );
+    assert_eq!(peers[1].int("SELECT count(*) FROM nodes").await, 2);
+    peers[1].run("DROP TRIGGER keep_parent").await;
+    assert!(peers[1].apply(&[]).await.held.is_empty());
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT coalesce(parent,'none') FROM nodes").await,
+        ["none"]
+    );
+}

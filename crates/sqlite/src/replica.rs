@@ -333,6 +333,10 @@ pub enum HeldReason {
     /// a distinct value and sync it to the other replicas before restoring the
     /// desired value.
     ConstraintCycle,
+    /// Another row in a registered table still refers to this local row.
+    /// Deletion waits so a cascade cannot discard that row. Check for a
+    /// held reference that needs a live target, then sync its reassignment.
+    StillReferenced,
     /// SQLite refused the insert, update or delete. The extended result code
     /// distinguishes, for example, a unique constraint from a trigger abort.
     /// The database's error message may contain application data and is omitted.

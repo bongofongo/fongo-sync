@@ -301,6 +301,18 @@ so a reassignment on another replica still takes effect.
 Older builds could leave the id in the row and its stored image. If the id has already been
 reused, the kernel cannot tell whether the application meant to name the new row.
 
+If another row in a registered table still points to a row sync needs to
+delete, the deletion waits with `HeldReason::StillReferenced`. This keeps
+SQLite from cascading a delete through a row whose update failed. A row
+that points only to itself can still be deleted.
+
+For example, one device adds a child with a required, non-owning reference
+while another deletes the parent offline. The child cannot accept NULL
+and reports `SQLITE_CONSTRAINT_NOTNULL`. The device that still has the
+parent also reports its deletion as `StillReferenced`. On that device,
+assign the child to a live parent and sync both devices. The child keeps
+its sync ID and the old parent can then be removed.
+
 Keep foreign keys on for tables that rely on `ON DELETE CASCADE`. With cascades off,
 deleting an owner and moving its child to a new primary key can leave the new record with
 no owner to send. If its owner column refuses NULL, both replicas report the child in

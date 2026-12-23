@@ -925,12 +925,22 @@ impl Replica {
         // A row still named by another waits with it: a table's ON DELETE action would otherwise
         // remove or change, behind the kernel, a row whose own write was refused. A reference
         // from the row being deleted goes away with it.
-        if let (Some(local), Key::Minted { .. }) = (local_of(&key), &c.key) {
+        if let (Some(local), Key::Minted { column }) = (local_of(&key), &c.key) {
             for (referrer, field) in self.referring(idx) {
-                if tables::rows_naming(db, self.collection(referrer), &field, local)?
-                    .iter()
-                    .any(|other| referrer != idx || other != &key)
-                {
+                // One other row is enough to block the delete. Exclude a
+                // self-reference before limiting the lookup.
+                let other = if referrer == idx {
+                    format!(" AND {} <> ?1", quoted(column))
+                } else {
+                    String::new()
+                };
+                let sql = format!(
+                    "SELECT 1 FROM {} WHERE {} = ?1{other} LIMIT 1",
+                    main_table(&self.collection(referrer).table),
+                    quoted(&field),
+                );
+                if !db.query(&sql, &[Value::Int(local)])?.is_empty() {
+                    rows.slots[i].note_hold(cx, HeldReason::StillReferenced);
                     return Ok(false);
                 }
             }
