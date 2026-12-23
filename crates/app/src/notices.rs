@@ -1041,7 +1041,21 @@ async fn unseen(
         return Ok(Unseen { version, count: 0 });
     }
     let mut count = 0;
-    visible_unread(conn, version, None, |_| count += 1).await?;
+    // No display order is needed for the badge. Map to () so the result
+    // takes constant space even with an unbounded unread conflict history.
+    sqlx::query(&format!(
+        "SELECT data FROM main.{NOTICES} WHERE seen < rev AND rev <= ?1"
+    ))
+    .bind(version)
+    .try_map(|row: sqlx::sqlite::SqliteRow| {
+        if decode(row.try_get(0)?).is_some() {
+            count += 1;
+        }
+        Ok(())
+    })
+    .fetch_all(conn)
+    .await
+    .map_err(NoticesError::Database)?;
     Ok(Unseen { version, count })
 }
 
@@ -1250,49 +1264,55 @@ fn decode(data: &str) -> Option<Told> {
     told_from(serde_json::from_str(data).ok()?)
 }
 
-/// Count all visible unread notices in one pass, or visit one page starting
-/// at `from` for acknowledgement. Continue past the last row examined even
-/// when every notice on the page belongs to a newer build.
-async fn visible_unread(
+#[derive(Clone, Copy)]
+enum Listing {
+    All,
+    Unseen,
+}
+
+/// Seek by revision and ID even within a large telling. Advance past every
+/// row examined, including notices only a newer build understands.
+async fn scan_page(
     conn: &mut SqliteConnection,
+    listing: Listing,
     up_to: i64,
-    from: Option<i64>,
-    mut visit: impl FnMut(i64) + Send,
-) -> Result<Option<i64>, NoticesError> {
-    let mut next = None;
-    // Mapping to () keeps the full count independent of the number of rows.
-    let scanned = sqlx::query(&format!(
-        "SELECT id, data FROM main.{NOTICES}
-         WHERE id >= ?2 AND seen < rev AND rev <= ?1 ORDER BY id LIMIT ?3"
+    before: Option<Shown>,
+    take: usize,
+    mut visit: impl FnMut(Shown, &sqlx::sqlite::SqliteRow) -> Result<(), sqlx::Error> + Send,
+) -> Result<Option<Shown>, NoticesError> {
+    let filter = match listing {
+        Listing::All => "",
+        Listing::Unseen => "AND seen < rev",
+    };
+    let comparison = if before.is_some() { "<" } else { "<=" };
+    let position = before.unwrap_or(Shown {
+        rev: up_to,
+        id: i64::MAX,
+    });
+    let mut last = None;
+    // A tuple comparison can scan every preceding ID in a large telling.
+    let rows = sqlx::query(&format!(
+        "SELECT id, rev, seen, at, data FROM main.{NOTICES}
+         WHERE rev = ?1 AND id {comparison} ?2 {filter}
+         UNION ALL
+         SELECT id, rev, seen, at, data FROM main.{NOTICES} WHERE rev < ?1 {filter}
+         ORDER BY rev DESC, id DESC LIMIT ?3"
     ))
-    .bind(up_to)
-    .bind(from.unwrap_or(i64::MIN))
-    .bind(if from.is_some() {
-        MARK_BATCH as i64
-    } else {
-        -1
-    })
+    .bind(position.rev)
+    .bind(position.id)
+    .bind(i64::try_from(take).unwrap_or(i64::MAX))
     .try_map(|row: sqlx::sqlite::SqliteRow| {
-        let id: i64 = row.try_get(0)?;
-        next = id.checked_add(1);
-        if decode(row.try_get(1)?).is_some() {
-            visit(id);
-        }
-        Ok(())
+        let shown = Shown {
+            id: row.try_get(0)?,
+            rev: row.try_get(1)?,
+        };
+        last = Some(shown);
+        visit(shown, &row)
     })
     .fetch_all(conn)
     .await
     .map_err(NoticesError::Database)?;
-    Ok(if from.is_some() && scanned.len() == MARK_BATCH {
-        next
-    } else {
-        None
-    })
-}
-
-enum Listing {
-    All,
-    Unseen,
+    Ok(if rows.len() == take { last } else { None })
 }
 
 async fn list(
@@ -1304,51 +1324,32 @@ async fn list(
     if readable(conn).await?.is_none() || limit == 0 {
         return Ok(Vec::new());
     }
-    let filter = match listing {
-        Listing::All => "",
-        Listing::Unseen => "AND seen < rev",
-    };
     let mut notices = Vec::new();
     let mut take = limit;
     loop {
-        let comparison = if before.is_some() { "<" } else { "<=" };
-        let position = before.unwrap_or(Shown {
-            rev: i64::MAX,
-            id: i64::MAX,
-        });
-        // Seek within a shared revision as well as across revisions.
-        // A tuple comparison can scan every preceding ID in a large telling.
-        let rows = sqlx::query(&format!(
-            "SELECT id, rev, seen, at, data FROM main.{NOTICES}
-             WHERE rev = ?1 AND id {comparison} ?2 {filter}
-             UNION ALL
-             SELECT id, rev, seen, at, data FROM main.{NOTICES} WHERE rev < ?1 {filter}
-             ORDER BY rev DESC, id DESC LIMIT ?3"
-        ))
-        .bind(position.rev)
-        .bind(position.id)
-        .bind(i64::try_from(take).unwrap_or(i64::MAX))
-        .try_map(|row: sqlx::sqlite::SqliteRow| {
-            let id = row.try_get(0)?;
-            let rev = row.try_get(1)?;
-            before = Some(Shown { id, rev });
-            if notices.len() < limit
-                && let Some(told) = decode(row.try_get(4)?)
-            {
-                notices.push(Notice {
-                    id,
-                    rev,
-                    at: row.try_get(3)?,
-                    seen: row.try_get::<i64, _>(2)? >= rev,
-                    told,
-                });
-            }
-            Ok(())
-        })
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(NoticesError::Database)?;
-        if notices.len() == limit || rows.len() < take {
+        before = scan_page(
+            conn,
+            listing,
+            i64::MAX,
+            before,
+            take,
+            |Shown { id, rev }, row| {
+                if notices.len() < limit
+                    && let Some(told) = decode(row.try_get(4)?)
+                {
+                    notices.push(Notice {
+                        id,
+                        rev,
+                        at: row.try_get(3)?,
+                        seen: row.try_get::<i64, _>(2)? >= rev,
+                        told,
+                    });
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        if notices.len() == limit || before.is_none() {
             return Ok(notices);
         }
         // Unknown notices do not fill a page. Skip long runs of them
@@ -1461,25 +1462,28 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
             }
         }
         Mark::UpTo(up_to) => {
-            let mut ids = Vec::with_capacity(MARK_BATCH);
-            let mut next = Some(i64::MIN);
-            while next.is_some() {
-                ids.clear();
-                next = visible_unread(&mut tx, up_to, next, |id| ids.push(id)).await?;
-                if ids.is_empty() {
-                    continue;
+            let mut pairs = Vec::with_capacity(MARK_BATCH);
+            let mut before = None;
+            loop {
+                pairs.clear();
+                before = scan_page(
+                    &mut tx,
+                    Listing::Unseen,
+                    up_to,
+                    before,
+                    MARK_BATCH,
+                    |shown, row| {
+                        if decode(row.try_get(4)?).is_some() {
+                            pairs.push([shown.id, shown.rev]);
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
+                changed += mark_batch(&mut tx, &pairs).await?;
+                if before.is_none() {
+                    break;
                 }
-                changed += sqlx::query(&format!(
-                    "UPDATE main.{NOTICES} SET seen = rev WHERE rev <= ?3 AND seen < rev
-                       AND id IN ({POSITIONS} SELECT json_extract(?1, '$[' || i || ']') FROM shown)"
-                ))
-                .bind(serde_json::json!(ids).to_string())
-                .bind(ids.len() as i64)
-                .bind(up_to)
-                .execute(&mut *tx)
-                .await
-                .map_err(NoticesError::Database)?
-                .rows_affected();
             }
         }
     }
@@ -1656,6 +1660,40 @@ mod tests {
             costs[1].0 <= costs[0].0 * 2 && costs[1].1 <= costs[0].1 * 2,
             "{costs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn marking_an_old_revision_skips_newer_unread_notices() {
+        let mut costs = Vec::new();
+        for count in [100, 10000] {
+            let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+            create(&mut conn).await.unwrap();
+            sqlx::query(
+                r#"WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
+                INSERT INTO fongo_app_notices (id, kind, key, rev, at, data)
+                SELECT n, 'conflict', n, CASE WHEN n = 1 THEN 1 ELSE 2 END, 0,
+                    '{"told":"conflict","collection":"books","field":"title","remote_won":false}'
+                FROM rows"#,
+            )
+            .bind(count)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            set_version(&mut conn, 2).await.unwrap();
+            let work = count_instructions(&mut conn).await;
+            mark_on(&mut conn, Mark::UpTo(1)).await.unwrap();
+            costs.push(work.load(Ordering::Relaxed));
+            let seen: Vec<i64> =
+                sqlx::query_scalar("SELECT id FROM fongo_app_notices WHERE seen >= rev")
+                    .fetch_all(&mut conn)
+                    .await
+                    .unwrap();
+            assert_eq!(seen, [1]);
+        }
+        eprintln!(
+            "SQLite instructions for an old acknowledgement at 100 and 10,000 notices: {costs:?}"
+        );
+        assert!(costs[1] <= costs[0] * 2, "{costs:?}");
     }
 
     #[tokio::test]

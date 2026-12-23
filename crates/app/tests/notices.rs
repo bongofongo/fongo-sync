@@ -1466,9 +1466,11 @@ async fn marking_many_conflicts_seen_commits_once() {
     let shown: Vec<_> = listing.iter().map(Notice::shown).collect();
     a.exec(
         "CREATE TRIGGER refuse_last BEFORE UPDATE OF seen ON fongo_app_notices
-            WHEN NEW.id = 601 BEGIN SELECT RAISE(ABORT, 'last'); END",
+            WHEN (SELECT count(*) FROM fongo_app_notices WHERE seen >= rev) = 600
+            BEGIN SELECT RAISE(ABORT, 'last'); END",
     )
     .await;
+    // Fail on the last update regardless of the order each method visits the IDs.
     // Each method must undo the first batch when the second fails.
     let start = std::time::Instant::now();
     assert!(a.library.mark_seen_if_unchanged(&listing).await.is_err());
