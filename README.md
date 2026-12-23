@@ -1078,7 +1078,10 @@ After a transfer error releases the file, the next run resumes from the last
 durable chunk. If a restored partial file is shorter than the recorded progress,
 the client keeps its complete chunks and downloads the missing tail. Every
 chunk it writes is synced before progress is recorded. The final check covers
-both the retained and newly downloaded bytes.
+both the retained and newly downloaded bytes. If the store becomes unavailable
+during this check, the next run can verify the complete local copy even if
+the server has since lost the attachment. The run still needs the server’s
+capabilities response with file support enabled.
 
 A download is assembled in a partial file named by the content and a random token the client
 makes, and recorded on the file's queue row. The store must write a partial file only through

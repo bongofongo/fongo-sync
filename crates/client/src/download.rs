@@ -589,19 +589,41 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     };
     let info = BlobInfo::from(layout);
     let id = run.id(&file);
-    match run.get(Route::Blob(library, id)).await? {
-        Ok(body) => match serde_json::from_slice::<BlobInfo>(&body) {
-            Ok(answered) if answered == info => {}
-            _ => return Ok(damaged()),
-        },
-        Err(ErrorCode::BlobNotFound | ErrorCode::BlobIncomplete) => return Ok(not_on_server()),
-        Err(code) => return Err(refused(code)),
-    }
-    let mut partial = store.partial(&file, token).await.map_err(store_error)?;
+    let open_partial = async || {
+        let mut partial = store.partial(&file, token).await.map_err(store_error)?;
+        let len = partial.length().await.map_err(store_error)?;
+        Ok::<_, Error>((partial, len))
+    };
+    // A store failure during verification can leave all the bytes here
+    // even if the server has since lost them. For new downloads, keep
+    // checking the server before creating any partial file.
+    let local = if claim.chunks_done == info.chunks {
+        Some(open_partial().await?)
+    } else {
+        None
+    };
+    let (mut partial, len) = match local {
+        Some((partial, len)) if len >= file.size => (partial, len),
+        other => {
+            match run.get(Route::Blob(library, id)).await? {
+                Ok(body) => match serde_json::from_slice::<BlobInfo>(&body) {
+                    Ok(answered) if answered == info => {}
+                    _ => return Ok(damaged()),
+                },
+                Err(ErrorCode::BlobNotFound | ErrorCode::BlobIncomplete) => {
+                    return Ok(not_on_server());
+                }
+                Err(code) => return Err(refused(code)),
+            }
+            match other {
+                Some(opened) => opened,
+                None => open_partial().await?,
+            }
+        }
+    };
     let chunk_len = FILE_CHUNK_LEN as u64;
     let mut done = claim.chunks_done.min(info.chunks);
     let want = (done * chunk_len).min(file.size);
-    let len = partial.length().await.map_err(store_error)?;
     if len < want {
         // A restored partial may lag the queue. Keep only complete chunks
         // from the recorded prefix. Verification still covers the entire file.
@@ -653,9 +675,19 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         partial.sync().await.map_err(store_error)?;
     }
     // This run alone writes through `token`, and writes nothing more from here on.
-    let whole = verified(&mut partial, &file).await?;
+    let whole = verified(&mut partial, &file).await;
     drop(partial);
-    if !whole {
+    // A single chunk normally goes straight to marking the file. Save its
+    // progress only on a read failure, avoiding another write on success.
+    if whole.is_err()
+        && info.chunks == 1
+        && done == 0
+        && !progress(run, conn, &file, token, 1).await?
+    {
+        discard_unnamed(store, &file, token).await;
+        return Ok(Outcome::Elsewhere);
+    }
+    if !whole? {
         let named = let_go(conn, store, library, &file, token, None).await?;
         return Ok(if named { damaged() } else { Outcome::Elsewhere });
     }

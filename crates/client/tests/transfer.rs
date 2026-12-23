@@ -1221,6 +1221,53 @@ async fn a_shortened_partial_keeps_its_complete_chunks() {
     );
 }
 
+/// Verification can be interrupted after the final durable write. Even
+/// if the server loses the blob, the store can still finish a sound copy.
+#[tokio::test]
+async fn a_complete_partial_is_verified_even_after_the_server_loses_the_blob() {
+    for (size, damaged) in [(127, false), (FILE_CHUNK_LEN + 5, false), (127, true)] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let content = bytes(37, size);
+        let file = a.write("Romola", "cover", &content).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        b.store.with(|s| s.away_on_read = true);
+        assert_eq!(b.download(&server).await.unwrap().away, 1);
+        assert!(!b.store.holds(&file));
+        b.store.with(|s| {
+            s.away_on_read = false;
+            let (durable, _) = s.partials.values_mut().next().unwrap();
+            assert_eq!(durable, &content);
+            if damaged {
+                durable[0] ^= 1;
+            }
+        });
+        b.store.crash(false);
+        let library = a.credentials.library_id();
+        let id = id_of(&a, &file);
+        server.with(|s| {
+            let files = &mut s.libraries.get_mut(&library).unwrap().files;
+            files.complete.remove(&id);
+            files.uploads.remove(&id);
+        });
+        server.fail_if(|r| r.target.contains("/blobs/"));
+        let report = b.download(&server).await.unwrap();
+        assert_eq!(report.bytes, 0);
+        if damaged {
+            assert!(b.accepted().is_empty());
+            assert_eq!(
+                b.status(&[file]).await,
+                [to_download(false, Some(FileRefusal::Damaged))]
+            );
+        } else {
+            assert_eq!(report.done, 1, "{size}: {report:?}");
+            assert_eq!(b.store.get(&file), Some(content));
+            assert_eq!(b.status(&[file]).await, [FileStatus::Idle]);
+        }
+    }
+}
+
 /// Chunks served damaged in any way are never accepted: the file waits as damaged, its row kept,
 /// a download run waits out the backoff, and a fetch tries at once.
 #[tokio::test]

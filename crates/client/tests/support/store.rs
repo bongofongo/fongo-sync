@@ -86,6 +86,8 @@ pub struct Inner {
     pub opened: Vec<FileRef>,
     /// The open with this number, counted from 1 in `opened`, stops at [`Step::Open`].
     pub stop_at_open: Option<usize>,
+    /// The store becomes unavailable while verifying a partial file.
+    pub away_on_read: bool,
     /// Flips the first byte of every write.
     pub write_wrong: bool,
     /// Bytes read through readers, for counting.
@@ -275,6 +277,9 @@ impl PartialFile for Partial {
 
     async fn read_at(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
         self.store.op(&self.key.0)?;
+        if self.store.with(|s| s.away_on_read) {
+            return Err(not_now());
+        }
         let (n, end) = self.live(|l| {
             let at = (at as usize).min(l.len());
             let n = buf.len().min(l.len() - at);
