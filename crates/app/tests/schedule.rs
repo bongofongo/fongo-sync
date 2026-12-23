@@ -823,6 +823,7 @@ async fn the_kept_schedule_is_layout_one() {
             "failures": 0,
             "stopped": { "stop": "needs_update", "version": "1.0" },
             "stopped_at": t,
+            "success_generation": 1,
             "stop_generation": 3,
         })
     );
@@ -830,6 +831,10 @@ async fn the_kept_schedule_is_layout_one() {
     // Earlier layout-one writers recorded only the reason and time.
     let mut earlier = kept;
     earlier.as_object_mut().unwrap().remove("stop_generation");
+    earlier
+        .as_object_mut()
+        .unwrap()
+        .remove("success_generation");
     earlier["started"]
         .as_object_mut()
         .unwrap()
@@ -2494,6 +2499,76 @@ async fn a_delayed_renewal_refusal_cannot_restore_a_lapse_cleared_elsewhere() {
         assert!(!schedule.automatic);
         assert_eq!(schedule.stopped_by, (!stop.rechecks()).then_some(stop));
     }
+}
+
+/// Both processes can finish at the same clock reading. Even after a
+/// setting change, a late timeout must not replace the other run's mark.
+#[tokio::test]
+async fn an_overlapping_failure_keeps_the_success_saved_by_another_process() {
+    let server = TestServer::new();
+    for cancelled in [false, true] {
+        let mut d = opened_and_synced(&server, &format!("other-success-{cancelled}"), base()).await;
+        let mut other = Other::start(&d);
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        other.tell("success");
+        other.tell("off");
+        other.tell("on");
+        let saved = kept(&d);
+        d.scheduler.notified();
+        if cancelled {
+            drop(run);
+        } else {
+            run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+        }
+        assert_eq!(d.status(), Status::Idle);
+        assert_eq!(kept(&d), saved);
+        assert_eq!(d.schedule().await.why, Some(Due::Notified));
+        assert!(d.unreachable().await.is_err());
+        assert_eq!(d.schedule().await.backoff.unwrap().failures, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_setting_change_does_not_suppress_a_real_failure() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "settings-failure", base()).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("off");
+    other.tell("on");
+    run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+    assert_eq!(d.schedule().await.backoff.unwrap().failures, 1);
+}
+
+#[tokio::test]
+async fn a_late_timeout_preserves_a_retry_started_after_an_overlapping_success() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "success-then-retry", base()).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("success");
+    other.tell("failed");
+    let saved = kept(&d);
+    drop(run);
+    assert_eq!(kept(&d), saved);
+    assert_eq!(d.schedule().await.backoff.unwrap().failures, 1);
+}
+
+#[tokio::test]
+async fn a_device_removal_still_stops_sync_after_an_overlapping_success() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "success-then-removal", base()).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("success");
+    run.end(&Err::<(), _>(Chosen(Ended::Stopped(Stop::DeviceRemoved))))
+        .await;
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
 }
 
 /// An overlapping renewal check can time out after another process

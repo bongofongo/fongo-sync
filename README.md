@@ -933,6 +933,14 @@ After `Scheduler::resume`, `Scheduler::forget` or a fresh start with
 generation stays in the schedule file across later writes so that a delayed failure
 in one process cannot undo a successful sync in the other.
 
+When two processes overlap, the schedule also records the generation of
+the last successful sync in the optional `success_generation` field.
+A transient failure or cancellation from a run begun before that success
+leaves the saved schedule intact, including any subsequent retry. A new
+attempt can still fail, and device removal still stops automatic sync.
+Older writers can omit this field, so this protection depends on the writer
+recording the success and later writers preserving it.
+
 A running scheduler keeps the first edit’s deadline when another process changes
 the automatic sync setting. If a sync finishes elsewhere while the scheduler checks
 for local edits, it checks again from the updated write count. A write dated ahead

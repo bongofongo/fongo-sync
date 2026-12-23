@@ -28,6 +28,7 @@
 
 use std::fs::TryLockError;
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1010,6 +1011,7 @@ impl Scheduler {
             started: None,
             on_drop: Some(Ended::NoAttempt),
             ended: false,
+            generation: state.kept.generation,
             epoch: state.epoch,
             stops: state.stops,
             renewal: if self.stop_of(&state.kept).is_some_and(Stop::rechecks) {
@@ -1291,11 +1293,11 @@ impl State {
     }
 }
 
-/// The sync's starting mark and the portion known to have been examined.
+/// The starting mark and whether collection examined all edits through it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Start {
     mark: Mark,
-    examined: Option<i64>,
+    examined: bool,
 }
 
 fn since(kept: &Kept) -> Start {
@@ -1307,7 +1309,7 @@ fn since(kept: &Kept) -> Start {
                 node: [0; 16],
                 written: 0,
             },
-            examined: None,
+            examined: false,
         })
 }
 
@@ -1330,7 +1332,7 @@ async fn unsent(
             // examined edits. Restoring a backup rolls that boundary back
             // too, even if new edits have already reused the old count.
             let mut after = since.mark;
-            if since.examined == Some(after.written) {
+            if since.examined {
                 after.written = 0;
             }
             let (current, times) = replica.unsent_since_with_mark(conn, &after).await?;
@@ -1397,6 +1399,8 @@ pub struct Run {
     /// What to record on cancellation. As in record(), None means success.
     on_drop: Option<Ended>,
     ended: bool,
+    /// Schedule generation seen before this attempt began.
+    generation: u64,
     epoch: u64,
     stops: u64,
     renewal: RenewalCheck,
@@ -1408,7 +1412,7 @@ impl Run {
         self.started = match replica.mark(conn).await {
             Ok(mark) => Some(Start {
                 mark,
-                examined: None,
+                examined: false,
             }),
             Err(error) => {
                 tracing::warn!(%error, "could not read how far local writes are counted");
@@ -1429,7 +1433,7 @@ impl Run {
             && let Ok(examined) = replica.examined_mark(conn).await
             && examined >= start.mark
         {
-            start.examined = Some(start.mark.written);
+            start.examined = true;
         }
     }
 
@@ -1448,7 +1452,9 @@ impl Run {
 
     /// Records how the sync ended: a success resets the back-off and ends a stop recorded before
     /// it began; a refusal that stands stops automatic syncs; any other failure backs off; one
-    /// that was no attempt changes nothing. When two processes check an existing
+    /// that was no attempt changes nothing. A transient failure or cancellation
+    /// leaves a success saved by another process during the run intact.
+    /// When two processes check an existing
     /// lapse, a late renewal refusal, transient failure or cancellation after
     /// the other check cleared it leaves the successful schedule intact.
     /// If the two checks report different stops, one that prevents further
@@ -1520,6 +1526,11 @@ impl Run {
                 return;
             }
         } else if ended == Some(Ended::NoAttempt)
+            || (ended == Some(Ended::Failed)
+                && state
+                    .kept
+                    .success_generation
+                    .is_some_and(|saved| saved.get() > self.generation))
             || (self.renewal != RenewalCheck::None
                 && state.kept.stopped.is_none()
                 && match ended {
@@ -1528,8 +1539,8 @@ impl Run {
                     _ => false,
                 })
         {
-            // Another process can clear the same lapse before we record
-            // our reply. Keep its successful schedule, including its write mark.
+            // Preserve the other process's write mark and any later retry.
+            // A settings write alone advances generation but not success_generation.
             scheduler.publish(&state);
             return;
         }
@@ -1559,6 +1570,7 @@ impl Run {
             }
             _ if newer_stop => {}
             None => {
+                kept.success_generation = NonZeroU64::new(next);
                 kept.failures = 0;
                 kept.stopped = None;
                 kept.stopped_at = None;
@@ -1603,6 +1615,7 @@ impl Drop for Run {
                     started: self.started,
                     on_drop: ended,
                     ended: true,
+                    generation: self.generation,
                     epoch: self.epoch,
                     stops: self.stops,
                     renewal: self.renewal,
@@ -1664,6 +1677,9 @@ struct Kept {
     stopped: Option<KeptStop>,
     /// Start of the current wait, initially the time of the refusal.
     stopped_at: Option<i64>,
+    /// Last successful sync, even if a later write changed the settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    success_generation: Option<NonZeroU64>,
     /// Generation of the last refusal or explicit resume. Two refusals can
     /// share both reason and time, and a setting change advances only generation.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1683,7 +1699,7 @@ impl Kept {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct KeptMark {
-    node: String,
+    node: Box<str>,
     written: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     examined: Option<i64>,
@@ -1692,9 +1708,14 @@ struct KeptMark {
 impl KeptMark {
     fn of(Start { mark, examined }: Start) -> KeptMark {
         KeptMark {
-            node: mark.node.iter().map(|b| format!("{b:02x}")).collect(),
+            node: mark
+                .node
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .into_boxed_str(),
             written: mark.written,
-            examined,
+            examined: examined.then_some(mark.written),
         }
     }
 
@@ -1715,7 +1736,7 @@ impl KeptMark {
                 node,
                 written: self.written,
             },
-            examined: self.examined,
+            examined: self.examined == Some(self.written),
         })
     }
 }
@@ -1844,6 +1865,13 @@ fn read(dir: &Path) -> Read {
         failures: parse(&fields, "failures", &mut whole).unwrap_or(0),
         stopped: parse(&fields, "stopped", &mut whole),
         stopped_at: parse(&fields, "stopped_at", &mut whole),
+        success_generation: parse::<NonZeroU64>(&fields, "success_generation", &mut whole).filter(
+            |n| {
+                let valid = n.get() <= generation;
+                whole &= valid;
+                valid
+            },
+        ),
         stop_generation: parse(&fields, "stop_generation", &mut whole),
         reset_generation: parse(&fields, "reset_generation", &mut whole),
     };
