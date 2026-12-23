@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use fongo_sync_app::{
     BoxError, Config, CredentialStore, Hooks, Identity, IdentityFile, KeychainError, Library,
@@ -60,6 +61,7 @@ struct Store {
     next: Mutex<Option<Identity>>,
     forgetful: AtomicBool,
     keeps_on_remove: AtomicBool,
+    removed: tokio::sync::Notify,
     /// A database whose kernel tables the next remove marks as of a newer layout, as a newer
     /// build opening the library in another program meanwhile would.
     newer_on_remove: Mutex<Option<PathBuf>>,
@@ -95,6 +97,7 @@ impl CredentialStore for Store {
         }
         if !self.keeps_on_remove.load(Ordering::SeqCst) {
             *self.kept.lock().unwrap() = None;
+            self.removed.notify_one();
         }
         Ok(())
     }
@@ -763,6 +766,58 @@ async fn a_registration_refused_for_good_forgets_its_attempt() {
         other.store.kept().is_some(),
         "a lapsed library may be renewed"
     );
+}
+
+/// A writer on the same runtime must be able to commit while leave waits for
+/// its turn to remove the kernel tables.
+#[tokio::test(flavor = "current_thread")]
+async fn leaving_lets_a_writer_on_the_same_thread_finish() {
+    let server = TestServer::new();
+    let shelf = shelf("writer-during-leave", &["Middlemarch"]).await;
+    shelf.create(&server).await.unwrap();
+    let mut conn = shelf.conn().await;
+    let mut writer = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("INSERT INTO books (title) VALUES ('Romola')")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let (left, ()) = tokio::join!(shelf.library.leave(&shelf.store), async {
+        tokio::time::timeout(Duration::from_secs(5), shelf.store.removed.notified())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        writer.commit().await.unwrap();
+    });
+    left.unwrap();
+    assert!(shelf.store.kept().is_none());
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert_eq!(shelf.titles().await, ["Middlemarch", "Romola"]);
+}
+
+/// If the writer outlasts the busy timeout, the device can still sync.
+#[tokio::test]
+async fn leaving_restores_the_identity_when_the_write_lock_is_busy() {
+    let server = TestServer::new();
+    let shelf = shelf("busy-leave", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    let database = options(&shelf.dir.join("library.db")).busy_timeout(Duration::ZERO);
+    let mut config = Config::new(database, registry());
+    config.state_dir = Some(shelf.dir.clone());
+    let library = Library::open(config, (), &()).await.unwrap().library;
+    let mut conn = shelf.conn().await;
+    let writer = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let refused = library.leave(&shelf.store).await;
+    assert!(
+        matches!(refused, Err(MembershipError::Kernel(_))),
+        "{refused:?}"
+    );
+    writer.rollback().await.unwrap();
+    assert_eq!(
+        library_of(&shelf.store.kept().unwrap()),
+        library_of(&created)
+    );
+    assert_ne!(shelf.installed().await, Installed::Absent);
+    shelf.sync(&server).await.unwrap();
 }
 
 /// A leave whose store keeps the identity it was told to remove stops before the kernel's

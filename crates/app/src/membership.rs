@@ -9,6 +9,7 @@ use fongo_sync_client::sqlite::{Error as KernelError, Installed};
 use fongo_sync_client::{
     Credentials, Error as ClientError, Registered, Standing, Transport, WrapListing,
 };
+use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
 use crate::hosted::{Link, LinkSeen};
@@ -443,7 +444,16 @@ impl<H: Hooks> Library<H> {
             return Err(MembershipError::NotRemoved);
         }
         if !absent {
-            let uninstalled = replica.uninstall(&mut conn).await;
+            // Wait for writers and readers on SQLx's worker. Taking the lock
+            // inside the kernel can block the task that would release it.
+            // Include both transaction boundaries in the restoration path.
+            let uninstalled = async {
+                let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+                replica.uninstall(&mut tx).await?;
+                tx.commit().await?;
+                Ok::<(), KernelError>(())
+            }
+            .await;
             if uninstalled.is_err()
                 && let Some(identity) = &identity
             {
