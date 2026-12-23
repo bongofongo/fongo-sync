@@ -143,8 +143,8 @@ pub trait CredentialStore: Send + Sync {
     fn remove(&self) -> impl Future<Output = Result<(), BoxError>> + Send;
 
     /// Removes an identity that failed to load during [`Library::leave`].
-    /// The library calls the returned function under the sync lock if uninstall
-    /// fails, then calls neither removal method again on that attempt. On success
+    /// The library calls the returned function under the sync lock if the
+    /// confirmation read errors or uninstall fails. On success
     /// [`Self::remove_next`] can finish any deferred cleanup. By default this
     /// calls [`Self::remove`] and cannot undo it.
     fn remove_unloaded(
@@ -428,11 +428,11 @@ impl<H: Hooks> Library<H> {
     /// a library that does not sync still removes stored identities and notices.
     ///
     /// A newer kernel layout returns [`MembershipError::NewerKernel`] before any
-    /// removal. If uninstalling fails or detects a newer layout after identity
-    /// removal, the library tries to restore the identity it loaded before leaving.
-    /// If loading failed, it checks for database contention before removing the
-    /// identity. If uninstall then fails, [`CredentialStore::remove_unloaded`]
-    /// lets stores such as [`crate::IdentityFile`] restore a keychain reference.
+    /// removal. While the kernel is installed, a read error confirming removal
+    /// or a failed uninstall makes the library try to restore the identity it
+    /// loaded before leaving. If loading failed, it checks for database contention
+    /// before removal and uses [`CredentialStore::remove_unloaded`] so stores
+    /// such as [`crate::IdentityFile`] can restore a keychain reference.
     ///
     /// A later create or join makes this device a new one, which adopts the rows here as a join
     /// does: joining the same library again duplicates, on every device, each row that has no
@@ -485,38 +485,35 @@ impl<H: Hooks> Library<H> {
             store.remove().await.map_err(MembershipError::Store)?;
             (loaded.ok().flatten(), None)
         };
-        if store
-            .load()
-            .await
-            .map_err(MembershipError::Store)?
-            .is_some()
-        {
-            return Err(MembershipError::NotRemoved);
-        }
-        if !absent {
+        let result = match store.load().await {
+            // Never replace an identity the store still holds.
+            Ok(Some(_)) => return Err(MembershipError::NotRemoved),
+            Err(e) => Err(MembershipError::Store(e)),
+            Ok(None) if absent => Ok(()),
             // Wait for writers and readers on SQLx's worker. Taking the lock
             // inside the kernel can block the task that would release it.
             // Include both transaction boundaries in the restoration path.
-            let uninstalled = async {
+            Ok(None) => async {
                 let _notices = self.notice_turn.lock().await;
                 let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
                 replica.uninstall(&mut tx).await?;
                 tx.commit().await?;
                 Ok::<(), KernelError>(())
             }
-            .await;
-            if uninstalled.is_err() {
-                if let Some(restore) = restore {
-                    restore().map_err(MembershipError::Store)?;
-                } else if let Some(identity) = &identity {
-                    keep(store, identity).await?;
-                }
-            }
-            uninstalled.map_err(|e| match e {
+            .await
+            .map_err(|e| match e {
                 KernelError::NewerLayout { found, .. } => MembershipError::NewerKernel { found },
                 e => MembershipError::Kernel(e),
-            })?;
+            }),
+        };
+        if !absent && result.is_err() {
+            if let Some(restore) = restore {
+                restore().map_err(MembershipError::Store)?;
+            } else if let Some(identity) = &identity {
+                keep(store, identity).await?;
+            }
         }
+        result?;
         drop_next(store).await?;
         let _notices = self.notice_turn.lock().await;
         notices::forget(&mut conn)

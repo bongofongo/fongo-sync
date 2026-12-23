@@ -64,6 +64,7 @@ struct Store {
     pause_load: AtomicBool,
     loading: tokio::sync::Notify,
     keeps_on_remove: AtomicBool,
+    fail_empty_load: AtomicBool,
     removed: tokio::sync::Notify,
     /// A database whose kernel tables the next remove marks as of a newer layout, as a newer
     /// build opening the library in another program meanwhile would.
@@ -85,7 +86,11 @@ impl CredentialStore for Store {
         if self.forgetful.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        Ok(self.kept())
+        let kept = self.kept();
+        if kept.is_none() && self.fail_empty_load.swap(false, Ordering::SeqCst) {
+            return Err("could not confirm removal".into());
+        }
+        Ok(kept)
     }
 
     async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
@@ -1267,6 +1272,29 @@ async fn leaving_restores_the_identity_when_the_write_lock_is_busy() {
     );
     assert_ne!(shelf.installed().await, Installed::Absent);
     shelf.sync(&server).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_removal_check_restores_the_device_before_returning() {
+    let server = TestServer::new();
+    let shelf = shelf("failed-removal-check", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    shelf.store.fail_empty_load.store(true, Ordering::SeqCst);
+    let refused = shelf.library.leave(&shelf.store).await;
+    assert!(
+        matches!(refused, Err(MembershipError::Store(ref e)) if e.to_string() == "could not confirm removal"),
+        "{refused:?}"
+    );
+    assert_ne!(shelf.installed().await, Installed::Absent);
+    let saved = shelf.store.kept().expect("lost device after store error");
+    assert_eq!(
+        saved.credentials.device_id(),
+        created.credentials.device_id()
+    );
+    shelf.sync(&server).await.unwrap();
+    shelf.library.leave(&shelf.store).await.unwrap();
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert!(shelf.store.kept().is_none());
 }
 
 /// A leave whose store keeps the identity it was told to remove stops before the kernel's
