@@ -2637,38 +2637,50 @@ async fn an_unlimited_transfer_starts_before_reading_the_whole_queue() {
         .execute(&mut a.conn)
         .await
         .unwrap();
-        let work = Arc::new(AtomicUsize::new(0));
-        let count = work.clone();
-        a.conn
-            .lock_handle()
-            .await
-            .unwrap()
-            .set_progress_handler(100, move || {
-                count.fetch_add(1, Ordering::Relaxed);
-                true
-            });
-        a.store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
-        let gate = a.store.gate(Step::Open);
-        let run = async {
-            if table == "fongo_client_uploads" {
-                a.upload_up_to(&server, usize::MAX).await
-            } else {
-                a.download_up_to(&server, usize::MAX).await
+        for retry in [false, true] {
+            if retry {
+                // Include the interrupted first file in a wave of elapsed retries.
+                sqlx::query(&format!(
+                    "UPDATE {table} SET lease_owner = NULL, retry_at = ?1, tries = 1"
+                ))
+                .bind(server.time() as i64)
+                .execute(&mut a.conn)
+                .await
+                .unwrap();
             }
-        };
-        tokio::select! {
-            result = run => panic!("did not reach store: {result:?}"),
-            () = gate.reached() => {}
+            let work = Arc::new(AtomicUsize::new(0));
+            let count = work.clone();
+            a.conn
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(100, move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            a.store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+            let gate = a.store.gate(Step::Open);
+            let run = async {
+                if table == "fongo_client_uploads" {
+                    a.upload_up_to(&server, usize::MAX).await
+                } else {
+                    a.download_up_to(&server, usize::MAX).await
+                }
+            };
+            tokio::select! {
+                result = run => panic!("did not reach store: {result:?}"),
+                () = gate.reached() => {}
+            }
+            a.conn
+                .lock_handle()
+                .await
+                .unwrap()
+                .remove_progress_handler();
+            costs.push((table, retry, work.load(Ordering::Relaxed)));
         }
-        a.conn
-            .lock_handle()
-            .await
-            .unwrap()
-            .remove_progress_handler();
-        costs.push((table, work.load(Ordering::Relaxed)));
     }
     eprintln!("SQLite ticks before first open: {costs:?}");
-    assert!(costs.iter().all(|(_, ticks)| *ticks < 150));
+    assert!(costs.iter().all(|(_, _, ticks)| *ticks < 150));
 }
 
 /// Exercise page boundaries within and between download priorities, with
@@ -2681,7 +2693,7 @@ async fn an_unlimited_transfer_visits_every_due_file_once_in_order() {
         let uploading = table == "fongo_client_uploads";
         let flag = if uploading { "heal" } else { "requested" };
         sqlx::query(&format!(
-            "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n < 237)
+            "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n < 437)
              INSERT INTO {table} (library, hash, size, queued_at, retry_at, {flag})
              SELECT ?1, CAST(printf('%032x', n) AS BLOB), n % 5, n % 3, n % 2, ?2 AND n % 4 < 2
              FROM files"

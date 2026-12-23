@@ -328,7 +328,7 @@ pub(crate) async fn begin_transfer<'a, T: Transport, N: Fn() -> u64 + Sync, S: F
     let (library, digest) = (credentials.library_id(), fetch_digest(replica));
     let (walk, resets) = write(conn, async |tx: &mut SqliteConnection| {
         state::ensure(tx, library).await?;
-        queue.index_ready(tx).await?;
+        queue.index_transfer_order(tx).await?;
         queue::correct_retries(tx, queue, library, now()).await?;
         sqlx::query(
             "UPDATE main.fongo_client_state SET rescan = 1, fetch_digest = ?1

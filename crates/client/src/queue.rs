@@ -112,14 +112,20 @@ impl Queue {
         }
     }
 
-    pub(crate) async fn index_ready(self, conn: &mut SqliteConnection) -> Result<(), Error> {
+    pub(crate) async fn index_transfer_order(
+        self,
+        conn: &mut SqliteConnection,
+    ) -> Result<(), Error> {
         let table = self.name();
-        sqlx::query(&format!(
-            "CREATE INDEX IF NOT EXISTS main.{table}_ready ON {table} (library, {}) WHERE retry_at <= 0",
-            self.order()
-        ))
-        .execute(conn)
-        .await?;
+        for (suffix, condition) in [("ready", "<= 0"), ("retries", "> 0")] {
+            sqlx::query(&format!(
+                "CREATE INDEX IF NOT EXISTS main.{table}_{suffix}
+                    ON {table} (library, {}) WHERE retry_at {condition}",
+                self.order()
+            ))
+            .execute(&mut *conn)
+            .await?;
+        }
         Ok(())
     }
 }
@@ -262,35 +268,52 @@ pub(crate) async fn due(
     let table = queue.name();
     let columns = columns(queue);
     let order = queue.order();
-    // Read ready rows in queue order and merge in just the elapsed retries.
-    // Keep both reads in one statement so a concurrent requeue cannot move
-    // a file between snapshots. Only the retry branch needs a sort.
-    let ready = format!(
-        "SELECT {columns} FROM main.{table} INDEXED BY {table}_ready
-          WHERE library = ?1 AND retry_at <= 0"
-    );
-    let (ready, past) = match (queue, after) {
-        (_, None) => (ready, ""),
-        (Queue::Uploads, Some(_)) => {
-            let past = "AND (queued_at, hash, size) > (?4, ?5, ?6)";
-            (format!("{ready} {past}"), past)
-        }
+    // Probe at most one page plus one entry in the deadline index. A few
+    // elapsed retries are cheap to sort, even among many future deadlines.
+    // For a backlog, seek in transfer order instead of sorting it on every
+    // page. The probe only selects a plan. Both plans read one snapshot.
+    let backlog: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_due
+          WHERE library = ?1 AND retry_at > 0 AND retry_at <= ?2 LIMIT 1 OFFSET ?3)"
+    ))
+    .bind(&library.0[..])
+    .bind(at(now))
+    .bind(crate::transfer::READ_ON as i64)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    let past = match (queue, after) {
+        (_, None) => "",
+        (Queue::Uploads, Some(_)) => "AND (queued_at, hash, size) > (?4, ?5, ?6)",
         (Queue::Downloads, Some(_)) => {
+            "AND (-requested, size, queued_at, hash) > (-?4, ?5, ?6, ?7)"
+        }
+    };
+    let ordered = |select: String| {
+        if queue == Queue::Downloads && after.is_some() {
             // Requested sorts descending. Seek within that priority first,
             // then start the lower priority at its first row.
             let same = "AND requested = ?4 AND (size, queued_at, hash) > (?5, ?6, ?7)";
-            (
-                format!("{ready} {same} UNION ALL {ready} AND requested < ?4"),
-                "AND (-requested, size, queued_at, hash) > (-?4, ?5, ?6, ?7)",
-            )
+            format!("{select} {same} UNION ALL {select} AND requested < ?4")
+        } else {
+            format!("{select} {past}")
         }
     };
-    let sql = format!(
-        "{ready} UNION ALL
-         SELECT {columns} FROM main.{table} INDEXED BY {table}_due
-          WHERE library = ?1 AND retry_at > 0 AND retry_at <= ?2 {past}
-          ORDER BY {order} LIMIT ?3"
+    let ready = ordered(format!(
+        "SELECT {columns} FROM main.{table} INDEXED BY {table}_ready
+          WHERE library = ?1 AND retry_at <= 0"
+    ));
+    let index = if backlog { "retries" } else { "due" };
+    let retries = format!(
+        "SELECT {columns} FROM main.{table} INDEXED BY {table}_{index}
+          WHERE library = ?1 AND retry_at > 0 AND retry_at <= ?2"
     );
+    let retries = if backlog {
+        ordered(retries)
+    } else {
+        format!("{retries} {past}")
+    };
+    let sql = format!("{ready} UNION ALL {retries} ORDER BY {order} LIMIT ?3");
     let mut q = sqlx::query(&sql)
         .bind(&library.0[..])
         .bind(at(now))

@@ -1127,10 +1127,13 @@ Return zero only at the end. A count larger than the supplied buffer is a store
 error. If verification hits this error, the client keeps the downloaded bytes
 so it can check them again locally.
 
-On first use, each transfer queue builds an index for files ready without
-a retry delay. Uploads take the oldest first. Downloads take requested files
-first, then smaller files, then older ones. Each page merges those ready
-files with retries whose wait has elapsed. Only those retries need sorting.
+On first use, each transfer queue builds separate indexes for files ready
+without a delay and files scheduled for retry. Uploads take the oldest first.
+Downloads take requested files first, then smaller files, then older ones.
+Each page merges ready files with retries whose wait has elapsed. When more
+than 100 retries are due, the client reads them in transfer order to avoid
+sorting the backlog again on every page. For smaller groups it uses the
+deadline index to skip files still waiting.
 The client reads at most 100 queue entries per page, even when the app
 passes `usize::MAX` for `max_files`. The client applies `max_files` across all pages.
 The report still counts every due file left in the queue.
