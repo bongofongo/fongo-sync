@@ -8,8 +8,15 @@ use std::sync::Arc;
 
 use fongo_sync_client::protocol::{FileHasher, FileRef};
 use fongo_sync_client::{FileReader, FileStore, PartialFile, PartialToken, StoreError};
-use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, renameat, unlinkat};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+const MARKER: &str = ".fongo-directory-id";
+
+/// A persistent label for one local attachment store. Save it outside the
+/// store in device-local settings. A copy of the directory carries the same label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DirectoryId(pub [u8; 16]);
 
 /// A [`FileStore`] for a private local Unix directory. Each published file
 /// has a stable name derived from its full reference. Partial files have
@@ -26,6 +33,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 ///
 /// let dir = tempfile::tempdir()?;
 /// let store = DirectoryStore::new(dir.path()).await?;
+/// let id = store.ensure_id().await?;
+/// // Keep id in local settings for the next launch.
+/// let store = DirectoryStore::reopen(dir.path(), id).await?;
 /// let file = store.import(std::io::Cursor::new(b"cover")).await?;
 /// let mut reader = store.open(&file).await?.unwrap();
 /// let mut first = [0];
@@ -79,20 +89,52 @@ fn open_file(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
+fn stage(dir: &File) -> io::Result<(String, File)> {
+    loop {
+        let path = crate::temporary::next_name(".import-");
+        match open_file(dir, &path, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            result => return Ok((path, result?)),
+        }
+    }
+}
+
+fn read_id(dir: &File) -> io::Result<Option<DirectoryId>> {
+    let mut marker = match open_file(dir, MARKER, OFlags::RDONLY | OFlags::NONBLOCK) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let meta = marker.metadata()?;
+    if !meta.is_file() || meta.len() != 16 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid attachment directory ID",
+        ));
+    }
+    let mut id = [0; 16];
+    marker.read_exact(&mut id)?;
+    Ok(Some(DirectoryId(id)))
+}
+
 impl DirectoryStore {
     /// Opens an existing store. A missing directory is never created implicitly.
     /// The store and its clones keep the directory open. While its path is
     /// missing or points elsewhere, lookups return [`StoreError::not_now`].
     pub async fn new(root: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let path = tokio::fs::canonicalize(root)
+        Self::open_root(root.as_ref())
             .await
-            .map_err(StoreError::new)?;
-        let dir = tokio::fs::File::open(&path)
-            .await
-            .map_err(StoreError::new)?;
-        let meta = dir.metadata().await.map_err(StoreError::new)?;
+            .map_err(StoreError::new)
+    }
+
+    async fn open_root(root: &Path) -> io::Result<Self> {
+        let path = tokio::fs::canonicalize(root).await?;
+        let dir = tokio::fs::File::open(&path).await?;
+        let meta = dir.metadata().await?;
         if !meta.is_dir() {
-            return Err(StoreError::new("attachment store must be a directory"));
+            return Err(io::Error::new(
+                ErrorKind::NotADirectory,
+                "attachment store must be a directory",
+            ));
         }
         Ok(Self {
             root: Arc::new(Root {
@@ -122,6 +164,60 @@ impl DirectoryStore {
         .map_err(StoreError::new)?
     }
 
+    /// Returns the existing directory ID or installs one on first use.
+    /// Call only when setting up a known directory. Save the result outside
+    /// this directory and use [`Self::reopen`] on later launches.
+    ///
+    /// Concurrent initializers agree on one ID. Initialization needs hard
+    /// links within the store. A malformed marker is never overwritten.
+    pub async fn ensure_id(&self) -> Result<DirectoryId, StoreError> {
+        self.run(|dir| {
+            if let Some(id) = read_id(dir)? {
+                // Another initializer may have linked the marker just now.
+                dir.sync_all()?;
+                return Ok(id);
+            }
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+            let (path, mut out) = stage(dir)?;
+            let installed = (|| -> io::Result<()> {
+                out.write_all(&bytes)?;
+                out.sync_all()?;
+                // Publish a complete marker without replacing a concurrent winner.
+                match linkat(dir, path.as_str(), dir, MARKER, AtFlags::empty()) {
+                    Err(rustix::io::Errno::EXIST) => Ok(()),
+                    result => result.map_err(io::Error::from),
+                }
+            })();
+            let cleanup = unlinkat(dir, path, AtFlags::empty());
+            installed?;
+            cleanup?;
+            dir.sync_all()?;
+            read_id(dir)?.ok_or_else(|| {
+                io::Error::new(ErrorKind::NotFound, "attachment directory ID disappeared")
+            })
+        })
+        .await
+    }
+
+    /// Opens only a store bearing the saved ID, without creating any files.
+    /// A missing directory, missing label or different label returns
+    /// [`StoreError::not_now`]. A damaged label is an error.
+    pub async fn reopen(root: impl AsRef<Path>, expected: DirectoryId) -> Result<Self, StoreError> {
+        let store = Self::open_root(root.as_ref())
+            .await
+            .map_err(|error| match error.kind() {
+                ErrorKind::NotFound | ErrorKind::NotADirectory => StoreError::not_now(error),
+                _ => StoreError::new(error),
+            })?;
+        if store.run(read_id).await? != Some(expected) {
+            return Err(StoreError::not_now(
+                "attachment directory ID missing or different",
+            ));
+        }
+        Ok(store)
+    }
+
     /// Streams a local file or other blocking reader into the store. Commit
     /// the returned reference to the database after this succeeds. Cancellation
     /// can leave a complete, unreferenced file as the blocking task finishes.
@@ -130,13 +226,7 @@ impl DirectoryStore {
         mut source: impl Read + Send + 'static,
     ) -> Result<FileRef, StoreError> {
         self.run(move |dir| {
-            let (path, mut out) = loop {
-                let path = crate::temporary::next_name(".import-");
-                match open_file(dir, &path, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY) {
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                    result => break (path, result?),
-                }
-            };
+            let (path, mut out) = stage(dir)?;
             let result: io::Result<FileRef> = (|| {
                 let mut hash = FileHasher::new();
                 let mut buf = vec![0; 64 * 1024];

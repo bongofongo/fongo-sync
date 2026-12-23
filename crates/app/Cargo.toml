@@ -20,6 +20,7 @@ zeroize.workspace = true
 keyring-core = { version = "1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
+getrandom.workspace = true
 rustix = { version = "1", features = ["fs"] }
 
 [features]

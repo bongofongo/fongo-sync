@@ -1413,6 +1413,61 @@ mod directory_store {
     }
 
     #[tokio::test]
+    async fn concurrent_setup_agrees_on_one_durable_directory_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = DirectoryStore::new(dir.path()).await.unwrap();
+        let b = DirectoryStore::new(dir.path()).await.unwrap();
+        let (left, right, third) = tokio::join!(a.ensure_id(), b.ensure_id(), a.ensure_id());
+        let id = left.unwrap();
+        assert_eq!(id, right.unwrap());
+        assert_eq!(id, third.unwrap());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let saved = serde_json::to_vec(&id).unwrap();
+        drop((a, b));
+        let restored = DirectoryStore::reopen(dir.path(), serde_json::from_slice(&saved).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(restored.ensure_id().await.unwrap(), id);
+    }
+
+    #[tokio::test]
+    async fn checked_reopen_never_initializes_or_repairs_a_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("attachments");
+        let old = root.path().join("original");
+        std::fs::create_dir(&path).unwrap();
+        let store = DirectoryStore::new(&path).await.unwrap();
+        let file = store.import(Cursor::new(b"original")).await.unwrap();
+        let id = store.ensure_id().await.unwrap();
+        drop(store);
+        std::fs::rename(&path, &old).unwrap();
+        assert!(matches!(DirectoryStore::reopen(&path, id).await, Err(e) if e.is_not_now()));
+        assert!(!path.exists());
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(DirectoryStore::reopen(&path, id).await, Err(e) if e.is_not_now()));
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        let other = DirectoryStore::new(&path).await.unwrap();
+        let other_id = other.ensure_id().await.unwrap();
+        assert_ne!(id, other_id);
+        assert!(matches!(DirectoryStore::reopen(&path, id).await, Err(e) if e.is_not_now()));
+        assert_eq!(other.ensure_id().await.unwrap(), other_id);
+        let marker = std::fs::read_dir(&path)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        for bytes in [vec![], vec![1; 15], vec![2; 17]] {
+            std::fs::write(&marker, &bytes).unwrap();
+            assert!(matches!(DirectoryStore::reopen(&path, id).await, Err(e) if !e.is_not_now()));
+            assert!(other.ensure_id().await.is_err());
+            assert_eq!(std::fs::read(&marker).unwrap(), bytes);
+        }
+        let original = DirectoryStore::reopen(&old, id).await.unwrap();
+        assert_eq!(contents(&original, file).await, b"original");
+    }
+
+    #[tokio::test]
     async fn a_replacement_directory_cannot_take_over_an_open_store() {
         let root = tempfile::tempdir().unwrap();
         let location = root.path().join("attachments");
@@ -1489,7 +1544,7 @@ mod directory_store {
         assert_eq!(sent.done, 1);
         b.sync(&server).await.unwrap();
 
-        let token = {
+        let (token, id) = {
             let target = DirectoryStore::new(&target_dir).await.unwrap();
             let (marked, mut events) = tokio::sync::mpsc::channel(1);
             let gate = BeforePublish {
@@ -1523,12 +1578,12 @@ mod directory_store {
             assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 0);
             std::fs::remove_dir(&target_dir).unwrap();
             std::fs::rename(&moved, &target_dir).unwrap();
-            token
+            (token, target.ensure_id().await.unwrap())
         };
         let requests = server.requests();
         server.advance(601);
         let (library, credentials) = b.reopen().await;
-        let target = DirectoryStore::new(&target_dir).await.unwrap();
+        let target = DirectoryStore::reopen(&target_dir, id).await.unwrap();
         let page = library
             .recover_downloads(credentials.library_id(), &target, clock, None, 8)
             .await
@@ -1546,18 +1601,13 @@ mod directory_store {
         target.discard(&file, &token).await.unwrap();
         assert_eq!(contents(&target, file).await, bytes);
         let entries: Vec<_> = std::fs::read_dir(&target_dir).unwrap().collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(
-            entries[0]
-                .as_ref()
-                .unwrap()
-                .metadata()
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o077,
-            0
-        );
+        assert_eq!(entries.len(), 2); // The published file and its store's ID.
+        for entry in entries {
+            assert_eq!(
+                entry.unwrap().metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
     }
 
     #[tokio::test]

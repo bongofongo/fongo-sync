@@ -1490,7 +1490,9 @@ are plaintext. Use a separate directory from the database and identity files.
 use fongo_sync_app::DirectoryStore;
 use fongo_sync_client::FileStore;
 
+// First setup on a known volume. Save id in device-local settings.
 let store = DirectoryStore::new(&attachment_dir).await?;
+let id = store.ensure_id().await?;
 let file = store.import(std::io::Cursor::new(cover_bytes)).await?;
 // Save file.encode() in the cover column. Pass &store to upload and download.
 let reader = store.open(&file).await?;
@@ -1507,8 +1509,23 @@ disappears or another directory takes its place at the resolved path, store
 operations report `StoreError::not_now`. Restore the original directory and retry.
 An operation already underway can finish in the original directory. It cannot
 publish into the replacement. Existing readers can keep reading their open files.
-After an app restart, make sure the correct volume is present before opening
-the store. Directory identity is checked only for the lifetime of the handle.
+
+To recognize the store across restarts, save the `DirectoryId` from
+`ensure_id()` outside the attachment directory, separately for each local
+library. On later launches use the saved value directly.
+
+```rust
+let store = DirectoryStore::reopen(&attachment_dir, saved_id).await?;
+```
+
+A missing directory, absent marker or different ID returns
+`StoreError::not_now` without creating files. Restore the volume and retry.
+A malformed marker returns an error. Avoid falling back to `new` or
+`ensure_id` on a failed reopen, since these allow setting up a different store.
+Existing stores can opt in by calling `ensure_id` once on the correct directory.
+Initialization uses a hard link to publish `.fongo-directory-id` atomically.
+Back up this file with the attachments. A copied directory has the same ID,
+so this check cannot distinguish a restored backup from its source.
 
 An application uses this store or implements `FileStore` over its own storage and:
 

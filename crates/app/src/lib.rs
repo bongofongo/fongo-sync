@@ -48,7 +48,7 @@ mod schedule;
 mod temporary;
 
 #[cfg(unix)]
-pub use directory::{DirectoryPartial, DirectoryReader, DirectoryStore};
+pub use directory::{DirectoryId, DirectoryPartial, DirectoryReader, DirectoryStore};
 pub use fence::Refused;
 pub use hosted::{
     Grant, HostedSite, Link, LinkAbandoned, LinkPolled, LinkSeen, LinkStage, LinkStarted,

@@ -777,6 +777,7 @@ dependencies = [
  "fongo-sync-http",
  "fongo-sync-sqlite",
  "fongo-sync-testkit",
+ "getrandom 0.4.3",
  "keyring-core",
  "libsqlite3-sys",
  "rustix",
