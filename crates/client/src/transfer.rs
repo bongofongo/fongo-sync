@@ -272,6 +272,32 @@ fn fetch_digest(replica: &Replica) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
+/// The fetch modes a transfer observed in this library. Check them with
+/// the write lock held before applying a page or taking a queued download.
+pub(crate) struct FetchModes {
+    digest: Vec<u8>,
+    resets: i64,
+}
+
+impl FetchModes {
+    /// None if another transfer changed modes or the library was reset.
+    pub(crate) async fn pending(
+        &self,
+        tx: &mut SqliteConnection,
+        library: LibraryId,
+    ) -> Result<Option<i64>, Error> {
+        Ok(sqlx::query_scalar(
+            "SELECT rescan FROM main.fongo_client_state
+              WHERE library = ? AND fetch_digest = ? AND resets = ?",
+        )
+        .bind(&library.0[..])
+        .bind(&self.digest[..])
+        .bind(self.resets)
+        .fetch_optional(tx)
+        .await?)
+    }
+}
+
 /// Walks the state's references into the contents the state refers to and the download queue
 /// while the tables say to: after an upgrade from a layout that kept no queues, and whenever the
 /// registry's fetch modes differ from those of the last walk. A file fetched automatically that
@@ -286,7 +312,7 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
-) -> Result<(), Error> {
+) -> Result<FetchModes, Error> {
     let (library, digest) = (run.library, fetch_digest(run.replica));
     let (walk, resets) = write(conn, async |tx: &mut SqliteConnection| {
         sqlx::query(
@@ -305,8 +331,9 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         Ok(rescan)
     })
     .await?;
+    let observed = FetchModes { digest, resets };
     if walk == 0 {
-        return Ok(());
+        return Ok(observed);
     }
     let queues = walk == 1;
     let mut from = None;
@@ -331,32 +358,29 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             }
         }
         let now = run.now();
-        write(conn, async |tx: &mut SqliteConnection| {
+        let last = page.next.is_none();
+        let applied = write(conn, async |tx: &mut SqliteConnection| {
+            // A newer walk may already have removed unwanted files while we
+            // waited on the store. Never restore them from a stale page.
+            if observed.pending(tx, library).await? != Some(walk) {
+                return Ok(false);
+            }
             files::add_named(tx, library, &files, false, now).await?;
-            queue::add(tx, Queue::Downloads, library, &down, now, false).await
+            queue::add(tx, Queue::Downloads, library, &down, now, false).await?;
+            if last {
+                sqlx::query("UPDATE main.fongo_client_state SET rescan = 0 WHERE library = ?")
+                    .bind(&library.0[..])
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Ok(true)
         })
         .await?;
-        match page.next {
-            Some(next) => from = Some(next),
-            None => break,
+        if last || !applied {
+            return Ok(observed);
         }
+        from = page.next;
     }
-    write(conn, async |tx: &mut SqliteConnection| {
-        // Another connection may have started a different walk while this one
-        // waited on the store. Leave that walk pending even if its runner stopped.
-        sqlx::query(
-            "UPDATE main.fongo_client_state SET rescan = 0
-              WHERE library = ? AND rescan = ? AND fetch_digest = ? AND resets = ?",
-        )
-        .bind(&library.0[..])
-        .bind(walk)
-        .bind(&digest[..])
-        .bind(resets)
-        .execute(&mut *tx)
-        .await?;
-        Ok(())
-    })
-    .await
 }
 
 /// Uploads, from `store`, up to `max_files` of the files due in the upload queue, oldest first:

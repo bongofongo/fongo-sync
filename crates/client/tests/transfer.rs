@@ -1794,19 +1794,16 @@ async fn a_field_turned_automatic_has_its_files_downloaded() {
     assert!(b.store.holds(&text));
 }
 
-/// An older walk finishes after a second connection starts walking a new
-/// registry and is cancelled. The next run must still find the new automatic field.
-#[tokio::test]
-async fn an_older_walk_cannot_finish_an_interrupted_change_of_fetch_modes() {
+async fn changing_fetch_modes(cover_mode: Fetch) -> (Server, Dev, Dev, FileRef, FileRef) {
     let (server, [mut a, joined]) = blob_server().await;
     let path = support::scratch("interrupted-walk").join("b.db");
     let mut b = Dev::at(path.to_str().unwrap(), joined.credentials).await;
-    let cover = a.write("Middlemarch", "cover", &bytes(41, 3000)).await;
+    let cover = a.write("Middlemarch", "cover", &bytes(41, 1000)).await;
     let text = a.write("Daniel Deronda", "text", &bytes(42, 3000)).await;
     a.sync(&server).await.unwrap();
     a.upload(&server).await.unwrap();
     b.sync(&server).await.unwrap();
-    let mut newer = Dev {
+    let newer = Dev {
         conn: SqliteConnectOptions::new()
             .filename(path)
             .connect()
@@ -1816,7 +1813,7 @@ async fn an_older_walk_cannot_finish_an_interrupted_change_of_fetch_modes() {
             Registry::new(vec![
                 Collection::minted("books", "books", "id")
                     .field("title")
-                    .file("cover")
+                    .file_fetched("cover", cover_mode)
                     .file("text"),
             ])
             .unwrap(),
@@ -1824,6 +1821,14 @@ async fn an_older_walk_cannot_finish_an_interrupted_change_of_fetch_modes() {
         credentials: b.credentials.clone(),
         store: b.store.clone(),
     };
+    (server, b, newer, cover, text)
+}
+
+/// An older walk finishes after a second connection starts walking a new
+/// registry and is cancelled. The next run must still find the new automatic field.
+#[tokio::test]
+async fn an_older_walk_cannot_finish_an_interrupted_change_of_fetch_modes() {
+    let (server, mut b, mut newer, cover, text) = changing_fetch_modes(Fetch::Automatic).await;
     let store = b.store.clone();
     store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
     let first = store.gate(Step::Open);
@@ -1845,6 +1850,75 @@ async fn an_older_walk_cannot_finish_an_interrupted_change_of_fetch_modes() {
     assert_eq!(newer.download(&server).await.unwrap().done, 2);
     assert!(store.holds(&cover));
     assert!(store.holds(&text));
+}
+
+/// A completed change of modes has removed the old automatic cover and queued
+/// the newly automatic text. A delayed walk must neither restore the cover nor
+/// consume the text under its old on-demand policy.
+#[tokio::test]
+async fn a_superseded_walk_leaves_the_new_download_queue_alone() {
+    let (server, mut b, mut newer, cover, text) = changing_fetch_modes(Fetch::OnDemand).await;
+    let store = b.store.clone();
+    store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+    let first = store.gate(Step::Open);
+    let old = b.download(&server);
+    tokio::pin!(old);
+    tokio::select! {
+        _ = first.reached() => {}
+        result = &mut old => panic!("older walk did not stop: {result:?}"),
+    }
+    newer.replica.install(&mut newer.conn).await.unwrap();
+    assert_eq!(newer.download_up_to(&server, 1).await.unwrap().done, 1);
+    let wanted = [FileStatus::Idle, to_download(false, None)];
+    assert_eq!(newer.status(&[cover, text]).await, wanted);
+    let before = server.with(|s| s.requests.len());
+    first.release();
+    let report = old.await.unwrap();
+    assert_eq!(newer.status(&[cover, text]).await, wanted);
+    assert_eq!(report.done, 0);
+    assert_eq!(server.with(|s| s.requests.len()), before);
+    assert_eq!(newer.download(&server).await.unwrap().done, 1);
+    assert!(!store.holds(&cover));
+    assert!(store.holds(&text));
+}
+
+/// A change after the queue was read leaves the current file to its writer,
+/// but the next file must be claimed under the new modes.
+#[tokio::test]
+async fn a_download_stops_before_claiming_another_file_under_old_modes() {
+    let (server, mut demand, mut auto, cover, text) = changing_fetch_modes(Fetch::Automatic).await;
+    auto.replica.install(&mut auto.conn).await.unwrap();
+    auto.download_up_to(&server, 0).await.unwrap();
+    let store = auto.store.clone();
+    store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+    let first = store.gate(Step::Open);
+    let old = auto.download(&server);
+    tokio::pin!(old);
+    tokio::select! {
+        _ = first.reached() => {}
+        result = &mut old => panic!("first download did not stop: {result:?}"),
+    }
+    demand.replica.install(&mut demand.conn).await.unwrap();
+    demand.download_up_to(&server, 0).await.unwrap();
+    first.release();
+    let report = old.await.unwrap();
+    assert!(store.holds(&cover));
+    assert!(!store.holds(&text));
+    // The new walk queued the missing cover again while its writer was
+    // stopped. Both that entry and the old text entry remain due.
+    assert_eq!((report.done, report.waiting), (1, 2));
+    let before = server.with(|s| s.requests.len());
+    assert_eq!(demand.download(&server).await.unwrap().done, 2);
+    assert_eq!(
+        server.with(|s| s.requests.len()) - before,
+        1,
+        "capabilities only"
+    );
+    assert_eq!(
+        demand.status(&[cover, text]).await,
+        [FileStatus::Idle, FileStatus::Idle]
+    );
+    assert!(!store.holds(&text));
 }
 
 /// A store that cannot open one file: the walk of the state's references after the tables were

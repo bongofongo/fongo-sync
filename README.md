@@ -1044,6 +1044,9 @@ a claim finds missing, by `fetch`, by a walk of the state's references after an 
 change of fetch modes, and by the look each `upload` takes first at the contents the state
 refers to. If a walk stops partway through, the next transfer with those fetch modes starts it
 again, even if a transfer using the previous modes finished in the meantime.
+Once a transfer records different fetch modes, an older walk stops adding files.
+A download already claimed can finish under the old modes, but that run takes no
+further files while the new modes are in effect.
 
 The look makes sure the server holds every such content the store holds, whoever
 named it, so that a file another device named and could not upload, because it named it without

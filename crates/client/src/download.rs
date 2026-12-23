@@ -54,8 +54,8 @@ use crate::queue::{self, FileRefusal, FileStatus, LEASE_SECS, Queue, Queued, at,
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
-    DAY, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, file_failure, not_now, refused,
-    rescan, store_error, write,
+    DAY, FetchModes, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, file_failure, not_now,
+    refused, rescan, store_error, write,
 };
 use crate::transport::Transport;
 
@@ -97,6 +97,8 @@ struct Expired {
 }
 
 enum Claimed {
+    /// Another transfer changed the fetch modes before this claim.
+    Superseded,
     /// No row, or one no longer due where only a due row is taken: another run or connection
     /// finished it or set it aside.
     Gone,
@@ -124,9 +126,9 @@ fn token_of(bytes: Option<Vec<u8>>) -> Result<Option<PartialToken>, Error> {
 
 const KEY: &str = "library = ?1 AND hash = ?2 AND size = ?3";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Selection {
-    Due,
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    Due(&'a FetchModes),
     Requested,
     Local,
 }
@@ -155,12 +157,17 @@ async fn claim(
     conn: &mut SqliteConnection,
     run: &Local<'_>,
     file: &FileRef,
-    selection: Selection,
+    selection: Selection<'_>,
 ) -> Result<Claimed, Error> {
     let (library, owner, now) = (run.library, &run.token, run.now());
     let fresh = PartialToken(random_request_nonce().map_err(|_| Error::Randomness)?);
     let size = size_of(file)?;
     write(conn, async |tx: &mut SqliteConnection| {
+        if let Selection::Due(observed) = selection
+            && observed.pending(tx, library).await?.is_none()
+        {
+            return Ok(Claimed::Superseded);
+        }
         let found = sqlx::query(&format!(
             "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until,
                     retry_at
@@ -175,7 +182,7 @@ async fn claim(
             return Ok(Claimed::Gone);
         };
         let retry_at: i64 = r.try_get(7)?;
-        if selection == Selection::Due && retry_at > at(now) {
+        if matches!(selection, Selection::Due(_)) && retry_at > at(now) {
             return Ok(Claimed::Gone);
         }
         let chunks_done = queue::count_of(r.try_get(2)?)?;
@@ -187,7 +194,7 @@ async fn claim(
         if other.is_some() && until > at(now) {
             return Ok(Claimed::Busy { chunks_done });
         }
-        if selection == Selection::Local {
+        if matches!(selection, Selection::Local) {
             let Some(source) = partial else {
                 return Ok(Claimed::Gone);
             };
@@ -489,6 +496,9 @@ async fn accepted(
 /// any more is discarded; one the store cannot discard, now or at all, is left behind, and what
 /// became of its file stands.
 ///
+/// If another transfer changes fetch modes, this run may finish its current file
+/// but leaves further claims to a run with the new modes.
+///
 /// A file another run is downloading is left to it. A run that ends, with an error or a file set
 /// aside, lets go of its file, and the next run resumes it; one dropped or crashed holds it for
 /// ten minutes, after which the next run starts that file afresh.
@@ -521,7 +531,7 @@ pub async fn download<T: Transport, S: FileStore>(
     if !run.caps.blobs {
         return Ok(report);
     }
-    rescan(&run, conn, store).await?;
+    let observed = rescan(&run, conn, store).await?;
     let (mut taken, mut after, mut read) = (0, None, max_files);
     'run: while taken < max_files {
         let rows = queue::due(
@@ -539,7 +549,18 @@ pub async fn download<T: Transport, S: FileStore>(
                 break 'run;
             }
             let away = report.away;
-            let came = download_row(&run, conn, store, row, &mut report, Selection::Due).await?;
+            let came = download_row(
+                &run,
+                conn,
+                store,
+                row,
+                &mut report,
+                Selection::Due(&observed),
+            )
+            .await?;
+            if matches!(came, Came::Superseded) {
+                break 'run;
+            }
             if !matches!(came, Came::Gone) && report.away == away {
                 taken += 1;
             }
@@ -652,6 +673,7 @@ pub async fn finish_download<S: FileStore>(
             token: random_request_nonce().map_err(|_| Error::Randomness)?,
         };
         match claim(conn, &run, &file, Selection::Local).await? {
+            Claimed::Superseded => unreachable!("local recovery uses no transfer modes"),
             Claimed::Gone => {}
             Claimed::Busy { chunks_done } => {
                 return Ok(FileStatus::Downloading {
@@ -756,6 +778,8 @@ async fn status(
 
 /// What a run that came to a row did.
 enum Came {
+    /// A newer transfer now sets the fetch modes.
+    Superseded,
     /// Nothing: the row was gone, or no longer due where only a due row is taken.
     Gone,
     /// Nothing: another run holds the row, having made this progress.
@@ -771,7 +795,7 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     store: &S,
     row: &Queued,
     report: &mut TransferReport,
-    selection: Selection,
+    selection: Selection<'_>,
 ) -> Result<Came, Error> {
     let local = Local {
         replica: run.replica,
@@ -780,6 +804,7 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         clock: run.rpc.now,
     };
     let claim = match claim(conn, &local, &row.file, selection).await? {
+        Claimed::Superseded => return Ok(Came::Superseded),
         Claimed::Gone => return Ok(Came::Gone),
         Claimed::Busy { chunks_done } => return Ok(Came::Busy(chunks_done)),
         Claimed::Mine(claim) => claim,
