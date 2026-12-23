@@ -13,7 +13,7 @@ use sqlx::{Row, SqliteConnection};
 
 use crate::begin::reading;
 use crate::error::Error;
-use crate::state::{self, corrupt};
+use crate::state::{self, FileQueues, corrupt};
 
 /// Why a file waits, as [`FileStatus`] gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -899,6 +899,30 @@ async fn files_not_offered(conn: &mut SqliteConnection, library: LibraryId) -> R
     Ok(seen.flatten() == Some(0))
 }
 
+fn download_status_columns(layout: FileQueues) -> String {
+    let mark = match layout {
+        FileQueues::WithPartials => "accepting",
+        FileQueues::Basic | FileQueues::Absent => "0 AS accepting",
+    };
+    format!("{}, {mark}", columns(Queue::Downloads))
+}
+
+// Before the final chunk count was recorded with the verification mark,
+// a fully verified file could still show no progress. Only normalize this
+// for display. Recovery must still inspect the actual bytes in the store.
+pub(crate) fn reported_progress(file: &FileRef, done: u64, accepting: bool) -> u64 {
+    if accepting { chunks_of(file) } else { done }
+}
+
+fn status_row(queue: Queue, row: &sqlx::sqlite::SqliteRow) -> Result<Queued, Error> {
+    let mut entry = row_of(queue, row)?;
+    if queue == Queue::Downloads {
+        entry.chunks_done =
+            reported_progress(&entry.file, entry.chunks_done, row.try_get("accepting")?);
+    }
+    Ok(entry)
+}
+
 impl Queued {
     fn status(&self, queue: Queue, not_offered: bool) -> FileStatus {
         let refused = if not_offered {
@@ -935,14 +959,14 @@ pub async fn queued_downloads_page(
 ) -> Result<Vec<(FileRef, FileStatus)>, Error> {
     let mut tx = reading(conn).await?;
     let read = async {
-        state::check(&mut tx).await?;
+        let layout = state::file_queues(&mut tx).await?;
         if !state::exists(&mut tx, "fongo_client_downloads").await? {
             return Ok(Vec::new());
         }
         let not_offered = files_not_offered(&mut tx, library).await?;
         let mut sql = format!(
             "SELECT {} FROM main.fongo_client_downloads WHERE library = ?",
-            columns(Queue::Downloads)
+            download_status_columns(layout)
         );
         if after.is_some() {
             sql.push_str(" AND (hash, size) > (?, ?)");
@@ -958,7 +982,7 @@ pub async fn queued_downloads_page(
             .await?;
         rows.iter()
             .map(|row| {
-                let download = row_of(Queue::Downloads, row)?;
+                let download = status_row(Queue::Downloads, row)?;
                 Ok((
                     download.file,
                     download.status(Queue::Downloads, not_offered),
@@ -982,10 +1006,12 @@ pub async fn file_status(
 ) -> Result<Vec<FileStatus>, Error> {
     let mut tx = reading(conn).await?;
     let read = async {
-        if !state::has_file_queues(&mut tx).await? {
+        let layout = state::file_queues(&mut tx).await?;
+        if matches!(layout, FileQueues::Absent) {
             return Ok(vec![FileStatus::Idle; files.len()]);
         }
         let not_offered = files_not_offered(&mut tx, library).await?;
+        let download_fields = download_status_columns(layout);
         let mut statuses = HashMap::new();
         let distinct: Vec<_> = files
             .iter()
@@ -1005,7 +1031,7 @@ pub async fn file_status(
                 // so the same row decoder works before layout 7 added it.
                 let fields = match queue {
                     Queue::Uploads => "hash, size, queued_at, added, refusal, 0 AS heal",
-                    Queue::Downloads => columns(queue),
+                    Queue::Downloads => download_fields.as_str(),
                 };
                 let rows = sqlx::query(&format!(
                     "WITH RECURSIVE wanted(i) AS (
@@ -1029,7 +1055,7 @@ pub async fn file_status(
                     if statuses[file] != FileStatus::Idle {
                         continue;
                     }
-                    let r = row_of(queue, &row)?;
+                    let r = status_row(queue, &row)?;
                     let status = r.status(queue, not_offered);
                     statuses.insert(file, status);
                 }

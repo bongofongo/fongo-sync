@@ -1749,24 +1749,22 @@ async fn recoverable_downloads_page_by_hash_and_size_without_writing() {
                 .unwrap()
         };
         assert!(downloads(&mut a, None, 0).await.is_empty());
-        assert_eq!(
-            downloads(&mut a, None, 1).await,
-            [(
-                first,
-                FileStatus::ToDownload {
-                    chunks_done: 1,
-                    chunks: 1,
-                    requested: false,
-                    refused: None
-                }
-            )]
-        );
+        let complete = FileStatus::ToDownload {
+            chunks_done: 1,
+            chunks: 1,
+            requested: false,
+            refused: None,
+        };
+        // Older builds marked the second file verified without saving its
+        // last chunk count. Both views must agree without a schema write.
+        assert_eq!(downloads(&mut a, None, 1).await, [(first, complete)]);
         assert_eq!(
             downloads(&mut a, Some(first), 2).await,
-            [
-                (second, to_download(false, None)),
-                (third, to_download(false, None))
-            ]
+            [(second, complete), (third, to_download(false, None))]
+        );
+        assert_eq!(
+            a.status(&[first, second, third]).await,
+            [complete, complete, to_download(false, None)]
         );
         assert_eq!(
             downloads(&mut a, Some(third), 10).await,

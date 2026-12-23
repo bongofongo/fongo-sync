@@ -234,7 +234,9 @@ async fn claim(
         let until: i64 = r.try_get(6)?;
         let other = holder.as_deref().filter(|h| *h != owner.as_slice());
         if other.is_some() && lease_live(until, now) {
-            return Ok(Claimed::Busy { chunks_done });
+            return Ok(Claimed::Busy {
+                chunks_done: queue::reported_progress(file, chunks_done, accepting),
+            });
         }
         if matches!(selection, Selection::Local) {
             let Some(source) = partial else {

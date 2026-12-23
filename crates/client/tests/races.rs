@@ -602,6 +602,14 @@ async fn offline_recovery_respects_the_lease_then_finishes_a_marked_download() {
             () = gate.reached() => {}
         }
         b.store.crash(false);
+        // Simulate an older writer that verified all bytes but left the
+        // saved count at zero. A live lease still prevents recovery.
+        let changed =
+            sqlx::query("UPDATE fongo_client_downloads SET chunks_done = 0 WHERE accepting = 1")
+                .execute(&mut b.other)
+                .await
+                .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
         let token = b.token(&file).await.unwrap();
         let before = server.with(|s| s.requests.len());
         let candidates = async |b: &mut Dev| {

@@ -408,13 +408,20 @@ async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
     }
 }
 
-/// Layout 5 introduced both file queues. Their status fields can be
-/// read before the first transfer upgrades the tables.
-pub(crate) async fn has_file_queues(conn: &mut SqliteConnection) -> Result<bool, Error> {
-    Ok(matches!(
-        layout(conn).await?,
-        Layout::Five | Layout::Six | Layout::Current
-    ))
+/// Columns available to read-only attachment status queries.
+#[derive(Clone, Copy)]
+pub(crate) enum FileQueues {
+    Absent,
+    Basic,
+    WithPartials,
+}
+
+pub(crate) async fn file_queues(conn: &mut SqliteConnection) -> Result<FileQueues, Error> {
+    Ok(match layout(conn).await? {
+        Layout::Five => FileQueues::Basic,
+        Layout::Six | Layout::Current => FileQueues::WithPartials,
+        _ => FileQueues::Absent,
+    })
 }
 
 /// Checks the client table layout without creating or upgrading tables.
