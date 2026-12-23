@@ -218,6 +218,29 @@ impl Dev {
         })
     }
 
+    /// Count SQLite virtual machine instructions independent of machine speed.
+    async fn sqlite_cost<T>(&mut self, op: impl AsyncFnOnce(&mut Self) -> T) -> (T, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = ticks.clone();
+        self.conn
+            .lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1, move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        let result = op(self).await;
+        self.conn
+            .lock_handle()
+            .await
+            .unwrap()
+            .remove_progress_handler();
+        (result, ticks.load(Ordering::Relaxed))
+    }
+
     async fn status(&mut self, files: &[FileRef]) -> Vec<FileStatus> {
         let library = self.credentials.library_id();
         file_status(&mut self.conn, library, files).await.unwrap()
@@ -286,6 +309,42 @@ async fn a_sync_queues_what_it_seals_for_upload_and_what_arrives_automatic_for_d
         b.status(&[cover]).await,
         [to_download(false, Some(FileRefusal::NotOffered))]
     );
+}
+
+/// Many visible rows can share one attachment. Queue entries distinguish
+/// sizes even when two references have the same hash.
+#[tokio::test]
+async fn file_status_checks_each_reference_once_per_call() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let cover = a.write("Middlemarch", "cover", b"cover").await;
+    a.sync(&server).await.unwrap();
+    let text = b.write("Romola", "text", b"text").await;
+    b.sync(&server).await.unwrap();
+    let other = FileRef {
+        size: cover.size + 1,
+        ..cover
+    };
+    let mut costs = Vec::new();
+    for copies in [1, 1, 512] {
+        let files = [cover, other, text].repeat(copies);
+        let (status, cost) = b
+            .sqlite_cost(async |device| device.status(&files).await)
+            .await;
+        assert_eq!(
+            status,
+            [
+                to_download(false, None),
+                FileStatus::Idle,
+                FileStatus::ToUpload { refused: None }
+            ]
+            .repeat(copies)
+        );
+        costs.push(cost);
+    }
+    eprintln!("SQLite instructions for warmup, three statuses and 1536 statuses: {costs:?}");
+    assert!(costs[2] <= costs[1] + 100, "{costs:?}");
+    b.upload(&server).await.unwrap();
+    assert_eq!(b.status(&[text, text]).await, [FileStatus::Idle; 2]);
 }
 
 /// An operation the application runs itself queues its automatic files through `note_files`.
@@ -3274,8 +3333,6 @@ async fn a_download_or_fetch_cut_anywhere_finishes_with_the_files_bytes() {
 /// Pending writes also rule out every file, regardless of list length.
 #[tokio::test]
 async fn may_drop_checks_each_distinct_content_once_and_skips_checks_while_pending() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let (server, [mut a, _]) = blob_server().await;
     a.sync(&server).await.unwrap();
     let held = FileRef::of(b"shared");
@@ -3293,26 +3350,13 @@ async fn may_drop_checks_each_distinct_content_once_and_skips_checks_while_pendi
         }
         let longer = if pending { &distinct } else { &many };
         for files in [&pair[..], &pair[..], longer.as_slice()] {
-            let ticks = Arc::new(AtomicUsize::new(0));
-            let counter = ticks.clone();
-            a.conn
-                .lock_handle()
-                .await
-                .unwrap()
-                .set_progress_handler(1, move || {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                    true
-                });
             let before = queries(&server);
-            let advice = a.may_drop(&server, files).await;
-            a.conn
-                .lock_handle()
-                .await
-                .unwrap()
-                .remove_progress_handler();
+            let (advice, cost) = a
+                .sqlite_cost(async |device| device.may_drop(&server, files).await)
+                .await;
             assert_eq!(queries(&server) - before, usize::from(!pending));
             assert_eq!(advice, [!pending, false].repeat(files.len() / 2));
-            costs.push(ticks.load(Ordering::Relaxed));
+            costs.push(cost);
         }
     }
     eprintln!(

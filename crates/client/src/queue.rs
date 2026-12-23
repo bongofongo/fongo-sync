@@ -5,6 +5,8 @@
 //! `added` is what it read, so a file queued again meanwhile stays. A download row exists only for
 //! a content fetched automatically or one the application asked for with [`crate::fetch`].
 
+use std::collections::HashMap;
+
 use fongo_sync_protocol::api::BlobInfo;
 use fongo_sync_protocol::{ContentHash, FileRef, LibraryId};
 use sqlx::{Row, SqliteConnection};
@@ -824,29 +826,38 @@ pub async fn file_status(
                 .fetch_optional(&mut *tx)
                 .await?;
         let not_offered = seen.flatten() == Some(0);
+        let refused = |r: Option<FileRefusal>| {
+            if not_offered {
+                Some(FileRefusal::NotOffered)
+            } else {
+                r
+            }
+        };
         let mut out = Vec::with_capacity(files.len());
+        // Only reuse answers within this read transaction. Queue keys
+        // include the size as well as the content hash.
+        let mut statuses = HashMap::new();
         for file in files {
-            let refused = |r: Option<FileRefusal>| {
-                if not_offered {
-                    Some(FileRefusal::NotOffered)
-                } else {
-                    r
-                }
-            };
-            if let Some(r) = row(&mut tx, Queue::Uploads, library, file).await? {
-                out.push(FileStatus::ToUpload {
+            if let Some(&status) = statuses.get(file) {
+                out.push(status);
+                continue;
+            }
+            let status = if let Some(r) = row(&mut tx, Queue::Uploads, library, file).await? {
+                FileStatus::ToUpload {
                     refused: refused(r.refusal),
-                });
+                }
             } else if let Some(r) = row(&mut tx, Queue::Downloads, library, file).await? {
-                out.push(FileStatus::ToDownload {
+                FileStatus::ToDownload {
                     chunks_done: r.chunks_done,
                     chunks: chunks_of(file),
                     requested: r.requested,
                     refused: refused(r.refusal),
-                });
+                }
             } else {
-                out.push(FileStatus::Idle);
-            }
+                FileStatus::Idle
+            };
+            statuses.insert(file, status);
+            out.push(status);
         }
         Ok::<_, Error>(out)
     }
