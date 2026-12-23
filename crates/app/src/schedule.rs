@@ -959,7 +959,7 @@ impl Scheduler {
         // Compare with the last known generation before accounting for
         // this writer. Both processes may have picked the same next number.
         let pending_stop = state.file == FileState::NotWritten
-            && state.last_seen.is_some()
+            && state.kept.stopped.is_some()
             && state
                 .kept
                 .stop_generation
@@ -1005,7 +1005,11 @@ impl Scheduler {
         // distinguish a new refusal, and a resume clears the last end time.
         let changed =
             kept.stop_generation.is_some() && kept.stop_generation != state.kept.stop_generation;
-        let resumed = kept.stopped.is_none()
+        // Before the first sync a preference write also has no end time.
+        // A writer that never saw our unsaved stop cannot have cleared it
+        // by implication. An explicit reset below still takes precedence.
+        let resumed = !pending_stop
+            && kept.stopped.is_none()
             && kept.ended_at.is_none()
             && (changed || state.kept.stopped.is_some());
         // A later setting change or completed sync may already have

@@ -4380,6 +4380,56 @@ async fn an_opt_out_on_either_side_of_the_first_read_survives_recovery() {
     }
 }
 
+/// Before the first sync, both an ordinary settings change and an explicit
+/// resume leave the end time empty. Only the resume clears a pending stop.
+#[cfg(unix)]
+#[tokio::test]
+async fn enabling_sync_before_the_first_run_does_not_resolve_an_unsaved_removal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    for (existing, resumed) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = device(&server, "before-first-run", base()).await;
+        if existing {
+            d.scheduler.set_automatic(false).await.unwrap();
+            let path = d.dir.join(SCHEDULE_FILE);
+            let original = std::fs::metadata(&path).unwrap().permissions();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            d.scheduler.stop(Stop::DeviceRemoved).await;
+            std::fs::set_permissions(&path, original).unwrap();
+        } else {
+            let _read_only = ReadOnly::new(&d.dir);
+            d.scheduler.stop(Stop::DeviceRemoved).await;
+            assert!(d.file().is_none());
+        }
+
+        let mut other = Other::start(&d);
+        if !existing {
+            other.tell("off");
+        }
+        if resumed {
+            other.tell("stop");
+            other.tell("resume");
+        }
+        other.tell("on");
+        let before = d.file().unwrap();
+        let preview = d.schedule().await;
+        assert!(preview.automatic);
+        assert_eq!(
+            preview.stopped_by,
+            (!resumed).then_some(Stop::DeviceRemoved)
+        );
+        assert_eq!(d.file().unwrap(), before);
+        if resumed {
+            assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+        } else {
+            assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+            d.reopen("1.0");
+            assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_unsaved_refusal_survives_a_concurrent_result_after_a_read_error() {
