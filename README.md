@@ -32,7 +32,9 @@ The user can still make new edits offline before retrying sync. The
 [app recovery tests](crates/app/tests/membership.rs) check this over
 loopback HTTP. After a lost reply and a restart, renaming the book
 keeps its sync identity. Deleting it and inserting a replacement at the
-same local ID gives the replacement a new identity. In both cases the
+same local ID gives the replacement a new identity. A note that the
+other device attached to the original book follows a rename and disappears
+with a deletion. It never moves to the replacement. In both cases the
 device sends only the new changes when it sees its earlier upload in
 the server log.
 

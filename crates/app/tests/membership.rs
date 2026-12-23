@@ -378,6 +378,22 @@ async fn recover_lost_append(edit: OfflineEdit) {
         .unwrap();
     let expected = ["Middlemarch", "Romola"];
     assert_eq!(second.titles().await, expected);
+    // While the first app is closed, the second adds a note to the
+    // accepted book. Its local book ID differs from the first app's.
+    if !matches!(edit, OfflineEdit::None) {
+        let inserted = sqlx::query(
+            "INSERT INTO notes (id, book_id, body) SELECT 1, id, 'remote' FROM books WHERE title = 'Romola'",
+        )
+        .execute(&mut second.conn().await)
+        .await
+        .unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+        second
+            .library
+            .sync_stored(&transport(), &b, now, &mut ())
+            .await
+            .unwrap();
+    }
     let accepted = server.log_len();
     let appends = server.count(Endpoint::Append);
     let keys = created.credentials.library();
@@ -417,6 +433,14 @@ async fn recover_lost_append(edit: OfflineEdit) {
             ["Middlemarch", "Silas Marner"]
         }
     };
+    if !matches!(edit, OfflineEdit::None) {
+        // Same note ID on both devices. Only a rename should bring
+        // both notes together under the same parent.
+        sqlx::query("INSERT INTO notes (id, book_id, body) VALUES (1, 1, 'local')")
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
     db.close().await.unwrap();
     assert_eq!(server.requests(), requests);
     for (device, store) in [(&first, &a), (&second, &b), (&first, &a)] {
@@ -426,6 +450,24 @@ async fn recover_lost_append(edit: OfflineEdit) {
             .await
             .unwrap();
         assert_eq!(device.titles().await, expected);
+        let notes: Vec<(String, String)> = sqlx::query_as(
+            "SELECT body, title FROM notes LEFT JOIN books ON books.id = notes.book_id ORDER BY body",
+        )
+        .fetch_all(&mut device.conn().await)
+        .await
+        .unwrap();
+        let bodies: &[&str] = match edit {
+            OfflineEdit::None => &[],
+            OfflineEdit::Rename => &["local", "remote"],
+            OfflineEdit::Replace => &["local"],
+        };
+        assert_eq!(
+            notes,
+            bodies
+                .iter()
+                .map(|body| (body.to_string(), "Silas Marner".to_owned()))
+                .collect::<Vec<_>>()
+        );
     }
     let extra = usize::from(!matches!(edit, OfflineEdit::None));
     assert_eq!(server.log_len(), accepted + extra);
@@ -438,6 +480,15 @@ async fn recover_lost_append(edit: OfflineEdit) {
         .collect();
     assert_eq!(revisions.len(), extra);
     if let Some(revision) = revisions.first() {
+        let owners = |changes: &[Change]| {
+            changes
+                .iter()
+                .filter(|c| c.collection == "notes" && c.field == "book_id")
+                .map(|c| c.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(owners(&prior), [Value::Ref(original.gid)]);
+        assert_eq!(owners(&log[prior.len()..]), [Value::Ref(revision.gid)]);
         assert_eq!(revision.value, Value::Text("Silas Marner".into()));
         assert_eq!(
             revision.gid == original.gid,
