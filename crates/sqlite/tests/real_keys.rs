@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fongo_sync_sqlite::core::{Change, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume, Unsent};
 use sqlx::SqliteConnection;
+use support::settings;
 use support::world::World;
 
 const POINTS: &str = "CREATE TABLE p (x REAL NOT NULL PRIMARY KEY, label TEXT)";
@@ -1700,14 +1701,11 @@ fn under_fifteen() -> String {
 /// `FONGO_REAL_CASE` runs only that case.
 #[tokio::test]
 async fn devices_writing_rows_keyed_by_near_reals_agree_and_edit_only_those_rows() {
-    let seed: u64 = std::env::var("FONGO_REAL_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20_261_210);
-    let cases: u64 = std::env::var("FONGO_REAL_CASES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(24);
+    let seed = settings::number("FONGO_REAL_SEED").unwrap_or(20_261_210);
+    let (first, count) = match settings::number("FONGO_REAL_CASE") {
+        Some(case) => (case, 1),
+        None => (0, settings::count("FONGO_REAL_CASES", 24)),
+    };
     let world = World::new(seed);
     let mut probe = world.connect(99).await;
     if !alike(&mut probe).await {
@@ -1715,10 +1713,7 @@ async fn devices_writing_rows_keyed_by_near_reals_agree_and_edit_only_those_rows
         refused_for(Replica::new(points()).install(&mut probe).await, "p");
         return;
     }
-    let only: Option<u64> = std::env::var("FONGO_REAL_CASE")
-        .ok()
-        .and_then(|s| s.parse().ok());
-    for case in only.map_or(0..cases, |c| c..c + 1) {
+    for case in settings::seeds(first, count) {
         let mut state = seed ^ case.wrapping_mul(0x2545_f491_4f6c_dd1d);
         let world = World::new(state);
         let mut devices = Vec::new();

@@ -18,6 +18,7 @@ use fongo_sync_sqlite::core::{Change, Value, model};
 use fongo_sync_sqlite::{Collection, Registry, Unsent};
 use sqlx::{Connection, SqliteConnection};
 use support::peer::{Peer, same_everywhere, settle};
+use support::settings;
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, n TEXT)",
@@ -435,18 +436,19 @@ async fn case(seed: u64, ops: usize) {
     .await;
 }
 
-fn env(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
-}
-
 #[tokio::test]
 async fn nothing_that_cannot_be_sent_leaves_and_all_converge_once_it_is_rewritten() {
-    let start = env("FONGO_UNSENT_SEED", 1);
-    let ops = env("FONGO_UNSENT_OPS", 120) as usize;
-    for seed in start..start + env("FONGO_UNSENT_CASES", 12) {
+    let start = settings::number("FONGO_UNSENT_SEED").unwrap_or(1);
+    let ops = settings::count("FONGO_UNSENT_OPS", 120);
+    for seed in settings::seeds(start, settings::count("FONGO_UNSENT_CASES", 12)) {
         case(seed, ops).await;
     }
+}
+
+#[test]
+fn replay_includes_the_last_seed_and_wraps_without_losing_cases() {
+    assert_eq!(
+        settings::seeds(u64::MAX, 3).collect::<Vec<_>>(),
+        [u64::MAX, 0, 1]
+    );
 }

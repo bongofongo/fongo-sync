@@ -14,6 +14,7 @@ mod support;
 use fongo_sync_sqlite::core::{Change, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry};
 use support::peer::{Peer, same_everywhere, settle};
+use support::settings;
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, n TEXT)",
@@ -414,18 +415,11 @@ async fn case(seed: u64, ops: usize) {
     .await;
 }
 
-fn env(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
-}
-
 #[tokio::test]
 async fn nothing_held_for_its_size_leaves_and_all_converge_once_it_fits() {
-    let start = env("FONGO_LIMIT_SEED", 1);
-    let ops = env("FONGO_LIMIT_OPS", 120) as usize;
-    for seed in start..start + env("FONGO_LIMIT_CASES", 30) {
+    let start = settings::number("FONGO_LIMIT_SEED").unwrap_or(1);
+    let ops = settings::count("FONGO_LIMIT_OPS", 120);
+    for seed in settings::seeds(start, settings::count("FONGO_LIMIT_CASES", 30)) {
         case(seed, ops).await;
     }
 }

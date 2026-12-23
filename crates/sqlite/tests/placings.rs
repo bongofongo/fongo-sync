@@ -19,6 +19,7 @@ use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
 use support::Counted;
+use support::settings;
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
@@ -843,17 +844,11 @@ fn some_fine_placing(rt: &tokio::runtime::Runtime, case: &Case, got: &str) -> bo
 
 #[test]
 fn steps_land_where_some_placing_of_collects_does() {
-    let env = |name: &str, default: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(default)
-    };
-    let (first, count) = (env("PLACINGS_SEED", 1), env("PLACINGS_CASES", 24));
+    let first = settings::number::<u64>("PLACINGS_SEED").unwrap_or(1);
+    let count = settings::count("PLACINGS_CASES", 24);
     let rt = runtime();
     let mut failures = Vec::new();
-    for i in 0..count {
-        let seed = first.wrapping_mul(1_000_003).wrapping_add(i);
+    for seed in settings::seeds(first.wrapping_mul(1_000_003), count) {
         let case = make_case(seed);
         let places = placings(&rt, &case);
         for rows in [1usize, 2, 3] {

@@ -11,7 +11,8 @@
 //! every database alone with its node, where no apply may report a shared one; each in which
 //! replica 1 writes runs again, collecting whole, with replicas 0 and 1 copies of one database,
 //! whose writes share clocks: every third of them, or every one with `EXHAUSTIVE_COPIED_EVERY=1`,
-//! as `make deep` sets.
+//! as `make deep` sets. Counts must be positive. Copied scripts require at least two replicas
+//! and two steps so replica 1 can write after replica 0.
 //!
 //! A write other than one making a shelf changes nothing on a replica that never held a row, and
 //! sends an empty batch, so scripts differing only in which such write it is run alike: each
@@ -31,6 +32,7 @@ use fongo_sync_sqlite::core::Change;
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use sqlx::SqliteConnection;
 use support::Counted;
+use support::settings;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -475,13 +477,6 @@ async fn run(
     Err("the replicas never stopped sending".into())
 }
 
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
 #[test]
 fn every_short_script_agrees_with_the_model_at_every_step() {
     every_short_script(false);
@@ -496,14 +491,20 @@ fn every_short_script_over_a_copied_database_agrees_with_the_model_at_every_step
 }
 
 fn every_short_script(copied: bool) {
-    let replicas = setting("EXHAUSTIVE_REPLICAS", 2);
-    let steps = setting("EXHAUSTIVE_STEPS", 3);
-    let seeds = setting("EXHAUSTIVE_SEEDS", 1) as u64;
+    let replicas = settings::count("EXHAUSTIVE_REPLICAS", 2);
+    let steps = settings::count("EXHAUSTIVE_STEPS", 3);
+    let seeds = settings::count("EXHAUSTIVE_SEEDS", 1) as u64;
+    if copied {
+        assert!(
+            replicas >= 2 && steps >= 2,
+            "copied scripts need EXHAUSTIVE_REPLICAS and EXHAUSTIVE_STEPS of at least 2"
+        );
+    }
     let mut all = scripts(replicas, steps);
     if copied {
         // Only a write of replica 1's can share a clock with one of replica 0's.
         all.retain(|s| s.iter().any(|op| matches!(op, Op::Write(1, _))));
-        let every = setting("EXHAUSTIVE_COPIED_EVERY", 3).max(1);
+        let every = settings::count("EXHAUSTIVE_COPIED_EVERY", 3);
         all = all.into_iter().step_by(every).collect();
     }
     let held: Vec<bool> = (0..replicas).map(|r| copied && r < 2).collect();
