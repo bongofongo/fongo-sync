@@ -4472,3 +4472,71 @@ async fn allocated_ids_can_displace_rows_through_expression_keys() {
     settle(&mut peers, &mut hub).await;
     assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["z new"]);
 }
+
+/// A generated display value depends on the allocated id and a default,
+/// but the unique search key depends only on code, through another column.
+#[tokio::test]
+async fn unrelated_generated_columns_do_not_turn_imports_into_table_scans() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT, title TEXT NOT NULL DEFAULT 'live',
+            label TEXT AS (printf('%d,%s',id,title)),
+            normalized TEXT AS (lower([clean code])) UNIQUE,
+            [clean code] TEXT AS (trim(code)) STORED)",
+    ];
+    let world = World::new(23);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run("INSERT INTO items VALUES (1,' X ','old'), (2,'y','kept')")
+        .await;
+    let mut hub = Vec::new();
+    p.push(&mut hub).await;
+    let removed = p.gid("items", 1).await;
+    p.run("BEGIN").await;
+    let work = p.count_work().await;
+    p.run(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 500)
+           INSERT INTO items(code) SELECT 'code' || i FROM n",
+    )
+    .await;
+    support::lock(&mut p.conn).await.remove_progress_handler();
+    let thousands = work.load(Ordering::Relaxed);
+    assert!(
+        thousands < 500,
+        "500 inserts took {thousands} thousand VM instructions"
+    );
+    p.run("ROLLBACK").await;
+
+    world.later(5);
+    p.run("REPLACE INTO items(code,title) VALUES ('x',NULL)")
+        .await;
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+    let sent = p.push_in_steps(&mut hub, 1).await;
+    assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+}
+
+/// Forward references and quoted names must not hide a real dependency.
+/// The doubled quote exercises conservative capture for ambiguous tokens.
+#[tokio::test]
+async fn generated_keys_follow_defaults_through_quoted_columns() {
+    for intermediate in [r#""clean, code""#, r#""clean""code""#] {
+        let table = format!(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'x', title TEXT,
+                normalized TEXT AS (lower({intermediate})) UNIQUE,
+                {intermediate} TEXT AS (trim(/* ) , */ [CoDe])) STORED)"
+        );
+        let world = World::new(24);
+        let mut peers = peers_in(&world, 2, &[&table], items).await;
+        let mut hub = Vec::new();
+        peers[0].run("PRAGMA recursive_triggers = OFF").await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1,' X ','old'), (2,'y','new')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[0]
+            .run("UPDATE OR REPLACE items SET code=NULL WHERE id=2")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["x new"]);
+    }
+}

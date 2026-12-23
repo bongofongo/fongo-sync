@@ -376,23 +376,28 @@ installed by an older build, before making these writes.
 
 If a write explicitly supplies `NULL` for a `NOT NULL` column with a default,
 SQLite can substitute the default and recompute generated columns after
-capture runs. In that case capture checks every row matching the remaining
-ordinary columns in the unique index. SQLite does not list which inputs a
-generated column uses, so even an unrelated substitution can cause a full
-scan for an index on a generated column alone. For large imports, omit the
-column on insert or supply the intended value directly to keep the lookup
-indexed.
+capture runs. At install, capture follows column references in the table
+definition to find possible inputs to each generated key. For example, if
+a unique search key uses only the code, substituting a default title keeps
+the lookup indexed even if another generated column displays the title.
+
+When a substitution could change the key, capture checks every row matching
+the remaining ordinary columns in the unique index. This can mean a full
+scan. Names in constraints can widen the lookup, and ambiguous definitions
+such as identifiers with doubled quotes make capture consider all inputs.
+For large imports, omit the column on insert or supply the intended value
+directly to keep the lookup indexed.
 
 Capture also handles unique index terms such as `lower(email)` and
 `trim(upper(code))`. Each term can nest the one-argument SQLite functions
 `lower`, `upper`, `trim`, `ltrim`, `rtrim` and `length` around an ordinary
-column, including a declared `INTEGER PRIMARY KEY`. Use unquoted function names and a simple
-column reference. A term can specify a collation and sort order.
+column, including a declared `INTEGER PRIMARY KEY`. Use unquoted function
+names and a simple column reference. A term can specify a collation and
+sort order.
 
 When SQLite assigns an id, the tested builds expose `-1` in the before-insert
 trigger. Capture then checks the remaining index terms for a function of the
-id or a generated column that could depend on it. If any generated expression
-mentions the id, capture treats all generated columns as possible dependents.
+id or a generated column that could depend on it, directly or indirectly.
 This can scan the whole table for each insert, including an explicit `-1`.
 Supply known positive ids to keep these lookups indexed. SQLite leaves the
 unallocated id undefined, so enable recursive triggers on other builds for

@@ -646,40 +646,63 @@ fn unary_term<'a>(
     Some((&column.name, calls, ")".repeat(count)))
 }
 
-/// A generated column can depend on another generated column. Look for
-/// the declared rowid in any AS (...) body, including nested calls.
-fn generated_uses_id(mut sql: &str, id: &str) -> bool {
-    // The tokenizer splits doubled quotes into adjacent spans. Be
-    // conservative for an alias outside the registry that needs escaping.
-    if id.contains(['"', '`']) {
-        return true;
-    }
-    let mut after_as = false;
+/// Collect possible dependencies from each column definition. Include
+/// every name inside parentheses, even in constraints or function calls.
+/// An extra match only widens capture. If a name is ambiguous, keep the
+/// fallback for all inputs instead of dropping a possible dependency.
+fn column_dependencies(mut sql: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    while sql_token(&mut sql)? != "(" {}
+    let mut columns = BTreeMap::new();
     let mut depth = 0;
+    let mut column: Option<&mut BTreeSet<String>> = None;
     while let Some(token) = sql_token(&mut sql) {
-        if depth == 0 {
-            if after_as && token == "(" {
-                depth = 1;
-            }
-            after_as = token.eq_ignore_ascii_case("as");
-            continue;
-        }
         match token {
+            ")" if depth == 0 => return Some(columns),
+            "," if depth == 0 => column = None,
             "(" => depth += 1,
             ")" => depth -= 1,
             _ => {
-                let name = if token.starts_with(['"', '`', '[']) {
+                let name = if token.starts_with(['"', '`', '[', '\'']) {
+                    // sql_token splits escaped quotes into adjacent spans.
+                    if sql.starts_with(['"', '`', '\'']) {
+                        return None;
+                    }
                     &token[1..token.len() - 1]
                 } else {
                     token
                 };
-                if name.eq_ignore_ascii_case(id) {
-                    return true;
+                if let Some(inputs) = &mut column {
+                    if depth > 0 {
+                        inputs.insert(name.to_ascii_lowercase());
+                    }
+                } else {
+                    column = Some(columns.entry(name.to_ascii_lowercase()).or_default());
                 }
             }
         }
     }
-    false
+    None
+}
+
+/// Follow generated columns through other generated columns, including
+/// forward references. Constraints can introduce cycles in this graph.
+fn generated_inputs(
+    columns: &BTreeMap<String, BTreeSet<String>>,
+    generated: &[&str],
+) -> Option<BTreeSet<String>> {
+    let mut pending = Vec::new();
+    for name in generated {
+        pending.extend(columns.get(&name.to_ascii_lowercase())?);
+    }
+    let mut inputs = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if inputs.insert(name.clone())
+            && let Some(more) = columns.get(name)
+        {
+            pending.extend(more);
+        }
+    }
+    Some(inputs)
 }
 
 /// Look up other keys a write can displace, using each unique column
@@ -704,7 +727,7 @@ fn conflicts(
         )
     };
     let table = quoted(&c.table);
-    let mut generated_id = None;
+    let mut dependencies = None;
     if let Some(alias) = rowid
         && !keys.contains(&alias)
     {
@@ -735,7 +758,7 @@ fn conflicts(
         let mut terms = Vec::new();
         let mut missing = Vec::new();
         let mut possible = Vec::new();
-        let mut generated = false;
+        let mut generated = Vec::new();
         let mut needs_id = false;
         for part in &parts {
             let coll = as_text(&part[1])?;
@@ -769,7 +792,7 @@ fn conflicts(
                 Some(_) => possible.push(term.clone()),
                 // table_info omits generated columns. Even a non-NULL
                 // generated value can change after default substitution.
-                None => generated = true,
+                None => generated.push(name),
             }
             terms.push(term);
         }
@@ -794,19 +817,23 @@ fn conflicts(
         // column's default. The default can be volatile. Look at all rows
         // matching the other terms, without executing it ourselves. Keep the
         // fallback separate so ordinary writes still use the unique indexes.
-        if generated {
-            // SQLite does not list dependencies. Any required column
-            // with a default could feed the generated key.
-            missing = info
-                .iter()
-                .filter(|col| col.required_default)
-                .map(|col| format!("NEW.{} IS NULL", quote(&col.name)))
-                .collect();
-            needs_id |= *generated_id.get_or_insert_with(|| {
-                rowid.is_some_and(|id| {
-                    info.iter().any(|col| col.name == id) && generated_uses_id(table_sql, id)
-                })
-            });
+        if !generated.is_empty() {
+            let inputs = dependencies
+                .get_or_insert_with(|| column_dependencies(table_sql))
+                .as_ref()
+                .and_then(|columns| generated_inputs(columns, &generated));
+            for col in info {
+                if inputs
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(&col.name.to_ascii_lowercase()))
+                {
+                    continue;
+                }
+                if col.required_default {
+                    missing.push(format!("NEW.{} IS NULL", quote(&col.name)));
+                }
+                needs_id |= rowid == Some(col.name.as_str());
+            }
         }
         if needs_id && let Some(id) = rowid {
             // SQLite presents an unallocated rowid as -1 in BEFORE INSERT.
