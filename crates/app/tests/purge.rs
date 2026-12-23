@@ -741,6 +741,15 @@ async fn app_fetch_on_demand_can_publish_alongside_row_sync() {
     let id = a.credentials.library_id();
     let requests = server.requests();
     assert_eq!(a.library.queued_uploads(id).await.unwrap(), [file.hash]);
+    let first = a.library.queued_uploads_page(id, None, 1).await.unwrap();
+    assert_eq!(first, [file.hash]);
+    assert!(
+        a.library
+            .queued_uploads_page(id, first.last().copied(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         a.library
             .may_drop(&server, &a.credentials, clock, &[file.hash])

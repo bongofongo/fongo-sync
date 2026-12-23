@@ -315,8 +315,22 @@ impl<H: Hooks> Library<H> {
     /// these contents even if no current row names them. Absence from this
     /// list alone never authorizes deletion. See [`Self::may_drop`].
     pub async fn queued_uploads(&self, library: LibraryId) -> Result<Vec<ContentHash>, Error> {
+        self.queued_uploads_page(library, None, usize::MAX).await
+    }
+
+    /// A bounded snapshot of [`Self::queued_uploads`]. Start with `None` and
+    /// a positive limit, then pass the last hash until a page is empty.
+    /// A zero limit returns no entries. Each page sees a new snapshot, so
+    /// refresh from the start to see uploads added behind the cursor.
+    /// Check [`Self::may_drop`] before removing any local copies.
+    pub async fn queued_uploads_page(
+        &self,
+        library: LibraryId,
+        after: Option<ContentHash>,
+        limit: usize,
+    ) -> Result<Vec<ContentHash>, Error> {
         let mut conn = self.connect().await?;
-        let result = fongo_sync_client::queued_uploads(&mut conn, library).await;
+        let result = fongo_sync_client::queued_uploads_page(&mut conn, library, after, limit).await;
         let _ = conn.close().await;
         result
     }

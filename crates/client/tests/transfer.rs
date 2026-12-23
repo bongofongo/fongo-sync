@@ -16,7 +16,7 @@ use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
     StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
     file_status, join_library, library_status, list_devices, may_drop, note_files, queued_uploads,
-    recoverable_downloads, remove_device, sync, upload,
+    queued_uploads_page, recoverable_downloads, remove_device, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -992,10 +992,68 @@ async fn queued_uploads_lists_what_is_still_to_send_queued_or_parked() {
     server.with(|s| s.caps.max_blob_bytes = Some(10));
     assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (0, 2, None));
     assert_eq!(queued(&mut a).await, both);
+    assert_eq!(
+        queued_uploads_page(&mut a.conn, library, None, 1)
+            .await
+            .unwrap(),
+        both[..1]
+    );
+    assert_eq!(
+        queued_uploads_page(&mut a.conn, library, Some(both[0]), 1)
+            .await
+            .unwrap(),
+        both[1..]
+    );
     server.with(|s| s.caps.max_blob_bytes = None);
     server.advance(86_400);
     assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (2, 0, None));
     assert!(queued(&mut a).await.is_empty());
+}
+
+#[tokio::test]
+async fn upload_pages_seek_past_earlier_hashes_and_group_sizes() {
+    let (server, [mut a, _]) = blob_server().await;
+    let id = a.credentials.library_id();
+    let page = async |a: &mut Dev, after, limit| {
+        queued_uploads_page(&mut a.conn, id, after, limit)
+            .await
+            .unwrap()
+    };
+    assert!(page(&mut a, None, 2).await.is_empty());
+    a.sync(&server).await.unwrap();
+    let last = ContentHash([255; 32]);
+    let cursor = ContentHash([254; 32]);
+    for hash in [cursor, last] {
+        sqlx::query(
+            "INSERT INTO fongo_client_uploads (library, hash, size, queued_at)
+            VALUES (?1, ?2, 1, 0), (?1, ?2, 2, 0)",
+        )
+        .bind(&id.0[..])
+        .bind(&hash.0[..])
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    }
+    assert!(page(&mut a, None, 0).await.is_empty());
+    assert_eq!(page(&mut a, None, usize::MAX).await, [cursor, last]);
+    assert!(page(&mut a, Some(last), 1).await.is_empty());
+    let tail = async |a: &mut Dev| {
+        assert_eq!(page(a, Some(cursor), 1).await, [last]);
+    };
+    tail(&mut a).await;
+    let (_, small) = a.sqlite_cost(tail).await;
+    sqlx::query(
+        "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4096)
+        INSERT INTO fongo_client_uploads (library, hash, size, queued_at)
+        SELECT ?, CAST(printf('%032d', n) AS BLOB), 1, 0 FROM ids",
+    )
+    .bind(&id.0[..])
+    .execute(&mut a.conn)
+    .await
+    .unwrap();
+    let (_, large) = a.sqlite_cost(tail).await;
+    assert!(large <= small + 100, "{small}, {large}");
+    assert_eq!(queued_uploads(&mut a.conn, id).await.unwrap().len(), 4098);
 }
 
 fn rate_limited(error: &Error) -> bool {
@@ -1570,6 +1628,11 @@ async fn partial_scans_skip_downloads_that_never_started() {
             .await
             .unwrap();
         assert_eq!(page, [file]);
+        let cursor = FileRef { size: 0, ..file };
+        let later = recoverable_downloads(&mut a.conn, id, now, Some(cursor), 1)
+            .await
+            .unwrap();
+        assert_eq!(later, [file]);
         let queued = fongo_sync_client::queued_partials(&mut a.conn, id)
             .await
             .unwrap();

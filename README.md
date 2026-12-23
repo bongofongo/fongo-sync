@@ -2034,6 +2034,25 @@ membership checks as `upload` and can contact the server. Keep the copy on
 error or a false answer. Coordinate edits and removal in the app and never
 cache a positive answer. Use `fetch` to restore an on-demand copy later.
 
+For a long upload queue, list distinct content hashes in pages. This
+includes parked uploads and requires no network access.
+
+```rust
+let mut after = None;
+loop {
+    let page = library.queued_uploads_page(credentials.library_id(), after, 100).await?;
+    let Some(&last) = page.last() else { break };
+    // Display or process this page before reading the next one.
+    after = Some(last);
+}
+```
+
+Each page starts after the previous hash and reads a fresh snapshot.
+Refresh from the beginning to see additions behind the cursor. Use
+`queued_uploads` for the whole queue in one snapshot. With a client
+connection, `fongo_sync_client::queued_uploads_page` can also read
+successive pages inside a single transaction.
+
 For a Unix `DirectoryStore`, request removal of one local copy directly.
 
 ```rust

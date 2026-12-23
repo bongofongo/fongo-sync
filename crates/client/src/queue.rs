@@ -838,18 +838,44 @@ pub async fn queued_uploads(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<Vec<ContentHash>, Error> {
+    queued_uploads_page(conn, library, None, usize::MAX).await
+}
+
+/// One page of [`queued_uploads`] in ascending hash order, including parked
+/// uploads. Start with `None`, then pass the last hash as the exclusive
+/// `after` cursor until a page is empty. A zero limit returns no hashes.
+///
+/// Each call reads its own snapshot unless the caller holds a transaction.
+/// New entries behind the cursor will appear on a fresh scan. Use
+/// [`crate::may_drop`] before removing local files.
+pub async fn queued_uploads_page(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    after: Option<ContentHash>,
+    limit: usize,
+) -> Result<Vec<ContentHash>, Error> {
     let mut tx = reading(conn).await?;
     let read = async {
         state::check(&mut tx).await?;
         if !state::exists(&mut tx, "fongo_client_uploads").await? {
             return Ok(Vec::new());
         }
-        let hashes: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT DISTINCT hash FROM main.fongo_client_uploads WHERE library = ? ORDER BY hash",
-        )
-        .bind(&library.0[..])
-        .fetch_all(&mut *tx)
-        .await?;
+        // Keep the cursor predicate directly on the primary key so later
+        // pages can seek past earlier uploads, including every size of a hash.
+        let mut sql =
+            String::from("SELECT DISTINCT hash FROM main.fongo_client_uploads WHERE library = ?");
+        if after.is_some() {
+            sql.push_str(" AND hash > ?");
+        }
+        sql.push_str(" ORDER BY hash LIMIT ?");
+        let mut query = sqlx::query_scalar(&sql).bind(&library.0[..]);
+        if let Some(hash) = &after {
+            query = query.bind(&hash.0[..]);
+        }
+        let hashes: Vec<Vec<u8>> = query
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&mut *tx)
+            .await?;
         hashes
             .into_iter()
             .map(|hash| {
