@@ -37,6 +37,18 @@ no migration edits. Each version pairs its SQLite schema with the matching
 registry. The example checks `PRAGMA user_version` in `Migrations::pending`
 so an older build refuses to open an upgraded database.
 
+To test an upgrade while a sync is still unresolved, run
+
+```sh
+cargo test --locked -p fongo-sync-app --example two_devices
+```
+
+In this test the phone loses the reply to an author edit, changes the
+title offline and upgrades before retrying. The desktop has already
+corrected the author. The test checks that the upgraded phone can read
+the ISBN offline and that only the new title reaches the server on retry.
+Both devices must end up with the corrected author and the new title.
+
 The user can still make new edits offline before retrying sync. The
 [app recovery tests](crates/app/tests/membership.rs) check this over
 loopback HTTP. After a lost reply and a restart, renaming the book

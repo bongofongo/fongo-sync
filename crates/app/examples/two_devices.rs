@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use fongo_sync_app::{BoxError, Config, IdentityFile, Library, Migrations, SyncError};
-use fongo_sync_client::Error as ClientError;
 use fongo_sync_client::sqlite::{Collection, Registry};
+use fongo_sync_client::{Credentials, Error as ClientError};
 use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
@@ -96,29 +96,35 @@ impl Device {
     }
 }
 
+async fn pair(
+    desktop: &Device,
+    phone: &Device,
+    server: &TestServer,
+) -> Result<Credentials, BoxError> {
+    let origin = "https://sync.example.invalid";
+    let now = || server.time();
+    // Pass the recovery code privately. The example never prints it.
+    let created = desktop
+        .library
+        .create(server, origin, &desktop.identity, None, now)
+        .await?;
+    let code = created.credentials.recovery_code();
+    phone
+        .library
+        .join(server, origin, &phone.identity, &code, now)
+        .await?;
+    Ok(created.credentials)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), BoxError> {
     // Each directory holds a database, a sync lock and a disposable identity.
     let desktop_dir = tempfile::tempdir()?;
     let phone_dir = tempfile::tempdir()?;
     let server = TestServer::new();
-    let origin = "https://sync.example.invalid";
-    let now = || server.time();
     let desktop = Device::open(desktop_dir.path(), Schema::V1).await?;
     let phone = Device::open(phone_dir.path(), Schema::V1).await?;
-
-    // Pass the recovery code privately. The example never prints it.
-    let code = desktop
-        .library
-        .create(&server, origin, &desktop.identity, None, now)
-        .await?
-        .credentials
-        .recovery_code();
-    phone
-        .library
-        .join(&server, origin, &phone.identity, &code, now)
-        .await?;
-    drop(code);
+    pair(&desktop, &phone, &server).await?;
 
     sqlx::query("INSERT INTO books (title, author) VALUES ('Middlemarch', 'G. Eliot')")
         .execute(&mut desktop.library.connect().await?)
@@ -261,6 +267,86 @@ async fn an_older_build_refuses_an_upgraded_database() -> Result<(), BoxError> {
             .fetch_one(&mut db)
             .await?,
         "sample"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_between_a_lost_reply_and_retry_keeps_only_the_new_edit_pending()
+-> Result<(), BoxError> {
+    let desktop_dir = tempfile::tempdir()?;
+    let phone_dir = tempfile::tempdir()?;
+    let server = TestServer::new();
+    let desktop = Device::open(desktop_dir.path(), Schema::V2).await?;
+    let phone = Device::open(phone_dir.path(), Schema::V1).await?;
+    let credentials = pair(&desktop, &phone, &server).await?;
+    let keys = credentials.library();
+    sqlx::query("INSERT INTO books (title, author, isbn) VALUES ('Middlemarch', 'G. Eliot', '9780141439549')")
+        .execute(&mut desktop.library.connect().await?)
+        .await?;
+    desktop.sync(&server).await?;
+    phone.sync(&server).await?;
+
+    // The older phone knows the ISBN only through its sync state.
+    sqlx::query("UPDATE books SET author = 'Eliot'")
+        .execute(&mut phone.library.connect().await?)
+        .await?;
+    server.reset_after(Endpoint::Append, 1);
+    assert!(matches!(
+        phone.sync(&server).await,
+        Err(SyncError::Client(ClientError::Transport(_)))
+    ));
+    desktop.sync(&server).await?;
+    assert_eq!(
+        desktop.books().await?,
+        [("Middlemarch".into(), "Eliot".into())]
+    );
+    sqlx::query("UPDATE books SET author = 'George Eliot'")
+        .execute(&mut desktop.library.connect().await?)
+        .await?;
+    desktop.sync(&server).await?;
+
+    // Close with a new edit that has never been collected. Migration must
+    // preserve it separately from the accepted edit still awaiting a reply.
+    let requests = server.requests();
+    let prior = server.changes(keys);
+    sqlx::query("UPDATE books SET title = 'Middlemarch, A Study of Provincial Life'")
+        .execute(&mut phone.library.connect().await?)
+        .await?;
+    drop(phone);
+    let phone = Device::open(phone_dir.path(), Schema::V2).await?;
+    phone.library.settle().await?;
+    let book = async |device: &Device| {
+        sqlx::query_as::<_, (String, String, String)>("SELECT title, author, isbn FROM books")
+            .fetch_all(&mut device.library.connect().await?)
+            .await
+    };
+    let title = "Middlemarch, A Study of Provincial Life";
+    assert_eq!(
+        book(&phone).await?,
+        [(title.into(), "Eliot".into(), "9780141439549".into())]
+    );
+    assert_eq!(server.requests(), requests);
+
+    let appends = server.count(Endpoint::Append);
+    phone.sync(&server).await?;
+    desktop.sync(&server).await?;
+    phone.sync(&server).await?;
+    for device in [&phone, &desktop] {
+        assert_eq!(
+            book(device).await?,
+            [(title.into(), "George Eliot".into(), "9780141439549".into())]
+        );
+    }
+    assert_eq!(server.count(Endpoint::Append), appends + 1);
+    let log = server.changes(keys);
+    let [edit] = &log[prior.len()..] else {
+        panic!("expected only the pending title edit");
+    };
+    assert_eq!(edit.field, "title");
+    assert_eq!(
+        edit.gid,
+        prior.iter().find(|c| c.field == "title").unwrap().gid
     );
     Ok(())
 }
