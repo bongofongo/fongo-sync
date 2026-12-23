@@ -1365,6 +1365,25 @@ async fn a_tag_grouped_by_its_key_moved_to_a_dead_shelf_lends_its_note() {
     );
     peers[2].apply(&moved).await;
     assert_eq!(peers[2].lines("SELECT note FROM tags").await, ["new"]);
+
+    peers[2].push(&mut hub).await;
+
+    // This writer still sees the shelf. The receiver must carry its late
+    // edit to the live tag even though neither tag has an alias of its own.
+    later();
+    peers[0].run("UPDATE tags SET note = 'late'").await;
+    let edit = peers[0].push(&mut hub).await;
+    assert_eq!(edit.len(), 1);
+    assert_eq!(edit[0].field, "note");
+    peers[2].apply(&edit).await;
+    assert_eq!(peers[2].lines("SELECT note FROM tags").await, ["late"]);
+    let forwarded = peers[2].push(&mut hub).await;
+    let notes: Vec<_> = forwarded.iter().filter(|c| c.field == "note").collect();
+    assert_eq!(notes.len(), 1);
+    assert_ne!(notes[0].gid, edit[0].gid);
+    assert_eq!(notes[0].clock, edit[0].clock);
+    peers[2].apply(&edit).await;
+    assert!(peers[2].push(&mut hub).await.is_empty());
 }
 
 const COVERED: &[&str] = &[
@@ -1453,7 +1472,6 @@ async fn a_cover_keyed_by_its_owner_alone_lives_by_its_owner_s_group() {
 /// news. It is the latest write to the group, which shows it only if a write reaching a member
 /// already dead moves on.
 #[tokio::test]
-#[ignore = "reproduction: a write reaching a member already dead stays there; not built"]
 async fn a_title_reaching_its_book_once_dead_is_shown_by_the_twin() {
     for apart in [true, false] {
         let mut hub = Vec::new();

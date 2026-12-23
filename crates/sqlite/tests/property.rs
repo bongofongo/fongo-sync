@@ -3992,13 +3992,11 @@ fn a_value_written_before_a_refused_declaration_and_then_cleared() {
     run(0, &script).unwrap();
 }
 
-/// Found with declarations drawn four times as often, and failing as well without any: the rows
-/// shown are the same, but a replica that already holds a row which must wait also keeps back the
-/// rows that row names, so it holds back more than one that never made the row, until the
-/// application settles the held row.
+/// A sender may already hold a row that waits on another entity. Compare
+/// the rebuilt rows and the dependencies of held rows under the same resend
+/// rules as the generated cases, including after a registry upgrade.
 #[test]
-#[ignore = "fails, on main too: a replica already holding a row that must wait also holds back the rows it names"]
-fn a_replica_rebuilt_from_a_resend_holds_back_what_the_sender_holds_back() {
+fn a_resend_with_held_dependencies_survives_a_registry_upgrade() {
     use Op::*;
     let script = vec![
         (4, Log(2, false)),

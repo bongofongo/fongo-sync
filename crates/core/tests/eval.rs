@@ -225,6 +225,57 @@ fn things() -> Schema {
     ])
 }
 
+/// Only the new edit moves. In particular an unrelated old value on the
+/// dead member must not be replayed, even when it beats the survivor's.
+#[test]
+fn a_late_write_moves_once_only_from_a_member_dead_through_its_owner() {
+    let schema = Schema::new(vec![
+        Collection::minted("things").plain("name", Merge::Lww),
+        Collection::minted("bits")
+            .owner("thing", "things")
+            .plain("name", Merge::Lww)
+            .plain("score", Merge::Max)
+            .plain("x", Merge::Lww)
+            .plain("y", Merge::Lww)
+            .together(&["x", "y"]),
+    ]);
+    let ev = Evaluator::new(&schema).unwrap();
+    let lost = wide(1);
+    let kept = wide(2);
+    let owner = wide(3);
+    let mut before = store(
+        &schema,
+        &[
+            change("things", owner, DELETED, Value::Int(1), 5),
+            change("bits", lost, "thing", Value::Ref(owner), 1),
+            change("bits", lost, "name", Value::Int(99), 3),
+            change("bits", lost, ALIAS, Value::Ref(kept), 2),
+            change("bits", kept, "name", Value::Int(1), 1),
+            change("bits", kept, "score", Value::Int(10), 2),
+        ],
+    );
+    let edit = |gid| {
+        [
+            change("bits", gid, "score", Value::Int(20), 4),
+            change("bits", gid, "x", Value::Int(7), 6),
+            change("bits", gid, "y", Value::Int(8), 6),
+        ]
+    };
+    let incoming = edit(lost);
+    assert!(ev.affected(&before, &incoming).unwrap().is_empty());
+    assert_eq!(ev.rehomed(&before, &incoming).moved, edit(kept));
+    let lower = change("bits", lost, "score", Value::Int(9), 7);
+    assert!(ev.rehomed(&before, &[lower]).moved.is_empty());
+
+    let mut deleted = incoming.to_vec();
+    deleted.push(change("bits", lost, DELETED, Value::Int(1), 8));
+    assert!(ev.rehomed(&before, &deleted).moved.is_empty());
+    for c in &incoming {
+        before.merge(&schema, c);
+    }
+    assert!(ev.rehomed(&before, &incoming).moved.is_empty());
+}
+
 #[test]
 fn an_alias_chain_longer_than_the_region_limit_is_undetermined_from_every_end() {
     let schema = things();

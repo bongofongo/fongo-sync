@@ -756,7 +756,7 @@ impl Replica {
             through.is_some(),
             earlier,
         );
-        let (moved, read) = self.rehomed(&facts, &changes);
+        let (moved, read) = self.rehomed(&facts, &changes, false);
         drop(facts);
         if through.is_some() && !moved.is_empty() {
             decided.extend(read);
@@ -1086,19 +1086,60 @@ impl Replica {
             })
     }
 
+    /// A plain incoming edit may reach a member after its owner died.
+    /// A minted member needs an alias touching its gid to have a surviving
+    /// twin. Probe both indexes once for the range of candidate gids. For
+    /// natural keys the alias can be on a parent anywhere in the database.
+    /// New aliases in this batch already trigger `may_move`.
+    pub(crate) fn may_lend_late(&self, db: &Db, changes: &[Change]) -> Result<bool> {
+        let (mut first, mut last) = (Gid([u8::MAX; 16]), Gid([0; 16]));
+        for change in changes {
+            let Some(c) = self.schema.collection(&change.collection) else {
+                continue;
+            };
+            if c.stays(&change.field)
+                || !c
+                    .fields
+                    .iter()
+                    .any(|f| matches!(f.kind, FieldKind::Owner(_)))
+            {
+                continue;
+            }
+            if matches!(c.identity, Identity::Natural(_)) {
+                first = Gid([0; 16]);
+                last = Gid([u8::MAX; 16]);
+                break;
+            }
+            first = first.min(change.gid);
+            last = last.max(change.gid);
+        }
+        if first > last {
+            return Ok(false);
+        }
+        let aliases = db.query(
+            "SELECT 1 FROM main.fongo_alias WHERE a BETWEEN ?1 AND ?2
+             UNION ALL SELECT 1 FROM main.fongo_alias WHERE b BETWEEN ?1 AND ?2 LIMIT 1",
+            &[Value::Ref(first), Value::Ref(last)],
+        )?;
+        Ok(!aliases.is_empty())
+    }
+
     /// The writes that keep each group showing what its members killed by their owners held,
     /// each sent with its clock to every member live after `changes`, and the entities whose facts
-    /// decided where; see [`fongo_sync_core::Rehomed`]. Nothing where no change can kill a member,
-    /// make one live or move one into another group ([`Replica::may_move`]).
+    /// decided where. Incoming edits may reach a member after it lost its owner
+    /// (`late`). Otherwise only changes to membership or liveness need checking
+    /// ([`Replica::may_move`]).
     pub(crate) fn rehomed(
         &self,
         facts: &impl Source,
         changes: &[Change],
+        late: bool,
     ) -> (Vec<Change>, Vec<(String, Gid)>) {
         let mut unheard = BTreeMap::new();
-        if !changes
-            .iter()
-            .any(|ch| self.may_move(facts, ch, &mut unheard))
+        if !late
+            && !changes
+                .iter()
+                .any(|ch| self.may_move(facts, ch, &mut unheard))
         {
             return (Vec::new(), Vec::new());
         }

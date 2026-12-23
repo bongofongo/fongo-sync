@@ -32,6 +32,15 @@ impl Evaluator<'_> {
         before: &S,
         batch: &[Change],
     ) -> Result<BTreeSet<(String, Gid)>, Undetermined> {
+        self.affected_groups(before, batch, false)
+    }
+
+    pub(crate) fn affected_groups<S: Source>(
+        &self,
+        before: &S,
+        batch: &[Change],
+        include_dead: bool,
+    ) -> Result<BTreeSet<(String, Gid)>, Undetermined> {
         let schema = self.schema;
         let batch: Vec<Change> = batch
             .iter()
@@ -98,6 +107,11 @@ impl Evaluator<'_> {
                     old != new
                 });
                 if !differs {
+                    // A write to a member that died with its owner cannot
+                    // change the visible row until rehomed to a live twin.
+                    if include_dead && !new.live.is_empty() && new.live.binary_search(&x).is_err() {
+                        found.insert((collection.clone(), new.canonical));
+                    }
                     continue;
                 }
                 for (t, was_before) in [(&old, true), (&new, false)] {

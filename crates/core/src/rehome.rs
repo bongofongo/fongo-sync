@@ -28,6 +28,8 @@ impl Evaluator<'_> {
     ///   that were in no live group before (a group revived, or a member that arrives dead or
     ///   joins dead): each write those members would show were they live, from what they hold
     ///   after the batch.
+    /// - A member already in a live group that dies with its owner or has
+    ///   already died that way also lends writes newly received in the batch.
     ///
     /// Each such write that no write of a member live after passes goes with its value and clock
     /// to every member live after that holds nothing passing it. A `together` set's fields go
@@ -36,16 +38,12 @@ impl Evaluator<'_> {
     /// A group shows only its live members' writes, so without these a write held only by
     /// members whose owners die is lost to the group, though it is the latest.
     ///
-    /// Cost: at most one write a field goes to each member live after, however many members died,
-    /// and those dead are read once each. Every replica holding the write sends it, unless a copy
-    /// already reached it with the death, so a group of `n` live members held by `h` replicas that
-    /// take the death apart may take `h × n` copies. The `h` include the replica that killed the
-    /// member without holding it: the member reaches it dead, from no live group, so it lends
-    /// as a revived member does, and it may be the last replica holding the write. None can be
-    /// left out: a member live here may be dead elsewhere, where a copy reaching it moves no
-    /// further, and no replica can count on another's copy, which may never come. With a handful
-    /// of twins that is a few changes; with hundreds of members, and every copy read against the
-    /// whole group, it is minutes of work.
+    /// Each live member may receive both the value shown before a death and a
+    /// newer write arriving with it. Every replica that sees a winning write
+    /// missing on the survivors sends it with its original clock. For `n`
+    /// survivors and `h` replicas that can mean `h × n` copies of a write.
+    /// Receiving the same write again changes no register and sends no further
+    /// copy. Large groups can still be expensive to read for every copy.
     ///
     /// A member whose answer needs more work than the evaluator's limits allow lends nothing, and
     /// a group whose answer does takes nothing; the other groups' moves stand. Where
@@ -54,7 +52,7 @@ impl Evaluator<'_> {
         let schema = self.schema();
         let after = Overlay::new(schema, before, batch);
         let groups = self
-            .affected(before, batch)
+            .affected_groups(before, batch, true)
             .unwrap_or_else(|Undetermined| self.everything(&after));
         let mut was = self.session(before);
         let mut will = self.session(&after);
@@ -77,7 +75,7 @@ impl Evaluator<'_> {
                 // The dying members, by the group each is in after the batch.
                 let mut dying: BTreeMap<Gid, (Rc<Target>, Vec<Gid>)> = BTreeMap::new();
                 for &m in &old.live {
-                    if let Ok(Some(new)) = dies_into(&mut will, collection, m) {
+                    if let Ok(Some(new)) = surviving_group(&mut will, collection, m) {
                         dying
                             .entry(new.canonical)
                             .or_insert_with(|| (new.clone(), Vec::new()))
@@ -105,15 +103,31 @@ impl Evaluator<'_> {
                 continue;
             }
             let mut lending = Vec::new();
+            let mut revived_members = BTreeSet::new();
             for &m in &new.members {
-                if matches!(lends(&mut was, &mut will, collection, m), Ok(true)) {
+                if let Ok(Some(_)) = surviving_group(&mut will, collection, m)
+                    && let Ok(prior) = was.shared(collection, m)
+                {
                     lending.push(m);
+                    if prior.live.is_empty() {
+                        revived_members.insert(m);
+                    }
                 }
             }
             if lending.is_empty() {
                 continue;
             }
-            if let Ok(due) = will.shown(home, &lending).and_then(|shown| {
+            // For members already in a live group, don't bring back
+            // unrelated old fields merely because one late write arrived.
+            let shown = will.shown_where(home, &lending, |m, name, (v, k)| {
+                revived_members.contains(&m)
+                    || match was.register(m, name) {
+                        Ok(Some((old, at))) => at != *k || !old.total_cmp(v).is_eq(),
+                        Ok(None) => true,
+                        Err(_) => false,
+                    }
+            });
+            if let Ok(due) = shown.and_then(|shown| {
                 let now = will.shown(home, &new.live)?;
                 let out = lent(coll, &shown, &now, &lending, &mut will)?;
                 due(coll, out, &new, &mut will)
@@ -152,9 +166,8 @@ impl Moves {
     }
 }
 
-/// The group `m`, live before the batch, is in after it, where `m` dies in it with its owner,
-/// not deleted itself, and the group keeps a live member.
-fn dies_into<S: Source>(
+/// The live group of a member dead through its owner, not deleted itself.
+fn surviving_group<S: Source>(
     will: &mut Session<'_, S>,
     collection: &str,
     m: Gid,
@@ -164,17 +177,6 @@ fn dies_into<S: Source>(
     }
     let new = will.shared(collection, m)?;
     Ok((!new.live.is_empty()).then_some(new))
-}
-
-/// Whether `m`, of a group live after the batch, lends to it: dead after, not deleted itself,
-/// and in no live group before.
-fn lends<S: Source, T: Source>(
-    was: &mut Session<'_, S>,
-    will: &mut Session<'_, T>,
-    collection: &str,
-    m: Gid,
-) -> Result<bool, Undetermined> {
-    Ok(!will.member_live(m)? && !deleted(will, m)? && was.shared(collection, m)?.live.is_empty())
 }
 
 /// Whether `m` holds `$deleted` = 1.

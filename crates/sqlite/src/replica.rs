@@ -1899,7 +1899,8 @@ impl Replica {
                 cx.clock.observe(&change.clock);
             }
         }
-        let (moved, _) = self.rehomed(&Facts { db: cx.db }, incoming);
+        let late = self.may_lend_late(cx.db, incoming)?;
+        let (moved, _) = self.rehomed(&Facts { db: cx.db }, incoming, late);
         set.extend(self.merge(cx, incoming, false)?);
         set.extend(self.merge(cx, &moved, true)?);
         self.settle(cx, set)?;
