@@ -544,7 +544,8 @@ impl Scheduler {
         E: SyncFailure + From<sqlite::Error>,
     {
         self.locked(|s, lock| s.refresh(lock)).await;
-        if !self.installed(conn, replica).await? {
+        let installed = self.installed(conn, replica).await?;
+        if installed == Installed::Absent {
             return Ok(IfDue::Off);
         }
         let run = loop {
@@ -560,7 +561,12 @@ impl Scheduler {
             };
             // Keep the schedule lock free during the database read. If the
             // mark moved meanwhile, read again from the new position.
-            let found = unsent(conn, replica, &mark, waiting).await?;
+            let Some(found) = self
+                .pending(conn, replica, &installed, &mark, waiting)
+                .await?
+            else {
+                return Ok(IfDue::Off);
+            };
             let observed_at = self.now();
             match self
                 .locked(move |s, lock| s.begin_if_due(lock, mark, found, observed_at))
@@ -591,9 +597,9 @@ impl Scheduler {
         } else {
             None
         };
-        // A leave on this opening or another could complete between
-        // admission and acquiring both locks. The starting mark checks
-        // for the kernel tables without another schema scan.
+        // A leave can finish after admission, including while waiting
+        // for either lock. The starting mark checks for the kernel tables
+        // without another schema scan.
         let sync_lock = match lock() {
             Ok(lock) => lock,
             Err(error) => {
@@ -604,7 +610,7 @@ impl Scheduler {
             }
         };
         let mark = replica.mark(conn).await;
-        if guard.is_some() && matches!(mark, Err(sqlite::Error::NotInstalled)) {
+        if matches!(mark, Err(sqlite::Error::NotInstalled)) {
             self.set_installed(false);
             drop(sync_lock);
             drop(guard);
@@ -650,7 +656,8 @@ impl Scheduler {
         conn: &mut SqliteConnection,
         replica: &Replica,
     ) -> Result<Option<Schedule>, sqlite::Error> {
-        if !self.installed(conn, replica).await? {
+        let installed = self.installed(conn, replica).await?;
+        if installed == Installed::Absent {
             return Ok(None);
         }
         let (mut mark, mut waiting) = {
@@ -658,7 +665,12 @@ impl Scheduler {
             (since(&state.kept), state.seen.waiting)
         };
         let (mut state, found, observed_at) = loop {
-            let found = unsent(conn, replica, &mark, waiting).await?;
+            let Some(found) = self
+                .pending(conn, replica, &installed, &mark, waiting)
+                .await?
+            else {
+                return Ok(None);
+            };
             let observed_at = self.now();
             let mut preview = self.state().clone();
             self.read_into(&mut preview);
@@ -1241,10 +1253,51 @@ impl Scheduler {
         &self,
         conn: &mut SqliteConnection,
         replica: &Replica,
-    ) -> Result<bool, sqlite::Error> {
-        let installed = replica.installed_state(conn).await? != Installed::Absent;
-        self.set_installed(installed);
+    ) -> Result<Installed, sqlite::Error> {
+        let installed = replica.installed_state(conn).await?;
+        self.set_installed(installed != Installed::Absent);
         Ok(installed)
+    }
+
+    /// Reuse the layout just read for health. The write query checks
+    /// the kernel again in its own snapshot. A leave between those
+    /// reads means sync is off, distinct from an installed idle library.
+    async fn pending(
+        &self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        installed: &Installed,
+        since: &Start,
+        waiting: Option<Waiting>,
+    ) -> Result<Option<PendingWrites>, sqlite::Error> {
+        if !matches!(installed, Installed::Current | Installed::Suspended(_)) {
+            // The write times of other layouts are unknown.
+            return Ok(Some(PendingWrites::default()));
+        }
+        // Once collection covered the start, let the database exclude
+        // examined edits. Restoring a backup rolls that boundary back
+        // too, even if new edits have already reused the old count.
+        let mut after = since.mark;
+        if since.examined {
+            after.written = 0;
+        }
+        // A previously seen future date can still sort after every
+        // new edit, even when another row with a later date changed.
+        let observed = waiting
+            .filter(|old| old.last < old.dated)
+            .map_or(after, |old| old.mark);
+        let (current, times) = match replica.unsent_since_observed(conn, &after, &observed).await {
+            Err(sqlite::Error::NotInstalled) => {
+                self.set_installed(false);
+                return Ok(None);
+            }
+            result => result?,
+        };
+        Ok(Some(PendingWrites {
+            newer: times.and_then(|t| t.latest_new.map(|last| (observed, last))),
+            times: times.map(|t| (current, t.first, t.last)),
+            rewound: current < since.mark,
+        }))
     }
 
     fn set_installed(&self, installed: bool) {
@@ -1583,41 +1636,6 @@ struct PendingWrites {
     /// Last date among writes since a previously observed future date.
     newer: Option<(Mark, i64)>,
     rewound: bool,
-}
-
-/// What was written here since `since` and is yet to be collected: the earliest and the latest
-/// date. Unknown, so `None`, over tables of another layout than this build's.
-async fn unsent(
-    conn: &mut SqliteConnection,
-    replica: &Replica,
-    since: &Start,
-    waiting: Option<Waiting>,
-) -> Result<PendingWrites, sqlite::Error> {
-    match replica.installed_state(conn).await? {
-        Installed::Current | Installed::Suspended(_) => {
-            // Once collection covered the start, let the database exclude
-            // examined edits. Restoring a backup rolls that boundary back
-            // too, even if new edits have already reused the old count.
-            let mut after = since.mark;
-            if since.examined {
-                after.written = 0;
-            }
-            // A previously seen future date can still sort after every
-            // new edit, even when another row with a later date changed.
-            let observed = waiting
-                .filter(|old| old.last < old.dated)
-                .map_or(after, |old| old.mark);
-            let (current, times) = replica
-                .unsent_since_observed(conn, &after, &observed)
-                .await?;
-            Ok(PendingWrites {
-                newer: times.and_then(|t| t.latest_new.map(|last| (observed, last))),
-                times: times.map(|t| (current, t.first, t.last)),
-                rewound: current < since.mark,
-            })
-        }
-        _ => Ok(PendingWrites::default()),
-    }
 }
 
 /// Takes in the writes an ask found waiting, each taken at its date or, where that is after
@@ -2351,4 +2369,35 @@ fn system_now() -> i64 {
 
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::ConnectOptions;
+
+    #[tokio::test]
+    async fn a_leave_between_the_layout_and_write_checks_updates_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let scheduler = Scheduler::new(dir.path(), LibraryId([1; 16]), "1");
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .in_memory(true)
+            .connect()
+            .await
+            .unwrap();
+        let replica = Replica::new(sqlite::Registry::new(vec![]).unwrap());
+        replica.install(&mut conn).await.unwrap();
+        let installed = scheduler.installed(&mut conn, &replica).await.unwrap();
+        assert_eq!(installed, Installed::Current);
+        let mark = since(&scheduler.state().kept);
+        replica.uninstall(&mut conn).await.unwrap();
+        assert!(
+            scheduler
+                .pending(&mut conn, &replica, &installed, &mark, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(scheduler.health().borrow().status, Status::Off);
+    }
 }

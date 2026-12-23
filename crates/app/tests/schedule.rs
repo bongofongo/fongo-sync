@@ -4910,3 +4910,48 @@ async fn a_success_before_the_first_read_clears_only_an_older_retry() {
         assert_eq!(d.schedule().await.why, Some(Due::LocalChanges));
     }
 }
+
+/// Finish a leave from a second connection after pending writes have
+/// been read but before the scheduler takes the run's starting mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_after_reading_writes_skips_the_automatic_callback() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = state_dir("leave-before-mark");
+    let db = SqliteConnectOptions::new()
+        .filename(dir.join("library.db"))
+        .create_if_missing(true);
+    let mut conn = db.connect().await.unwrap();
+    sqlx::query(SCHEMA[0]).execute(&mut conn).await.unwrap();
+    let kernel = replica();
+    kernel.install(&mut conn).await.unwrap();
+    let left = AtomicBool::new(false);
+    let scheduler = Scheduler::new(&dir, LibraryId([7; 16]), "1.0").with_clock(move || {
+        if !left.swap(true, Ordering::SeqCst) {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    replica()
+                        .uninstall(&mut db.connect().await.unwrap())
+                        .await
+                        .unwrap();
+                });
+            });
+        }
+        1_000
+    });
+    let outcome = scheduler
+        .sync_if_due(&mut conn, &kernel, async |_| Ok::<_, Error>(()))
+        .await
+        .unwrap();
+    assert_eq!(outcome, IfDue::Off);
+    let health = scheduler.health();
+    assert_eq!(health.borrow().status, Status::Off);
+    assert_eq!(health.borrow().ended_at, None);
+    kernel.install(&mut conn).await.unwrap();
+    let next = scheduler
+        .schedule(&mut conn, &kernel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Open));
+}

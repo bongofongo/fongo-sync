@@ -1316,7 +1316,10 @@ identity and select its scheduler and server before checking again.
 If the user turns off automatic sync while `sync_stored_if_due` waits
 for the library turn, the queued job returns `IfDue::Off` without contacting
 the server or counting an attempt. The same applies if a leave finishes
-uninstalling sync while the job waits. A missing identity while sync is
+uninstalling sync while the job waits. If an automatic check finds that
+sync was uninstalled while reading pending writes or taking its starting
+write count, it skips the callback and reports `Status::Off`. A schedule
+preview that finds the tables gone returns `None`. A missing identity while sync is
 still installed remains an error. If a stop or retry delay now prevents
 the queued job from starting, it returns `IfDue::NotDue` with the reason
 and the next allowed check time, if any. A sync already underway can finish.
