@@ -119,6 +119,97 @@ async fn shelf_with(name: &str, credentials: Credentials, pacer: Arc<Pacer>) -> 
     }
 }
 
+/// The first network request can fail after preparation committed. The
+/// next round will see no new change for this cover, even after reopening.
+#[tokio::test]
+async fn preparing_a_round_saves_file_changes_before_the_first_request() {
+    for suspended in [false, true] {
+        let server = TestServer::new();
+        let a = shelf("prepare-files", new_library(&server).await.unwrap()).await;
+        a.shelve(1).await;
+        a.sync(&server).await.unwrap();
+        let mut conn = a.conn().await;
+        if suspended {
+            a.library.replica().suspend(&mut conn).await.unwrap();
+        }
+        let next = FileRef::of(b"replacement");
+        sqlx::query("UPDATE books SET cover = ?")
+            .bind(next.encode())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        server.unreachable_at(fongo_sync_testkit::Endpoint::Capabilities, 1);
+        assert!(matches!(
+            a.sync(&server).await,
+            Err(SyncError::Client(ClientError::Transport(_)))
+        ));
+        let mut conn = a.conn().await;
+        let id = a.credentials.library_id();
+        assert_eq!(
+            a.library
+                .replica()
+                .uncollected_rows(&mut conn, 10)
+                .await
+                .unwrap(),
+            0
+        );
+        for (table, hash) in [
+            ("retiring", FileRef::of(b"cover 1").hash),
+            ("downloads", next.hash),
+            ("named", next.hash),
+        ] {
+            let found: i64 = sqlx::query_scalar(&format!(
+                "SELECT count(*) FROM main.fongo_client_{table} WHERE library = ? AND hash = ?"
+            ))
+            .bind(&id.0[..])
+            .bind(&hash.0[..])
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            assert_eq!(found, 1, "{table}, suspended={suspended}");
+        }
+        let synced = a.sync(&server).await.unwrap();
+        assert!(synced.sent() > 0);
+        assert!(synced.rounds[0].prepared.files.added.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn preparing_a_round_rolls_back_if_queueing_a_file_fails() {
+    let server = TestServer::new();
+    let a = shelf("prepare-rollback", new_library(&server).await.unwrap()).await;
+    a.sync(&server).await.unwrap();
+    a.shelve(1).await;
+    a.exec(
+        "CREATE TRIGGER reject_download BEFORE INSERT ON fongo_client_downloads
+            BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END",
+    )
+    .await;
+    let requests = server.requests();
+    let failed = a.sync(&server).await;
+    assert!(matches!(failed, Err(SyncError::Client(_))), "{failed:?}");
+    assert_eq!(server.requests(), requests);
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+    assert!(
+        replica
+            .outbox(&mut conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    a.exec("DROP TRIGGER reject_download").await;
+    let synced = a.sync(&server).await.unwrap();
+    assert_eq!(
+        synced.rounds[0].prepared.files.automatic,
+        [FileRef::of(b"cover 1")]
+    );
+    assert!(synced.sent() > 0);
+}
+
 #[tokio::test]
 async fn rescan_commits_the_file_queue_and_outbox_together() {
     let server = TestServer::new();

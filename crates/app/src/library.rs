@@ -737,45 +737,72 @@ impl<H: Hooks> Library<H> {
             .connect_for_round()
             .await
             .map_err(SyncError::Database)?;
-        let mut tx = conn
-            .begin_with("BEGIN IMMEDIATE")
+        self.file_step(&mut conn, Step::Rescan, library, now, scheduler)
             .await
-            .map_err(SyncError::Database)?;
+    }
+
+    /// A sync or explicit rescan knows which library owns the file queues.
+    /// Commit them with collection, even if the next request never starts.
+    pub(crate) async fn file_step(
+        &self,
+        conn: &mut SqliteConnection,
+        step: Step,
+        library: LibraryId,
+        now: impl Fn() -> u64,
+        scheduler: Option<&Scheduler>,
+    ) -> Result<Collected, SyncError> {
+        let database = |error| match step {
+            Step::Prepare => SyncError::Prepare(Problem::of_sql(error)),
+            _ => SyncError::Database(error),
+        };
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(database)?;
         let hold = self.pacer.begin();
-        if !synced(&mut tx, library)
-            .await
-            .map_err(SyncError::Database)?
-        {
-            return Err(SyncError::Off);
-        }
-        // Refuse newer tables and a suspended capture before invoking hooks,
-        // even when this scan will have no file changes to record.
-        if !self
-            .replica
-            .installed(&mut tx)
-            .await
-            .map_err(Problem::of_kernel)
-            .map_err(SyncError::Prepare)?
-        {
-            return Err(SyncError::Off);
-        }
-        if self.replica.suspended(&mut tx).await? {
-            return Err(SyncError::Kernel(KernelError::Suspended));
-        }
-        fongo_sync_client::cursor(&mut tx, library)
-            .await
-            .map_err(SyncError::Client)?;
+        let kernel = if matches!(step, Step::Rescan) {
+            if !synced(&mut tx, library)
+                .await
+                .map_err(SyncError::Database)?
+            {
+                return Err(SyncError::Off);
+            }
+            // A rescan requires active capture on the current layout. Check
+            // before hooks, even if there will be no file changes to record.
+            if !self
+                .replica
+                .installed(&mut tx)
+                .await
+                .map_err(Problem::of_kernel)
+                .map_err(SyncError::Prepare)?
+            {
+                return Err(SyncError::Off);
+            }
+            if self.replica.suspended(&mut tx).await? {
+                return Err(SyncError::Kernel(KernelError::Suspended));
+            }
+            fongo_sync_client::cursor(&mut tx, library)
+                .await
+                .map_err(SyncError::Client)?;
+            Kernel::Current
+        } else {
+            match kernel_state(&mut tx, &self.replica)
+                .await
+                .map_err(SyncError::Prepare)?
+            {
+                Kernel::Absent => return Err(SyncError::Off),
+                kernel => kernel,
+            }
+        };
         let collected = self
-            .work(&mut tx, Step::Rescan, Kernel::Current)
+            .work(&mut tx, step, kernel)
             .await
             .map_err(SyncError::Prepare)?;
-        fongo_sync_client::note_files(&mut tx, library, &collected.files, now())
-            .await
-            .map_err(SyncError::Client)?;
-        tx.commit().await.map_err(SyncError::Database)?;
+        if collected.files != Default::default() {
+            fongo_sync_client::note_files(&mut tx, library, &collected.files, now())
+                .await
+                .map_err(SyncError::Client)?;
+        }
+        tx.commit().await.map_err(database)?;
         hold.end();
-        self.after_step(&mut conn, Step::Rescan, &collected, scheduler)
-            .await;
+        self.after_step(conn, step, &collected, scheduler).await;
         Ok(collected)
     }
 

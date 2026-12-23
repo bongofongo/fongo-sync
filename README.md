@@ -913,6 +913,15 @@ respects the automatic sync setting, stops and retry delays. The signal is in me
 A fresh scheduler already checks for work on open. Plain `Library::settle` leaves
 delivery to the next scheduled or manual sync.
 
+When `Library::sync` prepares a round, it records the file changes from
+`Round::prepared` with `note_files` in the same transaction as the edits.
+Automatic downloads, newly named files and retirement candidates stay recorded
+even if the first network request fails. If a queue write fails, the preparation
+rolls back and the next sync can retry it. The client report covers the subsequent
+exchange. Standalone `Library::open` and `Library::settle` have no library ID.
+For those operations an app that tracks files can call `note_files` from
+`Hooks::after` with the active library ID.
+
 After the client finishes a round, the app library saves its remaining notices and
 the status returned by `Library::found` together. If SQLite is busy, the library retries
 that local transaction using `Rounds` without repeating the network requests. On

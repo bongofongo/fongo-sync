@@ -52,7 +52,8 @@ pub struct Round {
     /// How long writers had held the write lock, counted by the library's pacer, as the round
     /// began: the sync pauses where one longer sync would have.
     pub held_before: Duration,
-    /// What the steps before the round collected: capture resumed, or an install step.
+    /// What the steps before the round collected. Their file changes are already
+    /// recorded in the client's queues, separately from the client report.
     pub prepared: Collected,
     pub report: SyncReport,
 }
@@ -103,7 +104,7 @@ pub enum SyncError {
     /// rather than seconds would be; both are seconds since the Unix epoch.
     #[error("a purge was asked to clear rows deleted up to a day or more from now")]
     PurgeAhead { before: u64, now: u64 },
-    /// The steps before a round failed: resuming capture or an install step.
+    /// The steps before a round or the work of a rescan failed.
     #[error("sync could not prepare this library")]
     Prepare(#[source] Problem),
     /// The client finished, but the round's notices and status could not be
@@ -264,8 +265,10 @@ impl<H: Hooks> Library<H> {
     /// Each try opens a connection of its own with [`Rounds::busy_timeout`] and closes it before
     /// the next, so nothing that might hold the write lock outlives the try. A round first takes,
     /// in a transaction of its own between the library's [`Hooks`], what an open would: capture
-    /// suspended resumes sending what was written meanwhile, or else an install step; then the
-    /// client's sync runs with `apply`, paced by the library's pacer, which counts what each
+    /// suspended resumes sending what was written meanwhile, or else an install step.
+    /// File changes from that step are recorded in the same transaction with
+    /// [`fongo_sync_client::note_files`], even if the client later fails to connect.
+    /// Then the client's sync runs with `apply`, paced by the library's pacer, which counts what each
     /// round held for the next. Rounds go on while the client reports [`SyncReport::more`], and
     /// up to [`Rounds::elsewhere_rounds`] while another sync on the database is sending; a try
     /// that finds the database locked is made again after a wait doubling from
@@ -376,11 +379,16 @@ impl<H: Hooks> Library<H> {
     ) -> Tried {
         let pacer = self.pacer();
         pacer.ready().await;
-        let prepared = match self.step(conn, Step::Prepare).await {
-            Ok(Some(collected)) => collected,
-            Ok(None) => return Tried::Failed(SyncError::Off),
-            Err(Problem::Busy) => return Tried::Busy(SyncError::Prepare(Problem::Busy)),
-            Err(problem) => return Tried::Failed(SyncError::Prepare(problem)),
+        let prepared = match self
+            .file_step(conn, Step::Prepare, credentials.library_id(), now, None)
+            .await
+        {
+            Ok(collected) => collected,
+            Err(error @ SyncError::Prepare(Problem::Busy)) => return Tried::Busy(error),
+            Err(SyncError::Client(error)) if client_busy(&error) => {
+                return Tried::Busy(SyncError::Client(error));
+            }
+            Err(error) => return Tried::Failed(error),
         };
         pacer.ready().await;
         let pace = pacer.pace_for_sync(apply.pace());
