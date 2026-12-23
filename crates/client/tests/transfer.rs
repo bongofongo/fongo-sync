@@ -2410,9 +2410,9 @@ async fn download_retry_clock_uses_the_failure_and_attempt_count() {
 }
 
 /// The retry index can be installed on an already populated queue. A
-/// correction touches only parked rows in this library and direction.
+/// correction leaves a wait that started after a lease was taken alone.
 #[tokio::test]
-async fn retry_clock_changes_only_released_rows_in_the_selected_queue() {
+async fn retry_clock_respects_the_selected_queue_and_pending_waits() {
     let (server, [mut a, _]) = blob_server().await;
     a.sync(&server).await.unwrap();
     let library = a.credentials.library_id();
@@ -2469,6 +2469,43 @@ async fn a_clock_correction_releases_a_future_upload_lease() {
     assert!(a.queue("fongo_client_uploads").await[0].held);
     assert_eq!(a.upload(&server).await.unwrap().done, 0);
     server.with(|s| s.now = now);
+    assert_eq!(a.upload(&server).await.unwrap().done, 1);
+    assert!(complete(&server, &a, &file));
+    assert!(a.queue("fongo_client_uploads").await.is_empty());
+}
+
+/// The retry was already due when a second run took the lease. Its
+/// cancellation must not revive the old wait on a corrected clock.
+#[tokio::test]
+async fn a_clock_correction_releases_a_cancelled_upload_retry() {
+    let (server, [mut a, _]) = blob_server().await;
+    let data = bytes(12, 400);
+    let file = FileRef::of(&data);
+    a.book("Middlemarch", "cover", file).await;
+    a.sync(&server).await.unwrap();
+    let now = server.time();
+    server.advance(10 * DAY);
+    assert_eq!(a.upload(&server).await.unwrap().parked, 1);
+    let retry = server.time() + 3600;
+    assert_eq!(
+        a.queue("fongo_client_uploads").await[0].retry_at,
+        retry as i64
+    );
+    server.advance(3600);
+    a.store.put(&data);
+    a.store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+    let gate = a.store.gate(Step::Open);
+    tokio::select! {
+        result = a.upload(&server) => panic!("retry did not stop: {result:?}"),
+        () = gate.reached() => {}
+    }
+    assert!(a.queue("fongo_client_uploads").await[0].held);
+    assert_eq!(a.upload(&server).await.unwrap().done, 0);
+    server.with(|s| s.now = now);
+    a.upload_up_to(&server, 0).await.unwrap();
+    let row = &a.queue("fongo_client_uploads").await[0];
+    assert!(row.held, "only takeover can replace the owner");
+    assert_eq!(row.retry_at, 0);
     assert_eq!(a.upload(&server).await.unwrap().done, 1);
     assert!(complete(&server, &a, &file));
     assert!(a.queue("fongo_client_uploads").await.is_empty());

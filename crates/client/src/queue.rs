@@ -549,20 +549,26 @@ pub(crate) async fn correct_retries(
         return correct_download_retries(conn, library, now).await;
     }
     sqlx::query(
-        "CREATE INDEX IF NOT EXISTS main.fongo_client_uploads_retry_clock
-            ON fongo_client_uploads (library, lease_until) WHERE lease_owner IS NULL AND retry_at > 0",
+        "CREATE INDEX IF NOT EXISTS main.fongo_client_uploads_retry_lease
+            ON fongo_client_uploads (library, lease_until) WHERE retry_at > 0",
     )
     .execute(&mut *conn)
     .await?;
+    // An interrupted retry can still name its owner. A deadline already
+    // reached when that lease began is spent. Clear only that deadline,
+    // leaving the expired lease for the normal takeover check.
     sqlx::query(
-        "UPDATE main.fongo_client_uploads INDEXED BY fongo_client_uploads_retry_clock
-            SET retry_at = max(?2, retry_at - (lease_until - ?3)), lease_until = ?3
-          WHERE library = ?1 AND lease_owner IS NULL AND retry_at > 0
-            AND lease_until > ?3 AND retry_at > ?2",
+        "UPDATE main.fongo_client_uploads INDEXED BY fongo_client_uploads_retry_lease
+            SET retry_at = CASE WHEN lease_owner IS NULL
+                                THEN max(?2, retry_at - (lease_until - ?3)) ELSE 0 END,
+                lease_until = CASE WHEN lease_owner IS NULL THEN ?3 ELSE lease_until END
+          WHERE library = ?1 AND retry_at > 0 AND lease_until > ?3 AND retry_at > ?2
+            AND (lease_owner IS NULL OR retry_at <= lease_until - ?4)",
     )
     .bind(&library.0[..])
     .bind(at(now))
     .bind(lease_end(now))
+    .bind(at(LEASE_SECS))
     .execute(conn)
     .await?;
     Ok(())
