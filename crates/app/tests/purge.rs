@@ -217,6 +217,63 @@ async fn app_transfers_require_local_sync_state_before_contacting_the_server() {
     );
 }
 
+/// A held upload protects both the original library and an independent
+/// opener using the same state directory. Cancellation releases both guards.
+#[tokio::test]
+async fn an_active_upload_excludes_leave_and_move_until_cancelled() {
+    use fongo_sync_app::{IdentityFile, MembershipError};
+
+    for shared_dir in [false, true] {
+        let (server, a, _, source, _) = synced_cover(b"upload in progress").await;
+        let mut config = Config::new(options(&a.dir.join("library.db")), registry());
+        if shared_dir {
+            config.state_dir = Some(a.dir.clone());
+        }
+        let writer = Library::open(config.clone(), (), &())
+            .await
+            .unwrap()
+            .library;
+        let other = if shared_dir {
+            Library::open(config, (), &()).await.unwrap().library
+        } else {
+            writer.clone()
+        };
+        let identity = IdentityFile::new(&a.dir);
+        let clock = || server.time();
+        server.hold_nth_on(Endpoint::Whole, 1);
+        let mut sending = Box::pin(writer.upload(&server, &a.credentials, &source, clock, 1));
+        tokio::select! {
+            result = &mut sending => panic!("upload ended before sending: {result:?}"),
+            () = server.held() => {}
+        }
+        assert!(matches!(
+            other
+                .finish_move(&identity, a.credentials.library_id())
+                .await,
+            Err(MembershipError::Busy)
+        ));
+        assert!(matches!(
+            other.leave(&identity).await,
+            Err(MembershipError::Busy)
+        ));
+        assert_eq!(
+            a.count("SELECT count(*) FROM fongo_client_uploads").await,
+            1
+        );
+        drop(sending);
+        server.release();
+        other.leave(&identity).await.unwrap();
+        let requests = server.requests();
+        assert!(matches!(
+            writer
+                .upload(&server, &a.credentials, &source, clock, 1)
+                .await,
+            Err(SyncError::Off)
+        ));
+        assert_eq!(server.requests(), requests);
+    }
+}
+
 #[tokio::test]
 async fn app_fetch_on_demand_can_publish_alongside_row_sync() {
     use fongo_sync_client::sqlite::Fetch;

@@ -1,5 +1,7 @@
 //! Attachment transfers, queue queries and restart recovery for an open library.
 
+use std::fs::{File, OpenOptions, TryLockError};
+
 use fongo_sync_client::protocol::{FileRef, LibraryId};
 use fongo_sync_client::{
     Credentials, Error, FileStatus, FileStore, TransferReport, Transport, finish_download,
@@ -8,9 +10,60 @@ use fongo_sync_client::{
 use sqlx::{Connection, SqliteConnection};
 
 use crate::library::{kernel_present, require_synced};
-use crate::{Hooks, Library, SyncError};
+use crate::{Hooks, Library, MembershipError, SyncError};
+
+/// Shared by app attachment transfers and held exclusively during a leave or
+/// move. Keep this file in place for the lifetime of the state directory.
+pub const TRANSFER_LOCK_FILE: &str = "transfers.lock";
 
 impl<H: Hooks> Library<H> {
+    // A separate lock lets ordinary row sync run alongside attachment I/O.
+    // Never wait here: membership changes already hold the sync turn.
+    fn transfer_lock(&self, exclusive: bool) -> Result<Option<File>, SyncError> {
+        let Some(dir) = self.state_dir() else {
+            return Ok(None);
+        };
+        std::fs::create_dir_all(dir).map_err(SyncError::Lock)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(TRANSFER_LOCK_FILE))
+            .map_err(SyncError::Lock)?;
+        let locked = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match locked {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Err(SyncError::Busy),
+            Err(TryLockError::Error(e)) => Err(SyncError::Lock(e)),
+        }
+    }
+
+    fn transfer_guard(
+        &self,
+    ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, Option<File>), SyncError> {
+        let local = self.transfers.try_read().map_err(|_| SyncError::Busy)?;
+        Ok((local, self.transfer_lock(false)?))
+    }
+
+    pub(crate) fn exclude_transfers(
+        &self,
+    ) -> Result<(tokio::sync::RwLockWriteGuard<'_, ()>, Option<File>), MembershipError> {
+        let local = self
+            .transfers
+            .try_write()
+            .map_err(|_| MembershipError::Busy)?;
+        let file = self.transfer_lock(true).map_err(|error| match error {
+            SyncError::Lock(e) => MembershipError::Lock(e),
+            _ => MembershipError::Busy,
+        })?;
+        Ok((local, file))
+    }
+
     // The client can initialize state for new libraries. At the app layer
     // require a prior sync and release the read snapshot before any file I/O.
     async fn transfer_connection(&self, library: LibraryId) -> Result<SqliteConnection, SyncError> {
@@ -33,8 +86,11 @@ impl<H: Hooks> Library<H> {
     ///
     /// This, [`Self::download`] and [`Self::fetch`] use independent connections
     /// alongside sync. They return [`SyncError::Off`] before contacting the server
-    /// if the database has no sync state for this library at the start. Stop
-    /// transfers before leaving or moving a library.
+    /// if the database has no sync state for this library at the start.
+    /// Transfers and [`Self::recover_downloads`] can overlap each other, but
+    /// exclude leave and move operations. A conflicting transfer returns
+    /// [`SyncError::Busy`]. Use the same [`crate::Config::state_dir`] for
+    /// independent opens to coordinate across processes.
     pub async fn upload<T: Transport, S: FileStore>(
         &self,
         transport: &T,
@@ -43,6 +99,7 @@ impl<H: Hooks> Library<H> {
         now: impl Fn() -> u64 + Sync,
         max_files: usize,
     ) -> Result<TransferReport, SyncError> {
+        let _guard = self.transfer_guard()?;
         let mut conn = self.transfer_connection(credentials.library_id()).await?;
         let result = fongo_sync_client::upload(
             &mut conn,
@@ -69,6 +126,7 @@ impl<H: Hooks> Library<H> {
         now: impl Fn() -> u64 + Sync,
         max_files: usize,
     ) -> Result<TransferReport, SyncError> {
+        let _guard = self.transfer_guard()?;
         let mut conn = self.transfer_connection(credentials.library_id()).await?;
         let result = fongo_sync_client::download(
             &mut conn,
@@ -97,6 +155,7 @@ impl<H: Hooks> Library<H> {
         now: impl Fn() -> u64 + Sync,
         file: FileRef,
     ) -> Result<FileStatus, SyncError> {
+        let _guard = self.transfer_guard()?;
         let mut conn = self.transfer_connection(credentials.library_id()).await?;
         let result = fongo_sync_client::fetch(
             &mut conn,
@@ -139,6 +198,8 @@ impl<H: Hooks> Library<H> {
     /// A failure stops the page and leaves earlier work committed. Retry
     /// from the same cursor. Scan again from the start for leases that
     /// expire behind the cursor. Recovery can need space for an extra copy.
+    /// A conflict with a leave or move returns [`Error::Application`] carrying
+    /// [`SyncError::Busy`]. Retry the page after the operation finishes.
     pub async fn recover_downloads<S: FileStore>(
         &self,
         library: LibraryId,
@@ -150,6 +211,9 @@ impl<H: Hooks> Library<H> {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let _guard = self
+            .transfer_guard()
+            .map_err(|e| Error::Application(Box::new(e)))?;
         let mut conn = self.connect_for_round().await?;
         let result = async {
             let files = recoverable_downloads(&mut conn, library, now(), after, limit).await?;

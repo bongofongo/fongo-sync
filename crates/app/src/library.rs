@@ -358,6 +358,8 @@ pub struct Library<H: Hooks = ()> {
     /// Queue application notice writes with leave so a stream of short
     /// transactions cannot keep winning the SQLite write lock ahead of it.
     pub(crate) notice_turn: Arc<tokio::sync::Mutex<()>>,
+    /// Transfers share access. Leaving and moving require exclusive access.
+    pub(crate) transfers: Arc<tokio::sync::RwLock<()>>,
     /// The turn shared by this opening and its clones.
     pub(crate) turn: Arc<tokio::sync::Mutex<()>>,
     /// The link to a hosted site under way, and what a status shows of it.
@@ -378,6 +380,7 @@ impl<H: Hooks> Clone for Library<H> {
             state_dir: self.state_dir.clone(),
             unseen: self.unseen.clone(),
             notice_turn: self.notice_turn.clone(),
+            transfers: self.transfers.clone(),
             turn: self.turn.clone(),
             link: self.link.clone(),
             shown: self.shown.clone(),
@@ -609,6 +612,7 @@ impl<H: Hooks> Library<H> {
             state_dir: config.state_dir.map(Arc::from),
             unseen: Arc::new(tokio::sync::watch::Sender::new(Unseen::default())),
             notice_turn: Arc::default(),
+            transfers: Arc::default(),
             turn: Arc::default(),
             link: Arc::default(),
             shown: Arc::default(),

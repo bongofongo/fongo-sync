@@ -1543,8 +1543,17 @@ Check the returned `TransferReport` for pending work and refusals. An
 unfinished `fetch` stays requested for a later `download`. Use `store.open`
 to check whether the bytes are available. The three methods return
 `SyncError::Off` before network access if the database lacks sync state for
-the supplied library. They check at startup, so finish or cancel transfers
-before leaving or moving the library.
+the supplied library.
+
+App transfers and offline recovery share access while leave and library moves
+require exclusive access. A conflict returns `MembershipError::Busy` for a
+membership change or `SyncError::Busy` for an online transfer. Offline recovery
+wraps the busy error in `fongo_sync_client::Error::Application`. Retry after the
+other operation finishes or is cancelled. Ordinary row sync can still run.
+Give independent opens the same `Config::state_dir` and keep its `transfers.lock`
+file in place. Without that directory only clones of one open coordinate.
+When calling the underlying client directly, stop transfers before leaving or
+moving a library.
 
 The application manages the file lifecycle as follows.
 

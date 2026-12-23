@@ -172,6 +172,7 @@ impl<H: Hooks> Library<H> {
         store: &S,
         to: LibraryId,
     ) -> Result<Identity, MembershipError> {
+        let _transfers = self.exclude_transfers()?;
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
         self.check_move(&mut conn).await?;
         let current = store
@@ -285,10 +286,13 @@ impl<H: Hooks> Library<H> {
         let Some(next) = next else {
             return Err(SyncError::Client(refused));
         };
-        let moved = self
-            .finish_move_held(store, next.library)
-            .await
-            .map_err(identity)?;
+        let moved =
+            self.finish_move_held(store, next.library)
+                .await
+                .map_err(|error| match error {
+                    MembershipError::Busy => SyncError::Busy,
+                    error => identity(error),
+                })?;
         switched(next.library);
         let mut synced = if moved.server == current.server {
             self.rounds_held(transport, &moved.credentials, &now, apply)
@@ -374,6 +378,7 @@ impl<H: Hooks> Library<H> {
         going: Going<'_>,
         now: &(impl Fn() -> u64 + Sync),
     ) -> Result<Identity, MembershipError> {
+        let _transfers = self.exclude_transfers()?;
         let from = current.credentials.library_id();
         let mut stored = store.load_next().await.map_err(MembershipError::Store)?;
         if stored

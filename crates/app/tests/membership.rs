@@ -1368,6 +1368,65 @@ async fn a_create_or_leave_while_another_program_syncs_is_busy() {
     shelf.library.leave(&shelf.store).await.unwrap();
 }
 
+/// Leave must exclude app transfers before it reads the identity, including
+/// transfers through a different open of the same database.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_leave_allows_transfers_to_start_again() {
+    use fongo_sync_app::DirectoryStore;
+    use fongo_sync_client::protocol::FileRef;
+
+    let server = TestServer::new();
+    server.offer_files(true);
+    let shelf = shelf("leave-transfer", &["Middlemarch"]).await;
+    let credentials = shelf.create(&server).await.unwrap().credentials;
+    shelf.sync(&server).await.unwrap();
+    let mut config = Config::new(options(&shelf.dir.join("library.db")), registry());
+    config.state_dir = Some(shelf.dir.clone());
+    let other = Library::open(config, (), &()).await.unwrap().library;
+    let dir = tempfile::tempdir().unwrap();
+    let files = DirectoryStore::new(dir.path()).await.unwrap();
+    let requests = server.requests();
+    let clock = || server.time();
+    shelf.store.pause_load.store(true, Ordering::SeqCst);
+    let mut leave = Box::pin(shelf.library.leave(&shelf.store));
+    tokio::select! {
+        result = &mut leave => panic!("leave ended before reading the identity: {result:?}"),
+        () = shelf.store.loading.notified() => {}
+    }
+    for library in [&shelf.library, &other] {
+        assert!(matches!(
+            library
+                .upload(&server, &credentials, &files, clock, 1)
+                .await,
+            Err(SyncError::Busy)
+        ));
+        assert!(matches!(
+            library
+                .download(&server, &credentials, &files, clock, 1)
+                .await,
+            Err(SyncError::Busy)
+        ));
+        assert!(matches!(
+            library
+                .fetch(&server, &credentials, &files, clock, FileRef::of(b"cover"))
+                .await,
+            Err(SyncError::Busy)
+        ));
+        assert!(
+            matches!(library.recover_downloads(credentials.library_id(), &files, clock, None, 1).await,
+            Err(fongo_sync_client::Error::Application(e)) if matches!(e.downcast_ref::<SyncError>(), Some(SyncError::Busy)))
+        );
+    }
+    assert_eq!(server.requests(), requests);
+    drop(leave);
+    other
+        .download(&server, &credentials, &files, clock, 1)
+        .await
+        .unwrap();
+    assert!(server.requests() > requests);
+}
+
 /// A keychain read can take a while. No other opener can change the
 /// membership during that read, and cancelling the sync releases both locks.
 #[tokio::test]

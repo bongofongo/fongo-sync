@@ -49,6 +49,7 @@ mod round;
 mod schedule;
 mod temporary;
 
+pub use attachments::TRANSFER_LOCK_FILE;
 #[cfg(unix)]
 pub use directory::{DirectoryId, DirectoryPartial, DirectoryReader, DirectoryStore};
 pub use fence::Refused;

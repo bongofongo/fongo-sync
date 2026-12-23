@@ -209,8 +209,8 @@ pub enum MembershipError {
     /// The library syncs already, or holds kernel tables of some layout: leave it first.
     #[error("this library syncs already")]
     AlreadySyncs,
-    /// Another process holds the library's sync lock: its sync, create, join or leave runs.
-    #[error("this library is being synced by another program")]
+    /// Another operation holds a conflicting sync or attachment lock.
+    #[error("another operation is using this library")]
     Busy,
     /// The recovery code is not one: nothing was stored or asked.
     #[error("that is not a recovery code")]
@@ -306,7 +306,7 @@ pub enum MembershipError {
     /// The kernel's tables are of a layout this build does not know: nothing was changed.
     #[error("this library was synced by a newer version of the application; update to leave it")]
     NewerKernel { found: i64 },
-    #[error("the library's sync lock could not be taken")]
+    #[error("the library's sync or attachment lock could not be taken")]
     Lock(#[source] std::io::Error),
     #[error("the library's database could not be opened")]
     Database(#[source] sqlx::Error),
@@ -455,6 +455,7 @@ impl<H: Hooks> Library<H> {
     pub async fn leave<S: CredentialStore>(&self, store: &S) -> Result<(), MembershipError> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
+        let _transfers = self.exclude_transfers()?;
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
         let absent = self.check_leave_layouts(&mut conn).await? == Installed::Absent;
         let loaded = store.load().await;

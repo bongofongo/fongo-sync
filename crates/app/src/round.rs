@@ -93,8 +93,8 @@ impl Synced {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SyncError {
-    /// Another process holds the library's sync lock: its sync, create, join or leave runs.
-    #[error("this library is being synced by another program")]
+    /// Another operation holds a conflicting sync or attachment lock.
+    #[error("another operation is using this library")]
     Busy,
     /// The database has no kernel tables: sync is off for it. [`Library::purge`] says so too
     /// where they hold nothing of the library it was given, as after a leave.
@@ -113,7 +113,7 @@ pub enum SyncError {
     Report(#[source] NoticesError),
     #[error(transparent)]
     Client(ClientError),
-    #[error("the library's sync lock could not be taken")]
+    #[error("the library's sync or attachment lock could not be taken")]
     Lock(#[source] std::io::Error),
     #[error("the library's database could not be opened")]
     Database(#[source] sqlx::Error),
