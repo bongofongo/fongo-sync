@@ -1335,8 +1335,10 @@ If another window moves the library while the job opens the database,
 checks pending edits, waits for its turn or loads the saved identity, the job returns
 `SyncError::Identity` with `MembershipError::LibraryChanged`. This includes
 a switch detected in the shared schedule while the stored identity still
-names the old library. After loading that identity, the job checks the
-schedule in memory and on disk before contacting the server. A stop or
+names the old library. When the lookup finishes, the job checks the
+schedule in memory and on disk before contacting the server. If the
+library changed, the job reports `LibraryChanged` even when the old lookup
+failed or found no identity. A stop or
 retry on the new library belongs to its own jobs. The same error applies
 if the device leaves and rejoins the same library between the pending
 write check and the start of sync. The scheduler detects the new

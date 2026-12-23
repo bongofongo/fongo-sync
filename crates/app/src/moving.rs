@@ -242,8 +242,9 @@ impl<H: Hooks> Library<H> {
     /// An interrupted move updates the scheduler as soon as the identity
     /// switches, even if syncing the destination then fails. The job selects
     /// the scheduler's library before opening the database. If the schedule
-    /// switches libraries during admission or identity loading, the stored identity names a
-    /// different library at sync time, or the local replica was reinstalled
+    /// switches libraries during admission or identity loading (even if
+    /// loading fails), the stored identity names a different library at
+    /// sync time, or the local replica was reinstalled
     /// after the pending write check, the job
     /// returns [`SyncError::Identity`] with [`MembershipError::LibraryChanged`]
     /// without contacting the server or counting an attempt. Reload the
@@ -330,15 +331,17 @@ impl<H: Hooks> Library<H> {
         switched: impl FnOnce(LibraryId),
     ) -> Result<Synced, SyncError> {
         let identity = |e| SyncError::Identity(Box::new(e));
-        let current = store
-            .load()
-            .await
+        let loaded = store.load().await;
+        // Even a failed lookup belongs to the job that started it. After a
+        // switch the caller needs to select the active library again.
+        if expected.is_some_and(|(scheduler, library)| !scheduler.still_on(library)) {
+            return Err(identity(MembershipError::LibraryChanged));
+        }
+        let current = loaded
             .map_err(|e| identity(MembershipError::Store(e)))?
             .ok_or(identity(MembershipError::NoIdentity))?;
         let from = current.credentials.library_id();
-        if expected
-            .is_some_and(|(scheduler, library)| library != from || !scheduler.still_on(library))
-        {
+        if expected.is_some_and(|(_, library)| library != from) {
             return Err(identity(MembershipError::LibraryChanged));
         }
         let refused = match self

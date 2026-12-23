@@ -1644,10 +1644,22 @@ async fn a_stored_sync_holds_the_sync_lock_while_reading_the_identity() {
     shelf.library.leave(&shelf.store).await.unwrap();
 }
 
-/// A slow identity read may outlast a switch in another scheduler. The
-/// stored identity still names the original library when the read finishes.
+enum Lookup {
+    Saved,
+    Missing,
+    Failed,
+}
+
+/// Once the schedule switches, the original lookup no longer tells us
+/// whether the new library has a usable identity.
 #[tokio::test]
 async fn a_schedule_switch_during_identity_loading_cancels_the_old_job() {
+    for lookup in [Lookup::Saved, Lookup::Missing, Lookup::Failed] {
+        switch_during_load(lookup).await;
+    }
+}
+
+async fn switch_during_load(lookup: Lookup) {
     use fongo_sync_app::{Ended, SCHEDULE_FILE, Scheduler, Stop, SyncFailure};
 
     for elsewhere in [false, true] {
@@ -1684,6 +1696,13 @@ async fn a_schedule_switch_during_identity_loading_cancels_the_old_job() {
             scheduler.stop(Stop::NeedsUpdate).await;
         }
         let saved = std::fs::read(&file).unwrap();
+        if !matches!(lookup, Lookup::Saved) {
+            a.store.remove().await.unwrap();
+            a.store
+                .fail_empty_load
+                .store(matches!(lookup, Lookup::Failed), Ordering::SeqCst);
+        }
+        let before = a.store.kept().as_ref().map(library_of);
         a.store.resume_load.notify_one();
         let outcome = sync.await;
         assert_eq!(server.requests(), requests);
@@ -1694,7 +1713,46 @@ async fn a_schedule_switch_during_identity_loading_cancels_the_old_job() {
         );
         assert_eq!(error.ended(), Ended::NoAttempt);
         assert_eq!(std::fs::read(file).unwrap(), saved);
-        assert_eq!(library_of(&a.store.kept().unwrap()), id);
+        assert_eq!(a.store.kept().as_ref().map(library_of), before);
+    }
+}
+
+#[tokio::test]
+async fn an_identity_lookup_failure_on_the_current_schedule_still_backs_off() {
+    use fongo_sync_app::{Due, Ended, Scheduler, SyncFailure};
+
+    for failed in [false, true] {
+        let server = TestServer::new();
+        let a = shelf("current-lookup", &["Middlemarch"]).await;
+        let id = library_of(&a.create(&server).await.unwrap());
+        let scheduler = Scheduler::new(&a.dir, id, "1");
+        let requests = server.requests();
+        a.store.remove().await.unwrap();
+        a.store.fail_empty_load.store(failed, Ordering::SeqCst);
+        let error = a
+            .library
+            .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+            .await
+            .unwrap_err();
+        assert_eq!(server.requests(), requests);
+        assert_eq!(error.ended(), Ended::Failed);
+        let SyncError::Identity(reason) = error else {
+            panic!("{error:?}")
+        };
+        assert!(
+            matches!(
+                (failed, reason.as_ref()),
+                (false, MembershipError::NoIdentity) | (true, MembershipError::Store(_))
+            ),
+            "{reason:?}"
+        );
+        let next = scheduler
+            .schedule(&mut a.conn().await, a.library.replica())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.why, Some(Due::Retry));
+        assert_eq!(next.backoff.unwrap().failures, 1);
     }
 }
 
