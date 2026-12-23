@@ -24,6 +24,7 @@ const MARKED: i32 = 72;
 const PUBLISHED: i32 = 73;
 const BEFORE_SECOND: i32 = 74;
 const SECOND_SYNCED: i32 = 75;
+const READ_ONLY: i32 = 76;
 
 fn size(stop: i32) -> usize {
     match stop {
@@ -131,6 +132,7 @@ impl FileStore for Disk<'_> {
     }
 
     async fn partial(&self, _: &FileRef, token: &PartialToken) -> Result<Handle, StoreError> {
+        assert_ne!(self.stop, READ_ONLY, "opened a partial for writing");
         File::options()
             .read(true)
             .write(true)
@@ -172,6 +174,65 @@ impl FileStore for Disk<'_> {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(StoreError::new(e)),
             _ => Ok(()),
         }
+    }
+}
+
+#[tokio::test]
+async fn recovery_checks_incomplete_files_read_only_and_rechecks_before_writing() {
+    for shrink_offline in [true, false] {
+        let dir = support::scratch("read-only-prefix");
+        let (server, mut b, file, data) = scene_in(&dir, SEED, TWO_CHUNKS).await;
+        let disk = Disk { dir: &dir, stop: 0 };
+        let run = async |dev: &mut super::Dev| {
+            download(
+                &mut dev.conn,
+                &dev.replica,
+                &server,
+                &dev.credentials,
+                &disk,
+                || server.time(),
+                1,
+            )
+            .await
+        };
+        server.fail_if(|r| r.target.ends_with("/chunks/1"));
+        assert!(matches!(
+            run(&mut b).await,
+            Err(fongo_sync_client::Error::Transport(_))
+        ));
+        server.behave();
+        let part = disk.parts().pop().unwrap();
+        if shrink_offline {
+            fs::write(&part, b"short").unwrap();
+        }
+        let status = finish_download(
+            &mut b.conn,
+            &b.replica,
+            b.credentials.library_id(),
+            &Disk {
+                dir: &dir,
+                stop: READ_ONLY,
+            },
+            || server.time(),
+            file,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(status, FileStatus::ToDownload { chunks_done, .. }
+            if chunks_done == u64::from(!shrink_offline)));
+        if !shrink_offline {
+            // The prefix can disappear while the server answers the metadata request.
+            server.fail_if(move |r| {
+                if r.target.contains("/blobs/") && !r.target.contains("/chunks/") {
+                    fs::write(&part, b"short").unwrap();
+                }
+                false
+            });
+        }
+        let before = server.with(|s| s.requests.len());
+        assert_eq!(run(&mut b).await.unwrap().done, 1);
+        assert_eq!(super::chunk_gets(&server, before), 2);
+        assert_eq!(fs::read(dir.join("cover")).unwrap(), data);
     }
 }
 

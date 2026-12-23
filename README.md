@@ -1956,6 +1956,13 @@ offline recovery clears its recorded progress and removes it from later
 recovery scans. The download stays queued with its original retry deadline.
 An online retry can start from the first chunk.
 
+For a released, unmarked download, offline recovery checks an incomplete
+file through `reopen_partial` and counts only whole recorded chunks still
+present. With `DirectoryStore` this only needs read access to the partial
+file. A complete copy still needs write access for syncing and any
+truncation. Online retries check the length again after fetching metadata,
+so a prefix shortened during that request is downloaded again as needed.
+
 `finish_download` never requests an on-demand file or creates state for a new library.
 An existing queue from an older build may need a layout upgrade. Check `FileStore::open` before showing
 the attachment because `FileStatus::Idle` can also mean nothing is queued.

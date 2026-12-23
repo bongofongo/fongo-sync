@@ -1087,15 +1087,15 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     report: &mut TransferReport,
 ) -> Result<Outcome, Error> {
     let (file, library, token) = (row.file, run.library, &claim.token);
-    let (local, done) = match prepare(run, conn, store, row, claim).await? {
+    let done = match prepare(run, conn, store, row, claim).await? {
         Prepared::Ended(outcome) => return Ok(outcome),
         Prepared::Missing => {
             if claim.chunks_done > 0 && !progress(run, conn, &file, token, 0).await? {
                 return Ok(Outcome::Elsewhere);
             }
-            (None, 0)
+            0
         }
-        Prepared::Continue(local, done) => (local, done),
+        Prepared::Continue(done) => done,
     };
     let damaged = || Outcome::Park(Some(FileRefusal::Damaged), Retry::Backoff);
     let not_on_server = || Outcome::Park(Some(FileRefusal::NotOnServer), Retry::Backoff);
@@ -1116,9 +1116,12 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         Err(ErrorCode::BlobNotFound | ErrorCode::BlobIncomplete) => return Ok(not_on_server()),
         Err(code) => return Err(refused(code)),
     }
-    let (mut partial, len) = match local {
-        Some(opened) => opened,
-        None => open_partial(store, &file, token).await?,
+    // The prefix may have changed while the metadata request was in flight.
+    let (mut partial, len) = open_partial(store, &file, token).await?;
+    let Some(done) = retained_progress(run, conn, &file, token, done, len).await? else {
+        drop(partial);
+        discard_unnamed(store, &file, token).await;
+        return Ok(Outcome::Elsewhere);
     };
     let want = (done * chunk_len).min(file.size);
     if len > want {
@@ -1168,10 +1171,10 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     .await
 }
 
-enum Prepared<P> {
+enum Prepared {
     Missing,
     Ended(Outcome),
-    Continue(Option<(P, u64)>, u64),
+    Continue(u64),
 }
 
 async fn open_partial<S: FileStore>(
@@ -1184,13 +1187,34 @@ async fn open_partial<S: FileStore>(
     Ok((partial, len))
 }
 
+/// Only whole recorded chunks can survive a shortened file. A lost
+/// claim returns None so the caller drops its handle before discarding.
+async fn retained_progress(
+    run: &Local<'_>,
+    conn: &mut SqliteConnection,
+    file: &FileRef,
+    token: &PartialToken,
+    done: u64,
+    len: u64,
+) -> Result<Option<u64>, Error> {
+    if len >= file.size {
+        return Ok(Some(done));
+    }
+    let retained = done.min(len / FILE_CHUNK_LEN as u64);
+    if retained == done || progress(run, conn, file, token, retained).await? {
+        Ok(Some(retained))
+    } else {
+        Ok(None)
+    }
+}
+
 async fn prepare<S: FileStore>(
     run: &Local<'_>,
     conn: &mut SqliteConnection,
     store: &S,
     row: &Queued,
     claim: &Claim,
-) -> Result<Prepared<S::Partial>, Error> {
+) -> Result<Prepared, Error> {
     let (file, token) = (row.file, &claim.token);
     if let Some(stale) = &claim.stale {
         discard_unnamed(store, &file, stale).await;
@@ -1209,38 +1233,28 @@ async fn prepare<S: FileStore>(
         let_go(conn, store, run, &file, claim, Some(claim.added)).await?;
         return Ok(Prepared::Ended(Outcome::Done));
     }
-    let chunk_len = FILE_CHUNK_LEN as u64;
     let chunks = queue::chunks_of(&file);
-    let mut done = claim.chunks_done.min(chunks);
-    // Reconcile recorded progress before a missing blob or failed request
-    // can leave the queue reporting bytes the store no longer has.
-    let local = if claim.resuming && chunks > 0 {
-        // Metadata requests can fail before any file exists, and a restore
-        // can lose even a recorded prefix. Probe without creating a file.
-        let Some(mut probe) = store
-            .reopen_partial(&file, token)
-            .await
-            .map_err(store_error)?
-        else {
-            return Ok(Prepared::Missing);
-        };
-        if done == 0 && probe.length().await.map_err(store_error)? < file.size {
-            return Ok(Prepared::Continue(None, 0));
-        }
-        drop(probe);
-        let (mut partial, mut len) = open_partial(store, &file, token).await?;
-        if len < (done * chunk_len).min(file.size) {
-            done = len / chunk_len;
-            if !progress(run, conn, &file, token, done).await? {
-                drop(partial);
-                discard_unnamed(store, &file, token).await;
-                return Ok(Prepared::Ended(Outcome::Elsewhere));
-            }
-        }
+    let done = claim.chunks_done.min(chunks);
+    if !claim.resuming || chunks == 0 {
+        return Ok(Prepared::Continue(done));
+    }
+    // Probe without creating a file or requiring write access to a prefix.
+    let Some(mut probe) = store
+        .reopen_partial(&file, token)
+        .await
+        .map_err(store_error)?
+    else {
+        return Ok(Prepared::Missing);
+    };
+    let mut len = probe.length().await.map_err(store_error)?;
+    drop(probe);
+    if len >= file.size {
+        // A complete copy needs a writable handle for truncation and sync.
+        let (mut partial, actual) = open_partial(store, &file, token).await?;
+        len = actual;
         if len >= file.size {
             if len > file.size {
                 partial.truncate(file.size).await.map_err(store_error)?;
-                len = file.size;
             }
             // Also flush a truncation left by an earlier failed sync.
             partial.sync().await.map_err(store_error)?;
@@ -1258,11 +1272,13 @@ async fn prepare<S: FileStore>(
                     .map(Prepared::Ended);
             }
         }
-        Some((partial, len))
-    } else {
-        None
+    }
+    // Correct stale progress even if the next metadata request fails.
+    let Some(done) = retained_progress(run, conn, &file, token, done, len).await? else {
+        discard_unnamed(store, &file, token).await;
+        return Ok(Prepared::Ended(Outcome::Elsewhere));
     };
-    Ok(Prepared::Continue(local, done))
+    Ok(Prepared::Continue(done))
 }
 
 async fn finish<S: FileStore>(
