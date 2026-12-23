@@ -1299,6 +1299,12 @@ lock after the store confirms the switch and before syncing the destination.
 On restart, read the active identity from the store. A later sync of an already
 switched library does not repeat the callback.
 
+Use `library.found_for(identity.credentials.library_id()).await?` to show
+the active library's sync status. The database keeps one successful round.
+Until the destination succeeds, `library.found().await?` can still describe
+the source. The filtered lookup returns `None` for a different library,
+a report saved without an ID by an older build, or no report.
+
 For automatic sync, pass the switch to the running scheduler so the destination
 keeps its own retry delay or stop, including if the sync is cancelled.
 
@@ -1591,8 +1597,8 @@ status may be stale and the round's final notices may be missing. The next sync 
 resume from the committed changes.
 
 A scheduler can report `Status::Idle` after a successful sync while SQLite
-still has rows waiting. Read `library.found().await?` after a background
-sync or on reopen. Its `Found::waiting` counts entities still held at the
+still has rows waiting. Read `library.found_for(library_id).await?` after
+a background sync or on reopen. Its `Found::waiting` counts entities still held at the
 end of the last successful round, including those whose notices were read.
 `Some(0)` means that round left none waiting. Older builds saved no count
 (`None`). Use the sync report for individual reasons. A failed round can

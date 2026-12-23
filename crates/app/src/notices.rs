@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use fongo_sync_client::SyncReport;
+use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::core::Gid;
 use fongo_sync_client::sqlite::{Applied, Collected, Held, Registry, TooLarge, Unsendable, Unsent};
 use serde::{Deserialize, Serialize};
@@ -203,6 +204,9 @@ pub struct Unseen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Found {
+    /// The library this round synced with. Older builds did not save its ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<LibraryId>,
     /// When that round ran, in seconds since the Unix epoch.
     pub at: i64,
     /// Reading stopped at a change a later version of the protocol may have written: nothing
@@ -690,8 +694,9 @@ pub(crate) fn of_round(report: &SyncReport, registry: &Registry) -> Vec<Telling>
     out
 }
 
-pub(crate) fn found_of(report: &SyncReport, at: i64) -> Found {
+pub(crate) fn found_of(report: &SyncReport, at: i64, library: LibraryId) -> Found {
     Found {
+        library: Some(library),
         at,
         needs_update: report.newer.is_some(),
         blocked: report.blocked.is_some(),
@@ -1232,12 +1237,24 @@ impl<H: Hooks> Library<H> {
     }
 
     /// What the last round that succeeded found standing, in whatever process it ran; `None`
-    /// before one has, and after leaving sync.
+    /// before one has, and after leaving sync. After a move this may still
+    /// describe the previous library. Use [`Self::found_for`] to check the ID.
     pub async fn found(&self) -> Result<Option<Found>, NoticesError> {
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
         let found = snapshot(&mut conn, found_on).await;
         let _ = conn.close().await;
         found
+    }
+
+    /// The last successful round saved in this database, only if it names
+    /// `library`. Pass the active identity's library ID. Returns `None` if
+    /// there is no report, the last round synced a different library, or
+    /// an older build saved it without an ID.
+    pub async fn found_for(&self, library: LibraryId) -> Result<Option<Found>, NoticesError> {
+        Ok(self
+            .found()
+            .await?
+            .filter(|found| found.library == Some(library)))
     }
 
     pub(crate) async fn publish_unseen(&self, conn: &mut SqliteConnection) {

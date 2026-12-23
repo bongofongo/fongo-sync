@@ -493,8 +493,13 @@ async fn what_the_last_round_found_is_kept() {
     assert_eq!(old.at, 42);
     assert!(old.needs_update && !old.blocked);
     assert_eq!(old.waiting, None);
+    let id = a.credentials.library_id();
+    assert_eq!(old.library, None);
+    assert_eq!(a.library.found_for(id).await.unwrap(), None);
     a.sync(&server).await.unwrap();
-    assert_eq!(a.library.found().await.unwrap().unwrap().waiting, Some(0));
+    let fresh = a.library.found_for(id).await.unwrap().unwrap();
+    assert_eq!(fresh.library, Some(id));
+    assert_eq!(fresh.waiting, Some(0));
 }
 
 /// The upload commits before the last report is saved. A failed save must

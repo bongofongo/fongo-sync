@@ -445,7 +445,7 @@ impl<H: Hooks> Library<H> {
             Ok(report) => {
                 pacer.synced(report.held);
                 let tellings = notices::of_round(&report, self.replica().registry());
-                let found = notices::found_of(&report, at);
+                let found = notices::found_of(&report, at, credentials.library_id());
                 let retries = match save_report(conn, &tellings, &found, self.rounds_policy()).await
                 {
                     Ok(retries) => retries,
@@ -585,7 +585,7 @@ mod tests {
         report.files.failed = Some("offline".into());
         let registry = sqlite::Registry::new(vec![]).unwrap();
         let tellings = notices::of_round(&report, &registry);
-        let found = notices::found_of(&report, 42);
+        let found = notices::found_of(&report, 42, fongo_sync_client::protocol::LibraryId([1; 16]));
         let policy = Rounds {
             busy_retries: 2,
             busy_backoff: Duration::from_secs(1),

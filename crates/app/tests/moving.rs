@@ -800,6 +800,8 @@ async fn a_stored_switch_is_reported_when_the_destination_refuses_sync() {
 
     let server = Server::default();
     let (a, _b) = pair(&server, "destination-refused").await;
+    let from = a.on().await;
+    let original = a.library.found_for(from).await.unwrap().unwrap();
     delete(&server, &a).await;
     a.stopped_at(&server, Stop::Moved).await;
     let to = a.next().await.credentials.library_id();
@@ -836,6 +838,9 @@ async fn a_stored_switch_is_reported_when_the_destination_refuses_sync() {
     assert_eq!(a.on().await, to);
     assert_eq!(switched, Some(to));
     assert!(!a.next_file().exists());
+    // The store has switched, but the last successful sync still describes the source.
+    assert_eq!(a.library.found().await.unwrap(), Some(original));
+    assert_eq!(a.library.found_for(to).await.unwrap(), None);
     server.serve(to);
     let again = a
         .library
@@ -849,6 +854,11 @@ async fn a_stored_switch_is_reported_when_the_destination_refuses_sync() {
         .await
         .unwrap();
     assert_eq!(again.moved_to, None);
+    assert_eq!(a.library.found_for(from).await.unwrap(), None);
+    assert_eq!(
+        a.library.found_for(to).await.unwrap().unwrap().library,
+        Some(to)
+    );
     assert!(again.sent() > 0);
 }
 
