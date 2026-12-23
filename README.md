@@ -45,6 +45,18 @@ that notice seen with `Library::mark_seen_if_unchanged`. Retrying sync
 leaves the notice marked seen, sends no duplicate append and gives both
 devices the same title.
 
+For a long inbox, call `library.notices_page(None, 50).await?` to read
+the newest 50 visible notices. For the next page pass
+`page.last().map(Notice::shown)` as the first argument. Stop when a page
+contains fewer than 50 notices. Unknown notice types do not use up page
+slots. The library uses the ID to order notices sharing a revision.
+
+Each page reads a separate SQLite snapshot. New and repeated notices
+move to the front, so refresh from the first page to see them. After a
+restore, discard the old position. To acknowledge just the entries on
+screen, pass them to `mark_seen_if_unchanged`. Calling `mark_all_seen`
+with the newest revision would also acknowledge older pages.
+
 If a dialog can stay open across a database restore, keep the original
 `Notice` entries from `Library::notices` and pass the ones displayed to
 `Library::mark_seen_if_unchanged`. A restored database can reuse both

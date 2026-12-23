@@ -632,6 +632,12 @@ pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     ))
     .execute(&mut *conn)
     .await?;
+    // SQLite includes the rowid (the notice ID) after the revision.
+    sqlx::query(&format!(
+        "CREATE INDEX IF NOT EXISTS main.fongo_app_notices_rev ON {NOTICES} (rev)"
+    ))
+    .execute(&mut *conn)
+    .await?;
     sqlx::query(&format!(
         "INSERT OR IGNORE INTO main.{META} (key, value) VALUES (?1, ?2), (?3, 0)"
     ))
@@ -934,8 +940,23 @@ impl<H: Hooks> Library<H> {
     /// the notices, and keeps of `fongo_app_meta` only the last telling's number, so that a mark
     /// made before the leave marks none told after it.
     pub async fn notices(&self) -> Result<Vec<Notice>, NoticesError> {
+        self.notices_page(None, usize::MAX).await
+    }
+
+    /// Returns up to `limit` visible notices, newest first. Pass `None` for
+    /// the first page and [`Notice::shown`] of the last item for the next.
+    /// A shorter page ends the listing. Zero requests no entries.
+    ///
+    /// Each call reads one snapshot. A notice told again between calls moves
+    /// to the front. Refresh from the beginning to see new tellings, and
+    /// discard saved positions after restoring a backup.
+    pub async fn notices_page(
+        &self,
+        before: Option<Shown>,
+        limit: usize,
+    ) -> Result<Vec<Notice>, NoticesError> {
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
-        let listed = snapshot(&mut conn, list).await;
+        let listed = snapshot(&mut conn, async |conn| list(conn, before, limit).await).await;
         let _ = conn.close().await;
         listed
     }
@@ -1118,29 +1139,61 @@ async fn visible_unread(
     })
 }
 
-async fn list(conn: &mut SqliteConnection) -> Result<Vec<Notice>, NoticesError> {
-    if readable(conn).await?.is_none() {
+async fn list(
+    conn: &mut SqliteConnection,
+    mut before: Option<Shown>,
+    limit: usize,
+) -> Result<Vec<Notice>, NoticesError> {
+    if readable(conn).await?.is_none() || limit == 0 {
         return Ok(Vec::new());
     }
-    let rows: Vec<(i64, i64, i64, i64, String)> = sqlx::query_as(&format!(
-        "SELECT id, rev, seen, at, data FROM main.{NOTICES} ORDER BY rev DESC, id DESC"
-    ))
-    .fetch_all(conn)
-    .await
-    .map_err(NoticesError::Database)?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(id, rev, seen, at, data)| {
-            let told = decode(&data)?;
-            Some(Notice {
-                id,
-                rev,
-                at,
-                seen: seen >= rev,
-                told,
-            })
+    let mut notices = Vec::new();
+    let mut take = limit;
+    loop {
+        let comparison = if before.is_some() { "<" } else { "<=" };
+        let position = before.unwrap_or(Shown {
+            rev: i64::MAX,
+            id: i64::MAX,
+        });
+        // Seek within a shared revision as well as across revisions.
+        // A tuple comparison can scan every preceding ID in a large telling.
+        let rows = sqlx::query(&format!(
+            "SELECT id, rev, seen, at, data FROM main.{NOTICES}
+             WHERE rev = ?1 AND id {comparison} ?2
+             UNION ALL
+             SELECT id, rev, seen, at, data FROM main.{NOTICES} WHERE rev < ?1
+             ORDER BY rev DESC, id DESC LIMIT ?3"
+        ))
+        .bind(position.rev)
+        .bind(position.id)
+        .bind(i64::try_from(take).unwrap_or(i64::MAX))
+        .try_map(|row: sqlx::sqlite::SqliteRow| {
+            let id = row.try_get(0)?;
+            let rev = row.try_get(1)?;
+            before = Some(Shown { id, rev });
+            if notices.len() < limit
+                && let Some(told) = decode(row.try_get(4)?)
+            {
+                notices.push(Notice {
+                    id,
+                    rev,
+                    at: row.try_get(3)?,
+                    seen: row.try_get::<i64, _>(2)? >= rev,
+                    told,
+                });
+            }
+            Ok(())
         })
-        .collect())
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(NoticesError::Database)?;
+        if notices.len() == limit || rows.len() < take {
+            return Ok(notices);
+        }
+        // Unknown notices do not fill a page. Skip long runs of them
+        // without issuing one query per row for small page sizes.
+        take = (limit - notices.len()).max(64);
+    }
 }
 
 async fn tell_on(conn: &mut SqliteConnection, telling: &Telling) -> Result<Shown, NoticesError> {
@@ -1286,6 +1339,43 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_short_notice_page_does_not_scan_the_whole_history() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        create(&mut conn).await.unwrap();
+        let work = Arc::new(AtomicUsize::new(0));
+        let counter = work.clone();
+        conn.lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1, move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        let mut costs = Vec::new();
+        for count in [100, 10000] {
+            sqlx::query(
+                r#"WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
+                INSERT OR IGNORE INTO fongo_app_notices (id, kind, key, rev, at, data)
+                SELECT n, 'conflict', n, 1, 0, '{"told":"conflict","collection":"books",
+                    "field":"title","remote_won":false}' FROM rows"#,
+            )
+            .bind(count)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            work.store(0, Ordering::Relaxed);
+            let page = list(&mut conn, Some(Shown { id: 50, rev: 1 }), 10)
+                .await
+                .unwrap();
+            costs.push(work.load(Ordering::Relaxed));
+            assert_eq!(page.len(), 10);
+            assert_eq!(page[0].id, 49);
+        }
+        eprintln!("SQLite instructions for ten entries at 100 and 10,000 notices: {costs:?}");
+        assert!(costs[1] <= costs[0] * 2, "{costs:?}");
+    }
 
     #[tokio::test]
     async fn an_idle_sync_does_not_rescan_unread_conflicts() {

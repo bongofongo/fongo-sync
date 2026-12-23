@@ -375,10 +375,14 @@ async fn what_the_last_round_found_is_kept() {
     let server = TestServer::new();
     let a = shelf("found", new_library(&server).await.unwrap()).await;
     assert_eq!(
-        a.count("SELECT count(*) FROM sqlite_master WHERE name LIKE 'fongo!_app!_%' ESCAPE '!'")
+        a.count("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'fongo!_app!_%' ESCAPE '!'")
             .await,
         2,
         "laid down by the open"
+    );
+    assert_eq!(
+        a.count("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'fongo_app_notices_rev' AND tbl_name = 'fongo_app_notices'").await,
+        1
     );
     assert_eq!(a.library.found().await.unwrap(), None);
     let before = i64::try_from(server.time()).unwrap();
@@ -461,6 +465,7 @@ async fn notices_a_newer_build_laid_down_are_left_alone() {
         .await;
     let newer = |e: NoticesError| matches!(e, NoticesError::Newer { found: 2 });
     assert!(newer(a.library.notices().await.unwrap_err()));
+    assert!(newer(a.library.notices_page(None, 10).await.unwrap_err()));
     assert!(newer(
         a.library
             .tell("unwritten", "Romola.md", "")
@@ -1114,6 +1119,58 @@ async fn unknown_notices_stay_unread_for_the_build_that_understands_them() {
     assert_eq!(*badge.borrow(), after);
 }
 
+#[tokio::test]
+async fn reopening_an_older_layout_one_database_indexes_existing_notices() {
+    let server = TestServer::new();
+    let a = shelf("notice-index", new_library(&server).await.unwrap()).await;
+    a.library.tell("shelf", "one", "pending").await.unwrap();
+    a.exec("DROP INDEX fongo_app_notices_rev").await;
+    let original = a.notices().await;
+    let reopened = open(a.dir, a.credentials).await;
+    assert_eq!(
+        reopened.library.notices_page(None, 1).await.unwrap(),
+        original
+    );
+    assert_eq!(
+        reopened
+            .count(
+                "SELECT count(*) FROM pragma_index_info('fongo_app_notices_rev') WHERE name = 'rev'"
+            )
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn notice_pages_keep_their_position_when_another_window_retells_a_notice() {
+    let server = TestServer::new();
+    let a = shelf("notice-pages", new_library(&server).await.unwrap()).await;
+    for key in ["oldest", "middle", "newest"] {
+        a.library.tell("shelf", key, "original").await.unwrap();
+    }
+    let original = a.notices().await;
+    assert!(a.library.notices_page(None, 0).await.unwrap().is_empty());
+    let first = a.library.notices_page(None, 1).await.unwrap();
+    assert_eq!(first, original[..1]);
+    let other = open(a.dir.clone(), a.credentials.clone()).await;
+    other
+        .library
+        .tell("shelf", "middle", "updated")
+        .await
+        .unwrap();
+    other.library.tell("shelf", "added", "new").await.unwrap();
+    let rest = a
+        .library
+        .notices_page(Some(first[0].shown()), 2)
+        .await
+        .unwrap();
+    assert_eq!(rest, original[2..]);
+    let fresh = a.library.notices_page(None, 2).await.unwrap();
+    assert_eq!(fresh, a.notices().await[..2]);
+    assert_eq!(fresh[1].id, original[1].id);
+    assert!(fresh[1].rev > original[1].rev);
+}
+
 /// A page of future notices can sit between visible entries. Scanning
 /// must advance over those IDs without acknowledging them or a later edit.
 #[tokio::test]
@@ -1135,6 +1192,21 @@ async fn marking_all_skips_whole_pages_of_unknown_notices() {
     .await;
     let before = a.library.unseen().await.unwrap();
     assert_eq!(before.count, 3);
+    let listing = a.notices().await;
+    assert_eq!(a.library.notices_page(None, 3).await.unwrap(), listing);
+    let mut position = None;
+    for expected in &listing {
+        let page = a.library.notices_page(position, 1).await.unwrap();
+        assert_eq!(page.as_slice(), std::slice::from_ref(expected));
+        position = Some(expected.shown());
+    }
+    assert!(
+        a.library
+            .notices_page(position, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     a.library.mark_all_seen(last.rev).await.unwrap();
     let after = a.library.unseen().await.unwrap();
     assert_eq!(
@@ -1174,6 +1246,14 @@ async fn marking_many_conflicts_seen_commits_once() {
     let before = a.library.unseen().await.unwrap();
     assert_eq!(before.count, 601);
     let mut listing = a.notices().await;
+    let first_page = a.library.notices_page(None, 300).await.unwrap();
+    assert_eq!(first_page, listing[..300]);
+    let second_page = a
+        .library
+        .notices_page(Some(first_page[299].shown()), 301)
+        .await
+        .unwrap();
+    assert_eq!(second_page, listing[300..]);
     listing.sort_by_key(|n| n.id);
     let shown: Vec<_> = listing.iter().map(Notice::shown).collect();
     a.exec(
