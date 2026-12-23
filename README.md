@@ -788,6 +788,9 @@ and the schedule file untouched. `Scheduler::sync_if_due` applies the saved chan
 to the running scheduler and its health stream. If the scheduler cannot read the
 automatic sync setting, it pauses automatic runs and reports `FileState::Unreadable`.
 Restoring the previous file lets the scheduler pick up pending notifications again.
+If a window sees another process switch libraries, it leaves the joined library’s
+schedule alone even if an unrelated field is unreadable. Calling `Scheduler::anew`
+with the joined library’s ID picks up its saved settings and any recorded stop.
 
 After `Scheduler::resume`, `Scheduler::forget` or a fresh start with
 `Scheduler::anew`, earlier runs can finish without changing the new schedule. A reset

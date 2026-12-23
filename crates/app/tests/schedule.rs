@@ -2704,3 +2704,49 @@ async fn an_unreadable_setting_stops_automatic_sync_until_repaired() {
         assert_eq!(d.not_due(&server).await.1, Due::Idle);
     }
 }
+
+/// The joined library is identifiable even if one of the other fields
+/// cannot be decoded. The previous library has no right to replace it.
+#[tokio::test]
+async fn a_partial_schedule_of_the_joined_library_survives_an_old_run() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "partial-join", base()).await;
+    let mut other = Other::start(&d);
+    let joined = LibraryId([5; 16]);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell(&format!("anew {}", joined.to_hex()));
+    other.tell("stop");
+    let mut partial = kept(&d);
+    partial["failures"] = "unknown".into();
+    let bytes = serde_json::to_vec(&partial).unwrap();
+    std::fs::write(d.dir.join(SCHEDULE_FILE), &bytes).unwrap();
+
+    drop(run);
+    assert_eq!(d.scheduler.health().borrow().file, FileState::LeftBehind);
+    assert_eq!(d.if_due(&server).await.unwrap(), IfDue::Off);
+    d.scheduler.forget().await.unwrap();
+    assert_eq!(d.file().unwrap(), bytes);
+
+    d.scheduler.anew(joined).await;
+    assert_eq!(d.file().unwrap(), bytes);
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+    assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+}
+
+/// Opening before the application learns of a join can cache the exact
+/// bytes it must take in when the application switches to that library.
+#[tokio::test]
+async fn switching_to_a_schedule_seen_before_the_join_keeps_its_stop() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "cached-join", base()).await;
+    let joined = LibraryId([6; 16]);
+    let mut other = Other::start(&d);
+    other.tell(&format!("anew {}", joined.to_hex()));
+    other.tell("stop");
+    let theirs = d.file();
+    d.reopen("1.0");
+    d.scheduler.anew(joined).await;
+    assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+    assert_eq!(d.file(), theirs);
+}

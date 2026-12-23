@@ -845,16 +845,8 @@ impl Scheduler {
         if state.last_seen.as_ref() == Some(&bytes) {
             return false;
         }
-        if !whole {
-            // A partial file may turn automatic sync off, never on. As
-            // at open, a setting we cannot read means only when asked.
-            // Remember these bytes so restoring the previous file is
-            // recognized as a change even if its generation is unchanged.
-            state.kept.only_when_asked |= kept.only_when_asked;
-            state.last_seen = Some(bytes);
-            state.file = FileState::Unreadable;
-            return false;
-        }
+        // Another library's schedule remains its own even when an
+        // unrelated field cannot be read.
         if !kept.names(state.library) {
             if state.named && !kept.forgotten {
                 tracing::warn!(
@@ -862,6 +854,18 @@ impl Scheduler {
                 );
                 state.file = FileState::LeftBehind;
             }
+            return false;
+        }
+        // On joining a library explicitly named by the file, take in
+        // the readable fields just as at open, including any stop.
+        if !whole && (state.named || kept.library.is_none()) {
+            // A partial file may turn automatic sync off, never on. As
+            // at open, a setting we cannot read means only when asked.
+            // Remember these bytes so restoring the previous file is
+            // recognized as a change even if its generation is unchanged.
+            state.kept.only_when_asked |= kept.only_when_asked;
+            state.last_seen = Some(bytes);
+            state.file = FileState::Unreadable;
             return false;
         }
         // An older writer has no stop generation. Its reason and time still
@@ -894,7 +898,11 @@ impl Scheduler {
             forgotten: false,
             ..kept
         };
-        state.file = FileState::Written;
+        state.file = if whole {
+            FileState::Written
+        } else {
+            FileState::Unreadable
+        };
         state.last_seen = Some(bytes);
         state.named = true;
         true
@@ -1119,8 +1127,10 @@ impl Shared {
             }
             Read::Kept { kept, whole, bytes } => {
                 state.file_generation = kept.generation;
-                state.last_seen = Some(bytes);
                 if kept.names(library) {
+                    // Only cache schedules we adopted. A later join can
+                    // select the very file we passed by on this open.
+                    state.last_seen = Some(bytes);
                     state.named = true;
                     state.kept = Kept {
                         forgotten: false,
