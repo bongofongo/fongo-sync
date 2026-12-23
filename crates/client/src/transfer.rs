@@ -871,9 +871,9 @@ async fn upload_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let not_held = Outcome::Park(Some(FileRefusal::NotHeld), Retry::Backoff);
     // Kept while the store lacks the bytes, whatever this device's state names now: a reference
     // it sent may be named elsewhere, and the bytes may still arrive.
-    if store.open(&file).await.map_err(store_error)?.is_none() {
+    let Some(reader) = store.open(&file).await.map_err(store_error)? else {
         return Ok(not_held);
-    }
+    };
     let too_large = Outcome::Park(Some(FileRefusal::TooLarge), Retry::After(DAY));
     let Ok(layout) = file.layout() else {
         return Ok(too_large);
@@ -883,14 +883,15 @@ async fn upload_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         return Ok(too_large);
     }
     if info.chunks == 1 {
-        return upload_whole(run, store, row, info, report).await;
+        return upload_whole(run, reader, row, info, report).await;
     }
     // A begin that finds no upload, or a `complete` short of chunks, begins again once; a
     // `complete` that finds other chunks than this device sealed begins again once, sending every
     // chunk.
+    let mut first = Some(reader);
     let (mut restarts, mut trust) = (0, true);
     loop {
-        match upload_chunks(run, conn, store, row, info, trust, report).await? {
+        match upload_chunks(run, conn, store, first.take(), row, info, trust, report).await? {
             Chunked::Outcome(outcome) => return Ok(outcome),
             Chunked::Again if restarts < 1 => restarts += 1,
             Chunked::Distrust if trust => trust = false,
@@ -902,18 +903,15 @@ async fn upload_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 }
 
 /// Uploads a one-chunk file in one request.
-async fn upload_whole<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+async fn upload_whole<T: Transport, N: Fn() -> u64 + Sync, R: FileReader>(
     run: &Run<'_, T, N>,
-    store: &S,
+    mut reader: R,
     row: &Queued,
     info: BlobInfo,
     report: &mut TransferReport,
 ) -> Result<Outcome, Error> {
     let file = row.file;
     let not_held = Outcome::Park(Some(FileRefusal::NotHeld), Retry::Backoff);
-    let Some(mut reader) = store.open(&file).await.map_err(store_error)? else {
-        return Ok(not_held);
-    };
     let mut sealer = FileSealer::new(run.credentials.library(), file)
         .map_err(|_| refused(ErrorCode::Internal))?;
     let (mut buf, mut pending) = (vec![0; READ_LEN], 0..0);
@@ -928,6 +926,7 @@ async fn upload_whole<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             break;
         }
     }
+    drop(reader);
     match sealer.next_chunk() {
         Ok(Some(c)) => chunk = Some(c),
         Ok(None) => {}
@@ -971,6 +970,7 @@ async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
+    first: Option<S::Reader>,
     row: &Queued,
     info: BlobInfo,
     trust: bool,
@@ -995,8 +995,14 @@ async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     } else {
         BTreeMap::new()
     };
-    let Some(mut reader) = store.open(&file).await.map_err(store_error)? else {
-        return Ok(not_held);
+    // The first attempt already opened the file to check availability.
+    // Restart from byte zero only if the server still needs the upload.
+    let mut reader = match first {
+        Some(reader) => reader,
+        None => match store.open(&file).await.map_err(store_error)? {
+            Some(reader) => reader,
+            None => return Ok(not_held),
+        },
     };
     let mut sealer = FileSealer::new(run.credentials.library(), file)
         .map_err(|_| refused(ErrorCode::Internal))?;
@@ -1039,6 +1045,7 @@ async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             },
         }
     }
+    drop(reader);
     if sealer.finish().is_err() {
         return Ok(not_held);
     }

@@ -731,6 +731,34 @@ async fn bytes_that_are_not_the_referenced_file_are_never_completed() {
     }
 }
 
+/// Once the initial reference walk is complete, uploading a queued file
+/// should use the reader that established it was available.
+#[tokio::test]
+async fn queued_uploads_open_each_file_once_per_attempt() {
+    let (server, [mut a, _]) = blob_server().await;
+    let small = a.write("Romola", "text", b"small").await;
+    let large = a
+        .write("Middlemarch", "text", &bytes(71, FILE_CHUNK_LEN + 17))
+        .await;
+    a.sync(&server).await.unwrap();
+    a.upload_up_to(&server, 0).await.unwrap();
+    a.store.with(|s| {
+        s.opened.clear();
+        s.read = 0;
+    });
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (2, 0, None));
+    for file in [small, large] {
+        assert!(complete(&server, &a, &file));
+        assert_eq!(
+            a.store
+                .with(|s| s.opened.iter().filter(|f| **f == file).count()),
+            1
+        );
+    }
+    assert_eq!(a.store.with(|s| s.read), small.size + large.size);
+}
+
 /// A server whose `have` names chunks it does not hold gets one mismatch at `complete`; the
 /// uploader begins again sending every chunk, and completes. One that keeps lying is set aside,
 /// and every digest sent is the honest one.
@@ -747,8 +775,12 @@ async fn a_server_lying_about_what_it_holds_gets_every_chunk_and_the_honest_dige
     });
     let file = a.write("Middlemarch", "text", &large).await;
     a.sync(&server).await.unwrap();
+    a.upload_up_to(&server, 0).await.unwrap();
+    a.store.with(|s| s.opened.clear());
     let report = a.upload(&server).await.unwrap();
     assert_eq!(uploaded(&report), (1, 0, None), "{report:?}");
+    // The second attempt must start with a fresh reader at offset zero.
+    assert_eq!(a.store.with(|s| s.opened.clone()), [file, file]);
     let stored = server
         .blob(a.credentials.library_id(), id_of(&a, &file))
         .unwrap();

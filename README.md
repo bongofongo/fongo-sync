@@ -1147,6 +1147,10 @@ transfers, `FileOpener::open_in_place` returns a slice into the supplied buffer.
 Use `FileOpener::open` to keep the original stored bytes. Both require checking
 the assembled file against its reference. On upload, `FileSealer` waits to
 allocate the next chunk until it receives more bytes or needs to emit padding.
+For a queued upload, the client reads from the handle it opened to check
+availability. A retry that needs the file again opens a fresh reader at byte
+zero. The separate walk of file references can also open files to check
+whether the store holds them.
 
 Use a connection with no open transaction for `upload`, `download`, `fetch`,
 `finish_download` and `may_drop`. Each checks the connection first and returns
