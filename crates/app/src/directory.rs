@@ -1,7 +1,7 @@
 //! A local Unix attachment store.
 
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +23,7 @@ pub struct DirectoryId(pub [u8; 16]);
 /// has a stable name derived from its full reference. Partial files have
 /// separate names including the download token. [`FileStore::open`] treats
 /// a published file of the wrong length as missing so it can be fetched
-/// again. Opening a file does not verify its content hash.
+/// again. Use [`Self::with_verification`] to check the content hash as well.
 ///
 /// Use an existing directory reserved for one library, accessible only to
 /// trusted code. Its location must stay fixed and its filesystem must support
@@ -50,6 +50,7 @@ pub struct DirectoryId(pub [u8; 16]);
 #[derive(Clone)]
 pub struct DirectoryStore {
     root: Arc<Root>,
+    verify: bool,
 }
 
 struct Root {
@@ -222,7 +223,58 @@ fn partial_name(name: &str) -> bool {
     FileRef::decode(&bytes).is_ok()
 }
 
+fn copy_and_hash(source: &mut impl Read, out: &mut impl Write) -> io::Result<FileRef> {
+    let mut hash = FileHasher::new();
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let n = match source.read(&mut buf) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finish())
+}
+
+fn matches_reference(
+    mut file: &File,
+    meta: &fs::Metadata,
+    expected: FileRef,
+    verify: bool,
+) -> io::Result<bool> {
+    if meta.len() != expected.size {
+        return Ok(false);
+    }
+    if verify {
+        if copy_and_hash(&mut file, &mut io::sink())? != expected {
+            return Ok(false);
+        }
+        // Return the same descriptor we checked, even across a concurrent rename.
+        file.rewind()?;
+    }
+    Ok(true)
+}
+
 impl DirectoryStore {
+    /// Checks published files against their content hash on every [`FileStore::open`].
+    /// A mismatch returns `Ok(None)` and leaves the old file in place for a
+    /// subsequent fetch to replace. Read errors remain storage errors.
+    ///
+    /// [`FileStore::accept`] also checks the candidate before publication
+    /// and any existing copy it relies on when repeating a publication.
+    /// This reads the whole file before returning a reader. Enable it on a
+    /// clone for a restore pass. Clones inherit this setting, but opening
+    /// the directory again starts with length checks only.
+    #[must_use]
+    pub fn with_verification(mut self) -> Self {
+        self.verify = true;
+        self
+    }
+
     /// Opens an existing store. A missing directory is never created implicitly.
     /// The store and its clones keep the directory open. While its path is
     /// missing or points elsewhere, lookups return [`StoreError::not_now`].
@@ -241,6 +293,7 @@ impl DirectoryStore {
             .await?;
         let meta = dir.metadata().await?;
         Ok(Self {
+            verify: false,
             root: Arc::new(Root {
                 path,
                 dir: dir.into_std().await,
@@ -392,20 +445,7 @@ impl DirectoryStore {
         self.run(move |dir| {
             let (path, mut out, _guard) = stage(dir)?;
             let result: io::Result<FileRef> = (|| {
-                let mut hash = FileHasher::new();
-                let mut buf = vec![0; 64 * 1024];
-                loop {
-                    let n = match source.read(&mut buf) {
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        result => result?,
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    out.write_all(&buf[..n])?;
-                    hash.update(&buf[..n]);
-                }
-                let file = hash.finish();
+                let file = copy_and_hash(&mut source, &mut out)?;
                 out.sync_all()?;
                 renameat(dir, path.as_str(), dir, name(&file))?;
                 Ok(file)
@@ -423,7 +463,7 @@ impl DirectoryStore {
     // Keep the original inode alive through the server check. A new import
     // can publish the same content under this name in the meantime.
     pub(crate) async fn pin(&self, file: FileRef) -> Result<Option<File>, StoreError> {
-        self.existing(name(&file), Some(file.size)).await
+        self.existing(name(&file), Some(file)).await
     }
 
     // A restored partial can have any length. A completed copy must
@@ -431,16 +471,21 @@ impl DirectoryStore {
     async fn existing(
         &self,
         path: String,
-        expected: Option<u64>,
+        expected: Option<FileRef>,
     ) -> Result<Option<File>, StoreError> {
-        self.run(
-            move |dir| match open_with_metadata(dir, &path, OFlags::RDONLY) {
-                Ok((_, meta)) if expected.is_some_and(|size| meta.len() != size) => Ok(None),
-                Ok((file, _)) => Ok(Some(file)),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            },
-        )
+        let verify = self.verify;
+        self.run(move |dir| {
+            let (file, meta) = match open_with_metadata(dir, &path, OFlags::RDONLY) {
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                result => result?,
+            };
+            if let Some(expected) = expected
+                && !matches_reference(&file, &meta, expected, verify)?
+            {
+                return Ok(None);
+            }
+            Ok(Some(file))
+        })
         .await
     }
 
@@ -520,25 +565,26 @@ impl FileStore for DirectoryStore {
     async fn accept(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
         let part = part(file, token);
         let target = name(file);
-        let expected = file.size;
+        let expected = *file;
+        let verify = self.verify;
         self.run(move |dir| {
             // A cancelled download may release its transfer guard before
             // this blocking publication finishes. Serialize with eviction.
             let guard = lock_handle(dir)?;
             guard.lock_shared()?;
             if let Some(source) = locked_partial(dir, &part)?
-                && source.metadata()?.len() == expected
+                && matches_reference(&source, &source.metadata()?, expected, verify)?
             {
                 source.sync_all()?;
                 renameat(dir, part.as_str(), dir, target.as_str())?;
             } else {
                 // A wrapper using FileStore's default reopen_partial can
                 // recreate an empty partial after another run published.
-                let (_, published) = open_with_metadata(dir, &target, OFlags::RDONLY)?;
-                if published.len() != expected {
+                let (published, meta) = open_with_metadata(dir, &target, OFlags::RDONLY)?;
+                if !matches_reference(&published, &meta, expected, verify)? {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
-                        "wrong published file length",
+                        "published file does not match its reference",
                     ));
                 }
             }

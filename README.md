@@ -1625,8 +1625,16 @@ returns a storage error. Restore the original file before retrying recovery.
 If a restored attachment is shorter or longer than its reference,
 `DirectoryStore::open` returns `Ok(None)`. A queued download or an explicit
 `Library::fetch` can then replace it. The old bytes remain on disk until
-the replacement is verified and published. Opening checks length only,
-so it cannot detect damage that leaves the length unchanged.
+the replacement is verified and published.
+
+To detect damage that leaves the length unchanged, use
+`let checked = store.clone().with_verification();` and pass `&checked` to
+`Library::fetch` for each referenced file you want to check after a restore.
+This reads each full local file on open and verifies its content hash.
+A mismatch looks like a missing attachment. Read errors still propagate.
+The checked store also verifies the bytes before accepting a download.
+Use the same checked store for retries. The original store and newly
+opened stores keep the cheaper length check by default.
 
 Publication and removal lock the individual partial file and check that
 its name still points to the same file. If another recovery has already

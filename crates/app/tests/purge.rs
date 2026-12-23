@@ -1881,7 +1881,7 @@ mod directory_store {
         CredentialStore, DirectoryPartial, DirectoryReader, DirectoryStore, IdentityFile,
         MembershipError,
     };
-    use fongo_sync_client::{FileReader, FileStore, PartialToken, StoreError};
+    use fongo_sync_client::{FileReader, FileStore, PartialFile, PartialToken, StoreError};
     use fongo_sync_http::{HttpTransport, Origin};
     use std::io::{self, Cursor, Read};
     use std::os::unix::fs::PermissionsExt;
@@ -3074,6 +3074,45 @@ mod directory_store {
     }
 
     #[tokio::test]
+    async fn verified_fetch_repairs_same_length_damage_after_the_first_buffer() {
+        let bytes = vec![42; 65537];
+        let (server, a, b, source, file) = synced_cover(&bytes).await;
+        let clock = || server.time();
+        a.library
+            .upload(&server, &a.credentials, &source, clock, 1)
+            .await
+            .unwrap();
+        b.sync(&server).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::new(dir.path()).await.unwrap();
+        assert_eq!(
+            store.import(Cursor::new(bytes.clone())).await.unwrap(),
+            file
+        );
+        let checked = store.clone().with_verification();
+        assert_eq!(contents(&checked, file).await, bytes);
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut damaged = bytes.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(checked.clone().open(&file).await.unwrap().is_none());
+        assert_eq!(contents(&store, file).await, damaged);
+
+        let fetch = |store| b.library.fetch(&server, &b.credentials, store, clock, file);
+        assert_eq!(fetch(&checked).await.unwrap(), FileStatus::Idle);
+        assert_eq!(contents(&checked, file).await, bytes);
+        assert_eq!(queued(&b, b.credentials.library_id(), file).await, 0);
+        assert_eq!(server.count(Endpoint::ChunkDown), 1);
+        assert_eq!(fetch(&checked).await.unwrap(), FileStatus::Idle);
+        assert_eq!(server.count(Endpoint::ChunkDown), 1);
+    }
+
+    #[tokio::test]
     async fn recover_a_verified_file_from_disk_without_the_server() {
         let bytes = vec![51; fongo_sync_client::protocol::FILE_CHUNK_LEN + 13];
         let (server, a, b, _, file) = synced_cover(&bytes).await;
@@ -3187,6 +3226,15 @@ mod directory_store {
         discarded.unwrap();
         target.accept(&file, &token).await.unwrap();
         assert_eq!(contents(&target, file).await, bytes);
+        // A same-length damaged partial must not replace the good copy.
+        let checked = target.with_verification();
+        let mut partial = checked.partial(&file, &token).await.unwrap();
+        partial.truncate(file.size).await.unwrap();
+        drop(partial);
+        checked.accept(&file, &token).await.unwrap();
+        assert_eq!(contents(&checked, file).await, bytes);
+        checked.discard(&file, &token).await.unwrap();
+
         let entries: Vec<_> = std::fs::read_dir(&target_dir).unwrap().collect();
         assert_eq!(entries.len(), 2); // The published file and its store's ID.
         for entry in entries {
