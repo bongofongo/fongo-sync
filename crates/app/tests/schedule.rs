@@ -3816,6 +3816,54 @@ async fn a_damaged_library_identifier_pauses_sync_until_repaired() {
     }
 }
 
+/// A stop, reset or success can only refer to an actual generation of
+/// this schedule. A damaged reference must not bypass a standing wait.
+#[tokio::test]
+async fn impossible_generations_cannot_clear_a_retry_or_a_stop() {
+    let server = TestServer::new();
+    for stopped in [false, true] {
+        let t = base();
+        let mut d = opened_and_synced(&server, &format!("generation-{stopped}"), t).await;
+        let mut repaired = kept(&d);
+        let expected = if stopped {
+            d.scheduler.stop(Stop::DeviceRemoved).await;
+            (None, Due::Stopped)
+        } else {
+            d.scheduler.notified();
+            d.ending(Ended::Failed).await.unwrap_err();
+            (
+                Some(t + ms(SchedulePolicy::default().first_backoff)),
+                Due::Retry,
+            )
+        };
+        let generation = kept(&d)["generation"].as_u64().unwrap() + 1;
+        repaired["generation"] = generation.into();
+        repaired["success_generation"] = generation.into();
+        let path = d.dir.join(SCHEDULE_FILE);
+        d.scheduler.notified();
+        for field in ["stop_generation", "reset_generation", "success_generation"] {
+            for stamp in [0, generation + 1] {
+                let mut damaged = repaired.clone();
+                damaged[field] = stamp.into();
+                let bytes = serde_json::to_vec(&damaged).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+                let preview = d.schedule().await;
+                assert_eq!(
+                    (preview.next_at, preview.why),
+                    (expected.0, Some(expected.1)),
+                    "{field}={stamp}"
+                );
+                assert_eq!(d.not_due(&server).await, expected);
+                assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+                assert_eq!(d.file().unwrap(), bytes);
+            }
+        }
+        std::fs::write(&path, repaired.to_string()).unwrap();
+        assert_eq!(d.schedule().await.why, Some(Due::Notified));
+        assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+    }
+}
+
 /// A write mark can have the right JSON types but still be unusable.
 /// Only an intact schedule may restart automatic sync after device removal.
 #[tokio::test]

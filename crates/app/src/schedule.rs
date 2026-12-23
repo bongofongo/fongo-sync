@@ -1857,6 +1857,16 @@ fn read(dir: &Path) -> Read {
     if invalid_library {
         return unreadable(bytes, generation);
     }
+    // Each recorded event belongs to a write of this schedule, starting
+    // at one. A reference to a nonexistent write must not make a damaged
+    // file look like a valid reset of a standing stop or retry.
+    let event = |name: &str, whole: &mut bool| {
+        parse::<NonZeroU64>(&fields, name, whole).filter(|n| {
+            let valid = n.get() <= generation;
+            *whole &= valid;
+            valid
+        })
+    };
     let kept = Kept {
         library,
         forgotten: match fields.get("forgotten") {
@@ -1888,15 +1898,9 @@ fn read(dir: &Path) -> Read {
         failures: parse(&fields, "failures", &mut whole).unwrap_or(0),
         stopped: parse(&fields, "stopped", &mut whole),
         stopped_at: parse(&fields, "stopped_at", &mut whole),
-        success_generation: parse::<NonZeroU64>(&fields, "success_generation", &mut whole).filter(
-            |n| {
-                let valid = n.get() <= generation;
-                whole &= valid;
-                valid
-            },
-        ),
-        stop_generation: parse(&fields, "stop_generation", &mut whole),
-        reset_generation: parse(&fields, "reset_generation", &mut whole),
+        success_generation: event("success_generation", &mut whole),
+        stop_generation: event("stop_generation", &mut whole).map(NonZeroU64::get),
+        reset_generation: event("reset_generation", &mut whole).map(NonZeroU64::get),
     };
     Read::Kept { kept, whole, bytes }
 }

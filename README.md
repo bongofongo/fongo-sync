@@ -984,8 +984,10 @@ Restoring the previous file lets the scheduler pick up pending notifications aga
 If a newer schedule names the same library but has a damaged write counter,
 the running scheduler still respects a readable stop or retry delay. A negative
 write count or a database node ID other than 32 hexadecimal digits makes the
-schedule partial. A partial file cannot re-enable automatic sync or clear a
-stop in that running scheduler.
+schedule partial. When present, the generations of the last success, stop
+and reset must each be between one and the file’s generation, inclusive.
+An invalid generation also makes the schedule partial. A partial file
+cannot re-enable automatic sync or clear a stop in that running scheduler.
 If a window sees another process switch libraries, it leaves the joined library’s
 schedule alone even if an unrelated field is unreadable. Calling `Scheduler::anew`
 with the joined library’s ID picks up its saved settings and any recorded stop.
