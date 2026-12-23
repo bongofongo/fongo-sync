@@ -988,6 +988,7 @@ impl Scheduler {
             ended: false,
             epoch: state.epoch,
             stops: state.stops,
+            checking_renewal: self.stop_of(&state.kept).is_some_and(Stop::rechecks),
             notices: state.seen.notices,
         }
     }
@@ -1322,6 +1323,7 @@ pub struct Run {
     ended: bool,
     epoch: u64,
     stops: u64,
+    checking_renewal: bool,
     notices: u64,
 }
 
@@ -1353,7 +1355,9 @@ impl Run {
 
     /// Records how the sync ended: a success resets the back-off and ends a stop recorded before
     /// it began; a refusal that stands stops automatic syncs; any other failure backs off; one
-    /// that was no attempt changes nothing. A failure to record is logged. Once the future is
+    /// that was no attempt changes nothing. When two processes check an existing
+    /// lapse, a renewal refusal recorded after the other check cleared it is ignored.
+    /// A failure to record is logged. Once the future is
     /// first polled the end is recorded, even if it is then dropped.
     pub fn end<T, E: SyncFailure>(
         self,
@@ -1394,7 +1398,13 @@ impl Run {
                 scheduler.keep(&mut state, "could not record the new library's schedule");
                 return;
             }
-        } else if ended == Some(Ended::NoAttempt) {
+        } else if ended == Some(Ended::NoAttempt)
+            || (self.checking_renewal
+                && state.kept.stopped.is_none()
+                && matches!(ended, Some(Ended::Stopped(stop)) if stop.rechecks()))
+        {
+            // Another process can clear the same lapse before we record
+            // our reply. Keep its successful schedule, including its write mark.
             scheduler.publish(&state);
             return;
         }
@@ -1467,6 +1477,7 @@ impl Drop for Run {
                     ended: true,
                     epoch: self.epoch,
                     stops: self.stops,
+                    checking_renewal: self.checking_renewal,
                     notices: self.notices,
                 };
                 drop(runtime.spawn_blocking(move || run.record(ended, &Lock::wait(file, wait))));

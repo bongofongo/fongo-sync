@@ -2100,6 +2100,34 @@ async fn a_success_clears_a_lapse_even_if_another_process_failed_its_renewal_che
     assert_eq!(d.schedule().await.stopped_by, None);
 }
 
+/// Two processes checked the same lapse. The failed check may finish
+/// recording its reply after the successful one cleared the stop.
+#[tokio::test]
+async fn a_delayed_renewal_refusal_cannot_restore_a_lapse_cleared_elsewhere() {
+    let server = TestServer::new();
+    for stop in [Stop::LibraryLapsed, Stop::NotEntitled, Stop::DeviceRemoved] {
+        let mut d = opened_and_synced(&server, &format!("renewed-{stop:?}"), base()).await;
+        d.scheduler.stop(Stop::LibraryLapsed).await;
+        let mut other = Other::start(&d);
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        other.tell("success");
+        other.tell("off");
+        let saved = kept(&d);
+        run.end(&Err::<(), _>(Chosen(Ended::Stopped(stop)))).await;
+        if stop.rechecks() {
+            assert_eq!(d.status(), Status::Idle);
+            assert_eq!(kept(&d), saved);
+        } else {
+            assert_eq!(d.status(), Status::Stopped(stop));
+        }
+        d.reopen("1.0");
+        let schedule = d.schedule().await;
+        assert!(!schedule.automatic);
+        assert_eq!(schedule.stopped_by, (!stop.rechecks()).then_some(stop));
+    }
+}
+
 /// A stop another process recorded while a sync ran here outlives the sync's success.
 #[tokio::test]
 async fn a_stop_another_process_recorded_during_a_run_outlives_its_success() {
