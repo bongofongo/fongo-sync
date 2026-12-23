@@ -1166,6 +1166,12 @@ If the copy fails verification, the original stays queued. If the original
 transfer makes progress or finishes during copying, recovery discards the
 extra copy.
 
+Run `cargo test --locked -p fongo-sync-app --test purge two_libraries_recover`
+to exercise offline attachment recovery across two simulated devices. The test syncs
+a book cover, interrupts the receiving device before acceptance, reopens its SQLite
+database and checks that recovery restores the exact bytes without another request.
+It uses in-memory file stores and the testkit server.
+
 On Unix, run `cargo test --locked -p fongo-sync-client --test races -- recover_after_process_exit`
 to check offline recovery on disk. A child process exits after syncing a one-chunk file,
 after marking it verified in SQLite, or after publishing it by rename. The parent reopens

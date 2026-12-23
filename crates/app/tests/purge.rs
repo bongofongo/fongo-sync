@@ -1,4 +1,8 @@
-//! The fields naming files of deleted rows, cleared in paced steps, on testkit's server.
+//! Library file queues, recovery and purging deleted rows on testkit's server.
+
+#[allow(dead_code)]
+#[path = "../../client/tests/support/store.rs"]
+mod store;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -128,6 +132,91 @@ async fn queued(a: &Shelf, library: fongo_sync_client::protocol::LibraryId, file
     .fetch_one(&mut a.conn().await)
     .await
     .unwrap()
+}
+
+/// A second application syncs the reference, stops after marking its
+/// download, and reopens with only its database and durable store available.
+#[tokio::test]
+async fn two_libraries_recover_a_cover_offline_after_reopening() {
+    use fongo_sync_client::{FileStatus, download, finish_download, recoverable_downloads, upload};
+    use store::{MemStore, Step};
+
+    let server = TestServer::new();
+    server.offer_files(true);
+    let a = shelf("writer", new_library(&server).await.unwrap()).await;
+    let b = shelf(
+        "reader",
+        fongo_sync_testkit::join(&server, &a.credentials)
+            .await
+            .unwrap(),
+    )
+    .await;
+    let library = b.credentials.library_id();
+    let source = MemStore::new();
+    let target = MemStore::new();
+    let file = source.put(b"cover 1");
+    a.shelve(1).await;
+    a.sync(&server).await.unwrap();
+    let clock = || server.time();
+    upload(
+        &mut a.library.connect().await.unwrap(),
+        a.library.replica(),
+        &server,
+        &a.credentials,
+        &source,
+        clock,
+        1,
+    )
+    .await
+    .unwrap();
+    b.sync(&server).await.unwrap();
+    let mut conn = b.library.connect().await.unwrap();
+    let cover: Vec<u8> = sqlx::query_scalar("SELECT cover FROM books")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(cover, file.encode());
+    let gate = target.gate(Step::Accept);
+    tokio::select! {
+        result = download(&mut conn, b.library.replica(), &server, &b.credentials, &target, clock, 1) =>
+            panic!("download did not reach acceptance: {result:?}"),
+        () = gate.reached() => {}
+    }
+    conn.close().await.unwrap();
+    let mut config = Config::new(options(&b.dir.join("library.db")), registry());
+    config.state_dir = Some(b.dir.clone());
+    drop(b);
+    target.crash(false);
+    assert!(!target.holds(&file));
+    let requests = server.requests();
+    let now = server.time() + 601;
+    let opened = Library::open(config, (), &()).await.unwrap();
+    assert!(opened.problem.is_none(), "{:?}", opened.problem);
+    let mut conn = opened.library.connect().await.unwrap();
+    let ready = recoverable_downloads(&mut conn, library, now, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(ready, [file]);
+    let status = finish_download(
+        &mut conn,
+        opened.library.replica(),
+        library,
+        &target,
+        || now,
+        ready[0],
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, FileStatus::Idle);
+    assert_eq!(target.get(&file).as_deref(), Some(b"cover 1".as_slice()));
+    assert!(target.partials_of(&file).is_empty());
+    assert!(
+        recoverable_downloads(&mut conn, library, now, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(server.requests(), requests);
 }
 
 #[tokio::test]
