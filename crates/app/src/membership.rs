@@ -578,14 +578,10 @@ impl<H: Hooks> Library<H> {
     }
 
     pub(crate) fn membership_lock(&self) -> Result<Option<SyncLock>, MembershipError> {
-        match self.state_dir() {
-            Some(dir) => match SyncLock::take(dir) {
-                Ok(lock) => Ok(Some(lock)),
-                Err(SyncError::Lock(e)) => Err(MembershipError::Lock(e)),
-                Err(_) => Err(MembershipError::Busy),
-            },
-            None => Ok(None),
-        }
+        self.sync_lock().map_err(|error| match error {
+            SyncError::Lock(e) => MembershipError::Lock(e),
+            _ => MembershipError::Busy,
+        })
     }
 }
 

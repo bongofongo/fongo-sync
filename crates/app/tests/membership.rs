@@ -60,6 +60,8 @@ struct Store {
     kept: Mutex<Option<Identity>>,
     next: Mutex<Option<Identity>>,
     forgetful: AtomicBool,
+    pause_load: AtomicBool,
+    loading: tokio::sync::Notify,
     keeps_on_remove: AtomicBool,
     removed: tokio::sync::Notify,
     /// A database whose kernel tables the next remove marks as of a newer layout, as a newer
@@ -75,6 +77,10 @@ impl Store {
 
 impl CredentialStore for Store {
     async fn load(&self) -> Result<Option<Identity>, BoxError> {
+        if self.pause_load.swap(false, Ordering::SeqCst) {
+            self.loading.notify_one();
+            std::future::pending::<()>().await;
+        }
         if self.forgetful.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -586,6 +592,47 @@ async fn a_create_or_leave_while_another_program_syncs_is_busy() {
     assert!(shelf.store.kept().is_some());
     drop(lock);
     shelf.library.leave(&shelf.store).await.unwrap();
+}
+
+/// A keychain read can take a while. No other opener can change the
+/// membership during that read, and cancelling the sync releases both locks.
+#[tokio::test]
+async fn a_stored_sync_holds_the_sync_lock_while_reading_the_identity() {
+    let server = TestServer::new();
+    let shelf = shelf("stored-reading", &["Middlemarch"]).await;
+    shelf.create(&server).await.unwrap();
+    let requests = server.requests();
+    shelf.store.pause_load.store(true, Ordering::SeqCst);
+    let mut apply = ();
+    let mut syncing = Box::pin(shelf.library.sync_stored(
+        &server,
+        &shelf.store,
+        || server.time(),
+        &mut apply,
+    ));
+    tokio::select! {
+        result = &mut syncing => panic!("sync ended during the read: {result:?}"),
+        () = shelf.store.loading.notified() => {}
+    }
+    assert!(matches!(SyncLock::take(&shelf.dir), Err(SyncError::Busy)));
+    drop(syncing);
+    assert_eq!(server.requests(), requests);
+    shelf.library.leave(&shelf.store).await.unwrap();
+}
+
+/// A leave can temporarily remove the identity before putting it back.
+/// The other opener must report a busy sync to the scheduler.
+#[tokio::test]
+async fn a_stored_sync_checks_the_lock_before_reporting_a_missing_identity() {
+    let server = TestServer::new();
+    let shelf = shelf("stored-busy", &[]).await;
+    let _lock = SyncLock::take(&shelf.dir).unwrap();
+    let result = shelf
+        .library
+        .sync_stored(&server, &shelf.store, || server.time(), &mut ())
+        .await;
+    assert!(matches!(result, Err(SyncError::Busy)), "{result:?}");
+    assert_eq!(server.requests(), 0);
 }
 
 /// The install keeps to the limit on envelopes the server states, and records it.

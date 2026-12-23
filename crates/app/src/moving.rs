@@ -157,6 +157,15 @@ impl<H: Hooks> Library<H> {
     ) -> Result<Identity, MembershipError> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
+        self.finish_move_held(store, to).await
+    }
+
+    /// Finish the switch under the caller's turn and sync lock.
+    async fn finish_move_held<S: CredentialStore>(
+        &self,
+        store: &S,
+        to: LibraryId,
+    ) -> Result<Identity, MembershipError> {
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
         self.syncs(&mut conn).await?;
         let current = store
@@ -197,8 +206,9 @@ impl<H: Hooks> Library<H> {
     /// ([`Library::finish_move`]) and the library moved to synced: [`Synced::moved_to`] names it.
     /// Where those credentials are for another server, the move is finished and nothing more is
     /// synced; where the sync of the library moved to fails, its error is returned, the move
-    /// finished all the same. Otherwise the refusal is the sync's. Reads `store` before and after
-    /// the sync, and finishes under the turn and the sync lock, which each step takes anew.
+    /// finished all the same. Otherwise the refusal is the sync's. Holds the turn and the sync
+    /// lock from before reading `store` through any move and the last round, so a leave or a
+    /// change of library cannot intervene between choosing the identity and using it.
     pub async fn sync_stored<T: Transport, S: CredentialStore, A: Apply>(
         &self,
         transport: &T,
@@ -206,6 +216,8 @@ impl<H: Hooks> Library<H> {
         now: impl Fn() -> u64 + Sync,
         apply: &mut A,
     ) -> Result<Synced, SyncError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.sync_lock()?;
         let identity = |e| SyncError::Identity(Box::new(e));
         let current = store
             .load()
@@ -213,7 +225,7 @@ impl<H: Hooks> Library<H> {
             .map_err(|e| identity(MembershipError::Store(e)))?
             .ok_or(identity(MembershipError::NoIdentity))?;
         let refused = match self
-            .sync(transport, &current.credentials, &now, apply)
+            .rounds_held(transport, &current.credentials, &now, apply)
             .await
         {
             Err(SyncError::Client(refused)) => refused,
@@ -239,11 +251,11 @@ impl<H: Hooks> Library<H> {
             return Err(SyncError::Client(refused));
         };
         let moved = self
-            .finish_move(store, next.library)
+            .finish_move_held(store, next.library)
             .await
             .map_err(identity)?;
         let mut synced = if moved.server == current.server {
-            self.sync(transport, &moved.credentials, &now, apply)
+            self.rounds_held(transport, &moved.credentials, &now, apply)
                 .await?
         } else {
             Synced::default()

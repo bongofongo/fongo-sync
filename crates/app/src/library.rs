@@ -44,9 +44,10 @@ pub struct Config {
     pub pacer: Arc<Pacer>,
     /// How a sync goes on when one round cannot finish it.
     pub rounds: Rounds,
-    /// Where the library keeps what is its own beside the database: the [`crate::SyncLock`] that
-    /// keeps syncs of it in other processes apart from this one's. Without one, only syncs in this
-    /// process are kept apart.
+    /// Directory for the [`crate::SyncLock`] that keeps syncs and membership changes apart.
+    /// Give every opener of the same database the same directory. Without one, only a
+    /// [`Library`] and its clones share a turn. Separate opens can run concurrently even in
+    /// one process.
     pub state_dir: Option<PathBuf>,
 }
 
@@ -304,7 +305,7 @@ pub struct Library<H: Hooks = ()> {
     rounds: Rounds,
     state_dir: Option<Arc<Path>>,
     unseen: Arc<tokio::sync::watch::Sender<Unseen>>,
-    /// The turn of the one sync at a time in this process.
+    /// The turn shared by this opening and its clones.
     pub(crate) turn: Arc<tokio::sync::Mutex<()>>,
     /// The link to a hosted site under way, and what a status shows of it.
     pub(crate) link: Arc<tokio::sync::Mutex<Option<PendingLink>>>,

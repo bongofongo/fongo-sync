@@ -258,18 +258,17 @@ impl<H: Hooks> Library<H> {
         now: impl Fn() -> u64 + Sync,
         apply: &mut A,
     ) -> Result<Synced, SyncError> {
-        let turn = self.turn.lock().await;
-        let lock = match self.state_dir() {
-            Some(dir) => Some(SyncLock::take(dir)?),
-            None => None,
-        };
-        let synced = self.rounds(transport, credentials, &now, apply).await;
-        drop(lock);
-        drop(turn);
-        synced
+        let _turn = self.turn.lock().await;
+        let _lock = self.sync_lock()?;
+        self.rounds_held(transport, credentials, &now, apply).await
     }
 
-    async fn rounds<T: Transport, A: Apply>(
+    pub(crate) fn sync_lock(&self) -> Result<Option<SyncLock>, SyncError> {
+        self.state_dir().map(SyncLock::take).transpose()
+    }
+
+    /// The caller holds the turn and the sync lock for all rounds.
+    pub(crate) async fn rounds_held<T: Transport, A: Apply>(
         &self,
         transport: &T,
         credentials: &Credentials,

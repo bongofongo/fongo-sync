@@ -765,6 +765,13 @@ appends the same bytes again.
 Not yet here: a server to run. `fongo-sync-http` carries the client's requests over HTTP, and
 `fongo-sync-testkit` serves the protocol, in memory or on a loopback port, for tests only.
 
+When several windows or a background service use the same database, give each opener the
+same `Config::state_dir`. Clones of a `Library` already share a turn. Independent opens use
+the sync lock in that directory. `Library::sync_stored` takes the lock before reading the
+device identity and holds it through any unfinished move and the last sync round. If another
+opener holds the lock, the call returns `SyncError::Busy` without reading the identity or
+contacting the server. The scheduler counts this as no attempt.
+
 To try two app instances on one machine, run
 `cargo test --locked -p fongo-sync-app --test membership two_apps_recover`.
 The [test](crates/app/tests/membership.rs) needs a loopback port. Each instance has its own
