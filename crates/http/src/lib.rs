@@ -224,16 +224,22 @@ pub async fn read_limited(
     mut response: reqwest::Response,
     limit: usize,
 ) -> Result<Vec<u8>, Failure> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > limit as u64)
-    {
-        return Err(Failure::TooLarge);
-    }
+    let ceiling = match response.content_length() {
+        Some(len) if len > limit as u64 => return Err(Failure::TooLarge),
+        Some(len) => len as usize,
+        None => limit,
+    };
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| Failure::of(&e))? {
         if chunk.len() > limit - body.len() {
             return Err(Failure::TooLarge);
+        }
+        let needed = body.len() + chunk.len();
+        if needed > body.capacity() {
+            // Grow only as bytes arrive. Cap geometric growth so the tag
+            // on a full file chunk doesn't nearly double the allocation.
+            let next = body.capacity().saturating_mul(2).min(ceiling).max(needed);
+            body.reserve_exact(next - body.len());
         }
         body.extend_from_slice(&chunk);
     }
