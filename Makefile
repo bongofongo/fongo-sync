@@ -1,4 +1,4 @@
-.PHONY: check release-check deep bench speed speed-bench fmt-check lint doc deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff FORCE
+.PHONY: check release-check deep bench speed speed-bench fmt-check lint doc deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
@@ -50,25 +50,31 @@ SQLITE_FLAGS := -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_AP
 	-DSQLITE_ENABLE_LOAD_EXTENSION=1 -DSQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_ENABLE_RTREE \
 	-DSQLITE_ENABLE_STAT4 -DSQLITE_ENABLE_UNLOCK_NOTIFY -DSQLITE_SOUNDEX -DSQLITE_THREADSAFE=1 \
 	-DSQLITE_USE_URI -DHAVE_USLEEP=1 -DHAVE_ISNAN
-SQLITE_OTHER := LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_STATIC=1 SQLITE3_LIB_DIR=$(SQLITE_OUT)/lib \
-	SQLITE3_INCLUDE_DIR="$(SQLITE_SRC)" CARGO_TARGET_DIR=$(SQLITE_OUT)
-$(SQLITE_SRC)/sqlite3.c:
+# Select libsqlite3-sys's external-library build, then disable its pkg-config
+# probe: a system sqlite3.pc would otherwise win over SQLITE3_LIB_DIR.
+# Cargo watches that directory name, not the static archive inside it. Change
+# the name when a different amalgamation replaces one at the same path.
+SQLITE_LIB := $(SQLITE_OUT)/lib
+ifneq ($(wildcard $(SQLITE_SRC)/sqlite3.c),)
+SQLITE_LIB := $(SQLITE_LIB)/$(shell cksum < "$(SQLITE_SRC)/sqlite3.c" | cut -d' ' -f1)
+endif
+SQLITE_OTHER := LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_NO_PKG_CONFIG=1 SQLITE3_STATIC=1 \
+	SQLITE3_LIB_DIR="$(SQLITE_LIB)" SQLITE3_INCLUDE_DIR="$(abspath $(SQLITE_SRC))" \
+	FONGO_SQLITE_HEADER="$(abspath $(SQLITE_SRC))/sqlite3.h" CARGO_TARGET_DIR="$(SQLITE_OUT)"
+$(SQLITE_SRC)/sqlite3.c $(SQLITE_SRC)/sqlite3.h:
 	@echo 'make $(MAKECMDGOALS) SQLITE_SRC=<directory holding sqlite3.c and sqlite3.h>' >&2; exit 1
-# Names the directory the library was compiled from, so another one compiles it again.
-$(SQLITE_OUT)/lib/source: FORCE
-	@mkdir -p $(@D); echo "$(SQLITE_SRC)" | cmp -s - $@ || echo "$(SQLITE_SRC)" > $@
-$(SQLITE_OUT)/lib/libsqlite3.a: $(SQLITE_SRC)/sqlite3.c $(SQLITE_OUT)/lib/source
-	mkdir -p $(SQLITE_OUT)/lib
-	$(CC) -O2 -w $(SQLITE_FLAGS) -c "$(SQLITE_SRC)/sqlite3.c" -o $(SQLITE_OUT)/lib/sqlite3.o
-	$(AR) rcs $@ $(SQLITE_OUT)/lib/sqlite3.o
+$(SQLITE_LIB)/libsqlite3.a: $(SQLITE_SRC)/sqlite3.c $(SQLITE_SRC)/sqlite3.h
+	mkdir -p $(@D)
+	$(CC) -O2 -w $(SQLITE_FLAGS) -c "$(SQLITE_SRC)/sqlite3.c" -o $(@D)/sqlite3.o
+	$(AR) rcs $@ $(@D)/sqlite3.o
 
-test-sqlite: $(SQLITE_OUT)/lib/libsqlite3.a
+test-sqlite: $(SQLITE_LIB)/libsqlite3.a
 	$(SQLITE_OTHER) cargo nextest run -p fongo-sync-sqlite -p fongo-sync-client --all-features --locked
 
 # One set of database files passed between the bundled SQLite and the other, a stage under each
 # in turn, starting with the other: tests/sqlite_releases.rs.
 STAGE := cargo test --quiet --locked -p fongo-sync-sqlite --test sqlite_releases -- --ignored
-test-sqlite-pair: $(SQLITE_OUT)/lib/libsqlite3.a
+test-sqlite-pair: $(SQLITE_LIB)/libsqlite3.a
 	@set -e; dir=$$(mktemp -d); export FONGO_RELEASES_DIR=$$dir; echo "in $$dir"; \
 	for stage in 1 2 3 4; do \
 		if [ $$(( stage % 2 )) = 1 ]; then FONGO_RELEASES_STAGE=$$stage $(SQLITE_OTHER) $(STAGE); \
@@ -137,5 +143,3 @@ lean-diff:
 	lean/.lake/build/bin/cases > lean/.lake/cases-lean.txt
 	cargo run --quiet -p fongo-sync-core --example view_cases --locked > lean/.lake/cases-rust.txt
 	diff -u lean/.lake/cases-lean.txt lean/.lake/cases-rust.txt
-
-FORCE:

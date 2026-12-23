@@ -221,8 +221,14 @@ apart, and under one that writes them otherwise an install refuses a registry ke
 collection by a column of `REAL` affinity (declared `REAL`, `FLOAT` or `DOUBLE`, say), and every
 call refuses where it meets a real in a natural key, all with `Error::RealKeys` and before
 changing anything; the bundled SQLite of this workspace is such a release, so its own tests of
-real keys check the refusal, and `make test-sqlite SQLITE_SRC=<dir>` runs them under another. No
-key is read back through SQLite's JSON for its reals.
+real keys check the refusal. No key is read back through SQLite's JSON for its reals.
+
+To test another release, unpack its amalgamation (`sqlite3.c` and `sqlite3.h`) in a directory
+and run `make test-sqlite SQLITE_SRC=<dir>` for the adapter and client suites. With a release
+that writes reals as 3.54.1 does, `make test-sqlite-pair SQLITE_SRC=<dir>` also passes the same
+database files back and forth between that release and the bundled one. Both targets check
+the linked SQLite's source ID against the requested header, even on a host with a system
+SQLite that prints the same keys.
 
 A database kept under a release writing fifteen digits, by an earlier build or by the capture
 triggers while this one refused, holds records and marks under that text, and two rows it writes

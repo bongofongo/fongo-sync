@@ -178,6 +178,37 @@ async fn alike(d: &mut Device) -> bool {
     d.lines("SELECT json_array(0.1 + 0.2)").await == ["[0.30000000000000004]"]
 }
 
+/// Two releases can print reals alike. Check the actual connection against
+/// the requested amalgamation even on a host with its own SQLite installed.
+async fn check_source(conn: &mut SqliteConnection) {
+    let Some(header) = std::env::var_os("FONGO_SQLITE_HEADER") else {
+        return;
+    };
+    let text = std::fs::read_to_string(header).expect("read the requested sqlite3.h");
+    let expected = text
+        .lines()
+        .find_map(|line| {
+            let definition = line.strip_prefix("#define SQLITE_SOURCE_ID ")?;
+            definition.split('"').nth(1)
+        })
+        .expect("SQLITE_SOURCE_ID in sqlite3.h");
+    let linked: String = sqlx::query_scalar("SELECT sqlite_source_id()")
+        .fetch_one(conn)
+        .await
+        .unwrap();
+    assert_eq!(linked, expected, "linked SQLite differs from SQLITE_SRC");
+}
+
+#[tokio::test]
+async fn the_linked_sqlite_matches_the_requested_source() {
+    let mut conn = SqliteConnectOptions::new()
+        .in_memory(true)
+        .connect()
+        .await
+        .unwrap();
+    check_source(&mut conn).await;
+}
+
 /// Two devices exchanging everything until neither sends more.
 async fn settle(a: &mut Device, b: &mut Device) {
     for _ in 0..10 {
@@ -226,6 +257,7 @@ async fn stage() {
         .parse()
         .unwrap();
     let (mut u, mut v) = (Device::open("u").await, Device::open("v").await);
+    check_source(&mut u.conn).await;
     assert_eq!(
         alike(&mut u).await,
         stage % 2 == 1,
