@@ -389,6 +389,39 @@ async fn what_the_last_round_found_is_kept() {
     assert!(!found.needs_update && !found.blocked);
 }
 
+/// The upload commits before the last report is saved. A failed save must
+/// surface, and the next sync must pick up without sending the book twice.
+#[tokio::test]
+async fn a_round_cannot_claim_success_with_a_stale_report() {
+    let server = TestServer::new();
+    let a = shelf("failed-report", new_library(&server).await.unwrap()).await;
+    a.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.exec(
+        "CREATE TRIGGER reject_report BEFORE INSERT ON fongo_app_meta
+            WHEN NEW.key = 'found' BEGIN SELECT RAISE(ABORT, 'report failed'); END",
+    )
+    .await;
+    let error = a.sync(&server).await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::Report(NoticesError::Database(e))
+        if e.to_string().contains("report failed")),
+        "{error:?}"
+    );
+    assert_eq!(a.library.found().await.unwrap(), None);
+
+    a.exec("DROP TRIGGER reject_report").await;
+    assert_eq!(a.sync(&server).await.unwrap().sent(), 0);
+    assert!(a.library.found().await.unwrap().is_some());
+    let b = shelf(
+        "after-failed-report",
+        join(&server, &a.credentials).await.unwrap(),
+    )
+    .await;
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.count("SELECT count(*) FROM books").await, 1);
+}
+
 /// A copy of this database syncing as this device is told.
 #[tokio::test]
 async fn a_copy_syncing_as_this_device_is_told() {

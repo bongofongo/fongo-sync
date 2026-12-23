@@ -778,6 +778,13 @@ collection step saves these warnings in the same transaction as its outbox chang
 If a later network request fails, the warnings remain. Marking one seen keeps it seen
 until the warning changes.
 
+After the client finishes a round, the app library saves its remaining notices and
+the status returned by `Library::found` together. If SQLite is busy, the library retries
+that local transaction using `Rounds` without repeating the network requests. On
+`SyncError::Report`, changes already sent or received remain committed, but the saved
+status may be stale and the round's final notices may be missing. The next sync can
+resume from the committed changes.
+
 To try two app instances on one machine, run
 `cargo test --locked -p fongo-sync-app --test membership two_apps_recover`.
 The [test](crates/app/tests/membership.rs) needs a loopback port. Each instance has its own

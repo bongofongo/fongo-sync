@@ -106,6 +106,10 @@ pub enum SyncError {
     /// The steps before a round failed: resuming capture or an install step.
     #[error("sync could not prepare this library")]
     Prepare(#[source] Problem),
+    /// The client finished, but the round's notices and status could not be
+    /// saved. The changes sent and received are already committed.
+    #[error("the completed round's notices and status could not be saved")]
+    Report(#[source] NoticesError),
     #[error(transparent)]
     Client(ClientError),
     #[error("the library's sync lock could not be taken")]
@@ -244,7 +248,7 @@ impl<A: Apply> Apply for Paced<'_, A> {
 
 /// How one try of a round ended.
 enum Tried {
-    Done(Box<Round>),
+    Done(Box<Round>, u32),
     /// Another connection held the database: the error, should no try find it free.
     Busy(SyncError),
     ResolvedMeanwhile,
@@ -267,6 +271,10 @@ impl<H: Hooks> Library<H> {
     /// that finds the database locked is made again after a wait doubling from
     /// [`Rounds::busy_backoff`], up to [`Rounds::busy_retries`] times, as is one the client
     /// reports [`ClientError::ResolvedMeanwhile`] for.
+    ///
+    /// After the client finishes, saving the report gets its own busy retries
+    /// under the same policy. These retry only the local transaction. A failure
+    /// here returns [`SyncError::Report`] without replaying the network round.
     pub async fn sync<T: Transport, A: Apply>(
         &self,
         transport: &T,
@@ -297,7 +305,8 @@ impl<H: Hooks> Library<H> {
         let (mut busy, mut elsewhere) = (0, 0);
         loop {
             match self.try_round(transport, credentials, now, apply).await {
-                Tried::Done(round) => {
+                Tried::Done(round, retries) => {
+                    synced.busy_retries = synced.busy_retries.saturating_add(retries);
                     busy = 0;
                     backoff = policy.busy_backoff;
                     let report = &round.report;
@@ -390,18 +399,45 @@ impl<H: Hooks> Library<H> {
         match report {
             Ok(report) => {
                 pacer.synced(report.held);
-                if let Err(error) = keep_round(conn, &report, at).await {
-                    tracing::warn!(%error, "what a round told could not be kept");
-                }
-                Tried::Done(Box::new(Round {
-                    held_before,
-                    prepared,
-                    report,
-                }))
+                let retries = match save_report(conn, &report, at, self.rounds_policy()).await {
+                    Ok(retries) => retries,
+                    Err(error) => return Tried::Failed(SyncError::Report(error)),
+                };
+                Tried::Done(
+                    Box::new(Round {
+                        held_before,
+                        prepared,
+                        report,
+                    }),
+                    retries,
+                )
             }
             Err(e) if client_busy(&e) => Tried::Busy(SyncError::Client(e)),
             Err(ClientError::ResolvedMeanwhile) => Tried::ResolvedMeanwhile,
             Err(e) => Tried::Failed(SyncError::Client(e)),
+        }
+    }
+}
+
+/// Repeating the client round could lose a one-time file failure or
+/// conflict. Keep the original report and retry only its transaction.
+async fn save_report(
+    conn: &mut SqliteConnection,
+    report: &SyncReport,
+    at: i64,
+    policy: Rounds,
+) -> Result<u32, NoticesError> {
+    let mut backoff = policy.busy_backoff;
+    let mut retries = 0;
+    loop {
+        match keep_round(conn, report, at).await {
+            Ok(()) => return Ok(retries),
+            Err(NoticesError::Database(e)) if retries < policy.busy_retries && sqlx_busy(&e) => {
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2);
+                retries += 1;
+            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -440,5 +476,67 @@ fn client_busy(e: &ClientError) -> bool {
         ClientError::Database(sqlite::Error::Sql(e)) => sqlx_busy(e),
         ClientError::Database(sqlite::Error::Sqlite { code, .. }) => sqlite_busy(*code),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::ConnectOptions;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_report_commit_retries_only_its_transaction() {
+        let dir = std::env::temp_dir().join(format!("fongo-report-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("library.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Delete)
+            .busy_timeout(Duration::ZERO);
+        let mut conn = options.connect().await.unwrap();
+        notices::create(&mut conn).await.unwrap();
+        let mut reader = options.connect().await.unwrap();
+        // In rollback-journal mode a reader permits both writes but
+        // prevents the commit. Each try must roll both writes back.
+        let mut read = reader.begin().await.unwrap();
+        sqlx::query("SELECT * FROM fongo_app_meta")
+            .fetch_all(&mut *read)
+            .await
+            .unwrap();
+        let mut report = SyncReport::default();
+        report.files.failed = Some("offline".into());
+        let policy = Rounds {
+            busy_retries: 2,
+            busy_backoff: Duration::from_secs(1),
+            ..Rounds::default()
+        };
+        let start = tokio::time::Instant::now();
+        let error = save_report(&mut conn, &report, 42, policy)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, NoticesError::Database(e) if sqlx_busy(e)),
+            "{error:?}"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        read.commit().await.unwrap();
+        let counts = || {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT (SELECT count(*) FROM fongo_app_meta WHERE key = 'found'),
+                    (SELECT count(*) FROM fongo_app_notices)",
+            )
+        };
+        assert_eq!(counts().fetch_one(&mut conn).await.unwrap(), (0, 0));
+        assert_eq!(
+            save_report(&mut conn, &report, 42, policy).await.unwrap(),
+            0
+        );
+        assert_eq!(counts().fetch_one(&mut conn).await.unwrap(), (1, 1));
+        reader.close().await.unwrap();
+        conn.close().await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }
