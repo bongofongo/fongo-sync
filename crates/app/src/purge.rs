@@ -4,7 +4,7 @@ use fongo_sync_client::protocol::LibraryId;
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
-use crate::library::{Hooks, Library, kernel_present};
+use crate::library::{Hooks, Library, kernel_present, synced};
 use crate::round::SyncError;
 
 /// About how many deleted rows one step of a purge looks at.
@@ -67,13 +67,7 @@ impl<H: Hooks> Library<H> {
         let mut from = None;
         let mut cleared = 0;
         loop {
-            let turn = loop {
-                self.pacer().ready().await;
-                let turn = self.turn.lock().await;
-                if self.pacer().is_ready() {
-                    break turn;
-                }
-            };
+            let turn = self.paced_turn().await;
             let mut tx = conn
                 .begin_with("BEGIN IMMEDIATE")
                 .await
@@ -102,22 +96,4 @@ impl<H: Hooks> Library<H> {
             }
         }
     }
-}
-
-/// Whether the client's state records `library`, as it does from that library's first sync until
-/// a leave drops the kernel's tables.
-async fn synced(conn: &mut SqliteConnection, library: LibraryId) -> Result<bool, sqlx::Error> {
-    let state: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
-         WHERE type = 'table' AND name = 'fongo_client_state')",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    if !state {
-        return Ok(false);
-    }
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM main.fongo_client_state WHERE library = ?)")
-        .bind(&library.0[..])
-        .fetch_one(conn)
-        .await
 }

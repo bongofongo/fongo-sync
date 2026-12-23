@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::{
     COLLECT_ROWS, Collected, Error as KernelError, Registry, Replica, Resume, installed,
 };
@@ -12,7 +13,7 @@ use sqlx::{ConnectOptions, Connection, Sqlite, Transaction};
 use crate::fence::{self, Refused};
 use crate::hosted::{Abandoning, PendingLink, Shown};
 use crate::notices::{self, NoticesError, Unseen};
-use crate::round::Rounds;
+use crate::round::{Rounds, SyncError};
 use crate::{Pacer, Scheduler};
 
 /// An error of the application's, from its [`Hooks`] or [`Migrations`].
@@ -65,7 +66,7 @@ impl Config {
 }
 
 /// What the application derives from rows the kernel writes. Both are called on the connection
-/// inside a transaction the library opened, around each install step, resume and collect step it
+/// inside a transaction the library opened, around each install step, resume, rescan and collect step it
 /// takes, and must neither commit nor roll it back: what they write is committed with the
 /// kernel's work or not at all. A failure rolls the step back. By default they do nothing.
 ///
@@ -366,6 +367,27 @@ pub(crate) async fn kernel_present(conn: &mut SqliteConnection) -> Result<bool, 
     }
 }
 
+/// Whether the client's state records `library`, as it does from that library's first sync until
+/// a leave drops the kernel's tables.
+pub(crate) async fn synced(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<bool, sqlx::Error> {
+    let state: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'fongo_client_state')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !state {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM main.fongo_client_state WHERE library = ?)")
+        .bind(&library.0[..])
+        .fetch_one(conn)
+        .await
+}
+
 async fn foreign_keys(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("PRAGMA foreign_keys")
         .fetch_one(conn)
@@ -397,6 +419,8 @@ pub(crate) enum Step {
     Next,
     /// Collect a step, before the migrations.
     Collect,
+    /// Compare all registered tables with their images while capture is running.
+    Rescan,
     /// Collect every row waiting, in the migrations' transaction.
     CollectAll,
     /// Resume capture, suspended for the migrations, with what they wrote as the baseline.
@@ -679,6 +703,82 @@ impl<H: Hooks> Library<H> {
         }
     }
 
+    /// Wait outside the turn so a sync can run during the pacer's pause.
+    pub(crate) async fn paced_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        loop {
+            self.pacer.ready().await;
+            let turn = self.turn.lock().await;
+            if self.pacer.is_ready() {
+                return turn;
+            }
+        }
+    }
+
+    /// Recovers missed writes offline, before the next sync can overwrite them.
+    /// Like [`Replica::rescan`], this treats missing rows as deletions. Use it
+    /// only when the local tables reflect the application's intended edits.
+    /// It takes the library's sync lock and holds SQLite's write lock for one
+    /// full scan, including the application's [`Hooks`], notices and
+    /// [`fongo_sync_client::note_files`]. The clock returns Unix seconds.
+    ///
+    /// Pass the active library's ID and optionally its scheduler, which gets
+    /// a notification only after new outbox changes commit. Returns
+    /// [`SyncError::Off`] before the first sync or after leaving that library.
+    /// Capture must be running. No network requests are made.
+    pub async fn rescan(
+        &self,
+        library: LibraryId,
+        now: impl Fn() -> u64,
+        scheduler: Option<&Scheduler>,
+    ) -> Result<Collected, SyncError> {
+        let _turn = self.paced_turn().await;
+        let _lock = self.sync_lock()?;
+        let mut conn = self
+            .connect_for_round()
+            .await
+            .map_err(SyncError::Database)?;
+        let mut tx = conn
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(SyncError::Database)?;
+        let hold = self.pacer.begin();
+        if !synced(&mut tx, library)
+            .await
+            .map_err(SyncError::Database)?
+        {
+            return Err(SyncError::Off);
+        }
+        // Refuse newer tables and a suspended capture before invoking hooks,
+        // even when this scan will have no file changes to record.
+        if !self
+            .replica
+            .installed(&mut tx)
+            .await
+            .map_err(Problem::of_kernel)
+            .map_err(SyncError::Prepare)?
+        {
+            return Err(SyncError::Off);
+        }
+        if self.replica.suspended(&mut tx).await? {
+            return Err(SyncError::Kernel(KernelError::Suspended));
+        }
+        fongo_sync_client::cursor(&mut tx, library)
+            .await
+            .map_err(SyncError::Client)?;
+        let collected = self
+            .work(&mut tx, Step::Rescan, Kernel::Current)
+            .await
+            .map_err(SyncError::Prepare)?;
+        fongo_sync_client::note_files(&mut tx, library, &collected.files, now())
+            .await
+            .map_err(SyncError::Client)?;
+        tx.commit().await.map_err(SyncError::Database)?;
+        hold.end();
+        self.after_step(&mut conn, Step::Rescan, &collected, scheduler)
+            .await;
+        Ok(collected)
+    }
+
     /// Takes what an open left in steps, each a transaction of its own kept to the pacer: capture
     /// suspended resumes sending what was written meanwhile, an upgrade of the kernel's tables
     /// takes its install steps, and rows waiting are collected, as many as waited when it began,
@@ -780,6 +880,17 @@ impl<H: Hooks> Library<H> {
         let collected = self.work(&mut tx, step, kernel).await?;
         tx.commit().await.map_err(Problem::of_sql)?;
         hold.end();
+        self.after_step(conn, step, &collected, scheduler).await;
+        Ok(Some(collected))
+    }
+
+    async fn after_step(
+        &self,
+        conn: &mut SqliteConnection,
+        step: Step,
+        collected: &Collected,
+        scheduler: Option<&Scheduler>,
+    ) {
         if collected.produced > 0
             && let Some(scheduler) = scheduler
         {
@@ -790,7 +901,6 @@ impl<H: Hooks> Library<H> {
         {
             self.publish_unseen(conn).await;
         }
-        Ok(Some(collected))
     }
 
     /// The kernel's work in a savepoint of the transaction `conn` has open, between the
@@ -859,6 +969,9 @@ impl<H: Hooks> Library<H> {
             let collected = replica.install_step(conn, OPEN_STEP_ROWS).await?;
             replica.record_max_envelope(conn, max).await?;
             return Ok(collected);
+        }
+        if matches!(step, Step::Rescan) {
+            return replica.rescan(conn).await;
         }
         if matches!(step, Step::Baseline) {
             return replica.resume_reported(conn, Resume::Baseline).await;

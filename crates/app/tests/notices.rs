@@ -763,6 +763,75 @@ async fn offline_collection_keeps_notices_for_rows_it_cannot_send() {
     }
 }
 
+#[tokio::test]
+async fn rescan_publishes_warnings_only_after_the_recovered_edits_commit() {
+    use fongo_sync_app::{Due, Scheduler};
+    let server = TestServer::new();
+    let a = shelf("rescan-warnings", new_library(&server).await.unwrap()).await;
+    let id = a.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1.0").with_clock(|| 1_700_000_000_000);
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    scheduler
+        .sync_if_due(&mut conn, replica, async |_| a.sync(&server).await)
+        .await
+        .unwrap();
+    let changed = a.library.notices_changed();
+    let requests = server.requests();
+    a.exec("INSERT INTO books (title) VALUES ('Romola'), (CAST(x'ff' AS TEXT))")
+        .await;
+    a.exec(
+        "CREATE TRIGGER refuse_notice BEFORE INSERT ON fongo_app_notices
+            BEGIN SELECT RAISE(ABORT, 'cannot store the warning'); END",
+    )
+    .await;
+    let result = a
+        .library
+        .rescan(id, || server.time(), Some(&scheduler))
+        .await;
+    assert!(matches!(result, Err(SyncError::Prepare(_))), "{result:?}");
+    assert!(
+        replica
+            .outbox(&mut conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    assert!(!changed.has_changed().unwrap());
+    assert_eq!(
+        scheduler
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .why,
+        Some(Due::LocalChanges)
+    );
+    a.exec("DROP TRIGGER refuse_notice").await;
+    let report = a
+        .library
+        .rescan(id, || server.time(), Some(&scheduler))
+        .await
+        .unwrap();
+    assert_eq!(report.unsendable.len(), 1);
+    assert!(report.produced > 0);
+    assert_eq!(changed.borrow().count, 1);
+    assert_eq!(
+        scheduler
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .why,
+        Some(Due::Notified)
+    );
+    assert_eq!(server.requests(), requests);
+    let reopened = open(a.dir.clone(), a.credentials.clone()).await;
+    assert_eq!(reopened.notices().await, a.notices().await);
+    assert_eq!(reopened.unseen().await, 1);
+}
+
 /// A failed warning write must roll back even the sendable changes in
 /// that collection step. Retrying after the failure keeps both results.
 #[tokio::test]

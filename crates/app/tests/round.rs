@@ -161,6 +161,158 @@ async fn titles(shelf: &Shelf) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn rescan_recovers_a_missed_delete_offline_then_delivers_to_a_second_app() {
+    use fongo_sync_app::{Due, IfDue, Scheduler};
+
+    let server = TestServer::new();
+    let devices = shelves(&server, "rescan", 2).await;
+    let [a, b] = devices.as_slice() else {
+        unreachable!()
+    };
+    let id = a.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1.0").with_clock(|| 1_700_000_000_000);
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    assert!(matches!(
+        a.library.rescan(id, || server.time(), None).await,
+        Err(SyncError::Off)
+    ));
+    a.exec("CREATE UNIQUE INDEX by_year ON books(year)").await;
+    a.exec("INSERT INTO books (id, title, year) VALUES (1, 'one', 1), (2, 'two', 2)")
+        .await;
+    scheduler
+        .sync_if_due(&mut conn, replica, async |_| a.sync(&server).await)
+        .await
+        .unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(titles(b).await, ["one", "two"]);
+    let survivor = replica
+        .gid_of(&mut conn, "books", 2)
+        .await
+        .unwrap()
+        .unwrap();
+    let requests = server.requests();
+    sqlx::query("PRAGMA recursive_triggers = OFF")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("REPLACE INTO books (id, title, year) VALUES (2, 'changed', 1)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let other = SyncLock::take(&a.dir).unwrap();
+    assert!(matches!(
+        a.library
+            .rescan(id, || server.time(), Some(&scheduler))
+            .await,
+        Err(SyncError::Busy)
+    ));
+    drop(other);
+    let stale = Credentials::for_new_library().unwrap().library_id();
+    assert!(matches!(
+        a.library
+            .rescan(stale, || server.time(), Some(&scheduler))
+            .await,
+        Err(SyncError::Off)
+    ));
+    assert_eq!(
+        scheduler
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .why,
+        Some(Due::LocalChanges)
+    );
+    let report = a
+        .library
+        .rescan(id, || server.time(), Some(&scheduler))
+        .await
+        .unwrap();
+    assert!(report.produced > 0);
+    assert_eq!(
+        replica.gid_of(&mut conn, "books", 2).await.unwrap(),
+        Some(survivor)
+    );
+    assert_eq!(server.requests(), requests);
+    assert_eq!(
+        scheduler
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .why,
+        Some(Due::Notified)
+    );
+    let delivery = scheduler
+        .sync_if_due(&mut conn, replica, async |_| a.sync(&server).await)
+        .await
+        .unwrap();
+    assert!(matches!(delivery, IfDue::Ran(_)));
+    b.sync(&server).await.unwrap();
+    assert_eq!(titles(b).await, ["changed"]);
+    assert_eq!(
+        a.library
+            .rescan(id, || server.time(), Some(&scheduler))
+            .await
+            .unwrap()
+            .produced,
+        0
+    );
+    assert_eq!(
+        scheduler
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .why,
+        Some(Due::Idle)
+    );
+}
+
+#[tokio::test]
+async fn rescan_checks_capture_and_client_layout_before_hooks() {
+    let server = TestServer::new();
+    let a = shelf_with(
+        "rescan-guards",
+        new_library(&server).await.unwrap(),
+        Stamps::default(),
+        |_| {},
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    a.library.hooks().0.lock().unwrap().clear();
+    let id = a.credentials.library_id();
+    a.exec("UPDATE fongo_client_meta SET layout = 9999").await;
+    let result = a.library.rescan(id, || server.time(), None).await;
+    assert!(
+        matches!(
+            result,
+            Err(SyncError::Client(
+                fongo_sync_client::Error::NewerClientTables { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    a.library
+        .replica()
+        .suspend(&mut a.conn().await)
+        .await
+        .unwrap();
+    let result = a.library.rescan(id, || server.time(), None).await;
+    assert!(
+        matches!(
+            result,
+            Err(SyncError::Kernel(
+                fongo_sync_client::sqlite::Error::Suspended
+            ))
+        ),
+        "{result:?}"
+    );
+    assert!(a.library.hooks().0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn offline_collection_can_request_delivery_before_the_idle_interval() {
     use fongo_sync_app::{Due, IfDue, Scheduler};
 
@@ -246,6 +398,36 @@ async fn offline_collection_only_notifies_for_committed_steps() {
         .unwrap();
     a.exec("INSERT INTO books (title) VALUES ('Romola'), ('Middlemarch')")
         .await;
+    let failed = a
+        .library
+        .rescan(
+            a.credentials.library_id(),
+            || server.time(),
+            Some(&scheduler),
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(SyncError::Prepare(Problem::Hook(_)))),
+        "{failed:?}"
+    );
+    assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 2);
+    assert!(
+        replica
+            .outbox(&mut conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    assert_eq!(
+        scheduler
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap()
+            .why,
+        Some(Due::LocalChanges)
+    );
     for (fail_at, expected) in [(1, Due::LocalChanges), (2, Due::Notified)] {
         a.library.hooks().0.store(fail_at, Ordering::Relaxed);
         let result = a.library.settle_and_notify(&scheduler).await;

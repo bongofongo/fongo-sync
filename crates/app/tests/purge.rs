@@ -119,6 +119,59 @@ async fn shelf_with(name: &str, credentials: Credentials, pacer: Arc<Pacer>) -> 
     }
 }
 
+#[tokio::test]
+async fn rescan_commits_the_file_queue_and_outbox_together() {
+    let server = TestServer::new();
+    let a = shelf("rescan-files", new_library(&server).await.unwrap()).await;
+    let id = a.credentials.library_id();
+    a.shelve(1).await;
+    a.sync(&server).await.unwrap();
+    let requests = server.requests();
+    let next = FileRef::of(b"new cover");
+    let mut conn = a.conn().await;
+    sqlx::query("UPDATE books SET cover = ?")
+        .bind(next.encode())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let replica = a.library.replica();
+    let pending =
+        async |conn: &mut SqliteConnection| replica.outbox(conn, u32::MAX).await.unwrap().changes;
+    let before = pending(&mut conn).await;
+    a.exec(
+        "CREATE TRIGGER reject_download BEFORE INSERT ON fongo_client_downloads
+            BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END",
+    )
+    .await;
+    let failed = a.library.rescan(id, || server.time(), None).await;
+    assert!(matches!(failed, Err(SyncError::Client(_))), "{failed:?}");
+    assert_eq!(pending(&mut conn).await, before);
+    assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+    assert_eq!(
+        a.count("SELECT count(*) FROM fongo_client_retiring").await,
+        0
+    );
+    a.exec("DROP TRIGGER reject_download").await;
+    let report = a.library.rescan(id, || server.time(), None).await.unwrap();
+    assert_eq!(report.files.automatic, [next]);
+    assert_eq!(report.files.dropped, [FileRef::of(b"cover 1").hash]);
+    assert_eq!(
+        a.count("SELECT count(*) FROM fongo_client_retiring").await,
+        1
+    );
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fongo_client_downloads WHERE library = ? AND hash = ?",
+    )
+    .bind(&id.0[..])
+    .bind(&next.hash.0[..])
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+    assert!(pending(&mut conn).await.len() > before.len());
+    assert_eq!(server.requests(), requests);
+}
+
 /// A purge clears the covers of books deleted and collected, over as many steps as it takes,
 /// notes the covers as candidates to retire, and leaves the clearings for the next sync to send;
 /// another purge finds nothing more.

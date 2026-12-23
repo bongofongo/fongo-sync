@@ -10,7 +10,8 @@
 //!   application's [`CredentialStore`] and stored before the server is asked; [`Library::remake`]
 //!   and [`Library::follow`], which move a library to one made anew, as when the server deleted
 //!   the one it synced with, keeping every row's identity; and [`Library::purge`], which clears
-//!   the fields naming files of deleted rows in paced steps.
+//!   the fields naming files of deleted rows in paced steps. [`Library::rescan`] recovers local
+//!   writes that bypassed capture before the next sync.
 //! - [`IdentityFile`]: a [`CredentialStore`] in one file of the library's state directory, with
 //!   the secrets in a [`Keychain`] where one takes them; the system's own is
 //!   `SystemKeychain`, with the feature `system-keychain`.

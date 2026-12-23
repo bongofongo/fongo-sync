@@ -199,6 +199,14 @@ intended changes. Every missing row counts as a deletion, and a key reused witho
 a recorded deletion counts as an edit. A scan cannot recover intermediate writes or
 edits already overwritten by sync. If capture is suspended, use `Replica::resume`.
 
+For an app library that has already synced, call
+`library.rescan(library_id, now, Some(&scheduler)).await` with a clock returning
+Unix seconds. It takes the sync lock, runs the app hooks, and saves file changes
+and notices in the same transaction as the recovered edits. It calls `note_files`
+itself. Only a commit that produces outgoing changes signals the scheduler.
+Pass `None` for manual delivery. The rescan works offline and returns
+`SyncError::Off` if the database has no sync state for that library.
+
 A natural key holds no blob. A blob written to a natural key column fails the statement that
 writes it, with SQLite's `JSON cannot hold BLOB values`, as the key the capture triggers record is
 JSON, which holds no blob; an install or resume that finds one already there refuses with
@@ -993,7 +1001,7 @@ any value held names it, at any size.
   reads them with whether anything is pending from one state, and nothing that writes may run
   between that read and the report.
 - `Applied::files`, and `Collected::files` of a step or of `collect_reported`,
-  `install_reported` and `resume_reported`, say which files the operation made the state refer
+  `install_reported`, `rescan` and `resume_reported`, say which files the operation made the state refer
   to, which of the files an automatic field names it made one name that none did before (to
   fetch: `automatic`), and which contents nothing refers to any more: candidates to retire,
   under the rule below, never a decision. Each also lists the values it collected into a file field that
