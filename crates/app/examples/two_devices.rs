@@ -126,12 +126,24 @@ impl Device {
         Ok(())
     }
 
-    async fn conflicts(&self) -> Result<Vec<Notice>, BoxError> {
-        // Other notices, such as where the disposable identity is stored,
-        // are independent of the edits and must stay unacknowledged.
-        let mut notices = self.library.notices().await?;
-        notices.retain(|n| matches!(n.told, Told::Conflict { .. }));
-        Ok(notices)
+    async fn unseen_conflicts(&self) -> Result<Vec<Notice>, BoxError> {
+        const PAGE: usize = 20;
+        let mut conflicts = Vec::new();
+        let mut before = None;
+        loop {
+            let page = self.library.unseen_notices_page(before, PAGE).await?;
+            let done = page.len() < PAGE;
+            // Advance before filtering. Other notices, such as where the
+            // disposable identity is stored, must stay unacknowledged.
+            before = page.last().map(Notice::shown);
+            conflicts.extend(
+                page.into_iter()
+                    .filter(|n| matches!(n.told, Told::Conflict { .. })),
+            );
+            if done {
+                return Ok(conflicts);
+            }
+        }
     }
 
     async fn books(&self) -> Result<Vec<(String, String)>, BoxError> {
@@ -433,7 +445,7 @@ async fn conflicting_titles(
     // from the phone's point of view, regardless of the order of edits.
     let requests = server.requests();
     let phone = Device::open(phone_dir, Schema::V2).await?;
-    let notices = phone.conflicts().await?;
+    let notices = phone.unseen_conflicts().await?;
     let [notice] = notices.as_slice() else {
         return Err(format!("expected one title conflict, got {notices:?}").into());
     };
@@ -471,8 +483,18 @@ async fn conflicting_titles(
     }
     let mut expected = notices;
     expected[0].seen = true;
-    assert_eq!(phone.conflicts().await?, expected);
-    assert!(desktop.conflicts().await?.is_empty());
+    assert!(phone.unseen_conflicts().await?.is_empty());
+    let mut history = phone.library.notices().await?;
+    history.retain(|n| matches!(n.told, Told::Conflict { .. }));
+    assert_eq!(history, expected);
+    assert!(
+        !desktop
+            .library
+            .notices()
+            .await?
+            .iter()
+            .any(|n| matches!(n.told, Told::Conflict { .. }))
+    );
     assert_eq!(server.count(Endpoint::Append), appends);
     println!("Both devices agree after retry. The phone kept the conflict marked as seen.");
     Ok(())

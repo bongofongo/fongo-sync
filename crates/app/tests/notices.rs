@@ -1162,6 +1162,7 @@ async fn reopening_an_older_layout_one_database_indexes_existing_notices() {
     a.exec("DROP INDEX fongo_app_notices_rev").await;
     a.exec("DROP INDEX fongo_app_seen_conflicts").await;
     a.exec("DROP INDEX fongo_app_unread").await;
+    a.exec("DROP INDEX fongo_app_unread_rev").await;
     let original = a.notices().await;
     let reopened = open(a.dir, a.credentials).await;
     assert_eq!(
@@ -1194,6 +1195,19 @@ async fn reopening_an_older_layout_one_database_indexes_existing_notices() {
             .await,
         1
     );
+    assert_eq!(
+        reopened
+            .count(
+                "SELECT count(*) FROM pragma_index_list('fongo_app_notices')
+                         WHERE name = 'fongo_app_unread_rev' AND partial = 1"
+            )
+            .await,
+        1
+    );
+    assert_eq!(
+        reopened.library.unseen_notices_page(None, 1).await.unwrap(),
+        original
+    );
     assert_eq!(reopened.unseen().await, 1);
     reopened
         .library
@@ -1207,6 +1221,58 @@ async fn reopening_an_older_layout_one_database_indexes_existing_notices() {
         .await
         .unwrap();
     assert_eq!(reopened.unseen().await, 1);
+}
+
+#[tokio::test]
+async fn unseen_pages_follow_shared_revision_conflicts_across_windows_and_reopen() {
+    let (server, a, b) = two_shelves("unseen-pages", 6).await;
+    b.exec("UPDATE books SET title = 'Remote'").await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Local'").await;
+    a.sync(&server).await.unwrap();
+    let all = a.notices().await;
+    assert_eq!(conflicts(&all), 6);
+    assert!(all.iter().all(|n| n.rev == all[0].rev));
+    let before = a.library.unseen().await.unwrap();
+    assert!(
+        a.library
+            .unseen_notices_page(None, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let first = a.library.unseen_notices_page(None, 2).await.unwrap();
+    assert_eq!(first, all[..2]);
+    assert_eq!(a.library.unseen().await.unwrap(), before);
+    let cursor = first[1].shown();
+    a.library.mark_seen_if_unchanged(&first).await.unwrap();
+
+    // The cursor itself has left the unread list. A second window also
+    // acknowledges an older entry and adds a notice above the cursor.
+    let other = open(a.dir.clone(), a.credentials.clone()).await;
+    other.library.mark_seen(&[all[3].shown()]).await.unwrap();
+    let added = other.library.tell("shelf", "new", "pending").await.unwrap();
+    let next = a
+        .library
+        .unseen_notices_page(Some(cursor), 2)
+        .await
+        .unwrap();
+    assert_eq!(next, [all[2].clone(), all[4].clone()]);
+    let last = a
+        .library
+        .unseen_notices_page(Some(next[1].shown()), 2)
+        .await
+        .unwrap();
+    assert_eq!(last, all[5..]);
+    let reopened = open(a.dir, a.credentials).await;
+    let fresh = reopened
+        .library
+        .unseen_notices_page(None, 10)
+        .await
+        .unwrap();
+    assert_eq!(fresh.len(), reopened.unseen().await);
+    assert_eq!(fresh[0].shown(), added);
+    assert_eq!(fresh[1..], [next, last].concat());
 }
 
 #[tokio::test]
@@ -1262,6 +1328,10 @@ async fn marking_all_skips_whole_pages_of_unknown_notices() {
     assert_eq!(before.count, 3);
     let listing = a.notices().await;
     assert_eq!(a.library.notices_page(None, 3).await.unwrap(), listing);
+    assert_eq!(
+        a.library.unseen_notices_page(None, 3).await.unwrap(),
+        listing
+    );
     let mut position = None;
     for expected in &listing {
         let page = a.library.notices_page(position, 1).await.unwrap();
@@ -1285,6 +1355,10 @@ async fn marking_all_skips_whole_pages_of_unknown_notices() {
         }
     );
     let visible = a.notices().await;
+    assert_eq!(
+        a.library.unseen_notices_page(None, 3).await.unwrap(),
+        visible[..1]
+    );
     assert_eq!(visible[0].shown(), later);
     assert!(!visible[0].seen && visible[1].seen && visible[2].seen);
     a.library.mark_all_seen(last.rev).await.unwrap();

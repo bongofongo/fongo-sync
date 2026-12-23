@@ -47,14 +47,17 @@ Finally, both devices edit the same title offline. The example declares
 `title` with `Collection::field_reporting_conflicts`. The desktop syncs
 first. The phone discovers the conflict during its pull, then loses the
 reply to its own upload. After reopening offline, the phone reads
-`Told::Conflict` from `Library::notices`. The notice’s `remote_won` flag
+`Told::Conflict` from `Library::unseen_notices_page`. The notice’s `remote_won` flag
 tells the phone whether the desktop’s title won. The example marks just
 that notice seen with `Library::mark_seen_if_unchanged`. Retrying sync
 leaves the notice marked seen, sends no duplicate append and gives both
 devices the same title.
 
-For a long inbox, call `library.notices_page(None, 50).await?` to read
-the newest 50 visible notices. For the next page pass
+For an unread inbox, call `library.unseen_notices_page(None, 50).await?`.
+Reading a page leaves the notices unread. Acknowledging the displayed
+entries removes them from the unread list and leaves the cursor valid.
+Use `library.notices_page(None, 50).await?` for the full history, including
+acknowledged notices. For the next page of either list pass
 `page.last().map(Notice::shown)` as the first argument. Stop when a page
 contains fewer than 50 notices. Unknown notice types do not use up page
 slots. The library uses the ID to order notices sharing a revision.
@@ -559,7 +562,9 @@ including its read status. A new conflict over a partial write still gets its ow
 `Told::Conflict` notice. Earlier readers can display a grouped notice as a conflict
 on the first field. If a newer build stores a notice this build cannot display, the
 unread count skips it and `Library::mark_all_seen` leaves it for the newer build.
-Both operations use an index of unread IDs. A fresh count still decodes
+Both operations use an index of unread IDs. Unread pages use a separate
+index of unread revisions so they can skip acknowledged history even
+within a single revision. A fresh count still decodes
 each unread candidate to check whether the app can display it.
 When marking all shown notices, the library scans unread rows in ID order
 and holds at most 512 IDs at a time. A page containing only unrecognized

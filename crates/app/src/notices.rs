@@ -645,6 +645,13 @@ pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     ))
     .execute(&mut *conn)
     .await?;
+    // A page in display order must also skip acknowledged entries
+    // within one large revision. SQLite uses the notice ID as the tie-breaker.
+    sqlx::query(&format!(
+        "CREATE INDEX IF NOT EXISTS main.fongo_app_unread_rev ON {NOTICES} (rev) WHERE seen < rev"
+    ))
+    .execute(&mut *conn)
+    .await?;
     // Only acknowledged conflicts can be evicted. The unread backlog
     // is unbounded and need not occupy this index.
     sqlx::query(&format!(
@@ -988,8 +995,33 @@ impl<H: Hooks> Library<H> {
         before: Option<Shown>,
         limit: usize,
     ) -> Result<Vec<Notice>, NoticesError> {
+        self.notice_page(before, limit, Listing::All).await
+    }
+
+    /// Returns up to `limit` visible unseen notices, newest first, with the
+    /// same cursor rules as [`Self::notices_page`]. Reading leaves them unseen.
+    /// Pass the displayed entries to [`Self::mark_seen_if_unchanged`]. The
+    /// last entry's cursor still works after marking the page seen.
+    /// A notice told again moves to the front, so refresh from `None` to see it.
+    pub async fn unseen_notices_page(
+        &self,
+        before: Option<Shown>,
+        limit: usize,
+    ) -> Result<Vec<Notice>, NoticesError> {
+        self.notice_page(before, limit, Listing::Unseen).await
+    }
+
+    async fn notice_page(
+        &self,
+        before: Option<Shown>,
+        limit: usize,
+        listing: Listing,
+    ) -> Result<Vec<Notice>, NoticesError> {
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
-        let listed = snapshot(&mut conn, async |conn| list(conn, before, limit).await).await;
+        let listed = snapshot(&mut conn, async |conn| {
+            list(conn, before, limit, listing).await
+        })
+        .await;
         let _ = conn.close().await;
         listed
     }
@@ -1172,14 +1204,24 @@ async fn visible_unread(
     })
 }
 
+enum Listing {
+    All,
+    Unseen,
+}
+
 async fn list(
     conn: &mut SqliteConnection,
     mut before: Option<Shown>,
     limit: usize,
+    listing: Listing,
 ) -> Result<Vec<Notice>, NoticesError> {
     if readable(conn).await?.is_none() || limit == 0 {
         return Ok(Vec::new());
     }
+    let filter = match listing {
+        Listing::All => "",
+        Listing::Unseen => "AND seen < rev",
+    };
     let mut notices = Vec::new();
     let mut take = limit;
     loop {
@@ -1192,9 +1234,9 @@ async fn list(
         // A tuple comparison can scan every preceding ID in a large telling.
         let rows = sqlx::query(&format!(
             "SELECT id, rev, seen, at, data FROM main.{NOTICES}
-             WHERE rev = ?1 AND id {comparison} ?2
+             WHERE rev = ?1 AND id {comparison} ?2 {filter}
              UNION ALL
-             SELECT id, rev, seen, at, data FROM main.{NOTICES} WHERE rev < ?1
+             SELECT id, rev, seen, at, data FROM main.{NOTICES} WHERE rev < ?1 {filter}
              ORDER BY rev DESC, id DESC LIMIT ?3"
         ))
         .bind(position.rev)
@@ -1496,7 +1538,7 @@ mod tests {
             .await
             .unwrap();
             work.store(0, Ordering::Relaxed);
-            let page = list(&mut conn, Some(Shown { id: 50, rev: 1 }), 10)
+            let page = list(&mut conn, Some(Shown { id: 50, rev: 1 }), 10, Listing::All)
                 .await
                 .unwrap();
             costs.push(work.load(Ordering::Relaxed));
@@ -1504,6 +1546,43 @@ mod tests {
             assert_eq!(page[0].id, 49);
         }
         eprintln!("SQLite instructions for ten entries at 100 and 10,000 notices: {costs:?}");
+        assert!(costs[1] <= costs[0] * 2, "{costs:?}");
+    }
+
+    #[tokio::test]
+    async fn unseen_pages_seek_past_acknowledged_conflicts() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        create(&mut conn).await.unwrap();
+        let work = count_instructions(&mut conn).await;
+        let mut costs = Vec::new();
+        for count in [100, 10000] {
+            sqlx::query(
+                r#"WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
+                INSERT OR IGNORE INTO fongo_app_notices (id, kind, key, rev, seen, at, data)
+                SELECT n, 'conflict', n, 1, n > 10, 0, '{"told":"conflict","collection":"books",
+                    "field":"title","remote_won":false}' FROM rows"#,
+            )
+            .bind(count)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            work.store(0, Ordering::Relaxed);
+            let first = list(&mut conn, None, 5, Listing::Unseen).await.unwrap();
+            let rest = list(
+                &mut conn,
+                Some(Shown { id: count, rev: 1 }),
+                10,
+                Listing::Unseen,
+            )
+            .await
+            .unwrap();
+            costs.push(work.load(Ordering::Relaxed));
+            assert_eq!(first, rest[..5]);
+            assert_eq!(rest.len(), 10);
+            assert_eq!(rest[0].id, 10);
+            assert!(rest.iter().all(|notice| !notice.seen));
+        }
+        eprintln!("SQLite instructions for unseen pages at 100 and 10,000 notices: {costs:?}");
         assert!(costs[1] <= costs[0] * 2, "{costs:?}");
     }
 
