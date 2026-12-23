@@ -347,6 +347,47 @@ async fn file_status_checks_each_reference_once_per_call() {
     assert_eq!(b.status(&[text, text]).await, [FileStatus::Idle; 2]);
 }
 
+#[tokio::test]
+async fn file_status_matches_both_queues_across_pages() {
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    let mut files: Vec<_> = (0..1025u32)
+        .map(|n| FileRef::of(&n.to_be_bytes()))
+        .collect();
+    let mut expected = vec![FileStatus::Idle; files.len()];
+    files[1] = FileRef {
+        size: 5,
+        ..files[0]
+    };
+    for i in [0, 127, 128, 511, 1024] {
+        let file = files[i];
+        sqlx::query("INSERT INTO fongo_client_downloads (library, hash, size, queued_at, requested) VALUES (?, ?, ?, 0, 1)")
+            .bind(&library.0[..]).bind(&file.hash.0[..]).bind(file.size as i64)
+            .execute(&mut a.conn).await.unwrap();
+        expected[i] = to_download(true, None);
+    }
+    // An upload takes precedence over a download for the same reference.
+    for i in [128, 255, 256, 512, 1023] {
+        let file = files[i];
+        sqlx::query(
+            "INSERT INTO fongo_client_uploads (library, hash, size, queued_at) VALUES (?, ?, ?, 0)",
+        )
+        .bind(&library.0[..])
+        .bind(&file.hash.0[..])
+        .bind(file.size as i64)
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+        expected[i] = FileStatus::ToUpload { refused: None };
+    }
+    files.extend_from_within(126..130);
+    expected.extend_from_within(126..130);
+    let start = std::time::Instant::now();
+    assert_eq!(a.status(&files).await, expected);
+    eprintln!("Attachment status took {:?}", start.elapsed());
+}
+
 /// An operation the application runs itself queues its automatic files through `note_files`.
 #[tokio::test]
 async fn note_files_queues_what_an_operation_added_that_is_fetched_automatically() {

@@ -1573,6 +1573,11 @@ the page is empty. Advance even when a file stays queued. Each page reads the
 queue without claiming work. Scan again later for leases that expire behind
 the cursor. Listed files may still need more chunks.
 
+For an attachment list, pass all visible references to `file_status` in one call.
+It reads both queues in one transaction, batches distinct references by hash and
+size, and returns one answer per input in order, including repeats. An upload
+takes precedence if the same reference is also queued for download.
+
 While offline, call `finish_download(conn, replica, library_id, store, now, file)`
 with a clock returning Unix seconds. It checks a queued file without a network
 request, even during backoff. It can finish a complete local copy after the

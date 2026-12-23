@@ -833,33 +833,57 @@ pub async fn file_status(
                 r
             }
         };
-        let mut out = Vec::with_capacity(files.len());
-        // Only reuse answers within this read transaction. Queue keys
-        // include the size as well as the content hash.
         let mut statuses = HashMap::new();
-        for file in files {
-            if let Some(&status) = statuses.get(file) {
-                out.push(status);
-                continue;
+        let distinct: Vec<_> = files
+            .iter()
+            .filter(|&file| statuses.insert(file, FileStatus::Idle).is_none())
+            .collect();
+        for page in distinct.chunks(128) {
+            // Keep binary hashes intact. Each size's array index locates its
+            // 32-byte hash. Drive both primary-key lookups from this short list.
+            let hashes: Vec<u8> = page.iter().flat_map(|file| file.hash.0).collect();
+            let sizes = page
+                .iter()
+                .map(|file| size_of(file))
+                .collect::<Result<Vec<_>, _>>()?;
+            let sizes = serde_json::to_string(&sizes).expect("integer arrays serialise");
+            for queue in [Queue::Uploads, Queue::Downloads] {
+                let rows = sqlx::query(&format!(
+                    "SELECT {}, wanted.key AS position
+                     FROM json_each(?1) AS wanted CROSS JOIN main.{} AS q
+                     WHERE q.library = ?2 AND q.hash = substr(?3, 1 + wanted.key * 32, 32)
+                       AND q.size = wanted.value",
+                    columns(queue),
+                    queue.name()
+                ))
+                .bind(&sizes)
+                .bind(&library.0[..])
+                .bind(&hashes)
+                .fetch_all(&mut *tx)
+                .await?;
+                for row in rows {
+                    let file = page[row.try_get::<i64, _>("position")? as usize];
+                    // As in a single-file lookup, an upload hides any download.
+                    if statuses[file] != FileStatus::Idle {
+                        continue;
+                    }
+                    let r = row_of(queue, &row)?;
+                    let status = match queue {
+                        Queue::Uploads => FileStatus::ToUpload {
+                            refused: refused(r.refusal),
+                        },
+                        Queue::Downloads => FileStatus::ToDownload {
+                            chunks_done: r.chunks_done,
+                            chunks: chunks_of(file),
+                            requested: r.requested,
+                            refused: refused(r.refusal),
+                        },
+                    };
+                    statuses.insert(file, status);
+                }
             }
-            let status = if let Some(r) = row(&mut tx, Queue::Uploads, library, file).await? {
-                FileStatus::ToUpload {
-                    refused: refused(r.refusal),
-                }
-            } else if let Some(r) = row(&mut tx, Queue::Downloads, library, file).await? {
-                FileStatus::ToDownload {
-                    chunks_done: r.chunks_done,
-                    chunks: chunks_of(file),
-                    requested: r.requested,
-                    refused: refused(r.refusal),
-                }
-            } else {
-                FileStatus::Idle
-            };
-            statuses.insert(file, status);
-            out.push(status);
         }
-        Ok::<_, Error>(out)
+        Ok::<_, Error>(files.iter().map(|file| statuses[file]).collect())
     }
     .await;
     tx.rollback().await?;
