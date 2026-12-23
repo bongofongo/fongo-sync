@@ -1848,6 +1848,89 @@ async fn a_clean_restore_discards_the_stale_mark_on_disk() {
     );
 }
 
+/// A restored copy can be newer than the last sync, yet older than the
+/// edits the running scheduler has already seen and started timing.
+#[tokio::test]
+async fn restored_edits_do_not_inherit_deadlines_from_discarded_writes() {
+    let server = TestServer::new();
+    let t = base();
+    for future in [false, true] {
+        let name = if future {
+            "restore-future"
+        } else {
+            "restore-wait"
+        };
+        let mut d = opened_and_synced(&server, name, t).await;
+        let settle = ms(d.scheduler.policy().settle);
+        let now = t + if future {
+            settle
+        } else {
+            ms(d.scheduler.policy().max_wait)
+        };
+        let date = if future { now + 1_000 } else { t };
+        d.device.execute("SAVEPOINT backup").await.unwrap();
+        d.write_at(
+            "INSERT INTO books (title) VALUES ('Romola'), ('Adam Bede')",
+            date,
+        )
+        .await;
+        assert_eq!(
+            d.not_due(&server).await,
+            (Some(t + settle), Due::LocalChanges)
+        );
+        d.device.execute("ROLLBACK TO backup").await.unwrap();
+        d.device.execute("RELEASE backup").await.unwrap();
+
+        d.set_clock(now);
+        d.write_at(
+            "INSERT INTO books (title) VALUES ('Silas Marner')",
+            date.max(now),
+        )
+        .await;
+        let expected = now + settle;
+        assert_eq!(
+            d.schedule().await.next_at,
+            Some(expected),
+            "future={future}"
+        );
+        assert_eq!(
+            d.not_due(&server).await,
+            (Some(expected), Due::LocalChanges)
+        );
+        d.set_clock(expected);
+        assert!(d.ran(&server).await);
+    }
+}
+
+/// A replacement database with the same write count has its own node.
+#[tokio::test]
+async fn a_replacement_node_starts_its_own_settle_delay() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "original-node", t).await;
+    let settle = ms(d.scheduler.policy().settle);
+    let at = t + settle;
+    d.write_at("UPDATE books SET title = 'Romola'", at).await;
+    assert_eq!(d.not_due(&server).await, (Some(at), Due::LocalChanges));
+    let previous = d.device.replica.mark(&mut d.device.conn).await.unwrap();
+
+    let mut replacement = with("replacement-node", t, d.device.credentials.clone()).await;
+    replacement.asked(&server).await.unwrap();
+    replacement
+        .write_at("UPDATE books SET title = 'Felix Holt' WHERE id = 1", at)
+        .await;
+    d.device = replacement.device;
+    let current = d.device.replica.mark(&mut d.device.conn).await.unwrap();
+    assert_ne!(previous.node, current.node);
+    assert_eq!(previous.written, current.written);
+    d.set_clock(at);
+    assert_eq!(d.schedule().await.next_at, Some(at + settle));
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(at + settle), Due::LocalChanges)
+    );
+}
+
 /// Writes made before the last sync began, and still not collected, are not local changes: a
 /// sync that collected nothing leaves them to the next sync on the interval.
 #[tokio::test]

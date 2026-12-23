@@ -384,16 +384,22 @@ struct State {
 struct Seen {
     /// A sync ended since the scheduler was made.
     attempted: bool,
-    /// The earliest write seen yet to be collected since the last sync began, and no later than
-    /// when it was seen. The kernel dates a row by its last write, so a row written again and
-    /// again would otherwise never look old.
-    first_unsent: Option<i64>,
-    /// The date of the latest write seen yet to be collected, and the time it is taken at: its
-    /// date, or where that was after the clock when it was first seen, that reading.
-    last_unsent: Option<(i64, i64)>,
+    waiting: Option<Waiting>,
     /// Notifications counted, and how many of them a sync took.
     notices: u64,
     notices_taken: u64,
+}
+
+/// Deadlines only carry over while the same database counts forward.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    mark: Mark,
+    /// The earliest observed edit, even if the same row is repeatedly rewritten.
+    first: i64,
+    /// The latest write's timestamp and when we first counted it, which can be
+    /// earlier if its timestamp is ahead of the scheduler's clock.
+    dated: i64,
+    last: i64,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -953,8 +959,7 @@ impl Scheduler {
         // A settings change does not start a new wait. Keep the first
         // observation of a repeatedly edited row until a sync covers it.
         if restarted || since(&kept) != since(&state.kept) {
-            state.seen.first_unsent = None;
-            state.seen.last_unsent = None;
+            state.seen.waiting = None;
         }
         if restarted {
             state.switched = None;
@@ -1101,8 +1106,8 @@ impl Scheduler {
             return Next::now(now, Due::Notified);
         }
         let idle = ended.saturating_add(ms(policy.interval));
-        let (at, why) = match unsent_times(seen) {
-            Some((first, last)) => {
+        let (at, why) = match seen.waiting {
+            Some(Waiting { first, last, .. }) => {
                 let local = last
                     .saturating_add(ms(policy.settle))
                     .min(first.saturating_add(ms(policy.max_wait)));
@@ -1297,7 +1302,7 @@ fn since(kept: &Kept) -> Mark {
 
 #[derive(Default)]
 struct PendingWrites {
-    times: Option<(i64, i64)>,
+    times: Option<(Mark, i64, i64)>,
     rewound: bool,
 }
 
@@ -1312,7 +1317,7 @@ async fn unsent(
         Installed::Current | Installed::Suspended(_) => {
             let (current, times) = replica.unsent_since_with_mark(conn, since).await?;
             Ok(PendingWrites {
-                times,
+                times: times.map(|(first, last)| (current, first, last)),
                 rewound: current < *since,
             })
         }
@@ -1322,27 +1327,23 @@ async fn unsent(
 
 /// Takes in the writes an ask found waiting, each taken at its date or, where that is after
 /// `now`, at the first `now` that saw it, for good.
-fn observe_writes(seen: &mut Seen, found: Option<(i64, i64)>, now: i64) {
-    let Some((first, last)) = found else {
-        seen.first_unsent = None;
-        seen.last_unsent = None;
-        return;
-    };
-    let first = first.min(now);
-    seen.first_unsent = Some(seen.first_unsent.map_or(first, |seen| seen.min(first)));
-    // Once a future date has been taken at the time we first saw it,
-    // keep that time even when the clock catches up to the date.
-    let taken = seen
-        .last_unsent
-        .filter(|(date, _)| *date == last)
-        .map_or(last, |(_, taken)| taken)
-        .min(now);
-    seen.last_unsent = Some((last, taken));
-}
-
-/// The earliest and latest waiting writes, at the times an ask took them in.
-fn unsent_times(seen: &Seen) -> Option<(i64, i64)> {
-    Some((seen.first_unsent?, seen.last_unsent?.1))
+fn observe_writes(seen: &mut Seen, found: Option<(Mark, i64, i64)>, now: i64) {
+    seen.waiting = found.map(|(mark, first, dated)| {
+        // A restore can roll back edits we timed even when the count is
+        // still ahead of the last sync. A new node is incomparable too.
+        let previous = seen.waiting.filter(|old| mark >= old.mark);
+        let first = previous.map_or(first, |old| old.first.min(first)).min(now);
+        let last = previous
+            .filter(|old| old.dated == dated)
+            .map_or(dated, |old| old.last)
+            .min(now);
+        Waiting {
+            mark,
+            first,
+            dated,
+            last,
+        }
+    });
 }
 
 /// Times recorded after `now` become `now`, and a stop recorded with no time is taken at `now`:
@@ -1474,8 +1475,7 @@ impl Run {
         }
         let seen = &mut state.seen;
         seen.attempted = true;
-        seen.first_unsent = None;
-        seen.last_unsent = None;
+        seen.waiting = None;
         seen.notices_taken = seen.notices_taken.max(notices);
         let now = scheduler.now();
         let next = state.next_generation();

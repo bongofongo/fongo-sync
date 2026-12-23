@@ -944,9 +944,11 @@ check deadlines and preserves retry delays recorded during the wait.
 If `Scheduler::sync_if_due` sees a saved write count ahead of the database
 on the same node, it discards that mark, even when there are no pending
 edits. This keeps edits after a database restore due when their count
-reaches the old mark again. A `Scheduler::schedule` preview leaves the file
-unchanged. If the count has already caught up before the first automatic
-check, the scheduler cannot detect the restore from the count alone.
+reaches the old mark again. When the write count drops below the count
+of edits already waiting, or the database node changes, the scheduler
+recalculates deadlines from the current edits. A `Scheduler::schedule`
+preview leaves the file unchanged. If the count has already caught up
+before the first automatic check, the scheduler cannot detect the restore from the count alone.
 Call `Scheduler::notified` after restoring a backup to request a sync.
 
 An app can call `Library::settle` while offline and check `Library::notices` for rows held
