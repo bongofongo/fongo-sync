@@ -395,6 +395,37 @@ async fn a_refusal_of_standing_stops_automatic_sync_until_one_asked_for_succeeds
     assert_eq!(d.not_due(&server).await.1, Due::Idle);
 }
 
+#[tokio::test]
+async fn a_disconnected_renewal_check_waits_another_interval_even_after_reopen() {
+    let server = TestServer::new();
+    let t = base();
+    let interval = ms(SchedulePolicy::default().interval);
+    let mut d = opened_and_synced(&server, "lapse-disconnected", t).await;
+    for stop in [Stop::LibraryLapsed, Stop::NotEntitled] {
+        let start = d.clock.load(Ordering::SeqCst);
+        d.scheduler.stop(stop).await;
+        d.set_clock(start + interval / 2);
+        server.drop_at(fongo_sync_testkit::Endpoint::Read, 1);
+        assert!(matches!(d.asked(&server).await, Err(Error::Transport(_))));
+        assert_eq!(d.schedule().await.next_at, Some(start + interval));
+        d.set_clock(start + interval);
+        server.drop_at(fongo_sync_testkit::Endpoint::Read, 1);
+        assert!(matches!(d.if_due(&server).await, Err(Error::Transport(_))));
+        let requests = server.requests();
+        let next = start + 2 * interval;
+        assert_eq!(d.schedule().await.next_at, Some(next));
+        assert_eq!(d.status(), Status::Stopped(stop));
+        d.reopen("1.0");
+        d.scheduler.notified();
+        d.set_clock(next - 1);
+        assert_eq!(d.not_due(&server).await, (Some(next), Due::Stopped));
+        assert_eq!(server.requests(), requests);
+        d.set_clock(next);
+        assert!(d.ran(&server).await);
+        assert_eq!(d.status(), Status::Idle);
+    }
+}
+
 /// A lapse can be put right from another device, so a sync checks again on the interval, and
 /// the first that succeeds ends the stop.
 #[tokio::test]

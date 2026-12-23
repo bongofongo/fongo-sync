@@ -832,6 +832,11 @@ After `Run::switched_to`, calling `Scheduler::stop` or `Scheduler::forget` saves
 the decision for the destination immediately, even while its first sync runs.
 Resuming a stop from the previous library has no effect on the destination.
 
+While a library waits for renewal, automatic sync checks again every
+`SchedulePolicy::interval`. If that check loses its connection, the scheduler
+keeps the renewal status and waits another interval before checking again,
+even across an app restart. A successful sync clears the stop.
+
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
 the settings and write count saved by the service. This leaves pending notifications

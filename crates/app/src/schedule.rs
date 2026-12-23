@@ -187,7 +187,8 @@ impl Stop {
     }
 
     /// Whether a sync checks again every [`SchedulePolicy::interval`] while it stands, since it
-    /// can be put right from another device.
+    /// can be put right from another device. If the check fails transiently, the
+    /// next check waits another interval from the end of that attempt.
     pub fn rechecks(self) -> bool {
         matches!(self, Stop::NotEntitled | Stop::LibraryLapsed)
     }
@@ -1033,9 +1034,17 @@ impl Scheduler {
         if let Some(stop) = self.stop_of(kept) {
             return Next {
                 at: stop.rechecks().then(|| {
-                    kept.stopped_at
-                        .unwrap_or(now)
-                        .saturating_add(ms(policy.interval))
+                    let interval = ms(policy.interval);
+                    let due = kept.stopped_at.unwrap_or(now).saturating_add(interval);
+                    // A failed recheck leaves the refusal in force. Its original
+                    // deadline has passed, so time the next check from this attempt.
+                    // Manual failures before the first deadline leave it alone.
+                    match kept.ended_at {
+                        Some(end) if kept.failures > 0 && end >= due => {
+                            end.saturating_add(interval)
+                        }
+                        _ => due,
+                    }
                 }),
                 why: Due::Stopped,
                 backoff: None,
