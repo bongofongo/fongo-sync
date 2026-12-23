@@ -65,7 +65,7 @@ pub struct Synced {
     pub busy_retries: u32,
     /// The library a move that stopped before its switch went to, where [`Library::sync_stored`]
     /// finished it: the device now syncs with it, and the rounds are its. Start the schedule anew
-    /// ([`crate::Scheduler::anew`]).
+    /// ([`crate::Scheduler::anew`]) unless [`crate::Run::switched_to`] handled the switch.
     pub moved_to: Option<fongo_sync_client::protocol::LibraryId>,
 }
 

@@ -749,6 +749,49 @@ async fn an_unavailable_destination_retries_after_the_old_library_is_deleted() {
     }
 }
 
+#[tokio::test]
+async fn a_destination_stop_survives_the_automatic_switch_and_restart() {
+    use fongo_sync_app::{Due, Scheduler};
+
+    let server = Server::default();
+    let (a, _b) = pair(&server, "scheduled-move").await;
+    let from = a.on().await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let to = a.next().await.credentials.library_id();
+    server.refuse(to, ErrorCode::DeviceRemoved);
+    let scheduler = Scheduler::new(&a.dir, from, "1.0");
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    let result = scheduler
+        .sync_if_due_with_run(&mut conn, replica, async |_, run| {
+            a.library
+                .sync_stored_with_switch(
+                    &server,
+                    &a.store,
+                    || server.time(),
+                    &mut (),
+                    |id| run.switched_to(id),
+                )
+                .await
+        })
+        .await;
+    assert!(matches!(result, Err(SyncError::Client(_))));
+    assert_eq!(a.on().await, to);
+    drop(scheduler);
+    let reopened = Scheduler::new(&a.dir, to, "1.0");
+    let schedule = reopened
+        .schedule(&mut conn, replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(schedule.why, Some(Due::Stopped));
+    assert_eq!(
+        schedule.stopped_by,
+        Some(fongo_sync_app::Stop::DeviceRemoved)
+    );
+}
+
 /// The switch is durable before the first sync with the destination. An app
 /// needs the new library ID even if that sync cannot return a report.
 #[tokio::test]

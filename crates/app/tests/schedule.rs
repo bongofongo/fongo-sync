@@ -1175,6 +1175,84 @@ async fn another_librarys_schedule_is_not_this_ones() {
     drop(c);
 }
 
+#[tokio::test]
+async fn a_cancelled_switched_run_starts_the_destination_backoff_from_one() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = device(&server, "switch-cancel", t).await;
+    assert!(d.unreachable().await.is_err());
+    let joined = LibraryId([5; 16]);
+    let Device { conn, replica, .. } = &mut d.device;
+    let mut run = d.scheduler.begin(conn, replica).await.unwrap();
+    run.switched_to(joined);
+    drop(run);
+    assert_eq!(kept(&d)["library"], joined.to_hex());
+    let schedule = d.schedule().await;
+    assert_eq!(schedule.why, Some(Due::Retry));
+    assert_eq!(schedule.backoff.unwrap().failures, 1);
+    assert_eq!(
+        schedule.next_at,
+        Some(t + ms(SchedulePolicy::default().first_backoff))
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_switched_run_keeps_its_destination_while_waiting_for_the_lock() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "switch-locked", base()).await;
+    let joined = LibraryId([5; 16]);
+    let Device { conn, replica, .. } = &mut d.device;
+    let mut run = d.scheduler.begin(conn, replica).await.unwrap();
+    run.switched_to(joined);
+    let lock = std::fs::File::create(d.dir.join(SCHEDULE_LOCK_FILE)).unwrap();
+    lock.try_lock().unwrap();
+    drop(run);
+    drop(lock);
+    eventually(|| matches!(d.status(), Status::Failing(_))).await;
+    assert_eq!(kept(&d)["library"], joined.to_hex());
+    assert_eq!(kept(&d)["failures"], 1);
+}
+
+#[tokio::test]
+async fn a_successful_switched_run_preserves_the_setting_and_opens_the_destination() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "switch-success", base()).await;
+    let joined = LibraryId([5; 16]);
+    let Device { conn, replica, .. } = &mut d.device;
+    let mut run = d.scheduler.begin(conn, replica).await.unwrap();
+    run.switched_to(joined);
+    d.scheduler.set_automatic(false).await.unwrap();
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(kept(&d)["library"], joined.to_hex());
+    assert!(!d.schedule().await.automatic);
+    d.scheduler.set_automatic(true).await.unwrap();
+    assert_eq!(d.schedule().await.why, Some(Due::Open));
+}
+
+#[tokio::test]
+async fn a_switched_run_respects_a_later_join_in_another_process() {
+    let server = TestServer::new();
+    for same in [true, false] {
+        let mut d = opened_and_synced(&server, "switch-beside", base()).await;
+        let mut other = Other::start(&d);
+        let joined = LibraryId([5; 16]);
+        let Device { conn, replica, .. } = &mut d.device;
+        let mut run = d.scheduler.begin(conn, replica).await.unwrap();
+        run.switched_to(joined);
+        let later = if same { joined } else { LibraryId([7; 16]) };
+        other.tell(&format!("anew {}", later.to_hex()));
+        other.tell("stop");
+        let saved = kept(&d);
+        run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+        assert_eq!(kept(&d), saved);
+        if same {
+            assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+        } else {
+            assert_eq!(d.scheduler.health().borrow().file, FileState::LeftBehind);
+        }
+    }
+}
+
 /// A sync of the library the device left, ending after the schedule started anew or was
 /// forgotten, records nothing in it.
 #[tokio::test]

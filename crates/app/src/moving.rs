@@ -232,9 +232,10 @@ impl<H: Hooks> Library<H> {
     /// fails or is cancelled. A normal sync of an already switched library does
     /// not call it.
     ///
-    /// The callback runs under the library's turn and sync lock. Keep it brief,
-    /// for example by saving the ID to use with [`crate::Scheduler::anew`] after
-    /// the call. If the switch itself is interrupted, check the store on reopen.
+    /// The callback runs under the library's turn and sync lock. Keep it brief.
+    /// With [`crate::Scheduler::sync_if_due_with_run`] or [`crate::Scheduler::begin`],
+    /// pass `|id| run.switched_to(id)` so the destination keeps its retry delay
+    /// or stop. If the switch itself is interrupted, check the store on reopen.
     pub async fn sync_stored_with_switch<T: Transport, S: CredentialStore, A: Apply>(
         &self,
         transport: &T,

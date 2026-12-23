@@ -805,12 +805,29 @@ and an error for a temporary read failure.
 
 A stored sync can finish a move and then fail on its first request to the new
 library. Use `Library::sync_stored_with_switch` to learn the destination even
-when there is no successful `Synced` report. Its final argument is a callback
-such as `|id| switched = Some(id)`. It runs under the sync lock after the store
-confirms the switch and before syncing the destination. Save the ID and handle
-the switch with `Scheduler::anew` before propagating any sync error. On restart,
-read the active identity from the store. A later sync of an already switched
-library does not repeat the callback.
+when there is no successful `Synced` report. The callback runs under the sync
+lock after the store confirms the switch and before syncing the destination.
+On restart, read the active identity from the store. A later sync of an already
+switched library does not repeat the callback.
+
+For automatic sync, pass the switch to the running scheduler so the destination
+keeps its own retry delay or stop, including if the sync is cancelled.
+
+```rust
+let result = scheduler
+    .sync_if_due_with_run(&mut conn, library.replica(), async |_, run| {
+        library
+            .sync_stored_with_switch(&server, &store, now, &mut apply, |id| run.switched_to(id))
+            .await
+    })
+    .await;
+```
+
+For a manual sync, use the same callback with the run from `Scheduler::begin`
+and pass the result to `Run::end`. In both cases the run handles the schedule
+change. Calling `Scheduler::anew` again can erase the destination’s refusal.
+A successful switch leaves an opening sync due because the new library may
+use another server. A schedule already started by another process takes precedence.
 
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using

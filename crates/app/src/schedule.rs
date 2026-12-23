@@ -476,6 +476,21 @@ impl Scheduler {
     where
         E: SyncFailure + From<sqlite::Error>,
     {
+        self.sync_if_due_with_run(conn, replica, async move |conn, _| sync(conn).await)
+            .await
+    }
+
+    /// Like [`Self::sync_if_due`], also giving the sync its run so it can
+    /// report an identity switch through [`Run::switched_to`].
+    pub async fn sync_if_due_with_run<T, E>(
+        &self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        sync: impl AsyncFnOnce(&mut SqliteConnection, &mut Run) -> Result<T, E>,
+    ) -> Result<IfDue<T>, E>
+    where
+        E: SyncFailure + From<sqlite::Error>,
+    {
         self.locked(|s, lock| s.refresh(lock)).await;
         if !self.installed(conn, replica).await? {
             return Ok(IfDue::Off);
@@ -506,8 +521,8 @@ impl Scheduler {
                 Begun::Off => return Ok(IfDue::Off),
             }
         };
-        let run = run.started(conn, replica).await;
-        let result = sync(conn).await;
+        let mut run = run.started(conn, replica).await;
+        let result = sync(conn, &mut run).await;
         run.end(&result).await;
         result.map(IfDue::Ran)
     }
@@ -927,6 +942,7 @@ impl Scheduler {
         self.publish(state);
         Run {
             scheduler: self.handle(),
+            switched: None,
             started: None,
             began: false,
             ended: false,
@@ -1258,6 +1274,8 @@ fn normalize(kept: &mut Kept, now: i64) -> bool {
 #[must_use = "a run dropped without its end counts as failed"]
 pub struct Run {
     scheduler: Scheduler,
+    /// Destination and the notification count when the switch was confirmed.
+    switched: Option<Box<(LibraryId, u64)>>,
     /// The mark of the local writes as the sync began.
     started: Option<Mark>,
     /// Whether the sync began: a run dropped before counts as none.
@@ -1279,6 +1297,15 @@ impl Run {
         };
         self.began = true;
         self
+    }
+
+    /// Use as the callback of [`crate::Library::sync_stored_with_switch`].
+    /// At the end of this run, start the destination schedule as [`Scheduler::anew`]
+    /// would and keep any refusal or retry delay there, including on cancellation.
+    /// A successful switch leaves an opening sync due since a destination on
+    /// another server may still need its first sync. Do not also call `anew`.
+    pub fn switched_to(&mut self, library: LibraryId) {
+        self.switched = Some(Box::new((library, self.scheduler.state().seen.notices)));
     }
 
     /// Records how the sync ended: a success resets the back-off and ends a stop recorded before
@@ -1307,7 +1334,35 @@ impl Run {
         let mut state = scheduler.state();
         state.running = false;
         scheduler.take_in(&mut state, lock);
-        if state.epoch != self.epoch || ended == Some(Ended::NoAttempt) {
+        if state.epoch != self.epoch {
+            scheduler.publish(&state);
+            return;
+        }
+        let mut notices = self.notices;
+        let mut newer_stop = state.stops != self.stops;
+        if let Some(&(library, before)) = self.switched.as_deref() {
+            // Adopt a destination another process already scheduled. A
+            // subsequent join to a third library must also survive this run.
+            let mut destination = state.clone();
+            scheduler.start_anew(&mut destination, library);
+            if scheduler.take_in(&mut destination, lock) {
+                *state = destination;
+                scheduler.publish(&state);
+                return;
+            }
+            if matches!(state.file, FileState::LeftBehind | FileState::Newer) {
+                scheduler.publish(&state);
+                return;
+            }
+            destination.seen.notices = state.seen.notices.saturating_sub(before);
+            *state = destination;
+            notices = 0;
+            newer_stop = false;
+            if matches!(ended, None | Some(Ended::NoAttempt)) {
+                scheduler.keep(&mut state, "could not record the new library's schedule");
+                return;
+            }
+        } else if ended == Some(Ended::NoAttempt) {
             scheduler.publish(&state);
             return;
         }
@@ -1315,10 +1370,9 @@ impl Run {
         seen.attempted = true;
         seen.first_unsent = None;
         seen.last_unsent = None;
-        seen.notices_taken = seen.notices_taken.max(self.notices);
+        seen.notices_taken = seen.notices_taken.max(notices);
         let now = scheduler.now();
         let next = state.next_generation();
-        let newer_stop = state.stops != self.stops;
         let kept = &mut state.kept;
         if let Some(mark) = self.started {
             kept.started = Some(KeptMark::of(mark));
@@ -1365,6 +1419,7 @@ impl Drop for Run {
             Ok(runtime) => {
                 let run = Run {
                     scheduler: self.scheduler.handle(),
+                    switched: self.switched.take(),
                     started: self.started,
                     began: self.began,
                     ended: true,
