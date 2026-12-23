@@ -1127,6 +1127,28 @@ async fn a_library_without_the_kernel_does_not_sync() {
     assert_eq!(server.requests(), requests);
 }
 
+#[tokio::test]
+async fn a_disconnected_library_stays_off_while_another_connection_writes() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let a = shelf_with("off-busy", first, (), |config| {
+        config.rounds.busy_retries = 0;
+        config.rounds.busy_timeout = Duration::ZERO;
+    })
+    .await;
+    let mut writer = a.conn().await;
+    a.library.replica().uninstall(&mut writer).await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let requests = server.requests();
+    let off = a.sync(&server).await.unwrap_err();
+    sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+    assert!(matches!(off, SyncError::Off), "{off:?}");
+    assert_eq!(server.requests(), requests);
+}
+
 /// The server, with the first read of a sync stopped until the test lets it go.
 struct Gated {
     server: TestServer,

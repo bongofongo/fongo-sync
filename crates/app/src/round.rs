@@ -9,7 +9,7 @@ use fongo_sync_client::{Apply, Credentials, Error as ClientError, Pace, SyncRepo
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
-use crate::library::{Hooks, Library, Problem, Step};
+use crate::library::{Hooks, Library, Problem, Step, kernel_present};
 use crate::notices::{self, NoticesError};
 use crate::schedule::{Ended, Stop, SyncFailure};
 
@@ -274,6 +274,8 @@ impl<H: Hooks> Library<H> {
     /// that finds the database locked is made again after a wait doubling from
     /// [`Rounds::busy_backoff`], up to [`Rounds::busy_retries`] times, as is one the client
     /// reports [`ClientError::ResolvedMeanwhile`] for.
+    /// If preparation finds the database locked but can still read that the kernel tables
+    /// are gone, sync returns [`SyncError::Off`] without retrying.
     ///
     /// After the client finishes, saving the report gets its own busy retries
     /// under the same policy. These retry only the local transaction. A failure
@@ -384,7 +386,14 @@ impl<H: Hooks> Library<H> {
             .await
         {
             Ok(collected) => collected,
-            Err(error @ SyncError::Prepare(Problem::Busy)) => return Tried::Busy(error),
+            Err(error @ SyncError::Prepare(Problem::Busy)) => {
+                // A writer can prevent preparation even after another process
+                // removed sync. Retry unless a read confirms it is off.
+                return match kernel_present(conn).await {
+                    Ok(false) => Tried::Failed(SyncError::Off),
+                    _ => Tried::Busy(error),
+                };
+            }
             Err(SyncError::Client(error)) if client_busy(&error) => {
                 return Tried::Busy(SyncError::Client(error));
             }
