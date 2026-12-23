@@ -336,10 +336,7 @@ enum Begun {
     /// The last sync's mark changed while SQLite was being read.
     Recheck,
     Due(Run),
-    NotDue {
-        next_at: Option<i64>,
-        why: Due,
-    },
+    NotDue(Next),
     Running,
     Off,
 }
@@ -520,7 +517,12 @@ impl Scheduler {
             {
                 Begun::Recheck => continue,
                 Begun::Due(run) => break run,
-                Begun::NotDue { next_at, why } => return Ok(IfDue::NotDue { next_at, why }),
+                Begun::NotDue(next) => {
+                    return Ok(IfDue::NotDue {
+                        next_at: next.at,
+                        why: next.why,
+                    });
+                }
                 Begun::Running => return Ok(IfDue::Running),
                 Begun::Off => return Ok(IfDue::Off),
             }
@@ -988,8 +990,16 @@ impl Scheduler {
             ended: false,
             epoch: state.epoch,
             stops: state.stops,
-            began_at: now,
-            checking_renewal: self.stop_of(&state.kept).is_some_and(Stop::rechecks),
+            renewal: if self.stop_of(&state.kept).is_some_and(Stop::rechecks) {
+                match state.kept.stopped_at {
+                    Some(at) if now >= at.saturating_add(ms(self.policy.interval)) => {
+                        RenewalCheck::DueSince(at)
+                    }
+                    _ => RenewalCheck::Early,
+                }
+            } else {
+                RenewalCheck::None
+            },
             notices: state.seen.notices,
         }
     }
@@ -1024,12 +1034,9 @@ impl Scheduler {
         let next = self.decide(&state.kept, &state.seen, now);
         match next.at {
             Some(at) if at <= now => Begun::Due(self.start(&mut state, now)),
-            at => {
+            _ => {
                 self.publish(&state);
-                Begun::NotDue {
-                    next_at: at,
-                    why: next.why,
-                }
+                Begun::NotDue(next)
             }
         }
     }
@@ -1313,6 +1320,15 @@ fn normalize(kept: &mut Kept, now: i64) -> bool {
     changed
 }
 
+/// Only the interval that was due at the start of a check stays due
+/// across a clock correction. Another process can start a new interval.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenewalCheck {
+    None,
+    Early,
+    DueSince(i64),
+}
+
 /// A sync that began through a [`Scheduler`]: while it lives the scheduler answers that one runs.
 #[must_use = "a run dropped without its end counts as failed"]
 pub struct Run {
@@ -1324,9 +1340,7 @@ pub struct Run {
     ended: bool,
     epoch: u64,
     stops: u64,
-    checking_renewal: bool,
-    /// A renewal deadline can pass before a clock correction during the run.
-    began_at: i64,
+    renewal: RenewalCheck,
     notices: u64,
 }
 
@@ -1403,7 +1417,7 @@ impl Run {
                 return;
             }
         } else if ended == Some(Ended::NoAttempt)
-            || (self.checking_renewal
+            || (self.renewal != RenewalCheck::None
                 && state.kept.stopped.is_none()
                 && match ended {
                     Some(Ended::Failed) => true,
@@ -1448,7 +1462,8 @@ impl Run {
                 // manual failure must leave the automatic deadline alone.
                 if scheduler.stop_of(kept).is_some_and(Stop::rechecks)
                     && kept.stopped_at.is_none_or(|at| {
-                        self.began_at.max(now) >= at.saturating_add(ms(scheduler.policy.interval))
+                        self.renewal == RenewalCheck::DueSince(at)
+                            || now >= at.saturating_add(ms(scheduler.policy.interval))
                     })
                 {
                     kept.stopped_at = Some(now);
@@ -1486,8 +1501,7 @@ impl Drop for Run {
                     ended: true,
                     epoch: self.epoch,
                     stops: self.stops,
-                    checking_renewal: self.checking_renewal,
-                    began_at: self.began_at,
+                    renewal: self.renewal,
                     notices: self.notices,
                 };
                 drop(runtime.spawn_blocking(move || run.record(ended, &Lock::wait(file, wait))));

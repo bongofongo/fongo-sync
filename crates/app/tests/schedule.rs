@@ -2105,6 +2105,31 @@ async fn a_change_takes_in_what_another_process_wrote_first() {
     assert_eq!(kept(&d)["only_when_asked"], true);
 }
 
+/// The clock is corrected during the first check. A second process
+/// has already retried on the corrected clock when the first times out.
+#[tokio::test]
+async fn a_late_timeout_respects_the_renewal_deadline_set_after_clock_correction() {
+    let server = TestServer::new();
+    let t = base();
+    let interval = ms(SchedulePolicy::default().interval);
+    let mut d = opened_and_synced(&server, "renewal-adjusted", t).await;
+    d.scheduler.stop(Stop::LibraryLapsed).await;
+    d.set_clock(t + DAY);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    d.set_clock(t + interval);
+    let mut other = Other::start(&d);
+    other.tell("failed");
+    let next = t + 2 * interval;
+    assert_eq!(d.schedule().await.next_at, Some(next));
+    d.set_clock(next - 1);
+    run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+    d.reopen("1.0");
+    assert_eq!(d.not_due(&server).await, (Some(next), Due::Stopped));
+    d.set_clock(next);
+    assert!(d.ran(&server).await);
+}
+
 /// A transient failure in another process is not a new refusal.
 #[tokio::test]
 async fn a_success_clears_a_lapse_even_if_another_process_failed_its_renewal_check() {

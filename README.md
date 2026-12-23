@@ -855,8 +855,10 @@ While a library waits for renewal, automatic sync checks again every
 `SchedulePolicy::interval`. If that check loses its connection, the scheduler
 keeps the renewal status and waits another interval before checking again,
 even if the clock moves back during the check or the app restarts.
-A manual sync that loses its connection before
-the deadline leaves that deadline in place. A successful sync clears the stop.
+If another process already scheduled a retry after the clock changed,
+an older check that times out before that retry leaves its deadline in place.
+The same applies to a manual sync that loses its connection before the deadline.
+A successful sync clears the stop.
 If two processes check the same lapse and one clears it, a delayed renewal
 refusal, timeout or cancellation of the other check leaves the successful
 schedule intact. A new attempt that fails still triggers backoff. A separate
