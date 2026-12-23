@@ -621,7 +621,9 @@ impl Scheduler {
     /// Turns automatic sync on or off for this device alone. Off, the device syncs only when
     /// asked. [`Scheduler::forget`] forgets the setting. The setting holds from now on even where
     /// it could not be written, which the error says. Repeating the call or checking
-    /// for a due sync retries the write. If another process writes first, its schedule
+    /// for a due sync retries the write. Repeating the setting repairs a partial
+    /// schedule, and repeating "off" recreates a missing file so the setting
+    /// survives a restart. If another process writes first, its schedule
     /// is taken in before applying any new setting. It cannot be changed while
     /// [`SCHEDULE_FILE`] is a newer build's
     /// ([`FileState::Newer`]) or another library's ([`FileState::LeftBehind`]).
@@ -642,7 +644,12 @@ impl Scheduler {
             self.publish(&state);
             return Err(std::io::Error::other(refused));
         }
-        if state.kept.only_when_asked != on && state.file != FileState::NotWritten {
+        // A partial schedule may disagree with the setting retained in
+        // memory. With no file a restart defaults to automatic sync on.
+        if state.kept.only_when_asked != on
+            && state.file == FileState::Written
+            && (on || self.shared.dir.join(SCHEDULE_FILE).is_file())
+        {
             self.publish(&state);
             return Ok(());
         }

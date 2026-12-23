@@ -4020,3 +4020,33 @@ async fn repeating_an_unsaved_setting_retries_the_write() {
     d.reopen("1.0");
     assert_eq!(d.idle_sync().await, IfDue::Off);
 }
+
+/// Disabling sync again is an explicit save even if an earlier choice
+/// still holds in memory. A restart has only the file to go by.
+#[tokio::test]
+async fn repeating_off_repairs_a_partial_or_missing_schedule() {
+    let server = TestServer::new();
+    for missing in [false, true] {
+        let mut d = opened_and_synced(&server, &format!("save-off-{missing}"), base()).await;
+        d.scheduler.stop(Stop::DeviceRemoved).await;
+        d.scheduler.set_automatic(false).await.unwrap();
+        let path = d.dir.join(SCHEDULE_FILE);
+        if missing {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            let mut damaged = kept(&d);
+            damaged["only_when_asked"] = false.into();
+            damaged["started"] = "invalid".into();
+            std::fs::write(&path, damaged.to_string()).unwrap();
+        }
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+        d.scheduler.set_automatic(false).await.unwrap();
+        d.reopen("1.0");
+        assert_eq!(d.idle_sync().await, IfDue::Off, "missing={missing}");
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+        assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+        let saved = d.file().unwrap();
+        d.scheduler.set_automatic(false).await.unwrap();
+        assert_eq!(d.file().unwrap(), saved);
+    }
+}

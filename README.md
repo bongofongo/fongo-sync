@@ -972,7 +972,10 @@ On Unix the scheduler syncs the state directory after replacing the schedule
 file. If that step fails, the new file can already be visible while health
 reports `FileState::NotWritten`. The setting still applies in memory. Calling
 `Scheduler::set_automatic` again with the same value retries the save, as
-does the next automatic sync check.
+does the next automatic sync check. Explicitly saving the setting also
+repairs a partial schedule. If the schedule file has disappeared, calling
+`set_automatic(false)` again recreates it so automatic sync remains off
+after a restart.
 
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
