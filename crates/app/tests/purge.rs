@@ -3452,6 +3452,15 @@ mod directory_store {
 
     #[tokio::test]
     async fn reopen_a_partial_on_disk_and_resume_only_the_missing_chunk() {
+        resume_from_disk(false).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_forgets_a_lost_prefix_without_recreating_it_on_disk() {
+        resume_from_disk(true).await;
+    }
+
+    async fn resume_from_disk(lose_prefix: bool) {
         let bytes = vec![27; fongo_sync_client::protocol::FILE_CHUNK_LEN + 17];
         let (server, a, b, source, file) = synced_cover(&bytes).await;
         let clock = || server.time();
@@ -3494,6 +3503,29 @@ mod directory_store {
                 matches!(page.as_slice(), [(found, FileStatus::ToDownload { chunks_done: 1, chunks: 2, .. })] if *found == file)
             );
             assert!(target.open(&file).await.unwrap().is_none());
+            if lose_prefix {
+                // Restore only the queue, losing the prefix saved by recovery.
+                let mut files = std::fs::read_dir(dir.path()).unwrap();
+                let part = files.next().unwrap().unwrap().path();
+                assert_eq!(part.extension().unwrap(), "part");
+                assert!(files.next().is_none());
+                std::fs::remove_file(part).unwrap();
+                let page = library
+                    .recover_downloads(credentials.library_id(), &target, clock, None, 1)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(page.as_slice(), [(found, FileStatus::ToDownload { chunks_done: 0, chunks: 2, .. })] if *found == file)
+                );
+                assert!(
+                    library
+                        .recover_downloads(credentials.library_id(), &target, clock, None, 1)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            }
             assert_eq!(server.requests(), requests);
         }
         let target = DirectoryStore::new(dir.path()).await.unwrap();
@@ -3509,11 +3541,18 @@ mod directory_store {
         .await
         .unwrap();
         assert_eq!(received.done, 1);
+        let layout = file.layout().unwrap();
+        let expected = layout.stored_chunk_len(1).unwrap()
+            + if lose_prefix {
+                layout.stored_chunk_len(0).unwrap()
+            } else {
+                0
+            };
+        assert_eq!(received.bytes, expected);
         assert_eq!(
-            received.bytes,
-            file.layout().unwrap().stored_chunk_len(1).unwrap()
+            server.count(Endpoint::ChunkDown),
+            if lose_prefix { 3 } else { 2 }
         );
-        assert_eq!(server.count(Endpoint::ChunkDown), 2);
         assert_eq!(contents(&target, file).await, bytes);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }

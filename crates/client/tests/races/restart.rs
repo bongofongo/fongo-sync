@@ -176,6 +176,51 @@ impl FileStore for Disk<'_> {
 }
 
 #[tokio::test]
+async fn download_resets_a_missing_prefix_before_metadata_fails() {
+    let dir = support::scratch("lost-prefix");
+    let (server, mut b, file, data) = scene_in(&dir, SEED, TWO_CHUNKS).await;
+    let disk = Disk { dir: &dir, stop: 0 };
+    let run = async |dev: &mut super::Dev| {
+        download(
+            &mut dev.conn,
+            &dev.replica,
+            &server,
+            &dev.credentials,
+            &disk,
+            || server.time(),
+            1,
+        )
+        .await
+    };
+    server.fail_if(|r| r.target.ends_with("/chunks/1"));
+    assert!(matches!(
+        run(&mut b).await,
+        Err(fongo_sync_client::Error::Transport(_))
+    ));
+    server.behave();
+    assert!(matches!(
+        b.status(&file).await,
+        FileStatus::ToDownload { chunks_done: 1, .. }
+    ));
+    fs::remove_file(&disk.parts()[0]).unwrap();
+
+    server.fail_if(|r| r.target.contains("/blobs/"));
+    assert!(matches!(
+        run(&mut b).await,
+        Err(fongo_sync_client::Error::Transport(_))
+    ));
+    server.behave();
+    assert!(matches!(
+        b.status(&file).await,
+        FileStatus::ToDownload { chunks_done: 0, .. }
+    ));
+    assert!(disk.parts().is_empty());
+
+    assert_eq!(run(&mut b).await.unwrap().done, 1);
+    assert_eq!(fs::read(dir.join("cover")).unwrap(), data);
+}
+
+#[tokio::test]
 async fn recover_after_process_exit() {
     if let Some(dir) = std::env::var_os(CHILD) {
         let dir = Path::new(&dir);

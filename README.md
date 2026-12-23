@@ -1951,7 +1951,12 @@ check a released partial that contains the full file, even if the queue
 never recorded its final chunk. If the extra bytes fail verification,
 the next online transfer resumes from the recorded progress and checks
 the whole file before accepting it.
-It never requests an on-demand file or creates state for a new library.
+If the store reports a released partial missing through `reopen_partial`,
+offline recovery clears its recorded progress and removes it from later
+recovery scans. The download stays queued with its original retry deadline.
+An online retry can start from the first chunk.
+
+`finish_download` never requests an on-demand file or creates state for a new library.
 An existing queue from an older build may need a layout upgrade. Check `FileStore::open` before showing
 the attachment because `FileStatus::Idle` can also mean nothing is queued.
 A live lease returns `FileStatus::Downloading`. After a crash, offline recovery

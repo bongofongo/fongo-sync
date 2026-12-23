@@ -913,6 +913,23 @@ pub async fn finish_download<S: FileStore>(
             Claimed::Mine(claim) => {
                 let result = match prepare(&run, conn, store, &row, &claim).await {
                     Ok(Prepared::Ended(outcome)) => Ok(outcome),
+                    Ok(Prepared::Missing) => {
+                        // Nothing left to inspect offline. Keep the download
+                        // and its retry deadline, but retire the missing token.
+                        sqlx::query(&format!(
+                            "UPDATE main.fongo_client_downloads
+                                SET lease_owner = NULL, partial = NULL, chunks_done = 0
+                              WHERE {KEY} AND lease_owner IS ?4 AND partial IS ?5 AND accepting = 0"
+                        ))
+                        .bind(&library.0[..])
+                        .bind(&file.hash.0[..])
+                        .bind(size_of(&file)?)
+                        .bind(&run.token[..])
+                        .bind(&claim.token.0[..])
+                        .execute(&mut *conn)
+                        .await?;
+                        return status(conn, library, file).await;
+                    }
                     Ok(Prepared::Continue(..)) => {
                         // Need more bytes. Preserve the original wait and try count.
                         queue::release(conn, Queue::Downloads, library, &file, &run.token).await?;
@@ -1072,6 +1089,12 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let (file, library, token) = (row.file, run.library, &claim.token);
     let (local, done) = match prepare(run, conn, store, row, claim).await? {
         Prepared::Ended(outcome) => return Ok(outcome),
+        Prepared::Missing => {
+            if claim.chunks_done > 0 && !progress(run, conn, &file, token, 0).await? {
+                return Ok(Outcome::Elsewhere);
+            }
+            (None, 0)
+        }
         Prepared::Continue(local, done) => (local, done),
     };
     let damaged = || Outcome::Park(Some(FileRefusal::Damaged), Retry::Backoff);
@@ -1146,6 +1169,7 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 }
 
 enum Prepared<P> {
+    Missing,
     Ended(Outcome),
     Continue(Option<(P, u64)>, u64),
 }
@@ -1191,21 +1215,19 @@ async fn prepare<S: FileStore>(
     // Reconcile recorded progress before a missing blob or failed request
     // can leave the queue reporting bytes the store no longer has.
     let local = if claim.resuming && chunks > 0 {
-        if done == 0 {
-            // A failed metadata request leaves a token without a file.
-            // Probe without creating it. Only a full copy needs a writable
-            // handle for truncation or sync before the server responds.
-            let Some(mut probe) = store
-                .reopen_partial(&file, token)
-                .await
-                .map_err(store_error)?
-            else {
-                return Ok(Prepared::Continue(None, 0));
-            };
-            if probe.length().await.map_err(store_error)? < file.size {
-                return Ok(Prepared::Continue(None, 0));
-            }
+        // Metadata requests can fail before any file exists, and a restore
+        // can lose even a recorded prefix. Probe without creating a file.
+        let Some(mut probe) = store
+            .reopen_partial(&file, token)
+            .await
+            .map_err(store_error)?
+        else {
+            return Ok(Prepared::Missing);
+        };
+        if done == 0 && probe.length().await.map_err(store_error)? < file.size {
+            return Ok(Prepared::Continue(None, 0));
         }
+        drop(probe);
         let (mut partial, mut len) = open_partial(store, &file, token).await?;
         if len < (done * chunk_len).min(file.size) {
             done = len / chunk_len;
