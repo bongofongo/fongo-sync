@@ -333,6 +333,13 @@ pub enum HeldReason {
     /// a distinct value and sync it to the other replicas before restoring the
     /// desired value.
     ConstraintCycle,
+    /// SQLite refused the insert, update or delete. The extended result code
+    /// distinguishes, for example, a unique constraint from a trigger abort.
+    /// The database's error message may contain application data and is omitted.
+    Sqlite { code: i32 },
+    /// The statement succeeded but changed no row, for example because of
+    /// `RAISE(IGNORE)` in a trigger or `ON CONFLICT IGNORE` on a constraint.
+    NoRowsChanged,
 }
 
 /// A local edit not yet sent and a remote edit to the same field, neither made after seeing the
@@ -1156,8 +1163,8 @@ pub(crate) struct Ctx<'d> {
     /// Rows written or removed, by collection, key and entity: when first reported, and whether
     /// last removed.
     pub touched: BTreeMap<(usize, String, Gid), (usize, bool)>,
-    /// Entities blocked by a cycle in the last plan, by collection index and group id.
-    pub cycle_blocked: BTreeSet<(usize, Gid)>,
+    /// Known reasons from the last plan, by collection index and member id as in fongo_held.
+    pub hold_reasons: BTreeMap<(usize, Gid), HeldReason>,
     /// What local edits to fields that report conflicts replaced.
     pub bases: Vec<Base>,
     /// Marked rows collected.
@@ -1245,7 +1252,7 @@ impl<'d> Ctx<'d> {
             produced: 0,
             accepted: 0,
             touched: BTreeMap::new(),
-            cycle_blocked: BTreeSet::new(),
+            hold_reasons: BTreeMap::new(),
             bases: Vec::new(),
             collected: 0,
             abandoned: 0,
@@ -3719,7 +3726,7 @@ impl Replica {
         let (conflicts, set_conflicts) = self.conflicts(&mut cx, changes)?;
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
-        let held = self.held(db, &cx.cycle_blocked)?;
+        let held = self.held(db, &cx.hold_reasons)?;
         let shared = cx
             .shared
             .iter()
@@ -3744,7 +3751,11 @@ impl Replica {
     }
 
     /// Every entity whose rows wait, by its group's id.
-    fn held(&self, db: &Db, cycle_blocked: &BTreeSet<(usize, Gid)>) -> Result<Vec<Held>> {
+    fn held(
+        &self,
+        db: &Db,
+        hold_reasons: &BTreeMap<(usize, Gid), HeldReason>,
+    ) -> Result<Vec<Held>> {
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
@@ -3773,10 +3784,8 @@ impl Replica {
                 let needed = tables::row_variables(self.collection(idx));
                 if needed > allowed {
                     Some(HeldReason::VariableLimit { needed, allowed })
-                } else if cycle_blocked.contains(&(idx, canonical)) {
-                    Some(HeldReason::ConstraintCycle)
                 } else {
-                    None
+                    hold_reasons.get(&(idx, gid)).copied()
                 }
             });
             held.push(Held {
@@ -3917,7 +3926,7 @@ impl Replica {
                         kept: stays.clone(),
                         removed: Some(went.clone()),
                         touched: self.touched_rows(cx.touched),
-                        held: self.held(db, &cx.cycle_blocked)?,
+                        held: self.held(db, &cx.hold_reasons)?,
                         files,
                     });
                 }
@@ -3954,7 +3963,7 @@ impl Replica {
                 kept,
                 removed: None,
                 touched: self.touched_rows(cx.touched),
-                held: self.held(db, &cx.cycle_blocked)?,
+                held: self.held(db, &cx.hold_reasons)?,
                 files,
             });
         }
@@ -4001,7 +4010,7 @@ impl Replica {
             kept,
             removed,
             touched: self.touched_rows(cx.touched),
-            held: self.held(db, &cx.cycle_blocked)?,
+            held: self.held(db, &cx.hold_reasons)?,
             files,
         })
     }

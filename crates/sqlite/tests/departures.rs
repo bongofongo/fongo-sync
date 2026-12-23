@@ -5,7 +5,7 @@
 mod support;
 
 use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value};
-use fongo_sync_sqlite::{Collection, Registry, Resume};
+use fongo_sync_sqlite::{Collection, HeldReason, Registry, Resume};
 use support::peer::{Peer, later, make, same_everywhere, settle};
 
 const SHELVES: &[&str] = &[
@@ -671,6 +671,15 @@ async fn held_rows_are_ordered_by_their_groups_after_two_merges() {
         "{:?}",
         applied.held
     );
+    // The pinned members have different ids from the reported groups.
+    for row in &applied.held {
+        assert_eq!(
+            row.reason,
+            Some(HeldReason::Sqlite {
+                code: libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY,
+            })
+        );
+    }
     peers[1].run("DELETE FROM pins").await;
     settle(&mut peers, &mut hub).await;
     assert_eq!(same_everywhere(&mut peers, PINNED_ROWS).await.len(), 2);

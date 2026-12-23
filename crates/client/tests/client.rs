@@ -13,7 +13,7 @@ use fongo_sync_client::protocol::{
     DeviceId, LibraryId, LibraryKeys, SigningKey, generate_signing_key, random_nonce, seal,
 };
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
-use fongo_sync_client::sqlite::{Applied, Conflict, Held, Replica};
+use fongo_sync_client::sqlite::{Applied, Conflict, Held, HeldReason, Replica};
 use fongo_sync_client::{
     Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, Standing,
     SyncReport, Transport, TransportError, add_device, clock_offset, create_library, join_library,
@@ -1940,7 +1940,9 @@ async fn a_row_this_database_refuses_is_reported_held_until_a_sync_can_write_it(
             collection: "books".into(),
             gid: book.unwrap(),
             key: None,
-            reason: None,
+            reason: Some(HeldReason::Sqlite {
+                code: libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER
+            }),
         }]
     );
     assert!(b.dump().await.is_empty());

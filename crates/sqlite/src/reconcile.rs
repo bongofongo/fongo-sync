@@ -14,7 +14,7 @@ use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted, refused};
 use crate::error::{Error, Result};
 use crate::image;
 use crate::registry::{Key, LocalDefault};
-use crate::replica::{Ctx, Replica, mapping, rows_of, same};
+use crate::replica::{Ctx, HeldReason, Replica, mapping, rows_of, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, where_key};
 
@@ -30,6 +30,27 @@ struct Slot {
     report: Gid,
     /// A row to be removed while its entity, if shown, keeps another.
     doomed: bool,
+}
+
+impl Slot {
+    fn note_hold(&self, cx: &mut Ctx, reason: HeldReason) {
+        if let Some(owner) = self.owner {
+            cx.hold_reasons.insert((self.idx, owner), reason);
+        }
+    }
+
+    /// Only application row writes can leave the row waiting. Errors writing
+    /// mappings, images and other kernel state still fail the transaction.
+    fn written(&self, cx: &mut Ctx, result: Result<u64>) -> Result<bool> {
+        let reason = match result {
+            Ok(0) => HeldReason::NoRowsChanged,
+            Ok(_) => return Ok(true),
+            Err(e @ Error::Sqlite { code, .. }) if refused(&e) => HeldReason::Sqlite { code },
+            Err(e) => return Err(e),
+        };
+        self.note_hold(cx, reason);
+        Ok(false)
+    }
 }
 
 #[derive(Default)]
@@ -383,11 +404,10 @@ impl Replica {
         let mut failed: BTreeSet<usize> = BTreeSet::new();
         let mut wrote = 0;
         // Each retry replans all held rows. Only the last plan explains what still waits.
-        cx.cycle_blocked.clear();
+        cx.hold_reasons.clear();
         for (_, g) in &plan.stuck {
             let Some(i) = slot_of(*g) else { continue };
-            let slot = &rows.slots[i];
-            cx.cycle_blocked.insert((slot.idx, slot.report));
+            rows.slots[i].note_hold(cx, HeldReason::ConstraintCycle);
             failed.insert(i);
             self.refused(db, &rows, i, &mut held)?;
         }
@@ -723,13 +743,8 @@ impl Replica {
                 marks.join(", ")
             )
         };
-        match db.exec(&sql, &params) {
-            // A constraint with ON CONFLICT IGNORE or a trigger with RAISE(IGNORE)
-            // can leave no row. Do not give that row a mapping.
-            Ok(0) => return Ok(false),
-            Ok(_) => {}
-            Err(e) if refused(&e) => return Ok(false),
-            Err(e) => return Err(e),
+        if !rows.slots[i].written(cx, db.exec(&sql, &params))? {
+            return Ok(false);
         }
         let report = rows.slots[i].report;
         let (key, values) = self.stored_row(db, idx, key, values.clone(), &values)?;
@@ -839,15 +854,8 @@ impl Replica {
             sets.join(", "),
             where_key(c)
         );
-        match if sets.is_empty() {
-            Ok(1)
-        } else {
-            db.exec(&sql, &params)
-        } {
-            Ok(0) => return Ok(false),
-            Ok(_) => {}
-            Err(e) if refused(&e) => return Ok(false),
-            Err(e) => return Err(e),
+        if !sets.is_empty() && !rows.slots[i].written(cx, db.exec(&sql, &params))? {
+            return Ok(false);
         }
         let (now, image) = self.stored_row(db, idx, now, image, &values)?;
         if now != key {
@@ -932,13 +940,12 @@ impl Replica {
         );
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
-            match db.exec(&sql, &tables::key_params(db, c, &key)?) {
-                // A trigger can skip the delete. Keep the mapping while the row remains,
-                // but release it if the row was already gone, e.g. through a cascade.
-                Ok(0) if tables::read_row(db, c, &key)?.is_some() => return Ok(false),
-                Ok(_) => {}
-                Err(e) if refused(&e) => return Ok(false),
-                Err(e) => return Err(e),
+            let result = db.exec(&sql, &tables::key_params(db, c, &key)?);
+            // A trigger can skip the delete. Release the mapping if the row
+            // was already gone, for example through a cascade.
+            let gone = matches!(result, Ok(0)) && tables::read_row(db, c, &key)?.is_none();
+            if !gone && !rows.slots[i].written(cx, result)? {
+                return Ok(false);
             }
         }
         let at = [Value::Text(c.name.clone()), Value::Text(key.clone())];

@@ -825,8 +825,14 @@ make.
 
 The application's own triggers on synced tables run for the kernel's writes as for its own.
 If a `BEFORE` trigger skips an insert, update or delete with `RAISE(IGNORE)`, or a constraint
-skips a write with `ON CONFLICT IGNORE`, the row waits in `Applied::held`. A later apply
-retries the write, even with no new changes.
+skips a write with `ON CONFLICT IGNORE`, the row waits in `Applied::held` with
+`HeldReason::NoRowsChanged`. If SQLite returns an error that leaves the row waiting,
+`HeldReason::Sqlite { code }` gives the extended result code, for example
+`SQLITE_CONSTRAINT_UNIQUE` for a unique index or `SQLITE_CONSTRAINT_TRIGGER` for
+a trigger abort. The report omits the error message, which can contain application
+data. A later apply retries the write and updates the reason, even with no new changes.
+A row can also wait without a known reason, for example when another row it needs
+has yet to arrive.
 
 What a trigger writes to a synced table as part of the application's write is captured and
 sent with that write, once. What it writes while the kernel applies a change or removes a

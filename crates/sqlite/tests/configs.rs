@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use fongo_sync_sqlite::core::model;
 use fongo_sync_sqlite::core::{Change, DELETED, Strategy};
-use fongo_sync_sqlite::{Collection, Error, LocalDefault, Made, Registry, Replica, Resume};
+use fongo_sync_sqlite::{
+    Collection, Error, HeldReason, LocalDefault, Made, Registry, Replica, Resume,
+};
 use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -432,13 +434,33 @@ async fn ignored_write(operation: &str, statement: &str, before: &[&str], after:
     let changes = peers[0].push(&mut hub).await;
     let applied = peers[1].apply(&changes).await;
     assert_eq!(applied.held.len(), 1, "{applied:?}");
+    assert_eq!(applied.held[0].reason, Some(HeldReason::NoRowsChanged));
     assert!(applied.touched.is_empty(), "{applied:?}");
     assert_eq!(peers[1].lines(ITEM_ROWS).await, before);
     assert_eq!(
         peers[1].int("SELECT count(*) FROM fongo_ids").await,
         before.len() as i64
     );
+    // Without another delivery the same row can be held for a new reason.
     peers[1].run("DROP TRIGGER skip_write").await;
+    peers[1]
+        .run(&format!(
+            "CREATE TRIGGER refuse_write BEFORE {operation} ON items
+             BEGIN SELECT RAISE(ABORT, 'private details'); END"
+        ))
+        .await;
+    let refused = peers[1].apply(&[]).await;
+    assert_eq!(refused.held.len(), 1);
+    assert_eq!(refused.held[0].gid, applied.held[0].gid);
+    assert_eq!(
+        refused.held[0].reason,
+        Some(HeldReason::Sqlite {
+            code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+        })
+    );
+    assert!(refused.touched.is_empty());
+    assert_eq!(peers[1].lines(ITEM_ROWS).await, before);
+    peers[1].run("DROP TRIGGER refuse_write").await;
     let retried = peers[1].apply(&[]).await;
     assert!(retried.held.is_empty(), "{retried:?}");
     assert_eq!(retried.touched.len(), 1);
@@ -492,6 +514,7 @@ async fn an_insert_skipped_by_a_unique_constraint_waits_for_the_value() {
     let changes = peers[0].push(&mut hub).await;
     let applied = peers[1].apply(&changes).await;
     assert_eq!(applied.held.len(), 1, "{applied:?}");
+    assert_eq!(applied.held[0].reason, Some(HeldReason::NoRowsChanged));
     assert!(applied.touched.is_empty());
     assert_eq!(peers[1].lines(ITEM_ROWS).await, ["a old"]);
     peers[1].run("UPDATE items SET slot = 2").await;
