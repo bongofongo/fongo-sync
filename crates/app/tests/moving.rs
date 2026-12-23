@@ -749,6 +749,102 @@ async fn an_unavailable_destination_retries_after_the_old_library_is_deleted() {
     }
 }
 
+/// The switch is durable before the first sync with the destination. An app
+/// needs the new library ID even if that sync cannot return a report.
+#[tokio::test]
+async fn a_stored_switch_is_reported_when_the_destination_refuses_sync() {
+    use fongo_sync_app::{Ended, SyncFailure};
+
+    let server = Server::default();
+    let (a, _b) = pair(&server, "destination-refused").await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let to = a.next().await.credentials.library_id();
+    *a.store.stop.lock().unwrap() = Some(Stop::Moved);
+    let failed = a
+        .library
+        .sync_stored_with_switch(
+            &server,
+            &a.store,
+            || server.time(),
+            &mut (),
+            |_| panic!("the store refused the switch"),
+        )
+        .await;
+    assert!(matches!(failed, Err(SyncError::Identity(_))));
+    *a.store.stop.lock().unwrap() = None;
+    server.refuse(to, ErrorCode::DeviceRemoved);
+    let mut switched = None;
+    let result = a
+        .library
+        .sync_stored_with_switch(
+            &server,
+            &a.store,
+            || server.time(),
+            &mut (),
+            |id| switched = Some(id),
+        )
+        .await;
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.ended(),
+        Ended::Stopped(fongo_sync_app::Stop::DeviceRemoved)
+    );
+    assert_eq!(a.on().await, to);
+    assert_eq!(switched, Some(to));
+    assert!(!a.next_file().exists());
+    server.serve(to);
+    let again = a
+        .library
+        .sync_stored_with_switch(
+            &server,
+            &a.store,
+            || server.time(),
+            &mut (),
+            |_| panic!("already switched"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.moved_to, None);
+    assert!(again.sent() > 0);
+}
+
+#[tokio::test]
+async fn a_stored_switch_is_reported_before_a_cancelled_destination_sync() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "destination-cancelled").await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let to = a.next().await.credentials.library_id();
+    let mut switched = None;
+    a.add("Romola").await;
+    server.hold_on(Endpoint::Append);
+    {
+        let mut apply = ();
+        let sync = a.library.sync_stored_with_switch(
+            &server,
+            &a.store,
+            || server.time(),
+            &mut apply,
+            |id| switched = Some(id),
+        );
+        tokio::select! {
+            result = sync => panic!("expected an append, got {result:?}"),
+            () = server.held() => {}
+        }
+    }
+    server.release();
+    assert_eq!(switched, Some(to));
+    let a = a.reopen().await;
+    assert_eq!(a.on().await, to);
+    let code = a.identity().await.credentials.recovery_code();
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(a.titles().await, ["Middlemarch", "Romola"]);
+    assert_eq!(b.titles().await, a.titles().await);
+    assert_eq!(server.libraries().len(), 2);
+}
+
 /// A move that committed and stopped before the switch leaves the old library refused by the
 /// kernel, naming the new one; finishing the move, after a restart, makes the credentials stored
 /// for it the device's own.

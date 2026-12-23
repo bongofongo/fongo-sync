@@ -209,7 +209,8 @@ impl<H: Hooks> Library<H> {
     /// ([`Library::finish_move`]) and the library moved to synced: [`Synced::moved_to`] names it.
     /// Where those credentials are for another server, the move is finished and nothing more is
     /// synced; where the sync of the library moved to fails, its error is returned, the move
-    /// finished all the same. A failure to check for a destination returns [`SyncError::Identity`]
+    /// finished all the same. Use [`Self::sync_stored_with_switch`] to learn of the switch
+    /// even in that case. A failure to check for a destination returns [`SyncError::Identity`]
     /// so the scheduler retries. Without a matching registered destination the refusal is
     /// the sync's. Holds the turn and the sync
     /// lock from before reading `store` through any move and the last round, so a leave or a
@@ -220,6 +221,27 @@ impl<H: Hooks> Library<H> {
         store: &S,
         now: impl Fn() -> u64 + Sync,
         apply: &mut A,
+    ) -> Result<Synced, SyncError> {
+        self.sync_stored_with_switch(transport, store, now, apply, |_| {})
+            .await
+    }
+
+    /// Like [`Self::sync_stored`], calling `switched` once if this call successfully
+    /// finishes an interrupted identity switch. It receives the new library ID
+    /// before any attempt to sync the destination, including when that attempt
+    /// fails or is cancelled. A normal sync of an already switched library does
+    /// not call it.
+    ///
+    /// The callback runs under the library's turn and sync lock. Keep it brief,
+    /// for example by saving the ID to use with [`crate::Scheduler::anew`] after
+    /// the call. If the switch itself is interrupted, check the store on reopen.
+    pub async fn sync_stored_with_switch<T: Transport, S: CredentialStore, A: Apply>(
+        &self,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        apply: &mut A,
+        switched: impl FnOnce(LibraryId),
     ) -> Result<Synced, SyncError> {
         let _turn = self.turn.lock().await;
         let _lock = self.sync_lock()?;
@@ -263,6 +285,7 @@ impl<H: Hooks> Library<H> {
             .finish_move_held(store, next.library)
             .await
             .map_err(identity)?;
+        switched(next.library);
         let mut synced = if moved.server == current.server {
             self.rounds_held(transport, &moved.credentials, &now, apply)
                 .await?

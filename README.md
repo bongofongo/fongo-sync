@@ -803,6 +803,15 @@ error when it cannot check the destination, since a hosted approval may be waiti
 there. A custom `CredentialStore` should return `Ok(None)` for an absent destination
 and an error for a temporary read failure.
 
+A stored sync can finish a move and then fail on its first request to the new
+library. Use `Library::sync_stored_with_switch` to learn the destination even
+when there is no successful `Synced` report. Its final argument is a callback
+such as `|id| switched = Some(id)`. It runs under the sync lock after the store
+confirms the switch and before syncing the destination. Save the ID and handle
+the switch with `Scheduler::anew` before propagating any sync error. On restart,
+read the active identity from the store. A later sync of an already switched
+library does not repeat the callback.
+
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
 the settings and write count saved by the service. This leaves pending notifications
