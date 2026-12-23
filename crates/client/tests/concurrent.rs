@@ -544,9 +544,13 @@ fn syncs_on_threads_of_their_own_seal_each_change_once() {
         let dir = scratch(&format!("threads-{round}"));
         let path = dir.join("x.db");
         let server = Server::new();
-        let made = runtime().block_on(async {
+        let (made, mut peers) = runtime().block_on(async {
             let made = create_library(&server, now).await.unwrap();
             let mut first = Peer::new_at(&path, made.clone()).await;
+            // Opening installs the registry and needs the write lock. Finish it on
+            // every connection before any sync can start taking that lock.
+            let second = Peer::open(&path, made.clone()).await;
+            let third = Peer::open(&path, made.clone()).await;
             for k in 0..30 {
                 first
                     .run(&format!(
@@ -554,14 +558,22 @@ fn syncs_on_threads_of_their_own_seal_each_change_once() {
                     ))
                     .await;
             }
-            made
+            // OneByOne leaves no pause for the other writers. A thread may wait for
+            // a whole sync on a busy machine. This test checks delivery, not latency.
+            let mut peers = [first, second, third];
+            for peer in &mut peers {
+                peer.run("PRAGMA busy_timeout = 30000").await;
+            }
+            (made, peers)
         });
+        let start = std::sync::Barrier::new(peers.len());
         std::thread::scope(|scope| {
-            let syncs: Vec<_> = (0..3)
-                .map(|_| {
+            let syncs: Vec<_> = peers
+                .iter_mut()
+                .map(|peer| {
                     scope.spawn(|| {
                         runtime().block_on(async {
-                            let mut peer = Peer::open(&path, made.clone()).await;
+                            start.wait();
                             for _ in 0..3 {
                                 sync_with(
                                     &mut peer.conn,
@@ -583,6 +595,8 @@ fn syncs_on_threads_of_their_own_seal_each_change_once() {
             }
         });
         assert_no_change_sent_twice(&server, made.library());
+        // A live marker, title and year for each book.
+        assert_eq!(server.changes_once(made.library()).len(), 3 * 30);
     }
 }
 

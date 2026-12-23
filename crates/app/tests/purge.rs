@@ -336,23 +336,32 @@ async fn a_purge_stops_where_its_library_was_left_between_its_steps() {
             .sync(&server, &other, || server.time(), &mut ())
             .await
     };
-    let leave_and_create = async {
-        while a.count("SELECT count(*) FROM fongo_client_retiring").await == 0 {
+    // Stop polling the purge as soon as a step has committed. Replacing the library
+    // can then take as long as it needs without racing the end of the pacer's pause.
+    let mut purge = std::pin::pin!(a.purge(&server, u64::MAX));
+    let first_step = async {
+        loop {
+            let cleared = a.count("SELECT count(*) FROM fongo_client_retiring").await;
+            if cleared > 0 {
+                return cleared;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let started = Instant::now();
-        let mut conn = a.conn().await;
-        let replica = Replica::new(registry());
-        replica.uninstall(&mut conn).await.unwrap();
-        replica.install(&mut conn).await.unwrap();
-        conn.close().await.unwrap();
-        a.shelve(10).await;
-        sync_other().await.unwrap();
-        a.exec("DELETE FROM books").await;
-        sync_other().await.unwrap();
-        assert!(started.elapsed() < pause, "done within the purge's pause");
     };
-    let (purged, ()) = tokio::join!(a.purge(&server, u64::MAX), leave_and_create);
+    tokio::select! {
+        result = &mut purge => panic!("purge finished before the library was left: {result:?}"),
+        cleared = first_step => assert!(cleared < 800, "already cleared {cleared}"),
+    }
+    let mut conn = a.conn().await;
+    let replica = Replica::new(registry());
+    replica.uninstall(&mut conn).await.unwrap();
+    replica.install(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    a.shelve(10).await;
+    sync_other().await.unwrap();
+    a.exec("DELETE FROM books").await;
+    sync_other().await.unwrap();
+    let purged = purge.await;
     assert!(matches!(purged, Err(SyncError::Off)), "{purged:?}");
     let mut conn = a.conn().await;
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_client_state WHERE library = ?")
