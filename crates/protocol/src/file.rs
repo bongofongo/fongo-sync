@@ -454,14 +454,13 @@ impl FileSealer {
 
     fn with_chunk(keys: &LibraryKeys, file: FileRef, chunk: u64) -> Result<FileSealer, FileError> {
         let stream = Stream::new(keys, &file, chunk)?;
-        let buf = chunk_buffer(stream.layout.plain_len(0));
         Ok(FileSealer {
             stream,
             file,
             hasher: Sha256::new(),
             fed: 0,
             index: 0,
-            buf,
+            buf: Vec::new(),
             verified: false,
             failed: None,
         })
@@ -486,10 +485,14 @@ impl FileSealer {
         if data.len() as u64 > self.file.size - self.fed {
             return Err(self.fail(FileError::SizeMismatch));
         }
-        if self.index == self.stream.layout.chunks {
+        if self.index == self.stream.layout.chunks || data.is_empty() {
             return Ok(0);
         }
-        let room = self.stream.layout.plain_len(self.index) + NONCE_LEN - self.buf.len();
+        let want = self.stream.layout.plain_len(self.index);
+        if self.buf.is_empty() {
+            self.buf = chunk_buffer(want);
+        }
+        let room = want + NONCE_LEN - self.buf.len();
         let take = room.min(data.len());
         self.buf.extend_from_slice(&data[..take]);
         self.hasher.update(&data[..take]);
@@ -516,6 +519,10 @@ impl FileSealer {
                 }
                 self.verified = true;
             }
+            // Empty files and chunks made entirely of padding have no feed.
+            if self.buf.is_empty() {
+                self.buf = chunk_buffer(want);
+            }
             self.buf.resize(NONCE_LEN + want, 0);
         }
         if self.buf.len() < NONCE_LEN + want {
@@ -523,12 +530,8 @@ impl FileSealer {
         }
         let index = self.index;
         self.index += 1;
-        let next = if self.index < layout.chunks {
-            chunk_buffer(layout.plain_len(self.index))
-        } else {
-            Vec::new()
-        };
-        let mut bytes = std::mem::replace(&mut self.buf, next);
+        // The caller can finish sending this chunk before feeding the next.
+        let mut bytes = std::mem::take(&mut self.buf);
         self.stream.seal(index, &mut bytes);
         Ok(Some(SealedChunk { index, bytes }))
     }
@@ -789,6 +792,21 @@ mod tests {
             size: 0xFE00_0000_0000_0000,
         };
         assert!(largest.layout().is_ok());
+    }
+
+    #[test]
+    fn handing_off_a_chunk_does_not_reserve_the_next_one() {
+        let bytes = content(128, 2);
+        let mut sealer = FileSealer::with_chunk(&keys(), FileRef::of(&bytes), 64).unwrap();
+        for part in bytes.chunks(64) {
+            assert_eq!(sealer.feed(part).unwrap(), part.len());
+            let chunk = sealer.next_chunk().unwrap().unwrap();
+            assert_eq!(chunk.bytes.len(), 64 + CHUNK_OVERHEAD);
+            assert_eq!(sealer.buf.capacity(), 0);
+            assert!(sealer.next_chunk().unwrap().is_none());
+            assert_eq!(sealer.buf.capacity(), 0);
+        }
+        sealer.finish().unwrap();
     }
 
     #[test]
