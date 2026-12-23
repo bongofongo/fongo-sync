@@ -942,7 +942,12 @@ The [tests](crates/app/tests/membership.rs) use a loopback HTTP server and separ
 SQLite databases and identity files. One drops the reply to a successful append
 and checks that retrying leaves the server log unchanged.
 
-The other runs automatic sync in fresh child processes. The first app sends
+Another uses `server.cut_http_body(Endpoint::Read, 2, 17)` to return only the
+first 17 bytes of the second page. The receiving app keeps the first page and
+its own offline edit. Its cursor stays at the first page. After reopening,
+both apps converge with one log entry per edit.
+
+The third runs automatic sync in fresh child processes. The first app sends
 a note while the second is offline. Both then add notes offline using the
 same local ID for different notes on one shared book. The first app exits
 before sending, restarts and exits after the server accepts its write but

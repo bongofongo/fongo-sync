@@ -365,6 +365,92 @@ async fn two_apps_recover_a_lost_append_over_http_after_reopening() {
     assert_eq!(server.devices(), 2);
 }
 
+/// A partial second page must leave the first page committed and the
+/// receiver's disconnected edit available for the next sync.
+#[tokio::test]
+async fn two_apps_recover_a_truncated_second_page_over_http() {
+    let server = TestServer::new();
+    server.page_batches(1);
+    let listener = server.serve().unwrap();
+    let url = listener.url();
+    let http = || HttpTransport::new(Origin::parse(&url).unwrap()).unwrap();
+    let now = || server.time();
+    let first = shelf("page-source", &[]).await;
+    let mut second = shelf("page-target", &[]).await;
+    let a = IdentityFile::new(&first.dir);
+    let b = IdentityFile::new(&second.dir);
+    let created = first
+        .library
+        .create(&http(), &url, &a, None, now)
+        .await
+        .unwrap();
+    let library = library_of(&created);
+    second
+        .library
+        .join(&http(), &url, &b, &created.credentials.recovery_code(), now)
+        .await
+        .unwrap();
+    for title in ["Middlemarch", "Romola"] {
+        sqlx::query("INSERT INTO books (title) VALUES (?)")
+            .bind(title)
+            .execute(&mut first.conn().await)
+            .await
+            .unwrap();
+        first
+            .library
+            .sync_stored(&http(), &a, now, &mut ())
+            .await
+            .unwrap();
+    }
+    assert_eq!(server.log_len(), 2);
+    sqlx::query("INSERT INTO books (title) VALUES ('Silas Marner')")
+        .execute(&mut second.conn().await)
+        .await
+        .unwrap();
+    server.cut_http_body(Endpoint::Read, 2, 17);
+    let result = second.library.sync_stored(&http(), &b, now, &mut ()).await;
+    let Err(SyncError::Client(fongo_sync_client::Error::Transport(error))) = result else {
+        panic!("expected a truncated page: {result:?}");
+    };
+    assert_eq!(
+        error
+            .into_inner()
+            .downcast_ref::<fongo_sync_http::Failure>(),
+        Some(&fongo_sync_http::Failure::Body)
+    );
+    assert_eq!(second.titles().await, ["Middlemarch", "Silas Marner"]);
+    assert_eq!(
+        fongo_sync_client::cursor(&mut second.conn().await, library)
+            .await
+            .unwrap(),
+        1
+    );
+    drop(second.library);
+    drop(b);
+    let mut config = Config::new(options(&second.dir.join("library.db")), registry());
+    config.state_dir = Some(second.dir.clone());
+    second.library = Library::open(config, (), &()).await.unwrap().library;
+    let b = IdentityFile::new(&second.dir);
+    for (device, store) in [(&second, &b), (&first, &a), (&second, &b)] {
+        device
+            .library
+            .sync_stored(&http(), store, now, &mut ())
+            .await
+            .unwrap();
+        assert_eq!(
+            device.titles().await,
+            ["Middlemarch", "Romola", "Silas Marner"]
+        );
+    }
+    assert_eq!(server.log_len(), 3);
+    assert_eq!(
+        fongo_sync_client::cursor(&mut second.conn().await, library)
+            .await
+            .unwrap(),
+        3
+    );
+}
+
 /// Stop the child without dropping its scheduler, database or sync lock.
 /// The second exit is after acceptance but before the client sees the reply.
 struct ExitAtAppend {
