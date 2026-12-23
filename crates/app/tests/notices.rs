@@ -551,3 +551,61 @@ async fn the_unseen_count_and_revision_are_one_snapshot() {
     tokio::join!(write, read);
     assert_eq!(b.unseen().await, 80);
 }
+
+/// Leave keeps the counter even though it drops the notice rows. An app
+/// watching the count must see the same revision as an app that reopens.
+#[tokio::test]
+async fn notice_revisions_survive_leaving_reopening_and_joining_again() {
+    let server = TestServer::new();
+    let a = shelf("leave-rejoin", new_library(&server).await.unwrap()).await;
+    let store = fongo_sync_app::IdentityFile::new(&a.dir)
+        .with_keychain(std::sync::Arc::new(fongo_sync_app::MemoryKeychain::new()));
+    let old = a.library.tell("shelf", "book", "first").await.unwrap();
+    a.library.mark_seen(&[old]).await.unwrap();
+    let before = a.library.unseen().await.unwrap();
+    assert!(before.version > old.rev);
+    let changes = a.library.notices_changed();
+    a.library.leave(&store).await.unwrap();
+    assert_eq!(*changes.borrow(), before);
+    let reopened = open(a.dir.clone(), a.credentials.clone()).await;
+    assert_eq!(reopened.library.unseen().await.unwrap(), before);
+    assert!(reopened.notices().await.is_empty());
+    assert_eq!(
+        reopened
+            .count("SELECT count(*) FROM sqlite_master WHERE name='fongo_app_notices'")
+            .await,
+        0
+    );
+    reopened
+        .library
+        .join(
+            &server,
+            "https://sync.example.org",
+            &store,
+            &a.credentials.recovery_code(),
+            || server.time(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened.library.unseen().await.unwrap(), before);
+    let new = reopened
+        .library
+        .tell("shelf", "book", "second")
+        .await
+        .unwrap();
+    assert_eq!(new.id, old.id);
+    assert!(new.rev > before.version);
+    reopened.library.mark_seen(&[old]).await.unwrap();
+    reopened
+        .library
+        .mark_all_seen(before.version)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.library.unseen().await.unwrap(),
+        Unseen {
+            version: new.rev,
+            count: 1
+        }
+    );
+}

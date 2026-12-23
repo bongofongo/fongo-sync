@@ -111,7 +111,8 @@ pub struct Shown {
 /// streams.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Unseen {
-    /// Grows with every change to the notices, a telling or a mark, in whatever process.
+    /// Grows with each telling or mark that changes the notices, in whatever process.
+    /// Leaving clears the count and keeps this revision for the next telling.
     pub version: i64,
     /// Notices not marked seen since they were last told.
     pub count: usize,
@@ -558,40 +559,49 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     tx.commit().await
 }
 
-async fn present(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
-    let tables: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN (?1, ?2)",
-    )
-    .bind(NOTICES)
-    .bind(META)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(tables == 2)
+/// After leave, only the metadata table survives. Reading the revision
+/// must neither reset it to zero nor lay down the notices again.
+#[derive(Default)]
+struct Standing {
+    version: i64,
+    has_notices: bool,
 }
 
-/// The layout recorded and the version, where the tables are there.
-async fn standing(conn: &mut SqliteConnection) -> Result<Option<(i64, i64)>, sqlx::Error> {
-    if !present(conn).await? {
-        return Ok(None);
+async fn standing(conn: &mut SqliteConnection) -> Result<Standing, NoticesError> {
+    let (meta, has_notices): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1),
+                EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?2)",
+    )
+    .bind(META)
+    .bind(NOTICES)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(NoticesError::Database)?;
+    if !meta {
+        return Ok(Standing::default());
     }
-    let row: (Option<i64>, Option<i64>) = sqlx::query_as(&format!(
+    let (layout, version): (Option<i64>, Option<i64>) = sqlx::query_as(&format!(
         "SELECT (SELECT value FROM main.{META} WHERE key = ?1), (SELECT value FROM main.{META} WHERE key = ?2)"
     ))
     .bind(LAYOUT_KEY)
     .bind(VERSION_KEY)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(Some((row.0.unwrap_or(LAYOUT), row.1.unwrap_or(0))))
+    .fetch_one(conn)
+    .await
+    .map_err(NoticesError::Database)?;
+    if let Some(found) = layout
+        && found > LAYOUT
+    {
+        return Err(NoticesError::Newer { found });
+    }
+    Ok(Standing {
+        version: version.unwrap_or(0),
+        has_notices,
+    })
 }
 
-/// The version where the tables are there and of this layout; [`NoticesError::Newer`] where they
-/// are of a later one.
 async fn readable(conn: &mut SqliteConnection) -> Result<Option<i64>, NoticesError> {
-    match standing(conn).await.map_err(NoticesError::Database)? {
-        Some((layout, _)) if layout > LAYOUT => Err(NoticesError::Newer { found: layout }),
-        Some((_, version)) => Ok(Some(version)),
-        None => Ok(None),
-    }
+    let state = standing(conn).await?;
+    Ok(state.has_notices.then_some(state.version))
 }
 
 /// The version, with the tables laid down where they are not; a version a leave kept goes on.
@@ -683,8 +693,10 @@ pub(crate) async fn keep_found(
     conn: &mut SqliteConnection,
     found: &Found,
 ) -> Result<(), NoticesError> {
-    if let Err(NoticesError::Newer { .. }) = writable(conn).await {
-        return Ok(());
+    match writable(conn).await {
+        Ok(_) => {}
+        Err(NoticesError::Newer { .. }) => return Ok(()),
+        Err(error) => return Err(error),
     }
     sqlx::query(&format!(
         "INSERT INTO main.{META} (key, value) VALUES (?1, ?2)
@@ -712,9 +724,13 @@ async fn snapshot<T>(
 }
 
 async fn unseen(conn: &mut SqliteConnection) -> Result<Unseen, NoticesError> {
-    let Some(version) = readable(conn).await? else {
-        return Ok(Unseen::default());
-    };
+    let Standing {
+        version,
+        has_notices,
+    } = standing(conn).await?;
+    if !has_notices {
+        return Ok(Unseen { version, count: 0 });
+    }
     let count: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM main.{NOTICES} WHERE seen < rev"
     ))
