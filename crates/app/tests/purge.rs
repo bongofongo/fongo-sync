@@ -1481,10 +1481,15 @@ async fn a_purge_stops_where_its_library_was_left_between_its_steps() {
 #[cfg(unix)]
 mod directory_store {
     use super::*;
-    use fongo_sync_app::{DirectoryPartial, DirectoryReader, DirectoryStore};
+    use fongo_sync_app::{
+        CredentialStore, DirectoryPartial, DirectoryReader, DirectoryStore, IdentityFile,
+        MembershipError,
+    };
     use fongo_sync_client::{FileReader, FileStore, PartialToken, StoreError};
+    use fongo_sync_http::{HttpTransport, Origin};
     use std::io::{self, Cursor, Read};
     use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
 
     struct BeforePublish<'a> {
         store: &'a DirectoryStore,
@@ -1638,7 +1643,7 @@ mod directory_store {
         assert_eq!(std::fs::read(entry.path()).unwrap(), b"other import");
     }
 
-    async fn open_receiver(dir: &Path) -> Library {
+    async fn open_device(dir: &Path) -> Library {
         let mut config = Config::new(options(&dir.join("library.db")), registry());
         config.state_dir = Some(dir.to_owned());
         let opened = Library::open(config, (), &()).await.unwrap();
@@ -1646,33 +1651,241 @@ mod directory_store {
         opened.library
     }
 
+    async fn new_device(dir: &Path) -> Library {
+        let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+        sqlx::query("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        open_device(dir).await
+    }
+
+    async fn initialize_store(dir: &Path) -> fongo_sync_app::DirectoryId {
+        std::fs::create_dir(dir.join("files")).unwrap();
+        let id = DirectoryStore::new(dir.join("files"))
+            .await
+            .unwrap()
+            .ensure_id()
+            .await
+            .unwrap();
+        std::fs::write(dir.join("store-id"), serde_json::to_vec(&id).unwrap()).unwrap();
+
+        id
+    }
+
+    const CHILD: &str = "FONGO_TRANSFER_PROCESS_DIR";
+
+    fn child_command(
+        test: &str,
+        dir: &Path,
+        listener: &fongo_sync_testkit::HttpServer,
+        time: u64,
+    ) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, dir)
+            .env("FONGO_TRANSFER_ADDR", listener.addr().to_string())
+            .env("FONGO_TRANSFER_TIME", time.to_string())
+            .stdout(Stdio::null());
+        command
+    }
+
+    async fn reopen_child(
+        dir: &Path,
+    ) -> (Library, HttpTransport, Credentials, DirectoryStore, u64) {
+        let addr: std::net::SocketAddr = std::env::var("FONGO_TRANSFER_ADDR")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(addr.ip().is_loopback());
+        let time = std::env::var("FONGO_TRANSFER_TIME")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let identity = IdentityFile::new(dir).load().await.unwrap().unwrap();
+        assert_eq!(identity.server, format!("http://{addr}"));
+        let http = HttpTransport::new(Origin::parse(&identity.server).unwrap()).unwrap();
+        let id = serde_json::from_slice(&std::fs::read(dir.join("store-id")).unwrap()).unwrap();
+        let store = DirectoryStore::reopen(dir.join("files"), id).await.unwrap();
+        (
+            open_device(dir).await,
+            http,
+            identity.credentials,
+            store,
+            time,
+        )
+    }
+
+    struct ExitAfterUpload {
+        http: HttpTransport,
+        endpoint: Endpoint,
+        code: i32,
+    }
+
+    impl fongo_sync_client::Transport for ExitAfterUpload {
+        async fn send(
+            &self,
+            request: fongo_sync_client::Request,
+        ) -> Result<fongo_sync_client::Response, fongo_sync_client::TransportError> {
+            let endpoint = Endpoint::of(&request);
+            let response = self.http.send(request).await?;
+            if endpoint == self.endpoint {
+                assert!((200..300).contains(&response.status));
+                // The server committed the request. The client never sees its reply.
+                std::process::exit(self.code);
+            }
+            Ok(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_after_an_uploader_process_exits() {
+        if let Some(path) = std::env::var_os(CHILD) {
+            let (writer, http, credentials, source, time) = reopen_child(Path::new(&path)).await;
+            let (endpoint, code) = match std::env::var("FONGO_UPLOAD_PHASE").unwrap().as_str() {
+                "chunk" => (Endpoint::ChunkUp, 72),
+                "complete" => (Endpoint::Complete, 73),
+                _ => panic!("unknown upload interruption"),
+            };
+            let transport = ExitAfterUpload {
+                http,
+                endpoint,
+                code,
+            };
+            let result = writer
+                .upload(&transport, &credentials, &source, || time, 1)
+                .await;
+            panic!("upload missed {endpoint:?}: {result:?}");
+        }
+
+        let server = TestServer::new();
+        server.offer_files(true);
+        server.set_time(Some(server.time()));
+        let listener = server.serve().unwrap();
+        let http = HttpTransport::new(Origin::parse(&listener.url()).unwrap()).unwrap();
+        let clock = || server.time();
+        let sender = tempfile::tempdir().unwrap();
+        let dir = sender.path();
+        let identity = IdentityFile::new(dir);
+        let writer = new_device(dir).await;
+        let credentials = writer
+            .create(&http, &listener.url(), &identity, None, clock)
+            .await
+            .unwrap()
+            .credentials;
+        let id = initialize_store(dir).await;
+        let source = DirectoryStore::reopen(dir.join("files"), id).await.unwrap();
+        let bytes = vec![83; fongo_sync_client::protocol::FILE_CHUNK_LEN + 31];
+        let file = source.import(Cursor::new(bytes.clone())).await.unwrap();
+        sqlx::query("INSERT INTO books (title, cover) VALUES ('Romola', ?)")
+            .bind(file.encode())
+            .execute(&mut writer.connect().await.unwrap())
+            .await
+            .unwrap();
+        writer
+            .sync_stored(&http, &identity, clock, &mut ())
+            .await
+            .unwrap();
+        drop((writer, source));
+
+        let receiver = tempfile::tempdir().unwrap();
+        let reader = new_device(receiver.path()).await;
+        let joined = reader
+            .join(
+                &http,
+                &listener.url(),
+                &IdentityFile::new(receiver.path()),
+                &credentials.recovery_code(),
+                clock,
+            )
+            .await
+            .unwrap();
+        reader
+            .sync(&http, &joined.credentials, clock, &mut ())
+            .await
+            .unwrap();
+        let target_id = initialize_store(receiver.path()).await;
+        let target = DirectoryStore::reopen(receiver.path().join("files"), target_id)
+            .await
+            .unwrap();
+
+        for (phase, exit, chunks, complete) in [("chunk", 72, 1, 0), ("complete", 73, 2, 1)] {
+            let status = child_command(
+                "directory_store::resume_after_an_uploader_process_exits",
+                dir,
+                &listener,
+                clock(),
+            )
+            .env("FONGO_UPLOAD_PHASE", phase)
+            .status()
+            .unwrap();
+            assert_eq!(status.code(), Some(exit), "{phase}");
+            assert_eq!(server.count(Endpoint::ChunkUp), chunks);
+            assert_eq!(server.count(Endpoint::Complete), complete);
+            assert_eq!(server.files(), complete);
+
+            let writer = open_device(dir).await;
+            let source = DirectoryStore::reopen(dir.join("files"), id).await.unwrap();
+            let busy = writer
+                .upload(&http, &credentials, &source, clock, 1)
+                .await
+                .unwrap();
+            assert_eq!((busy.done, busy.waiting, busy.bytes), (0, 1, 0));
+            if complete == 0 {
+                let early = reader
+                    .download(&http, &joined.credentials, &target, clock, 1)
+                    .await
+                    .unwrap();
+                assert_eq!((early.parked, early.bytes), (1, 0));
+                assert!(target.open(&file).await.unwrap().is_none());
+            }
+            server.advance(601);
+        }
+        let writer = open_device(dir).await;
+        let source = DirectoryStore::reopen(dir.join("files"), id).await.unwrap();
+        let report = writer
+            .upload(&http, &credentials, &source, clock, 1)
+            .await
+            .unwrap();
+        assert_eq!((report.done, report.waiting, report.bytes), (1, 0, 0));
+        assert_eq!(server.count(Endpoint::ChunkUp), 2);
+        assert_eq!(server.count(Endpoint::Complete), 1);
+        // Automatic fields also queue the sender's own reference. The
+        // download pass should find it on disk without requesting chunks.
+        let local = writer
+            .download(&http, &credentials, &source, clock, 1)
+            .await
+            .unwrap();
+        assert_eq!((local.done, local.waiting, local.bytes), (1, 0, 0));
+        assert_eq!(server.count(Endpoint::ChunkDown), 0);
+        assert_eq!(
+            writer
+                .file_status(credentials.library_id(), &[file])
+                .await
+                .unwrap(),
+            [FileStatus::Idle]
+        );
+
+        // Fetch immediately despite the receiving device's earlier backoff.
+        assert_eq!(
+            reader
+                .fetch(&http, &joined.credentials, &target, clock, file)
+                .await
+                .unwrap(),
+            FileStatus::Idle
+        );
+        assert_eq!(contents(&target, file).await, bytes);
+    }
+
     /// Exercise the OS lock and the SQLite lease independently. Exit the
     /// downloader without dropping its connection, file handles or lock.
     #[tokio::test]
     async fn resume_after_a_downloader_process_exits() {
-        use fongo_sync_app::{CredentialStore, IdentityFile, MembershipError};
-        use fongo_sync_http::{HttpTransport, Origin};
-        use std::process::{Command, Stdio};
-
-        const CHILD: &str = "FONGO_DOWNLOAD_PROCESS_DIR";
         const EXIT: i32 = 71;
         if let Some(path) = std::env::var_os(CHILD) {
-            let dir = Path::new(&path);
-            let addr: std::net::SocketAddr = std::env::var("FONGO_DOWNLOAD_ADDR")
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert!(addr.ip().is_loopback());
-            let time: u64 = std::env::var("FONGO_DOWNLOAD_TIME")
-                .unwrap()
-                .parse()
-                .unwrap();
-            let identity = IdentityFile::new(dir).load().await.unwrap().unwrap();
-            assert_eq!(identity.server, format!("http://{addr}"));
-            let http = HttpTransport::new(Origin::parse(&identity.server).unwrap()).unwrap();
-            let id = serde_json::from_slice(&std::fs::read(dir.join("store-id")).unwrap()).unwrap();
-            let store = DirectoryStore::reopen(dir.join("files"), id).await.unwrap();
-            let reader = open_receiver(dir).await;
+            let (reader, http, credentials, store, time) = reopen_child(Path::new(&path)).await;
             // Closing the pipe also terminates the child if the parent unwinds.
             std::thread::spawn(|| {
                 let mut byte = [0];
@@ -1681,7 +1894,7 @@ mod directory_store {
                 }
             });
             let result = reader
-                .download(&http, &identity.credentials, &store, || time, 1)
+                .download(&http, &credentials, &store, || time, 1)
                 .await;
             panic!("download ended before process exit: {result:?}");
         }
@@ -1700,13 +1913,7 @@ mod directory_store {
 
         let receiver = tempfile::tempdir().unwrap();
         let dir = receiver.path();
-        let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
-        sqlx::query("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB)")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-        let reader = open_receiver(dir).await;
+        let reader = new_device(dir).await;
         let identity = IdentityFile::new(dir);
         let joined = reader
             .join(
@@ -1723,29 +1930,18 @@ mod directory_store {
             .await
             .unwrap();
         let library = joined.credentials.library_id();
-        std::fs::create_dir(dir.join("files")).unwrap();
-        let id = DirectoryStore::new(dir.join("files"))
-            .await
-            .unwrap()
-            .ensure_id()
-            .await
-            .unwrap();
-        std::fs::write(dir.join("store-id"), serde_json::to_vec(&id).unwrap()).unwrap();
+        let id = initialize_store(dir).await;
 
         server.hold_nth_on(Endpoint::ChunkDown, 2);
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "directory_store::resume_after_a_downloader_process_exits",
-                "--nocapture",
-            ])
-            .env(CHILD, dir)
-            .env("FONGO_DOWNLOAD_ADDR", listener.addr().to_string())
-            .env("FONGO_DOWNLOAD_TIME", clock().to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = child_command(
+            "directory_store::resume_after_a_downloader_process_exits",
+            dir,
+            &listener,
+            clock(),
+        )
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
         tokio::select! {
             () = server.held() => {}
             status = async {
