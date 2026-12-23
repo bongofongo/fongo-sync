@@ -4289,6 +4289,39 @@ async fn a_readable_schedule_again_retries_pending_settings() {
     assert_eq!(d.idle_sync().await, IfDue::Ran(()));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pending_opt_out_survives_another_process_recording_a_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "pending-off", base()).await;
+    let path = d.dir.join(SCHEDULE_FILE);
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let saved = d.scheduler.set_automatic(false).await;
+    std::fs::set_permissions(&path, original).unwrap();
+    assert_eq!(
+        saved.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    let mut other = Other::start(&d);
+    other.tell("failed");
+    let before = kept(&d);
+    assert!(!d.schedule().await.automatic);
+    assert_eq!(kept(&d), before);
+    assert_eq!(d.idle_sync().await, IfDue::Off);
+    let after = kept(&d);
+    assert_eq!(after["only_when_asked"], true);
+    assert_eq!(after["failures"], 1);
+    assert_eq!(after["ended_at"], before["ended_at"]);
+    d.reopen("1.0");
+    assert_eq!(d.idle_sync().await, IfDue::Off);
+    other.tell("on");
+    assert_eq!(d.schedule().await.why, Some(Due::Retry));
+}
+
 /// On a cold open there are no cached bytes to compare with the first
 /// successful read. An opt-out on either side wins without disturbing
 /// the saved stop or retry deadline.

@@ -376,6 +376,9 @@ struct State {
     /// Keep an I/O failure separate from malformed bytes. Until a read
     /// succeeds we cannot tell whether another writer owns the file.
     read_error: Option<std::io::ErrorKind>,
+    /// An explicit opt-out blocked by a read error. A cached preference
+    /// alone must not override another writer's later opt-in.
+    pending_opt_out: bool,
     /// The highest generation the file was seen to hold: the next write goes past it.
     file_generation: u64,
     /// The file as this scheduler last wrote it, or read it at the open or to take it in: one
@@ -636,8 +639,8 @@ impl Scheduler {
     /// it could not be written, which the error says. Repeating the call or checking
     /// for a due sync retries the write. Repeating the setting repairs a partial
     /// schedule, and repeating "off" recreates a missing file so the setting
-    /// survives a restart. An opt-out requested before the first successful
-    /// read is retried against the recovered schedule for this library.
+    /// survives a restart. An opt-out blocked by a read error is retried
+    /// even if another process recorded a sync for this library in the meantime.
     /// If another process writes first, its schedule
     /// is taken in before applying any new setting. It cannot be changed while
     /// [`SCHEDULE_FILE`] is a newer build's
@@ -669,6 +672,7 @@ impl Scheduler {
             self.publish(&state);
             return Ok(());
         }
+        state.pending_opt_out = !on && state.read_error.is_some();
         state.kept.only_when_asked = !on;
         self.write_past(&mut state)
     }
@@ -819,6 +823,7 @@ impl Scheduler {
             reset_generation: Some(state.next_generation()),
             ..Kept::default()
         };
+        state.pending_opt_out = false;
         state.library = library;
         state.seen = Seen::default();
         state.switched = None;
@@ -1017,7 +1022,19 @@ impl Scheduler {
         {
             state.stops += 1;
         }
-        let retry = recovering && whole && self.recover_pending(state, &mut kept);
+        let mut retry = recovering && whole && self.recover_pending(state, &mut kept);
+        if reset || kept.forgotten {
+            state.pending_opt_out = false;
+        } else if whole && state.pending_opt_out {
+            // Another process may have recorded a result while the file
+            // was inaccessible. Keep its timing and retry only our setting.
+            if kept.only_when_asked {
+                state.pending_opt_out = false;
+            } else {
+                kept.only_when_asked = true;
+                retry = true;
+            }
+        }
         state.kept = Kept {
             forgotten: false,
             ..kept
@@ -1280,6 +1297,7 @@ impl Scheduler {
         // file as a successful write by another process.
         state.file_generation = kept.generation;
         state.last_seen = Some(bytes);
+        state.pending_opt_out = false;
         state.named = true;
         #[cfg(unix)]
         std::fs::File::open(&self.shared.dir)?.sync_all()?;
@@ -1400,6 +1418,7 @@ impl State {
             },
             file: FileState::Written,
             read_error: None,
+            pending_opt_out: false,
             file_generation: 0,
             last_seen: None,
             named: false,
