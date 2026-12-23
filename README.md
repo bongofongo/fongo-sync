@@ -813,7 +813,9 @@ previous keychain item stays tracked. After removal or replacement, a
 build with access to that keychain can use `IdentityFile::keychain_items_left`
 and `IdentityFile::remove_keychain_items_left` to finish cleanup. If the
 cleanup list cannot record a known item, the store returns an I/O error
-before replacing or removing its identity file.
+before replacing or removing its identity file. The same applies when a
+filesystem error prevents reading that file. Fix the I/O problem and retry.
+Explicit removal still works for files that can be read but cannot be decoded.
 
 Before remaking a library, following another device or finishing an interrupted
 move, the app checks that its registry is compatible with the database. If a

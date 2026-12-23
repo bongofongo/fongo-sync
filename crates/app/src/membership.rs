@@ -402,16 +402,19 @@ impl<H: Hooks> Library<H> {
             .await
     }
 
-    /// Stops syncing on this device, keeping every row: the identity in `store` goes first, even
-    /// one that cannot be read, and is read back to be sure it is gone
-    /// ([`MembershipError::NotRemoved`] otherwise), then change capture with the kernel's and the
-    /// client's tables, then any identity a move stored, then the notices ([`Library::notices`])
-    /// and what the last round found. A stop between any two leaves the rest, and leaving again
-    /// finishes. Leaving a library that does not sync removes any identity stored, and the
-    /// notices. Tables of a newer layout are refused before anything is removed
-    /// ([`MembershipError::NewerKernel`]); where the tables' removal fails or finds them so, as
-    /// when a newer build opened the library meanwhile, the identity is stored again and the
-    /// library syncs as before.
+    /// Stops syncing on this device and keeps every application row. First removes
+    /// the identity from `store`, even if it cannot be decoded, and checks that it
+    /// is gone. A storage error returns [`MembershipError::Store`] and an identity
+    /// still present returns [`MembershipError::NotRemoved`], both before uninstalling.
+    ///
+    /// Next removes change capture and the kernel and client tables, then any
+    /// identity saved for a move, then the notices ([`Library::notices`]) and the
+    /// last round's findings. If interrupted, call `leave` again to finish. Leaving
+    /// a library that does not sync still removes stored identities and notices.
+    ///
+    /// A newer kernel layout returns [`MembershipError::NewerKernel`] before any
+    /// removal. If uninstalling fails or detects a newer layout after identity
+    /// removal, the library tries to restore the identity it loaded before leaving.
     ///
     /// A later create or join makes this device a new one, which adopts the rows here as a join
     /// does: joining the same library again duplicates, on every device, each row that has no

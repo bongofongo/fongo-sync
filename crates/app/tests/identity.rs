@@ -1451,3 +1451,55 @@ async fn an_unwritable_cleanup_list_preserves_the_last_reference_to_an_item() {
         assert!(keychain.names().is_empty());
     }
 }
+
+/// The directory permits unlink and rename even though the identity cannot
+/// currently be read. Keep its only reference to the keychain until retry.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_identity_read_error_preserves_both_files_for_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for operation in ["replace", "replace-next", "remove", "remove-next", "switch"] {
+        let d = dir("read-before-change");
+        let keychain = keychain();
+        let store = IdentityFile::new(&d).with_keychain(keychain.clone());
+        let (own, next, fresh) = (identity(), identity(), identity());
+        store.store(&own).await.unwrap();
+        store.store_next(&next).await.unwrap();
+        let items = keychain.names();
+        let path = d.join(if operation.ends_with("-next") {
+            NEXT_IDENTITY_FILE
+        } else {
+            IDENTITY_FILE
+        });
+        let change = async || match operation {
+            "replace" => store.store(&fresh).await,
+            "replace-next" => store.store_next(&fresh).await,
+            "remove" => store.remove().await,
+            "remove-next" => store.remove_next().await,
+            _ => store.switch_to_next().await,
+        };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let result = change().await;
+        if path.exists() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(
+            matches!(result.as_ref().err().map(kind),
+            Some(IdentityError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "{operation}"
+        );
+        same(&store.load().await.unwrap().unwrap(), &own);
+        same(&store.load_next().await.unwrap().unwrap(), &next);
+        assert_eq!(keychain.names(), items);
+        assert!(!store.keychain_items_left().unwrap());
+        change().await.unwrap();
+        let removed = if operation.ends_with("-next") {
+            &next
+        } else {
+            &own
+        };
+        assert!(!keychain.names().contains(&item_of(removed)));
+        assert!(!store.keychain_items_left().unwrap());
+    }
+}

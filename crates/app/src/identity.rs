@@ -453,12 +453,22 @@ impl IdentityFile {
         Ok(read_file(&self.dir, file, &self.magic)?.map(|decoded| decoded.peeked()))
     }
 
+    /// Explicit replacement or removal can discard an unrecognized format.
+    /// An I/O error, however, can hide a readable keychain reference until
+    /// the next attempt. Preserve the file in that case.
+    fn before_change(&self, file: &str) -> Result<Option<Decoded>, IdentityError> {
+        match read_file(&self.dir, file, &self.magic) {
+            Err(IdentityError::Unreadable | IdentityError::Newer) => Ok(None),
+            result => result,
+        }
+    }
+
     async fn write_identity(&self, file: &str, identity: &Identity) -> Result<(), IdentityError> {
         u16::try_from(identity.server.len()).map_err(|_| IdentityError::ServerTooLong)?;
         // A store without a keychain can rewrite the very same identity
         // with its secrets in the file. Track the old item before losing
         // that reference, even when the two device ids are identical.
-        if let Some(before) = named_item(&self.dir, file, &self.magic).ok().flatten() {
+        if let Some(before) = self.before_change(file)?.and_then(named) {
             self.list(&before)?;
         }
         let (stored, writing) = self.to_keychain(identity).await;
@@ -483,7 +493,7 @@ impl IdentityFile {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(IdentityError::Io(e)),
         };
-        let decoded = read_file(&self.dir, file, &self.magic).ok().flatten();
+        let decoded = self.before_change(file)?;
         let mut also = None;
         if let Some(decoded) = decoded {
             let name = item_name(decoded.library, decoded.device);
@@ -521,9 +531,7 @@ impl IdentityFile {
             ))
         })?;
         let now = named(next);
-        if let Some(before) = named_item(&self.dir, IDENTITY_FILE, &self.magic)
-            .ok()
-            .flatten()
+        if let Some(before) = self.before_change(IDENTITY_FILE)?.and_then(named)
             && Some(&before) != now.as_ref()
         {
             self.list(&before)?;
@@ -971,12 +979,6 @@ fn read_file(dir: &Path, file: &str, magic: &[u8; 4]) -> Result<Option<Decoded>,
         Err(e) => return Err(IdentityError::Io(e)),
     };
     decode(magic, &bytes).map(Some)
-}
-
-/// The keychain item `file` names as holding the secrets, if any; an error where the file is
-/// there and cannot be read.
-fn named_item(dir: &Path, file: &str, magic: &[u8; 4]) -> Result<Option<String>, IdentityError> {
-    Ok(read_file(dir, file, magic)?.and_then(named))
 }
 
 fn named(decoded: Decoded) -> Option<String> {
