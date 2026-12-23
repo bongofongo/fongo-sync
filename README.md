@@ -1585,8 +1585,11 @@ the source. The method starts a write transaction after the file is durable.
 It runs `Hooks::check_schema` under the write lock before the callback.
 If your hook allows older schemas for migration, check that any required
 migration has finished before writing. Use the supplied connection and
-keep the callback short. An error from the
-callback rolls back its SQL changes. If interrupted during commit, check
+keep the callback short. The library owns the transaction for both
+attachment imports and `edit_and_rescan`. Use `conn.begin()` for a nested
+SQLx savepoint. Direct `BEGIN`, `COMMIT` or `ROLLBACK` statements fail the
+operation even if the callback ignores the error. A callback error rolls
+back its SQL changes. If interrupted during commit, check
 the row before retrying. A failed save can leave a complete file in the
 store. Other rows may use the same bytes, so follow the removal rules below.
 

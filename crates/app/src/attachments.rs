@@ -142,6 +142,8 @@ impl<H: Hooks> Library<H> {
     /// The transaction starts only after the bytes are durable. It calls
     /// [`Hooks::check_schema`] under the write lock before invoking `save`.
     /// Use the supplied connection and let this method manage the transaction.
+    /// Nested sqlx transactions use savepoints. An explicit transaction
+    /// statement fails the import even if the callback ignores its error.
     /// Returning an error rolls back the SQL changes. Failure or cancellation
     /// can leave an unreferenced file, which may also be in use elsewhere.
     /// If interrupted during commit, check the row before retrying.
@@ -163,14 +165,20 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(SyncError::Database)?;
         self.check_attachment_schema(&mut tx, None).await?;
-        let result: Result<_, Error> = async {
-            let saved = save(&mut tx, file).await?;
-            tx.commit().await?;
+        let sql_error = |e| SyncError::Client(Error::from(e));
+        let result = async {
+            let saved = crate::library::guarded_edit(
+                &mut tx,
+                async move |conn| save(conn, file).await,
+                sql_error,
+            )
+            .await?;
+            tx.commit().await.map_err(sql_error)?;
             Ok((file, saved))
         }
         .await;
         let _ = conn.close().await;
-        result.map_err(SyncError::Client)
+        result
     }
 
     /// Uploads up to `max_files` due attachments after sync. See

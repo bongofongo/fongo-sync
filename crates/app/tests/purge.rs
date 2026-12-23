@@ -2049,6 +2049,65 @@ mod directory_store {
     }
 
     #[tokio::test]
+    async fn import_attachment_keeps_control_of_the_save_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = new_device(dir.path()).await;
+        let files = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::new(files.path()).await.unwrap();
+        let mut db = library.connect().await.unwrap();
+        let bytes = b"cover";
+        let insert = async |conn: &mut SqliteConnection, file: FileRef| {
+            sqlx::query("INSERT INTO books (id, cover) VALUES (1, ?)")
+                .bind(file.encode())
+                .execute(conn)
+                .await?;
+            Ok::<(), sqlx::Error>(())
+        };
+        for statement in [
+            "COMMIT",
+            "ROLLBACK",
+            "INSERT OR ROLLBACK INTO books (id) VALUES (1)",
+        ] {
+            let result = library
+                .import_attachment(&store, Cursor::new(bytes), async |conn, file| {
+                    insert(conn, file).await?;
+                    // Even if a callback ignores an error, neither the original
+                    // write nor a cached statement after rollback can escape.
+                    let _ = sqlx::query(statement).execute(&mut *conn).await;
+                    let _ = insert(conn, file).await;
+                    Ok(())
+                })
+                .await;
+            assert!(result.is_err(), "{statement}: {result:?}");
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM books")
+                    .fetch_one(&mut db)
+                    .await
+                    .unwrap(),
+                0,
+                "{statement}"
+            );
+        }
+        // sqlx nested transactions are savepoints and still work.
+        let (file, id) = library
+            .import_attachment(&store, Cursor::new(bytes), async |conn, file| {
+                let mut nested = conn.begin().await?;
+                insert(&mut nested, file).await?;
+                nested.commit().await?;
+                Ok(1_i64)
+            })
+            .await
+            .unwrap();
+        let saved: Vec<u8> = sqlx::query_scalar("SELECT cover FROM books WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(saved, file.encode());
+        assert_eq!(contents(&store, file).await, bytes);
+    }
+
+    #[tokio::test]
     async fn a_commit_during_the_schema_check_invalidates_removal() {
         use fongo_sync_app::{BoxError, Hooks};
         use tokio::sync::Notify;

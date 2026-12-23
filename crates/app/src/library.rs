@@ -544,6 +544,27 @@ pub(crate) async fn maintenance_result<T>(
     result
 }
 
+/// Keep an application edit inside the library's write transaction.
+/// Each caller retains its existing mapping for SQL errors from the edit.
+pub(crate) async fn guarded_edit<T>(
+    conn: &mut SqliteConnection,
+    edit: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, sqlx::Error>,
+    sql_error: impl FnOnce(sqlx::Error) -> SyncError,
+) -> Result<T, SyncError> {
+    let guard = fence::raise(conn).await.map_err(SyncError::Database)?;
+    let result = edit(conn).await;
+    let refused = guard.lift(conn).await.map_err(SyncError::Database)?;
+    // OR ROLLBACK can end the transaction. Preserve the original error
+    // when the callback passed it through, even if the guard also fired.
+    let saved = result.map_err(sql_error)?;
+    if refused.is_some() {
+        return Err(SyncError::Prepare(Problem::Hook(
+            "the edit ended the transaction or attempted a forbidden connection change".into(),
+        )));
+    }
+    Ok(saved)
+}
+
 async fn foreign_keys(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("PRAGMA foreign_keys")
         .fetch_one(conn)
@@ -1026,18 +1047,7 @@ impl<H: Hooks> Library<H> {
                 .check_schema(conn)
                 .await
                 .map_err(|e| SyncError::Prepare(Problem::Hook(e)))?;
-            let guard = fence::raise(conn).await.map_err(SyncError::Database)?;
-            let result = edit(conn).await;
-            let refused = guard.lift(conn).await.map_err(SyncError::Database)?;
-            // An OR ROLLBACK error also ends the transaction. Preserve the
-            // original SQL error when the callback passed it through.
-            result.map_err(|e| SyncError::Prepare(Problem::of_sql(e)))?;
-            if refused.is_some() {
-                return Err(SyncError::Prepare(Problem::Hook(
-                    "the bulk edit attempted a forbidden transaction or connection change".into(),
-                )));
-            }
-            Ok(())
+            guarded_edit(conn, edit, |e| SyncError::Prepare(Problem::of_sql(e))).await
         })
         .await
     }
