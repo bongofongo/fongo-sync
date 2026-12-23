@@ -1117,8 +1117,10 @@ generation stays in the schedule file across later writes so that a delayed fail
 in one process cannot undo a successful sync in the other.
 Resuming after a refusal preserves a pending opt-out. The optional
 `forget_generation` field identifies a forget even after a later resume
-and sync, so the scheduler can discard the earlier preference. Older
-writers can omit this field. If the forget itself is no longer visible
+and sync, so the scheduler can discard the earlier preference. A forget
+must be newer than the schedule seen when the user opted out. Restoring
+an older backup cannot cancel that pending request. Older writers can
+omit this field. If the forget itself is no longer visible
 and its generation is missing, a pending opt-out stays in effect.
 
 When two processes overlap, the schedule also records the generation of

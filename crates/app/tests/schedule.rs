@@ -4294,6 +4294,52 @@ async fn a_readable_schedule_again_retries_pending_settings() {
     assert_eq!(d.idle_sync().await, IfDue::Ran(()));
 }
 
+/// A restored file can describe a forget from before the unsaved opt-out.
+/// A new forget after restoring the backup still takes effect.
+#[tokio::test]
+async fn a_restored_forget_does_not_cancel_a_later_pending_opt_out() {
+    let server = TestServer::new();
+    for (synced, restore_first) in [(true, false), (false, false), (true, true)] {
+        let mut d = opened_and_synced(&server, "restored-forget", base()).await;
+        d.scheduler.forget().await.unwrap();
+        if synced {
+            assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+        }
+        let backup = d.file().unwrap();
+        d.scheduler.forget().await.unwrap();
+        assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+        let high = kept(&d)["generation"].as_u64().unwrap();
+        let path = d.dir.join(SCHEDULE_FILE);
+        if restore_first {
+            std::fs::write(&path, &backup).unwrap();
+        }
+        {
+            let _read_only = ReadOnly::new(&d.dir);
+            assert!(d.scheduler.set_automatic(false).await.is_err());
+        }
+        if restore_first {
+            let mut other = Other::start(&d);
+            other.tell("forget");
+            other.tell("success");
+            assert!(kept(&d)["forget_generation"].as_u64().unwrap() < high);
+        } else {
+            std::fs::write(&path, &backup).unwrap();
+        }
+        let saved = d.file().unwrap();
+        assert_eq!(d.schedule().await.automatic, restore_first);
+        assert_eq!(d.file().unwrap(), saved);
+        if restore_first {
+            assert!(matches!(d.idle_sync().await, IfDue::NotDue { .. }));
+            assert_eq!(d.file().unwrap(), saved);
+        } else {
+            assert_eq!(d.idle_sync().await, IfDue::Off);
+            assert!(kept(&d)["generation"].as_u64().unwrap() > high);
+        }
+        d.reopen("1.0");
+        assert_eq!(d.schedule().await.automatic, restore_first);
+    }
+}
+
 /// Resuming after a refusal clears the stop. Only forgetting the schedule
 /// clears the user's pending preference, even across subsequent writes.
 #[tokio::test]

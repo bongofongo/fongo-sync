@@ -376,9 +376,9 @@ struct State {
     /// Keep an I/O failure separate from malformed bytes. Until a read
     /// succeeds we cannot tell whether another writer owns the file.
     read_error: Option<std::io::ErrorKind>,
-    /// An explicit opt-out awaiting file replacement. A cached preference
-    /// alone must not override another writer's later opt-in.
-    pending_opt_out: bool,
+    /// Generation observed when the user opted out, until file replacement.
+    /// A restored backup can contain an earlier forget.
+    pending_opt_out: Option<u64>,
     /// The highest generation the file was seen to hold: the next write goes past it.
     file_generation: u64,
     /// The file as this scheduler last wrote it, or read it at the open or to take it in: one
@@ -672,9 +672,16 @@ impl Scheduler {
             self.publish(&state);
             return Ok(());
         }
-        // The read can succeed even when the directory prevents replacement.
-        // A successful rename clears this flag in write().
-        state.pending_opt_out = !on;
+        // A restored schedule can be behind the highest generation seen.
+        // Failed writes advance the in-memory generation only, so retain
+        // the original observation across retries.
+        state.pending_opt_out = if on {
+            None
+        } else if state.file == FileState::Written {
+            Some(state.kept.generation)
+        } else {
+            state.pending_opt_out.or(Some(state.file_generation))
+        };
         state.kept.only_when_asked = !on;
         self.write_past(&mut state)
     }
@@ -827,7 +834,7 @@ impl Scheduler {
             forget_generation: state.kept.forget_generation,
             ..Kept::default()
         };
-        state.pending_opt_out = false;
+        state.pending_opt_out = None;
         state.library = library;
         state.seen = Seen::default();
         state.switched = None;
@@ -1046,15 +1053,14 @@ impl Scheduler {
             };
         // A resume resets the run history but preserves the preference.
         // A forget may already have been followed by a resume and a sync.
-        let forgot = kept.forget_generation.is_some()
-            && kept.forget_generation != state.kept.forget_generation;
-        if whole && (forgot || kept.forgotten) {
-            state.pending_opt_out = false;
-        } else if whole && state.pending_opt_out {
-            // Another process may have recorded a result while the file
-            // was inaccessible. Keep its timing and retry only our setting.
-            if kept.only_when_asked {
-                state.pending_opt_out = false;
+        if whole && let Some(observed) = state.pending_opt_out {
+            // Older writers identify a forget only in its original file.
+            let forgot = kept
+                .forget_generation
+                .map(NonZeroU64::get)
+                .or_else(|| kept.forgotten.then_some(kept.generation));
+            if kept.only_when_asked || forgot.is_some_and(|at| at > observed) {
+                state.pending_opt_out = None;
             } else {
                 kept.only_when_asked = true;
                 retry = true;
@@ -1330,7 +1336,7 @@ impl Scheduler {
         // file as a successful write by another process.
         state.file_generation = kept.generation;
         state.last_seen = Some(bytes);
-        state.pending_opt_out = false;
+        state.pending_opt_out = None;
         state.named = true;
         #[cfg(unix)]
         std::fs::File::open(&self.shared.dir)?.sync_all()?;
@@ -1451,7 +1457,7 @@ impl State {
             },
             file: FileState::Written,
             read_error: None,
-            pending_opt_out: false,
+            pending_opt_out: None,
             file_generation: 0,
             last_seen: None,
             named: false,
