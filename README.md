@@ -1157,7 +1157,10 @@ its hold.
 
 `may_drop` says yes only when no upload of the content is queued, no automatic field names it,
 nothing of the device's own that could name it is unsent, being sent or appended without its
-claim, and the server answers that it holds the file complete. A local file that nothing refers
+claim, and the server answers that it holds the file complete. If another connection
+commits between the local checks and the final database version check, `may_drop`
+returns false for every file in that call. Ask again to check the new state.
+A local file that nothing refers
 to and that was never uploaded is therefore not droppable. "Complete" is the server's word: a
 member of the library holding its key could complete a blob under a reference with other
 content, and a device that let go of its copy then cannot get the file back (it shows as

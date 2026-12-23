@@ -1328,7 +1328,7 @@ pub async fn may_drop<T: Transport>(
 ) -> Result<Vec<bool>, Error> {
     crate::check_connection(conn).await?;
     let library = credentials.library_id();
-    let (queued, modes, quiet, shown) = write(conn, async |tx: &mut SqliteConnection| {
+    let (queued, modes, quiet, shown, version) = write(conn, async |tx: &mut SqliteConnection| {
         state::ensure(tx, library).await?;
         let mut queued = Vec::with_capacity(hashes.len());
         for hash in hashes {
@@ -1352,7 +1352,8 @@ pub async fn may_drop<T: Transport>(
         let settling = replica.settling(tx).await?;
         let shown: HashSet<ContentHash> = settling.claim.iter().map(|f| f.hash).collect();
         let modes = replica.fetch_of(tx, hashes).await?;
-        Ok((queued, modes, !sending && !settling.pending, shown))
+        let version = crate::files::data_version(tx).await?;
+        Ok((queued, modes, !sending && !settling.pending, shown, version))
     })
     .await?;
     let may = |i: usize| {
@@ -1371,7 +1372,13 @@ pub async fn may_drop<T: Transport>(
             complete = run.complete(&ids).await?;
         }
     }
-    Ok((0..hashes.len())
+    let mut advice: Vec<bool> = (0..hashes.len())
         .map(|i| may(i) && complete.contains(&key.blob_id(&hashes[i])))
-        .collect())
+        .collect();
+    // An edit or a newly queued upload can invalidate the local snapshot
+    // while any of the server queries is in flight.
+    if advice.contains(&true) && crate::files::data_version(conn).await? != version {
+        advice.fill(false);
+    }
+    Ok(advice)
 }

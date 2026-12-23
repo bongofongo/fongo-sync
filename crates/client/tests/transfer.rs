@@ -3290,6 +3290,44 @@ async fn may_drop_batches_large_queries_and_preserves_input_order() {
     }
 }
 
+/// Another connection can name a local file after the server checked
+/// its copy but before the application gets the answer.
+#[tokio::test]
+async fn may_drop_keeps_files_when_a_reference_is_written_during_the_query() {
+    let (server, [joined, _]) = blob_server().await;
+    let path = support::scratch("drop-during-query").join("a.db");
+    let mut a = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+    let mut other = SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    let file = a.write("Middlemarch", "text", &bytes(33, 300)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    assert_eq!(a.may_drop(&server, &[file]).await, [true]);
+
+    let hold = server.hold_if(
+        |r| r.method == Method::Post && r.target.ends_with("/blobs/query"),
+        true,
+    );
+    let files = [file];
+    let (advice, ()) = tokio::join!(a.may_drop(&server, &files), async {
+        hold.reached().await;
+        sqlx::query("INSERT INTO books (title, text) VALUES ('Romola', ?)")
+            .bind(file.encode())
+            .execute(&mut other)
+            .await
+            .unwrap();
+        hold.release();
+    });
+    assert_eq!(advice, [false]);
+    assert_eq!(a.may_drop(&server, &files).await, [false]);
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    assert_eq!(a.may_drop(&server, &files).await, [true]);
+}
+
 /// `may_drop`: never while an upload is queued or for an automatic content named; otherwise only
 /// once the server holds the content complete.
 #[tokio::test]

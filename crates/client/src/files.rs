@@ -440,6 +440,14 @@ struct Due {
     added: i64,
 }
 
+/// Compare on the same connection before and after a server request.
+/// Commits on other connections change this value, our own writes do not.
+pub(crate) async fn data_version(conn: &mut SqliteConnection) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar("PRAGMA main.data_version")
+        .fetch_one(conn)
+        .await?)
+}
+
 async fn snapshot(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -465,9 +473,7 @@ async fn snapshot(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::MovedMeanwhile)?;
-        let version: i64 = sqlx::query_scalar("PRAGMA data_version")
-            .fetch_one(&mut *tx)
-            .await?;
+        let version = data_version(&mut tx).await?;
         let settling = replica.settling(&mut tx).await?;
         // A future check came from a fast clock. Reconsider the candidate
         // under the same reference and cursor checks as any other due file.
@@ -640,10 +646,7 @@ async fn unchanged(
     any: bool,
 ) -> Result<bool, Error> {
     if any {
-        let version: i64 = sqlx::query_scalar("PRAGMA data_version")
-            .fetch_one(&mut *conn)
-            .await?;
-        return Ok(version == snap.version);
+        return Ok(data_version(conn).await? == snap.version);
     }
     let fault: Option<bool> = sqlx::query_scalar(
         "SELECT fault_kind IS NOT NULL OR resets != ? FROM main.fongo_client_state WHERE library = ?",
