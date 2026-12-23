@@ -1,4 +1,4 @@
-.PHONY: check release-check deep bench speed speed-bench fmt-check lint doc deny advisories test test-sqlite test-sqlite-pair wasm lean lean-diff
+.PHONY: check release-check deep bench speed speed-bench fmt-check lint doc deny advisories test test-sqlite test-sqlite-pair test-sqlite-reals wasm lean lean-diff
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
@@ -70,6 +70,11 @@ $(SQLITE_LIB)/libsqlite3.a: $(SQLITE_SRC)/sqlite3.c $(SQLITE_SRC)/sqlite3.h
 
 test-sqlite: $(SQLITE_LIB)/libsqlite3.a
 	$(SQLITE_OTHER) cargo nextest run -p fongo-sync-sqlite -p fongo-sync-client --all-features --locked
+
+# The ignored comparison can exceed nextest's timeout. Check the linked release first.
+test-sqlite-reals: $(SQLITE_LIB)/libsqlite3.a
+	$(SQLITE_OTHER) cargo test --locked -p fongo-sync-sqlite --test sqlite_releases -- --exact the_linked_sqlite_matches_the_requested_source
+	$(SQLITE_OTHER) cargo test --locked -p fongo-sync-sqlite --lib -- --ignored --exact key_text::tests::every_real_is_written_as_the_sqlite_linked_writes_it --nocapture
 
 # One set of database files passed between the bundled SQLite and the other, a stage under each
 # in turn, starting with the other: tests/sqlite_releases.rs.

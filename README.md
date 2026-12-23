@@ -440,6 +440,20 @@ database files back and forth between that release and the bundled one. Both tar
 the linked SQLite's source ID against the requested header, even on a host with a system
 SQLite that prints the same keys.
 
+For a longer comparison of real keys, run
+`make test-sqlite-reals SQLITE_SRC=<dir>` with SQLite 3.54.1 or a release
+that prints reals the same way. This target checks the linked source ID,
+then explicitly runs the test skipped by `make test-sqlite`. It compares
+the kernel's JSON with SQLite's for boundary values, finite values from
+400 million random draws and every finite single-precision value.
+
+To split the work, add `FONGO_REAL_TEXT_SHARD=1/64` and run each part
+through `64/64` with the same SQLite build. Each part repeats the boundary
+checks. Together the parts cover the original random streams and all
+single-precision bit patterns exactly once. `FONGO_REAL_TEXT_CASES` sets
+the total number of random draws across all parts. Keep it fixed across
+the run. A single part checks only a subset.
+
 A database kept under a release writing fifteen digits, by an earlier build or by the capture
 triggers while this one refused, holds records and marks under that text, and two rows it writes
 alike under one record; and that build may have taken the mark of one row for the mark of
