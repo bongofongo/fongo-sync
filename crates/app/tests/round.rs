@@ -674,3 +674,49 @@ async fn a_sync_beside_another_that_is_sending_runs_again() {
     assert_eq!(once.rounds.len(), 1, "{once:#?}");
     assert!(once.rounds[0].report.sending_elsewhere);
 }
+
+/// A caller that already paces writes can choose many immediate retries.
+/// Keep the lock until the call ends so every retry is exercised.
+#[tokio::test]
+async fn busy_policy_many_immediate_retries_end_with_busy() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let a = shelf_with("many-retries", first, (), |config| {
+        config.rounds.busy_retries = 33;
+        config.rounds.busy_backoff = Duration::ZERO;
+        config.rounds.busy_timeout = Duration::ZERO;
+        config.pacer = Arc::new(Pacer::new(Duration::ZERO, Duration::ZERO));
+    })
+    .await;
+    let mut writer = a.conn().await;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let failed = a.sync(&server).await.unwrap_err();
+    assert!(
+        matches!(failed, SyncError::Prepare(Problem::Busy)),
+        "{failed:?}"
+    );
+    sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+    a.sync(&server).await.unwrap();
+}
+
+/// SQLite accepts only a signed 32-bit millisecond count. A longer timeout
+/// should still let both operations run on a database that is free.
+#[tokio::test]
+async fn busy_policy_long_timeout_allows_sync_and_purge() {
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let a = shelf_with("long-timeout", first, (), |config| {
+        config.rounds.busy_timeout = Duration::MAX;
+    })
+    .await;
+    a.sync(&server).await.unwrap();
+    let cleared = a
+        .library
+        .purge(a.credentials.library_id(), u64::MAX, || server.time())
+        .await
+        .unwrap();
+    assert_eq!(cleared, 0);
+}

@@ -1,8 +1,8 @@
 //! [`Library::purge`]: the file fields of deleted rows cleared, so that their files can go.
 
 use fongo_sync_client::protocol::LibraryId;
+use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
-use sqlx::{ConnectOptions, Connection};
 
 use crate::library::{Hooks, Library, kernel_present};
 use crate::round::SyncError;
@@ -40,11 +40,10 @@ impl<H: Hooks> Library<H> {
         before: u64,
         now: impl Fn() -> u64,
     ) -> Result<usize, SyncError> {
-        let options = self
-            .database_options()
-            .clone()
-            .busy_timeout(self.rounds_policy().busy_timeout);
-        let mut conn = options.connect().await.map_err(SyncError::Database)?;
+        let mut conn = self
+            .connect_for_round()
+            .await
+            .map_err(SyncError::Database)?;
         let purged = self.purge_on(&mut conn, library, before, &now).await;
         let _ = conn.close().await;
         purged

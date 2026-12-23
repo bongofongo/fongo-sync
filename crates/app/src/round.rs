@@ -6,8 +6,8 @@ use std::time::Duration;
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{self, Applied, Collected, Error as KernelError, Replica};
 use fongo_sync_client::{Apply, Credentials, Error as ClientError, Pace, SyncReport, Transport};
+use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
-use sqlx::{ConnectOptions, Connection};
 
 use crate::library::{Hooks, Library, Problem, Step};
 use crate::notices::{self, NoticesError};
@@ -28,6 +28,7 @@ pub struct Rounds {
     /// How long each try waits for the write lock, shorter than the application's own: a sync
     /// that finds the database locked gives way and tries again rather than wait, since in
     /// rollback-journal mode two waiting writers can only fail anyway. Default 1 s.
+    /// Capped at SQLite's maximum of `i32::MAX` milliseconds for both sync and purge.
     pub busy_timeout: Duration,
     /// Rounds a sync runs again after another sync on the same database held its changes back
     /// ([`SyncReport::sending_elsewhere`]). Default 2.
@@ -276,17 +277,19 @@ impl<H: Hooks> Library<H> {
         apply: &mut A,
     ) -> Result<Synced, SyncError> {
         let policy = self.rounds_policy();
+        let mut backoff = policy.busy_backoff;
         let mut synced = Synced::default();
         let (mut busy, mut elsewhere) = (0, 0);
         loop {
             match self.try_round(transport, credentials, now, apply).await {
                 Tried::Done(round) => {
                     busy = 0;
+                    backoff = policy.busy_backoff;
                     let report = &round.report;
                     let again = report.more
                         || (report.sending_elsewhere && elsewhere < policy.elsewhere_rounds);
                     if report.sending_elsewhere {
-                        elsewhere += 1;
+                        elsewhere = elsewhere.saturating_add(1);
                         if again {
                             tokio::time::sleep(policy.busy_backoff).await;
                         }
@@ -295,24 +298,27 @@ impl<H: Hooks> Library<H> {
                     if !again {
                         return Ok(synced);
                     }
+                    continue;
                 }
                 Tried::Busy(_) if busy < policy.busy_retries => {
-                    let backoff = policy.busy_backoff * 2u32.pow(busy);
                     tokio::time::sleep(backoff).await;
                     // How long the try held the lock is unknown: a wait shorter than the pause is
                     // followed by the pause.
                     if backoff < self.pacer().pause() {
                         self.pacer().after_another_writer();
                     }
-                    busy += 1;
-                    synced.busy_retries += 1;
+                    synced.busy_retries = synced.busy_retries.saturating_add(1);
                 }
-                Tried::ResolvedMeanwhile if busy < policy.busy_retries => busy += 1,
+                Tried::ResolvedMeanwhile if busy < policy.busy_retries => {}
                 Tried::ResolvedMeanwhile => {
                     return Err(SyncError::Client(ClientError::ResolvedMeanwhile));
                 }
                 Tried::Busy(e) | Tried::Failed(e) => return Err(e),
             }
+            busy += 1;
+            // Double the duration directly. Even a zero wait can outlast
+            // the range of a separate power-of-two multiplier.
+            backoff = backoff.saturating_mul(2);
         }
     }
 
@@ -323,11 +329,7 @@ impl<H: Hooks> Library<H> {
         now: &(impl Fn() -> u64 + Sync),
         apply: &mut A,
     ) -> Tried {
-        let options = self
-            .database_options()
-            .clone()
-            .busy_timeout(self.rounds_policy().busy_timeout);
-        let mut conn = match options.connect().await {
+        let mut conn = match self.connect_for_round().await {
             Ok(conn) => conn,
             Err(e) if sqlx_busy(&e) => return Tried::Busy(SyncError::Database(e)),
             Err(e) => return Tried::Failed(SyncError::Database(e)),

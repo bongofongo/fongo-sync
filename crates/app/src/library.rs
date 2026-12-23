@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use fongo_sync_client::sqlite::{
     COLLECT_ROWS, Collected, Error as KernelError, Registry, Replica, Resume, installed,
@@ -811,8 +812,15 @@ impl<H: Hooks> Library<H> {
         &self.replica
     }
 
-    pub(crate) fn database_options(&self) -> &SqliteConnectOptions {
-        &self.database
+    /// Both a sync round and a purge use the round's busy timeout. SQLite
+    /// takes signed milliseconds and sqlx panics if the conversion fails.
+    pub(crate) async fn connect_for_round(&self) -> Result<SqliteConnection, sqlx::Error> {
+        let limit = Duration::from_millis(i32::MAX as u64);
+        self.database
+            .clone()
+            .busy_timeout(self.rounds.busy_timeout.min(limit))
+            .connect()
+            .await
     }
 
     pub(crate) fn rounds_policy(&self) -> Rounds {
