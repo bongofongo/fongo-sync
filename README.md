@@ -343,6 +343,9 @@ row that comes back to its key after one is sent as a new record. A collection c
   original clock. If an older sender splits a grouped edit across batches,
   the next part can fill missing fields on each surviving copy at that clock,
   even when the copy shown to the application is already complete.
+  When several copies lose their owners, the replica forwards the most
+  complete single copy consistent with the values shown at that clock. It
+  does not combine disjoint fragments from different copies.
   Values already present must agree, including explicit NULLs. A newer
   grouped edit takes precedence. An explicit deletion of the book itself
   prevents it from contributing edits this way.

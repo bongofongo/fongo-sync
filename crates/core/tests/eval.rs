@@ -277,6 +277,61 @@ fn a_late_write_moves_once_only_from_a_member_dead_through_its_owner() {
 }
 
 #[test]
+fn a_partial_twin_does_not_hide_a_complete_edit_when_both_lose_their_owner() {
+    let schema = Schema::new(vec![
+        Collection::minted("things").plain("name", Merge::Lww),
+        Collection::minted("bits")
+            .owner("thing", "things")
+            .plain("x", Merge::Lww)
+            .plain("y", Merge::Lww)
+            .together(&["x", "y"]),
+    ]);
+    let ev = Evaluator::new(&schema).unwrap();
+    let (owner, first, second, kept) = (wide(1), wide(2), wide(3), wide(4));
+    let initial = [
+        change("things", owner, DELETED, Value::Int(0), 1),
+        change("bits", first, "thing", Value::Ref(owner), 1),
+        change("bits", second, "thing", Value::Ref(owner), 1),
+        change("bits", first, ALIAS, Value::Ref(kept), 2),
+        change("bits", second, ALIAS, Value::Ref(kept), 2),
+        change("bits", kept, "y", Value::Int(9), 2),
+    ];
+    let death = change("things", owner, DELETED, Value::Int(1), 6);
+    let x = |gid| change("bits", gid, "x", Value::Null, 5);
+    let y = |gid| change("bits", gid, "y", Value::Int(7), 5);
+    for full in [first, second] {
+        let edit = [x(first), x(second), y(full)];
+        for cut in 0..=edit.len() {
+            let mut before = store(&schema, &initial);
+            for c in &edit[..cut] {
+                before.merge(&schema, c);
+            }
+            let mut batch = vec![death.clone()];
+            batch.extend_from_slice(&edit[cut..]);
+            let moves = ev.rehomed(&before, &batch).moved;
+            assert_eq!(moves.len(), 2, "{full:?} at {cut}: {moves:?}");
+            assert!(moves.contains(&x(kept)) && moves.contains(&y(kept)));
+        }
+    }
+    // A disjoint fragment or a different value for the explicit NULL
+    // cannot supply the missing y, even at the same clock.
+    for extra in [
+        vec![y(second)],
+        vec![change("bits", second, "x", Value::Int(1), 5), y(second)],
+    ] {
+        let mut before = store(&schema, &initial);
+        before.merge(&schema, &x(first));
+        for c in extra {
+            before.merge(&schema, &c);
+        }
+        assert_eq!(
+            ev.rehomed(&before, std::slice::from_ref(&death)).moved,
+            [x(kept)]
+        );
+    }
+}
+
+#[test]
 fn a_late_set_only_completes_matching_partial_copies() {
     let schema = Schema::new(vec![
         Collection::minted("things").plain("name", Merge::Lww),

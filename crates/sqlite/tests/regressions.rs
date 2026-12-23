@@ -1465,22 +1465,77 @@ async fn a_cover_keyed_by_its_owner_alone_lives_by_its_owner_s_group() {
     assert!(sent.iter().all(|c| c.field != "url"), "{sent:#?}");
 }
 
+fn grouped_books() -> Registry {
+    Registry::new(vec![
+        Collection::minted("shelves", "shelves", "id").field("name"),
+        Collection::minted("books", "books", "id")
+            .owner("shelf_id", "shelves")
+            .field("title")
+            .field("isbn")
+            .together(&["title", "isbn"]),
+    ])
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_complete_grouped_edit_survives_two_books_losing_their_shelf() {
+    let (gone, here, first, second, kept) = (
+        Gid([1; 16]),
+        Gid([2; 16]),
+        Gid([3; 16]),
+        Gid([4; 16]),
+        Gid([5; 16]),
+    );
+    let initial = [
+        change("shelves", gone, DELETED, Value::Int(0), 1),
+        change("shelves", here, DELETED, Value::Int(0), 1),
+        change("books", first, "shelf_id", Value::Ref(gone), 2),
+        change("books", second, "shelf_id", Value::Ref(gone), 2),
+        change("books", kept, "shelf_id", Value::Ref(here), 2),
+        change("books", first, ALIAS, Value::Ref(kept), 3),
+        change("books", second, ALIAS, Value::Ref(kept), 3),
+    ];
+    let title = |gid| change("books", gid, "title", Value::Text("new".into()), 4);
+    let isbn = |gid| change("books", gid, "isbn", Value::Text("second".into()), 4);
+    let edit = [title(first), title(second), isbn(second)];
+    let deletion = change("shelves", gone, DELETED, Value::Int(1), 5);
+    let mut peers = make(3, SHELVED, grouped_books).await;
+    for (i, peer) in peers.iter_mut().enumerate() {
+        peer.apply(&initial).await;
+        let mut sent = Vec::new();
+        peer.push(&mut sent).await;
+        sent.clear();
+        let death = std::slice::from_ref(&deletion);
+        match i {
+            0 => {
+                peer.apply(&edit).await;
+                peer.apply(death).await;
+            }
+            1 => {
+                peer.apply(&[death, &edit].concat()).await;
+            }
+            _ => {
+                peer.apply(death).await;
+                peer.apply(&edit).await;
+            }
+        }
+        peer.push(&mut sent).await;
+        assert_eq!(sent.len(), 2, "receiver {i}: {sent:?}");
+        assert!(sent.contains(&title(kept)) && sent.contains(&isbn(kept)));
+        peer.apply(&edit).await;
+        assert!(peer.push(&mut sent).await.is_empty());
+    }
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title || ' ' || isbn FROM books").await,
+        ["new second"]
+    );
+}
+
 /// An older sender can cut a set across envelopes. One receiver gets
 /// both parts together, two get them separately after the owner
 /// deletion, and one gets forwarded copies first. A replay must not keep producing copies.
 #[tokio::test]
 async fn a_split_late_edit_reaches_the_surviving_twin_in_either_order() {
-    let registry = || {
-        Registry::new(vec![
-            Collection::minted("shelves", "shelves", "id").field("name"),
-            Collection::minted("books", "books", "id")
-                .owner("shelf_id", "shelves")
-                .field("title")
-                .field("isbn")
-                .together(&["title", "isbn"]),
-        ])
-        .unwrap()
-    };
     let (gone, here, lost, kept) = (Gid([1; 16]), Gid([2; 16]), Gid([3; 16]), Gid([4; 16]));
     let initial = [
         change("shelves", gone, DELETED, Value::Int(1), 4),
@@ -1495,7 +1550,7 @@ async fn a_split_late_edit_reaches_the_surviving_twin_in_either_order() {
         change("books", lost, "title", Value::Text("new".into()), 5),
         change("books", lost, "isbn", Value::Text("second".into()), 5),
     ];
-    let mut peers = make(4, SHELVED, registry).await;
+    let mut peers = make(4, SHELVED, grouped_books).await;
     for (index, peer) in peers[..3].iter_mut().enumerate() {
         let mut sent = Vec::new();
         peer.apply(&initial).await;

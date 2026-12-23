@@ -194,7 +194,7 @@ enum Lent<'a> {
 
 /// The writes of `shown` that `now` does not pass, each as one of `holders` holds it in `held`:
 /// for a field, the write `shown` names; for a `together` set, the set's fields written at the
-/// set's latest clock in `shown`, by the holder whose latest write to the set that is.
+/// set's latest clock in `shown`, by one holder. A matching copy at the same clock can fill in missing fields.
 fn lent<'a, S: Source>(
     coll: &'a Collection,
     shown: &[Shown<'a>],
@@ -239,41 +239,47 @@ fn lent<'a, S: Source>(
         if at(now).is_some_and(|k| k > at_was) {
             continue;
         }
-        // At the same clock the visible set must agree wherever it
-        // has a value, including an explicit NULL. Even if it is
-        // complete, another survivor may need a repair. Let due check
-        // for missing fields on each member separately.
-        if at(now) == Some(at_was)
-            && shown
-                .iter()
-                .zip(now)
-                .any(|((f, value, _), (_, current, _))| {
-                    set.contains(&f.name)
-                        && current
-                            .as_ref()
-                            .is_some_and(|v| value.as_ref().is_none_or(|w| !v.total_cmp(w).is_eq()))
-                })
-        {
-            continue;
-        }
-        // A different holder can have only the first part at the same
-        // clock. Use the holder of the actual winning set.
+        // A split edit may be partial on the first holder by gid.
+        // Prefer the most complete single copy that agrees with every
+        // value shown at this clock, including explicit NULLs. Never
+        // assemble a set from fields on different holders.
+        let mut best: Option<Vec<(String, Value)>> = None;
         'holder: for &d in holders {
             let mut writes = Vec::new();
-            for (f, value, _) in shown.iter().filter(|(f, _, _)| set.contains(&f.name)) {
-                match (value, held.register(d, &f.name)?) {
-                    (Some(v), Some((w, k))) if k == at_was && v.total_cmp(&w).is_eq() => {
-                        if !coll.stays(&f.name) {
-                            writes.push((f.name.clone(), w));
-                        }
-                    }
-                    (None, None) => {}
-                    (None, Some((_, k))) if k < at_was => {}
-                    _ => continue 'holder,
+            for ((f, shown_value, _), (_, current, at_current)) in shown
+                .iter()
+                .zip(now)
+                .filter(|((f, _, _), _)| set.contains(&f.name))
+            {
+                let entry = held.register(d, &f.name)?;
+                if entry.as_ref().is_some_and(|(_, k)| *k > at_was) {
+                    continue 'holder;
+                }
+                let value = entry.filter(|(_, k)| *k == at_was).map(|(v, _)| v);
+                // The surviving group can also have a partial copy.
+                let matches = |v: &Value| value.as_ref().is_some_and(|w| w.total_cmp(v).is_eq());
+                if shown_value.as_ref().is_some_and(|v| !matches(v))
+                    || (*at_current == Some(at_was)
+                        && current.as_ref().is_some_and(|v| !matches(v)))
+                {
+                    continue 'holder;
+                }
+                if let Some(v) = value
+                    && !coll.stays(&f.name)
+                {
+                    writes.push((f.name.clone(), v));
                 }
             }
+            if best.as_ref().is_none_or(|old| writes.len() > old.len()) {
+                let complete = writes.len() == set.len();
+                best = Some(writes);
+                if complete {
+                    break;
+                }
+            }
+        }
+        if let Some(writes) = best {
             out.push(Lent::Set(set, writes, at_was));
-            break;
         }
     }
     Ok(out)
