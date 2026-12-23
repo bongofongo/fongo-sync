@@ -1493,12 +1493,33 @@ use fongo_sync_client::FileStore;
 // First setup on a known volume. Save id in device-local settings.
 let store = DirectoryStore::new(&attachment_dir).await?;
 let id = store.ensure_id().await?;
-let file = store.import(std::io::Cursor::new(cover_bytes)).await?;
-// Save file.encode() in the cover column. Pass &store to upload and download.
+let (file, book_id) = library.import_attachment(
+    &store,
+    std::io::Cursor::new(cover_bytes),
+    async |conn, cover| {
+        let row = sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
+            .bind("Romola")
+            .bind(cover.encode())
+            .execute(conn)
+            .await?;
+        Ok(row.last_insert_rowid())
+    },
+).await?;
 let reader = store.open(&file).await?;
 ```
 
-`import` streams any owned blocking reader, including an open `std::fs::File`,
+`Library::import_attachment` works offline before the first sync. It holds
+shared transfer access through the SQL commit, so eviction, leave and moves
+cannot intervene. A conflicting lock returns `SyncError::Busy` before reading
+the source. The method starts a write transaction after the file is durable.
+Use the supplied connection and keep the callback short. An error from the
+callback rolls back its SQL changes. If interrupted during commit, check
+the row before retrying. A failed save can leave a complete file in the
+store. Other rows may use the same bytes, so follow the removal rules below.
+
+The lower-level `DirectoryStore::import` returns a file reference without
+writing a row. Coordinate eviction yourself when using it directly.
+Both methods stream an owned blocking reader, including an open `std::fs::File`,
 on a Tokio blocking thread. A cancelled import may finish in the background.
 A crash can leave unfinished files named `.import-<pid>.<counter>`. Once all
 writers use a version with directory locking, call `store.cleanup_imports().await?`

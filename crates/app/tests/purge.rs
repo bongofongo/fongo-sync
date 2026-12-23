@@ -1619,6 +1619,119 @@ mod directory_store {
     }
 
     #[tokio::test]
+    async fn import_attachment_protects_the_reference_until_commit() {
+        let server = TestServer::new();
+        server.offer_files(true);
+        let a = shelf("import", new_library(&server).await.unwrap()).await;
+        let other = open_device(&a.dir).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::new(dir.path()).await.unwrap();
+        let requests = server.requests();
+        let ready = tokio::sync::Notify::new();
+        let resume = tokio::sync::Notify::new();
+        let bytes = b"offline cover";
+        let file = FileRef::of(bytes);
+        let mut saving = Box::pin(a.library.import_attachment(
+            &store,
+            Cursor::new(bytes),
+            async |conn, cover| {
+                let row = sqlx::query("INSERT INTO books (title, cover) VALUES ('Romola', ?)")
+                    .bind(cover.encode())
+                    .execute(conn)
+                    .await?;
+                ready.notify_one();
+                resume.notified().await;
+                Ok(row.last_insert_rowid())
+            },
+        ));
+        tokio::select! {
+            result = &mut saving => panic!("expected an uncommitted row: {result:?}"),
+            () = ready.notified() => {}
+        }
+        assert_eq!(contents(&store, file).await, bytes);
+        assert_eq!(a.count("SELECT count(*) FROM books").await, 0);
+        for library in [&a.library, &other] {
+            assert!(matches!(
+                library
+                    .evict(&server, &a.credentials, &store, || server.time(), file)
+                    .await,
+                Err(SyncError::Busy)
+            ));
+        }
+        resume.notify_one();
+        assert_eq!(saving.await.unwrap(), (file, 1));
+        assert_eq!(a.count("SELECT count(*) FROM books").await, 1);
+        assert_eq!(server.requests(), requests);
+
+        a.sync(&server).await.unwrap();
+        assert_eq!(
+            other
+                .queued_uploads(a.credentials.library_id())
+                .await
+                .unwrap(),
+            [file.hash]
+        );
+        let report = other
+            .upload(&server, &a.credentials, &store, || server.time(), 1)
+            .await
+            .unwrap();
+        assert_eq!(report.done, 1);
+    }
+
+    #[tokio::test]
+    async fn import_attachment_rolls_back_failed_or_cancelled_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = new_device(dir.path()).await;
+        let files = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::new(files.path()).await.unwrap();
+        let bytes = b"shared cover";
+        let file = store.import(Cursor::new(bytes)).await.unwrap();
+        let insert = async |conn: &mut SqliteConnection, cover: FileRef| {
+            sqlx::query("INSERT INTO books (title, cover) VALUES ('Romola', ?)")
+                .bind(cover.encode())
+                .execute(conn)
+                .await?;
+            Ok::<(), sqlx::Error>(())
+        };
+        let result = library
+            .import_attachment(&store, Cursor::new(bytes), async |conn, cover| {
+                insert(conn, cover).await?;
+                Err::<(), _>(sqlx::Error::RowNotFound)
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(SyncError::Client(ClientError::Database(_)))
+        ));
+
+        let ready = tokio::sync::Notify::new();
+        let mut saving =
+            Box::pin(
+                library.import_attachment(&store, Cursor::new(bytes), async |conn, cover| {
+                    insert(conn, cover).await?;
+                    ready.notify_one();
+                    std::future::pending::<Result<(), sqlx::Error>>().await
+                }),
+            );
+        tokio::select! {
+            result = &mut saving => panic!("expected a pending save: {result:?}"),
+            () = ready.notified() => {}
+        }
+        drop(saving);
+        let mut conn = library.connect().await.unwrap();
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM books")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap(),
+            0
+        );
+        tx.rollback().await.unwrap();
+        assert_eq!(contents(&store, file).await, bytes);
+    }
+
+    #[tokio::test]
     async fn evict_only_the_checked_copy_and_fetch_it_again() {
         let bytes = b"on demand cover";
         let (server, a, b, source, file) = synced_cover(bytes).await;
@@ -1679,6 +1792,17 @@ mod directory_store {
             result = &mut checking => panic!("expected a server check: {result:?}"),
             () = server.held() => {}
         }
+        let refused = reader
+            .import_attachment(&target, Cursor::new(b"do not publish"), async |_, _| Ok(()))
+            .await;
+        assert!(matches!(refused, Err(SyncError::Busy)));
+        assert!(
+            target
+                .open(&FileRef::of(b"do not publish"))
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(matches!(fetch().await, Err(SyncError::Busy)));
         assert_eq!(target.import(Cursor::new(bytes)).await.unwrap(), file);
         server.release();

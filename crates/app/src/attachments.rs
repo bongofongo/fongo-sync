@@ -80,6 +80,43 @@ impl<H: Hooks> Library<H> {
         Ok(conn)
     }
 
+    /// Imports bytes into this library's private Unix store and saves their
+    /// reference in an application transaction. Returns the file and the
+    /// callback's result. Works offline, including before the first sync.
+    ///
+    /// Holds shared transfer access through commit so [`Self::evict`], leave
+    /// and moves cannot intervene. Independent openers must share the same
+    /// state directory. A conflict returns [`SyncError::Busy`] before import.
+    ///
+    /// The transaction starts only after the bytes are durable. Use the
+    /// supplied connection and let this method manage the transaction.
+    /// Returning an error rolls back the SQL changes. Failure or cancellation
+    /// can leave an unreferenced file, which may also be in use elsewhere.
+    /// If interrupted during commit, check the row before retrying.
+    #[cfg(unix)]
+    pub async fn import_attachment<T>(
+        &self,
+        store: &crate::DirectoryStore,
+        source: impl std::io::Read + Send + 'static,
+        save: impl AsyncFnOnce(&mut SqliteConnection, FileRef) -> Result<T, sqlx::Error>,
+    ) -> Result<(FileRef, T), SyncError> {
+        let _guard = self.transfer_guard()?;
+        let file = store
+            .import(source)
+            .await
+            .map_err(|e| SyncError::Client(Error::Store(e)))?;
+        let mut conn = self.connect().await.map_err(SyncError::Database)?;
+        let result: Result<_, Error> = async {
+            let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+            let saved = save(&mut tx, file).await?;
+            tx.commit().await?;
+            Ok((file, saved))
+        }
+        .await;
+        let _ = conn.close().await;
+        result.map_err(SyncError::Client)
+    }
+
     /// Uploads up to `max_files` due attachments after sync. See
     /// [`fongo_sync_client::upload`] for queue order and retry behavior.
     /// The clock returns Unix seconds.
