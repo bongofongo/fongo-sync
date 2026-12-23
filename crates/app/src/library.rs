@@ -296,12 +296,12 @@ fn busy(code: i32) -> bool {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OpenError {
-    /// A pending migration needs exclusive access to the transfer lock.
+    /// A pending migration needs both the sync and transfer locks.
     /// Retry the open when the conflicting operation finishes.
     #[error("another operation is using the library during a pending update")]
     Busy,
-    /// The migration could not open or lock the transfer lock file.
-    #[error("the library's attachment lock could not be taken for its update")]
+    /// The migration could not take the sync or transfer lock.
+    #[error("the library's sync or attachment lock could not be taken for its update")]
     Lock(#[source] std::io::Error),
     #[error("the library's database could not be opened")]
     Database(#[source] sqlx::Error),
@@ -600,10 +600,10 @@ impl<H: Hooks> Library<H> {
     ///   [`OPEN_STEP_ROWS`], which also takes the first step of an upgrade of the kernel's
     ///   tables. [`Opened::more`] says whether steps remain for [`Library::settle`].
     ///
-    /// With [`Config::state_dir`] set, a pending migration takes exclusive
-    /// transfer access before collecting edits. A conflict returns [`OpenError::Busy`]
-    /// without running the migration. An open without pending migrations does
-    /// not take the transfer lock.
+    /// With [`Config::state_dir`] set, a pending migration takes the sync
+    /// and transfer locks before collecting edits. A conflict returns
+    /// [`OpenError::Busy`] without running the migration. An open without
+    /// pending migrations takes neither lock.
     ///
     /// On a synced library a newer client layout stops collection before hooks
     /// with [`Problem::Files`]. Pending migrations fail with [`OpenError::CannotPause`].
@@ -665,15 +665,16 @@ impl<H: Hooks> Library<H> {
             collect_before: None,
         };
         if pending {
-            // Take the lock before any preparation can change the queues.
-            // The initial pending check may race another opener, so migrate
-            // still checks again under SQLite's write lock.
-            let _transfers = self
-                .exclusive_transfer_guard()
-                .map_err(|error| match error {
-                    SyncError::Lock(e) => OpenError::Lock(e),
-                    _ => OpenError::Busy,
-                })?;
+            // Match leave and move lock order. Keep both locks from before
+            // collection until commit, even while a sync would be off SQLite
+            // waiting for the server. The initial pending check can still race
+            // another opener, so migrate checks again under the write lock.
+            let lock_error = |error| match error {
+                SyncError::Lock(e) => OpenError::Lock(e),
+                _ => OpenError::Busy,
+            };
+            let _sync = self.sync_lock().map_err(lock_error)?;
+            let _transfers = self.exclusive_transfer_guard().map_err(lock_error)?;
             if opened.synced {
                 self.collect_before(conn, &mut opened).await;
             }

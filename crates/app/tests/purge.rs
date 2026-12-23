@@ -261,7 +261,66 @@ fn upgrade_config(dir: &Path) -> Config {
 }
 
 #[tokio::test]
-async fn a_pending_migration_excludes_transfers_until_cancelled() {
+async fn a_migration_waits_for_row_sync_then_preserves_an_edit_after_a_lost_reply() {
+    let (server, a, b, _, _) = synced_cover(b"cover").await;
+    a.exec("UPDATE books SET title = 'sent'").await;
+    server.hold_on(Endpoint::Append);
+    server.reset_after(Endpoint::Append, 1);
+    let mut sending = Box::pin(a.sync(&server));
+    tokio::select! {
+        result = &mut sending => panic!("sync ended before append: {result:?}"),
+        () = server.held() => {}
+    }
+    // An ordinary open remains available. A migration must stop before
+    // collecting a later edit, even though SQLite's write lock is free.
+    let ordinary = Library::open(upgrade_config(&a.dir), (), &())
+        .await
+        .unwrap();
+    assert!(!ordinary.migrated);
+    a.exec("UPDATE books SET title = 'later'").await;
+    let mut db = a.conn().await;
+    let replica = a.library.replica();
+    assert_eq!(replica.uncollected_rows(&mut db, 10).await.unwrap(), 1);
+    let refused = Library::open(upgrade_config(&a.dir), (), &Upgrade::default()).await;
+    assert!(matches!(refused, Err(OpenError::Busy)), "{refused:?}");
+    assert_eq!(replica.uncollected_rows(&mut db, 10).await.unwrap(), 1);
+    assert_eq!(a.count("PRAGMA user_version").await, 0);
+
+    server.release();
+    assert!(matches!(
+        sending.await,
+        Err(SyncError::Client(ClientError::Transport(_)))
+    ));
+    let accepted = server.log_len();
+    b.sync(&server).await.unwrap();
+    assert_eq!(
+        b.count("SELECT count(*) FROM books WHERE title = 'sent'")
+            .await,
+        1
+    );
+    let upgraded = Library::open(upgrade_config(&a.dir), (), &Upgrade::default())
+        .await
+        .unwrap();
+    assert!(upgraded.migrated);
+    upgraded
+        .library
+        .sync(&server, &a.credentials, || server.time(), &mut ())
+        .await
+        .unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(server.log_len(), accepted + 1);
+    for device in [&a, &b] {
+        assert_eq!(
+            device
+                .count("SELECT count(*) FROM books WHERE title = 'later'")
+                .await,
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pending_migration_excludes_sync_and_transfers_until_cancelled() {
     let (server, a, _, source, _) = synced_cover(b"ready to upload").await;
     let paused = Upgrade {
         pause: true,
@@ -277,6 +336,7 @@ async fn a_pending_migration_excludes_transfers_until_cancelled() {
         a.library
             .upload(&server, &a.credentials, &source, || server.time(), 1)
     };
+    assert!(matches!(a.sync(&server).await, Err(SyncError::Busy)));
     assert!(matches!(upload().await, Err(SyncError::Busy)));
     assert_eq!(server.requests(), requests);
     drop(opening);
@@ -285,23 +345,29 @@ async fn a_pending_migration_excludes_transfers_until_cancelled() {
         .unwrap();
     assert!(opened.migrated);
     assert_eq!(a.count("PRAGMA user_version").await, 1);
+    a.sync(&server).await.unwrap();
     assert_eq!(upload().await.unwrap().done, 1);
 }
 
 #[tokio::test]
 async fn a_migration_reports_a_broken_lock_path_without_running() {
     let server = TestServer::new();
-    let a = shelf("broken-migration-lock", new_library(&server).await.unwrap()).await;
-    std::fs::create_dir(a.dir.join(fongo_sync_app::TRANSFER_LOCK_FILE)).unwrap();
-    let result = Library::open(upgrade_config(&a.dir), (), &Upgrade::default()).await;
-    assert!(matches!(result, Err(OpenError::Lock(_))), "{result:?}");
-    assert_eq!(a.count("PRAGMA user_version").await, 0);
-    assert!(
-        !Library::open(upgrade_config(&a.dir), (), &())
-            .await
-            .unwrap()
-            .migrated
-    );
+    for lock in [
+        fongo_sync_app::SYNC_LOCK_FILE,
+        fongo_sync_app::TRANSFER_LOCK_FILE,
+    ] {
+        let a = shelf("broken-migration-lock", new_library(&server).await.unwrap()).await;
+        std::fs::create_dir(a.dir.join(lock)).unwrap();
+        let result = Library::open(upgrade_config(&a.dir), (), &Upgrade::default()).await;
+        assert!(matches!(result, Err(OpenError::Lock(_))), "{result:?}");
+        assert_eq!(a.count("PRAGMA user_version").await, 0);
+        assert!(
+            !Library::open(upgrade_config(&a.dir), (), &())
+                .await
+                .unwrap()
+                .migrated
+        );
+    }
 }
 
 /// A held upload protects both the original library and an independent

@@ -1273,13 +1273,15 @@ that check, open can install the current registry even when the schema
 is already up to date. If sync was removed before the opening step acquired
 the write lock, `Opened::synced` is false.
 
-When a migration is pending, `Library::open` takes exclusive access to
-`transfers.lock` in `Config::state_dir` before collecting edits and holds
-it through the migration transaction. An active transfer or another
-conflicting operation returns `OpenError::Busy` before preparation starts.
-Retry the open after the operation finishes. `OpenError::Lock` means the
-lock file could not be opened or locked. An open with no pending migration
-does not take this lock.
+When a migration is pending, `Library::open` takes `sync.lock` and then
+`transfers.lock` in `Config::state_dir` before collecting edits. It holds
+both through the migration transaction. An active sync, membership change
+or attachment transfer can therefore return `OpenError::Busy` to the opener
+even while SQLite is free. Retry the open after the operation finishes.
+`OpenError::Lock` means a lock file could not be opened or locked. An open
+with no pending migration takes neither lock. If a sync lost a reply,
+retry sync after the migration to reconcile the saved request with the
+server before sending later edits.
 
 After sync is uninstalled, `Library::settle` can return without taking
 SQLite’s write lock. If a step finds that another connection uninstalled
