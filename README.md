@@ -1130,10 +1130,10 @@ so it can check them again locally.
 On first use, each transfer queue builds separate indexes for files ready
 without a delay and files scheduled for retry. Uploads take the oldest first.
 Downloads take requested files first, then smaller files, then older ones.
-Each page merges ready files with retries whose wait has elapsed. When more
-than 100 retries are due, the client reads them in transfer order to avoid
-sorting the backlog again on every page. For smaller groups it uses the
-deadline index to skip files still waiting.
+Each page merges ready files with retries whose wait has elapsed. For a large group
+of retries, the client can read in transfer order to avoid sorting them on
+every page. When some files are still waiting, it samples up to 100 retries
+after the current position and uses the deadline index if due retries are sparse.
 The client reads at most 100 queue entries per page, even when the app
 passes `usize::MAX` for `max_files`. The client applies `max_files` across all pages.
 The report still counts every due file left in the queue.

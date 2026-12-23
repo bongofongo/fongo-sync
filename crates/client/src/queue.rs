@@ -268,20 +268,6 @@ pub(crate) async fn due(
     let table = queue.name();
     let columns = columns(queue);
     let order = queue.order();
-    // Probe at most one page plus one entry in the deadline index. A few
-    // elapsed retries are cheap to sort, even among many future deadlines.
-    // For a backlog, seek in transfer order instead of sorting it on every
-    // page. The probe only selects a plan. Both plans read one snapshot.
-    let backlog: bool = sqlx::query_scalar(&format!(
-        "SELECT EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_due
-          WHERE library = ?1 AND retry_at > 0 AND retry_at <= ?2 LIMIT 1 OFFSET ?3)"
-    ))
-    .bind(&library.0[..])
-    .bind(at(now))
-    .bind(crate::transfer::READ_ON as i64)
-    .fetch_one(&mut *conn)
-    .await?;
-
     let past = match (queue, after) {
         (_, None) => "",
         (Queue::Uploads, Some(_)) => "AND (queued_at, hash, size) > (?4, ?5, ?6)",
@@ -299,39 +285,68 @@ pub(crate) async fn due(
             format!("{select} {past}")
         }
     };
+    let query = |sql, limit| -> Result<_, Error> {
+        let mut q = sqlx::query(sql)
+            .bind(&library.0[..])
+            .bind(at(now))
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX));
+        if let Some(row) = after {
+            q = match queue {
+                Queue::Uploads => q
+                    .bind(row.queued_at)
+                    .bind(&row.file.hash.0[..])
+                    .bind(size_of(&row.file)?),
+                Queue::Downloads => q
+                    .bind(i64::from(row.requested))
+                    .bind(size_of(&row.file)?)
+                    .bind(row.queued_at)
+                    .bind(&row.file.hash.0[..]),
+            };
+        }
+        Ok(q)
+    };
+
+    // The deadline index skips future retries, but has to sort those due.
+    // The transfer-order index avoids that sort, but may walk past many
+    // waiting files. Sample one full page after the cursor even for a small
+    // request. Prefer transfer order if the sample reaches the end or at
+    // least one in sixteen retries is due: walking a few extra rows costs
+    // less than repeatedly sorting a backlog. The probe only chooses an
+    // index. The page itself reads one snapshot.
+    let sample = ordered(format!(
+        "SELECT {columns}, retry_at FROM main.{table} INDEXED BY {table}_retries
+          WHERE library = ?1 AND retry_at > 0"
+    ));
+    let probe = format!(
+        "SELECT CASE
+            WHEN NOT EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_due
+                 WHERE library = ?1 AND retry_at > 0 AND retry_at <= ?2 LIMIT 1 OFFSET ?3) THEN 0
+            WHEN NOT EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_due
+                 WHERE library = ?1 AND retry_at > ?2) THEN 1
+            ELSE (SELECT count(*) < ?3 OR 16 * count(*) FILTER (WHERE retry_at <= ?2) >= ?3
+                    FROM ({sample} ORDER BY {order} LIMIT ?3))
+         END"
+    );
+    let in_order: bool = query(&probe, crate::transfer::READ_ON)?
+        .fetch_one(&mut *conn)
+        .await?
+        .try_get(0)?;
     let ready = ordered(format!(
         "SELECT {columns} FROM main.{table} INDEXED BY {table}_ready
           WHERE library = ?1 AND retry_at <= 0"
     ));
-    let index = if backlog { "retries" } else { "due" };
+    let index = if in_order { "retries" } else { "due" };
     let retries = format!(
         "SELECT {columns} FROM main.{table} INDEXED BY {table}_{index}
           WHERE library = ?1 AND retry_at > 0 AND retry_at <= ?2"
     );
-    let retries = if backlog {
+    let retries = if in_order {
         ordered(retries)
     } else {
         format!("{retries} {past}")
     };
     let sql = format!("{ready} UNION ALL {retries} ORDER BY {order} LIMIT ?3");
-    let mut q = sqlx::query(&sql)
-        .bind(&library.0[..])
-        .bind(at(now))
-        .bind(i64::try_from(max).unwrap_or(i64::MAX));
-    if let Some(row) = after {
-        q = match queue {
-            Queue::Uploads => q
-                .bind(row.queued_at)
-                .bind(&row.file.hash.0[..])
-                .bind(size_of(&row.file)?),
-            Queue::Downloads => q
-                .bind(i64::from(row.requested))
-                .bind(size_of(&row.file)?)
-                .bind(row.queued_at)
-                .bind(&row.file.hash.0[..]),
-        };
-    }
-    let rows = q.fetch_all(&mut *conn).await?;
+    let rows = query(&sql, max)?.fetch_all(&mut *conn).await?;
     rows.iter().map(|r| row_of(queue, r)).collect()
 }
 

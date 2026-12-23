@@ -2637,13 +2637,21 @@ async fn an_unlimited_transfer_starts_before_reading_the_whole_queue() {
         .execute(&mut a.conn)
         .await
         .unwrap();
-        for retry in [false, true] {
-            if retry {
-                // Include the interrupted first file in a wave of elapsed retries.
+        for mix in ["new", "all due", "last 101", "one in three"] {
+            if mix != "new" {
+                // The last 101 exceed a page but sit behind 19,899 waiting
+                // rows. Interleaved retries should still use transfer order.
                 sqlx::query(&format!(
-                    "UPDATE {table} SET lease_owner = NULL, retry_at = ?1, tries = 1"
+                    "UPDATE {table} SET lease_owner = NULL, tries = 1,
+                       retry_at = CASE
+                         WHEN ?2 = 'last 101' AND hash <= CAST(printf('%032x', 19899) AS BLOB)
+                           THEN ?1 + 1800
+                         WHEN ?2 = 'one in three' AND CAST(hash AS INTEGER) % 3 != 0
+                           THEN ?1 + 1800
+                         ELSE ?1 END"
                 ))
                 .bind(server.time() as i64)
+                .bind(mix)
                 .execute(&mut a.conn)
                 .await
                 .unwrap();
@@ -2676,7 +2684,7 @@ async fn an_unlimited_transfer_starts_before_reading_the_whole_queue() {
                 .await
                 .unwrap()
                 .remove_progress_handler();
-            costs.push((table, retry, work.load(Ordering::Relaxed)));
+            costs.push((table, mix, work.load(Ordering::Relaxed)));
         }
     }
     eprintln!("SQLite ticks before first open: {costs:?}");
