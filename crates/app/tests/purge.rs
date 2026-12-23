@@ -183,6 +183,117 @@ async fn synced_cover(bytes: &[u8]) -> (TestServer, Shelf, Shelf, MemStore, File
 }
 
 #[tokio::test]
+async fn restore_scan_pages_past_healthy_files_and_preserves_retries_offline() {
+    let (server, a, b, source, first) = synced_cover(b"first").await;
+    let second = source.put(b"second");
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Daniel Deronda', ?)")
+        .bind(second.encode())
+        .execute(&mut a.conn().await)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    let clock = || server.time();
+    let id = b.credentials.library_id();
+    a.library
+        .upload(&server, &a.credentials, &source, clock, 2)
+        .await
+        .unwrap();
+    b.sync(&server).await.unwrap();
+    let target = MemStore::new();
+    let download = || {
+        b.library
+            .download(&server, &b.credentials, &target, clock, 2)
+    };
+    assert_eq!(download().await.unwrap().done, 2);
+    let mut files = [first, second];
+    files.sort_by_key(FileRef::encode);
+    let [healthy, lost] = files;
+    let requests = server.requests();
+    target.evict(&lost);
+    let (added, next) = b
+        .library
+        .queue_missing_downloads(id, &target, clock, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(added, 0);
+    let cursor = next.unwrap();
+    // A failure on the second lookup must leave the entire page unqueued.
+    let empty = MemStore::new();
+    empty.set_away(&lost, true);
+    assert!(matches!(
+        b.library
+            .queue_missing_downloads(id, &empty, clock, None, 8)
+            .await,
+        Err(SyncError::Client(ClientError::Store(_)))
+    ));
+    assert_eq!(queued(&b, id, lost).await, 0);
+    assert_eq!(queued(&b, id, healthy).await, 0);
+    let mut from = Some(cursor);
+    let mut total = 0;
+    while let Some(cursor) = from {
+        let (added, next) = b
+            .library
+            .queue_missing_downloads(id, &target, clock, Some(&cursor), 1)
+            .await
+            .unwrap();
+        total += added;
+        from = next;
+    }
+    assert_eq!(total, 1);
+    assert_eq!(queued(&b, id, healthy).await, 0);
+    assert_eq!(queued(&b, id, lost).await, 1);
+    b.exec("UPDATE fongo_client_downloads SET retry_at = 12345, requested = 1")
+        .await;
+    assert_eq!(
+        b.library
+            .queue_missing_downloads(id, &target, clock, None, 8)
+            .await
+            .unwrap()
+            .0,
+        0
+    );
+    assert_eq!(
+        b.count(
+            "SELECT count(*) FROM fongo_client_downloads WHERE retry_at = 12345 AND requested = 1"
+        )
+        .await,
+        1
+    );
+    assert_eq!(server.requests(), requests);
+    assert_eq!(download().await.unwrap().done, 1);
+    assert!(target.holds(&lost));
+}
+
+#[tokio::test]
+async fn restore_scan_rechecks_references_after_waiting_for_storage() {
+    let (server, a, _, target, file) = synced_cover(b"gone").await;
+    let id = a.credentials.library_id();
+    a.library
+        .download(&server, &a.credentials, &target, || server.time(), 1)
+        .await
+        .unwrap();
+    assert_eq!(queued(&a, id, file).await, 0);
+    target.evict(&file);
+    target.with(|s| s.opened.clear());
+    target.with(|s| s.stop_at_open = Some(1));
+    let gate = target.gate(store::Step::Open);
+    let mut scan =
+        Box::pin(
+            a.library
+                .queue_missing_downloads(id, &target, || server.time(), None, 8),
+        );
+    tokio::select! {
+        result = &mut scan => panic!("scan ended before lookup: {result:?}"),
+        () = gate.reached() => {}
+    }
+    a.exec("UPDATE books SET cover = NULL").await;
+    a.sync(&server).await.unwrap();
+    gate.release();
+    assert_eq!(scan.await.unwrap().0, 0);
+    assert_eq!(queued(&a, id, file).await, 0);
+}
+
+#[tokio::test]
 async fn app_transfers_require_local_sync_state_before_contacting_the_server() {
     let (server, a, b, source, file) = synced_cover(b"cover").await;
     let foreign = new_library(&server).await.unwrap();
@@ -196,6 +307,12 @@ async fn app_transfers_require_local_sync_state_before_contacting_the_server() {
                 .unwrap()
                 .is_empty()
         );
+        assert!(matches!(
+            library
+                .queue_missing_downloads(credentials.library_id(), &source, clock, None, 8)
+                .await,
+            Err(SyncError::Off)
+        ));
         assert!(matches!(
             library
                 .may_drop(&server, credentials, clock, &[file.hash])
@@ -660,6 +777,16 @@ async fn app_fetch_on_demand_can_publish_alongside_row_sync() {
         .unwrap();
     assert_eq!(received.done, 0);
     assert!(!target.holds(&file));
+    target.with(|s| s.opened.clear());
+    assert_eq!(
+        reader
+            .queue_missing_downloads(id, &target, clock, None, 8)
+            .await
+            .unwrap()
+            .0,
+        0
+    );
+    assert!(target.with(|s| s.opened.is_empty()));
     let gate = target.gate(store::Step::Accept);
     let mut fetch = Box::pin(reader.fetch(&server, &b.credentials, &target, clock, file));
     tokio::select! {
@@ -3110,6 +3237,39 @@ mod directory_store {
         assert_eq!(server.count(Endpoint::ChunkDown), 1);
         assert_eq!(fetch(&checked).await.unwrap(), FileStatus::Idle);
         assert_eq!(server.count(Endpoint::ChunkDown), 1);
+
+        // A later restore can lose bytes after the queue has been cleared.
+        std::fs::write(&path, &damaged).unwrap();
+        let id = b.credentials.library_id();
+        let requests = server.requests();
+        assert_eq!(
+            b.library
+                .queue_missing_downloads(id, &store, clock, None, 8)
+                .await
+                .unwrap()
+                .0,
+            0
+        );
+        assert_eq!(
+            b.library
+                .queue_missing_downloads(id, &checked, clock, None, 8)
+                .await
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(server.requests(), requests);
+        let (library, credentials) = b.reopen().await;
+        let checked = DirectoryStore::new(dir.path())
+            .await
+            .unwrap()
+            .with_verification();
+        let report = library
+            .download(&server, &credentials, &checked, clock, 1)
+            .await
+            .unwrap();
+        assert_eq!(report.done, 1);
+        assert_eq!(contents(&checked, file).await, bytes);
     }
 
     #[tokio::test]

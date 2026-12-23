@@ -1502,7 +1502,7 @@ few indexed lookups per file and a read of the rows held back, never a scan of t
 
 The client moves files' bytes through two durable queues, filled by the envelopes it seals, by
 the files each operation makes an automatic field name (`FileChanges::automatic`), by the files
-a claim finds missing, by `fetch`, by a walk of the state's references after an upgrade or a
+a claim finds missing, by `fetch`, by `queue_missing_downloads`, by a walk of the state's references after an upgrade or a
 change of fetch modes, and by the look each `upload` takes first at the contents the state
 refers to. If a walk stops partway through, the next transfer with those fetch modes starts it
 again, even if a transfer using the previous modes finished in the meantime.
@@ -1635,6 +1635,33 @@ A mismatch looks like a missing attachment. Read errors still propagate.
 The checked store also verifies the bytes before accepting a download.
 Use the same checked store for retries. The original store and newly
 opened stores keep the cheaper length check by default.
+
+After restoring an attachment directory, the database can still say all
+downloads finished. To find missing or damaged automatic attachments
+offline, walk the library in pages with the checked store.
+
+```rust
+let checked = store.clone().with_verification();
+let mut cursor = None;
+loop {
+    let (added, next) = library
+        .queue_missing_downloads(library_id, &checked, now, cursor.as_ref(), 64)
+        .await?;
+    println!("Queued {added} more downloads");
+    cursor = next;
+    if cursor.is_none() {
+        break;
+    }
+}
+```
+
+A page can add nothing and still have a next cursor. The scan skips
+on-demand files and preserves existing downloads, including retry times
+and partial progress. If storage fails, retry that page from the same
+cursor. Each page observes the current references, so restart from the
+beginning after concurrent edits or an app restart. Once online, run
+`Library::download` with `&checked` so a same-length damaged file still
+counts as missing. Use `Library::fetch` for individual on-demand files.
 
 Publication and removal lock the individual partial file and check that
 its name still points to the same file. If another recovery has already

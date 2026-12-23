@@ -44,7 +44,7 @@ use fongo_sync_protocol::{
     BlobId, ContentHash, FILE_CHUNK_LEN, FileHasher, FileOpener, FileRef, LibraryId,
     random_request_nonce,
 };
-use fongo_sync_sqlite::{Fetch, Replica};
+use fongo_sync_sqlite::{Fetch, FilesFrom, Replica};
 use sqlx::{Row, SqliteConnection};
 
 use crate::credentials::Credentials;
@@ -681,6 +681,78 @@ pub async fn download<T: Transport, S: FileStore>(
     }
     report.waiting = queue::count_due(conn, Queue::Downloads, run.library, run.now()).await?;
     Ok(report)
+}
+
+/// Checks one page of references offline and queues missing automatic files for
+/// [`download`]. Returns the number of new queue entries and the next cursor.
+/// Pass `None` initially and stop only when the returned cursor is `None`.
+/// As in [`Replica::files`], the minimum page size is one. A scan is not a
+/// snapshot. Repeat after concurrent changes or restart from the beginning
+/// after a process exit. Use the same registry as for transfers.
+///
+/// Store errors abort the page before any queue writes. Retry with the same
+/// cursor. Existing downloads keep their leases, progress, requests and
+/// retry times. Requires a connection with no open transaction and a clock
+/// returning Unix seconds.
+pub async fn queue_missing_downloads<S: FileStore>(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    library: LibraryId,
+    store: &S,
+    now: impl Fn() -> u64 + Sync,
+    from: Option<&FilesFrom>,
+    limit: usize,
+) -> Result<(usize, Option<FilesFrom>), Error> {
+    crate::check_connection(conn).await?;
+    let page = replica.files(conn, from, limit).await?;
+    if page.files.is_empty() {
+        return Ok((0, page.next));
+    }
+    let hashes: Vec<_> = page.files.iter().map(|r| r.file.hash).collect();
+    let modes = replica.fetch_of(conn, &hashes).await?;
+    let mut missing = Vec::new();
+    for (reference, mode) in page.files.into_iter().zip(modes) {
+        if mode == Some(Fetch::Automatic)
+            && store
+                .open(&reference.file)
+                .await
+                .map_err(store_error)?
+                .is_none()
+        {
+            missing.push(reference.file);
+        }
+    }
+    if missing.is_empty() {
+        return Ok((0, page.next));
+    }
+
+    // Store reads can be slow. Recheck demand under the write lock only
+    // after all I/O, and never reset a concurrent download's backoff.
+    let hashes: Vec<_> = missing.iter().map(|f| f.hash).collect();
+    let queued_at = at(now());
+    let added = write(conn, async |tx: &mut SqliteConnection| {
+        state::ensure(tx, library).await?;
+        let modes = replica.fetch_of(tx, &hashes).await?;
+        let mut added = 0;
+        for (file, mode) in missing.iter().zip(modes) {
+            if mode == Some(Fetch::Automatic) {
+                let result = sqlx::query(
+                    "INSERT INTO main.fongo_client_downloads (library, hash, size, queued_at)
+                     VALUES (?, ?, ?, ?) ON CONFLICT (library, hash, size) DO NOTHING",
+                )
+                .bind(&library.0[..])
+                .bind(&file.hash.0[..])
+                .bind(size_of(file)?)
+                .bind(queued_at)
+                .execute(&mut *tx)
+                .await?;
+                added += usize::from(result.rows_affected() == 1);
+            }
+        }
+        Ok(added)
+    })
+    .await?;
+    Ok((added, page.next))
 }
 
 /// Asks for `file`, fetched automatically or on demand, and downloads it now, ahead of the

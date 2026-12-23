@@ -3,6 +3,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 
 use fongo_sync_client::protocol::{ContentHash, FileRef, LibraryId};
+use fongo_sync_client::sqlite::FilesFrom;
 use fongo_sync_client::{
     Credentials, Error, FileStatus, FileStore, TransferReport, Transport, finish_download,
     recoverable_downloads,
@@ -242,6 +243,38 @@ impl<H: Hooks> Library<H> {
             store,
             now,
             max_files,
+        )
+        .await;
+        let _ = conn.close().await;
+        result.map_err(SyncError::Client)
+    }
+
+    /// Scans one page of attachment references offline after a restore.
+    /// Queues missing automatic files for [`Self::download`] without changing
+    /// existing retries. Returns the number newly queued and the next cursor.
+    /// Start with `None`, pass a positive page size and a Unix seconds clock,
+    /// and continue until the cursor is `None`, even on pages adding nothing.
+    /// Retry a failed page from the same cursor. Restart from the beginning
+    /// after a process exit or concurrent edits. See
+    /// [`fongo_sync_client::queue_missing_downloads`] for scan semantics.
+    pub async fn queue_missing_downloads<S: FileStore>(
+        &self,
+        library: LibraryId,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        from: Option<&FilesFrom>,
+        limit: usize,
+    ) -> Result<(usize, Option<FilesFrom>), SyncError> {
+        let _guard = self.transfer_guard()?;
+        let (mut conn, _) = self.transfer_connection(library).await?;
+        let result = fongo_sync_client::queue_missing_downloads(
+            &mut conn,
+            self.replica(),
+            library,
+            store,
+            now,
+            from,
+            limit,
         )
         .await;
         let _ = conn.close().await;
