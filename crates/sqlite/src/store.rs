@@ -118,7 +118,8 @@ pub(crate) const TABLES: &[&str] = &[
         b BLOB NOT NULL,
         PRIMARY KEY (a, b, collection)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS main.fongo_alias_b ON fongo_alias (b)",
-    // Changes to collections this registry does not have, kept for a registry that does.
+    // Changes to collections this registry does not have, and the greatest value of an
+    // undeclared field where it differs from the latest, kept for a registry that declares it.
     "CREATE TABLE IF NOT EXISTS main.fongo_foreign (
         collection TEXT NOT NULL,
         gid BLOB NOT NULL,

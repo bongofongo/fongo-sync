@@ -119,6 +119,12 @@ earlier build's install declared first has nothing recorded until this build ins
 taken as it is declared then. `acknowledge` and `release_bases` change nothing a strategy
 decides and are not refused.
 
+For a field its registry does not yet declare, a replica keeps the latest write and the
+greatest value, each with its own clock. A resend includes both when they differ. When an
+install declares the field, its merge rule picks the winner. Earlier builds kept only the
+latest write to an undeclared field of a collection they knew. If they discarded the greatest
+value, a replica that still has it must send it again.
+
 Each collection in the registry is a table with a key: minted (a local integer id the kernel maps
 to a global one) or natural (key fields every replica derives the same id from). Its fields are
 plain values or references to minted collections, merged by clock or by greatest value; a
@@ -763,8 +769,9 @@ any value held names it, at any size.
   and `Replica::files` lists every reference held in pages, each marked as named by a field this
   registry declares or only by data it cannot interpret; one content held at two sizes is
   listed twice, side by side. Both count any value held that is a file reference, in any
-  collection and field: a field this registry does not declare, of a collection it does, keeps
-  its winner by clock, and changes to a collection it lacks are held whole. So a replica whose
+  collection and field. For a field this registry does not declare in a collection it knows,
+  both the latest write and the greatest value count until the field is declared. Changes to
+  a collection it lacks are held whole. So a replica whose
   registry predates a field marked as naming files never reports a content that field refers
   to as unreferred, as long as every field ever marked as naming files is marked so, merged by
   clock and outside any key in every version that writes it. Every operation that reads the

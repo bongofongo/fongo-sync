@@ -546,7 +546,6 @@ async fn a_field_an_application_trigger_sets_during_an_apply_stays_on_that_repli
 // A field a replica's registry lacks, declared later.
 
 #[tokio::test]
-#[ignore = "known fault: a replica whose registry lacks a field keeps only its latest write, so a later registry merging it by greatest value shows that one"]
 async fn a_field_unknown_when_its_changes_arrived_is_merged_by_its_later_strategy() {
     let schema = &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER)"];
     let wide = || {
@@ -578,8 +577,53 @@ async fn a_field_unknown_when_its_changes_arrived_is_merged_by_its_later_strateg
     a.run("UPDATE books SET pages = 300").await;
     a.push(&mut hub).await;
     b.pull(&hub).await;
+    // A replica that knows neither the collection nor the field first learns only the
+    // collection. Deliver the same writes out of order, twice, across another install.
+    let mut c = Peer::in_world(&world, 2, schema, Registry::new(vec![]).unwrap()).await;
+    let reversed: Vec<_> = hub.iter().rev().cloned().collect();
+    c.apply(&reversed).await;
+    c.upgrade(narrow()).await;
+    c.apply(&reversed).await;
+    for peer in [&mut b, &mut c] {
+        peer.install().await;
+        assert_eq!(peer.int("SELECT count(*) FROM fongo_foreign").await, 1);
+    }
+    // A resend needs both winners, and nothing else for this field.
+    b.replica.resend(&mut b.conn).await.unwrap();
+    let outbox = b.replica.outbox(&mut b.conn, u32::MAX).await.unwrap();
+    b.replica
+        .acknowledge(&mut b.conn, outbox.through)
+        .await
+        .unwrap();
+    let resent = outbox.changes;
+    let mut pages: Vec<_> = resent.iter().filter(|c| c.field == "pages").collect();
+    pages.sort_by_key(|c| c.clock);
+    let original: Vec<_> = hub.iter().filter(|c| c.field == "pages").collect();
+    assert_eq!(pages, original[1..]);
+    let mut d = Peer::in_world(&world, 3, schema, wide()).await;
+    d.apply(&resent).await;
+    assert_eq!(d.int("SELECT pages FROM books").await, 700);
+    // The same facts with an ordinary field must still take the latest write.
+    let mut e = Peer::in_world(&world, 4, schema, narrow()).await;
+    e.apply(&resent).await;
+    e.upgrade(
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("pages"),
+        ])
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(e.int("SELECT pages FROM books").await, 300);
+    assert_eq!(e.int("SELECT count(*) FROM fongo_foreign").await, 0);
     b.upgrade(wide()).await;
-    let mut peers = vec![a, b];
+    c.upgrade_in_steps(wide(), 1).await;
+    for peer in [&mut b, &mut c] {
+        assert_eq!(peer.int("SELECT count(*) FROM fongo_foreign").await, 0);
+        assert_eq!(peer.int("SELECT pages FROM books").await, 700);
+    }
+    let mut peers = vec![a, b, c];
     settle(&mut peers, &mut hub).await;
     assert_eq!(
         same_everywhere(&mut peers, "SELECT title || ' ' || pages FROM books").await,

@@ -131,7 +131,8 @@
 //!
 //! - a field marked as naming files is marked so in every version of the application that
 //!   writes it, merged by clock, never part of a key, and never unmarked. A replica that does
-//!   not know the field keeps only its winner by clock. Every operation that reads the registry
+//!   not know the field keeps its winner by clock and its greatest value, counting both
+//!   while the field is undeclared. Every operation that reads the registry
 //!   (an install, resume, suspend, collect, apply, resend, purge or declaration) refuses what it can tell breaks
 //!   this, a field that a registry the database was installed under declared otherwise
 //!   ([`Error::FileKind`]). An application installs its registry each time it opens the

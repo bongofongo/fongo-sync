@@ -1778,6 +1778,13 @@ impl Replica {
                 continue;
             };
             self.saw_brought(cx, change)?;
+            let saved = change.field != ALIAS
+                && change.field != fongo_sync_core::DELETED
+                && self
+                    .schema
+                    .collection(&change.collection)
+                    .is_some_and(|c| !c.fields.iter().any(|f| f.name == change.field))
+                && self.keep_undeclared(cx, change)?;
             let kept = facts.keep(&fact)?;
             if let Some(replaced) = &kept.replaced {
                 self.saw_replaced(cx, change, replaced);
@@ -1785,7 +1792,7 @@ impl Replica {
             if local {
                 continue;
             }
-            if kept.changed {
+            if kept.changed || saved {
                 cx.accepted += 1;
             }
             if (kept.tied || (kept.new && change.clock.node == cx.node && self.stays(change)))
@@ -1862,6 +1869,70 @@ impl Replica {
         set.extend(self.merge(cx, &moved, true)?);
         self.settle(cx, set)?;
         Ok(false)
+    }
+
+    /// The facts keep an undeclared field by clock. Until a registry declares how it
+    /// merges, keep its greatest value too if the two differ. An install replays it with
+    /// the other foreign changes, and a resend carries both with their original clocks.
+    fn keep_undeclared(&self, cx: &mut Ctx, change: &Change) -> Result<bool> {
+        let at = [
+            Value::Text(change.collection.clone()),
+            Value::Ref(change.gid),
+            Value::Text(change.field.clone()),
+        ];
+        let mut latest = (&change.value, &change.clock);
+        let mut greatest = latest;
+        let rows = cx.db.query(
+            "SELECT value, is_ref, clock, 0 FROM main.fongo_shadow
+              WHERE collection = ?1 AND gid = ?2 AND field = ?3
+             UNION ALL
+             SELECT value, is_ref, clock, 1 FROM main.fongo_foreign
+              WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+            &at,
+        )?;
+        let entries = rows
+            .iter()
+            .map(|r| Ok((loaded(&r[0], &r[1])?, as_clock(&r[2])?, as_int(&r[3])? != 0)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut saved = None;
+        for (v, k, foreign) in &entries {
+            if wins(Strategy::Lww, Some(latest), v, k) {
+                latest = (v, k);
+            }
+            if wins(Strategy::Max, Some(greatest), v, k) {
+                greatest = (v, k);
+            }
+            if *foreign {
+                saved = Some((v, k));
+            }
+        }
+        // At one clock both strategies choose the same value. Compare values with
+        // the kernel's order, which distinguishes the two real zeros.
+        let extra = (greatest.1 != latest.1).then_some(greatest);
+        if saved.is_none() && extra.is_none()
+            || saved
+                .zip(extra)
+                .is_some_and(|((a, k), (b, l))| k == l && same(a, b))
+        {
+            return Ok(false);
+        }
+        if saved.is_some() {
+            cx.db.exec(
+                "DELETE FROM main.fongo_foreign WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                &at,
+            )?;
+        }
+        if let Some((value, clock)) = extra {
+            self.keep_foreign(
+                cx,
+                &Change {
+                    value: value.clone(),
+                    clock: *clock,
+                    ..change.clone()
+                },
+            )?;
+        }
+        Ok(true)
     }
 
     /// Keeps a change to a collection this registry lacks, for a registry that has it: one value
@@ -3367,7 +3438,8 @@ impl Replica {
     }
 
     /// Puts in the outbox again every change this replica keeps: the winning entry of every
-    /// field, each kept entry of a natural key's field, every change to a collection its registry
+    /// field, both possible winners of an undeclared field where they differ, each kept
+    /// entry of a natural key's field, every change to a collection its registry
     /// lacks, each with its own clock, and every alias, that two entities are one. Returns how
     /// many changes it put there. For a server that lost changes; `fongo-sync-client` calls it
     /// through its `resend_all`, which also reads the log again from its start.
