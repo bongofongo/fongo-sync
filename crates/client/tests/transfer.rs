@@ -3270,6 +3270,59 @@ async fn a_download_or_fetch_cut_anywhere_finishes_with_the_files_bytes() {
     }
 }
 
+/// A shared attachment may appear once per row in the application's list.
+/// Pending writes also rule out every file, regardless of list length.
+#[tokio::test]
+async fn may_drop_checks_each_distinct_content_once_and_skips_checks_while_pending() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let held = FileRef::of(b"shared");
+    let missing = FileRef::of(b"absent");
+    server.complete_directly(a.credentials.library_id(), id_of(&a, &held));
+    let pair = [held, missing];
+    let many = pair.repeat(512);
+    let distinct: Vec<_> = (0..1024u32)
+        .map(|i| FileRef::of(&i.to_be_bytes()))
+        .collect();
+    let mut costs = Vec::new();
+    for pending in [false, true] {
+        if pending {
+            a.write("Middlemarch", "text", b"pending").await;
+        }
+        let longer = if pending { &distinct } else { &many };
+        for files in [&pair[..], &pair[..], longer.as_slice()] {
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let counter = ticks.clone();
+            a.conn
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1, move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            let before = queries(&server);
+            let advice = a.may_drop(&server, files).await;
+            a.conn
+                .lock_handle()
+                .await
+                .unwrap()
+                .remove_progress_handler();
+            assert_eq!(queries(&server) - before, usize::from(!pending));
+            assert_eq!(advice, [!pending, false].repeat(files.len() / 2));
+            costs.push(ticks.load(Ordering::Relaxed));
+        }
+    }
+    eprintln!(
+        "SQLite instructions for warmup, two files and 1024 files, quiet then pending: {costs:?}"
+    );
+    for run in costs.chunks_exact(3) {
+        assert!(run[2] <= run[1] + 100, "{costs:?}");
+    }
+}
+
 /// A reply mentioning a file outside its query cannot stand in for the
 /// reply to that file's own query.
 #[tokio::test]

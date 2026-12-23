@@ -1287,6 +1287,9 @@ async fn verified<P: PartialFile>(partial: &mut P, file: &FileRef) -> Result<boo
 }
 
 /// For each of `hashes`, whether the application may delete its local copy of that content now.
+/// Repeated hashes are checked once and answered in every input position. If another
+/// connection commits between the local checks and the final database version check,
+/// every answer is false. Call again to check the new state.
 ///
 /// Never while this device owes an upload of it (a row in its upload queue), and never while a
 /// field fetched automatically names it, since it would only be fetched again. Otherwise only
@@ -1328,19 +1331,13 @@ pub async fn may_drop<T: Transport>(
 ) -> Result<Vec<bool>, Error> {
     crate::check_connection(conn).await?;
     let library = credentials.library_id();
-    let (queued, modes, quiet, shown, version) = write(conn, async |tx: &mut SqliteConnection| {
+    // Preserve first occurrence order for requests without doing duplicate
+    // queue and reference lookups under the write lock.
+    let mut seen = HashSet::new();
+    let distinct: Vec<_> = hashes.iter().copied().filter(|h| seen.insert(*h)).collect();
+    drop(seen);
+    let snapshot = write(conn, async |tx: &mut SqliteConnection| {
         state::ensure(tx, library).await?;
-        let mut queued = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            let found: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM main.fongo_client_uploads WHERE library = ? AND hash = ? LIMIT 1",
-            )
-            .bind(&library.0[..])
-            .bind(&hash.0[..])
-            .fetch_optional(&mut *tx)
-            .await?;
-            queued.push(found.is_some());
-        }
         let sending: bool = sqlx::query_scalar(
             "SELECT sending_envelope IS NOT NULL
                     OR EXISTS (SELECT 1 FROM main.fongo_client_unclaimed u WHERE u.library = s.library)
@@ -1350,31 +1347,58 @@ pub async fn may_drop<T: Transport>(
         .fetch_one(&mut *tx)
         .await?;
         let settling = replica.settling(tx).await?;
-        let shown: HashSet<ContentHash> = settling.claim.iter().map(|f| f.hash).collect();
-        let modes = replica.fetch_of(tx, hashes).await?;
+        if sending || settling.pending {
+            return Ok(None);
+        }
+        let shown: HashSet<_> = settling.claim.iter().map(|f| f.hash).collect();
+        let mut candidates = Vec::new();
+        for hash in distinct {
+            if shown.contains(&hash) {
+                continue;
+            }
+            let queued: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM main.fongo_client_uploads WHERE library = ? AND hash = ? LIMIT 1",
+            )
+            .bind(&library.0[..])
+            .bind(&hash.0[..])
+            .fetch_optional(&mut *tx)
+            .await?;
+            if queued.is_none() {
+                candidates.push(hash);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let modes = replica.fetch_of(tx, &candidates).await?;
         let version = crate::files::data_version(tx).await?;
-        Ok((queued, modes, !sending && !settling.pending, shown, version))
+        Ok(Some((candidates, modes, version)))
     })
     .await?;
-    let may = |i: usize| {
-        quiet && !queued[i] && !shown.contains(&hashes[i]) && modes[i] != Some(Fetch::Automatic)
+    let Some((candidates, modes, version)) = snapshot else {
+        return Ok(vec![false; hashes.len()]);
     };
-    let ask: Vec<ContentHash> = (0..hashes.len())
-        .filter(|&i| may(i))
-        .map(|i| hashes[i])
+    let ask: Vec<_> = candidates
+        .into_iter()
+        .zip(modes)
+        .filter_map(|(hash, mode)| (mode != Some(Fetch::Automatic)).then_some(hash))
         .collect();
-    let mut complete = HashSet::new();
-    let key = credentials.library().file_name_key();
-    if !ask.is_empty() {
-        let run = begin(conn, replica, transport, credentials, &now).await?;
-        if run.caps.blobs {
-            let ids: Vec<BlobId> = ask.iter().map(|h| key.blob_id(h)).collect();
-            complete = run.complete(&ids).await?;
-        }
+    if ask.is_empty() {
+        return Ok(vec![false; hashes.len()]);
     }
-    let mut advice: Vec<bool> = (0..hashes.len())
-        .map(|i| may(i) && complete.contains(&key.blob_id(&hashes[i])))
+    let run = begin(conn, replica, transport, credentials, &now).await?;
+    if !run.caps.blobs {
+        return Ok(vec![false; hashes.len()]);
+    }
+    let key = credentials.library().file_name_key();
+    let ids: Vec<BlobId> = ask.iter().map(|h| key.blob_id(h)).collect();
+    let complete = run.complete(&ids).await?;
+    let allowed: HashSet<_> = ask
+        .into_iter()
+        .zip(ids)
+        .filter_map(|(hash, id)| complete.contains(&id).then_some(hash))
         .collect();
+    let mut advice: Vec<bool> = hashes.iter().map(|hash| allowed.contains(hash)).collect();
     // An edit or a newly queued upload can invalidate the local snapshot
     // while any of the server queries is in flight.
     if advice.contains(&true) && crate::files::data_version(conn).await? != version {
