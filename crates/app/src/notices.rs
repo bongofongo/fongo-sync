@@ -157,6 +157,12 @@ pub enum NoticesError {
 }
 
 #[derive(Serialize, Deserialize)]
+struct StoredSet {
+    gid: String,
+    fields: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "told", rename_all = "snake_case")]
 enum Stored {
     Conflict {
@@ -164,7 +170,10 @@ enum Stored {
         key: Option<String>,
         field: String,
         remote_won: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        set: Option<StoredSet>,
     },
+    // Also read the original standalone set notice.
     SetConflict {
         collection: String,
         gid: String,
@@ -223,7 +232,7 @@ pub(crate) struct Telling {
     again: Again,
     /// A field replayed by the client may already be covered by a set
     /// notice. Match both the key and the full stored summary.
-    covered_by: Option<(String, String)>,
+    covered_by: Option<(String, Box<Told>)>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -260,6 +269,10 @@ fn unsent_from(name: &str) -> Option<Unsent> {
     }
 }
 
+fn set_key(collection: &str, gid: Gid, fields: &[String]) -> String {
+    serde_json::json!([collection, gid.to_hex(), fields]).to_string()
+}
+
 impl Telling {
     pub(crate) fn of(told: &Told, again: Again) -> Telling {
         let (kind, key, stored) = match told.clone() {
@@ -276,6 +289,7 @@ impl Telling {
                     key,
                     field,
                     remote_won,
+                    set: None,
                 },
             ),
             // Share the retention rule for unseen conflicts. An array of
@@ -288,13 +302,17 @@ impl Telling {
                 remote_won,
             } => (
                 "conflict".to_string(),
-                serde_json::json!([collection, gid.to_hex(), fields]).to_string(),
-                Stored::SetConflict {
+                set_key(&collection, gid, &fields),
+                // Earlier readers show a field conflict and ignore the set.
+                Stored::Conflict {
                     collection,
-                    gid: gid.to_hex(),
                     key,
-                    fields,
+                    field: fields.first().cloned().unwrap_or_default(),
                     remote_won,
+                    set: Some(StoredSet {
+                        gid: gid.to_hex(),
+                        fields,
+                    }),
                 },
             ),
             Told::Held {
@@ -383,13 +401,21 @@ fn told_from(stored: Stored) -> Option<Told> {
             key,
             field,
             remote_won,
+            set: None,
         } => Told::Conflict {
             collection,
             key,
             field,
             remote_won,
         },
-        Stored::SetConflict {
+        Stored::Conflict {
+            collection,
+            key,
+            remote_won,
+            set: Some(StoredSet { gid, fields }),
+            ..
+        }
+        | Stored::SetConflict {
             collection,
             gid,
             key,
@@ -495,17 +521,16 @@ fn conflicts(applied: &Applied, replay: Option<&Registry>, out: &mut Vec<Telling
             })
             .and_then(|group| group.together.iter().find(|set| set.contains(&c.field)))
         {
-            let set = Telling::of(
-                &Told::SetConflict {
+            telling.covered_by = Some((
+                set_key(&c.collection, c.gid, fields),
+                Box::new(Told::SetConflict {
                     collection: c.collection.clone(),
                     gid: c.gid,
                     key: c.key.clone(),
                     fields: fields.clone(),
                     remote_won: c.remote_won,
-                },
-                Again::Keep,
-            );
-            telling.covered_by = Some((set.key, set.data));
+                }),
+            ));
         }
         out.push(telling);
     }
@@ -760,17 +785,16 @@ pub(crate) async fn keep(
     let mut changed = 0;
     let mut kinds: Vec<&str> = Vec::new();
     for t in tellings {
-        if let Some((key, data)) = &t.covered_by {
-            let covered: bool = sqlx::query_scalar(&format!(
-                "SELECT EXISTS(SELECT 1 FROM main.{NOTICES}
-                  WHERE kind = 'conflict' AND key = ?1 AND data = ?2)"
+        if let Some((key, expected)) = &t.covered_by {
+            // Compare the notice itself across serialization versions.
+            let saved: Option<String> = sqlx::query_scalar(&format!(
+                "SELECT data FROM main.{NOTICES} WHERE kind = 'conflict' AND key = ?1"
             ))
             .bind(key)
-            .bind(data)
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(NoticesError::Database)?;
-            if covered {
+            if saved.as_deref().and_then(decode).as_ref() == Some(expected.as_ref()) {
                 continue;
             }
         }
@@ -862,16 +886,9 @@ async fn unseen(conn: &mut SqliteConnection) -> Result<Unseen, NoticesError> {
     if !has_notices {
         return Ok(Unseen { version, count: 0 });
     }
-    let count: i64 = sqlx::query_scalar(&format!(
-        "SELECT count(*) FROM main.{NOTICES} WHERE seen < rev"
-    ))
-    .fetch_one(conn)
-    .await
-    .map_err(NoticesError::Database)?;
-    Ok(Unseen {
-        version,
-        count: usize::try_from(count).unwrap_or(0),
-    })
+    let mut count = 0;
+    visible_unread(conn, version, |_| count += 1).await?;
+    Ok(Unseen { version, count })
 }
 
 pub(crate) fn now() -> i64 {
@@ -907,8 +924,8 @@ impl<H: Hooks> Library<H> {
         self.mark(Mark::These(shown)).await
     }
 
-    /// Marks seen every notice last told at or before `up_to`, the greatest `rev` a listing
-    /// showed; what was told since stays unseen.
+    /// Marks seen the notices this build can list through `up_to`, the greatest
+    /// `rev` the listing showed. Newer and unrecognized notices stay unseen.
     pub async fn mark_all_seen(&self, up_to: i64) -> Result<(), NoticesError> {
         self.mark(Mark::UpTo(up_to)).await
     }
@@ -931,7 +948,7 @@ impl<H: Hooks> Library<H> {
         shown
     }
 
-    /// How many notices are unseen, with the revision from the same database snapshot.
+    /// How many notices this build can list are unseen, with the revision from the same snapshot.
     /// Updates [`Library::notices_changed`] on this opening and its clones. An application
     /// whose syncs run in another process can ask from time to time.
     pub async fn unseen(&self) -> Result<Unseen, NoticesError> {
@@ -1003,6 +1020,35 @@ enum Mark<'a> {
     UpTo(i64),
 }
 
+fn decode(data: &str) -> Option<Told> {
+    told_from(serde_json::from_str(data).ok()?)
+}
+
+/// Count and acknowledge only notices this build can list. A future kind
+/// or reason may share a revision with a notice the user did see.
+async fn visible_unread(
+    conn: &mut SqliteConnection,
+    up_to: i64,
+    mut visit: impl FnMut(i64) + Send,
+) -> Result<(), NoticesError> {
+    // Map to () so counting needs no list of IDs or payloads, even with
+    // an unbounded number of unread conflicts.
+    sqlx::query(&format!(
+        "SELECT id, data FROM main.{NOTICES} WHERE seen < rev AND rev <= ?1 ORDER BY id"
+    ))
+    .bind(up_to)
+    .try_map(|row: sqlx::sqlite::SqliteRow| {
+        if decode(row.try_get(1)?).is_some() {
+            visit(row.try_get(0)?);
+        }
+        Ok(())
+    })
+    .fetch_all(conn)
+    .await
+    .map(drop)
+    .map_err(NoticesError::Database)
+}
+
 async fn list(conn: &mut SqliteConnection) -> Result<Vec<Notice>, NoticesError> {
     if readable(conn).await?.is_none() {
         return Ok(Vec::new());
@@ -1016,7 +1062,7 @@ async fn list(conn: &mut SqliteConnection) -> Result<Vec<Notice>, NoticesError> 
     Ok(rows
         .into_iter()
         .filter_map(|(id, rev, seen, at, data)| {
-            let told = told_from(serde_json::from_str(&data).ok()?)?;
+            let told = decode(&data)?;
             Some(Notice {
                 id,
                 rev,
@@ -1074,14 +1120,20 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
             }
         }
         Mark::UpTo(up_to) => {
-            changed += sqlx::query(&format!(
-                "UPDATE main.{NOTICES} SET seen = rev WHERE rev <= ?1 AND seen < rev"
-            ))
-            .bind(up_to)
-            .execute(&mut *tx)
-            .await
-            .map_err(NoticesError::Database)?
-            .rows_affected();
+            let mut ids = Vec::new();
+            visible_unread(&mut tx, up_to, |id| ids.push(id)).await?;
+            for batch in ids.chunks(512) {
+                changed += sqlx::query(&format!(
+                    "UPDATE main.{NOTICES} SET seen = rev WHERE rev <= ?1 AND seen < rev
+                       AND id IN (SELECT value FROM json_each(?2))"
+                ))
+                .bind(up_to)
+                .bind(serde_json::json!(batch).to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(NoticesError::Database)?
+                .rows_affected();
+            }
         }
     }
     if changed > 0 {

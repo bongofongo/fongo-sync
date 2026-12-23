@@ -349,7 +349,9 @@ that applied the write. It names the fields in registry order and says which sid
 Use `Applied::set_conflicts` for the values needed to merge the edits. If a failed send
 causes the client to replay individual fields, a matching set notice stays as it was,
 including its read status. A new conflict over a partial write still gets its own
-`Told::Conflict` notice.
+`Told::Conflict` notice. Earlier readers can display a grouped notice as a conflict
+on the first field. If a newer build stores a notice this build cannot display, the
+unread count skips it and `Library::mark_all_seen` leaves it for the newer build.
 
 Adding a field to an existing set, merging two sets, or grouping fields written apart changes
 what the set means. On upgrade each device records such a set again where its writes so far hold

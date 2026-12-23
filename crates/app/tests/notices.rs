@@ -918,8 +918,46 @@ async fn grouped_conflict(replay: bool) {
         matches!(&notices[0].told, Told::SetConflict { collection, key: Some(key), fields, .. }
         if collection == "books" && key == "[1]" && fields == &["title", "source"])
     );
+    // The original layout-one reader recognizes a field conflict and
+    // ignores extra JSON fields. It must have something to show too.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "told", rename_all = "snake_case")]
+    enum OldNotice {
+        Conflict {
+            collection: String,
+            key: Option<String>,
+            field: String,
+            remote_won: bool,
+        },
+    }
+    let data: String = sqlx::query_scalar("SELECT data FROM fongo_app_notices")
+        .fetch_one(&mut a.conn().await)
+        .await
+        .unwrap();
+    let OldNotice::Conflict {
+        collection,
+        key,
+        field,
+        remote_won,
+    } = serde_json::from_str(&data).unwrap();
+    assert_eq!(collection, "books");
+    assert_eq!(key.as_deref(), Some("[1]"));
+    assert_eq!(field, "title");
+    assert!(
+        matches!(notices[0].told, Told::SetConflict { remote_won: won, .. } if won == remote_won)
+    );
     assert_eq!(a.unseen().await, 1);
     a.library.mark_seen(&[notices[0].shown()]).await.unwrap();
+    if replay {
+        // The previous local format used a standalone set_conflict tag.
+        a.exec(
+            "UPDATE fongo_app_notices SET data = json_remove(json_set(data,
+            '$.told', 'set_conflict', '$.gid', json_extract(data, '$.set.gid'),
+            '$.fields', json_extract(data, '$.set.fields')), '$.field', '$.set')",
+        )
+        .await;
+        assert_eq!(a.notices().await[0].told, notices[0].told);
+    }
     server.refuse_appends(None);
     let retried = a.sync(&server).await.unwrap();
     assert_eq!(
@@ -976,4 +1014,68 @@ async fn grouped_conflict(replay: bool) {
     assert_eq!(listing.len(), 2);
     assert!(matches!(&listing[0].told, Told::Conflict { field, .. } if field == "title"));
     assert!(!listing[0].seen && listing[1].seen);
+}
+
+/// A newer app can add notices within layout one. An older window can
+/// acknowledge its whole listing without dismissing anything it cannot show.
+#[tokio::test]
+async fn unknown_notices_stay_unread_for_the_build_that_understands_them() {
+    let server = TestServer::new();
+    let a = shelf("future-tellings", new_library(&server).await.unwrap()).await;
+    a.library.tell("shelf", "one", "visible").await.unwrap();
+    a.exec(r#"INSERT INTO fongo_app_notices (kind, key, rev, at, data) VALUES
+       ('future', 'one', 1, 0, '{"told":"future"}'),
+       ('unsendable', 'two', 1, 0, '{"told":"unsendable","collection":"books","key":"[2]","key_bytes":"32","why":"new_reason"}')"#).await;
+    let latest = a.library.tell("shelf", "two", "visible").await.unwrap();
+    let opened = open(a.dir.clone(), a.credentials.clone()).await;
+    let badge = opened.library.notices_changed();
+    assert_eq!(opened.notices().await.len(), 2);
+    assert_eq!(badge.borrow().count, 2);
+    opened.library.mark_all_seen(latest.rev).await.unwrap();
+    assert_eq!(opened.unseen().await, 0);
+    assert!(opened.notices().await.iter().all(|n| n.seen));
+    assert_eq!(
+        opened
+            .count("SELECT count(*) FROM fongo_app_notices WHERE seen < rev")
+            .await,
+        2
+    );
+    let after = *badge.borrow();
+    opened.library.mark_all_seen(latest.rev).await.unwrap();
+    assert_eq!(*badge.borrow(), after);
+}
+
+/// More unread conflicts can survive than fit in one acknowledgement
+/// batch. A failure in a later batch must leave the earlier ones unread.
+#[tokio::test]
+async fn marking_many_conflicts_seen_commits_once() {
+    let server = TestServer::new();
+    let a = shelf("many-acknowledgements", new_library(&server).await.unwrap()).await;
+    let first = a.library.tell("shelf", "first", "").await.unwrap();
+    a.exec(
+        "WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < 600)
+            INSERT INTO fongo_app_notices (kind, key, rev, at, data)
+            SELECT 'conflict', json_array('books', n, 'title'), 1, 0,
+                   json_object('told', 'conflict', 'collection', 'books', 'key', printf('[%d]', n),
+                               'field', 'title', 'remote_won', json('false')) FROM rows",
+    )
+    .await;
+    let before = a.library.unseen().await.unwrap();
+    assert_eq!(before.count, 601);
+    a.exec(
+        "CREATE TRIGGER refuse_last BEFORE UPDATE OF seen ON fongo_app_notices
+            WHEN NEW.id = 601 BEGIN SELECT RAISE(ABORT, 'last'); END",
+    )
+    .await;
+    assert!(a.library.mark_all_seen(first.rev).await.is_err());
+    assert_eq!(a.library.unseen().await.unwrap(), before);
+    a.exec("DROP TRIGGER refuse_last").await;
+    a.library.mark_all_seen(first.rev).await.unwrap();
+    assert_eq!(
+        a.library.unseen().await.unwrap(),
+        Unseen {
+            count: 0,
+            version: before.version + 1
+        }
+    );
 }
