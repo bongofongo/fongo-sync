@@ -54,8 +54,8 @@ use crate::queue::{self, FileRefusal, FileStatus, LEASE_SECS, Queue, Queued, at,
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
-    DAY, FetchModes, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, file_failure, not_now,
-    refused, rescan, store_error, write,
+    DAY, FetchModes, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, begin_transfer,
+    file_failure, not_now, refused, store_error, write,
 };
 use crate::transport::Transport;
 
@@ -523,7 +523,8 @@ pub async fn download<T: Transport, S: FileStore>(
     max_files: usize,
 ) -> Result<TransferReport, Error> {
     crate::check_connection(conn).await?;
-    let run = begin(conn, replica, transport, credentials, &now).await?;
+    let (run, observed) =
+        begin_transfer(conn, replica, transport, credentials, store, &now).await?;
     let mut report = TransferReport {
         offered: run.caps.blobs,
         ..TransferReport::default()
@@ -531,7 +532,6 @@ pub async fn download<T: Transport, S: FileStore>(
     if !run.caps.blobs {
         return Ok(report);
     }
-    let observed = rescan(&run, conn, store).await?;
     let (mut taken, mut after, mut read) = (0, None, max_files);
     'run: while taken < max_files {
         let rows = queue::due(

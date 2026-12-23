@@ -1824,6 +1824,66 @@ async fn changing_fetch_modes(cover_mode: Fetch) -> (Server, Dev, Dev, FileRef, 
     (server, b, newer, cover, text)
 }
 
+/// The server replies to an old transfer after another connection switches
+/// the automatic field. Response order must not determine the download policy.
+#[tokio::test]
+async fn late_capabilities_cannot_restore_obsolete_fetch_modes() {
+    for uploading in [false, true] {
+        let (server, mut old, mut newer, cover, text) = changing_fetch_modes(Fetch::OnDemand).await;
+        let hold = server.hold_if(|r| r.target.ends_with("/capabilities"), true);
+        let delayed = async {
+            if uploading {
+                old.upload(&server).await
+            } else {
+                old.download(&server).await
+            }
+        };
+        tokio::pin!(delayed);
+        tokio::select! {
+            _ = hold.reached() => {}
+            result = &mut delayed => panic!("transfer did not stop: {result:?}"),
+        }
+        newer.replica.install(&mut newer.conn).await.unwrap();
+        assert_eq!(newer.download_up_to(&server, 1).await.unwrap().done, 1);
+        let wanted = [FileStatus::Idle, to_download(false, None)];
+        assert_eq!(newer.status(&[cover, text]).await, wanted);
+        hold.release();
+        delayed.await.unwrap();
+        assert_eq!(
+            newer.status(&[cover, text]).await,
+            wanted,
+            "uploading={uploading}"
+        );
+        assert!(!newer.store.holds(&cover));
+        assert_eq!(newer.download(&server).await.unwrap().done, 1);
+        assert!(newer.store.holds(&text));
+    }
+}
+
+/// Neither a failed capabilities request nor a server without file support
+/// should touch the queue or lose the walk needed on the next successful run.
+#[tokio::test]
+async fn unavailable_capabilities_leave_a_changed_registry_pending() {
+    let (server, mut old, mut newer, cover, text) = changing_fetch_modes(Fetch::OnDemand).await;
+    old.download_up_to(&server, 0).await.unwrap();
+    newer.replica.install(&mut newer.conn).await.unwrap();
+    let original = [to_download(false, None), FileStatus::Idle];
+    server.fail_if(|r| r.target.ends_with("/capabilities"));
+    assert!(matches!(
+        newer.download(&server).await,
+        Err(Error::Transport(_))
+    ));
+    assert_eq!(newer.status(&[cover, text]).await, original);
+    server.behave();
+    server.set_blobs(false);
+    assert!(!newer.upload(&server).await.unwrap().offered);
+    assert_eq!(newer.status(&[cover, text]).await, original);
+    server.set_blobs(true);
+    assert_eq!(newer.download(&server).await.unwrap().done, 2);
+    assert!(!newer.store.holds(&cover));
+    assert!(newer.store.holds(&text));
+}
+
 /// An older walk finishes after a second connection starts walking a new
 /// registry and is cancelled. The next run must still find the new automatic field.
 #[tokio::test]

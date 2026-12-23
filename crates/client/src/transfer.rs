@@ -248,6 +248,16 @@ pub(crate) async fn begin<'a, T: Transport, N: Fn() -> u64 + Sync>(
         state::ensure(tx, library).await
     })
     .await?;
+    contact(replica, transport, credentials, now).await
+}
+
+async fn contact<'a, T: Transport, N: Fn() -> u64 + Sync>(
+    replica: &'a Replica,
+    transport: &'a T,
+    credentials: &'a Credentials,
+    now: &'a N,
+) -> Result<Run<'a, T, N>, Error> {
+    let library = credentials.library_id();
     let rpc = Rpc { transport, now };
     let caps = rpc.capabilities().await?;
     let token = random_request_nonce().map_err(|_| Error::Randomness)?;
@@ -298,6 +308,44 @@ impl FetchModes {
     }
 }
 
+/// Uploads and downloads set the device's fetch modes in their first write.
+/// A slow capabilities response must not put an older registry back in force.
+/// A failed request leaves the walk pending for a later transfer.
+pub(crate) async fn begin_transfer<'a, T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+    conn: &mut SqliteConnection,
+    replica: &'a Replica,
+    transport: &'a T,
+    credentials: &'a Credentials,
+    store: &S,
+    now: &'a N,
+) -> Result<(Run<'a, T, N>, FetchModes), Error> {
+    let (library, digest) = (credentials.library_id(), fetch_digest(replica));
+    let (walk, resets) = write(conn, async |tx: &mut SqliteConnection| {
+        state::ensure(tx, library).await?;
+        sqlx::query(
+            "UPDATE main.fongo_client_state SET rescan = 1, fetch_digest = ?1
+              WHERE library = ?2 AND fetch_digest IS NOT ?1",
+        )
+        .bind(&digest[..])
+        .bind(&library.0[..])
+        .execute(&mut *tx)
+        .await?;
+        let pending: (i64, i64) =
+            sqlx::query_as("SELECT rescan, resets FROM main.fongo_client_state WHERE library = ?")
+                .bind(&library.0[..])
+                .fetch_one(&mut *tx)
+                .await?;
+        Ok(pending)
+    })
+    .await?;
+    let observed = FetchModes { digest, resets };
+    let run = contact(replica, transport, credentials, now).await?;
+    if run.caps.blobs && walk != 0 {
+        rescan(&run, conn, store, &observed).await?;
+    }
+    Ok((run, observed))
+}
+
 /// Walks the state's references into the contents the state refers to and the download queue
 /// while the tables say to: after an upgrade from a layout that kept no queues, and whenever the
 /// registry's fetch modes differ from those of the last walk. A file fetched automatically that
@@ -308,32 +356,18 @@ impl FetchModes {
 /// walked into the contents alone, without opening a file. A walk cut short begins again. The
 /// listing is not a snapshot, so a file referred to throughout can be missed in a narrow race; it
 /// is then moved only once an operation reports it or a claim finds it missing.
-pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
-) -> Result<FetchModes, Error> {
-    let (library, digest) = (run.library, fetch_digest(run.replica));
-    let (walk, resets) = write(conn, async |tx: &mut SqliteConnection| {
-        sqlx::query(
-            "UPDATE main.fongo_client_state SET rescan = 1, fetch_digest = ?1
-              WHERE library = ?2 AND fetch_digest IS NOT ?1",
-        )
-        .bind(&digest[..])
-        .bind(&library.0[..])
-        .execute(&mut *tx)
-        .await?;
-        let rescan: (i64, i64) =
-            sqlx::query_as("SELECT rescan, resets FROM main.fongo_client_state WHERE library = ?")
-                .bind(&library.0[..])
-                .fetch_one(&mut *tx)
-                .await?;
-        Ok(rescan)
-    })
-    .await?;
-    let observed = FetchModes { digest, resets };
+    observed: &FetchModes,
+) -> Result<(), Error> {
+    let library = run.library;
+    let Some(walk) = observed.pending(conn, library).await? else {
+        return Ok(());
+    };
     if walk == 0 {
-        return Ok(observed);
+        return Ok(());
     }
     let queues = walk == 1;
     let mut from = None;
@@ -377,7 +411,7 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         })
         .await?;
         if last || !applied {
-            return Ok(observed);
+            return Ok(());
         }
         from = page.next;
     }
@@ -449,7 +483,7 @@ pub async fn upload<T: Transport, S: FileStore>(
     max_files: usize,
 ) -> Result<TransferReport, Error> {
     crate::check_connection(conn).await?;
-    let run = begin(conn, replica, transport, credentials, &now).await?;
+    let (run, _) = begin_transfer(conn, replica, transport, credentials, store, &now).await?;
     let mut report = TransferReport {
         offered: run.caps.blobs,
         ..TransferReport::default()
@@ -457,7 +491,6 @@ pub async fn upload<T: Transport, S: FileStore>(
     if !run.caps.blobs {
         return Ok(report);
     }
-    rescan(&run, conn, store).await?;
     let (asked, done) = heal(&run, conn, store).await?;
     report.done += done;
     let (library, token) = (run.library, &run.token);
