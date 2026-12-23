@@ -1356,7 +1356,8 @@ impl Run {
     /// Records how the sync ended: a success resets the back-off and ends a stop recorded before
     /// it began; a refusal that stands stops automatic syncs; any other failure backs off; one
     /// that was no attempt changes nothing. When two processes check an existing
-    /// lapse, a renewal refusal recorded after the other check cleared it is ignored.
+    /// lapse, a late renewal refusal, transient failure or cancellation after
+    /// the other check cleared it leaves the successful schedule intact.
     /// A failure to record is logged. Once the future is
     /// first polled the end is recorded, even if it is then dropped.
     pub fn end<T, E: SyncFailure>(
@@ -1401,7 +1402,11 @@ impl Run {
         } else if ended == Some(Ended::NoAttempt)
             || (self.checking_renewal
                 && state.kept.stopped.is_none()
-                && matches!(ended, Some(Ended::Stopped(stop)) if stop.rechecks()))
+                && match ended {
+                    Some(Ended::Failed) => true,
+                    Some(Ended::Stopped(stop)) => stop.rechecks(),
+                    _ => false,
+                })
         {
             // Another process can clear the same lapse before we record
             // our reply. Keep its successful schedule, including its write mark.

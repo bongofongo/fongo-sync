@@ -2128,6 +2128,41 @@ async fn a_delayed_renewal_refusal_cannot_restore_a_lapse_cleared_elsewhere() {
     }
 }
 
+/// An overlapping renewal check can time out after another process
+/// confirmed renewal. It must not delay the next requested sync.
+#[tokio::test]
+async fn a_late_renewal_timeout_keeps_the_success_recorded_elsewhere() {
+    let server = TestServer::new();
+    for cancelled in [false, true] {
+        let t = base();
+        let mut d = opened_and_synced(&server, &format!("renewal-timeout-{cancelled}"), t).await;
+        d.scheduler.stop(Stop::NotEntitled).await;
+        let mut other = Other::start(&d);
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        other.tell("success");
+        let saved = kept(&d);
+        d.set_clock(t + 1000);
+        d.scheduler.notified();
+        if cancelled {
+            drop(run);
+        } else {
+            run.end(&Err::<(), _>(Error::Transport(TransportError::new(
+                "timeout",
+            ))))
+            .await;
+        }
+        assert_eq!(d.status(), Status::Idle);
+        assert_eq!(kept(&d), saved);
+        assert_eq!(d.schedule().await.why, Some(Due::Notified));
+
+        // A fresh attempt after renewal still backs off normally.
+        assert!(d.unreachable().await.is_err());
+        d.reopen("1.0");
+        assert_eq!(d.schedule().await.backoff.unwrap().failures, 1);
+    }
+}
+
 /// A stop another process recorded while a sync ran here outlives the sync's success.
 #[tokio::test]
 async fn a_stop_another_process_recorded_during_a_run_outlives_its_success() {

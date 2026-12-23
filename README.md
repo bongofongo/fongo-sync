@@ -837,9 +837,10 @@ While a library waits for renewal, automatic sync checks again every
 keeps the renewal status and waits another interval before checking again,
 even across an app restart. A manual sync that loses its connection before
 the deadline leaves that deadline in place. A successful sync clears the stop.
-If two processes check the same lapse, a delayed renewal refusal from the
-other check cannot restore it. A separate refusal such as device removal
-still stops automatic sync.
+If two processes check the same lapse and one clears it, a delayed renewal
+refusal, timeout or cancellation of the other check leaves the successful
+schedule intact. A new attempt that fails still triggers backoff. A separate
+refusal such as device removal still stops automatic sync.
 
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
