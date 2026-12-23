@@ -1288,10 +1288,14 @@ queued. After recovery each app must have one book with all three notes,
 one receipt per remote note and an empty outbox. Retrying must leave the server
 log unchanged.
 
-The same two apps then edit the book’s title offline twice. In each round,
-the second app exits after the server accepts its edit and before the client
-records the reply. The test reads the conflict notice offline, retries and
-checks both titles against the winner recorded in the notice. A delayed
+The same two apps then edit the book’s title offline twice, reversing
+the edit order in the second round. An exit during SQLite’s conflict
+notice write must leave the original title, notice history and sync cursor
+intact. An exit just after the pull commits must preserve the winning
+title, the new notice and the advanced cursor together. In both cases
+the local upload stays queued. The second app exits again after the
+server accepts its edit and before the client records the reply. The test
+checks that the same notice survives and both titles converge. A delayed
 acknowledgement of the first conflict leaves the second one unread. Marking
 the second notice seen survives another restart. Both the note and title
 scenarios run in SQLite’s DELETE and WAL journal modes on one host.

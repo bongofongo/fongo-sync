@@ -634,6 +634,15 @@ impl fongo_sync_client::Apply for ExitAtApply<'_> {
         changes: &[Change],
     ) -> Result<Applied, fongo_sync_client::Error> {
         let applied = replica.apply(conn, changes).await?;
+        if self.0 == "writing-conflict" && !applied.conflicts.is_empty() {
+            // The app saves notices after this callback, in the pull transaction.
+            // Exit inside SQLite's write for both insert and conflict retelling.
+            conn.lock_handle().await.unwrap().set_update_hook(|change| {
+                if change.table == "fongo_app_notices" {
+                    std::process::exit(76);
+                }
+            });
+        }
         for row in &applied.touched {
             if row.collection == "notes" && !row.deleted {
                 sqlx::query("INSERT INTO received (note_key) VALUES (?)")
@@ -936,8 +945,39 @@ async fn title_conflict(library: &Library<()>) -> Notice {
     notice
 }
 
-/// The second app exits after its upload lands. The conflict committed
-/// during pull must remain visible offline, once for each pair of edits.
+/// Inspect the receiving app before it can retry its pending upload.
+async fn interrupted_title(dir: &Path, cursor: usize) -> (String, Vec<Notice>) {
+    let library = reopen_books(dir).await;
+    let id = IdentityFile::new(dir)
+        .peek()
+        .await
+        .unwrap()
+        .unwrap()
+        .library;
+    let mut conn = library.connect().await.unwrap();
+    assert_eq!(
+        fongo_sync_client::cursor(&mut conn, id).await.unwrap(),
+        cursor as u64
+    );
+    assert!(
+        library
+            .replica()
+            .undelivered(&mut conn)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let title = sqlx::query_scalar("SELECT title FROM books")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let mut notices = library.notices().await.unwrap();
+    notices.retain(|n| matches!(n.told, Told::Conflict { .. }));
+    (title, notices)
+}
+
+/// Exit during notice storage, after the pull commits and after the upload
+/// lands. Each pair of edits must leave exactly one durable telling.
 async fn recover_title_conflicts(
     dirs: &[PathBuf; 2],
     server: &TestServer,
@@ -945,7 +985,11 @@ async fn recover_title_conflicts(
 ) {
     let mut previous: Option<fongo_sync_app::Shown> = None;
     for titles in [["Romola", "Silas Marner"], ["Adam Bede", "Felix Holt"]] {
-        for (dir, title) in dirs.iter().zip(titles) {
+        let baseline = server.log_len();
+        // Reverse the edit order on the second round, keeping upload order fixed.
+        let order = if previous.is_none() { [0, 1] } else { [1, 0] };
+        for index in order {
+            let (dir, title) = (&dirs[index], titles[index]);
             let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
             sqlx::query("UPDATE books SET title = ?")
                 .bind(title)
@@ -956,6 +1000,16 @@ async fn recover_title_conflicts(
         }
         run(&dirs[0], "notified-sync", 0);
         let before = server.log_len();
+        assert!(before > baseline);
+        let original = interrupted_title(&dirs[1], baseline).await;
+        assert_eq!(original.0, titles[1]);
+        run(&dirs[1], "notified-writing-conflict", 76);
+        assert_eq!(interrupted_title(&dirs[1], baseline).await, original);
+        assert_eq!(server.log_len(), before);
+
+        run(&dirs[1], "notified-committed", 74);
+        let (committed_title, committed_notices) = interrupted_title(&dirs[1], before).await;
+        assert_eq!(server.log_len(), before);
         run(&dirs[1], "notified-after", 72);
         let accepted = server.log_len();
         assert!(accepted > before);
@@ -963,6 +1017,7 @@ async fn recover_title_conflicts(
         let requests = server.requests();
         let library = reopen_books(&dirs[1]).await;
         let mut notice = title_conflict(&library).await;
+        assert_eq!(committed_notices.as_slice(), std::slice::from_ref(&notice));
         assert!(!notice.seen);
         if let Some(old) = previous {
             // The user responds to the first dialog after the next conflict.
@@ -992,6 +1047,7 @@ async fn recover_title_conflicts(
         } else {
             titles[1]
         };
+        assert_eq!(committed_title, winner);
         for dir in dirs {
             let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
             let books: Vec<String> = sqlx::query_scalar("SELECT title FROM books")
