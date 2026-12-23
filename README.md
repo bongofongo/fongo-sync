@@ -1485,8 +1485,10 @@ examined all edits through the starting count. If so, it saves that count
 as the optional `started.examined` field in the layout-one schedule and
 uses SQLite’s own collection progress to exclude old edits. This lets a
 restored database reuse the same count for new edits before the next check.
-Cancelling an automatic sync while its callback is running counts as a
-failure. Once the callback succeeds, cancelling the collection check still
+Cancelling `Library::sync_stored_if_due` while it waits for the library turn
+counts as no attempt. The next check can still run immediately. Cancelling
+an automatic sync while its callback is running counts as a failure.
+Once the callback succeeds, cancelling the collection check still
 records success and keeps the starting mark without collection confirmation.
 For a manual sync, call `run.end_with_collection(&result, conn, replica).await`
 with the connection and replica used to begin the run. Once polled, this

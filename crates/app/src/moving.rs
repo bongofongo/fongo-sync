@@ -236,6 +236,8 @@ impl<H: Hooks> Library<H> {
     /// If automatic sync is turned off while waiting for the library turn,
     /// returns [`IfDue::Off`] without starting the sync. A stop or retry
     /// delay that now prevents the attempt returns [`IfDue::NotDue`].
+    /// Cancelling while queued counts as no attempt. Once the stored
+    /// sync starts, cancellation counts as a failure.
     /// An interrupted move updates the scheduler as soon as the identity
     /// switches, even if syncing the destination then fails. If the stored
     /// library already differs when the run acquires the sync lock, it
@@ -261,19 +263,20 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(SyncError::Database)?;
         let result = scheduler
-            .sync_if_due_with_recheck(&mut conn, self.replica(), async |_, run| {
-                let _turn = self.turn.lock().await;
-                if let Some(skipped) = scheduler.deferred_after_wait().await {
-                    return Ok(skipped);
-                }
-                let synced = self
-                    .sync_stored_held(transport, store, now, apply, Some(run.library), |id| {
-                        run.switched_to(id)
-                    })
-                    .await?;
-                run.follow_up = synced.needs_another_round();
-                Ok(IfDue::Ran(synced))
-            })
+            .sync_if_due_with_turn(
+                &mut conn,
+                self.replica(),
+                Some(&self.turn),
+                async |_, run| {
+                    let synced = self
+                        .sync_stored_held(transport, store, now, apply, Some(run.library), |id| {
+                            run.switched_to(id)
+                        })
+                        .await?;
+                    run.follow_up = synced.needs_another_round();
+                    Ok(synced)
+                },
+            )
             .await;
         let _ = conn.close().await;
         result

@@ -526,19 +526,17 @@ impl Scheduler {
     where
         E: SyncFailure + From<sqlite::Error>,
     {
-        self.sync_if_due_with_recheck(conn, replica, async move |conn, run| {
-            sync(conn, run).await.map(IfDue::Ran)
-        })
-        .await
+        self.sync_if_due_with_turn(conn, replica, None, sync).await
     }
 
-    /// A stored sync may have to defer after waiting for the library turn.
-    /// Only a callback that actually ran the sync can record success.
-    pub(crate) async fn sync_if_due_with_recheck<T, E>(
+    /// A stored sync waits for the library turn before taking its starting
+    /// write mark and counting cancellation as a failed attempt.
+    pub(crate) async fn sync_if_due_with_turn<T, E>(
         &self,
         conn: &mut SqliteConnection,
         replica: &Replica,
-        sync: impl AsyncFnOnce(&mut SqliteConnection, &mut Run) -> Result<IfDue<T>, E>,
+        turn: Option<&tokio::sync::Mutex<()>>,
+        sync: impl AsyncFnOnce(&mut SqliteConnection, &mut Run) -> Result<T, E>,
     ) -> Result<IfDue<T>, E>
     where
         E: SyncFailure + From<sqlite::Error>,
@@ -578,15 +576,22 @@ impl Scheduler {
                 Err(NotStarted::Off) => return Ok(IfDue::Off),
             }
         };
-        let mut run = run.started(conn, replica).await;
-        let result = match sync(conn, &mut run).await {
-            Ok(IfDue::Ran(value)) => Ok(value),
-            Ok(skipped) => {
+        // Until started(), dropping the run records NoAttempt. Keep the
+        // scheduler reserved while queued, without holding its file lock.
+        let guard = if let Some(turn) = turn {
+            let guard = turn.lock().await;
+            if let Some(skipped) = self.deferred_after_wait().await {
+                drop(guard);
                 run.finish(Some(Ended::NoAttempt), None).await;
                 return Ok(skipped);
             }
-            Err(error) => Err(error),
+            Some(guard)
+        } else {
+            None
         };
+        let mut run = run.started(conn, replica).await;
+        let result = sync(conn, &mut run).await;
+        drop(guard);
         run.end_with_collection(&result, conn, replica).await;
         result.map(IfDue::Ran)
     }
@@ -594,7 +599,7 @@ impl Scheduler {
     /// Refresh after acquiring the library turn. A stop or backoff can
     /// supersede an already due job. Its original local write mark may
     /// have changed, so do not reschedule it on the basis of idle time.
-    pub(crate) async fn deferred_after_wait<T>(&self) -> Option<IfDue<T>> {
+    async fn deferred_after_wait<T>(&self) -> Option<IfDue<T>> {
         self.locked(|s, lock| s.refresh(lock)).await;
         let state = self.state();
         if !automatic(&state) {

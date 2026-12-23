@@ -2290,3 +2290,80 @@ async fn a_queued_job_respects_a_retry_saved_while_it_waited() {
     assert_eq!(next.backoff.unwrap().failures, 1);
     assert_eq!(next.next_at, Some(31_000));
 }
+
+/// The same cancellation should count differently on either side of
+/// starting the stored sync. A queued job has made no attempt yet.
+#[tokio::test]
+async fn cancelling_a_queued_stored_sync_only_backs_off_after_it_starts() {
+    use fongo_sync_app::{Due, Scheduler, Status};
+    use std::time::Duration;
+
+    let server = Server::default();
+    let a = shelf("cancel-queued", &["Middlemarch"]).await;
+    let id = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1");
+    let mut health = scheduler.health();
+    server.hold_on(Endpoint::Append);
+    let queued = async {
+        server.held().await;
+        let requests = server.requests();
+        {
+            let mut apply = ();
+            let sync = a.library.sync_stored_if_due(
+                &scheduler,
+                &server,
+                &a.store,
+                || server.time(),
+                &mut apply,
+            );
+            tokio::pin!(sync);
+            tokio::select! {
+                result = &mut sync => panic!("sync did not wait for the upload: {result:?}"),
+                result = health.wait_for(|h| h.status == Status::Syncing) => { drop(result.unwrap()); }
+            }
+            // Keep the manual upload suspended through the job's timeout.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut sync)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(server.requests(), requests);
+        server.release();
+    };
+    let (manual, ()) = tokio::join!(a.sync(&server), queued);
+    manual.unwrap();
+    let mut conn = a.conn().await;
+    let next = scheduler
+        .schedule(&mut conn, a.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Open));
+    assert!(next.backoff.is_none());
+    assert_eq!(health.borrow().ended_at, None);
+
+    server.hold_on(Endpoint::Read);
+    {
+        let mut apply = ();
+        let sync = a.library.sync_stored_if_due(
+            &scheduler,
+            &server,
+            &a.store,
+            || server.time(),
+            &mut apply,
+        );
+        tokio::select! {
+            result = sync => panic!("expected a server read: {result:?}"),
+            () = server.held() => {}
+        }
+    }
+    server.release();
+    let next = scheduler
+        .schedule(&mut conn, a.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Retry));
+    assert_eq!(next.backoff.unwrap().failures, 1);
+}
