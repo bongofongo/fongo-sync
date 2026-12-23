@@ -1286,7 +1286,15 @@ after the pull commits. Each time, the test checks that remote notes, the
 app’s receipts and the sync cursor commit together and the local edit stays
 queued. After recovery each app must have one book with all three notes,
 one receipt per remote note and an empty outbox. Retrying must leave the server
-log unchanged. This runs in SQLite’s DELETE and WAL journal modes on one host.
+log unchanged.
+
+The same two apps then edit the book’s title offline twice. In each round,
+the second app exits after the server accepts its edit and before the client
+records the reply. The test reads the conflict notice offline, retries and
+checks both titles against the winner recorded in the notice. A delayed
+acknowledgement of the first conflict leaves the second one unread. Marking
+the second notice seen survives another restart. Both the note and title
+scenarios run in SQLite’s DELETE and WAL journal modes on one host.
 
 For attachment transfers over loopback HTTP, run
 `cargo test --locked -p fongo-sync-app --test purge two_apps_resume`.

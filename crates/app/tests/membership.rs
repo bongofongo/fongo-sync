@@ -29,7 +29,7 @@ const SERVER: &str = "https://sync.example.org";
 
 fn registry() -> Registry {
     Registry::new(vec![
-        Collection::minted("books", "books", "id").field("title"),
+        Collection::minted("books", "books", "id").field_reporting_conflicts("title"),
         Collection::minted("notes", "notes", "id")
             .owner("book_id", "books")
             .field("body"),
@@ -694,9 +694,16 @@ async fn sync_child(dir: PathBuf) {
     assert!(opened.problem.is_none(), "{:?}", opened.problem);
     let library = opened.library;
     let mut conn = library.connect().await.unwrap();
+    let phase = std::env::var("FONGO_HTTP_PHASE").unwrap();
+    let phase = if let Some(phase) = phase.strip_prefix("notified-") {
+        scheduler.notified();
+        phase.to_owned()
+    } else {
+        phase
+    };
     let transport = ExitAtAppend {
         http: HttpTransport::new(Origin::parse(&url).unwrap()).unwrap(),
-        phase: std::env::var("FONGO_HTTP_PHASE").unwrap(),
+        phase,
     };
     let now = || {
         SystemTime::now()
@@ -906,6 +913,95 @@ async fn recover_across_exits(journal: &str) {
     }
     assert_eq!(server.log_len(), both);
     assert_eq!(server.devices(), 2);
+    recover_title_conflicts(&dirs, &server, run).await;
+}
+
+async fn reopen_books(dir: &Path) -> Library<()> {
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir.to_owned());
+    let opened = Library::open(config, (), &()).await.unwrap();
+    assert!(opened.problem.is_none(), "{:?}", opened.problem);
+    opened.library
+}
+
+async fn title_conflict(library: &Library<()>) -> Notice {
+    let mut notices = library.notices().await.unwrap();
+    notices.retain(|n| matches!(n.told, Told::Conflict { .. }));
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let notice = notices.pop().unwrap();
+    assert!(
+        matches!(&notice.told, Told::Conflict { collection, field, key: Some(_), .. }
+        if collection == "books" && field == "title")
+    );
+    notice
+}
+
+/// The second app exits after its upload lands. The conflict committed
+/// during pull must remain visible offline, once for each pair of edits.
+async fn recover_title_conflicts(
+    dirs: &[PathBuf; 2],
+    server: &TestServer,
+    run: impl Fn(&Path, &str, i32),
+) {
+    let mut previous: Option<fongo_sync_app::Shown> = None;
+    for titles in [["Romola", "Silas Marner"], ["Adam Bede", "Felix Holt"]] {
+        for (dir, title) in dirs.iter().zip(titles) {
+            let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+            sqlx::query("UPDATE books SET title = ?")
+                .bind(title)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            conn.close().await.unwrap();
+        }
+        run(&dirs[0], "notified-sync", 0);
+        let before = server.log_len();
+        run(&dirs[1], "notified-after", 72);
+        let accepted = server.log_len();
+        assert!(accepted > before);
+        let appends = server.count(Endpoint::Append);
+        let requests = server.requests();
+        let library = reopen_books(&dirs[1]).await;
+        let mut notice = title_conflict(&library).await;
+        assert!(!notice.seen);
+        if let Some(old) = previous {
+            // The user responds to the first dialog after the next conflict.
+            assert_eq!(notice.id, old.id);
+            assert!(notice.rev > old.rev);
+            library.mark_seen(&[old]).await.unwrap();
+            assert_eq!(title_conflict(&library).await, notice);
+            library.mark_seen(&[notice.shown()]).await.unwrap();
+            notice.seen = true;
+        }
+        previous = Some(notice.shown());
+        drop(library);
+        assert_eq!(server.requests(), requests);
+
+        run(&dirs[1], "notified-sync", 0);
+        run(&dirs[0], "notified-sync", 0);
+        assert_eq!(server.log_len(), accepted);
+        assert_eq!(server.count(Endpoint::Append), appends);
+        let winner = if matches!(
+            notice.told,
+            Told::Conflict {
+                remote_won: true,
+                ..
+            }
+        ) {
+            titles[0]
+        } else {
+            titles[1]
+        };
+        for dir in dirs {
+            let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+            let books: Vec<String> = sqlx::query_scalar("SELECT title FROM books")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(books, [winner]);
+        }
+        assert_eq!(title_conflict(&reopen_books(&dirs[1]).await).await, notice);
+    }
 }
 
 /// A join keeps the rows here and sends them, brings in the library's, and is repeated with the
