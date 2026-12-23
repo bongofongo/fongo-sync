@@ -1119,6 +1119,54 @@ async fn cancellation_after_the_sync_returns_success_does_not_back_off() {
     }
 }
 
+/// A manual sync has renewed the library. Cancelling the bookkeeping
+/// must not leave it waiting for another renewal check.
+#[tokio::test]
+async fn cancelling_manual_completion_keeps_a_successful_renewal() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "cancel-manual-renewal", t).await;
+    d.scheduler.stop(Stop::LibraryLapsed).await;
+    d.set_clock(t + 1_000);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    let result = Ok::<(), Error>(());
+    let lock = std::fs::File::create(d.dir.join(SCHEDULE_LOCK_FILE)).unwrap();
+    lock.lock().unwrap();
+    {
+        let mut completion = Box::pin(run.end_with_collection(&result, conn, replica));
+        std::future::poll_fn(|cx| {
+            assert!(completion.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    lock.unlock().unwrap();
+    eventually(|| d.status() != Status::Syncing).await;
+    assert_eq!(d.status(), Status::Idle);
+    assert_eq!(kept(&d)["ended_at"], t + 1_000);
+    assert_eq!(d.schedule().await.why, Some(Due::Idle));
+}
+
+#[tokio::test]
+async fn manual_completion_respects_refusals_and_skipped_attempts() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "manual-outcomes", base()).await;
+    let before = d.file();
+    for outcome in [Ended::NoAttempt, Ended::Stopped(Stop::DeviceRemoved)] {
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        run.end_with_collection(&Err::<(), _>(Chosen(outcome)), conn, replica)
+            .await;
+        if outcome == Ended::NoAttempt {
+            assert_eq!(d.file(), before);
+            assert_eq!(d.status(), Status::Idle);
+        }
+    }
+    assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved));
+    assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+}
+
 /// Syncs a timeout drops count as failed, so a server that hangs is asked again only once the
 /// back-off has passed.
 #[tokio::test]
@@ -1840,11 +1888,10 @@ async fn a_restored_edit_reusing_a_collected_count_is_due_without_an_intermediat
         let replica = &*replica;
         let before = replica.mark(conn).await.unwrap();
         if manual {
-            let mut run = d.scheduler.begin(conn, replica).await.unwrap();
+            let run = d.scheduler.begin(conn, replica).await.unwrap();
             let result = replica.collect(conn).await.map_err(Error::from);
             result.as_ref().unwrap();
-            run.confirm_collection(conn, replica).await;
-            run.end(&result).await;
+            run.end_with_collection(&result, conn, replica).await;
         } else {
             let collected = d
                 .scheduler

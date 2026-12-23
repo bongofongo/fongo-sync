@@ -538,13 +538,7 @@ impl Scheduler {
         };
         let mut run = run.started(conn, replica).await;
         let result = sync(conn, &mut run).await;
-        if result.is_ok() {
-            // The callback has finished. A timeout during the optional
-            // SQLite read must not start a retry or undo a renewal.
-            run.on_drop = None;
-            run.confirm_collection(conn, replica).await;
-        }
-        run.end(&result).await;
+        run.end_with_collection(&result, conn, replica).await;
         result.map(IfDue::Ran)
     }
 
@@ -602,8 +596,8 @@ impl Scheduler {
     }
 
     /// Begins a sync, automatic or asked for: `None` while one begun through the library's
-    /// scheduler runs. Give the run how the sync ended ([`Run::end`]); a run dropped without it,
-    /// as when its sync is dropped part-way, counts as failed.
+    /// scheduler runs. Pass the result to [`Run::end_with_collection`] or
+    /// [`Run::end`]. A run dropped before either future is polled counts as failed.
     pub async fn begin(&self, conn: &mut SqliteConnection, replica: &Replica) -> Option<Run> {
         self.locked(|s, lock| s.refresh(lock)).await;
         let run = {
@@ -1426,10 +1420,9 @@ impl Run {
     }
 
     /// Checks whether collection examined all edits up to this run's starting
-    /// mark. Call after a successful manual sync, before [`Self::end`], to let
-    /// the scheduler recognize edits that reuse a count after backup restore.
-    /// [`Scheduler::sync_if_due`] does this automatically. A read failure leaves
-    /// the starting mark in effect without changing the result of the sync.
+    /// mark. This check alone does not supply a sync result. Dropping the run
+    /// during it counts as failure. Prefer [`Self::end_with_collection`] after
+    /// a manual sync so cancellation preserves the result.
     pub async fn confirm_collection(&mut self, conn: &mut SqliteConnection, replica: &Replica) {
         if let Some(start) = &mut self.started
             && start.mark.written > 0
@@ -1466,17 +1459,42 @@ impl Run {
         self,
         result: &Result<T, E>,
     ) -> impl Future<Output = ()> + Send + use<T, E> {
-        let ended = ended(result);
-        async move {
-            let scheduler = self.scheduler.handle();
-            scheduler
-                .locked(move |_, lock| {
-                    let mut run = self;
-                    run.ended = true;
-                    run.record(ended, lock);
-                })
-                .await;
+        self.finish(ended(result), None)
+    }
+
+    /// Like [`Self::end`], checking collection progress on success so a
+    /// restored database can reuse write counts. Use the database and replica
+    /// passed to [`Scheduler::begin`]. Once polled, cancellation during the
+    /// check still records success. An interrupted or failed read leaves the
+    /// starting mark in effect without confirming collection.
+    pub fn end_with_collection<'a, T, E: SyncFailure>(
+        self,
+        result: &Result<T, E>,
+        conn: &'a mut SqliteConnection,
+        replica: &'a Replica,
+    ) -> impl Future<Output = ()> + Send + use<'a, T, E> {
+        self.finish(ended(result), Some((conn, replica)))
+    }
+
+    async fn finish(
+        mut self,
+        ended: Option<Ended>,
+        check: Option<(&mut SqliteConnection, &Replica)>,
+    ) {
+        // Record the caller's outcome even if cancelled at the first await.
+        self.on_drop = ended;
+        if ended.is_none()
+            && let Some((conn, replica)) = check
+        {
+            self.confirm_collection(conn, replica).await;
         }
+        let scheduler = self.scheduler.handle();
+        scheduler
+            .locked(move |_, lock| {
+                self.ended = true;
+                self.record(ended, lock);
+            })
+            .await;
     }
 
     fn record(&self, ended: Option<Ended>, lock: &Lock) {

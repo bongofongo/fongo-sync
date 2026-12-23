@@ -879,8 +879,8 @@ let result = scheduler
 ```
 
 For a manual sync, use the same callback with the run from `Scheduler::begin`
-and pass the result to `Run::end`. In both cases the run handles the schedule
-change. Calling `Scheduler::anew` again can erase the destination’s refusal.
+and pass the result to `Run::end_with_collection` or `Run::end`. In both
+cases the run handles the schedule change. Calling `Scheduler::anew` again can erase the destination’s refusal.
 A successful switch leaves an opening sync due because the new library may
 use another server. A schedule already started by another process takes precedence.
 After `Run::switched_to`, calling `Scheduler::stop` or `Scheduler::forget` saves
@@ -957,9 +957,12 @@ restored database reuse the same count for new edits before the next check.
 Cancelling an automatic sync while its callback is running counts as a
 failure. Once the callback succeeds, cancelling the collection check still
 records success and keeps the starting mark without collection confirmation.
-For a successful manual sync, call `run.confirm_collection(conn, replica).await`
-before `run.end(&result).await` for the same behavior. With older schedules,
-an unsuccessful check or a sync that skipped collection, the saved count
+For a manual sync, call `run.end_with_collection(&result, conn, replica).await`
+with the connection and replica used to begin the run. Once polled, this
+records the outcome even if cancelled during the check. Calling
+`run.confirm_collection` separately leaves the outcome unknown until
+`run.end` is polled. With older schedules, an unsuccessful check or
+a sync that skipped collection, the saved count
 alone cannot distinguish reused numbers. Call `Scheduler::notified` after
 restoring a backup to request a sync.
 
