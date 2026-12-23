@@ -125,9 +125,13 @@ pub(crate) async fn add(
     now: u64,
     requested: bool,
 ) -> Result<(), Error> {
+    // Start each upload at a fresh version. Deleting and recreating a row within
+    // one clock tick must not reuse the version seen by a pending server query.
+    // Keep the high bits clear for subsequent increments.
     let sql = match queue {
         Queue::Uploads => {
-            "INSERT INTO main.fongo_client_uploads (library, hash, size, queued_at) VALUES (?, ?, ?, ?)
+            "INSERT INTO main.fongo_client_uploads (library, hash, size, queued_at, added)
+             VALUES (?, ?, ?, ?, random() & 0x3fffffffffffffff)
              ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0,
                 heal = 0"
         }
@@ -163,8 +167,8 @@ pub(crate) async fn add_heals(
 ) -> Result<(), Error> {
     for file in files {
         sqlx::query(
-            "INSERT OR IGNORE INTO main.fongo_client_uploads (library, hash, size, queued_at, heal)
-             VALUES (?, ?, ?, ?, 1)",
+            "INSERT OR IGNORE INTO main.fongo_client_uploads (library, hash, size, queued_at, heal, added)
+             VALUES (?, ?, ?, ?, 1, random() & 0x3fffffffffffffff)",
         )
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
@@ -352,22 +356,24 @@ pub(crate) async fn finish_upload(
     Ok(())
 }
 
-/// Deletes the upload of `file`, whose content the server holds complete, unless a run holds it.
+/// Deletes the upload of `file`, whose content the server holds complete, unless renewed or held.
 /// Returns whether it did.
 pub(crate) async fn complete(
     conn: &mut SqliteConnection,
     library: LibraryId,
     file: &FileRef,
+    added: i64,
     now: u64,
 ) -> Result<bool, Error> {
     let done = sqlx::query(
         "DELETE FROM main.fongo_client_uploads
-          WHERE library = ? AND hash = ? AND size = ?
+          WHERE library = ? AND hash = ? AND size = ? AND added = ?
             AND (lease_owner IS NULL OR lease_until <= ? OR lease_until > ?)",
     )
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
+    .bind(added)
     .bind(at(now))
     .bind(lease_end(now))
     .execute(&mut *conn)

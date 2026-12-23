@@ -439,11 +439,11 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// that named it.
 ///
 /// Those lists are all it asks the server about which contents it holds, so that what it asks never
-/// depends on what the store holds or what waits in the queue. A file due whose content the look
-/// asked about goes by that answer. One only the look queued whose content is due to be asked about
+/// depends on what the store holds or what waits in the queue. A positive reply clears only the upload
+/// seen when asking. A new or renewed upload for that content waits for the next run.
+/// One only the look queued whose content is due to be asked about
 /// again waits for the run whose look asks about it, as the lists take contents in the order they
-/// came due. Any other is tried without asking, as the look drops the upload of each content it
-/// finds the server holds, its store lookup and its size checked first, so that a file it does not
+/// came due. Any other is tried without asking, its store lookup and its size checked first, so that a file it does not
 /// hold, or holds and cannot send, sends nothing. The server learns that this device holds a file
 /// only when it starts to send it, which it does for a file the server lacked when the look last
 /// asked about it, and, without asking, for one the server may hold complete already: one the look
@@ -523,6 +523,11 @@ pub async fn upload<T: Transport, S: FileStore>(
             // queued it and its content is due to be asked about again, as one beyond this run's
             // lists is: it waits for the run whose look asks about it.
             let answer = asked.get(&run.id(&row.file)).copied();
+            // The look already cleared matching uploads. A positive reply cannot
+            // discharge a newer upload or one that another run held.
+            if answer == Some(true) {
+                continue;
+            }
             if answer.is_none() && row.heal && due_to_look(&run, conn, &row.file).await? {
                 continue;
             }
@@ -534,20 +539,15 @@ pub async fn upload<T: Transport, S: FileStore>(
                 }
                 Leased::Gone => continue,
             }
-            let outcome = if answer == Some(true) {
-                Outcome::Done
-            } else {
-                match upload_one(&run, conn, store, row, &mut report).await {
-                    Ok(outcome) => outcome,
-                    Err(error) if not_now(&error) => Outcome::Away,
-                    Err(error) if file_failure(&error) => Outcome::Park(None, Retry::Backoff),
-                    Err(error) => {
-                        // A run that ends lets the file go at once; one dropped holds it until
-                        // its lease runs out.
-                        let _ =
-                            queue::release(conn, Queue::Uploads, library, &row.file, token).await;
-                        return Err(error);
-                    }
+            let outcome = match upload_one(&run, conn, store, row, &mut report).await {
+                Ok(outcome) => outcome,
+                Err(error) if not_now(&error) => Outcome::Away,
+                Err(error) if file_failure(&error) => Outcome::Park(None, Retry::Backoff),
+                Err(error) => {
+                    // A run that ends lets the file go at once; one dropped holds it until
+                    // its lease runs out.
+                    let _ = queue::release(conn, Queue::Uploads, library, &row.file, token).await;
+                    return Err(error);
                 }
             };
             match outcome {
@@ -615,8 +615,8 @@ pub async fn upload<T: Transport, S: FileStore>(
 /// longer refers to; asks the server about the
 /// rest; queues for upload, as only this look does, those it lacks that no upload covers and that
 /// the store holds or cannot answer for now or at all, unless the state stopped referring to them
-/// meanwhile; and drops each upload, no other run holding it, of a content the server holds, as an
-/// upload done is dropped.
+/// meanwhile; and drops uploads the server holds complete if still queued at the same version
+/// and free of another run's lease.
 ///
 /// What it asks the server follows the state alone, never what the store holds nor what is queued,
 /// so the server learns nothing of what this device holds or lets go of from it. So the server is
@@ -633,9 +633,9 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let clock = run.now();
     let limit = id_limit(&run.caps).saturating_mul(NAMED_LISTS);
     // Two bounded reads of the index, so the look never reads every content due.
-    let rows: Vec<(Vec<u8>, i64, i64, bool)> = sqlx::query_as(
+    let rows: Vec<(Vec<u8>, i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT hash, size, checked_at,
-                EXISTS (SELECT 1 FROM main.fongo_client_uploads u
+                (SELECT u.added FROM main.fongo_client_uploads u
                          WHERE u.library = ?1 AND u.hash = n.hash AND u.size = n.size)
            FROM (SELECT * FROM (SELECT hash, size, checked_at FROM main.fongo_client_named
                                  WHERE library = ?1 AND checked_at <= ?2
@@ -681,13 +681,13 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let (mut missing, mut held) = (Vec::new(), Vec::new());
     for (&(file, _, queued), id) in looked.iter().zip(&ids) {
         if complete.contains(id) {
-            if queued {
-                held.push(file);
+            if let Some(added) = queued {
+                held.push((file, added));
             }
             continue;
         }
         // One the store cannot answer for is left to the upload, which tries it again.
-        if !queued && !matches!(store.open(&file).await, Ok(None)) {
+        if queued.is_none() && !matches!(store.open(&file).await, Ok(None)) {
             missing.push(file);
         }
     }
@@ -715,8 +715,8 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             .collect();
         queue::add_heals(tx, library, &missing, now).await?;
         let mut done = Vec::new();
-        for file in &held {
-            if queue::complete(tx, library, file, now).await? {
+        for &(file, added) in &held {
+            if queue::complete(tx, library, &file, added, now).await? {
                 done.push(file.hash);
             }
         }

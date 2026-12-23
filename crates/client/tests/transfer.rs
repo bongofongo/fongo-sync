@@ -4137,6 +4137,68 @@ async fn a_content_dropped_while_the_look_asks_about_it_is_not_queued() {
     assert!(b.queue("fongo_client_uploads").await.is_empty());
 }
 
+/// The server loses a complete blob after answering. Another connection seals a new
+/// reference before the reply arrives, either adding the upload or renewing it.
+#[tokio::test]
+async fn a_late_complete_reply_preserves_new_uploads() {
+    for (queued, replaced) in [(true, false), (false, false), (true, true)] {
+        let (server, [mut a, joined]) = blob_server().await;
+        let path = support::scratch("complete-mid-look").join("b.db");
+        let mut b = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+        let data = bytes(172, 900);
+        let file = b.store.put(&data);
+        if queued {
+            b.book("Middlemarch", "text", file).await;
+        } else {
+            a.book("Middlemarch", "text", file).await;
+            a.sync(&server).await.unwrap();
+        }
+        b.sync(&server).await.unwrap();
+        assert_eq!(
+            b.queue("fongo_client_uploads").await.len(),
+            usize::from(queued)
+        );
+        let library = b.credentials.library_id();
+        let id = id_of(&b, &file);
+        server.complete_with(library, b.credentials.library(), &data);
+        let mut other = Dev {
+            conn: SqliteConnectOptions::new()
+                .filename(path)
+                .connect()
+                .await
+                .unwrap(),
+            replica: Replica::new(registry(Fetch::Automatic)),
+            credentials: b.credentials.clone(),
+            store: b.store.clone(),
+        };
+        let hold = server.hold_if(
+            |r| r.method == Method::Post && r.target.ends_with("/blobs/query"),
+            true,
+        );
+        let mut first = Box::pin(b.upload(&server));
+        tokio::select! {
+            () = hold.reached() => {}
+            result = &mut first => panic!("upload did not pause: {result:?}"),
+        }
+        if replaced {
+            assert_eq!(other.upload_up_to(&server, 0).await.unwrap().done, 1);
+        }
+        server.with(|s| {
+            let files = &mut s.libraries.get_mut(&library).unwrap().files;
+            assert!(files.complete.remove(&id));
+            files.uploads.remove(&id);
+        });
+        other.book("Romola", "text", file).await;
+        other.sync(&server).await.unwrap();
+        assert_eq!(other.queue("fongo_client_uploads").await.len(), 1);
+        hold.release();
+        let report = first.await.unwrap();
+        assert_eq!((report.done, report.waiting), (0, 1), "queued={queued}");
+        assert_eq!(b.upload(&server).await.unwrap().done, 1);
+        assert!(complete(&server, &b, &file));
+    }
+}
+
 /// An upload this device queues as it seals, on another connection while the look asks the server
 /// about the same content, keeps its kind: the look, finding it queued as it writes, leaves it as
 /// it is, so that it is kept while the store lacks the file and goes up once the store holds it,

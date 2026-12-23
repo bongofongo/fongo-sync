@@ -1057,8 +1057,9 @@ server about each content the state refers to the run after an operation names i
 once a day, in lists of at most `max_query_ids`, and queues for upload those the server lacks
 that the store holds, leaving a file queued already to its own wait and refusal, and forgetting
 one queued so once the store no longer holds it or the state no longer refers to it. Those lists
-are the only questions an upload asks about which contents the server holds. A queued file whose
-content the look asked about goes by that answer. One only the look queued whose content is due
+are the only questions an upload asks about which contents the server holds. A reply that the server holds
+a file clears only the upload the client saw when it asked. An upload queued or renewed
+meanwhile waits for the next run. One only the look queued whose content is due
 to be asked about again waits for the run whose look asks about it, the lists taking contents in
 the order they came due, one named anew as it is named and one asked about a day after, so that
 no stream of contents named anew holds back one asked about before: a walk of the state's
