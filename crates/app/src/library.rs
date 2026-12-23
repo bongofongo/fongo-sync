@@ -273,8 +273,9 @@ pub enum OpenError {
 #[derive(Debug)]
 pub struct Opened<H: Hooks = ()> {
     pub library: Library<H>,
-    /// Whether the database has the kernel's tables: whether sync was turned on for it. A library
-    /// that does not sync is only migrated.
+    /// Whether the database had the kernel's tables at the last check during open.
+    /// Open checks after the app checks its schema and again under the write
+    /// lock when it takes a sync step or runs migrations.
     pub synced: bool,
     /// Whether the application's migrations ran.
     pub migrated: bool,
@@ -559,6 +560,12 @@ impl<H: Hooks> Library<H> {
         conn: &mut SqliteConnection,
         migrations: &impl Migrations,
     ) -> Result<Opened<H>, OpenError> {
+        let pending = migrations
+            .pending(conn)
+            .await
+            .map_err(OpenError::Migrations)?;
+        // Another connection can join or leave while the application
+        // checks its schema, even when no migration needs the write lock.
         let mut opened = Opened {
             library: self.clone(),
             synced: kernel_present(conn).await.map_err(OpenError::Database)?,
@@ -567,10 +574,6 @@ impl<H: Hooks> Library<H> {
             more: false,
             collect_before: None,
         };
-        let pending = migrations
-            .pending(conn)
-            .await
-            .map_err(OpenError::Migrations)?;
         if pending {
             if opened.synced {
                 self.collect_before(conn, &mut opened).await;
@@ -773,7 +776,10 @@ impl<H: Hooks> Library<H> {
 
     async fn open_step(&self, conn: &mut SqliteConnection, opened: &mut Opened<H>) {
         match self.step(conn, Step::Open).await {
-            Ok(collected) => opened.more = collected.is_some_and(|c| c.more),
+            Ok(Some(collected)) => opened.more = collected.more,
+            // Step::Open returns None only if sync was uninstalled
+            // before we acquired the write lock.
+            Ok(None) => opened.synced = false,
             Err(problem) => opened.problem = Some(problem),
         }
     }

@@ -1121,6 +1121,12 @@ even if the first network request fails. If a queue write fails, the preparation
 rolls back and the next sync can retry it. The client report covers the subsequent
 exchange.
 
+`Library::open` checks whether sync is installed after the application
+checks for pending migrations. If another connection enabled sync during
+that check, open can install the current registry even when the schema
+is already up to date. If sync was removed before the opening step acquired
+the write lock, `Opened::synced` is false.
+
 `Library::open`, migration steps and `Library::settle` also record file changes
 when the database has sync state for exactly one library. Each step checks the
 library ID under the write lock, so a completed move redirects subsequent work.

@@ -1050,6 +1050,50 @@ async fn sync_turned_on_or_left_while_the_open_looked() {
     assert!(!exists(&mut conn, "table", "fongo_meta").await);
 }
 
+/// Another connection changes sync while the app checks for migrations.
+/// Even when no migration is pending, open must install the new registry
+/// on a newly synced database and leave an uninstalled one alone.
+#[tokio::test]
+async fn a_sync_change_during_a_no_migration_open_is_observed() {
+    for turn_on in [true, false] {
+        let initial = (!turn_on).then(|| registry(vec![books()]));
+        let (path, mut conn) = database("current-schema", initial).await;
+        exec(
+            &mut conn,
+            "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        )
+        .await;
+        exec(&mut conn, "INSERT INTO notes (body) VALUES ('first')").await;
+        let migrations = SyncChangedMeanwhile {
+            path: path.clone(),
+            turn_on,
+            asked: AtomicUsize::new(0),
+        };
+        let opened = open(&path, registry(vec![books(), notes()]), (), &migrations)
+            .await
+            .unwrap();
+        assert!(!opened.migrated);
+        assert!(opened.problem.is_none(), "{:?}", opened.problem);
+        assert_eq!(opened.synced, turn_on);
+        assert_eq!(capture_installed(&mut conn).await, turn_on);
+        if turn_on {
+            let replica = opened.library.replica();
+            assert_eq!(
+                sent(&mut conn, replica, "notes", "body").await,
+                [text("first")]
+            );
+            exec(&mut conn, "INSERT INTO notes (body) VALUES ('second')").await;
+            opened.library.settle().await.unwrap();
+            assert_eq!(
+                sent(&mut conn, replica, "notes", "body").await,
+                [text("first"), text("second")]
+            );
+        } else {
+            assert!(!exists(&mut conn, "table", "fongo_meta").await);
+        }
+    }
+}
+
 /// Over kernel tables of an earlier layout nothing is collected before the migrations: the
 /// suspend upgrades them whole, and the rows written before are sent once capture resumes, with
 /// what the migrations made of them.
