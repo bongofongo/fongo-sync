@@ -4,7 +4,7 @@ use std::rc::Rc;
 use crate::change::{Change, DELETED, wins};
 use crate::clock::Hlc;
 use crate::eval::{Evaluator, Session, Shown, Target, Undetermined};
-use crate::model::Collection;
+use crate::model::{Collection, Field};
 use crate::source::{Overlay, Source};
 use crate::value::{Gid, Value};
 
@@ -33,7 +33,9 @@ impl Evaluator<'_> {
     ///
     /// Each such write that no write of a member live after passes goes with its value and clock
     /// to every member live after that holds nothing passing it. A `together` set's fields go
-    /// together. Owner fields and a natural key's fields stay, and a member deleted lends nothing.
+    /// together. A matching partial copy at the same clock receives only
+    /// fields it lacks. Owner fields and a natural key's fields stay, and
+    /// a member deleted lends nothing.
     ///
     /// A group shows only its live members' writes, so without these a write held only by
     /// members whose owners die is lost to the group, though it is the latest.
@@ -89,7 +91,7 @@ impl Evaluator<'_> {
                     for (new, dead) in dying.values() {
                         if let Ok(due) = will.shown(home, &new.live).and_then(|now| {
                             let out = lent(coll, &shown, &now, dead, &mut was)?;
-                            due(coll, out, new, &mut will)
+                            due(out, new, &mut will)
                         }) {
                             moves.add(&new.collection, due);
                         }
@@ -130,7 +132,7 @@ impl Evaluator<'_> {
             if let Ok(due) = shown.and_then(|shown| {
                 let now = will.shown(home, &new.live)?;
                 let out = lent(coll, &shown, &now, &lending, &mut will)?;
-                due(coll, out, &new, &mut will)
+                due(out, &new, &mut will)
             }) {
                 moves.add(&new.collection, due);
             }
@@ -184,16 +186,22 @@ fn deleted<S: Source>(s: &mut Session<'_, S>, m: Gid) -> Result<bool, Undetermin
     Ok(matches!(s.register(m, DELETED)?, Some((Value::Int(1), _))))
 }
 
+/// Keep a set together until the recipient's copy has been checked.
+enum Lent<'a> {
+    Field(&'a Field, Value, Hlc),
+    Set(&'a [String], Vec<(String, Value)>, Hlc),
+}
+
 /// The writes of `shown` that `now` does not pass, each as one of `holders` holds it in `held`:
 /// for a field, the write `shown` names; for a `together` set, the set's fields written at the
 /// set's latest clock in `shown`, by the holder whose latest write to the set that is.
-fn lent<S: Source>(
-    coll: &Collection,
-    shown: &[Shown<'_>],
+fn lent<'a, S: Source>(
+    coll: &'a Collection,
+    shown: &[Shown<'a>],
     now: &[Shown<'_>],
     holders: &[Gid],
     held: &mut Session<'_, S>,
-) -> Result<Vec<(String, Value, Hlc)>, Undetermined> {
+) -> Result<Vec<Lent<'a>>, Undetermined> {
     let mut out = Vec::new();
     for ((f, value, clock), (_, now_value, now_clock)) in shown.iter().zip(now) {
         if coll.together.iter().any(|s| s.contains(&f.name)) || coll.stays(&f.name) {
@@ -214,7 +222,7 @@ fn lent<S: Source>(
                 && k == *clock
                 && v.total_cmp(value).is_eq()
             {
-                out.push((f.name.clone(), v, k));
+                out.push(Lent::Field(f, v, k));
                 break;
             }
         }
@@ -228,24 +236,51 @@ fn lent<S: Source>(
         let Some(at_was) = at(shown) else {
             continue;
         };
-        if at(now).is_some_and(|k| k >= at_was) {
+        if at(now).is_some_and(|k| k > at_was) {
             continue;
         }
-        for &d in holders {
+        // A split write can share its clock with the surviving member's
+        // partial copy. Only fill holes in that copy. A stored NULL is a
+        // value, unlike a field that has not arrived at this clock.
+        if at(now) == Some(at_was) {
+            let mut missing = false;
+            let compatible = shown
+                .iter()
+                .zip(now)
+                .all(|((f, value, _), (_, current, _))| {
+                    if !set.contains(&f.name) {
+                        return true;
+                    }
+                    match current {
+                        Some(v) => value.as_ref().is_some_and(|w| v.total_cmp(w).is_eq()),
+                        None => {
+                            missing |= value.is_some();
+                            true
+                        }
+                    }
+                });
+            if !compatible || !missing {
+                continue;
+            }
+        }
+        // A different holder can have only the first part at the same
+        // clock. Use the holder of the actual winning set.
+        'holder: for &d in holders {
             let mut writes = Vec::new();
-            for name in set {
-                if let Some((v, k)) = held.register(d, name)? {
-                    writes.push((name.clone(), v, k));
+            for (f, value, _) in shown.iter().filter(|(f, _, _)| set.contains(&f.name)) {
+                match (value, held.register(d, &f.name)?) {
+                    (Some(v), Some((w, k))) if k == at_was && v.total_cmp(&w).is_eq() => {
+                        if !coll.stays(&f.name) {
+                            writes.push((f.name.clone(), w));
+                        }
+                    }
+                    (None, None) => {}
+                    (None, Some((_, k))) if k < at_was => {}
+                    _ => continue 'holder,
                 }
             }
-            if writes.iter().map(|(_, _, k)| *k).max() == Some(at_was) {
-                out.extend(
-                    writes
-                        .into_iter()
-                        .filter(|(name, _, k)| *k == at_was && !coll.stays(name)),
-                );
-                break;
-            }
+            out.push(Lent::Set(set, writes, at_was));
+            break;
         }
     }
     Ok(out)
@@ -255,37 +290,52 @@ fn lent<S: Source>(
 /// before any is answered, so a group whose reads are undetermined sends nothing of a `together`
 /// set.
 fn due<S: Source>(
-    coll: &Collection,
-    out: Vec<(String, Value, Hlc)>,
+    out: Vec<Lent<'_>>,
     new: &Target,
     will: &mut Session<'_, S>,
 ) -> Result<Vec<(Gid, String, Value, Hlc)>, Undetermined> {
     let mut due = Vec::new();
-    for (field, value, clock) in out {
-        let set = coll.together.iter().find(|s| s.contains(&field));
-        let strategy = coll
-            .fields
-            .iter()
-            .find(|f| f.name == field)
-            .map(|f| f.strategy);
-        for &to in &new.live {
-            let passed = match set {
-                Some(set) => {
-                    let mut latest = None;
-                    for name in set {
-                        if let Some((_, k)) = will.register(to, name)? {
-                            latest = latest.max(Some(k));
+    for write in out {
+        'member: for &to in &new.live {
+            match &write {
+                Lent::Field(f, value, clock) => {
+                    let current = will.register(to, &f.name)?;
+                    if wins(
+                        f.strategy,
+                        current.as_ref().map(|(v, k)| (v, k)),
+                        value,
+                        clock,
+                    ) {
+                        due.push((to, f.name.clone(), value.clone(), *clock));
+                    }
+                }
+                Lent::Set(set, writes, clock) => {
+                    // Different survivors may have different parts. Check
+                    // all fields before forwarding any to this member.
+                    let mut present = BTreeSet::new();
+                    for name in *set {
+                        let Some((v, k)) = will.register(to, name)? else {
+                            continue;
+                        };
+                        if k > *clock {
+                            continue 'member;
+                        }
+                        if k == *clock {
+                            if !writes
+                                .iter()
+                                .any(|(f, w)| f == name && v.total_cmp(w).is_eq())
+                            {
+                                continue 'member;
+                            }
+                            present.insert(name);
                         }
                     }
-                    latest.is_some_and(|k| k >= clock)
+                    for (name, value) in writes {
+                        if !present.contains(name) {
+                            due.push((to, name.clone(), value.clone(), *clock));
+                        }
+                    }
                 }
-                None => match (strategy, will.register(to, &field)?) {
-                    (Some(st), Some((v, k))) => !wins(st, Some((&v, &k)), &value, &clock),
-                    _ => false,
-                },
-            };
-            if !passed {
-                due.push((to, field.clone(), value.clone(), clock));
             }
         }
     }

@@ -277,6 +277,67 @@ fn a_late_write_moves_once_only_from_a_member_dead_through_its_owner() {
 }
 
 #[test]
+fn a_late_set_only_completes_matching_partial_copies() {
+    let schema = Schema::new(vec![
+        Collection::minted("things").plain("name", Merge::Lww),
+        Collection::minted("bits")
+            .owner("thing", "things")
+            .plain("x", Merge::Lww)
+            .plain("y", Merge::Lww)
+            .together(&["x", "y"]),
+    ]);
+    let ev = Evaluator::new(&schema).unwrap();
+    let (owner, lost, kept, other) = (wide(1), wide(2), wide(3), wide(4));
+    let batch = [
+        change("bits", lost, "x", Value::Null, 5),
+        change("bits", lost, "y", Value::Int(7), 5),
+    ];
+    let initial = [
+        change("things", owner, DELETED, Value::Int(1), 3),
+        change("bits", lost, "thing", Value::Ref(owner), 1),
+        change("bits", lost, ALIAS, Value::Ref(kept), 2),
+        change("bits", kept, "x", Value::Null, 5),
+        change("bits", kept, "y", Value::Int(9), 4),
+    ];
+    let missing = change("bits", kept, "y", Value::Int(7), 5);
+    for existing in [
+        change("bits", other, "x", Value::Int(1), 5),
+        change("bits", other, "y", Value::Null, 5),
+    ] {
+        let mut before = store(&schema, &initial);
+        before.merge(&schema, &change("bits", other, ALIAS, Value::Ref(kept), 2));
+        before.merge(&schema, &existing);
+        assert_eq!(
+            ev.rehomed(&before, &batch).moved,
+            std::slice::from_ref(&missing)
+        );
+    }
+    // The first dead member by gid holds a stale partial copy. The
+    // matching clock alone must not make it the source of the repair.
+    let first = wide(0);
+    let mut partial = store(&schema, &initial);
+    for c in [
+        change("bits", first, "thing", Value::Ref(owner), 1),
+        change("bits", first, ALIAS, Value::Ref(kept), 2),
+        change("bits", first, "x", Value::Null, 5),
+    ] {
+        partial.merge(&schema, &c);
+    }
+    assert_eq!(ev.rehomed(&partial, &batch).moved, [missing]);
+
+    // A newer write on any live member wins for the whole group.
+    let mut newer = store(&schema, &initial);
+    newer.merge(&schema, &change("bits", other, ALIAS, Value::Ref(kept), 2));
+    newer.merge(&schema, &change("bits", other, "x", Value::Null, 6));
+    assert!(ev.rehomed(&newer, &batch).moved.is_empty());
+
+    // An explicit NULL at the set's clock is not a missing field.
+    let mut complete = store(&schema, &initial);
+    complete.merge(&schema, &change("bits", kept, "y", Value::Null, 5));
+    assert!(ev.rehomed(&complete, &batch).moved.is_empty());
+}
+
+#[test]
 fn an_alias_chain_longer_than_the_region_limit_is_undetermined_from_every_end() {
     let schema = things();
     let mut changes = Vec::new();

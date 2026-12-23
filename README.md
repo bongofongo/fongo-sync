@@ -340,8 +340,11 @@ row that comes back to its key after one is sent as a new record. A collection c
   deleted, sends each write the row showed that only they held, with its clock, to every member
   left live. If a newer edit reaches a book with or after the deletion of its
   shelf, the surviving copies of the book also receive that edit with its
-  original clock. An explicit deletion of the book itself prevents it from
-  contributing edits this way.
+  original clock. If an older sender splits a grouped edit across batches,
+  the next part can fill missing fields on a surviving copy at that clock.
+  Values already present must agree, including explicit NULLs. A newer
+  grouped edit takes precedence. An explicit deletion of the book itself
+  prevents it from contributing edits this way.
   An identity's own fields merge by clock: a registry with one that merges by greatest value is
   refused when it is made, since a value a row gave up would come back as its record's greatest
   and join the row to whichever row took the value next.

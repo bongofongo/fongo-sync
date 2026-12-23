@@ -1465,6 +1465,67 @@ async fn a_cover_keyed_by_its_owner_alone_lives_by_its_owner_s_group() {
     assert!(sent.iter().all(|c| c.field != "url"), "{sent:#?}");
 }
 
+/// An older sender can cut a set across envelopes. One receiver gets
+/// both parts together, the other gets them separately after the owner
+/// deletion. A replay must not keep producing copies.
+#[tokio::test]
+async fn a_split_late_edit_reaches_the_surviving_twin_in_either_order() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            Collection::minted("books", "books", "id")
+                .owner("shelf_id", "shelves")
+                .field("title")
+                .field("isbn")
+                .together(&["title", "isbn"]),
+        ])
+        .unwrap()
+    };
+    let (gone, here, lost, kept) = (Gid([1; 16]), Gid([2; 16]), Gid([3; 16]), Gid([4; 16]));
+    let initial = [
+        change("shelves", gone, DELETED, Value::Int(1), 4),
+        change("shelves", here, DELETED, Value::Int(0), 1),
+        change("books", lost, "shelf_id", Value::Ref(gone), 2),
+        change("books", kept, "shelf_id", Value::Ref(here), 2),
+        change("books", kept, "title", Value::Text("old".into()), 2),
+        change("books", kept, "isbn", Value::Text("first".into()), 2),
+        change("books", lost, ALIAS, Value::Ref(kept), 3),
+    ];
+    let write = [
+        change("books", lost, "title", Value::Text("new".into()), 5),
+        change("books", lost, "isbn", Value::Text("second".into()), 5),
+    ];
+    let mut peers = make(3, SHELVED, registry).await;
+    for (index, peer) in peers.iter_mut().enumerate() {
+        let mut sent = Vec::new();
+        peer.apply(&initial).await;
+        peer.push(&mut sent).await;
+        sent.clear();
+        if index == 0 {
+            peer.apply(&write).await;
+        } else {
+            let first = index - 1;
+            peer.apply(std::slice::from_ref(&write[first])).await;
+            peer.push(&mut sent).await;
+            peer.apply(std::slice::from_ref(&write[1 - first])).await;
+        }
+        peer.push(&mut sent).await;
+        assert_eq!(sent.len(), 2, "receiver {index}: {sent:?}");
+        for original in &write {
+            assert!(sent.contains(&Change {
+                gid: kept,
+                ..original.clone()
+            }));
+        }
+        peer.apply(&write).await;
+        assert!(peer.push(&mut sent).await.is_empty());
+    }
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title || ' ' || isbn FROM books").await,
+        ["new second"]
+    );
+}
+
 /// A replica retitles its book while it knows of no twin, and is never heard from again. Two
 /// replicas take the book and a twin made elsewhere and make them one; a replica that took the
 /// book's shelf alone deletes it, so the book dies with its owner, and then takes both books.
