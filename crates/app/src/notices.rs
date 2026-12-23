@@ -768,15 +768,16 @@ async fn unseen(conn: &mut SqliteConnection) -> Result<Unseen, NoticesError> {
     })
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 impl<H: Hooks> Library<H> {
-    /// The notices kept, newest first: what syncs of this library told, on this device and in
-    /// whatever process ran them, and what the application told ([`Library::tell`]), each kind
+    /// The notices kept, newest first. These include rows held back during local
+    /// collection, even offline, what syncs of this library told on this device
+    /// in any process, and what the application told ([`Library::tell`]), each kind
     /// kept to [`NOTICES_KEPT_PER_KIND`]. Each is kept in the transaction that found it: an
     /// apply's conflicts with the apply, so that none is lost to a round that fails later, and
     /// what a round found as a whole once it has succeeded. Leaving sync forgets them. One a

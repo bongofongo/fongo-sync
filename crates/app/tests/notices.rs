@@ -681,3 +681,99 @@ async fn an_exhausted_notice_revision_leaves_the_last_notice_intact() {
     );
     a.library.mark_seen(&[]).await.unwrap();
 }
+
+/// Local collection commits even when the device cannot reach the server.
+/// Both reasons for holding a row must be visible without a successful sync.
+#[tokio::test]
+async fn offline_collection_keeps_notices_for_rows_it_cannot_send() {
+    let server = TestServer::new();
+    server.max_batch_bytes(4096);
+    for interrupted in [false, true] {
+        let a = shelf("offline-collection", new_library(&server).await.unwrap()).await;
+        a.sync(&server).await.unwrap();
+        let changed = a.library.notices_changed();
+        if interrupted {
+            a.library
+                .replica()
+                .suspend(&mut a.conn().await)
+                .await
+                .unwrap();
+        }
+        a.exec("INSERT INTO books (title) VALUES (hex(zeroblob(5000))), (CAST(x'ff' AS TEXT))")
+            .await;
+        if interrupted {
+            server.unreachable_at(fongo_sync_testkit::Endpoint::Capabilities, 1);
+            assert!(matches!(a.sync(&server).await, Err(SyncError::Client(_))));
+        } else {
+            let requests = server.requests();
+            a.library.settle().await.unwrap();
+            assert_eq!(server.requests(), requests);
+        }
+        let notices = a.notices().await;
+        assert_eq!(notices.len(), 2, "interrupted={interrupted}: {notices:?}");
+        assert!(
+            notices
+                .iter()
+                .any(|n| matches!(&n.told, Told::TooLarge { key, max: 4096, .. } if key == "[1]"))
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| matches!(&n.told, Told::Unsendable { key, .. } if key == "[2]"))
+        );
+        assert_eq!(changed.borrow().count, 2);
+        a.library.mark_all_seen(notices[0].rev).await.unwrap();
+        let seen = a.library.unseen().await.unwrap();
+        a.sync(&server).await.unwrap();
+        assert_eq!(a.library.unseen().await.unwrap(), seen);
+        assert_eq!(seen.count, 0);
+    }
+}
+
+/// A failed warning write must roll back even the sendable changes in
+/// that collection step. Retrying after the failure keeps both results.
+#[tokio::test]
+async fn an_offline_collection_and_its_warnings_commit_together() {
+    use fongo_sync_app::Problem;
+
+    let server = TestServer::new();
+    let a = shelf("offline-rollback", new_library(&server).await.unwrap()).await;
+    a.exec("INSERT INTO books (title) VALUES ('Romola'), (CAST(x'ff' AS TEXT))")
+        .await;
+    a.exec(
+        "CREATE TRIGGER refuse_notice BEFORE INSERT ON fongo_app_notices
+            BEGIN SELECT RAISE(ABORT, 'cannot store the warning'); END",
+    )
+    .await;
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    let changed = a.library.notices_changed();
+    let failed = a.library.settle().await;
+    assert!(matches!(failed, Err(Problem::Database(_))), "{failed:?}");
+    assert!(
+        replica
+            .outbox(&mut conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    assert_eq!(replica.uncollected_rows(&mut conn, 100).await.unwrap(), 2);
+    assert!(a.notices().await.is_empty());
+    assert!(!changed.has_changed().unwrap());
+
+    a.exec("DROP TRIGGER refuse_notice").await;
+    a.library.settle().await.unwrap();
+    assert!(
+        !replica
+            .outbox(&mut conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    assert_eq!(changed.borrow().count, 1);
+    let reopened = open(a.dir.clone(), a.credentials.clone()).await;
+    assert_eq!(reopened.notices().await, a.notices().await);
+    assert_eq!(reopened.unseen().await, 1);
+}

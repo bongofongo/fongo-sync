@@ -772,6 +772,12 @@ device identity and holds it through any unfinished move and the last sync round
 opener holds the lock, the call returns `SyncError::Busy` without reading the identity or
 contacting the server. The scheduler counts this as no attempt.
 
+An app can call `Library::settle` while offline and check `Library::notices` for rows held
+back because a value exceeds the last known server limit or contains invalid text. Each
+collection step saves these warnings in the same transaction as its outbox changes.
+If a later network request fails, the warnings remain. Marking one seen keeps it seen
+until the warning changes.
+
 To try two app instances on one machine, run
 `cargo test --locked -p fongo-sync-app --test membership two_apps_recover`.
 The [test](crates/app/tests/membership.rs) needs a loopback port. Each instance has its own

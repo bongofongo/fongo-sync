@@ -86,8 +86,9 @@ impl Synced {
     }
 }
 
-/// Why [`Library::sync`] failed. Nothing of the round that failed was kept; what earlier rounds
-/// committed stays.
+/// Why [`Library::sync`] failed. Each step commits separately. Even in the
+/// failed round, earlier commits and their notices stay. A later sync picks
+/// up from the last committed step.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SyncError {

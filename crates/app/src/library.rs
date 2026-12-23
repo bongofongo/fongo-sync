@@ -12,7 +12,7 @@ use sqlx::{ConnectOptions, Connection, Sqlite, Transaction};
 use crate::Pacer;
 use crate::fence::{self, Refused};
 use crate::hosted::{Abandoning, PendingLink, Shown};
-use crate::notices::{self, Unseen};
+use crate::notices::{self, NoticesError, Unseen};
 use crate::round::Rounds;
 
 /// An error of the application's, from its [`Hooks`] or [`Migrations`].
@@ -198,6 +198,9 @@ pub enum Problem {
     Hook(#[source] BoxError),
     #[error("the database could not be read or written")]
     Database(#[source] sqlx::Error),
+    /// The step could not keep a notice for a row it held back.
+    #[error("a notice about a row that cannot be sent could not be kept")]
+    Notices(#[source] NoticesError),
     /// Anything else the kernel refused.
     #[error("sync could not bring this library up to date")]
     Kernel(#[source] KernelError),
@@ -452,6 +455,9 @@ impl<H: Hooks> Library<H> {
         };
         let mut conn = library.connect().await.map_err(OpenError::Database)?;
         let opened = library.open_on(&mut conn, migrations).await;
+        if opened.as_ref().is_ok_and(|o| o.migrated && o.synced) {
+            library.publish_unseen(&mut conn).await;
+        }
         let _ = conn.close().await;
         opened
     }
@@ -734,6 +740,9 @@ impl<H: Hooks> Library<H> {
         let collected = self.work(&mut tx, step, kernel).await?;
         tx.commit().await.map_err(Problem::of_sql)?;
         hold.end();
+        if !collected.too_large.is_empty() || !collected.unsendable.is_empty() {
+            self.publish_unseen(conn).await;
+        }
         Ok(Some(collected))
     }
 
@@ -773,6 +782,17 @@ impl<H: Hooks> Library<H> {
             .kernel_step(conn, step, kernel)
             .await
             .map_err(Problem::of_kernel)?;
+        // This step may be the only collection before a restart or a failed
+        // network request. Keep its warnings before the transaction commits.
+        let tellings = notices::of_collected(&collected);
+        if !tellings.is_empty() {
+            notices::keep(conn, &tellings, notices::now())
+                .await
+                .map_err(|error| match error {
+                    NoticesError::Database(e) => Problem::of_sql(e),
+                    other => Problem::Notices(other),
+                })?;
+        }
         self.hooks
             .after(conn, &collected)
             .await
