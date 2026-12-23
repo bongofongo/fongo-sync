@@ -217,21 +217,21 @@ pub async fn join(server: &TestServer, credentials: &Credentials) -> Result<Cred
     fongo_sync_client::join_library(server, &credentials.recovery_code(), || server.time()).await
 }
 
-/// Syncs every device in turn, in order, until a whole round sends and receives nothing: how
-/// many rounds that took, the quiet one included. Panics if the devices are still sending after
-/// sixteen rounds, which a correct replica never needs.
+/// Syncs every device in turn until a whole round moves no changes and no
+/// device asks for another sync. Returns the number of rounds, the quiet one
+/// included. Panics if the devices have not settled after sixteen rounds.
 pub async fn settle(devices: &mut [Device], server: &TestServer) -> Result<usize, Error> {
-    for round in 1..=16 {
-        let mut moved = false;
+    for round in 1..=crate::seeded::SETTLING_PASSES {
+        let mut again = false;
         for device in devices.iter_mut() {
             let report = device.sync(server).await?;
-            moved |= report.sent > 0 || report.received > 0;
+            again |= crate::seeded::needs_another_pass(&report);
         }
-        if !moved {
+        if !again {
             return Ok(round);
         }
     }
-    panic!("the devices were still sending after sixteen rounds");
+    panic!("the devices did not settle after sixteen rounds");
 }
 
 /// Panics unless every device holds the same rows, value for value ([`Device::rows`] and

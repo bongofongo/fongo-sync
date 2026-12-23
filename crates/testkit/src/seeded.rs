@@ -9,7 +9,7 @@
 //! A sync the schedule arms a [`Fault`] for may fail; every other sync must not, nor any write. A
 //! replica may go away in the middle of a sync, its sync dropped unfinished as when the program
 //! is ended, and come back once the others have settled without it. Once the schedule has played, [`play`] syncs every replica in turn, with the server behaving,
-//! until a whole pass moves nothing; [`assert_settled`] then checks that nothing is left held,
+//! until no replica needs another pass. [`assert_settled`] then checks that nothing is left held,
 //! uncollected or unsent, that no change was sealed twice, and that the replicas converged.
 //!
 //! ```
@@ -167,7 +167,7 @@ pub enum Step {
     /// `nth` request reaches the server, as when the program is ended. It syncs no more until
     /// [`Step::Back`], though it may still write.
     Away { replica: usize, nth: usize },
-    /// The others sync until a whole pass moves nothing; then the replica that went away syncs,
+    /// The others settle, then the replica that went away syncs,
     /// and must not fail.
     Back(usize),
 }
@@ -255,7 +255,8 @@ pub trait Replicas {
         rng: &mut Rng,
     ) -> impl Future<Output = Result<(), Self::Error>>;
 
-    /// Replica `replica` syncs with `server`: whether it sent or received any change.
+    /// Syncs replica `replica` with `server`. Return true if any changes moved
+    /// or the client needs another sync. For a single client round use [`needs_another_pass`].
     fn sync(
         &mut self,
         replica: usize,
@@ -286,7 +287,7 @@ pub enum Failed<E> {
     /// A sync failed while settling, with the server behaving: at the end, or before a replica
     /// came back.
     Settling { pass: usize, error: E },
-    /// The replicas still sent or received after this many passes.
+    /// The replicas still needed another sync after this many passes.
     NeverSettled { passes: usize },
 }
 
@@ -301,16 +302,16 @@ impl<E: fmt::Debug> fmt::Display for Failed<E> {
                 write!(f, "a sync of settling pass {pass} failed: {error:?}")
             }
             Failed::NeverSettled { passes } => {
-                write!(f, "the replicas still moved changes after {passes} passes")
+                write!(f, "the replicas did not settle after {passes} passes")
             }
         }
     }
 }
 
-const SETTLING_PASSES: usize = 16;
+pub(crate) const SETTLING_PASSES: usize = 16;
 
 /// Plays `schedule` against `replicas` through `server`, then, with the server behaving, syncs
-/// every replica in turn until a whole pass moves nothing. What a replica writes is drawn from a
+/// every replica in turn until none needs another pass. What a replica writes is drawn from a
 /// stream of the schedule's seed, so a run is a function of the seed as far as the replicas'
 /// own writes are.
 pub async fn play<R: Replicas>(
@@ -380,8 +381,8 @@ pub async fn play<R: Replicas>(
     Ok(played)
 }
 
-/// Syncs every replica but `left_out` in turn until a whole pass moves nothing: the passes that
-/// took, the quiet one included.
+/// Syncs every replica but `left_out` until none needs another pass.
+/// Returns the number of passes, the quiet one included.
 async fn settle<R: Replicas>(
     server: &TestServer,
     replicas: &mut R,
@@ -390,14 +391,14 @@ async fn settle<R: Replicas>(
     seen: &mut [usize],
 ) -> Result<usize, Failed<R::Error>> {
     for pass in 1..=SETTLING_PASSES {
-        let mut moved = false;
+        let mut again = false;
         for r in (0..replicas.count()).filter(|&r| Some(r) != left_out) {
             played.syncs += 1;
             let synced = replicas.sync(r, server).await;
             seen[r] = server.log_len();
-            moved |= synced.map_err(|error| Failed::Settling { pass, error })?;
+            again |= synced.map_err(|error| Failed::Settling { pass, error })?;
         }
-        if !moved {
+        if !again {
             return Ok(pass);
         }
     }
@@ -427,13 +428,20 @@ impl<F: FnMut(usize, &mut Rng) -> String> Replicas for Writes<'_, F> {
 
     async fn sync(&mut self, replica: usize, server: &TestServer) -> Result<bool, Error> {
         let report = self.devices[replica].sync(server).await?;
-        Ok(moved(&report))
+        Ok(needs_another_pass(&report))
     }
 }
 
 /// Whether a sync sent or received any change.
 pub fn moved(report: &SyncReport) -> bool {
     report.sent > 0 || report.received > 0
+}
+
+/// Whether settling should continue after this sync. A pull can exhaust its
+/// page budget without receiving changes, for example while rehashing an old
+/// log or reading refused envelopes. A concurrent sender can defer a send.
+pub fn needs_another_pass(report: &SyncReport) -> bool {
+    moved(report) || report.more || report.sending_elsewhere
 }
 
 /// What a replica that has settled should not hold, one line each: entities whose rows wait,

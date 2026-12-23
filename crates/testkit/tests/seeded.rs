@@ -231,3 +231,60 @@ async fn a_sync_that_fails_unarmed_stops_the_run() {
     .unwrap_err();
     assert!(matches!(failed, Failed::Sync { step: 2, .. }), "{failed}");
 }
+
+#[test]
+fn a_deferred_send_needs_another_pass_without_moving_changes() {
+    use fongo_sync_testkit::seeded::{moved, needs_another_pass};
+
+    let mut report = fongo_sync_client::SyncReport::default();
+    assert!(!needs_another_pass(&report));
+    report.sending_elsewhere = true;
+    assert!(!moved(&report));
+    assert!(needs_another_pass(&report));
+}
+
+/// An empty first round can still leave a later page with a real edit.
+#[tokio::test]
+async fn settling_reads_past_a_round_of_refused_envelopes() {
+    let server = TestServer::new();
+    let mut replicas = devices(&server, 3).await;
+    server.page_batches(1);
+    // One sync reads at most 1,000 pages. The sender reads this prefix
+    // before appending a book, while both other devices are offline.
+    for _ in 0..1_000 {
+        server.append_raw(&[0; 8]);
+    }
+    let sender = &mut replicas[0];
+    sender.sync(&server).await.unwrap();
+    sender
+        .execute("INSERT INTO books (title) VALUES ('Emma')")
+        .await
+        .unwrap();
+    assert!(sender.sync(&server).await.unwrap().sent > 0);
+
+    let rounds = fongo_sync_testkit::settle(&mut replicas[1..2], &server)
+        .await
+        .unwrap();
+    let schedule = Schedule {
+        seed: 0,
+        steps: vec![],
+    };
+    let played = play(
+        &schedule,
+        &server,
+        &mut Writes {
+            devices: &mut replicas[2..],
+            write,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        rounds >= 3 && played.passes >= 3,
+        "{rounds} rounds, {} passes",
+        played.passes
+    );
+    let rows = fongo_sync_testkit::assert_converged(&mut replicas).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].contains("title='Emma'"));
+}

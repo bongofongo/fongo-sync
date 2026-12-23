@@ -298,7 +298,8 @@ impl Replicas for Libraries<'_> {
 
     async fn sync(&mut self, replica: usize, server: &TestServer) -> Result<bool, SyncError> {
         let synced = self.0[replica].sync(server).await?;
-        Ok(synced.sent() + synced.received() > 0)
+        Ok(synced.sent() + synced.received() > 0
+            || synced.last().is_some_and(|report| report.sending_elsewhere))
     }
 }
 
