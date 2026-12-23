@@ -1713,6 +1713,15 @@ the second chunk transfers on reconnect. The upload test reopens the sender afte
 cancellation or a lost reply to a chunk or completion request. It checks that the sender
 skips stored chunks and the receiving app sees the file only once complete.
 
+On Unix, run
+`cargo test --locked -p fongo-sync-app --test purge resume_after_a_downloader_process_exits`
+to test the app across processes over loopback HTTP. The child reopens the device
+identity, SQLite database and checked attachment directory. While its second chunk
+request waits, the parent checks that leave and move completion return busy.
+The child exits without running destructors. The OS releases the transfer lock,
+but the download lease still applies. The test advances the server clock, recovers
+the first chunk offline and checks that only the remaining chunk transfers on retry.
+
 On Unix, run `cargo test --locked -p fongo-sync-client --test races -- recover_after_process_exit`
 to check offline recovery on disk. A child process exits after syncing a one-chunk file,
 after marking it verified in SQLite, or after publishing it by rename. The parent reopens
