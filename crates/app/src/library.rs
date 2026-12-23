@@ -80,7 +80,9 @@ pub trait Hooks: Send + Sync + 'static {
     /// Check that this build can work with the application's current schema.
     /// Called under the write lock before [`Self::before`], before each purge
     /// step and before the client's [`fongo_sync_client::Apply`] callbacks
-    /// for collection, apply and caught-up work. A migration can commit
+    /// for collection, apply and caught-up work. Moves also check in a
+    /// read transaction before registration or finishing a pending move
+    /// and under the write lock before moving the database. A migration can commit
     /// between these transactions, including while a request is in flight.
     ///
     /// Read only. Allow the old schema during collection before migrations.

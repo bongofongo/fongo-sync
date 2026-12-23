@@ -55,6 +55,9 @@ impl<H: Hooks> Library<H> {
     ///
     /// Capture must be running so that the move can resend the replica. If
     /// capture was interrupted, [`Library::settle`] can resume it before retrying.
+    /// [`Hooks::check_schema`] runs before registration and again before
+    /// moving the database. A rejection returns [`MembershipError::Move`]
+    /// with [`ClientError::Application`] and preserves any registered destination.
     ///
     /// The new credentials are stored beside the device's own ([`CredentialStore::store_next`])
     /// before the server is asked, and the database is moved ([`fongo_sync_client::move_to_library`])
@@ -316,14 +319,23 @@ impl<H: Hooks> Library<H> {
         Ok(current)
     }
 
-    /// Check before registering a destination and again under the write lock.
-    /// A move with no client state, or one already committed, skips resend,
-    /// so the client may never have to read the registry itself. Check the
-    /// registry first so a newer version is reported even with capture off.
+    /// Read one snapshot before registration. Release it before calling
+    /// the credential store or waiting for the server.
     pub(crate) async fn check_move(
         &self,
         conn: &mut SqliteConnection,
     ) -> Result<(), MembershipError> {
+        let mut read = conn.begin().await.map_err(MembershipError::Database)?;
+        let result = self.check_move_in(&mut read).await;
+        read.rollback().await.map_err(MembershipError::Database)?;
+        result
+    }
+
+    /// Check before registering a destination and again under the write lock.
+    /// A move with no client state, or one already committed, skips resend,
+    /// so the client may never have to read the registry itself. Check the
+    /// registry first so a newer version is reported even with capture off.
+    async fn check_move_in(&self, conn: &mut SqliteConnection) -> Result<(), MembershipError> {
         match self.replica().installed(conn).await {
             Ok(true) => {}
             Ok(false) => return Err(MembershipError::Off),
@@ -342,6 +354,11 @@ impl<H: Hooks> Library<H> {
         }
         fongo_sync_client::check_client_layout(conn)
             .await
+            .map_err(MembershipError::Move)?;
+        self.hooks()
+            .check_schema(conn)
+            .await
+            .map_err(ClientError::Application)
             .map_err(MembershipError::Move)
     }
 
@@ -460,7 +477,7 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(MembershipError::Database)?;
         let hold = self.pacer().begin();
-        self.check_move(&mut tx).await?;
+        self.check_move_in(&mut tx).await?;
         let moved = match fongo_sync_client::move_to_library(&mut tx, replica, from, to).await {
             Ok(_) => tx
                 .commit()

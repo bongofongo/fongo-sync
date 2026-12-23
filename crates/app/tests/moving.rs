@@ -1742,6 +1742,103 @@ async fn newer_client_tables_prevent_destination_registration_and_preserve_a_pen
 }
 
 #[tokio::test]
+async fn an_app_schema_change_blocks_a_move_before_or_during_registration() {
+    struct Guard;
+    impl fongo_sync_app::Hooks for Guard {
+        async fn check_schema(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(conn)
+                .await?;
+            if version > 1 {
+                return Err("newer app schema".into());
+            }
+            Ok(())
+        }
+    }
+    for during in [false, true] {
+        let server = Server::default();
+        let a = shelf("schema-change-move", &["Middlemarch"]).await;
+        let from = a.create(&server).await.credentials.library_id();
+        a.sync(&server).await.unwrap();
+        a.sync(&server).await.unwrap();
+        let cursor = fongo_sync_client::cursor(&mut a.conn().await, from)
+            .await
+            .unwrap();
+        assert!(cursor > 0);
+        let mut config = Config::new(options(&a.dir.join("library.db")), registry());
+        config.state_dir = Some(a.dir.clone());
+        let old = Library::open(config, Guard, &()).await.unwrap().library;
+        let upgrade = "PRAGMA user_version = 2";
+        if during {
+            server.hold_on(Endpoint::Create);
+        } else {
+            a.exec(upgrade).await;
+        }
+        let requests = server.requests();
+        let remake = old.remake(
+            &server,
+            &server,
+            SERVER,
+            &a.store,
+            Remake {
+                force: true,
+                ..asked(from)
+            },
+            || server.time(),
+        );
+        let result = if during {
+            tokio::pin!(remake);
+            tokio::select! {
+                result = &mut remake => panic!("remake ended before registration: {result:?}"),
+                _ = server.held() => {}
+            }
+            a.exec(upgrade).await;
+            server.release();
+            remake.await
+        } else {
+            remake.await
+        };
+        let refused = |result: Result<Identity, MembershipError>| {
+            assert!(
+                matches!(&result, Err(MembershipError::Move(ClientError::Application(e))) if e.to_string() == "newer app schema"),
+                "{result:?}"
+            );
+        };
+        refused(result);
+        assert_eq!(a.on().await, from);
+        assert_eq!(
+            fongo_sync_client::cursor(&mut a.conn().await, from)
+                .await
+                .unwrap(),
+            cursor
+        );
+        if !during {
+            assert_eq!(server.requests(), requests);
+            assert!(a.store.load_next().await.unwrap().is_none());
+            continue;
+        }
+
+        // Registration succeeded, but the database still belongs to the
+        // source. Only a compatible app may complete the move and switch.
+        let to = a.next().await.credentials.library_id();
+        let requests = server.requests();
+        refused(old.finish_move(&a.store, to).await);
+        assert_eq!(a.on().await, from);
+        assert_eq!(a.next().await.credentials.library_id(), to);
+        a.finish(to).await.unwrap();
+        assert_eq!(a.on().await, to);
+        assert_eq!(server.requests(), requests);
+        assert_eq!(server.libraries().len(), 2);
+        a.sync(&server).await.unwrap();
+        let b = shelf("schema-change-follower", &[]).await;
+        b.join(&server, &a.identity().await.credentials.recovery_code())
+            .await;
+        b.sync(&server).await.unwrap();
+        assert_eq!(b.titles().await, ["Middlemarch"]);
+    }
+}
+
+#[tokio::test]
 async fn a_newer_registry_during_registration_preserves_the_destination_for_retry() {
     use fongo_sync_client::sqlite::Error;
 

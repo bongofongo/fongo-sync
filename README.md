@@ -933,13 +933,16 @@ stores can implement `CredentialStore::remove_unloaded` for similar recovery.
 By default they remove the identity without restoring it. If the process
 stops partway through removal, retry `leave` to finish.
 
-The app checks the registry and client table layout before registering a
-destination for a remake or follow, and before finishing an interrupted move.
+The app checks the registry, client table layout and `Hooks::check_schema`
+in one read transaction before registering a destination for a remake or
+follow, and before finishing an interrupted move. The read transaction
+ends before the server request. A schema hook failure returns
+`MembershipError::Move` with `Error::Application`.
 If a newer app added a field this version lacks or upgraded
 the client tables beyond this version, update the app before retrying.
 A newer client layout returns `MembershipError::Move` with `NewerClientTables`.
 A hosted remake checks again after approval, before requesting an entitlement.
-The move transaction repeats the check in case the database changed during
+The move transaction repeats these checks under the write lock in case the database changed during
 registration. A destination already registered stays saved alongside the current
 identity so an updated app can finish the move without creating another library.
 
