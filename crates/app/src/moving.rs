@@ -241,7 +241,8 @@ impl<H: Hooks> Library<H> {
     /// sync starts, cancellation counts as a failure.
     /// An interrupted move updates the scheduler as soon as the identity
     /// switches, even if syncing the destination then fails. If the stored
-    /// library already differs when the run acquires the sync lock, it
+    /// library differs or the local replica was reinstalled between the
+    /// pending write check and acquiring the sync lock, the job
     /// returns [`SyncError::Identity`] with [`MembershipError::LibraryChanged`]
     /// without contacting the server or counting an attempt. Reload the
     /// active identity and use its scheduler and transport before retrying.
@@ -267,7 +268,9 @@ impl<H: Hooks> Library<H> {
             .sync_if_due_with_turn(
                 &mut conn,
                 self.replica(),
-                Some(&self.turn),
+                Some((&self.turn, || {
+                    SyncError::Identity(Box::new(MembershipError::LibraryChanged))
+                })),
                 || self.sync_lock(),
                 async |_, run| {
                     let synced = self

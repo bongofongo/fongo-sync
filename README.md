@@ -1309,7 +1309,10 @@ For automatic sync with a stored identity, `library.sync_stored_if_due`
 handles the switch and schedules another check when a round limit leaves
 work pending. If another window finishes moving the library while the
 scheduled job waits for the sync lock, the job returns
-`SyncError::Identity` with `MembershipError::LibraryChanged`. It makes
+`SyncError::Identity` with `MembershipError::LibraryChanged`. The same applies if the device
+leaves and rejoins the same library between the pending write check and
+the start of sync. The scheduler detects the new local replica even when
+there are no pending edits. In either case the queued job makes
 no server requests and leaves the schedule unchanged. Reload the active
 identity and select its scheduler and server before checking again.
 

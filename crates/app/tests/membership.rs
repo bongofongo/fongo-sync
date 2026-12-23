@@ -2107,3 +2107,50 @@ async fn a_stored_sync_queued_behind_leave_returns_off_without_a_retry() {
     assert_eq!(shelf.installed().await, Installed::Absent);
     assert_eq!(shelf.titles().await, ["Middlemarch"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_sync_rejects_a_rejoin_of_the_same_library() {
+    use fongo_sync_app::{IfDue, Scheduler};
+
+    let server = TestServer::new();
+    let a = Arc::new(shelf("scheduled-rejoin", &[]).await);
+    let first = a.create(&server).await.unwrap();
+    let id = library_of(&first);
+    let code = first.credentials.recovery_code();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let scheduler = Scheduler::new(&a.dir, id, "1.0").with_clock({
+        let a = Arc::clone(&a);
+        let server = server.clone();
+        let requests = Arc::clone(&requests);
+        let swapped = AtomicBool::new(false);
+        move || {
+            // The first clock read follows the pending write check, before admission.
+            if !swapped.swap(true, Ordering::SeqCst) {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        a.library.leave(&a.store).await.unwrap();
+                        let joined = a.join(&server, &code).await.unwrap();
+                        assert_eq!(library_of(&joined), id);
+                        requests.store(server.requests(), Ordering::SeqCst);
+                    })
+                });
+            }
+            1_000
+        }
+    });
+    let outcome = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await;
+    assert_eq!(server.requests(), requests.load(Ordering::SeqCst));
+    assert!(
+        matches!(outcome, Err(SyncError::Identity(ref e)) if matches!(**e, MembershipError::LibraryChanged)),
+        "{outcome:?}"
+    );
+    let retry = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(matches!(retry, IfDue::Ran(_)));
+}

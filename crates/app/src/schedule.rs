@@ -41,6 +41,9 @@ use serde_json::{Map, Value};
 use sqlx::SqliteConnection;
 use tokio::sync::watch;
 
+/// The library turn and the error for a different installation at start.
+type StoredTurn<'a, E> = (&'a tokio::sync::Mutex<()>, fn() -> E);
+
 /// The name of the scheduler's file in the state directory.
 pub const SCHEDULE_FILE: &str = "schedule.json";
 
@@ -536,7 +539,7 @@ impl Scheduler {
         &self,
         conn: &mut SqliteConnection,
         replica: &Replica,
-        turn: Option<&tokio::sync::Mutex<()>>,
+        turn: Option<StoredTurn<'_, E>>,
         lock: impl FnOnce() -> Result<Option<crate::SyncLock>, E>,
         sync: impl AsyncFnOnce(&mut SqliteConnection, &mut Run) -> Result<T, E>,
     ) -> Result<IfDue<T>, E>
@@ -548,7 +551,7 @@ impl Scheduler {
         if installed == Installed::Absent {
             return Ok(IfDue::Off);
         }
-        let run = loop {
+        let (run, observed_node) = loop {
             let (mark, waiting) = {
                 let state = self.state();
                 if !automatic(&state) {
@@ -567,13 +570,14 @@ impl Scheduler {
             else {
                 return Ok(IfDue::Off);
             };
+            let node = found.node;
             let observed_at = self.now();
             match self
                 .locked(move |s, lock| s.begin_if_due(lock, mark, found, observed_at))
                 .await
             {
                 Err(NotStarted::Recheck) => continue,
-                Ok(run) => break run,
+                Ok(run) => break (run, node),
                 Err(NotStarted::NotDue(next)) => {
                     return Ok(IfDue::NotDue {
                         next_at: next.at,
@@ -586,7 +590,7 @@ impl Scheduler {
         };
         // Until started(), dropping the run records NoAttempt. Keep the
         // scheduler reserved while queued, without holding its file lock.
-        let guard = if let Some(turn) = turn {
+        let guard = if let Some((turn, _)) = turn {
             let guard = turn.lock().await;
             if let Some(skipped) = self.deferred_after_wait().await {
                 drop(guard);
@@ -616,6 +620,16 @@ impl Scheduler {
             drop(guard);
             run.finish(Some(Ended::NoAttempt), None).await;
             return Ok(IfDue::Off);
+        }
+        // A leave followed by a rejoin can preserve the remote library ID.
+        // Local edits advance the write count but preserve the node.
+        if let (Some((_, changed)), Some(node), Ok(start)) = (turn, observed_node, &mark)
+            && node != start.node
+        {
+            drop(sync_lock);
+            drop(guard);
+            run.finish(Some(Ended::NoAttempt), None).await;
+            return Err(changed());
         }
         let mut run = run.started(mark);
         let result = sync(conn, &mut run).await;
@@ -1294,6 +1308,7 @@ impl Scheduler {
             result => result?,
         };
         Ok(Some(PendingWrites {
+            node: Some(current.node),
             newer: times.and_then(|t| t.latest_new.map(|last| (observed, last))),
             times: times.map(|t| (current, t.first, t.last)),
             rewound: current < since.mark,
@@ -1632,6 +1647,8 @@ fn since(kept: &Kept) -> Start {
 
 #[derive(Default)]
 struct PendingWrites {
+    /// Available even when no edits are pending on a supported layout.
+    node: Option<[u8; 16]>,
     times: Option<(Mark, i64, i64)>,
     /// Last date among writes since a previously observed future date.
     newer: Option<(Mark, i64)>,

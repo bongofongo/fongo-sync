@@ -262,9 +262,9 @@ pub enum MembershipError {
     /// A move was asked, and the store holds no identity of the library this one syncs with.
     #[error("the device's credentials for this library are not stored")]
     NoIdentity,
-    /// The library syncs with another library than the one the move was asked from, as when
-    /// another program or call moved it meanwhile: nothing was done.
-    #[error("this library moved to another library meanwhile")]
+    /// The remote library changed or a queued sync observed a new local replica.
+    /// The requested operation did not run.
+    #[error("the linked library or local replica changed meanwhile")]
     LibraryChanged,
     /// The library already syncs with the library the move goes to: nothing was done.
     #[error("this library already syncs with that library")]
