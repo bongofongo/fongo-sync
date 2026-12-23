@@ -470,10 +470,21 @@ async fn snapshot(
         // A future check came from a fast clock. Reconsider the candidate
         // under the same reference and cursor checks as any other due file.
         let cutoff = i64::try_from(now.saturating_sub(RESEND_SECS)).unwrap_or(i64::MAX);
+        // Merge three disjoint index ranges. A single OR can scan every
+        // candidate even when none is due. SQLite sorts NULLs first.
         let rows = sqlx::query(
-            "SELECT hash, sent_through IS NOT NULL, added FROM main.fongo_client_retiring
-              WHERE library = ? AND (sent_at IS NULL OR sent_at <= ? OR sent_at > ?)
-              ORDER BY sent_at IS NOT NULL, sent_at, hash LIMIT ?",
+            "SELECT hash, sent_through IS NOT NULL, added, sent_at
+               FROM main.fongo_client_retiring INDEXED BY fongo_client_retiring_due
+              WHERE library = ?1 AND sent_at IS NULL
+              UNION ALL
+             SELECT hash, sent_through IS NOT NULL, added, sent_at
+               FROM main.fongo_client_retiring INDEXED BY fongo_client_retiring_due
+              WHERE library = ?1 AND sent_at <= ?2
+              UNION ALL
+             SELECT hash, sent_through IS NOT NULL, added, sent_at
+               FROM main.fongo_client_retiring INDEXED BY fongo_client_retiring_due
+              WHERE library = ?1 AND sent_at > ?3
+              ORDER BY sent_at, hash LIMIT ?4",
         )
         .bind(&library.0[..])
         .bind(cutoff)
@@ -593,6 +604,14 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     if !caps.blobs {
         return Ok(());
     }
+    // Existing layout-seven databases also need the index. Build it
+    // before the read snapshot, only on servers offering file support.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS main.fongo_client_retiring_due
+            ON fongo_client_retiring (library, sent_at, hash)",
+    )
+    .execute(&mut *conn)
+    .await?;
     let max = id_limit(caps);
     let claimed = claim_unclaimed(rpc, conn, steps, credentials, max, report).await?;
     let resets = steps.resets;

@@ -2840,6 +2840,59 @@ async fn resolving_a_fault_by_resending_everything_counts_as_having_skipped() {
     assert!(report.files.skipped, "{report:?}");
 }
 
+/// Compare SQLite work on the same idle library before and after filling
+/// its retirement queue. Exclude the one-time cost of building the index.
+#[tokio::test]
+async fn idle_sync_skips_retirement_candidates_waiting_for_tomorrow() {
+    use std::sync::atomic::AtomicUsize;
+
+    async fn work(device: &mut Device, server: &Server) -> usize {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let count = ticks.clone();
+        device
+            .conn
+            .lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(100, move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        let report = device.sync(server).await.unwrap();
+        device
+            .conn
+            .lock_handle()
+            .await
+            .unwrap()
+            .remove_progress_handler();
+        assert_eq!(report.files.retired, 0);
+        ticks.load(Ordering::Relaxed)
+    }
+
+    let mut w = library(Some(1), 1017).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.sync(&server).await.unwrap();
+    let empty = work(a, &server).await;
+    sqlx::query(
+        "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n < 20000)
+         INSERT INTO fongo_client_retiring (library, hash, since, sent_at)
+         SELECT ?1, CAST(printf('%032x', n) AS BLOB), ?2, ?2 FROM files",
+    )
+    .bind(&a.library().0[..])
+    .bind(server.time() as i64)
+    .execute(&mut a.conn)
+    .await
+    .unwrap();
+    a.sync(&server).await.unwrap();
+    let waiting = work(a, &server).await;
+    eprintln!("SQLite ticks per idle sync: {empty} empty, {waiting} waiting");
+    assert!(
+        waiting < empty + 100,
+        "idle sync scanned the retirement queue"
+    );
+}
+
 /// The server may finish an upload after the last reference went away.
 /// A check made on a fast clock must not hide that file for years.
 #[tokio::test]

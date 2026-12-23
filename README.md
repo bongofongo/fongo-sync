@@ -1050,6 +1050,8 @@ any value held names it, at any size.
   landed; the device that sends them does. If the device clock moves back
   past the last check of a retirement candidate, the next sync can check it
   again under the same rules. The daily interval resumes from that check.
+  The first sync with file support builds an index on the last check time.
+  Later syncs skip candidates still waiting for their next daily check.
 - Deleting a row does not clear its file fields, which would change what is sent and merged: a
   deleted row refers to its file until the field is written. `Replica::purge_step` clears, in
   bounded steps, the file fields of minted entities deleted before a time the application
