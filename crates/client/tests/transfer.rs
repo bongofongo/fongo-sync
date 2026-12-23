@@ -16,7 +16,7 @@ use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
     StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
     file_status, join_library, library_status, list_devices, may_drop, note_files, queued_uploads,
-    remove_device, sync, upload,
+    recoverable_downloads, remove_device, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -1326,6 +1326,64 @@ async fn a_complete_partial_is_verified_even_after_the_server_loses_the_blob() {
 }
 
 #[tokio::test]
+async fn recoverable_downloads_page_by_hash_and_size_without_writing() {
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let id = a.credentials.library_id();
+    let other = fongo_sync_client::protocol::LibraryId([9; 16]);
+    let file = |byte, size| FileRef {
+        hash: ContentHash([byte; 32]),
+        size,
+    };
+    let first = file(1, 3);
+    let second = file(1, 4);
+    let third = file(2, 1);
+    let token = Some(vec![7u8; 16]);
+    for (library, f, partial, accepting, chunks, leased) in [
+        (id, third, &token, false, 0, true),
+        (id, second, &token, true, 0, false),
+        (id, first, &token, false, 1, false),
+        (id, file(3, 1), &token, false, 0, false),
+        (id, file(4, 1), &None, false, 0, true),
+        (other, file(5, 1), &token, true, 0, false),
+    ] {
+        sqlx::query("INSERT INTO fongo_client_downloads
+            (library, hash, size, queued_at, partial, accepting, chunks_done, lease_owner, lease_until, retry_at)
+            VALUES (?, ?, ?, 0, ?, ?, ?, ?, 100, 200)")
+            .bind(&library.0[..]).bind(&f.hash.0[..]).bind(i64::try_from(f.size).unwrap())
+            .bind(partial.as_deref()).bind(accepting).bind(chunks).bind(leased.then(|| vec![8u8;16]))
+            .execute(&mut a.conn).await.unwrap();
+    }
+    for legacy in [false, true] {
+        if legacy {
+            as_layout_six(&mut a).await;
+            sqlx::query("DROP TABLE fongo_client_moved")
+                .execute(&mut a.conn)
+                .await
+                .unwrap();
+        }
+        sqlx::query("PRAGMA query_only = ON")
+            .execute(&mut a.conn)
+            .await
+            .unwrap();
+        let page = async |a: &mut Dev, time, after, limit| {
+            recoverable_downloads(&mut a.conn, id, time, after, limit)
+                .await
+                .unwrap()
+        };
+        assert!(page(&mut a, 100, None, 0).await.is_empty());
+        assert_eq!(page(&mut a, 99, None, usize::MAX).await, [first, second]);
+        assert_eq!(page(&mut a, 100, None, 1).await, [first]);
+        assert_eq!(page(&mut a, 100, Some(first), 2).await, [second, third]);
+        assert!(page(&mut a, 100, Some(third), 2).await.is_empty());
+        sqlx::query("PRAGMA query_only = OFF")
+            .execute(&mut a.conn)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn offline_recovery_without_a_queue_needs_no_write_or_new_library_state() {
     let (server, [mut a, _]) = blob_server().await;
     let file = FileRef::of(b"unqueued");
@@ -1337,6 +1395,18 @@ async fn offline_recovery_without_a_queue_needs_no_write_or_new_library_state() 
         .await
         .unwrap()
     };
+    assert!(
+        recoverable_downloads(
+            &mut a.conn,
+            a.credentials.library_id(),
+            server.time(),
+            None,
+            10
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
     assert_eq!(tables(&mut a).await, 0);
     assert_eq!(a.offline(file, server.time()).await, FileStatus::Idle);
     assert_eq!(tables(&mut a).await, 0);

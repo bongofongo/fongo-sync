@@ -541,6 +541,54 @@ pub(crate) fn chunks_of(file: &FileRef) -> u64 {
         .map_or(0, |layout| BlobInfo::from(layout).chunks)
 }
 
+/// Lists candidates for [`crate::finish_download`] in hash and size order, even during backoff.
+/// Pass Unix seconds for `now`, and `None` for the first page. Continue with the last file of
+/// each page as the exclusive `after` cursor until a page is empty. A zero limit returns no files.
+///
+/// Each page reads a separate snapshot without claiming files or upgrading tables. A live lease
+/// skips the file. A later scan can pick up newly expired leases and other changes behind the
+/// cursor. A candidate may have only some chunks or no longer be present in the store.
+pub async fn recoverable_downloads(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    now: u64,
+    after: Option<FileRef>,
+    limit: usize,
+) -> Result<Vec<FileRef>, Error> {
+    let mut tx = reading(conn).await?;
+    let read = async {
+        if !state::has_partials(&mut tx, library).await? {
+            return Ok(Vec::new());
+        }
+        // Mirror Selection::Local. An expired writer may have persisted the
+        // entire file before recording even its first chunk.
+        let mut sql = String::from(
+            "SELECT hash, size FROM main.fongo_client_downloads
+             WHERE library = ? AND partial IS NOT NULL
+               AND (lease_owner IS NULL OR lease_until <= ?)
+               AND (accepting != 0 OR chunks_done > 0 OR lease_owner IS NOT NULL)",
+        );
+        if after.is_some() {
+            sql.push_str(" AND (hash, size) > (?, ?)");
+        }
+        sql.push_str(" ORDER BY hash, size LIMIT ?");
+        let mut query = sqlx::query(&sql).bind(&library.0[..]).bind(at(now));
+        if let Some(file) = &after {
+            query = query.bind(&file.hash.0[..]).bind(size_of(file)?);
+        }
+        let rows = query
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&mut *tx)
+            .await?;
+        rows.iter()
+            .map(|r| file_of(r.try_get(0)?, r.try_get(1)?))
+            .collect()
+    }
+    .await;
+    tx.rollback().await?;
+    read
+}
+
 /// The contents still to be uploaded to `library` from this device, queued or parked after a
 /// failure or a refusal, each once, in order: bytes the client has yet to send, which the
 /// application keeps for as long as they are listed. A read in one transaction; empty where the

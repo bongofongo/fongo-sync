@@ -1090,6 +1090,13 @@ Use a connection with no open transaction for `upload`, `download`, `fetch`,
 `Error::ConnectionUnsound` if a transaction is open. This keeps file acceptance
 and server requests outside transactions the caller could roll back.
 
+After a restart, use `recoverable_downloads(conn, library_id, now, after, limit)`
+to find local files worth checking. Pass Unix seconds, start with `None` and a
+positive page size, then pass the last file of each page as `Some(file)` until
+the page is empty. Advance even when a file stays queued. Each page reads the
+queue without claiming work. Scan again later for leases that expire behind
+the cursor. Listed files may still need more chunks.
+
 While offline, call `finish_download(conn, replica, library_id, store, now, file)`
 with a clock returning Unix seconds. It checks a queued file without a network
 request, even during backoff. It can finish a complete local copy after the

@@ -425,6 +425,19 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
     check_moved(conn, library).await
 }
 
+/// Layout six introduced partial files. Inspect them without migrating the database.
+pub(crate) async fn has_partials(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<bool, Error> {
+    match layout(conn).await? {
+        Layout::Current => check_moved(conn, library).await?,
+        Layout::Six => {}
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// Opens an existing download queue without creating client state for a
 /// library. Older queues still need their normal layout upgrade.
 pub(crate) async fn existing_queue(

@@ -86,7 +86,8 @@
 //! safely at any point, at the cost of the chunk in flight. A run that ends with an error lets
 //! go of its file and the next run resumes it; a dropped or crashed run holds it for ten minutes,
 //! after which an online transfer starts an unmarked download afresh. To recover
-//! complete chunks from an expired writer, call [`finish_download`] first.
+//! complete chunks from an expired writer, call [`finish_download`] first. Use
+//! [`recoverable_downloads`] to find candidates after a restart.
 //!
 //! # A log that is not the one read before
 //!
@@ -216,7 +217,7 @@ pub use library::{
 };
 pub use moving::move_to_library;
 pub use notify::{ChannelClosed, channel_closed, message_worth_syncing, worth_syncing};
-pub use queue::{FileRefusal, FileStatus, file_status, queued_uploads};
+pub use queue::{FileRefusal, FileStatus, file_status, queued_uploads, recoverable_downloads};
 pub use standing::{Feature, Standing};
 pub use state::{cursor, step_past};
 pub use status::{library_status, present_entitlement};

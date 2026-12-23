@@ -437,6 +437,18 @@ async fn offline_recovery_respects_the_lease_then_finishes_a_marked_download() {
         b.store.crash(false);
         let token = b.token(&file).await.unwrap();
         let before = server.with(|s| s.requests.len());
+        let candidates = async |b: &mut Dev| {
+            fongo_sync_client::recoverable_downloads(
+                &mut b.other,
+                b.credentials.library_id(),
+                server.time(),
+                None,
+                10,
+            )
+            .await
+            .unwrap()
+        };
+        assert!(candidates(&mut b).await.is_empty());
         let finish = async |b: &mut Dev| {
             fongo_sync_client::finish_download(
                 &mut b.other,
@@ -455,7 +467,9 @@ async fn offline_recovery_respects_the_lease_then_finishes_a_marked_download() {
         ));
         assert_eq!(b.token(&file).await, Some(token));
         server.advance(STALL);
+        assert_eq!(candidates(&mut b).await, [file]);
         assert_eq!(finish(&mut b).await, FileStatus::Idle);
+        assert!(candidates(&mut b).await.is_empty());
         assert_eq!(b.token(&file).await, None);
         assert_eq!(server.with(|s| s.requests.len()), before);
         assert_eq!(b.accept_calls(&file).len(), 1);
