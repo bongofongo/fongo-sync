@@ -936,8 +936,11 @@ in one process cannot undo a successful sync in the other.
 When two processes overlap, the schedule also records the generation of
 the last successful sync in the optional `success_generation` field.
 A transient failure or cancellation from a run begun before that success
-leaves the saved schedule intact, including any subsequent retry. A new
-attempt can still fail, and device removal still stops automatic sync.
+leaves the saved schedule intact, including any subsequent retry. If a
+new attempt has already failed after that success, a late success from
+the earlier run also preserves the retry deadline. Without an intervening
+success, a successful run still clears an overlapping failure. Device
+removal still stops automatic sync.
 Older writers can omit this field, so this protection depends on the writer
 recording the success and later writers preserving it.
 

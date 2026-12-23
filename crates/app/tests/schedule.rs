@@ -2557,6 +2557,51 @@ async fn a_late_timeout_preserves_a_retry_started_after_an_overlapping_success()
     assert_eq!(d.schedule().await.backoff.unwrap().failures, 1);
 }
 
+/// A process finishes one sync and starts another before the first
+/// window saves its result. That old result cannot cover the later attempt.
+#[tokio::test]
+async fn a_late_success_preserves_a_retry_started_after_an_overlapping_success() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "late-success-retry", t).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("success");
+    other.tell("failed");
+    other.tell("off");
+    other.tell("on");
+    let saved = kept(&d);
+    let deadline = t + ms(d.scheduler.policy().first_backoff);
+    d.set_clock(deadline - 1);
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(d.not_due(&server).await, (Some(deadline), Due::Retry));
+    assert_eq!(kept(&d), saved);
+    d.reopen("1.0");
+    assert_eq!(d.not_due(&server).await, (Some(deadline), Due::Retry));
+    d.set_clock(deadline);
+    assert!(d.ran(&server).await);
+    assert_eq!(d.schedule().await.backoff, None);
+}
+
+/// With no intervening success, an overlapping success still resolves
+/// the failure of the same round of attempts.
+#[tokio::test]
+async fn a_success_clears_an_overlapping_failure_without_an_intervening_success() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "same-round-success", base()).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("failed");
+    other.tell("off");
+    other.tell("on");
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(d.status(), Status::Idle);
+    assert_eq!(d.schedule().await.why, Some(Due::Idle));
+    assert_eq!(kept(&d)["failures"], 0);
+}
+
 #[tokio::test]
 async fn a_device_removal_still_stops_sync_after_an_overlapping_success() {
     let server = TestServer::new();

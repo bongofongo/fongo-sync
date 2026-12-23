@@ -1454,8 +1454,10 @@ impl Run {
     /// it began; a refusal that stands stops automatic syncs; any other failure backs off; one
     /// that was no attempt changes nothing. A transient failure or cancellation
     /// leaves a success saved by another process during the run intact.
-    /// When two processes check an existing
-    /// lapse, a late renewal refusal, transient failure or cancellation after
+    /// If a later attempt already failed after that success, this run's
+    /// success also leaves the newer retry in place.
+    /// When two processes check an existing lapse, a late renewal refusal,
+    /// transient failure or cancellation after
     /// the other check cleared it leaves the successful schedule intact.
     /// If the two checks report different stops, one that prevents further
     /// automatic checks takes precedence over one that schedules another check.
@@ -1503,6 +1505,23 @@ impl Run {
             .await;
     }
 
+    /// Whether to keep the schedule another process recorded while this
+    /// run was in progress. A setting change alone advances only generation.
+    fn superseded(&self, kept: &Kept, ended: Option<Ended>) -> bool {
+        let other_succeeded = kept
+            .success_generation
+            .is_some_and(|saved| saved.get() > self.generation);
+        let renewed = self.renewal != RenewalCheck::None && kept.stopped.is_none();
+        match ended {
+            // A retry after an intervening success belongs to a subsequent
+            // attempt. Our earlier run cannot establish that it recovered.
+            None => other_succeeded && kept.failures > 0,
+            Some(Ended::Failed) => other_succeeded || renewed,
+            Some(Ended::Stopped(stop)) => renewed && stop.rechecks(),
+            Some(Ended::NoAttempt) => true,
+        }
+    }
+
     fn record(&self, ended: Option<Ended>, lock: &Lock) {
         let scheduler = &self.scheduler;
         let mut state = scheduler.state();
@@ -1525,22 +1544,7 @@ impl Run {
                 scheduler.keep(&mut state, "could not record the new library's schedule");
                 return;
             }
-        } else if ended == Some(Ended::NoAttempt)
-            || (ended == Some(Ended::Failed)
-                && state
-                    .kept
-                    .success_generation
-                    .is_some_and(|saved| saved.get() > self.generation))
-            || (self.renewal != RenewalCheck::None
-                && state.kept.stopped.is_none()
-                && match ended {
-                    Some(Ended::Failed) => true,
-                    Some(Ended::Stopped(stop)) => stop.rechecks(),
-                    _ => false,
-                })
-        {
-            // Preserve the other process's write mark and any later retry.
-            // A settings write alone advances generation but not success_generation.
+        } else if self.superseded(&state.kept, ended) {
             scheduler.publish(&state);
             return;
         }
