@@ -351,6 +351,15 @@ itself. Only a commit that produces outgoing changes signals the scheduler.
 Pass `None` for manual delivery. The rescan works offline and returns
 `SyncError::Off` if the database has no sync state for that library.
 
+One `UPDATE OR REPLACE` can remove several rows when different unique
+indexes conflict. Check the local rows and any cascading deletes before
+rescanning. If they match the intended result, rescan before starting
+automatic sync. If delivery loses its reply, retry sync with the saved
+identity. The [three-device recovery test](crates/app/tests/round.rs)
+also repeats the scan after reopening with the upload still pending.
+With unchanged rows it produces no new edits, and retrying sync leaves
+the server log unchanged.
+
 A natural key holds no blob. A blob written to a natural key column fails the statement that
 writes it, with SQLite's `JSON cannot hold BLOB values`, as the key the capture triggers record is
 JSON, which holds no blob; an install or resume that finds one already there refuses with

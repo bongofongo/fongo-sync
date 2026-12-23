@@ -270,6 +270,117 @@ async fn rescan_recovers_a_missed_delete_offline_then_delivers_to_a_second_app()
     );
 }
 
+/// A single update can silently delete two other rows, one per unique
+/// constraint. Their owned notes cascade, while the survivor keeps its note.
+#[tokio::test]
+async fn rescan_after_reopening_recovers_both_unique_conflicts_and_their_children() {
+    let server = TestServer::new();
+    let mut devices = shelves(&server, "rescan-multiple", 3).await;
+    for device in &devices {
+        device
+            .exec("CREATE UNIQUE INDEX by_year ON books(year)")
+            .await;
+        device
+            .exec("CREATE UNIQUE INDEX by_title ON books(title)")
+            .await;
+    }
+    let a = &devices[0];
+    a.exec("INSERT INTO books VALUES (1, 'one', 1), (2, 'two', 2), (3, 'three', 3)")
+        .await;
+    a.exec("INSERT INTO notes VALUES (1, 'first', 1), (2, 'second', 2), (3, 'third', 3)")
+        .await;
+    a.sync(&server).await.unwrap();
+    devices[1].sync(&server).await.unwrap();
+    assert_eq!(titles(&devices[1]).await, ["one", "three", "two"]);
+
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    let survivor = replica
+        .gid_of(&mut conn, "books", 3)
+        .await
+        .unwrap()
+        .unwrap();
+    let child = replica
+        .gid_of(&mut conn, "notes", 3)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("PRAGMA recursive_triggers = OFF")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE OR REPLACE books SET title = 'one', year = 2 WHERE id = 3")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(titles(a).await, ["one"]);
+
+    let id = a.credentials.library_id();
+    let requests = server.requests();
+    let dir = a.dir.clone();
+    devices[0].library = open(config(&dir), ()).await;
+    let a = &devices[0];
+    let recovered = a.library.rescan(id, || server.time(), None).await.unwrap();
+    assert!(recovered.produced > 0);
+    assert_eq!(server.requests(), requests);
+
+    // The server accepts the recovery but the app loses its reply. Reopen
+    // with the request still pending and repeat the offline recovery.
+    let before = server.log_len();
+    server.reset_after(Endpoint::Append, 1);
+    assert!(matches!(
+        a.sync(&server).await,
+        Err(SyncError::Client(fongo_sync_client::Error::Transport(_)))
+    ));
+    let accepted = server.log_len();
+    assert!(accepted > before);
+    devices[0].library = open(config(&dir), ()).await;
+    let requests = server.requests();
+    let repeated = devices[0]
+        .library
+        .rescan(id, || server.time(), None)
+        .await
+        .unwrap();
+    assert_eq!(repeated.produced, 0);
+    assert_eq!(server.requests(), requests);
+
+    // One peer saw the old rows, the other syncs for the first time.
+    for device in &devices {
+        device.sync(&server).await.unwrap();
+        let mut conn = device.conn().await;
+        let books: Vec<(i64, String, i64)> = sqlx::query_as("SELECT id, title, year FROM books")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(books.len(), 1, "{books:?}");
+        assert_eq!((books[0].1.as_str(), books[0].2), ("one", 2));
+        let notes: Vec<(i64, String, i64)> = sqlx::query_as("SELECT id, body, book_id FROM notes")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!((notes[0].1.as_str(), notes[0].2), ("third", books[0].0));
+        let replica = device.library.replica();
+        assert_eq!(
+            replica
+                .gid_of(&mut conn, "books", books[0].0)
+                .await
+                .unwrap(),
+            Some(survivor)
+        );
+        assert_eq!(
+            replica
+                .gid_of(&mut conn, "notes", notes[0].0)
+                .await
+                .unwrap(),
+            Some(child)
+        );
+        assert!(replica.inspect(&mut conn).await.unwrap().held.is_empty());
+    }
+    assert_eq!(server.log_len(), accepted);
+}
+
 #[tokio::test]
 async fn rescan_checks_capture_and_client_layout_before_hooks() {
     let server = TestServer::new();
