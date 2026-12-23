@@ -3019,6 +3019,61 @@ mod directory_store {
     }
 
     #[tokio::test]
+    async fn wrong_length_published_files_are_repaired_by_download_and_fetch() {
+        let bytes = b"restored cover";
+        let (server, a, b, source, file) = synced_cover(bytes).await;
+        let clock = || server.time();
+        a.library
+            .upload(&server, &a.credentials, &source, clock, 1)
+            .await
+            .unwrap();
+        b.sync(&server).await.unwrap();
+        let id = b.credentials.library_id();
+        assert_eq!(queued(&b, id, file).await, 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::new(dir.path()).await.unwrap();
+        assert_eq!(store.import(Cursor::new(bytes)).await.unwrap(), file);
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        // Simulate an incomplete backup restored under the published name.
+        std::fs::write(&path, b"short").unwrap();
+        let store = DirectoryStore::new(dir.path()).await.unwrap();
+        let report = b
+            .library
+            .download(&server, &b.credentials, &store, clock, 1)
+            .await
+            .unwrap();
+        assert_eq!(report.done, 1);
+        assert_eq!(contents(&store, file).await, bytes);
+        assert_eq!(queued(&b, id, file).await, 0);
+
+        // A later oversized copy must not suppress an explicit request.
+        // Keep those bytes on disk until a verified replacement is ready.
+        let long = b"restored cover plus trailing bytes";
+        std::fs::write(&path, long).unwrap();
+        assert!(store.open(&file).await.unwrap().is_none());
+        server.reset_after(Endpoint::ChunkDown, 1);
+        let fetch = || {
+            b.library
+                .fetch(&server, &b.credentials, &store, clock, file)
+        };
+        assert!(matches!(
+            fetch().await,
+            Err(SyncError::Client(ClientError::Transport(_)))
+        ));
+        assert_eq!(queued(&b, id, file).await, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), long);
+        assert_eq!(fetch().await.unwrap(), FileStatus::Idle);
+        assert_eq!(contents(&store, file).await, bytes);
+        assert_eq!(queued(&b, id, file).await, 0);
+    }
+
+    #[tokio::test]
     async fn recover_a_verified_file_from_disk_without_the_server() {
         let bytes = vec![51; fongo_sync_client::protocol::FILE_CHUNK_LEN + 13];
         let (server, a, b, _, file) = synced_cover(&bytes).await;

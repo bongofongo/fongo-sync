@@ -1622,6 +1622,12 @@ The store expects regular files for published attachments, partial downloads and
 the ID marker. Opening a directory or named pipe in place of one of these files
 returns a storage error. Restore the original file before retrying recovery.
 
+If a restored attachment is shorter or longer than its reference,
+`DirectoryStore::open` returns `Ok(None)`. A queued download or an explicit
+`Library::fetch` can then replace it. The old bytes remain on disk until
+the replacement is verified and published. Opening checks length only,
+so it cannot detect damage that leaves the length unchanged.
+
 Publication and removal lock the individual partial file and check that
 its name still points to the same file. If another recovery has already
 published the download, a repeated acceptance leaves the completed file

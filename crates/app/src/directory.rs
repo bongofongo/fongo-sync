@@ -21,7 +21,9 @@ pub struct DirectoryId(pub [u8; 16]);
 
 /// A [`FileStore`] for a private local Unix directory. Each published file
 /// has a stable name derived from its full reference. Partial files have
-/// separate names including the download token.
+/// separate names including the download token. [`FileStore::open`] treats
+/// a published file of the wrong length as missing so it can be fetched
+/// again. Opening a file does not verify its content hash.
 ///
 /// Use an existing directory reserved for one library, accessible only to
 /// trusted code. Its location must stay fixed and its filesystem must support
@@ -81,6 +83,10 @@ fn name(file: &FileRef) -> String {
 }
 
 fn open_file(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {
+    open_with_metadata(dir, name, flags).map(|(file, _)| file)
+}
+
+fn open_with_metadata(dir: &File, name: &str, flags: OFlags) -> io::Result<(File, fs::Metadata)> {
     let fd = openat(
         dir,
         name,
@@ -90,30 +96,30 @@ fn open_file(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {
     // A FIFO can stall open itself, before we can check the handle.
     // Never let a directory be renamed into place as a finished download.
     let file = File::from(fd);
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "expected a regular file in the attachment store",
         ));
     }
-    Ok(file)
+    Ok((file, metadata))
 }
 
 // A repeated accept or discard may have opened the old partial before
 // its publication. Lock that inode, then check the name still identifies
 // it. Never rename or unlink a replacement created by a later reopen.
 fn locked_partial(dir: &File, path: &str) -> io::Result<Option<File>> {
-    let open = || open_file(dir, path, OFlags::RDONLY);
-    let file = match open() {
+    let open = || open_with_metadata(dir, path, OFlags::RDONLY);
+    let (file, held) = match open() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
     file.lock()?;
-    let current = match open() {
+    let (_, current) = match open() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        result => result?.metadata()?,
+        result => result?,
     };
-    let held = file.metadata()?;
     Ok(((held.dev(), held.ino()) == (current.dev(), current.ino())).then_some(file))
 }
 
@@ -152,11 +158,11 @@ fn stage(dir: &File) -> io::Result<(String, File, File)> {
 }
 
 fn read_id(dir: &File) -> io::Result<Option<DirectoryId>> {
-    let mut marker = match open_file(dir, MARKER, OFlags::RDONLY) {
+    let (mut marker, metadata) = match open_with_metadata(dir, MARKER, OFlags::RDONLY) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
-    if marker.metadata()?.len() != 16 {
+    if metadata.len() != 16 {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "invalid attachment directory ID",
@@ -417,15 +423,24 @@ impl DirectoryStore {
     // Keep the original inode alive through the server check. A new import
     // can publish the same content under this name in the meantime.
     pub(crate) async fn pin(&self, file: FileRef) -> Result<Option<File>, StoreError> {
-        self.existing(name(&file)).await
+        self.existing(name(&file), Some(file.size)).await
     }
 
-    async fn existing(&self, path: String) -> Result<Option<File>, StoreError> {
-        self.run(move |dir| match open_file(dir, &path, OFlags::RDONLY) {
-            Ok(file) => Ok(Some(file)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        })
+    // A restored partial can have any length. A completed copy must
+    // match the reference before the client can clear its download row.
+    async fn existing(
+        &self,
+        path: String,
+        expected: Option<u64>,
+    ) -> Result<Option<File>, StoreError> {
+        self.run(
+            move |dir| match open_with_metadata(dir, &path, OFlags::RDONLY) {
+                Ok((_, meta)) if expected.is_some_and(|size| meta.len() != size) => Ok(None),
+                Ok((file, _)) => Ok(Some(file)),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            },
+        )
         .await
     }
 
@@ -441,8 +456,9 @@ impl DirectoryStore {
             Err(std::fs::TryLockError::Error(e)) => return Err(StoreError::new(e)),
         }
         let path = name(&file);
-        let current = match open_file(dir, &path, OFlags::RDONLY) {
-            Ok(f) => f.metadata().map_err(StoreError::new)?,
+        let current = match open_with_metadata(dir, &path, OFlags::RDONLY) {
+            Ok((_, meta)) if meta.len() != file.size => return Ok(false),
+            Ok((_, meta)) => meta,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(StoreError::new(e)),
         };
@@ -493,7 +509,7 @@ impl FileStore for DirectoryStore {
         token: &PartialToken,
     ) -> Result<Option<DirectoryPartial>, StoreError> {
         Ok(self
-            .existing(part(file, token))
+            .existing(part(file, token), None)
             .await?
             .map(|file| DirectoryPartial {
                 file: tokio::fs::File::from_std(file),
@@ -518,8 +534,8 @@ impl FileStore for DirectoryStore {
             } else {
                 // A wrapper using FileStore's default reopen_partial can
                 // recreate an empty partial after another run published.
-                let published = open_file(dir, &target, OFlags::RDONLY)?;
-                if published.metadata()?.len() != expected {
+                let (_, published) = open_with_metadata(dir, &target, OFlags::RDONLY)?;
+                if published.len() != expected {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "wrong published file length",
