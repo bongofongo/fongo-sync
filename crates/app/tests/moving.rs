@@ -2367,3 +2367,71 @@ async fn cancelling_a_queued_stored_sync_only_backs_off_after_it_starts() {
     assert_eq!(next.why, Some(Due::Retry));
     assert_eq!(next.backoff.unwrap().failures, 1);
 }
+
+/// A move can finish before admission, while the scheduler is reading
+/// pending writes. The caller still supplied the source transport.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_before_admission_cannot_retarget_a_stored_job() {
+    use fongo_sync_app::{IfDue, Scheduler};
+
+    let server = Arc::new(Server::default());
+    let a = Arc::new(shelf("move-before-admission", &["Middlemarch"]).await);
+    let from = a.create(&server).await.credentials.library_id();
+    let other = Scheduler::new(&a.dir, from, "1");
+    let scheduler = Scheduler::new(&a.dir, from, "1").with_clock({
+        let a = Arc::clone(&a);
+        let server = Arc::clone(&server);
+        let moved = AtomicBool::new(false);
+        move || {
+            if !moved.swap(true, Ordering::SeqCst) {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let destination = a
+                            .remake_as(
+                                &server,
+                                Remake {
+                                    force: true,
+                                    ..asked(from)
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        other.anew(destination.credentials.library_id()).await;
+                    })
+                });
+            }
+            1_000
+        }
+    });
+    let reads = server.count(Endpoint::Read);
+    let appends = server.count(Endpoint::Append);
+    let outcome = a
+        .library
+        .sync_stored_if_due(
+            &scheduler,
+            server.as_ref(),
+            &a.store,
+            || server.time(),
+            &mut (),
+        )
+        .await;
+    assert_ne!(a.on().await, from);
+    assert_eq!(server.count(Endpoint::Read), reads);
+    assert_eq!(server.count(Endpoint::Append), appends);
+    assert!(
+        matches!(&outcome, Err(SyncError::Identity(e)) if matches!(**e, MembershipError::LibraryChanged)),
+        "{outcome:?}"
+    );
+    let retry = a
+        .library
+        .sync_stored_if_due(
+            &scheduler,
+            server.as_ref(),
+            &a.store,
+            || server.time(),
+            &mut (),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(retry, IfDue::Ran(synced) if synced.sent() > 0));
+}

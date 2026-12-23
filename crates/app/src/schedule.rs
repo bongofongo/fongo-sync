@@ -41,8 +41,12 @@ use serde_json::{Map, Value};
 use sqlx::SqliteConnection;
 use tokio::sync::watch;
 
-/// The library turn and the error for a different installation at start.
-type StoredTurn<'a, E> = (&'a tokio::sync::Mutex<()>, fn() -> E);
+/// A stored job must use the library selected with its transport.
+pub(crate) struct StoredTurn<'a, E> {
+    mutex: &'a tokio::sync::Mutex<()>,
+    library: LibraryId,
+    changed: fn() -> E,
+}
 
 /// The name of the scheduler's file in the state directory.
 pub const SCHEDULE_FILE: &str = "schedule.json";
@@ -533,6 +537,19 @@ impl Scheduler {
             .await
     }
 
+    /// Capture the library before even opening the round's database connection.
+    pub(crate) fn stored_turn<'a, E>(
+        &self,
+        mutex: &'a tokio::sync::Mutex<()>,
+        changed: fn() -> E,
+    ) -> StoredTurn<'a, E> {
+        StoredTurn {
+            mutex,
+            library: self.state().library,
+            changed,
+        }
+    }
+
     /// A stored sync waits for the library turn before taking its starting
     /// write mark and counting cancellation as a failed attempt.
     pub(crate) async fn sync_if_due_with_turn<T, E>(
@@ -552,15 +569,20 @@ impl Scheduler {
             return Ok(IfDue::Off);
         }
         let (run, observed_node) = loop {
-            let (mark, waiting) = {
+            let (library, mark, waiting) = {
                 let state = self.state();
+                if let Some(job) = &turn
+                    && state.library != job.library
+                {
+                    return Err((job.changed)());
+                }
                 if !automatic(&state) {
                     return Ok(IfDue::Off);
                 }
                 if state.running {
                     return Ok(IfDue::Running);
                 }
-                (since(&state.kept), state.seen.waiting)
+                (state.library, since(&state.kept), state.seen.waiting)
             };
             // Keep the schedule lock free during the database read. If the
             // mark moved meanwhile, read again from the new position.
@@ -573,7 +595,7 @@ impl Scheduler {
             let node = found.node;
             let observed_at = self.now();
             match self
-                .locked(move |s, lock| s.begin_if_due(lock, mark, found, observed_at))
+                .locked(move |s, lock| s.begin_if_due(lock, library, mark, found, observed_at))
                 .await
             {
                 Err(NotStarted::Recheck) => continue,
@@ -590,8 +612,8 @@ impl Scheduler {
         };
         // Until started(), dropping the run records NoAttempt. Keep the
         // scheduler reserved while queued, without holding its file lock.
-        let guard = if let Some((turn, _)) = turn {
-            let guard = turn.lock().await;
+        let guard = if let Some(job) = &turn {
+            let guard = job.mutex.lock().await;
             if let Some(skipped) = self.deferred_after_wait().await {
                 drop(guard);
                 run.finish(Some(Ended::NoAttempt), None).await;
@@ -623,13 +645,13 @@ impl Scheduler {
         }
         // A leave followed by a rejoin can preserve the remote library ID.
         // Local edits advance the write count but preserve the node.
-        if let (Some((_, changed)), Some(node), Ok(start)) = (turn, observed_node, &mark)
+        if let (Some(job), Some(node), Ok(start)) = (&turn, observed_node, &mark)
             && node != start.node
         {
             drop(sync_lock);
             drop(guard);
             run.finish(Some(Ended::NoAttempt), None).await;
-            return Err(changed());
+            return Err((job.changed)());
         }
         let mut run = run.started(mark);
         let result = sync(conn, &mut run).await;
@@ -1361,6 +1383,7 @@ impl Scheduler {
     fn begin_if_due(
         &self,
         lock: &Lock,
+        library: LibraryId,
         mark: Start,
         found: PendingWrites,
         observed_at: i64,
@@ -1374,7 +1397,9 @@ impl Scheduler {
             self.publish(&state);
             return Err(NotStarted::Off);
         }
-        if since(&state.kept) != mark {
+        // Two fresh schedules can have identical starting marks. Discard
+        // the observation before applying it to a different library.
+        if state.library != library || since(&state.kept) != mark {
             self.publish(&state);
             return Err(NotStarted::Recheck);
         }

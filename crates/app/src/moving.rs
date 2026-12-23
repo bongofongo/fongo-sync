@@ -240,9 +240,11 @@ impl<H: Hooks> Library<H> {
     /// Cancelling while queued counts as no attempt. Once the stored
     /// sync starts, cancellation counts as a failure.
     /// An interrupted move updates the scheduler as soon as the identity
-    /// switches, even if syncing the destination then fails. If the stored
-    /// library differs or the local replica was reinstalled between the
-    /// pending write check and acquiring the sync lock, the job
+    /// switches, even if syncing the destination then fails. The job selects
+    /// the scheduler's library before opening the database. If the schedule
+    /// switches libraries during admission, the stored identity names a
+    /// different library at sync time, or the local replica was reinstalled
+    /// after the pending write check, the job
     /// returns [`SyncError::Identity`] with [`MembershipError::LibraryChanged`]
     /// without contacting the server or counting an attempt. Reload the
     /// active identity and use its scheduler and transport before retrying.
@@ -260,6 +262,9 @@ impl<H: Hooks> Library<H> {
         now: impl Fn() -> u64 + Sync,
         apply: &mut A,
     ) -> Result<IfDue<Synced>, SyncError> {
+        let job = scheduler.stored_turn(&self.turn, || {
+            SyncError::Identity(Box::new(MembershipError::LibraryChanged))
+        });
         let mut conn = self
             .connect_for_round()
             .await
@@ -268,9 +273,7 @@ impl<H: Hooks> Library<H> {
             .sync_if_due_with_turn(
                 &mut conn,
                 self.replica(),
-                Some((&self.turn, || {
-                    SyncError::Identity(Box::new(MembershipError::LibraryChanged))
-                })),
+                Some(job),
                 || self.sync_lock(),
                 async |_, run| {
                     let synced = self
