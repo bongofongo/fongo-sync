@@ -9,21 +9,43 @@ use fongo_sync_client::sqlite::{Collection, Registry};
 use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
-struct Schema;
+#[derive(Clone, Copy, PartialEq)]
+enum Schema {
+    V1 = 1,
+    V2 = 2,
+}
+
+async fn version(db: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(db)
+        .await
+}
 
 impl Migrations for Schema {
     async fn pending(&self, db: &mut SqliteConnection) -> Result<bool, BoxError> {
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(db)
-            .await?;
-        Ok(version == 0)
+        let current = version(db).await?;
+        if !(0..=*self as i64).contains(&current) {
+            return Err(format!("unsupported books schema version {current}").into());
+        }
+        Ok(current < *self as i64)
     }
 
     async fn run(&self, db: &mut SqliteConnection) -> Result<(), BoxError> {
-        sqlx::query("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, author TEXT)")
-            .execute(&mut *db)
-            .await?;
-        sqlx::query("PRAGMA user_version = 1").execute(db).await?;
+        // Library::open runs all pending steps in a single transaction.
+        if version(db).await? == 0 {
+            sqlx::query("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, author TEXT)")
+                .execute(&mut *db)
+                .await?;
+            sqlx::query("PRAGMA user_version = 1")
+                .execute(&mut *db)
+                .await?;
+        }
+        if *self == Schema::V2 {
+            sqlx::query("ALTER TABLE books ADD COLUMN isbn TEXT")
+                .execute(&mut *db)
+                .await?;
+            sqlx::query("PRAGMA user_version = 2").execute(db).await?;
+        }
         Ok(())
     }
 }
@@ -34,17 +56,20 @@ struct Device {
 }
 
 impl Device {
-    async fn open(dir: &Path) -> Result<Self, BoxError> {
+    async fn open(dir: &Path, schema: Schema) -> Result<Self, BoxError> {
         let db = SqliteConnectOptions::new()
             .filename(dir.join("books.db"))
             .create_if_missing(true);
         // SQLite assigns local IDs. Sync gives each book a cross-device identity.
-        let books = Collection::minted("books", "books", "id")
+        let mut books = Collection::minted("books", "books", "id")
             .field("title")
             .field("author");
+        if schema == Schema::V2 {
+            books = books.field("isbn");
+        }
         let mut config = Config::new(db, Registry::new(vec![books])?);
         config.state_dir = Some(dir.to_owned());
-        let opened = Library::open(config, (), &Schema).await?;
+        let opened = Library::open(config, (), &schema).await?;
         if let Some(problem) = opened.problem {
             return Err(problem.into());
         }
@@ -79,8 +104,8 @@ async fn main() -> Result<(), BoxError> {
     let server = TestServer::new();
     let origin = "https://sync.example.invalid";
     let now = || server.time();
-    let desktop = Device::open(desktop_dir.path()).await?;
-    let phone = Device::open(phone_dir.path()).await?;
+    let desktop = Device::open(desktop_dir.path(), Schema::V1).await?;
+    let phone = Device::open(phone_dir.path(), Schema::V1).await?;
 
     // Pass the recovery code privately. The example never prints it.
     let code = desktop
@@ -117,7 +142,7 @@ async fn main() -> Result<(), BoxError> {
 
     // Reopen using the same directory. No second join or recovery code is needed.
     drop(phone);
-    let phone = Device::open(phone_dir.path()).await?;
+    let phone = Device::open(phone_dir.path(), Schema::V1).await?;
     desktop.sync(&server).await?;
     phone.sync(&server).await?;
     desktop.sync(&server).await?;
@@ -162,7 +187,7 @@ async fn main() -> Result<(), BoxError> {
     // would create a fresh edit and could overwrite the desktop's change.
     let accepted = server.log_len();
     let appends = server.count(Endpoint::Append);
-    let phone = Device::open(phone_dir.path()).await?;
+    let phone = Device::open(phone_dir.path(), Schema::V1).await?;
     phone.sync(&server).await?;
     desktop.sync(&server).await?;
     let recovered = phone.books().await?;
@@ -172,10 +197,70 @@ async fn main() -> Result<(), BoxError> {
     assert_eq!(server.count(Endpoint::Append), appends);
     assert_eq!(server.devices(), 2);
     println!("After reopening and retrying, both devices have {recovered:?}");
+
+    // Upgrade only the desktop. The older phone stores the incoming
+    // ISBN in sync state until its registry declares the column.
+    drop(desktop);
+    let desktop = Device::open(desktop_dir.path(), Schema::V2).await?;
+    sqlx::query("UPDATE books SET isbn = '9780141439549'")
+        .execute(&mut desktop.library.connect().await?)
+        .await?;
+    desktop.sync(&server).await?;
+    phone.sync(&server).await?;
+    sqlx::query("UPDATE books SET author = 'George Eliot'")
+        .execute(&mut phone.library.connect().await?)
+        .await?;
+    phone.sync(&server).await?;
+    desktop.sync(&server).await?;
+    drop(phone);
+
+    // No network access is needed to reveal the previously received ISBN.
+    let requests = server.requests();
+    let phone = Device::open(phone_dir.path(), Schema::V2).await?;
+    phone.library.settle().await?;
+    for device in [&desktop, &phone] {
+        let isbn: String = sqlx::query_scalar("SELECT isbn FROM books")
+            .fetch_one(&mut device.library.connect().await?)
+            .await?;
+        assert_eq!(isbn, "9780141439549");
+        assert_eq!(device.books().await?, merged);
+    }
+    assert_eq!(server.requests(), requests);
+    let appends = server.count(Endpoint::Append);
+    phone.sync(&server).await?;
+    assert_eq!(server.count(Endpoint::Append), appends);
+    println!("Both devices kept the ISBN and the older phone's author edit.");
     Ok(())
 }
 
 #[test]
 fn offline_edits_and_a_lost_reply_survive_reopening() -> Result<(), BoxError> {
     main()
+}
+
+#[tokio::test]
+async fn an_older_build_refuses_an_upgraded_database() -> Result<(), BoxError> {
+    let dir = tempfile::tempdir()?;
+    let current = Device::open(dir.path(), Schema::V2).await?;
+    sqlx::query("INSERT INTO books (isbn) VALUES ('sample')")
+        .execute(&mut current.library.connect().await?)
+        .await?;
+    drop(current);
+    let Err(error) = Device::open(dir.path(), Schema::V1).await else {
+        panic!("version one opened a version two database");
+    };
+    assert!(matches!(
+        error.downcast_ref::<fongo_sync_app::OpenError>(),
+        Some(fongo_sync_app::OpenError::Migrations(_))
+    ));
+    let reopened = Device::open(dir.path(), Schema::V2).await?;
+    let mut db = reopened.library.connect().await?;
+    assert_eq!(version(&mut db).await?, 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT isbn FROM books")
+            .fetch_one(&mut db)
+            .await?,
+        "sample"
+    );
+    Ok(())
 }

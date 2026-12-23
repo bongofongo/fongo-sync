@@ -28,6 +28,15 @@ using the saved identity. Both devices keep the desktop’s newer value.
 Retrying the original SQL statement could create a new edit and overwrite
 that value.
 
+Finally, the desktop upgrades to version two and adds a book’s ISBN.
+The phone still runs version one. It syncs the book and edits its author
+without knowing about the ISBN column. When the phone upgrades offline,
+`Library::settle` finishes applying local changes and the example checks
+that the ISBN is visible without another download. The next sync sends
+no migration edits. Each version pairs its SQLite schema with the matching
+registry. The example checks `PRAGMA user_version` in `Migrations::pending`
+so an older build refuses to open an upgraded database.
+
 The user can still make new edits offline before retrying sync. The
 [app recovery tests](crates/app/tests/membership.rs) check this over
 loopback HTTP. After a lost reply and a restart, renaming the book
