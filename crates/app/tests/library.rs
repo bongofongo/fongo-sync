@@ -1101,13 +1101,14 @@ fn writer(path: PathBuf, stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
 /// resumes, and over kernel tables of an earlier layout, which its first steps upgrade.
 #[tokio::test]
 async fn settle_stops_at_what_waited_while_a_writer_keeps_writing() {
-    // Supply twice a step's worth for each transaction, starting at open.
-    // Coalesce requests while the writer is busy so it cannot take the lock
-    // indefinitely before settle even starts its next transaction.
+    // Keep the competing connection, but don't depend on SQLite granting
+    // it the lock during a short pause. Also write twice a step's worth in
+    // each after-hook, starting at open, so the queue cannot drain.
     struct More(tokio::sync::mpsc::Sender<()>);
 
     impl Hooks for More {
-        async fn after(&self, _: &mut SqliteConnection, _: &Collected) -> Result<(), BoxError> {
+        async fn after(&self, conn: &mut SqliteConnection, _: &Collected) -> Result<(), BoxError> {
+            sqlx::query(WRITE_TWENTY).execute(conn).await?;
             let _ = self.0.try_send(());
             Ok(())
         }
@@ -1148,10 +1149,17 @@ async fn settle_stops_at_what_waited_while_a_writer_keeps_writing() {
         drop(opened);
         writes.await.unwrap();
         assert!(settled.rows >= 199, "{case}: {settled:?}");
-        // A resume takes the whole table at once. With capture running we
-        // must have left real writes behind, not simply drained the queue.
+        // A resume takes the whole table at once. Otherwise open left
+        // 199 rows plus 20 from its hook. Only the writer's first batch
+        // can also commit before settle takes its initial count.
         if case != "suspended" {
+            assert!(matches!(settled.steps, 22 | 24), "{case}: {settled:?}");
             assert!(settled.more, "{case}: {settled:?}");
+            let pending = Replica::new(registry(vec![books()]))
+                .uncollected_rows(&mut conn, usize::MAX)
+                .await
+                .unwrap();
+            assert!(pending >= 219, "{case}: {pending} pending");
         }
     }
 }
