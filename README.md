@@ -726,7 +726,10 @@ the delete. What it promises:
   To show what its user chose, the application writes those values afterwards, as edits. A field
   merged by greatest value cannot be lowered so, which makes it unfit for a column under a
   unique constraint: a row that moves aside for another by writing a lesser value gets its
-  greatest back, and waits.
+  greatest back, and waits. The two devices can report different rows in
+  `Applied::held`, each with `SQLITE_CONSTRAINT_UNIQUE`. To release the value,
+  give the original holder a greater, unused value and sync both devices.
+  Writing `NULL` cannot lower a synced maximum.
 - Two children that the application's own unique index allows once per parent, one under each
   record, cannot both follow the row kept. The one under the row a replica removes waits there,
   with that row, reported in `held` on every replica, until the application settles it as it

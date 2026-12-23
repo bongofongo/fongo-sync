@@ -82,8 +82,8 @@ pub fn unique_outside_identity_allowed(replicas: usize) -> bool {
 
 /// A `Max` column under a unique constraint, or deciding whether a row is in a partial unique
 /// index: NULL is the least value, so moving a clashing row aside by writing NULL is undone by
-/// the merge, which can also bring a row back into the index, and the row then waits for ever
-/// (`a_row_moving_aside_under_a_unique_greatest_value_column_stays_aside`).
+/// the merge, which can also bring a row back into the index, and the row waits for a greater value
+/// (`a_unique_maximum_is_released_by_a_greater_value`).
 pub const UNIQUE_ON_MAX: bool = false;
 
 /// A unique index over several fields, or a partial unique index, beside an identity: a merge of

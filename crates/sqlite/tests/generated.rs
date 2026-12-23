@@ -1335,12 +1335,10 @@ async fn a_reference_refusing_null_to_a_row_deleted_elsewhere_arrives() {
     assert!(inspected.held.is_empty(), "{:?}", inspected.held);
 }
 
-/// A greatest-value column under a unique constraint: a row moves aside by writing NULL so that
-/// another can take its value, but NULL is the least value and the row's greatest value is
-/// written back, which clashes, and the row waits (`spec::UNIQUE_ON_MAX`).
+/// NULL cannot lower a synced maximum. The peers can hold opposite
+/// rows until a greater, unused value releases the contested value.
 #[tokio::test]
-#[ignore = "known fault: a row moving aside by NULL under a unique greatest-value column gets its value back and waits"]
-async fn a_row_moving_aside_under_a_unique_greatest_value_column_stays_aside() {
+async fn a_unique_maximum_is_released_by_a_greater_value() {
     let schema = ["CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)"];
     let registry = || {
         fongo_sync_sqlite::Registry::new(vec![
@@ -1349,16 +1347,35 @@ async fn a_row_moving_aside_under_a_unique_greatest_value_column_stays_aside() {
         ])
         .unwrap()
     };
-    let mut peer = steady(1, &schema, registry).await.remove(0);
-    peer.checking = false;
+    let mut peers = steady(2, &schema, registry).await;
     let mut hub = Vec::new();
-    peer.run("INSERT INTO t VALUES (1, 1), (2, NULL)").await;
-    peer.push(&mut hub).await;
-    peer.run("UPDATE t SET u = NULL WHERE id = 1; UPDATE t SET u = 1 WHERE id = 2")
-        .await;
-    peer.push(&mut hub).await;
-    let inspected = peer.replica.inspect(&mut peer.conn).await.unwrap();
-    assert!(inspected.held.is_empty(), "{:?}", inspected.held);
+    peers[0].run("INSERT INTO t VALUES (1, 1), (2, NULL)").await;
+    support::peer::settle(&mut peers, &mut hub).await;
+    let first = peers[0].gid("t", 1).await;
+    let second = peers[0].gid("t", 2).await;
+    peers[0].run("UPDATE t SET u = NULL WHERE id = 1").await;
+    peers[0].run("UPDATE t SET u = 1 WHERE id = 2").await;
+    for (p, blocked) in peers.iter_mut().zip([first, second]) {
+        let applied = p.sync(&mut hub).await;
+        assert_eq!(applied.held.len(), 1, "{applied:?}");
+        assert_eq!(applied.held[0].gid, blocked);
+        assert_eq!(
+            applied.held[0].reason,
+            Some(fongo_sync_sqlite::HeldReason::Sqlite {
+                code: libsqlite3_sys::SQLITE_CONSTRAINT_UNIQUE,
+            })
+        );
+        assert_eq!(p.int("SELECT count(*) FROM t WHERE u = 1").await, 1);
+    }
+    peers[0].run("UPDATE t SET u = 2 WHERE id = 1").await;
+    support::peer::settle(&mut peers, &mut hub).await;
+    for p in &mut peers {
+        p.settled().await;
+        for (value, expected) in [(2, first), (1, second)] {
+            let id = p.int(&format!("SELECT id FROM t WHERE u = {value}")).await;
+            assert_eq!(p.gid("t", id).await, expected);
+        }
+    }
 }
 
 /// A replica whose wall clock reads the epoch edits a row. The capture triggers mark the edit at
