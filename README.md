@@ -314,9 +314,17 @@ old shelf and gives the new shelf the old name before syncing. The receiver
 cannot create the new shelf while the old one holds the name, move the book
 before the new shelf exists, or delete the old shelf without losing the book.
 It keeps the book on its original shelf and reports the book and both shelves
-in `Applied::held`. On the device that made the move, give the new shelf an
-unused name and sync both devices. Once the move has reached them, the name
-can be changed back.
+in `Applied::held` with `reason: Some(HeldReason::ConstraintCycle)`. On the
+device that made the move, give the new shelf an unused name and sync both
+devices. Once the move has reached them, the name can be changed back.
+
+The same reason covers rows waiting on a cycle and swaps of required unique
+values. For a swap, sync the intermediate value to every affected device
+before restoring the desired value. A single sync after all the edits can
+leave the other devices waiting again. Check `Synced::last()` after a sync
+and match the entries in `report.applied.held` to `Told::Held` notices by
+collection and sync ID. The report gives the current reason. A saved notice
+can outlast the problem.
 
 An install or resume checks the tables against the registry and refuses, with
 `Error::Registry` and changing nothing, what they cannot carry: a table that is not one of

@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use fongo_sync_sqlite::core::{Change, Gid, Strategy as Merge, Value};
 use fongo_sync_sqlite::{
-    Applied, Collection, Conflict, Error, Held, LocalDefault, Registry, Replica, Resume,
+    Applied, Collection, Conflict, Error, Held, HeldReason, LocalDefault, Registry, Replica, Resume,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -2248,6 +2248,13 @@ async fn a_required_owner_cycle_keeps_the_book_until_the_new_shelf_is_renamed() 
         let applied = peers[1].pull(&hub).await;
         assert_eq!(applied.waiting, 3, "{applied:?}");
         assert_eq!(applied.held.len(), 3);
+        assert!(
+            applied
+                .held
+                .iter()
+                .all(|row| row.reason == Some(HeldReason::ConstraintCycle)),
+            "{applied:?}"
+        );
         for (collection, gid, key) in [
             ("books", book, Some("[1]")),
             ("shelves", old, Some("[1]")),

@@ -382,8 +382,12 @@ impl Replica {
         let plan = plan::order(&self.schema, &columns, &planned);
         let mut failed: BTreeSet<usize> = BTreeSet::new();
         let mut wrote = 0;
+        // Each retry replans all held rows. Only the last plan explains what still waits.
+        cx.cycle_blocked.clear();
         for (_, g) in &plan.stuck {
             let Some(i) = slot_of(*g) else { continue };
+            let slot = &rows.slots[i];
+            cx.cycle_blocked.insert((slot.idx, slot.report));
             failed.insert(i);
             self.refused(db, &rows, i, &mut held)?;
         }

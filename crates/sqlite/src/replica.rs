@@ -327,6 +327,12 @@ pub enum HeldReason {
     /// install, which refuses a connection that binds too few. An apply on a connection that binds
     /// enough writes the row.
     VariableLimit { needed: usize, allowed: usize },
+    /// This entity has a row in, or waiting on, a cycle of writes that cannot be
+    /// ordered even by temporarily setting nullable fields to NULL. For example,
+    /// two rows may need to exchange unique values in a required column. Give one
+    /// a distinct value and sync it to the other replicas before restoring the
+    /// desired value.
+    ConstraintCycle,
 }
 
 /// A local edit not yet sent and a remote edit to the same field, neither made after seeing the
@@ -1150,6 +1156,8 @@ pub(crate) struct Ctx<'d> {
     /// Rows written or removed, by collection, key and entity: when first reported, and whether
     /// last removed.
     pub touched: BTreeMap<(usize, String, Gid), (usize, bool)>,
+    /// Entities blocked by a cycle in the last plan, by collection index and group id.
+    pub cycle_blocked: BTreeSet<(usize, Gid)>,
     /// What local edits to fields that report conflicts replaced.
     pub bases: Vec<Base>,
     /// Marked rows collected.
@@ -1237,6 +1245,7 @@ impl<'d> Ctx<'d> {
             produced: 0,
             accepted: 0,
             touched: BTreeMap::new(),
+            cycle_blocked: BTreeSet::new(),
             bases: Vec::new(),
             collected: 0,
             abandoned: 0,
@@ -3710,7 +3719,7 @@ impl Replica {
         let (conflicts, set_conflicts) = self.conflicts(&mut cx, changes)?;
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
-        let held = self.held(db)?;
+        let held = self.held(db, &cx.cycle_blocked)?;
         let shared = cx
             .shared
             .iter()
@@ -3735,7 +3744,7 @@ impl Replica {
     }
 
     /// Every entity whose rows wait, by its group's id.
-    fn held(&self, db: &Db) -> Result<Vec<Held>> {
+    fn held(&self, db: &Db, cycle_blocked: &BTreeSet<(usize, Gid)>) -> Result<Vec<Held>> {
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
@@ -3760,14 +3769,16 @@ impl Replica {
                     .next()
                     .map(|(k, _)| k);
             }
-            let needed = self
-                .registry
-                .collections()
-                .iter()
-                .find(|c| c.name == collection)
-                .map_or(0, tables::row_variables);
-            let reason =
-                (needed > allowed).then_some(HeldReason::VariableLimit { needed, allowed });
+            let reason = self.registry.index(&collection).and_then(|idx| {
+                let needed = tables::row_variables(self.collection(idx));
+                if needed > allowed {
+                    Some(HeldReason::VariableLimit { needed, allowed })
+                } else if cycle_blocked.contains(&(idx, canonical)) {
+                    Some(HeldReason::ConstraintCycle)
+                } else {
+                    None
+                }
+            });
             let entry = Held {
                 collection,
                 gid: canonical,
@@ -3903,7 +3914,7 @@ impl Replica {
                         kept: stays.clone(),
                         removed: Some(went.clone()),
                         touched: self.touched_rows(cx.touched),
-                        held: self.held(db)?,
+                        held: self.held(db, &cx.cycle_blocked)?,
                         files,
                     });
                 }
@@ -3940,7 +3951,7 @@ impl Replica {
                 kept,
                 removed: None,
                 touched: self.touched_rows(cx.touched),
-                held: self.held(db)?,
+                held: self.held(db, &cx.cycle_blocked)?,
                 files,
             });
         }
@@ -3987,7 +3998,7 @@ impl Replica {
             kept,
             removed,
             touched: self.touched_rows(cx.touched),
-            held: self.held(db)?,
+            held: self.held(db, &cx.cycle_blocked)?,
             files,
         })
     }

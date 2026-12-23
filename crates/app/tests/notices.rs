@@ -1633,3 +1633,96 @@ async fn an_idle_round_and_an_explicit_refresh_observe_other_writers() {
     );
     assert_eq!(*badge.borrow(), read);
 }
+
+#[tokio::test]
+async fn a_required_identity_swap_reports_why_the_noticed_books_wait() {
+    use fongo_sync_client::sqlite::HeldReason;
+
+    async fn device(credentials: Credentials) -> Shelf {
+        let dir = scratch("required-swap");
+        let db = options(&dir.join("library.db"));
+        let mut conn = db.connect().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT NOT NULL UNIQUE)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let registry = Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("isbn")
+                .identity(&["isbn"]),
+        ])
+        .unwrap();
+        Replica::new(registry.clone())
+            .install(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        let mut config = Config::new(db, registry);
+        config.state_dir = Some(dir.clone());
+        let opened = Library::open(config, (), &()).await.unwrap();
+        assert!(opened.problem.is_none());
+        Shelf {
+            dir,
+            library: opened.library,
+            credentials,
+        }
+    }
+
+    let server = TestServer::new();
+    let a = device(new_library(&server).await.unwrap()).await;
+    let b = device(join(&server, &a.credentials).await.unwrap()).await;
+    a.exec("INSERT INTO books (title, isbn) VALUES ('one', 'x'), ('two', 'y')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+
+    // The temporary value never reaches the receiver when all three edits are collected together.
+    a.exec("UPDATE books SET isbn = 'z' WHERE title = 'one'")
+        .await;
+    a.exec("UPDATE books SET isbn = 'x' WHERE title = 'two'")
+        .await;
+    a.exec("UPDATE books SET isbn = 'y' WHERE title = 'one'")
+        .await;
+    a.sync(&server).await.unwrap();
+    for _ in 0..2 {
+        let synced = b.sync(&server).await.unwrap();
+        let held = &synced.last().unwrap().applied.held;
+        assert_eq!(held.len(), 2);
+        let notices = b.notices().await;
+        for row in held {
+            assert_eq!(row.reason, Some(HeldReason::ConstraintCycle));
+            assert!(
+                notices
+                    .iter()
+                    .any(|n| matches!(&n.told, Told::Held { collection, gid, key }
+                if collection == &row.collection && *gid == row.gid && key == &row.key))
+            );
+        }
+        assert_eq!(
+            b.count("SELECT count(*) FROM books WHERE (title, isbn) IN (('one','x'),('two','y'))")
+                .await,
+            2
+        );
+    }
+
+    // Sync an intermediate value on its own before completing the swap.
+    for isbn in ["z", "y"] {
+        a.exec(&format!(
+            "UPDATE books SET isbn = '{isbn}' WHERE title = 'one'"
+        ))
+        .await;
+        a.sync(&server).await.unwrap();
+        let synced = b.sync(&server).await.unwrap();
+        assert!(synced.last().unwrap().applied.held.is_empty());
+        assert_eq!(
+            b.count(&format!(
+                "SELECT count(*) FROM books WHERE (title, isbn) IN (('one','{isbn}'),('two','x'))"
+            ))
+            .await,
+            2
+        );
+    }
+}
