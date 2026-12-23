@@ -594,50 +594,42 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         let len = partial.length().await.map_err(store_error)?;
         Ok::<_, Error>((partial, len))
     };
-    // A store failure during verification can leave all the bytes here
-    // even if the server has since lost them. For new downloads, keep
-    // checking the server before creating any partial file.
-    let local = if claim.chunks_done == info.chunks {
-        Some(open_partial().await?)
+    let chunk_len = FILE_CHUNK_LEN as u64;
+    let mut done = claim.chunks_done.min(info.chunks);
+    // Reconcile recorded progress before a missing blob or failed request
+    // can leave the queue reporting bytes the store no longer has.
+    let local = if done > 0 {
+        let (partial, len) = open_partial().await?;
+        if len < (done * chunk_len).min(file.size) {
+            done = len / chunk_len;
+            if !progress(run, conn, &file, token, done).await? {
+                drop(partial);
+                discard_unnamed(store, &file, token).await;
+                return Ok(Outcome::Elsewhere);
+            }
+        }
+        Some((partial, len))
     } else {
         None
     };
+    // A complete local copy only needs verification. For new downloads
+    // check the server before creating any partial file.
+    if done < info.chunks {
+        match run.get(Route::Blob(library, id)).await? {
+            Ok(body) => match serde_json::from_slice::<BlobInfo>(&body) {
+                Ok(answered) if answered == info => {}
+                _ => return Ok(damaged()),
+            },
+            Err(ErrorCode::BlobNotFound | ErrorCode::BlobIncomplete) => return Ok(not_on_server()),
+            Err(code) => return Err(refused(code)),
+        }
+    }
     let (mut partial, len) = match local {
-        Some((partial, len)) if len >= file.size => (partial, len),
-        other => {
-            match run.get(Route::Blob(library, id)).await? {
-                Ok(body) => match serde_json::from_slice::<BlobInfo>(&body) {
-                    Ok(answered) if answered == info => {}
-                    _ => return Ok(damaged()),
-                },
-                Err(ErrorCode::BlobNotFound | ErrorCode::BlobIncomplete) => {
-                    return Ok(not_on_server());
-                }
-                Err(code) => return Err(refused(code)),
-            }
-            match other {
-                Some(opened) => opened,
-                None => open_partial().await?,
-            }
-        }
+        Some(opened) => opened,
+        None => open_partial().await?,
     };
-    let chunk_len = FILE_CHUNK_LEN as u64;
-    let mut done = claim.chunks_done.min(info.chunks);
     let want = (done * chunk_len).min(file.size);
-    if len < want {
-        // A restored partial may lag the queue. Keep only complete chunks
-        // from the recorded prefix. Verification still covers the entire file.
-        done = len / chunk_len;
-        if !progress(run, conn, &file, token, done).await? {
-            drop(partial);
-            discard_unnamed(store, &file, token).await;
-            return Ok(Outcome::Elsewhere);
-        }
-        partial
-            .truncate(done * chunk_len)
-            .await
-            .map_err(store_error)?;
-    } else if len > want {
+    if len > want {
         partial.truncate(want).await.map_err(store_error)?;
     }
     let opener = FileOpener::new(run.credentials.library(), file)

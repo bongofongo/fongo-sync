@@ -1201,6 +1201,16 @@ async fn a_shortened_partial_keeps_its_complete_chunks() {
     });
     b.store.crash(false);
 
+    // Even a metadata request can fail. Progress must already describe
+    // the restored bytes, without waiting for a successful response.
+    server.fail_if(|r| r.target.contains("/blobs/"));
+    assert!(matches!(
+        b.download(&server).await,
+        Err(Error::Transport(_))
+    ));
+    server.behave();
+    assert_eq!(b.queue("fongo_client_downloads").await[0].progress, 1);
+
     server.fail_if(|r| r.method == Method::Get && r.target.ends_with("/chunks/1"));
     assert!(matches!(
         b.download(&server).await,
@@ -1219,6 +1229,40 @@ async fn a_shortened_partial_keeps_its_complete_chunks() {
             .count()),
         1
     );
+}
+
+#[tokio::test]
+async fn a_lost_partial_is_not_reported_as_complete_while_the_server_lacks_it() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let content = bytes(38, 127);
+    let file = a.write("Romola", "cover", &content).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.store.with(|s| s.away_on_read = true);
+    assert_eq!(b.download(&server).await.unwrap().away, 1);
+    assert_eq!(b.queue("fongo_client_downloads").await[0].progress, 1);
+    b.store.with(|s| {
+        s.away_on_read = false;
+        s.partials.clear();
+    });
+    let library = a.credentials.library_id();
+    let id = id_of(&a, &file);
+    server.with(|s| {
+        let files = &mut s.libraries.get_mut(&library).unwrap().files;
+        files.complete.remove(&id);
+        files.uploads.remove(&id);
+    });
+    assert_eq!(b.download(&server).await.unwrap().parked, 1);
+    assert_eq!(
+        b.status(&[file]).await,
+        [to_download(false, Some(FileRefusal::NotOnServer))]
+    );
+    assert!(!b.store.holds(&file));
+
+    server.complete_with(library, a.credentials.library(), &content);
+    assert_eq!(b.fetch(&server, file).await.unwrap(), FileStatus::Idle);
+    assert_eq!(b.store.get(&file), Some(content));
 }
 
 /// Verification can be interrupted after the final durable write. Even
