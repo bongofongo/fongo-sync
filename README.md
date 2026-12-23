@@ -983,6 +983,12 @@ the settings and write count saved by the service. This leaves pending notificat
 and the schedule file untouched. `Scheduler::sync_if_due` applies the saved changes
 to the running scheduler and its health stream. If the scheduler cannot read the
 automatic sync setting, it pauses automatic runs and reports `FileState::Unreadable`.
+If an I/O error prevents reading the file, the scheduler also refuses to
+replace it. A preference save or forget returns the read error kind.
+When access returns, the scheduler checks the file before retrying a
+pending write. If the bytes match the last known schedule, the pending
+change still applies. A newly discovered schedule from a newer build or
+a different library remains protected.
 Restoring the previous file lets the scheduler pick up pending notifications again.
 If a newer schedule names the same library but has a damaged write counter,
 the running scheduler still respects a readable stop or retry delay. A negative

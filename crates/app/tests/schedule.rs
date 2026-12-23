@@ -4050,3 +4050,76 @@ async fn repeating_off_repairs_a_partial_or_missing_schedule() {
         assert_eq!(d.file().unwrap(), saved);
     }
 }
+
+/// A directory can allow atomic replacement even when its schedule
+/// cannot be read. A temporary read failure must not authorize a write.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_schedule_hidden_by_permissions_is_never_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    for reopen in [false, true] {
+        let mut d = opened_and_synced(&server, &format!("hidden-{reopen}"), base()).await;
+        let path = d.dir.join(SCHEDULE_FILE);
+        let newer = br#"{"layout":2,"only_when_asked":false}"#;
+        std::fs::write(&path, newer).unwrap();
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if reopen {
+            d.reopen("1.0");
+        }
+        d.scheduler.notified();
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+        let saved = d.scheduler.set_automatic(true).await;
+        let pending = d.idle_sync().await;
+        d.scheduler.stop(Stop::DeviceRemoved).await;
+        let forgotten = d.scheduler.forget().await;
+        std::fs::set_permissions(&path, original).unwrap();
+        assert_eq!(d.file().unwrap(), newer);
+        assert_eq!(
+            saved.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            forgotten.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(pending, IfDue::Off);
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Newer);
+        assert_eq!(d.file().unwrap(), newer);
+    }
+}
+
+/// A failed read must not discard the last known bytes or consume the
+/// notification. On recovery, retry a pending save against the same file.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_readable_schedule_again_retries_pending_settings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "read-again", base()).await;
+    let path = d.dir.join(SCHEDULE_FILE);
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let before = d.file().unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    d.scheduler.notified();
+    assert!(!d.schedule().await.automatic);
+    let saved = d.scheduler.set_automatic(false).await;
+    assert_eq!(d.idle_sync().await, IfDue::Off);
+    std::fs::set_permissions(&path, original).unwrap();
+    assert_eq!(
+        saved.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(d.file().unwrap(), before);
+    assert_eq!(d.idle_sync().await, IfDue::Off);
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+    assert_eq!(kept(&d)["only_when_asked"], true);
+    d.scheduler.set_automatic(true).await.unwrap();
+    assert_eq!(d.schedule().await.why, Some(Due::Notified));
+    assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+}

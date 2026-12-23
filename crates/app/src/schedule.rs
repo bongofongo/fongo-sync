@@ -300,7 +300,9 @@ pub enum FileState {
     /// its directory was synced. The scheduler retries at the next ask.
     NotWritten,
     /// Something the scheduler could not read whole: what it could not read was taken as
-    /// automatic sync off, the reading that syncs least. The next write replaces it.
+    /// automatic sync off, the reading that syncs least. The next write replaces
+    /// damaged content. An I/O error prevents replacement until the file
+    /// can be checked again.
     Unreadable,
     /// A layout a newer build wrote: it is left as it is, never written over, and automatic sync
     /// is off while it stands.
@@ -363,6 +365,9 @@ struct State {
     /// What the scheduler knows that a restart keeps; the file is a copy of it.
     kept: Kept,
     file: FileState,
+    /// Keep an I/O failure separate from malformed bytes. Until a read
+    /// succeeds we cannot tell whether another writer owns the file.
+    read_error: Option<std::io::ErrorKind>,
     /// The highest generation the file was seen to hold: the next write goes past it.
     file_generation: u64,
     /// The file as this scheduler last wrote it, or read it at the open or to take it in: one
@@ -647,6 +652,7 @@ impl Scheduler {
         // A partial schedule may disagree with the setting retained in
         // memory. With no file a restart defaults to automatic sync on.
         if state.kept.only_when_asked != on
+            && state.read_error.is_none()
             && state.file == FileState::Written
             && (on || self.shared.dir.join(SCHEDULE_FILE).is_file())
         {
@@ -765,6 +771,7 @@ impl Scheduler {
         forgotten.kept.reset_generation = Some(state.next_generation());
         forgotten.kept.generation = state.kept.generation;
         forgotten.file_generation = state.file_generation;
+        forgotten.read_error = state.read_error;
         forgotten.last_seen = state.last_seen.take();
         forgotten.named = state.named;
         forgotten.unlocked = state.unlocked;
@@ -878,7 +885,7 @@ impl Scheduler {
     fn refresh(&self, lock: &Lock) {
         let mut state = self.state();
         self.take_in(&mut state, lock);
-        if state.file == FileState::NotWritten {
+        if state.file == FileState::NotWritten && state.read_error.is_none() {
             let _ = self.write_past(&mut state);
         }
         self.publish(&state);
@@ -915,7 +922,12 @@ impl Scheduler {
         if matches!(state.file, FileState::Newer | FileState::LeftBehind) {
             return false;
         }
+        state.read_error = None;
         let (mut kept, whole, bytes) = match read(&self.shared.dir) {
+            Read::Failed(kind) => {
+                state.read_error = Some(kind);
+                return false;
+            }
             Read::Missing => return false,
             Read::Newer => {
                 state.file = FileState::Newer;
@@ -1173,6 +1185,9 @@ impl Scheduler {
             ..state.kept.clone()
         };
         state.file = FileState::NotWritten;
+        if let Some(kind) = state.read_error {
+            return Err(kind.into());
+        }
         let bytes = write(&self.shared.dir, &kept)?;
         // The rename is visible even if syncing the directory fails. Remember
         // these bytes so the next refresh retries instead of treating our own
@@ -1207,6 +1222,7 @@ impl Scheduler {
             automatic: automatic(state),
             ended_at: kept.ended_at,
             file: match state.file {
+                _ if state.read_error.is_some() => FileState::Unreadable,
                 FileState::Written if state.unlocked => FileState::Unlocked,
                 file => file,
             },
@@ -1237,6 +1253,10 @@ impl Shared {
         remove_left_temporaries(&dir);
         let mut state = State::new(library);
         match read(&dir) {
+            Read::Failed(kind) => {
+                state.read_error = Some(kind);
+                state.named = true;
+            }
             Read::Missing => state.named = true,
             Read::Newer => {
                 state.kept.only_when_asked = true;
@@ -1293,6 +1313,7 @@ impl State {
                 ..Kept::default()
             },
             file: FileState::Written,
+            read_error: None,
             file_generation: 0,
             last_seen: None,
             named: false,
@@ -1668,7 +1689,7 @@ fn ended<T, E: SyncFailure>(result: &Result<T, E>) -> Option<Ended> {
 /// Whether the device syncs on its own: the setting, unless another process joined another
 /// library.
 fn automatic(state: &State) -> bool {
-    !state.kept.only_when_asked && state.file != FileState::LeftBehind
+    state.read_error.is_none() && !state.kept.only_when_asked && state.file != FileState::LeftBehind
 }
 
 struct Next {
@@ -1823,6 +1844,7 @@ impl KeptStop {
 /// What [`SCHEDULE_FILE`] held.
 enum Read {
     Missing,
+    Failed(std::io::ErrorKind),
     /// A layout this build does not know.
     Newer,
     /// What could be read, of the file `bytes`; `whole` where every field could. A field that
@@ -1838,7 +1860,7 @@ fn read(dir: &Path) -> Read {
     let bytes = match std::fs::read(dir.join(SCHEDULE_FILE)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
-        Err(_) => return unreadable(Vec::new(), 0),
+        Err(e) => return Read::Failed(e.kind()),
     };
     let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&bytes) else {
         return unreadable(bytes, 0);
