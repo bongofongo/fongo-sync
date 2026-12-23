@@ -13,10 +13,6 @@ use std::collections::BTreeSet;
 use super::render::q;
 use super::spec::{CollSpec, KeySpec, Spec};
 
-/// `INSERT OR REPLACE` removes conflicting rows without firing delete triggers, so the kernel never
-/// learns of the removal (`a_row_insert_or_replace_removes_is_collected_as_removed`).
-pub const INSERT_OR_REPLACE: bool = false;
-
 /// A natural row moved by an update into a key another row left since the last collect is
 /// collected as an edit of the entity there, not as that entity made again, so a concurrent
 /// removal elsewhere wins over it (`a_natural_row_moved_into_a_key_another_left_is_made_again`).
@@ -184,7 +180,8 @@ pub fn allows(spec: &Spec, ci: usize, kind: WriteKind) -> bool {
         WriteKind::Swap => !unique_fields(c).is_empty(),
         WriteKind::SelfRef => !self_refs(spec, ci).is_empty(),
         WriteKind::Dependent => !c.dependents.is_empty(),
-        WriteKind::Replace => INSERT_OR_REPLACE,
+        // Partial indexes need recursive triggers to capture replacements.
+        WriteKind::Replace => c.partial.is_empty(),
         // Beside a unique constraint outside the identity, the values a join merges can clash
         // with another row's, which only an application's resolver settles.
         WriteKind::Join => {

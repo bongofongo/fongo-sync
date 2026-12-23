@@ -237,7 +237,7 @@ fn one_replica_over_drawn_schemas_matches_the_model() {
         prop::collection::vec(ops::arb_op(1), 0..150),
     );
     let outcome =
-        drawn::runner(drawn::cases(24)).run(&draws, |(spec, seed, found, steps, script)| {
+        drawn::runner(drawn::cases(40)).run(&draws, |(spec, seed, found, steps, script)| {
             let mut tally = Tally::default();
             let result =
                 runtime.block_on(one_replica(&spec, seed, &found, steps, &script, &mut tally));
@@ -428,7 +428,7 @@ fn two_replicas_on_clocks_of_their_own_match_the_model() {
         prop::collection::vec((0..2usize, ops::arb_op(2)), 0..120),
     );
     let outcome =
-        drawn::runner(drawn::cases(24)).run(&draws, |(spec, seed, setups, starts, script)| {
+        drawn::runner(drawn::cases(40)).run(&draws, |(spec, seed, setups, starts, script)| {
             let mut tally = Tally::default();
             let result = runtime.block_on(two_replicas(
                 &spec, seed, &setups, &starts, &script, &mut tally,
@@ -705,10 +705,9 @@ async fn steady_one(schema: &[&str], registry: fongo_sync_sqlite::Registry) -> s
 
 /// Found by `one_replica_over_drawn_schemas_matches_the_model` at the default seed once
 /// `INSERT_OR_REPLACE` was drawn. `INSERT OR REPLACE` removes the rows it conflicts with without
-/// firing delete triggers, unless `recursive_triggers` is on, so the kernel never learns that the
-/// row which held `u = 'a'` is gone: the replica still maps its id, and sends nothing for it.
+/// firing delete triggers, unless `recursive_triggers` is on, so capture must notice the row
+/// which held `u = 'a'` before SQLite removes it.
 #[tokio::test]
-#[ignore = "a requirement, not met here: with recursive_triggers off, a row INSERT OR REPLACE removes for another's sake is never collected as removed"]
 async fn a_row_insert_or_replace_removes_is_collected_as_removed() {
     let (schema, registry) = replacing();
     let mut peer = steady_one(&schema, registry).await;
