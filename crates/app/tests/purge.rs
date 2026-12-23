@@ -182,6 +182,101 @@ async fn synced_cover(bytes: &[u8]) -> (TestServer, Shelf, Shelf, MemStore, File
     (server, a, b, source, file)
 }
 
+#[tokio::test]
+async fn app_transfers_require_local_sync_state_before_contacting_the_server() {
+    let (server, a, b, source, file) = synced_cover(b"cover").await;
+    let foreign = new_library(&server).await.unwrap();
+    let requests = server.requests();
+    let clock = || server.time();
+    for (library, credentials) in [(&a.library, &foreign), (&b.library, &b.credentials)] {
+        assert!(matches!(
+            library
+                .upload(&server, credentials, &source, clock, 1)
+                .await,
+            Err(SyncError::Off)
+        ));
+        assert!(matches!(
+            library
+                .download(&server, credentials, &source, clock, 1)
+                .await,
+            Err(SyncError::Off)
+        ));
+        assert!(matches!(
+            library
+                .fetch(&server, credentials, &source, clock, file)
+                .await,
+            Err(SyncError::Off)
+        ));
+    }
+    assert_eq!(server.requests(), requests);
+    assert_eq!(a.count("SELECT count(*) FROM fongo_client_state").await, 1);
+    assert_eq!(
+        b.count("SELECT count(*) FROM sqlite_master WHERE name = 'fongo_client_state'")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn app_fetch_on_demand_can_publish_alongside_row_sync() {
+    use fongo_sync_client::sqlite::Fetch;
+
+    let (server, a, b, source, file) = synced_cover(b"on demand").await;
+    let clock = || server.time();
+    let sent = a
+        .library
+        .upload(&server, &a.credentials, &source, clock, 1)
+        .await
+        .unwrap();
+    assert_eq!(sent.done, 1);
+    let registry = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .file_fetched("cover", Fetch::OnDemand),
+    ])
+    .unwrap();
+    let mut config = Config::new(options(&b.dir.join("library.db")), registry);
+    config.state_dir = Some(b.dir);
+    drop(b.library);
+    let reader = Library::open(config, (), &()).await.unwrap().library;
+    reader
+        .sync(&server, &b.credentials, clock, &mut ())
+        .await
+        .unwrap();
+    let target = MemStore::new();
+    let received = reader
+        .download(&server, &b.credentials, &target, clock, 1)
+        .await
+        .unwrap();
+    assert_eq!(received.done, 0);
+    assert!(!target.holds(&file));
+    let gate = target.gate(store::Step::Accept);
+    let mut fetch = Box::pin(reader.fetch(&server, &b.credentials, &target, clock, file));
+    tokio::select! {
+        result = &mut fetch => panic!("fetch ended before publication: {result:?}"),
+        () = gate.reached() => {}
+    }
+    a.exec("UPDATE books SET title = 'Edited while fetching'")
+        .await;
+    a.sync(&server).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        reader.sync(&server, &b.credentials, clock, &mut ()),
+    )
+    .await
+    .expect("sync waited for the file store")
+    .unwrap();
+    let title: String = sqlx::query_scalar("SELECT title FROM books")
+        .fetch_one(&mut reader.connect().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(title, "Edited while fetching");
+    assert!(!target.holds(&file));
+    gate.release();
+    assert_eq!(fetch.await.unwrap(), FileStatus::Idle);
+    assert_eq!(target.get(&file).as_deref(), Some(b"on demand".as_slice()));
+}
+
 /// Use the app's HTTP transport for membership, sync and file transfers.
 /// The first full chunk reaches the server before the connection closes.
 /// The receiver loses the last response, then receives only part of
@@ -189,7 +284,7 @@ async fn synced_cover(bytes: &[u8]) -> (TestServer, Shelf, Shelf, MemStore, File
 #[tokio::test]
 async fn two_apps_resume_both_directions_over_http_after_reopening() {
     use fongo_sync_client::protocol::FILE_CHUNK_LEN;
-    use fongo_sync_client::{create_library, file_status, join_library};
+    use fongo_sync_client::{create_library, join_library};
     use fongo_sync_http::{HttpTransport, Origin};
 
     let server = TestServer::new();
@@ -216,38 +311,28 @@ async fn two_apps_resume_both_directions_over_http_after_reopening() {
         .execute(&mut conn)
         .await
         .unwrap();
+    conn.close().await.unwrap();
     a.library
         .sync(&http(), &a.credentials, clock, &mut ())
         .await
         .unwrap();
 
     server.reset_after(Endpoint::ChunkUp, 1);
-    let lost = upload(
-        &mut conn,
-        a.library.replica(),
-        &http(),
-        &a.credentials,
-        &source,
-        clock,
-        1,
-    )
-    .await;
-    assert!(matches!(lost, Err(ClientError::Transport(_))), "{lost:?}");
+    let lost = a
+        .library
+        .upload(&http(), &a.credentials, &source, clock, 1)
+        .await;
+    assert!(
+        matches!(lost, Err(SyncError::Client(ClientError::Transport(_)))),
+        "{lost:?}"
+    );
     assert_eq!(server.count(Endpoint::ChunkUp), 1);
     assert_eq!(server.files(), 0);
-    conn.close().await.unwrap();
     let (writer, credentials) = a.reopen().await;
-    let sent = upload(
-        &mut writer.connect().await.unwrap(),
-        writer.replica(),
-        &http(),
-        &credentials,
-        &source,
-        clock,
-        1,
-    )
-    .await
-    .unwrap();
+    let sent = writer
+        .upload(&http(), &credentials, &source, clock, 1)
+        .await
+        .unwrap();
     assert_eq!((sent.done, sent.waiting, sent.bytes), (1, 0, last));
     assert_eq!(server.count(Endpoint::ChunkUp), 2);
     assert_eq!(server.files(), 1);
@@ -256,47 +341,34 @@ async fn two_apps_resume_both_directions_over_http_after_reopening() {
         .sync(&http(), &b.credentials, clock, &mut ())
         .await
         .unwrap();
-    let mut conn = b.library.connect().await.unwrap();
     server.reset_after(Endpoint::ChunkDown, 2);
-    let lost = download(
-        &mut conn,
-        b.library.replica(),
-        &http(),
-        &b.credentials,
-        &target,
-        clock,
-        1,
-    )
-    .await;
-    assert!(matches!(lost, Err(ClientError::Transport(_))), "{lost:?}");
+    let lost = b
+        .library
+        .download(&http(), &b.credentials, &target, clock, 1)
+        .await;
+    assert!(
+        matches!(lost, Err(SyncError::Client(ClientError::Transport(_)))),
+        "{lost:?}"
+    );
     assert_eq!(server.count(Endpoint::ChunkDown), 2);
     assert!(!target.holds(&file));
     assert!(matches!(
-        file_status(&mut conn, library, &[file]).await.unwrap()[0],
+        b.library.file_status(library, &[file]).await.unwrap()[0],
         FileStatus::ToDownload {
             chunks_done: 1,
             chunks: 2,
             ..
         }
     ));
-    conn.close().await.unwrap();
     target.crash(false);
     let (reader, credentials) = b.reopen().await;
-    let mut conn = reader.connect().await.unwrap();
     let saved = target.partials_of(&file);
     assert!(matches!(saved.as_slice(), [(_, FILE_CHUNK_LEN)]));
     server.cut_http_body(Endpoint::ChunkDown, 1, last as usize / 2);
-    let cut = download(
-        &mut conn,
-        reader.replica(),
-        &http(),
-        &credentials,
-        &target,
-        clock,
-        1,
-    )
-    .await;
-    let Err(ClientError::Transport(error)) = cut else {
+    let cut = reader
+        .download(&http(), &credentials, &target, clock, 1)
+        .await;
+    let Err(SyncError::Client(ClientError::Transport(error))) = cut else {
         panic!("expected an interrupted response body: {cut:?}");
     };
     assert!(!error.is_unsent());
@@ -310,7 +382,7 @@ async fn two_apps_resume_both_directions_over_http_after_reopening() {
     assert_eq!(target.partials_of(&file), saved);
     assert!(!target.holds(&file));
     assert!(matches!(
-        file_status(&mut conn, library, &[file]).await.unwrap()[0],
+        reader.file_status(library, &[file]).await.unwrap()[0],
         FileStatus::ToDownload {
             chunks_done: 1,
             chunks: 2,
@@ -319,17 +391,10 @@ async fn two_apps_resume_both_directions_over_http_after_reopening() {
         }
     ));
     // The clock is still frozen. No lease or backoff should block the retry.
-    let received = download(
-        &mut conn,
-        reader.replica(),
-        &http(),
-        &credentials,
-        &target,
-        clock,
-        1,
-    )
-    .await
-    .unwrap();
+    let received = reader
+        .download(&http(), &credentials, &target, clock, 1)
+        .await
+        .unwrap();
     assert_eq!(
         (received.done, received.waiting, received.bytes),
         (1, 0, last)
@@ -338,7 +403,7 @@ async fn two_apps_resume_both_directions_over_http_after_reopening() {
     assert_eq!(target.get(&file).as_deref(), Some(bytes.as_slice()));
     assert!(target.partials_of(&file).is_empty());
     assert_eq!(
-        file_status(&mut conn, library, &[file]).await.unwrap(),
+        reader.file_status(library, &[file]).await.unwrap(),
         [FileStatus::Idle]
     );
 }

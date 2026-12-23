@@ -1527,7 +1527,26 @@ Initialization uses a hard link to publish `.fongo-directory-id` atomically.
 Back up this file with the attachments. A copied directory has the same ID,
 so this check cannot distinguish a restored backup from its source.
 
-An application uses this store or implements `FileStore` over its own storage and:
+After the first sync, use the open `Library` to transfer attachments with
+this store or your own `FileStore`. Pass a clock returning Unix seconds.
+Each call opens its own connection and can run alongside row sync.
+
+```rust
+let sent = library.upload(&transport, &credentials, &store, &now, 8).await?;
+let received = library.download(&transport, &credentials, &store, &now, 8).await?;
+// When the reader selects an attachment, request it ahead of the queue.
+let status = library.fetch(&transport, &credentials, &store, &now, file).await?;
+```
+
+The last argument to `upload` and `download` limits files per call.
+Check the returned `TransferReport` for pending work and refusals. An
+unfinished `fetch` stays requested for a later `download`. Use `store.open`
+to check whether the bytes are available. The three methods return
+`SyncError::Off` before network access if the database lacks sync state for
+the supplied library. They check at startup, so finish or cancel transfers
+before leaving or moving the library.
+
+The application manages the file lifecycle as follows.
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);

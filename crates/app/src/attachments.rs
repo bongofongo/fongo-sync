@@ -1,12 +1,117 @@
-//! Local attachment queries and restart recovery for an open library.
+//! Attachment transfers, queue queries and restart recovery for an open library.
 
 use fongo_sync_client::protocol::{FileRef, LibraryId};
-use fongo_sync_client::{Error, FileStatus, FileStore, finish_download, recoverable_downloads};
-use sqlx::Connection;
+use fongo_sync_client::{
+    Credentials, Error, FileStatus, FileStore, TransferReport, Transport, finish_download,
+    recoverable_downloads,
+};
+use sqlx::{Connection, SqliteConnection};
 
-use crate::{Hooks, Library};
+use crate::library::{kernel_present, require_synced};
+use crate::{Hooks, Library, SyncError};
 
 impl<H: Hooks> Library<H> {
+    // The client can initialize state for new libraries. At the app layer
+    // require a prior sync and release the read snapshot before any file I/O.
+    async fn transfer_connection(&self, library: LibraryId) -> Result<SqliteConnection, SyncError> {
+        let mut conn = self
+            .connect_for_round()
+            .await
+            .map_err(SyncError::Database)?;
+        let mut tx = conn.begin().await.map_err(SyncError::Database)?;
+        if !kernel_present(&mut tx).await.map_err(SyncError::Database)? {
+            return Err(SyncError::Off);
+        }
+        require_synced(&mut tx, library).await?;
+        tx.rollback().await.map_err(SyncError::Database)?;
+        Ok(conn)
+    }
+
+    /// Uploads up to `max_files` due attachments after sync. See
+    /// [`fongo_sync_client::upload`] for queue order and retry behavior.
+    /// The clock returns Unix seconds.
+    ///
+    /// This, [`Self::download`] and [`Self::fetch`] use independent connections
+    /// alongside sync. They return [`SyncError::Off`] before contacting the server
+    /// if the database has no sync state for this library at the start. Stop
+    /// transfers before leaving or moving a library.
+    pub async fn upload<T: Transport, S: FileStore>(
+        &self,
+        transport: &T,
+        credentials: &Credentials,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        max_files: usize,
+    ) -> Result<TransferReport, SyncError> {
+        let mut conn = self.transfer_connection(credentials.library_id()).await?;
+        let result = fongo_sync_client::upload(
+            &mut conn,
+            self.replica(),
+            transport,
+            credentials,
+            store,
+            now,
+            max_files,
+        )
+        .await;
+        let _ = conn.close().await;
+        result.map_err(SyncError::Client)
+    }
+
+    /// Downloads up to `max_files` due attachments, requested files first.
+    /// Uses the same clock and membership rules as [`Self::upload`]. See
+    /// [`fongo_sync_client::download`] for progress and retry behavior.
+    pub async fn download<T: Transport, S: FileStore>(
+        &self,
+        transport: &T,
+        credentials: &Credentials,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        max_files: usize,
+    ) -> Result<TransferReport, SyncError> {
+        let mut conn = self.transfer_connection(credentials.library_id()).await?;
+        let result = fongo_sync_client::download(
+            &mut conn,
+            self.replica(),
+            transport,
+            credentials,
+            store,
+            now,
+            max_files,
+        )
+        .await;
+        let _ = conn.close().await;
+        result.map_err(SyncError::Client)
+    }
+
+    /// Requests a referenced attachment immediately, including an on-demand file.
+    /// An unfinished request stays queued for [`Self::download`]. Check
+    /// [`FileStore::open`] for availability because [`FileStatus::Idle`] can
+    /// also mean nothing refers to this file. See [`Self::upload`] for clock
+    /// and membership rules and [`fongo_sync_client::fetch`] for retry behavior.
+    pub async fn fetch<T: Transport, S: FileStore>(
+        &self,
+        transport: &T,
+        credentials: &Credentials,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        file: FileRef,
+    ) -> Result<FileStatus, SyncError> {
+        let mut conn = self.transfer_connection(credentials.library_id()).await?;
+        let result = fongo_sync_client::fetch(
+            &mut conn,
+            self.replica(),
+            transport,
+            credentials,
+            store,
+            now,
+            file,
+        )
+        .await;
+        let _ = conn.close().await;
+        result.map_err(SyncError::Client)
+    }
+
     /// Reads the transfer queues for a list of attachments in one snapshot,
     /// preserving input order and repeats. No network or file store access.
     /// An upload takes precedence over a download of the same reference.
