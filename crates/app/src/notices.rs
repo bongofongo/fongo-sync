@@ -1150,16 +1150,53 @@ async fn tell_on(conn: &mut SqliteConnection, telling: &Telling) -> Result<Shown
     })
 }
 
-async fn mark_one(conn: &mut SqliteConnection, s: Shown) -> Result<u64, NoticesError> {
+const MARK_BATCH: usize = 512;
+
+/// Match the pair, so a stale revision cannot match a different notice
+/// that happened to be shown in the same batch.
+async fn mark_batch(conn: &mut SqliteConnection, shown: &[[i64; 2]]) -> Result<u64, NoticesError> {
+    if shown.is_empty() {
+        return Ok(0);
+    }
     Ok(sqlx::query(&format!(
-        "UPDATE main.{NOTICES} SET seen = ?2 WHERE id = ?1 AND seen < ?2 AND ?2 = rev"
+        "UPDATE main.{NOTICES} SET seen = rev WHERE seen < rev AND (id, rev) IN
+         (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1))"
     ))
-    .bind(s.id)
-    .bind(s.rev)
+    .bind(serde_json::json!(shown).to_string())
     .execute(conn)
     .await
     .map_err(NoticesError::Database)?
     .rows_affected())
+}
+
+/// Look up only the displayed IDs. The JSON array position ties each
+/// candidate to its original notice, even if an ID occurs twice.
+async fn unchanged(
+    conn: &mut SqliteConnection,
+    notices: &[Notice],
+) -> Result<Vec<[i64; 2]>, NoticesError> {
+    let ids: Vec<_> = notices.iter().map(|n| n.id).collect();
+    let mut matches = Vec::new();
+    sqlx::query(&format!(
+        "SELECT shown.key, n.rev, n.at, n.data
+         FROM json_each(?1) AS shown CROSS JOIN main.{NOTICES} AS n
+         WHERE n.id = shown.value AND n.seen < n.rev"
+    ))
+    .bind(serde_json::json!(ids).to_string())
+    .try_map(|row: sqlx::sqlite::SqliteRow| {
+        let notice = &notices[row.try_get::<i64, _>(0)? as usize];
+        if row.try_get::<i64, _>(1)? == notice.rev
+            && row.try_get::<i64, _>(2)? == notice.at
+            && decode(row.try_get(3)?).as_ref() == Some(&notice.told)
+        {
+            matches.push([notice.id, notice.rev]);
+        }
+        Ok(())
+    })
+    .fetch_all(conn)
+    .await
+    .map_err(NoticesError::Database)?;
+    Ok(matches)
 }
 
 async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), NoticesError> {
@@ -1173,31 +1210,21 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
     let mut changed = 0;
     match mark {
         Mark::These(shown) => {
-            for s in shown {
-                changed += mark_one(&mut tx, *s).await?;
+            for batch in shown.chunks(MARK_BATCH) {
+                let pairs: Vec<_> = batch.iter().map(|s| [s.id, s.rev]).collect();
+                changed += mark_batch(&mut tx, &pairs).await?;
             }
         }
         Mark::Unchanged(notices) => {
-            for notice in notices {
-                let data: Option<String> = sqlx::query_scalar(&format!(
-                    "SELECT data FROM main.{NOTICES}
-                     WHERE id = ?1 AND rev = ?2 AND at = ?3 AND seen < rev"
-                ))
-                .bind(notice.id)
-                .bind(notice.rev)
-                .bind(notice.at)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(NoticesError::Database)?;
-                if data.as_deref().and_then(decode).as_ref() == Some(&notice.told) {
-                    changed += mark_one(&mut tx, notice.shown()).await?;
-                }
+            for batch in notices.chunks(MARK_BATCH) {
+                let pairs = unchanged(&mut tx, batch).await?;
+                changed += mark_batch(&mut tx, &pairs).await?;
             }
         }
         Mark::UpTo(up_to) => {
             let mut ids = Vec::new();
             visible_unread(&mut tx, up_to, |id| ids.push(id)).await?;
-            for batch in ids.chunks(512) {
+            for batch in ids.chunks(MARK_BATCH) {
                 changed += sqlx::query(&format!(
                     "UPDATE main.{NOTICES} SET seen = rev WHERE rev <= ?1 AND seen < rev
                        AND id IN (SELECT value FROM json_each(?2))"

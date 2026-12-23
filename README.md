@@ -52,6 +52,8 @@ the ID and revision in `Notice::shown`, the pair checked by
 `Library::mark_seen`. The new method also checks the timestamp and
 decoded contents in the same transaction as the acknowledgement.
 It skips changed or missing notices and refreshes the unread count.
+Both methods process large selections in batches in one transaction.
+If any batch fails, none of the selected notices are marked seen.
 If even identical notices with the same ID, revision and timestamp need
 separate acknowledgement, close the dialogs and reload after a restore.
 

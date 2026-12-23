@@ -1131,11 +1131,26 @@ async fn marking_many_conflicts_seen_commits_once() {
     .await;
     let before = a.library.unseen().await.unwrap();
     assert_eq!(before.count, 601);
+    let mut listing = a.notices().await;
+    listing.sort_by_key(|n| n.id);
+    let shown: Vec<_> = listing.iter().map(Notice::shown).collect();
     a.exec(
         "CREATE TRIGGER refuse_last BEFORE UPDATE OF seen ON fongo_app_notices
             WHEN NEW.id = 601 BEGIN SELECT RAISE(ABORT, 'last'); END",
     )
     .await;
+    // Each method must undo the first batch when the second fails.
+    let start = std::time::Instant::now();
+    assert!(a.library.mark_seen_if_unchanged(&listing).await.is_err());
+    eprintln!("601 guarded marks with rollback took {:?}", start.elapsed());
+    assert_eq!(a.library.unseen().await.unwrap(), before);
+    let start = std::time::Instant::now();
+    assert!(a.library.mark_seen(&shown).await.is_err());
+    eprintln!(
+        "601 revision marks with rollback took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(a.library.unseen().await.unwrap(), before);
     assert!(a.library.mark_all_seen(first.rev).await.is_err());
     assert_eq!(a.library.unseen().await.unwrap(), before);
     a.exec("DROP TRIGGER refuse_last").await;
@@ -1147,6 +1162,34 @@ async fn marking_many_conflicts_seen_commits_once() {
             version: before.version + 1
         }
     );
+}
+
+/// Acknowledging two stale entries cannot join the ID of one with the
+/// revision of the other. A matching duplicate can still be acknowledged.
+#[tokio::test]
+async fn a_batch_matches_ids_and_revisions_as_pairs() {
+    let server = TestServer::new();
+    let a = shelf("paired-marks", new_library(&server).await.unwrap()).await;
+    let first = a.library.tell("shelf", "one", "a").await.unwrap();
+    let second = a.library.tell("shelf", "two", "b").await.unwrap();
+    let before = a.library.unseen().await.unwrap();
+    let mut stale = [first, second];
+    stale[0].rev = second.rev;
+    stale[1].rev = first.rev;
+    a.library.mark_seen(&stale).await.unwrap();
+    assert_eq!(a.library.unseen().await.unwrap(), before);
+    let mut listing = a.notices().await;
+    listing.push(listing[0].clone());
+    listing[0].at -= 1;
+    listing[1].rev = second.rev;
+    a.library.mark_seen_if_unchanged(&listing).await.unwrap();
+    let current = a.notices().await;
+    assert!(current[0].seen && !current[1].seen);
+    a.library
+        .mark_seen(&[stale[0], first, first])
+        .await
+        .unwrap();
+    assert_eq!(a.unseen().await, 0);
 }
 
 #[tokio::test]
