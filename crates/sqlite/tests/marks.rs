@@ -445,7 +445,10 @@ async fn a_kept_mark_past_a_database_put_back_from_an_older_copy_counts_the_writ
 
     std::fs::copy(&copy, &path).unwrap();
     let mut c = options.connect().await.unwrap();
-    assert_eq!(r.mark(&mut c).await.unwrap().node, kept.node);
+    let (restored, times) = r.unsent_since_with_mark(&mut c, &kept).await.unwrap();
+    assert!(restored < kept);
+    assert_eq!(restored, r.mark(&mut c).await.unwrap());
+    assert_eq!(times, None);
     assert_eq!(r.unsent_since(&mut c, &kept).await.unwrap(), None);
     let before = wall();
     run(&mut c, "INSERT INTO books (title) VALUES ('Silas Marner')").await;

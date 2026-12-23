@@ -64,7 +64,9 @@ can come after rows written later.
 An application that times its syncs by its writes takes a `Mark` with `Replica::mark`, as a sync
 starts: the database's node and the number of the last write counted, which it may store and
 compare across restarts. `Replica::unsent_since(conn, &mark)` then gives when the triggers stamped
-the first and the last of the writes counted after the mark that no collect has taken. A row a
+the first and the last of the writes counted after the mark that no collect has taken.
+`Replica::unsent_since_with_mark` also returns the current write mark from
+that same SQLite snapshot. A row a
 collect held back, such as one that cannot be sent as written or one waiting on another, is left
 out until the application writes it again, whatever the mark, so a row that waits does not keep a
 sync due. A mark past the count, as after the database was put back from an older copy, counts
@@ -938,6 +940,14 @@ of the clock starts its settling period when first observed, even if the clock
 catches up during that period. Time waiting for the schedule lock counts
 toward settling. The scheduler uses the current time after the wait to
 check deadlines and preserves retry delays recorded during the wait.
+
+If `Scheduler::sync_if_due` sees a saved write count ahead of the database
+on the same node, it discards that mark, even when there are no pending
+edits. This keeps edits after a database restore due when their count
+reaches the old mark again. A `Scheduler::schedule` preview leaves the file
+unchanged. If the count has already caught up before the first automatic
+check, the scheduler cannot detect the restore from the count alone.
+Call `Scheduler::notified` after restoring a backup to request a sync.
 
 An app can call `Library::settle` while offline and check `Library::notices` for rows held
 back because a value exceeds the last known server limit or contains invalid text. Each

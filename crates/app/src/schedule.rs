@@ -573,7 +573,7 @@ impl Scheduler {
         }
         let now = self.now();
         if !state.running {
-            observe_writes(&mut state.seen, found, observed_at.min(now));
+            observe_writes(&mut state.seen, found.times, observed_at.min(now));
         }
         normalize(&mut state.kept, now);
         let next = self.decide(&state.kept, &state.seen, now);
@@ -1032,7 +1032,7 @@ impl Scheduler {
         &self,
         lock: &Lock,
         mark: Mark,
-        found: Option<(i64, i64)>,
+        found: PendingWrites,
         observed_at: i64,
     ) -> Begun {
         let mut state = self.state();
@@ -1051,8 +1051,13 @@ impl Scheduler {
         // Waiting for the lock counts toward settling. Compare saved times
         // with the clock now, since another writer can finish during the wait.
         let now = self.now();
-        observe_writes(&mut state.seen, found, observed_at.min(now));
-        if normalize(&mut state.kept, now) {
+        observe_writes(&mut state.seen, found.times, observed_at.min(now));
+        // A restored database can reuse the saved count. Forget it while
+        // we still know it is stale, even if the restored copy is clean.
+        if found.rewound {
+            state.kept.started = None;
+        }
+        if normalize(&mut state.kept, now) || found.rewound {
             self.keep(&mut state, "could not record when to sync next");
         }
         let next = self.decide(&state.kept, &state.seen, now);
@@ -1290,16 +1295,28 @@ fn since(kept: &Kept) -> Mark {
         })
 }
 
+#[derive(Default)]
+struct PendingWrites {
+    times: Option<(i64, i64)>,
+    rewound: bool,
+}
+
 /// What was written here since `since` and is yet to be collected: the earliest and the latest
 /// date. Unknown, so `None`, over tables of another layout than this build's.
 async fn unsent(
     conn: &mut SqliteConnection,
     replica: &Replica,
     since: &Mark,
-) -> Result<Option<(i64, i64)>, sqlite::Error> {
+) -> Result<PendingWrites, sqlite::Error> {
     match replica.installed_state(conn).await? {
-        Installed::Current | Installed::Suspended(_) => replica.unsent_since(conn, since).await,
-        _ => Ok(None),
+        Installed::Current | Installed::Suspended(_) => {
+            let (current, times) = replica.unsent_since_with_mark(conn, since).await?;
+            Ok(PendingWrites {
+                times,
+                rewound: current < *since,
+            })
+        }
+        _ => Ok(PendingWrites::default()),
     }
 }
 

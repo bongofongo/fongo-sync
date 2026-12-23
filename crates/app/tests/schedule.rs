@@ -1771,6 +1771,83 @@ async fn health_shows_the_back_off_of_the_policy_given() {
     assert!(scheduler.forget().await.is_ok(), "nothing to forget");
 }
 
+/// Rolling the database back leaves the schedule file at the later count.
+#[tokio::test]
+async fn edits_after_a_detected_restore_stay_due_when_the_count_catches_up() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "restored-count", t).await;
+    d.device.execute("SAVEPOINT backup").await.unwrap();
+    d.write_at(
+        "INSERT INTO books (title) VALUES ('Romola'), ('Adam Bede')",
+        t,
+    )
+    .await;
+    let settle = ms(SchedulePolicy::default().settle);
+    d.set_clock(t + settle);
+    assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+    d.device.execute("ROLLBACK TO backup").await.unwrap();
+    d.device.execute("RELEASE backup").await.unwrap();
+
+    let first = t + settle + 1_000;
+    d.set_clock(first);
+    d.write_at("INSERT INTO books (title) VALUES ('Silas Marner')", first)
+        .await;
+    let before = d.file().unwrap();
+    assert_eq!(d.schedule().await.why, Some(Due::LocalChanges));
+    assert_eq!(
+        d.file().unwrap(),
+        before,
+        "preview must not rewrite the schedule"
+    );
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(first + settle), Due::LocalChanges)
+    );
+
+    let last = first + 1_000;
+    d.set_clock(last);
+    d.write_at("INSERT INTO books (title) VALUES ('Felix Holt')", last)
+        .await;
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(last + settle), Due::LocalChanges)
+    );
+    d.set_clock(last + settle);
+    let IfDue::Ran(report) = d.if_due(&server).await.unwrap() else {
+        panic!("the two restored edits should be due");
+    };
+    assert!(report.sent > 0);
+    assert_eq!(d.schedule().await.why, Some(Due::Idle));
+}
+
+#[tokio::test]
+async fn a_clean_restore_discards_the_stale_mark_on_disk() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "clean-restore", t).await;
+    d.device.execute("SAVEPOINT backup").await.unwrap();
+    d.write_at("INSERT INTO books (title) VALUES ('Romola')", t)
+        .await;
+    let settle = ms(SchedulePolicy::default().settle);
+    d.set_clock(t + settle);
+    assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+    d.device.execute("ROLLBACK TO backup").await.unwrap();
+    d.device.execute("RELEASE backup").await.unwrap();
+
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+    let kept: serde_json::Value = serde_json::from_slice(&d.file().unwrap()).unwrap();
+    assert!(kept["started"].is_null());
+    let at = t + settle + 1_000;
+    d.set_clock(at);
+    d.write_at("INSERT INTO books (title) VALUES ('Silas Marner')", at)
+        .await;
+    assert_eq!(
+        d.not_due(&server).await,
+        (Some(at + settle), Due::LocalChanges)
+    );
+}
+
 /// Writes made before the last sync began, and still not collected, are not local changes: a
 /// sync that collected nothing leaves them to the next sync on the interval.
 #[tokio::test]

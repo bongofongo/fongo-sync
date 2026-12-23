@@ -82,10 +82,7 @@ impl Replica {
         with_db(conn, |db| {
             db.reading(|db| {
                 state(db)?.current()?;
-                Ok(Mark {
-                    node: node(db)?,
-                    written: written(db)?,
-                })
+                current_mark(db)
             })
         })
         .await
@@ -111,19 +108,33 @@ impl Replica {
         conn: &mut SqliteConnection,
         since: &Mark,
     ) -> Result<Option<(i64, i64)>> {
+        Ok(self.unsent_since_with_mark(conn, since).await?.1)
+    }
+
+    /// Returns the current write mark and [`Self::unsent_since`] from the same
+    /// SQLite snapshot. If the current mark is less than `since`, discard the
+    /// saved mark before the restored database can count back up to it. The
+    /// current mark includes uncollected writes and should not replace `since`
+    /// until a sync starts.
+    pub async fn unsent_since_with_mark(
+        &self,
+        conn: &mut SqliteConnection,
+        since: &Mark,
+    ) -> Result<(Mark, Option<(i64, i64)>)> {
         with_db(conn, |db| {
             db.reading(|db| {
                 state(db)?.current()?;
-                let written = written(db)?;
-                let after = after(db, since)?.max(examined(db, written)?);
+                let current = current_mark(db)?;
+                let after = after(current, since).max(examined(db, current.written)?);
                 let rows = db.query(
                     "SELECT min(at), max(at) FROM main.fongo_dirty WHERE seq > ?1",
                     &[Value::Int(after)],
                 )?;
-                Ok(match rows.first().map(|r| (&r[0], &r[1])) {
+                let times = match rows.first().map(|r| (&r[0], &r[1])) {
                     Some((Value::Int(first), Value::Int(last))) => Some((*first, *last)),
                     _ => None,
-                })
+                };
+                Ok((current, times))
             })
         })
         .await
@@ -170,7 +181,7 @@ impl Replica {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
-                let after = after(db, since)?;
+                let after = after(current_mark(db)?, since);
                 db.exec(
                     "UPDATE main.fongo_dirty SET at = ?1 WHERE seq > ?2",
                     &[Value::Int(at), Value::Int(after)],
@@ -181,21 +192,24 @@ impl Replica {
     }
 }
 
-fn node(db: &Db) -> Result<[u8; 16]> {
-    match meta_get(db, "node")? {
-        Some(node) => Ok(as_gid(&node)?.0),
-        None => Err(Error::Corrupt("the replica records no node".into())),
-    }
+fn current_mark(db: &Db) -> Result<Mark> {
+    let node = match meta_get(db, "node")? {
+        Some(node) => as_gid(&node)?.0,
+        None => return Err(Error::Corrupt("the replica records no node".into())),
+    };
+    Ok(Mark {
+        node,
+        written: written(db)?,
+    })
 }
 
 /// The number writes counted after `since` are past: its own on this node, and 0 on another or
 /// where it is past the count; never below 0, so that rows a first install found are not
 /// counted.
-fn after(db: &Db, since: &Mark) -> Result<i64> {
-    let on_node = since.node == node(db)?;
-    Ok(if on_node && since.written <= written(db)? {
+fn after(current: Mark, since: &Mark) -> i64 {
+    if *since <= current {
         since.written.max(0)
     } else {
         0
-    })
+    }
 }
