@@ -2280,6 +2280,58 @@ async fn a_clock_correction_preserves_a_requested_download_retry() {
     assert_eq!(b.store.get(&file), Some(data));
 }
 
+/// An online retry consumed its wait before sending the request. After
+/// cancellation and a clock correction, only a live lease can block it.
+#[tokio::test]
+async fn a_cancelled_download_retry_stays_due_after_reopen_and_clock_correction() {
+    use sqlx::Connection;
+
+    let (server, [mut a, joined]) = blob_server().await;
+    let path = support::scratch("cancelled-download-retry").join("b.db");
+    let mut b = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+    let data = bytes(13, 500);
+    let file = a.write("Middlemarch", "cover", &data).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let now = server.time();
+    server.advance(10 * DAY);
+    assert_eq!(b.download(&server).await.unwrap().parked, 1);
+    assert_eq!(
+        b.queue("fongo_client_downloads").await[0].retry_at,
+        (server.time() + 3600) as i64
+    );
+    a.upload(&server).await.unwrap();
+    server.advance(3600);
+    let due = b.queue("fongo_client_downloads").await;
+    b.store.set_away(&file, true);
+    assert_eq!(b.download(&server).await.unwrap().away, 1);
+    assert_eq!(b.queue("fongo_client_downloads").await, due);
+    b.store.set_away(&file, false);
+    let hold = server.hold_if(
+        |r| r.method == Method::Get && r.target.ends_with("/chunks/0"),
+        true,
+    );
+    tokio::select! {
+        result = b.download(&server) => panic!("retry did not stop: {result:?}"),
+        () = hold.reached() => {}
+    }
+    hold.release();
+    b.conn.close().await.unwrap();
+    b.conn = SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    let row = b.queue("fongo_client_downloads").await[0];
+    assert!(row.held);
+    assert_eq!(row.tries, 1);
+    assert_eq!(b.download(&server).await.unwrap().done, 0);
+    server.with(|s| s.now = now);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(b.store.get(&file), Some(data));
+    assert!(b.queue("fongo_client_downloads").await.is_empty());
+}
+
 /// Offline recovery renews the lease before an online run gets a chance
 /// to notice the clock change. Keep the saved prefix and the retry together.
 #[tokio::test]
@@ -2299,7 +2351,9 @@ async fn a_clock_correction_preserves_a_retry_across_offline_recovery() {
     server.behave();
     server.with(|s| s.now = now);
     let before = server.with(|s| s.requests.len());
+    b.store.set_away(&file, true);
     b.offline(file, now).await;
+    b.store.set_away(&file, false);
     b.offline(file, now + 10).await;
     assert_eq!(server.with(|s| s.requests.len()), before);
     parked[0].retry_at = (now + 3_600) as i64;

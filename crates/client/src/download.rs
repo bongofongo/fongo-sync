@@ -79,6 +79,8 @@ struct Claim {
     accepting: bool,
     chunks_done: u64,
     added: i64,
+    /// Restore an elapsed deadline if the store cannot serve this attempt.
+    elapsed_retry: Option<i64>,
     requested: bool,
     /// The token the row named before, of a run that may still be working: its partial file is
     /// this run's to discard.
@@ -208,6 +210,7 @@ async fn claim(
                         accepting: false,
                         chunks_done: queue::chunks_of(file),
                         added: r.try_get(0)?,
+                        elapsed_retry: None,
                         requested: r.try_get(1)?,
                         stale: None,
                     },
@@ -221,9 +224,16 @@ async fn claim(
             Some(token) if accepting || other.is_none() => (token, chunks_done, None),
             stale => (fresh, 0, stale),
         };
-        // Offline recovery may precede the first online clock check.
-        let wait: i64 = r.try_get(8)?;
-        let retry_at = retry_at.min(at(now).saturating_add(wait));
+        // Consume a due wait in the claim transaction. Otherwise a clock
+        // correction after cancellation can start that same wait again.
+        // Offline recovery may run before the deadline and must preserve it.
+        let claimed_retry = match selection {
+            Selection::Due(_) => 0,
+            Selection::Local | Selection::Requested => {
+                let wait: i64 = r.try_get(8)?;
+                retry_at.min(at(now).saturating_add(wait))
+            }
+        };
         sqlx::query(&format!(
             "UPDATE main.fongo_client_downloads
                 SET partial = ?4, chunks_done = ?5, lease_owner = ?6, lease_until = ?7, retry_at = ?8
@@ -236,7 +246,7 @@ async fn claim(
         .bind(i64::try_from(chunks_done).map_err(|_| state::corrupt("a chunk count exceeds i64"))?)
         .bind(&owner[..])
         .bind(lease_end(now))
-        .bind(retry_at)
+        .bind(claimed_retry)
         .execute(&mut *tx)
         .await?;
         Ok(Claimed::Mine(Claim {
@@ -244,6 +254,7 @@ async fn claim(
             accepting,
             chunks_done,
             added: r.try_get(0)?,
+            elapsed_retry: matches!(selection, Selection::Due(_)).then_some(retry_at),
             requested: r.try_get(1)?,
             stale,
         }))
@@ -877,7 +888,25 @@ async fn record(
         Outcome::Elsewhere => {}
         Outcome::Away => {
             report.away += 1;
-            queue::release(conn, Queue::Downloads, library, &row.file, owner).await?;
+            let Some(deadline) = claim.elapsed_retry else {
+                queue::release(conn, Queue::Downloads, library, &row.file, owner).await?;
+                return Ok(());
+            };
+            // The store was unavailable. Leave the retry as it was, unless
+            // another request made the file due again while we held it.
+            sqlx::query(&format!(
+                "UPDATE main.fongo_client_downloads SET lease_owner = NULL,
+                    retry_at = CASE WHEN added = ?5 THEN ?6 ELSE retry_at END
+                  WHERE {KEY} AND lease_owner IS ?4"
+            ))
+            .bind(&library.0[..])
+            .bind(&row.file.hash.0[..])
+            .bind(size_of(&row.file)?)
+            .bind(&owner[..])
+            .bind(claim.added)
+            .bind(deadline)
+            .execute(conn)
+            .await?;
         }
         Outcome::Done => {
             report.done += 1;

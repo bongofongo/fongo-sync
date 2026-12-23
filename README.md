@@ -1260,11 +1260,12 @@ that queue counts the saved delay from the corrected time. Polling again
 does not extend it. This keeps the original wait even when the server changes
 how long it keeps an incomplete upload. For an upload recorded by an older client,
 the delay can include time spent transferring since the last lease renewal.
-If an upload retry already started and the app stopped during the transfer,
-a clock correction that expires its lease lets the next run retry immediately.
-The elapsed wait stays satisfied even if its old deadline is now in the future.
-Downloads use the failure type and attempt count to reconstruct the delay,
-so checking a partial file offline cannot restart or shorten the wait.
+When an upload or download retry starts, its wait is satisfied. If the app
+stops during that transfer and a clock correction expires its lease, the next
+run can retry immediately even if the old deadline is now in the future.
+Checking a partial file offline does not count as starting a download retry.
+The client uses the failure type and attempt count to reconstruct a pending
+download delay so an offline check cannot restart or shorten the wait.
 On first use each queue builds an index to check for clock corrections
 without scanning all waiting files on later runs.
 
