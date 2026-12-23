@@ -798,7 +798,12 @@ impl Source for Facts<'_> {
                AND NOT EXISTS (SELECT 1 FROM main.fongo_claims o
                                 WHERE o.gid = s.gid
                                   AND (o.first < h.first OR (o.first = h.first AND o.collection < h.collection))
-                                  AND o.collection IN (SELECT value FROM main.json_each(?5)))
+                                  AND o.collection IN (
+                                      WITH RECURSIVE names(i) AS (
+                                          SELECT 0 UNION ALL SELECT i + 1 FROM names
+                                           WHERE i + 1 < json_array_length(?5)
+                                      )
+                                      SELECT json_extract(?5, '$[' || i || ']') FROM names))
                AND NOT EXISTS (SELECT 1 FROM main.fongo_shadow d INDEXED BY fongo_shadow_entity
                                 WHERE d.collection = ?1 AND d.gid = s.gid AND d.field = '$deleted'
                                   AND d.value = 1 AND d.is_ref = 0)";

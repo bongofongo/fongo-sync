@@ -361,6 +361,7 @@ async fn rows_keyed_by_reals_are_sent_found_and_edited_as_themselves() {
         return;
     }
     let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(&mut u.conn, "CREATE TABLE json_each (value TEXT)").await;
     run(&mut u.conn, "CREATE TEMP TABLE json_each (value TEXT)").await;
     run(
         &mut u.conn,

@@ -3214,6 +3214,7 @@ async fn an_identity_added_later_joins_rows_that_already_share_it() {
     settle(&mut peers, &mut hub).await;
     // One connection also has a scratch view named after SQLite's
     // table function for enumerating declared collections.
+    peers[0].run("CREATE TABLE json_each (value TEXT)").await;
     peers[0]
         .run("CREATE TEMP VIEW json_each AS SELECT 1 AS value")
         .await;

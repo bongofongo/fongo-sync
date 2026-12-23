@@ -140,20 +140,26 @@ pub(crate) async fn pending(
     // Keep the high water mark and the reports in one SQLite snapshot.
     // The final aggregate includes skipped batches, even when all the
     // conflicts are already in memory. Stream only the remaining payloads.
-    let skip = serde_json::to_string(&current.keys().collect::<Vec<_>>())
-        .expect("integer arrays serialise");
-    let mut rows = sqlx::query(
+    // A sync may hold more batches than SQLite allows bind parameters.
+    // Only render typed integer IDs, and cache just the common empty case.
+    let skip = current
+        .keys()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
         "SELECT batch, collection, gid, key, field, base, local, remote, remote_won, id
            FROM main.fongo_client_conflicts
-          WHERE library = ?1 AND (batch > id OR batch NOT IN (SELECT value FROM main.json_each(?2)))
+          WHERE library = ?1 AND (batch > id OR batch NOT IN ({skip}))
           UNION ALL
          SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, max(id)
            FROM main.fongo_client_conflicts WHERE library = ?1
           ORDER BY id",
-    )
-    .bind(&library.0[..])
-    .bind(skip)
-    .fetch(conn);
+    );
+    let mut rows = sqlx::query(&sql)
+        .bind(&library.0[..])
+        .persistent(current.is_empty())
+        .fetch(conn);
     let mut through = None;
     while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
         let r = row?;

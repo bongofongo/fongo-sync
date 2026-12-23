@@ -1313,6 +1313,7 @@ async fn temporary_tables_named_as_the_kernels_hide_nothing_from_it() {
             "{shadows:?}"
         );
         // A scratch table can also hide SQLite's JSON table function.
+        peer.run("CREATE TABLE json_each (value TEXT)").await;
         peer.run("CREATE TEMP TABLE json_each (value TEXT)").await;
         for name in &shadows {
             peer.run(&format!(

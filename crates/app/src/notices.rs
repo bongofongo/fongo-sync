@@ -1381,6 +1381,12 @@ async fn tell_on(conn: &mut SqliteConnection, telling: &Telling) -> Result<Shown
 
 const MARK_BATCH: usize = 512;
 
+// Walk a bounded, nonempty array without relying on a table function
+// whose name an application table or view may already occupy.
+const POSITIONS: &str = "WITH RECURSIVE shown(i) AS (
+    VALUES(0) UNION ALL SELECT i + 1 FROM shown WHERE i + 1 < ?2
+)";
+
 /// Match the pair, so a stale revision cannot match a different notice
 /// that happened to be shown in the same batch.
 async fn mark_batch(conn: &mut SqliteConnection, shown: &[[i64; 2]]) -> Result<u64, NoticesError> {
@@ -1389,9 +1395,11 @@ async fn mark_batch(conn: &mut SqliteConnection, shown: &[[i64; 2]]) -> Result<u
     }
     Ok(sqlx::query(&format!(
         "UPDATE main.{NOTICES} SET seen = rev WHERE seen < rev AND (id, rev) IN
-         (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM main.json_each(?1))"
+         ({POSITIONS} SELECT json_extract(?1, '$[' || i || '][0]'),
+                             json_extract(?1, '$[' || i || '][1]') FROM shown)"
     ))
     .bind(serde_json::json!(shown).to_string())
+    .bind(shown.len() as i64)
     .execute(conn)
     .await
     .map_err(NoticesError::Database)?
@@ -1407,11 +1415,13 @@ async fn unchanged(
     let ids: Vec<_> = notices.iter().map(|n| n.id).collect();
     let mut matches = Vec::new();
     sqlx::query(&format!(
-        "SELECT shown.key, n.rev, n.at, n.data
-         FROM main.json_each(?1) AS shown CROSS JOIN main.{NOTICES} AS n
-         WHERE n.id = shown.value AND n.seen < n.rev"
+        "{POSITIONS}
+         SELECT i, n.rev, n.at, n.data
+         FROM shown CROSS JOIN main.{NOTICES} AS n
+         WHERE n.id = json_extract(?1, '$[' || i || ']') AND n.seen < n.rev"
     ))
     .bind(serde_json::json!(ids).to_string())
+    .bind(ids.len() as i64)
     .try_map(|row: sqlx::sqlite::SqliteRow| {
         let notice = &notices[row.try_get::<i64, _>(0)? as usize];
         if row.try_get::<i64, _>(1)? == notice.rev
@@ -1460,11 +1470,12 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
                     continue;
                 }
                 changed += sqlx::query(&format!(
-                    "UPDATE main.{NOTICES} SET seen = rev WHERE rev <= ?1 AND seen < rev
-                       AND id IN (SELECT value FROM main.json_each(?2))"
+                    "UPDATE main.{NOTICES} SET seen = rev WHERE rev <= ?3 AND seen < rev
+                       AND id IN ({POSITIONS} SELECT json_extract(?1, '$[' || i || ']') FROM shown)"
                 ))
-                .bind(up_to)
                 .bind(serde_json::json!(ids).to_string())
+                .bind(ids.len() as i64)
+                .bind(up_to)
                 .execute(&mut *tx)
                 .await
                 .map_err(NoticesError::Database)?
@@ -1502,9 +1513,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
-    async fn a_temporary_json_each_view_does_not_prevent_acknowledgement() {
+    async fn app_tables_named_json_each_do_not_prevent_acknowledgement() {
         let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
         create(&mut conn).await.unwrap();
+        sqlx::query("CREATE TABLE json_each (value TEXT)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
         sqlx::query("CREATE TEMP VIEW json_each AS SELECT 1 AS value")
             .execute(&mut conn)
             .await

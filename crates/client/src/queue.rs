@@ -901,16 +901,20 @@ pub async fn file_status(
             let sizes = serde_json::to_string(&sizes).expect("integer arrays serialise");
             for queue in [Queue::Uploads, Queue::Downloads] {
                 let rows = sqlx::query(&format!(
-                    "SELECT {}, wanted.key AS position
-                     FROM main.json_each(?1) AS wanted CROSS JOIN main.{} AS q
-                     WHERE q.library = ?2 AND q.hash = substr(?3, 1 + wanted.key * 32, 32)
-                       AND q.size = wanted.value",
+                    "WITH RECURSIVE wanted(i) AS (
+                         VALUES(0) UNION ALL SELECT i + 1 FROM wanted WHERE i + 1 < ?4
+                     )
+                     SELECT {}, i AS position
+                     FROM wanted CROSS JOIN main.{} AS q
+                     WHERE q.library = ?2 AND q.hash = substr(?3, 1 + i * 32, 32)
+                       AND q.size = json_extract(?1, '$[' || i || ']')",
                     columns(queue),
                     queue.name()
                 ))
                 .bind(&sizes)
                 .bind(&library.0[..])
                 .bind(&hashes)
+                .bind(page.len() as i64)
                 .fetch_all(&mut *tx)
                 .await?;
                 for row in rows {
