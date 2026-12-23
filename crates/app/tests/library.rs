@@ -955,6 +955,10 @@ async fn nothing_is_collected_from_an_earlier_layout_before_the_migrations() {
     );
 }
 
+const WRITE_TWENTY: &str = "INSERT INTO books (title)
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+    SELECT 'Felix Holt' FROM n";
+
 /// Writes rows from another connection, twenty to a transaction, until told to stop.
 fn writer(path: PathBuf, stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -964,14 +968,7 @@ fn writer(path: PathBuf, stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
             .await
             .unwrap();
         while !stop.load(Ordering::SeqCst) {
-            sqlx::query(
-                "INSERT INTO books (title)
-                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
-                 SELECT 'Felix Holt' FROM n",
-            )
-            .execute(&mut other)
-            .await
-            .unwrap();
+            exec(&mut other, WRITE_TWENTY).await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -982,6 +979,18 @@ fn writer(path: PathBuf, stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
 /// resumes, and over kernel tables of an earlier layout, which its first steps upgrade.
 #[tokio::test]
 async fn settle_stops_at_what_waited_while_a_writer_keeps_writing() {
+    // Supply twice a step's worth for each transaction, starting at open.
+    // Coalesce requests while the writer is busy so it cannot take the lock
+    // indefinitely before settle even starts its next transaction.
+    struct More(tokio::sync::mpsc::Sender<()>);
+
+    impl Hooks for More {
+        async fn after(&self, _: &mut SqliteConnection, _: &Collected) -> Result<(), BoxError> {
+            let _ = self.0.try_send(());
+            Ok(())
+        }
+    }
+
     for case in ["running", "suspended", "layout 5"] {
         let (path, mut conn) = database("steady", Some(registry(vec![books()]))).await;
         if case == "layout 5" {
@@ -997,30 +1006,31 @@ async fn settle_stops_at_what_waited_while_a_writer_keeps_writing() {
         let mut config = Config::new(options(&path), registry(vec![books()]));
         config.collect_rows = 10;
         config.pacer = Arc::new(Pacer::new(Duration::ZERO, Duration::from_millis(5)));
-        let opened = Library::open(config, (), &()).await.unwrap();
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        let opened = Library::open(config, More(send), &()).await.unwrap();
         assert!(opened.problem.is_none(), "{case}: {:?}", opened.problem);
         if case == "suspended" {
             opened.library.replica().suspend(&mut conn).await.unwrap();
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let writes = writer(path.clone(), stop.clone());
-        let stopped_first = {
-            let stop = stop.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                stop.swap(true, Ordering::SeqCst)
-            })
-        };
-        let settled = opened.library.settle().await.unwrap();
-        let stopped_by_settle = !stop.swap(true, Ordering::SeqCst);
-        stopped_first.abort();
+        let mut other = options(&path).connect().await.unwrap();
+        let writes = tokio::spawn(async move {
+            while receive.recv().await.is_some() {
+                exec(&mut other, WRITE_TWENTY).await;
+            }
+        });
+        let settled = tokio::time::timeout(Duration::from_secs(60), opened.library.settle())
+            .await
+            .expect("settle ran until the writer stopped")
+            .unwrap();
+        drop(opened);
         writes.await.unwrap();
-        assert!(
-            stopped_by_settle,
-            "{case}: settle ran until the writer stopped"
-        );
         assert!(settled.rows >= 199, "{case}: {settled:?}");
+        // A resume takes the whole table at once. With capture running we
+        // must have left real writes behind, not simply drained the queue.
+        if case != "suspended" {
+            assert!(settled.more, "{case}: {settled:?}");
+        }
     }
 }
 
