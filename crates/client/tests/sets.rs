@@ -8,10 +8,11 @@ mod support;
 use std::time::Duration;
 
 use fongo_sync_client::protocol::{encode_batch, open, random_nonce, seal, sealed_len};
-use fongo_sync_client::sqlite::core::{Change, Value};
-use fongo_sync_client::sqlite::{Applied, Collection, Registry, Replica, SetConflict};
+use fongo_sync_client::sqlite::core::{Change, Gid, Value};
+use fongo_sync_client::sqlite::{Applied, Collection, Conflict, Registry, Replica, SetConflict};
 use fongo_sync_client::{
-    Apply, Credentials, Error, Pace, SyncReport, create_library, join_library, sync_with,
+    Apply, Credentials, Error, Pace, SyncReport, create_library, join_library, merge_applied,
+    sync_with,
 };
 use sqlx::SqliteConnection;
 use support::{Peer, Server, is_append, now};
@@ -257,6 +258,77 @@ async fn a_providers_write_against_a_readers_is_one_set_conflict_from_one_apply(
     // Kept until returned, then forgotten: the next sync reports nothing.
     let again = reader.sync(&server).await.unwrap();
     assert!(again.applied.conflicts.is_empty() && again.applied.set_conflicts.is_empty());
+}
+
+/// Many records can share exactly the same values. A later set replaces
+/// one matching report of each kind, preserving the order of survivors.
+#[tokio::test]
+async fn merging_large_batches_matches_local_edits_only_within_their_entity() {
+    let server = Server::new();
+    let [mut provider, mut reader] = devices(&server, &SET, &SET).await;
+    read_apart(&server, &mut provider, &mut reader).await;
+    provider.run(PROVIDED).await;
+    provider.sync(&server).await.unwrap();
+    let template = reader
+        .sync(&server)
+        .await
+        .unwrap()
+        .applied
+        .set_conflicts
+        .remove(0);
+    let mut previous = Applied::default();
+    let mut next = Applied::default();
+    let mut expected = Applied::default();
+    for id in 0..6000_u128 {
+        let mut set = template.clone();
+        set.gid = Gid(id.to_le_bytes());
+        let f = &set.fields[0];
+        let field = Conflict {
+            collection: set.collection.clone(),
+            gid: set.gid,
+            key: set.key.clone(),
+            field: f.field.clone(),
+            base: f.base.clone(),
+            local: f.local.clone(),
+            remote: f.remote.clone(),
+            remote_won: set.remote_won,
+        };
+        previous.set_conflicts.push(set.clone());
+        previous.conflicts.push(field.clone());
+        if id % 2 == 0 {
+            expected.set_conflicts.push(set.clone());
+            expected.conflicts.push(field);
+            match id % 6 {
+                0 => set.collection = "another".into(),
+                2 => set.fields[0].base = None,
+                _ => set.fields[0].local = text("another edit"),
+            }
+        } else if id % 3 == 0 {
+            let mut duplicate = set.clone();
+            duplicate.remote_won = !duplicate.remote_won;
+            previous.set_conflicts.push(duplicate.clone());
+            expected.set_conflicts.push(duplicate);
+            let mut duplicate = field;
+            duplicate.remote_won = !duplicate.remote_won;
+            previous.conflicts.push(duplicate.clone());
+            expected.conflicts.push(duplicate);
+        }
+        set.fields[0].remote = text("later");
+        next.set_conflicts.push(set);
+    }
+    next.set_conflicts.reverse();
+    expected.set_conflicts.extend(next.set_conflicts.clone());
+    let start = std::time::Instant::now();
+    merge_applied(&mut previous, next);
+    eprintln!("merging 6000 grouped edits took {:?}", start.elapsed());
+    assert_eq!(previous.conflicts.len(), expected.conflicts.len());
+    assert_eq!(previous.set_conflicts.len(), expected.set_conflicts.len());
+    for (got, want) in previous.conflicts.iter().zip(&expected.conflicts) {
+        assert_eq!(got, want);
+    }
+    for (got, want) in previous.set_conflicts.iter().zip(&expected.set_conflicts) {
+        assert_eq!(got, want);
+    }
 }
 
 /// A sync that keeps a set conflict and then fails leaves it kept as the conflicts of its
