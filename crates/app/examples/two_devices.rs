@@ -7,7 +7,9 @@ use fongo_sync_app::{BoxError, Config, Hooks, IdentityFile, Library, Migrations,
 use fongo_sync_client::sqlite::{Collection, Registry};
 use fongo_sync_client::{Credentials, Error as ClientError};
 use fongo_sync_testkit::{Endpoint, TestServer};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::query::Query;
+use sqlx::sqlite::{SqliteArguments, SqliteConnectOptions, SqliteConnection};
+use sqlx::{Connection, Sqlite};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Schema {
@@ -87,6 +89,22 @@ impl Device {
         })
     }
 
+    async fn edit<'q>(
+        &self,
+        query: Query<'q, Sqlite, SqliteArguments<'q>>,
+    ) -> Result<(), BoxError> {
+        // Direct app writes bypass sync hooks. Hold the write lock from
+        // the schema check through the edit so a migration cannot intervene.
+        let mut db = self.library.connect().await?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        if self.library.hooks().pending(&mut tx).await? {
+            return Err("reopen the database to finish migrating before editing".into());
+        }
+        query.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn sync(&self, server: &TestServer) -> Result<(), SyncError> {
         self.library
             .sync_stored(server, &self.identity, || server.time(), &mut ())
@@ -134,8 +152,10 @@ async fn main() -> Result<(), BoxError> {
     let phone = Device::open(phone_dir.path(), Schema::V1).await?;
     pair(&desktop, &phone, &server).await?;
 
-    sqlx::query("INSERT INTO books (title, author) VALUES ('Middlemarch', 'G. Eliot')")
-        .execute(&mut desktop.library.connect().await?)
+    desktop
+        .edit(sqlx::query(
+            "INSERT INTO books (title, author) VALUES ('Middlemarch', 'G. Eliot')",
+        ))
         .await?;
     desktop.sync(&server).await?;
     phone.sync(&server).await?;
@@ -145,11 +165,13 @@ async fn main() -> Result<(), BoxError> {
     println!("Both devices start with {initial:?}");
 
     // Edit different fields of the same book without syncing in between.
-    sqlx::query("UPDATE books SET title = 'Middlemarch, A Study of Provincial Life'")
-        .execute(&mut desktop.library.connect().await?)
+    desktop
+        .edit(sqlx::query(
+            "UPDATE books SET title = 'Middlemarch, A Study of Provincial Life'",
+        ))
         .await?;
-    sqlx::query("UPDATE books SET author = 'George Eliot'")
-        .execute(&mut phone.library.connect().await?)
+    phone
+        .edit(sqlx::query("UPDATE books SET author = 'George Eliot'"))
         .await?;
     println!("Offline desktop {:?}", desktop.books().await?);
     println!("Offline phone   {:?}", phone.books().await?);
@@ -173,8 +195,8 @@ async fn main() -> Result<(), BoxError> {
     println!("Both devices now have {merged:?}");
 
     // The server accepts the phone's edit, but the reply never reaches it.
-    sqlx::query("UPDATE books SET author = 'Eliot'")
-        .execute(&mut phone.library.connect().await?)
+    phone
+        .edit(sqlx::query("UPDATE books SET author = 'Eliot'"))
         .await?;
     let before = server.log_len();
     server.reset_after(Endpoint::Append, 1);
@@ -192,8 +214,8 @@ async fn main() -> Result<(), BoxError> {
     let title = &merged[0].0;
     assert_eq!(desktop.books().await?, [(title.clone(), "Eliot".into())]);
     println!("The phone lost the reply, but the desktop received the author edit.");
-    sqlx::query("UPDATE books SET author = 'Eliot, George'")
-        .execute(&mut desktop.library.connect().await?)
+    desktop
+        .edit(sqlx::query("UPDATE books SET author = 'Eliot, George'"))
         .await?;
     desktop.sync(&server).await?;
 
@@ -216,13 +238,13 @@ async fn main() -> Result<(), BoxError> {
     // ISBN in sync state until its registry declares the column.
     drop(desktop);
     let desktop = Device::open(desktop_dir.path(), Schema::V2).await?;
-    sqlx::query("UPDATE books SET isbn = '9780141439549'")
-        .execute(&mut desktop.library.connect().await?)
+    desktop
+        .edit(sqlx::query("UPDATE books SET isbn = '9780141439549'"))
         .await?;
     desktop.sync(&server).await?;
     phone.sync(&server).await?;
-    sqlx::query("UPDATE books SET author = 'George Eliot'")
-        .execute(&mut phone.library.connect().await?)
+    phone
+        .edit(sqlx::query("UPDATE books SET author = 'George Eliot'"))
         .await?;
     phone.sync(&server).await?;
     desktop.sync(&server).await?;
@@ -256,8 +278,8 @@ fn offline_edits_and_a_lost_reply_survive_reopening() -> Result<(), BoxError> {
 async fn an_older_build_refuses_an_upgraded_database() -> Result<(), BoxError> {
     let dir = tempfile::tempdir()?;
     let current = Device::open(dir.path(), Schema::V2).await?;
-    sqlx::query("INSERT INTO books (isbn) VALUES ('sample')")
-        .execute(&mut current.library.connect().await?)
+    current
+        .edit(sqlx::query("INSERT INTO books (isbn) VALUES ('sample')"))
         .await?;
     drop(current);
     let Err(error) = Device::open(dir.path(), Schema::V1).await else {
@@ -289,15 +311,20 @@ async fn upgrade_between_a_lost_reply_and_retry_keeps_only_the_new_edit_pending(
     let phone = Device::open(phone_dir.path(), Schema::V1).await?;
     let credentials = pair(&desktop, &phone, &server).await?;
     let keys = credentials.library();
-    sqlx::query("INSERT INTO books (title, author, isbn) VALUES ('Middlemarch', 'G. Eliot', '9780141439549')")
-        .execute(&mut desktop.library.connect().await?)
+    desktop
+        .edit(
+            sqlx::query("INSERT INTO books (title, author, isbn) VALUES (?, ?, ?)")
+                .bind("Middlemarch")
+                .bind("G. Eliot")
+                .bind("9780141439549"),
+        )
         .await?;
     desktop.sync(&server).await?;
     phone.sync(&server).await?;
 
     // The older phone knows the ISBN only through its sync state.
-    sqlx::query("UPDATE books SET author = 'Eliot'")
-        .execute(&mut phone.library.connect().await?)
+    phone
+        .edit(sqlx::query("UPDATE books SET author = 'Eliot'"))
         .await?;
     server.reset_after(Endpoint::Append, 1);
     assert!(matches!(
@@ -309,8 +336,8 @@ async fn upgrade_between_a_lost_reply_and_retry_keeps_only_the_new_edit_pending(
         desktop.books().await?,
         [("Middlemarch".into(), "Eliot".into())]
     );
-    sqlx::query("UPDATE books SET author = 'George Eliot'")
-        .execute(&mut desktop.library.connect().await?)
+    desktop
+        .edit(sqlx::query("UPDATE books SET author = 'George Eliot'"))
         .await?;
     desktop.sync(&server).await?;
 
@@ -318,8 +345,10 @@ async fn upgrade_between_a_lost_reply_and_retry_keeps_only_the_new_edit_pending(
     // preserve it separately from the accepted edit still awaiting a reply.
     let requests = server.requests();
     let prior = server.changes(keys);
-    sqlx::query("UPDATE books SET title = 'Middlemarch, A Study of Provincial Life'")
-        .execute(&mut phone.library.connect().await?)
+    phone
+        .edit(sqlx::query(
+            "UPDATE books SET title = 'Middlemarch, A Study of Provincial Life'",
+        ))
         .await?;
     drop(phone);
     let phone = Device::open(phone_dir.path(), Schema::V2).await?;
@@ -384,6 +413,15 @@ async fn an_open_device_stops_before_syncing_a_newer_app_schema() -> Result<(), 
         .execute(&mut db)
         .await?;
     let requests = server.requests();
+    let stale = desktop.edit(sqlx::query("DELETE FROM books")).await;
+    assert_eq!(
+        stale.unwrap_err().to_string(),
+        "unsupported books schema version 3"
+    );
+    assert_eq!(
+        desktop.books().await?,
+        [("Romola".into(), "George Eliot".into())]
+    );
     assert!(matches!(
         desktop.library.settle().await,
         Err(fongo_sync_app::Problem::Hook(_))
@@ -407,6 +445,60 @@ async fn an_open_device_stops_before_syncing_a_newer_app_schema() -> Result<(), 
             .uncollected_rows(&mut db, 10)
             .await?,
         1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_open_app_cannot_overwrite_an_edit_after_upgrade() -> Result<(), BoxError> {
+    let dir = tempfile::tempdir()?;
+    let old = Device::open(dir.path(), Schema::V1).await?;
+    old.edit(
+        sqlx::query("INSERT INTO books (title, author) VALUES (?, ?)")
+            .bind("Romola")
+            .bind("G. Eliot"),
+    )
+    .await?;
+
+    // A second instance migrates the same file while the first is still open.
+    let current = Device::open(dir.path(), Schema::V2).await?;
+    current
+        .edit(sqlx::query("UPDATE books SET author = ?").bind("George Eliot"))
+        .await?;
+    let stale = old
+        .edit(sqlx::query("UPDATE books SET author = ?").bind("Eliot"))
+        .await;
+    assert_eq!(
+        current.books().await?,
+        [("Romola".into(), "George Eliot".into())]
+    );
+    assert_eq!(
+        stale.unwrap_err().to_string(),
+        "unsupported books schema version 2"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restored_older_database_requires_reopening_before_edits() -> Result<(), BoxError> {
+    let dir = tempfile::tempdir()?;
+    let current = Device::open(dir.path(), Schema::V2).await?;
+    let mut db = current.library.connect().await?;
+    // Restore the version one schema while the version two app is idle.
+    sqlx::raw_sql("ALTER TABLE books DROP COLUMN isbn; PRAGMA user_version = 1;")
+        .execute(&mut db)
+        .await?;
+    db.close().await?;
+    let insert =
+        || sqlx::query("INSERT INTO books (title, author) VALUES ('Romola', 'George Eliot')");
+    assert!(current.edit(insert()).await.is_err());
+    assert!(current.books().await?.is_empty());
+    drop(current);
+    let reopened = Device::open(dir.path(), Schema::V2).await?;
+    reopened.edit(insert()).await?;
+    assert_eq!(
+        reopened.books().await?,
+        [("Romola".into(), "George Eliot".into())]
     );
     Ok(())
 }

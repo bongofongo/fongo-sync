@@ -40,9 +40,14 @@ can also upgrade a database after the app opens it. A change to a local
 table can leave the sync registry unchanged, so the example repeats the
 version check in `Hooks::before` under SQLite’s write lock. If the version
 is too new, sync preparation, rescan and offline collection fail with
-`Problem::Hook` and leave pending edits for the newer app. This check
-only covers steps that call the hook. Apps sharing a database across
-versions must also guard their own SQL writes.
+`Problem::Hook` and leave pending edits for the newer app.
+
+Direct SQL writes bypass sync hooks. The example routes book edits
+through `Device::edit`, which takes SQLite’s write lock with
+`BEGIN IMMEDIATE`, checks the schema version and executes the edit in
+that transaction. A newer schema requires updating the app. If the
+database was restored to an older schema, reopen it to run migrations
+before editing. This works even when sync is off.
 
 To test an upgrade while a sync is still unresolved, run
 
