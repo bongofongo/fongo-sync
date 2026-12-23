@@ -4380,6 +4380,46 @@ async fn an_opt_out_on_either_side_of_the_first_read_survives_recovery() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unsaved_refusal_survives_a_concurrent_result_after_a_read_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    for (pending, other_result, expected) in [
+        (Stop::DeviceRemoved, "success", Stop::DeviceRemoved),
+        (Stop::DeviceRemoved, "lapsed", Stop::DeviceRemoved),
+        (Stop::NeedsUpdate, "failed", Stop::NeedsUpdate),
+        (Stop::NeedsUpdate, "removed", Stop::DeviceRemoved),
+    ] {
+        let mut d = opened_and_synced(&server, "unsaved-refusal", base()).await;
+        let path = d.dir.join(SCHEDULE_FILE);
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        d.scheduler.stop(pending).await;
+        std::fs::set_permissions(&path, original).unwrap();
+        Other::start(&d).tell(other_result);
+        let before = kept(&d);
+        assert_eq!(d.schedule().await.stopped_by, Some(expected));
+        assert_eq!(kept(&d), before);
+        assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+        let after = kept(&d);
+        if pending == expected {
+            assert_eq!(after["stop_generation"], after["generation"]);
+            assert!(after["generation"].as_u64().unwrap() > before["generation"].as_u64().unwrap());
+            assert_eq!(after["ended_at"], before["ended_at"]);
+        } else {
+            assert_eq!(after, before);
+        }
+        d.reopen("2.0");
+        if expected == Stop::NeedsUpdate {
+            assert_eq!(d.schedule().await.why, Some(Due::Retry));
+        } else {
+            assert_eq!(d.schedule().await.stopped_by, Some(expected));
+        }
+    }
+}
+
 /// A refusal can reach the app before it can read the schedule at all.
 /// The first successful read must reconcile both sources of stops.
 #[cfg(unix)]

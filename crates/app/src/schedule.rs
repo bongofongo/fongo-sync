@@ -956,6 +956,14 @@ impl Scheduler {
             }
             Read::Kept { kept, whole, bytes } => (kept, whole, bytes),
         };
+        // Compare with the last known generation before accounting for
+        // this writer. Both processes may have picked the same next number.
+        let pending_stop = state.file == FileState::NotWritten
+            && state.last_seen.is_some()
+            && state
+                .kept
+                .stop_generation
+                .is_some_and(|n| n > state.file_generation);
         state.file_generation = state.file_generation.max(kept.generation);
         if state.last_seen.as_ref() == Some(&bytes) {
             return false;
@@ -1022,7 +1030,12 @@ impl Scheduler {
         {
             state.stops += 1;
         }
-        let mut retry = recovering && whole && self.recover_pending(state, &mut kept);
+        let mut retry = whole
+            && if recovering {
+                self.recover_pending(state, &mut kept)
+            } else {
+                pending_stop && !restarted && self.recover_stop(state, &mut kept)
+            };
         if reset || kept.forgotten {
             state.pending_opt_out = false;
         } else if whole && state.pending_opt_out {
@@ -1051,16 +1064,8 @@ impl Scheduler {
         true
     }
 
-    /// Merge settings and sync results from before the first successful
-    /// read. The recovered file supplies the generation history.
-    /// Return whether the combined schedule needs to be saved.
-    fn recover_pending(&self, state: &State, kept: &mut Kept) -> bool {
-        let mut retry = false;
-        // A pending opt-in cannot clear a saved opt-out.
-        if state.kept.only_when_asked && !kept.only_when_asked {
-            kept.only_when_asked = true;
-            retry = true;
-        }
+    /// Apply an unsaved refusal without replacing the other writer's sync result.
+    fn recover_stop(&self, state: &State, kept: &mut Kept) -> bool {
         // Keep the recovered write mark. A refusal learned while
         // the file was inaccessible belongs to the next write,
         // after every generation on disk, not the in-memory count.
@@ -1077,6 +1082,22 @@ impl Scheduler {
             kept.stopped = state.kept.stopped.clone();
             kept.stopped_at = state.kept.stopped_at;
             kept.stop_generation = Some(state.file_generation + 1);
+            return true;
+        }
+        false
+    }
+
+    /// Merge settings and sync results from before the first successful
+    /// read. The recovered file supplies the generation history.
+    /// Return whether the combined schedule needs to be saved.
+    fn recover_pending(&self, state: &State, kept: &mut Kept) -> bool {
+        let mut retry = false;
+        // A pending opt-in cannot clear a saved opt-out.
+        if state.kept.only_when_asked && !kept.only_when_asked {
+            kept.only_when_asked = true;
+            retry = true;
+        }
+        if self.recover_stop(state, kept) {
             retry = true;
         } else if state.kept.failures == 0
             && state.kept.stopped.is_none()

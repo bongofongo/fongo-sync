@@ -1067,7 +1067,12 @@ pending write. If the bytes match the last known schedule, the pending
 change still applies. If another process recorded a sync for the same
 library during a read failure, the scheduler keeps the new result and
 retries a request to turn automatic sync off. Forgetting the schedule
-clears this pending preference. If the user turned automatic sync off before the
+clears this pending preference. A newly learned refusal also survives
+a concurrent sync if the saved schedule has no active stop or the new
+refusal takes precedence. A reset or explicit resume on disk supersedes
+the pending refusal.
+
+If the user turned automatic sync off before the
 first successful read, the scheduler keeps that choice when it loads an
 intact schedule for the same library. The next automatic check saves
 the preference alongside any recovered stop or retry deadline. A
