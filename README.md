@@ -383,15 +383,21 @@ scan for an index on a generated column alone. For large imports, omit the
 column on insert or supply the intended value directly to keep the lookup
 indexed.
 
-If a unique generated column depends on an automatically assigned
-`INTEGER PRIMARY KEY`, enable recursive triggers on the writing connection.
-The final id can be unknown when capture looks for displaced rows.
-
 Capture also handles unique index terms such as `lower(email)` and
 `trim(upper(code))`. Each term can nest the one-argument SQLite functions
 `lower`, `upper`, `trim`, `ltrim`, `rtrim` and `length` around an ordinary
-column other than the rowid. Use unquoted function names and a simple
+column, including a declared `INTEGER PRIMARY KEY`. Use unquoted function names and a simple
 column reference. A term can specify a collation and sort order.
+
+When SQLite assigns an id, the tested builds expose `-1` in the before-insert
+trigger. Capture then checks the remaining index terms for a function of the
+id or a generated column that could depend on it. If any generated expression
+mentions the id, capture treats all generated columns as possible dependents.
+This can scan the whole table for each insert, including an explicit `-1`.
+Supply known positive ids to keep these lookups indexed. SQLite leaves the
+unallocated id undefined, so enable recursive triggers on other builds for
+these indexes.
+
 For other expressions, including calls on generated columns, enable
 recursive triggers on the writing connection to capture every removal.
 Otherwise a deletion can go unsent. If the same key is reused before

@@ -646,6 +646,42 @@ fn unary_term<'a>(
     Some((&column.name, calls, ")".repeat(count)))
 }
 
+/// A generated column can depend on another generated column. Look for
+/// the declared rowid in any AS (...) body, including nested calls.
+fn generated_uses_id(mut sql: &str, id: &str) -> bool {
+    // The tokenizer splits doubled quotes into adjacent spans. Be
+    // conservative for an alias outside the registry that needs escaping.
+    if id.contains(['"', '`']) {
+        return true;
+    }
+    let mut after_as = false;
+    let mut depth = 0;
+    while let Some(token) = sql_token(&mut sql) {
+        if depth == 0 {
+            if after_as && token == "(" {
+                depth = 1;
+            }
+            after_as = token.eq_ignore_ascii_case("as");
+            continue;
+        }
+        match token {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {
+                let name = if token.starts_with(['"', '`', '[']) {
+                    &token[1..token.len() - 1]
+                } else {
+                    token
+                };
+                if name.eq_ignore_ascii_case(id) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Look up other keys a write can displace, using each unique column
 /// index's own collations and predicate. NULL never conflicts.
 fn conflicts(
@@ -654,6 +690,7 @@ fn conflicts(
     info: &[ColumnInfo],
     indexes: &[Vec<Value>],
     rowid: Option<&str>,
+    table_sql: &str,
 ) -> Result<String> {
     // Indexes can name columns and collations outside the registry.
     let quote = |s: &str| quoted(&s.replace('"', "\"\""));
@@ -667,6 +704,7 @@ fn conflicts(
         )
     };
     let table = quoted(&c.table);
+    let mut generated_id = None;
     if let Some(alias) = rowid
         && !keys.contains(&alias)
     {
@@ -698,6 +736,7 @@ fn conflicts(
         let mut missing = Vec::new();
         let mut possible = Vec::new();
         let mut generated = false;
+        let mut needs_id = false;
         for part in &parts {
             let coll = as_text(&part[1])?;
             let (name, calls, close) = if part[0] == Value::Null {
@@ -707,11 +746,6 @@ fn conflicts(
                 let Some(expression) = unary_term(&tokens, info) else {
                     continue 'indexes;
                 };
-                // An automatically allocated INTEGER PRIMARY KEY is unknown
-                // to a BEFORE INSERT trigger.
-                if rowid == Some(expression.0) {
-                    continue 'indexes;
-                }
                 expression
             } else {
                 let name = as_text(&part[0])?;
@@ -726,6 +760,7 @@ fn conflicts(
                 quote(coll)
             );
             match info.iter().find(|col| col.name == name) {
+                Some(_) if !calls.is_empty() && rowid == Some(name) => needs_id = true,
                 Some(col) if col.required_default => {
                     let null = format!("NEW.{} IS NULL", quote(name));
                     possible.push(format!("({null} OR {term})"));
@@ -767,6 +802,17 @@ fn conflicts(
                 .filter(|col| col.required_default)
                 .map(|col| format!("NEW.{} IS NULL", quote(&col.name)))
                 .collect();
+            needs_id |= *generated_id.get_or_insert_with(|| {
+                rowid.is_some_and(|id| {
+                    info.iter().any(|col| col.name == id) && generated_uses_id(table_sql, id)
+                })
+            });
+        }
+        if needs_id && let Some(id) = rowid {
+            // SQLite presents an unallocated rowid as -1 in BEFORE INSERT.
+            // An explicit -1 merely widens the lookup. Do not predict the
+            // next id from max(id), especially with AUTOINCREMENT.
+            missing.push(format!("NEW.{} IS -1", quote(id)));
         }
         if !missing.is_empty() {
             possible.insert(0, format!("({})", missing.join(" OR ")));
@@ -803,11 +849,11 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
     let mut probes = BTreeMap::new();
     for c in registry.collections() {
         let table = &c.table;
-        if !in_main(db, table)? {
+        let Some(table_sql) = table_definition(db, table)? else {
             return bad(format!(
                 "table `{table}` does not exist in the main database"
             ));
-        }
+        };
         // A trigger is laid on the table its name finds, which is the temporary one.
         if hidden(db, table)? {
             return bad(format!(
@@ -933,7 +979,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
             }
         }
         for (dependent, column) in &c.local_dependents {
-            if !in_main(db, dependent)? {
+            if table_definition(db, dependent)?.is_none() {
                 return bad(format!(
                     "table `{dependent}`, a local dependent of `{}`, does not exist in the main database",
                     c.name
@@ -965,7 +1011,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, Str
             Some(alias) => Some(alias),
             None => unnamed_rowid(db, table)?,
         };
-        let probe = conflicts(db, c, &info, &indexed, storage_id)?;
+        let probe = conflicts(db, c, &info, &indexed, storage_id, &table_sql)?;
         if !probe.is_empty() {
             probes.insert(c.name.clone(), probe);
         }
@@ -1028,12 +1074,15 @@ struct ColumnInfo {
     required_default: bool,
 }
 
-fn in_main(db: &Db, table: &str) -> Result<bool> {
+fn table_definition(db: &Db, table: &str) -> Result<Option<String>> {
     let found = db.query(
-        "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+        "SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
         &[Value::Text(table.into())],
     )?;
-    Ok(!found.is_empty())
+    found
+        .first()
+        .map(|row| as_text(&row[0]).map(str::to_owned))
+        .transpose()
 }
 
 fn hidden(db: &Db, table: &str) -> Result<bool> {

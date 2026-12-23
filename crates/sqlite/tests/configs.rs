@@ -4419,3 +4419,56 @@ async fn recursive_triggers_capture_generated_keys_based_on_an_allocated_id() {
     let sent = p.push_in_steps(&mut hub, 1).await;
     assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
 }
+
+#[tokio::test]
+async fn allocated_ids_can_displace_rows_through_generated_keys() {
+    for mode in ["VIRTUAL", "STORED"] {
+        let table = format!(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, title TEXT,
+                bucket INTEGER AS /* id */ (([Id] % 2)),
+                slot INTEGER GENERATED ALWAYS AS (bucket + 1) {mode})"
+        );
+        let schema = &[
+            table.as_str(),
+            "CREATE UNIQUE INDEX slots ON items(title, slot) WHERE title IS NOT NULL",
+        ];
+        let world = World::new(21);
+        let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+        let mut hub = Vec::new();
+        p.run("PRAGMA recursive_triggers = OFF").await;
+        p.run("INSERT INTO items VALUES (1,'x','live'), (2,'y','other')")
+            .await;
+        p.push(&mut hub).await;
+        let removed = p.gid("items", 1).await;
+        world.later(5);
+        p.run("REPLACE INTO items(code,title) VALUES ('z','live')")
+            .await;
+        assert_eq!(p.lines(ITEM_ROWS).await, ["y other", "z live"]);
+        assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+        let sent = p.push_in_steps(&mut hub, 1).await;
+        assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+    }
+}
+
+#[tokio::test]
+async fn allocated_ids_can_displace_rows_through_expression_keys() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT, title TEXT)",
+        "CREATE UNIQUE INDEX digits ON items(length(id))",
+    ];
+    let world = World::new(22);
+    let mut peers = peers_in(&world, 2, schema, items).await;
+    let mut hub = Vec::new();
+    peers[0].run("PRAGMA recursive_triggers = OFF").await;
+    peers[0].run("INSERT INTO items VALUES (1,'x','old')").await;
+    settle(&mut peers, &mut hub).await;
+    let removed = peers[0].gid("items", 1).await;
+    world.later(5);
+    peers[0]
+        .run("REPLACE INTO items(code,title) VALUES ('z','new')")
+        .await;
+    let sent = peers[0].push_in_steps(&mut hub, 1).await;
+    assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["z new"]);
+}
