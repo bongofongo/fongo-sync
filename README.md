@@ -614,6 +614,13 @@ backup, call `Library::unseen` before using the badge or acknowledging
 notices because a backup can reuse a revision. `mark_seen_if_unchanged`
 always refreshes the count from the database.
 
+For large inboxes, `Library::tell` can update the badge by counting
+visible unread notices of the affected kind before and after the write.
+This accounts for replacements and evictions without decoding unrelated
+conflicts. The library uses this shortcut when the cached revision matches
+and the unread count exceeds twice the per-kind limit. It checks the
+revision again after commit.
+
 Unread conflicts are always kept, even beyond the per-kind limit. When
 saving a conflict, the library counts unread conflicts only up to that
 limit and uses a separate index of read conflicts to keep the newest ones

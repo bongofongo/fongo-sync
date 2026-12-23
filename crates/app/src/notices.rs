@@ -1040,23 +1040,35 @@ async fn unseen(
         }
         return Ok(Unseen { version, count: 0 });
     }
+    let count = count_unread(conn, version, None).await?;
+    Ok(Unseen { version, count })
+}
+
+async fn count_unread(
+    conn: &mut SqliteConnection,
+    version: i64,
+    kind: Option<&str>,
+) -> Result<usize, NoticesError> {
     let mut count = 0;
     // No display order is needed for the badge. Map to () so the result
     // takes constant space even with an unbounded unread conflict history.
-    sqlx::query(&format!(
-        "SELECT data FROM main.{NOTICES} WHERE seen < rev AND rev <= ?1"
-    ))
-    .bind(version)
-    .try_map(|row: sqlx::sqlite::SqliteRow| {
-        if decode(row.try_get(0)?).is_some() {
-            count += 1;
-        }
-        Ok(())
-    })
-    .fetch_all(conn)
-    .await
-    .map_err(NoticesError::Database)?;
-    Ok(Unseen { version, count })
+    let filter = if kind.is_some() { " AND kind = ?2" } else { "" };
+    let sql = format!("SELECT data FROM main.{NOTICES} WHERE seen < rev AND rev <= ?1{filter}");
+    let mut query = sqlx::query(&sql).bind(version);
+    if let Some(kind) = kind {
+        query = query.bind(kind);
+    }
+    query
+        .try_map(|row: sqlx::sqlite::SqliteRow| {
+            if decode(row.try_get(0)?).is_some() {
+                count += 1;
+            }
+            Ok(())
+        })
+        .fetch_all(conn)
+        .await
+        .map_err(NoticesError::Database)?;
+    Ok(count)
 }
 
 pub(crate) fn now() -> i64 {
@@ -1164,8 +1176,7 @@ impl<H: Hooks> Library<H> {
         let telling = Telling::of(&told, Again::Retell);
         let _notices = self.notice_turn.lock().await;
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
-        let shown = tell_on(&mut conn, &telling).await;
-        let _ = self.refresh_unseen(&mut conn).await;
+        let shown = self.tell_and_refresh(&mut conn, &telling).await;
         let _ = conn.close().await;
         shown
     }
@@ -1254,13 +1265,27 @@ impl<H: Hooks> Library<H> {
         marked.map(drop)
     }
 
+    async fn tell_and_refresh(
+        &self,
+        conn: &mut SqliteConnection,
+        telling: &Telling,
+    ) -> Result<Shown, NoticesError> {
+        let previous = *self.unseen_sender().borrow();
+        let result = tell_with_badge(conn, telling, Some(previous)).await;
+        let candidate = result.as_ref().map_or(Some(previous), |(_, badge)| *badge);
+        let _ = self.read_unseen(conn, candidate).await;
+        result.map(|(shown, _)| shown)
+    }
+
     /// Tells `told` on `conn`, outside any transaction, logging a failure.
     pub(crate) async fn tell_quietly(&self, conn: &mut SqliteConnection, told: &Told) {
         let _notices = self.notice_turn.lock().await;
-        if let Err(error) = tell_on(conn, &Telling::of(told, Again::Keep)).await {
+        if let Err(error) = self
+            .tell_and_refresh(conn, &Telling::of(told, Again::Keep))
+            .await
+        {
             tracing::warn!(%error, "a notice could not be kept");
         }
-        let _ = self.refresh_unseen(conn).await;
     }
 }
 
@@ -1368,13 +1393,42 @@ async fn list(
     }
 }
 
-async fn tell_on(conn: &mut SqliteConnection, telling: &Telling) -> Result<Shown, NoticesError> {
+async fn tell_with_badge(
+    conn: &mut SqliteConnection,
+    telling: &Telling,
+    previous: Option<Unseen>,
+) -> Result<(Shown, Option<Unseen>), NoticesError> {
     let mut tx = conn
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(NoticesError::Database)?;
-    readable(&mut tx).await?;
-    keep(&mut tx, std::slice::from_ref(telling), now()).await?;
+    let version = readable(&mut tx).await?;
+    // A single telling can replace an unread notice, reopen a seen one,
+    // or evict another of the same kind. Count that kind on both sides
+    // when two bounded scans cost less than revisiting a large inbox.
+    let other = if let Some(last) = previous
+        && version == Some(last.version)
+        && last.version > 0
+        && last.count > 2 * NOTICES_KEPT_PER_KIND
+        && telling.kind != "conflict"
+    {
+        // Leave can clear and recreate the table at the same revision.
+        let current = unseen(&mut tx, Some(last)).await?;
+        let before = count_unread(&mut tx, last.version, Some(&telling.kind)).await?;
+        current.count.checked_sub(before)
+    } else {
+        None
+    };
+    let revision = keep(&mut tx, std::slice::from_ref(telling), now()).await?;
+    let badge = match (other, revision) {
+        (Some(base), Some(version)) => {
+            let after = count_unread(&mut tx, version, Some(&telling.kind)).await?;
+            base.checked_add(after)
+                .map(|count| Unseen { version, count })
+        }
+        (_, None) => previous,
+        _ => None,
+    };
     let shown: (i64, i64) = sqlx::query_as(&format!(
         "SELECT id, rev FROM main.{NOTICES} WHERE kind = ?1 AND key = ?2"
     ))
@@ -1384,10 +1438,13 @@ async fn tell_on(conn: &mut SqliteConnection, telling: &Telling) -> Result<Shown
     .await
     .map_err(NoticesError::Database)?;
     tx.commit().await.map_err(NoticesError::Database)?;
-    Ok(Shown {
-        id: shown.0,
-        rev: shown.1,
-    })
+    Ok((
+        Shown {
+            id: shown.0,
+            rev: shown.1,
+        },
+        badge,
+    ))
 }
 
 const MARK_BATCH: usize = 512;
@@ -1588,6 +1645,15 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn tell_on(
+        conn: &mut SqliteConnection,
+        telling: &Telling,
+    ) -> Result<Shown, NoticesError> {
+        tell_with_badge(conn, telling, None)
+            .await
+            .map(|(shown, _)| shown)
+    }
 
     #[tokio::test]
     async fn app_tables_named_json_each_do_not_prevent_acknowledgement() {
@@ -1900,6 +1966,108 @@ mod tests {
                 count: 1
             }
         );
+    }
+
+    #[tokio::test]
+    async fn application_notices_refresh_the_badge_without_scanning_unrelated_conflicts() {
+        let mut costs = Vec::new();
+        for count in [500, 10000] {
+            let config = Config::new(
+                SqliteConnectOptions::new().in_memory(true),
+                Registry::new(vec![]).unwrap(),
+            );
+            let library = Library::open(config, (), &()).await.unwrap().library;
+            let mut conn = library.connect().await.unwrap();
+            create(&mut conn).await.unwrap();
+            sqlx::query(
+                r#"WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
+                INSERT INTO fongo_app_notices (kind, key, rev, at, data)
+                SELECT 'conflict', n, 1, 0, '{"told":"conflict","collection":"books",
+                    "field":"title","remote_won":false}' FROM rows"#,
+            )
+            .bind(count)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            set_version(&mut conn, 1).await.unwrap();
+            library.publish_unseen(&mut conn).await;
+            let badge = library.notices_changed();
+            let work = count_instructions(&mut conn).await;
+            let tell = |key: &str| {
+                Telling::of(
+                    &Told::Application {
+                        kind: "book".into(),
+                        key: key.into(),
+                        data: "new".into(),
+                    },
+                    Again::Retell,
+                )
+            };
+            let first = library
+                .tell_and_refresh(&mut conn, &tell("a"))
+                .await
+                .unwrap();
+            costs.push(work.load(Ordering::Relaxed));
+            assert_eq!(badge.borrow().count, count as usize + 1);
+            library
+                .tell_and_refresh(&mut conn, &tell("a"))
+                .await
+                .unwrap();
+            assert_eq!(badge.borrow().count, count as usize + 1);
+            let latest = list(&mut conn, None, 1, Listing::All).await.unwrap()[0].shown();
+            assert_eq!(first.id, latest.id);
+            library
+                .mark_and_refresh(&mut conn, Mark::These(&[latest]))
+                .await
+                .unwrap();
+            assert_eq!(badge.borrow().count, count as usize);
+            library
+                .tell_and_refresh(&mut conn, &tell("a"))
+                .await
+                .unwrap();
+            assert_eq!(badge.borrow().count, count as usize + 1);
+            let fresh = unseen(&mut conn, None).await.unwrap();
+            assert_eq!(*badge.borrow(), fresh);
+
+            // At capacity, evict a seen row, an unknown row and a visible
+            // unread row. Only the first two replacements increase the badge.
+            sqlx::query(
+                r#"WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
+                INSERT INTO fongo_app_notices (kind, key, rev, seen, at, data)
+                SELECT 'app:book', n, 1, n = 2, 0,
+                    CASE WHEN n = 1 THEN '{"told":"future"}' ELSE ?2 END FROM rows"#,
+            )
+            .bind(NOTICES_KEPT_PER_KIND as i64 - 1)
+            .bind(tell("old").data)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            library.read_unseen(&mut conn, None).await.unwrap();
+            let full = count as usize + NOTICES_KEPT_PER_KIND;
+            assert_eq!(badge.borrow().count, full - 2);
+            for (key, expected) in [("b", full - 1), ("c", full), ("d", full)] {
+                library
+                    .tell_and_refresh(&mut conn, &tell(key))
+                    .await
+                    .unwrap();
+                let fresh = unseen(&mut conn, None).await.unwrap();
+                assert_eq!(fresh.count, expected);
+                assert_eq!(*badge.borrow(), fresh);
+            }
+
+            // A leave can empty the inbox without advancing its revision.
+            forget(&mut conn).await.unwrap();
+            create(&mut conn).await.unwrap();
+            library
+                .tell_and_refresh(&mut conn, &tell("new"))
+                .await
+                .unwrap();
+            assert_eq!(badge.borrow().count, 1);
+        }
+        eprintln!(
+            "SQLite instructions to tell and refresh with 500 and 10,000 conflicts: {costs:?}"
+        );
+        assert!(costs[1] <= costs[0] * 2, "{costs:?}");
     }
 
     #[tokio::test]
