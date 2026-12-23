@@ -152,10 +152,10 @@ impl Hooks for () {}
 /// `Send`. `()` has none.
 pub trait Migrations: Send + Sync {
     /// Whether a migration is waiting. Another opener may migrate meanwhile,
-    /// so open asks again inside the migration transaction or the ordinary
-    /// synced open's write transaction. With a state
-    /// directory it also rechecks after attempting the locks, before
-    /// collecting edits or reporting contention.
+    /// so open asks again under the write lock for each preparation
+    /// step, the migration and the ordinary synced open. With a state
+    /// directory it also rechecks after attempting the locks. Keep this
+    /// check read-only and inexpensive.
     fn pending(
         &self,
         conn: &mut SqliteConnection,
@@ -697,7 +697,7 @@ impl<H: Hooks> Library<H> {
         };
         if let Some(_guards) = guards {
             if opened.synced {
-                self.collect_before(conn, &mut opened).await;
+                self.collect_before(conn, migrations, &mut opened).await?;
             }
             self.migrate(conn, migrations, &mut opened).await?;
         } else if opened.synced {
@@ -712,47 +712,60 @@ impl<H: Hooks> Library<H> {
     /// another follows while the last left fewer rows waiting than it began with, up to
     /// [`PASSES`], until no more than a step's worth wait. The transaction that holds the lock
     /// collects the rest. A resume that fails here is tried again there.
-    async fn collect_before(&self, conn: &mut SqliteConnection, opened: &mut Opened<H>) {
+    async fn collect_before(
+        &self,
+        conn: &mut SqliteConnection,
+        migrations: &impl Migrations,
+        opened: &mut Opened<H>,
+    ) -> Result<(), OpenError> {
         if self.replica.suspended(conn).await.unwrap_or(false)
-            && self.step(conn, Step::Next).await.is_err()
+            && !matches!(
+                self.checked_open_step(conn, migrations, Step::Next).await?,
+                Ok(Some(_))
+            )
         {
-            return;
+            return Ok(());
         }
         // These passes are optional. If counting fails, leave collection to the
         // migration transaction, which checks the database again under the lock.
         let mut left = self.uncollected(conn).await.unwrap_or(0);
         for _ in 0..PASSES {
             let began = left;
-            if began == 0 || !self.collect_pass(conn, opened, began).await {
-                return;
+            if began == 0 || !self.collect_pass(conn, migrations, opened, began).await? {
+                return Ok(());
             }
             left = self.uncollected(conn).await.unwrap_or(0);
             if left <= self.collect_rows || left >= began {
-                return;
+                return Ok(());
             }
         }
+        Ok(())
     }
 
     /// Steps collecting `rows` rows: whether more may wait after them.
     async fn collect_pass(
         &self,
         conn: &mut SqliteConnection,
+        migrations: &impl Migrations,
         opened: &mut Opened<H>,
         mut rows: usize,
-    ) -> bool {
+    ) -> Result<bool, OpenError> {
         while rows > 0 {
-            match self.step(conn, Step::Collect).await {
+            match self
+                .checked_open_step(conn, migrations, Step::Collect)
+                .await?
+            {
                 Ok(Some(collected)) if collected.more => {
                     rows = rows.saturating_sub(collected.rows.max(1));
                 }
-                Ok(_) => return false,
+                Ok(_) => return Ok(false),
                 Err(problem) => {
                     opened.collect_before = Some(problem);
-                    return false;
+                    return Ok(false);
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     /// Runs the migrations in one transaction, with foreign keys off around it where they ask,
@@ -904,33 +917,48 @@ impl<H: Hooks> Library<H> {
         migrations: &impl Migrations,
         opened: &mut Opened<H>,
     ) -> Result<(), OpenError> {
-        let mut tx = match conn.begin_with("BEGIN IMMEDIATE").await {
-            Ok(tx) => tx,
-            Err(error) => {
-                opened.problem = Some(Problem::of_sql(error));
-                return Ok(());
-            }
-        };
-        let hold = self.pacer.begin();
-        // Another build can migrate after an ordinary open's first read.
-        // Recheck before installing the registry or collecting any edits.
-        if migrations
-            .pending(&mut tx)
-            .await
-            .map_err(OpenError::Migrations)?
-        {
-            // Retry from the start to take the migration locks in order.
-            return Err(OpenError::Busy);
-        }
-        match self.step_in(tx, Step::Open).await {
+        match self.checked_open_step(conn, migrations, Step::Open).await? {
             Ok(Some(collected)) => opened.more = collected.more,
             // Step::Open returns None only if sync was uninstalled
             // before we acquired the write lock.
             Ok(None) => opened.synced = false,
             Err(problem) => opened.problem = Some(problem),
         }
-        hold.end();
         Ok(())
+    }
+
+    /// A schema error fails the open. A sync problem belongs to the
+    /// individual step and the caller may still proceed with migration.
+    async fn checked_open_step(
+        &self,
+        conn: &mut SqliteConnection,
+        migrations: &impl Migrations,
+        step: Step,
+    ) -> Result<Result<Option<Collected>, Problem>, OpenError> {
+        let mut tx = match conn.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => return Ok(Err(Problem::of_sql(error))),
+        };
+        let hold = self.pacer.begin();
+        // Independent openers may share only SQLite's write lock. Check
+        // every transaction, including a resume before the first pass.
+        let pending = migrations
+            .pending(&mut tx)
+            .await
+            .map_err(OpenError::Migrations)?;
+        match (step, pending) {
+            // Retry from the start to take the migration locks in order.
+            (Step::Open, true) => return Err(OpenError::Busy),
+            // Someone already migrated. Leave the final check to migrate_in.
+            (Step::Next | Step::Collect, false) => return Ok(Ok(None)),
+            _ => {}
+        }
+        let result = self.step_in(tx, step).await;
+        hold.end();
+        if let Ok(Some(collected)) = &result {
+            self.after_step(conn, step, collected, None).await;
+        }
+        Ok(result)
     }
 
     /// Wait outside the turn so a sync can run during the pacer's pause.

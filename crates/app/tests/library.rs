@@ -1204,11 +1204,10 @@ async fn sync_turned_on_or_left_while_the_open_looked() {
     assert!(!exists(&mut conn, "table", "fongo_meta").await);
 }
 
-/// Another connection changes sync while the app checks for migrations.
 /// A concurrent upgrade or restore leaves the registry unchanged but
-/// invalidates the schema read that selected an ordinary open.
+/// invalidates the schema read that selected an ordinary open or migration.
 #[tokio::test]
-async fn an_ordinary_open_rechecks_the_app_version_before_collecting() {
+async fn open_rechecks_the_app_version_before_collecting_or_resuming() {
     struct Changed {
         path: PathBuf,
         version: i64,
@@ -1219,8 +1218,7 @@ async fn an_ordinary_open_rechecks_the_app_version_before_collecting() {
             let found: i64 = sqlx::query_scalar("PRAGMA user_version")
                 .fetch_one(&mut *conn)
                 .await?;
-            assert_eq!(conn.is_in_transaction(), found != 1);
-            if found == 1 {
+            if !conn.is_in_transaction() {
                 let mut other = options(&self.path).connect().await?;
                 exec(
                     &mut other,
@@ -1241,9 +1239,14 @@ async fn an_ordinary_open_rechecks_the_app_version_before_collecting() {
         }
     }
 
-    for version in [2, 0] {
-        let (path, mut conn) = database("ordinary-version", Some(registry(vec![books()]))).await;
-        exec(&mut conn, "PRAGMA user_version = 1").await;
+    for (initial, version, suspended) in [(1, 2, false), (1, 0, false), (0, 2, false), (0, 2, true)]
+    {
+        let (path, mut conn) = database("open-version", Some(registry(vec![books()]))).await;
+        let replica = Replica::new(registry(vec![books()]));
+        if suspended {
+            replica.suspend(&mut conn).await.unwrap();
+        }
+        exec(&mut conn, &format!("PRAGMA user_version = {initial}")).await;
         let change = Changed {
             path: path.clone(),
             version,
@@ -1257,9 +1260,11 @@ async fn an_ordinary_open_rechecks_the_app_version_before_collecting() {
         } else {
             assert!(matches!(result, Err(OpenError::Busy)), "{result:?}");
         }
-        let replica = Replica::new(registry(vec![books()]));
-        assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
-        assert!(sent(&mut conn, &replica, "books", "title").await.is_empty());
+        assert_eq!(replica.suspended(&mut conn).await.unwrap(), suspended);
+        if !suspended {
+            assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+            assert!(sent(&mut conn, &replica, "books", "title").await.is_empty());
+        }
         let opened = open(&path, registry(vec![books()]), (), &()).await.unwrap();
         opened.library.settle().await.unwrap();
         assert_eq!(
@@ -1267,6 +1272,57 @@ async fn an_ordinary_open_rechecks_the_app_version_before_collecting() {
             [text("Romola")]
         );
     }
+}
+
+#[tokio::test]
+async fn a_schema_change_between_collection_steps_preserves_the_remaining_edit() {
+    struct UpgradeAfterFirst;
+
+    impl Hooks for UpgradeAfterFirst {
+        async fn after(&self, conn: &mut SqliteConnection, _: &Collected) -> Result<(), BoxError> {
+            // Make the new version visible at the first commit, with no
+            // timing dependency on a competing writer.
+            sqlx::query("PRAGMA user_version = 2").execute(conn).await?;
+            Ok(())
+        }
+    }
+
+    impl Migrations for UpgradeAfterFirst {
+        async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+            let found: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(conn)
+                .await?;
+            if found > 1 {
+                return Err(fongo_sync_app::NewerSchema { found, known: 1 }.into());
+            }
+            Ok(found < 1)
+        }
+
+        async fn run(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+            panic!("a newer version is already installed");
+        }
+    }
+
+    let (path, mut conn) = database("between-steps", Some(registry(vec![books()]))).await;
+    exec(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('Romola'), ('Middlemarch')",
+    )
+    .await;
+    let mut config = Config::new(options(&path), registry(vec![books()]));
+    config.collect_rows = 1;
+    let result = Library::open(config, UpgradeAfterFirst, &UpgradeAfterFirst).await;
+    assert!(
+        matches!(result, Err(OpenError::Migrations(e)) if e.is::<fongo_sync_app::NewerSchema>())
+    );
+    let replica = Replica::new(registry(vec![books()]));
+    assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+    assert_eq!(sent(&mut conn, &replica, "books", "title").await.len(), 1);
+    let opened = open(&path, registry(vec![books()]), (), &()).await.unwrap();
+    opened.library.settle().await.unwrap();
+    let titles = sent(&mut conn, &replica, "books", "title").await;
+    assert_eq!(titles.len(), 2);
+    assert!(titles.contains(&text("Romola")) && titles.contains(&text("Middlemarch")));
 }
 
 /// Even when no migration is pending, open must install the new registry
@@ -2164,12 +2220,12 @@ async fn a_temporary_view_named_as_the_foreign_key_check_hides_no_broken_key() {
 
 /// Writes rows to `books` in the transactions of the first steps that collect before the
 /// migrations, as a writer busy while they run would, and counts the rows collected inside the
-/// migrations' transaction, once their pending is asked there.
+/// migrations' transaction, the last collection before run.
 #[derive(Clone, Default)]
 struct BusyMeanwhile {
-    asked: Arc<AtomicUsize>,
     steps: Arc<AtomicUsize>,
-    in_lock: Arc<std::sync::Mutex<Vec<usize>>>,
+    last_rows: Arc<AtomicUsize>,
+    in_lock: Arc<AtomicUsize>,
 }
 
 impl Hooks for BusyMeanwhile {
@@ -2178,9 +2234,8 @@ impl Hooks for BusyMeanwhile {
         conn: &mut SqliteConnection,
         collected: &Collected,
     ) -> Result<(), BoxError> {
-        if self.asked.load(Ordering::SeqCst) >= 2 {
-            self.in_lock.lock().unwrap().push(collected.rows);
-        } else if self.steps.fetch_add(1, Ordering::SeqCst) < 10 {
+        self.last_rows.store(collected.rows, Ordering::SeqCst);
+        if self.steps.fetch_add(1, Ordering::SeqCst) < 10 {
             sqlx::query(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5)
                  INSERT INTO books (title) SELECT 'Felix Holt' FROM n",
@@ -2194,11 +2249,12 @@ impl Hooks for BusyMeanwhile {
 
 impl Migrations for BusyMeanwhile {
     async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
         Ok(!exists(conn, "table", "shelves").await)
     }
 
     async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        self.in_lock
+            .store(self.last_rows.load(Ordering::SeqCst), Ordering::SeqCst);
         Upper::default().run(conn).await
     }
 }
@@ -2226,11 +2282,8 @@ async fn rows_written_during_the_steps_are_collected_before_the_lock_while_they_
         opened.collect_before
     );
     assert!(busy.steps.load(Ordering::SeqCst) > 10);
-    let in_lock = busy.in_lock.lock().unwrap().clone();
-    assert!(
-        in_lock.first().is_some_and(|rows| *rows <= 10),
-        "{in_lock:?}"
-    );
+    let in_lock = busy.in_lock.load(Ordering::SeqCst);
+    assert!(in_lock <= 10, "{in_lock}");
     let replica = opened.library.replica();
     replica.collect(&mut conn).await.unwrap();
     let sent = sent(&mut conn, replica, "books", "title").await;

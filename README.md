@@ -1277,7 +1277,13 @@ become necessary, open returns `OpenError::Busy` so a retry can take the
 migration locks first. If sync was removed before the opening step acquired
 the write lock, `Opened::synced` is false.
 
-When a migration is pending, `Library::open` takes `sync.lock` and then
+Before a migration, each step that resumes capture or collects edits
+rechecks `Migrations::pending` under SQLite’s write lock. This also works
+without a state directory. If another opener has already migrated, the
+remaining preparation steps stop. A schema error leaves earlier committed
+steps intact and stops the open before the current step runs its hooks.
+
+With a state directory and a pending migration, `Library::open` takes `sync.lock` and then
 `transfers.lock` in `Config::state_dir` before collecting edits. It holds
 both through the migration transaction. After acquiring both locks it
 rechecks the schema before collecting edits, so an older build can reject
