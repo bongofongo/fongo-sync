@@ -1,7 +1,7 @@
 //! The same scripts run through the core's in-memory replica (`crates/core/tests/sim`), the
-//! executable design of an adapter, and through this adapter, and the two are compared after
-//! every step: the changes each step sends, the application's rows and what waits. Once
-//! everything is delivered both must show `model::view` of everything.
+//! executable design of an adapter, and through this adapter. After every step we compare
+//! whether each application write succeeds, the changes sent, the application's rows and
+//! what waits. Once everything is delivered both must show `model::view` of everything.
 //!
 //! Both sides mint gids the same way (the databases' `randomblob` counts, as the sim does) and
 //! read one step's wall clock, so gids, and the order of clocks, agree; rows are compared by the
@@ -716,6 +716,38 @@ impl<'s> Both<'s> {
         }
     }
 
+    /// Each generated statement targets exactly one row. When the sim
+    /// rejects a write, only a constraint in this schema can explain it.
+    async fn write(
+        &mut self,
+        i: usize,
+        sql: &str,
+        accepted: bool,
+    ) -> Result<Option<sqlx::sqlite::SqliteQueryResult>, String> {
+        use sqlx::error::ErrorKind;
+        match sqlx::query(sql).execute(&mut self.conns[i]).await {
+            Ok(done) if accepted && done.rows_affected() == 1 => Ok(Some(done)),
+            Ok(done) => Err(format!(
+                "replica {i}: {sql} affected {} rows, sim accepted: {accepted}",
+                done.rows_affected()
+            )),
+            Err(sqlx::Error::Database(error))
+                if !accepted
+                    && matches!(
+                        error.kind(),
+                        ErrorKind::UniqueViolation
+                            | ErrorKind::NotNullViolation
+                            | ErrorKind::ForeignKeyViolation
+                    ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(format!(
+                "replica {i}: {sql} failed: {error}, sim accepted: {accepted}"
+            )),
+        }
+    }
+
     /// Runs one step on both sides and compares the replica it touched.
     async fn perform(&mut self, op: &Op) -> Result<(), String> {
         self.tick();
@@ -770,7 +802,8 @@ impl<'s> Both<'s> {
                 }
                 self.labels += 1;
                 let label = self.labels;
-                if let Some(k) = self.sims[i].insert(&c, row) {
+                let inserted = self.sims[i].insert(&c, row);
+                if let Some(k) = inserted {
                     self.sim_labels[i].insert((c.clone(), k), label);
                 }
                 let sql = format!(
@@ -778,7 +811,7 @@ impl<'s> Both<'s> {
                     fields.join(", "),
                     literals.join(", ")
                 );
-                if let Ok(done) = sqlx::query(&sql).execute(&mut self.conns[i]).await {
+                if let Some(done) = self.write(i, &sql, inserted.is_some()).await? {
                     self.sql_labels[i].insert((c, done.last_insert_rowid()), label);
                 }
             }
@@ -798,11 +831,11 @@ impl<'s> Both<'s> {
                 let choice = self.choose(i, &c, &f, *pick);
                 let value = self.sim_value(i, &choice);
                 let k = self.sims_key(i, &c, &name);
-                self.sims[i].edit(&c, k, &f, value);
+                let accepted = self.sims[i].edit(&c, k, &f, value);
                 let literal = self.sql_literal(i, &choice).await;
                 let k = self.sql_key(i, &c, &name).await;
                 let sql = format!("UPDATE \"{c}\" SET \"{f}\" = {literal} WHERE rowid = {k}");
-                let _ = sqlx::query(&sql).execute(&mut self.conns[i]).await;
+                self.write(i, &sql, accepted).await?;
             }
             Op::Delete {
                 collection: c, row, ..
@@ -812,10 +845,10 @@ impl<'s> Both<'s> {
                     return Ok(());
                 };
                 let k = self.sims_key(i, &c, &name);
-                self.sims[i].delete(&c, k);
+                let accepted = self.sims[i].delete(&c, k);
                 let k = self.sql_key(i, &c, &name).await;
                 let sql = format!("DELETE FROM \"{c}\" WHERE rowid = {k}");
-                let _ = sqlx::query(&sql).execute(&mut self.conns[i]).await;
+                self.write(i, &sql, accepted).await?;
             }
             Op::Push { .. } => return self.exchange(i, &[]).await,
             Op::Deliver {
@@ -1026,6 +1059,53 @@ proptest! {
             prop_assert!(false, "{}", error);
         }
     }
+}
+
+/// Neither an unexpected rejection of a duplicate nor a skipped same-value
+/// edit changes the rows. Comparing snapshots alone misses both failures.
+#[tokio::test]
+async fn identical_rows_do_not_hide_unexpected_write_outcomes() {
+    let schema = registry().model_schema();
+    let mut both = Both::new(&schema, 0, 2).await;
+    let shelf = Op::Insert {
+        at: 0,
+        collection: 2,
+        picks: [1, 0, 0],
+    };
+    both.perform(&shelf).await.unwrap();
+    // A genuine unique constraint agrees with the sim's refusal.
+    both.perform(&shelf).await.unwrap();
+    sqlx::query(
+        "CREATE TEMP TRIGGER stop_insert BEFORE INSERT ON shelves
+                 BEGIN SELECT RAISE(ABORT, 'interrupted insert'); END",
+    )
+    .execute(&mut both.conns[0])
+    .await
+    .unwrap();
+    let error = both.perform(&shelf).await.unwrap_err();
+    assert!(error.contains("interrupted insert"), "{error}");
+
+    sqlx::query(
+        "CREATE TEMP TRIGGER skip_edit BEFORE UPDATE ON shelves
+                 BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(&mut both.conns[0])
+    .await
+    .unwrap();
+    let error = both
+        .perform(&Op::Edit {
+            at: 0,
+            collection: 2,
+            row: 0,
+            field: 0,
+            pick: 1,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("UPDATE") && error.contains("0 rows"),
+        "{error}"
+    );
 }
 
 /// Found by a long run. One collect records a shelf written at step 3 and an author written at
