@@ -448,6 +448,11 @@ async fn bulk_edit_and_rescan_commit_together_or_leave_no_changes() {
         .edit_and_rescan(id, now, Some(&scheduler), replace)
         .await;
     assert!(matches!(result, Err(SyncError::Prepare(Problem::Hook(_)))));
+    let result = a
+        .library
+        .edit_with_replacements(id, now, Some(&scheduler), replace)
+        .await;
+    assert!(matches!(result, Err(SyncError::Prepare(Problem::Hook(_)))));
     a.library.hooks().0.store(false, Ordering::SeqCst);
     assert_eq!(titles(&peer).await, ["one", "two"]);
     assert_eq!(
@@ -1740,4 +1745,91 @@ async fn busy_policy_long_timeout_allows_sync_and_purge() {
         .await
         .unwrap();
     assert_eq!(cleared, 0);
+}
+
+#[tokio::test]
+async fn replacement_edit_checks_the_locked_schema_and_delivers_deletions() {
+    for (kind, index) in [
+        ("current", "CREATE UNIQUE INDEX by_year ON books(year)"),
+        ("stale", "CREATE UNIQUE INDEX by_year ON books(year)"),
+        (
+            "unsupported",
+            "CREATE UNIQUE INDEX by_year ON books(abs(year))",
+        ),
+    ] {
+        let server = TestServer::new();
+        let devices = shelves(&server, kind, 2).await;
+        let [a, b] = devices.as_slice() else {
+            unreachable!()
+        };
+        let id = a.credentials.library_id();
+        let now = || server.time();
+        assert!(matches!(
+            a.library
+                .edit_with_replacements(id, now, None, async |_| panic!("sync is off"))
+                .await,
+            Err(SyncError::Off)
+        ));
+        // With an application trigger a rescan reinstalls capture. The
+        // schema version therefore distinguishes a scan from collection.
+        a.exec("CREATE TRIGGER app_update AFTER UPDATE ON books BEGIN SELECT 1; END")
+            .await;
+        if kind == "current" {
+            a.exec(index).await;
+        }
+        a.exec("INSERT INTO books VALUES (1,'one',1),(2,'two',2)")
+            .await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        let mut db = a.conn().await;
+        let replica = a.library.replica();
+        let before = replica.replace_capture(&mut db).await.unwrap();
+        assert!(before.stale_collections.is_empty());
+        assert!(before.unsupported_indexes.is_empty());
+        if kind != "current" {
+            a.exec(index).await;
+        }
+        let schema = sqlx::query_scalar::<_, i64>("PRAGMA schema_version")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        let requests = server.requests();
+        let report = a
+            .library
+            .edit_with_replacements(id, now, None, async |conn| {
+                sqlx::query("PRAGMA recursive_triggers = OFF")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("UPDATE OR REPLACE books SET year=1, title='winner' WHERE id=2")
+                    .execute(&mut *conn)
+                    .await?;
+                // The setting at collection need not be the one at the write.
+                sqlx::query("PRAGMA recursive_triggers = ON")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(report.produced > 0);
+        assert!(!report.more);
+        assert_eq!(server.requests(), requests);
+        let after = sqlx::query_scalar::<_, i64>("PRAGMA schema_version")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(after == schema, kind == "current", "{kind}");
+        assert!(
+            replica
+                .replace_capture(&mut db)
+                .await
+                .unwrap()
+                .stale_collections
+                .is_empty()
+        );
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        assert_eq!(titles(a).await, ["winner"]);
+        assert_eq!(titles(b).await, ["winner"], "{kind}");
+    }
 }

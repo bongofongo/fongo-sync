@@ -598,6 +598,8 @@ pub(crate) enum Step {
     Collect,
     /// Compare all registered tables with their images while capture is running.
     Rescan,
+    /// Collect an edit, scanning if replacements could bypass capture.
+    Replace,
     /// Collect every row waiting, in the migrations' transaction.
     CollectAll,
     /// Resume capture, suspended for the migrations, with what they wrote as the baseline.
@@ -1019,7 +1021,7 @@ impl<H: Hooks> Library<H> {
         now: impl Fn() -> u64,
         scheduler: Option<&Scheduler>,
     ) -> Result<Collected, SyncError> {
-        self.rescan_with(library, now, scheduler, async |_| Ok(()))
+        self.maintenance_step(Step::Rescan, library, now, scheduler, async |_| Ok(()))
             .await
     }
 
@@ -1043,7 +1045,44 @@ impl<H: Hooks> Library<H> {
         scheduler: Option<&Scheduler>,
         edit: impl AsyncFnOnce(&mut SqliteConnection) -> Result<(), sqlx::Error>,
     ) -> Result<Collected, SyncError> {
-        self.rescan_with(library, now, scheduler, async move |conn| {
+        self.bulk_edit(Step::Rescan, library, now, scheduler, edit)
+            .await
+    }
+
+    /// Runs a bulk edit that can replace rows, then collects all pending
+    /// edits in the same write transaction. Requires an active library
+    /// that has synced. The callback and rollback rules are the same as
+    /// [`Self::edit_and_rescan`]. Use the connection for data edits only.
+    ///
+    /// Checks [`Replica::replace_capture`] under the write lock. If trigger
+    /// definitions are stale or any registered table has an unsupported
+    /// unique index, scans all registered tables. Otherwise collects only
+    /// pending edits. The callback can change recursive triggers, so the
+    /// decision does not rely on their final setting. Use this only when
+    /// missing local rows should be sent as deletions.
+    ///
+    /// For recovery of earlier missed edits, use [`Self::rescan`] or
+    /// [`Self::edit_and_rescan`] to force a scan.
+    pub async fn edit_with_replacements(
+        &self,
+        library: LibraryId,
+        now: impl Fn() -> u64,
+        scheduler: Option<&Scheduler>,
+        edit: impl AsyncFnOnce(&mut SqliteConnection) -> Result<(), sqlx::Error>,
+    ) -> Result<Collected, SyncError> {
+        self.bulk_edit(Step::Replace, library, now, scheduler, edit)
+            .await
+    }
+
+    async fn bulk_edit(
+        &self,
+        step: Step,
+        library: LibraryId,
+        now: impl Fn() -> u64,
+        scheduler: Option<&Scheduler>,
+        edit: impl AsyncFnOnce(&mut SqliteConnection) -> Result<(), sqlx::Error>,
+    ) -> Result<Collected, SyncError> {
+        self.maintenance_step(step, library, now, scheduler, async move |conn| {
             self.hooks
                 .check_schema(conn)
                 .await
@@ -1053,8 +1092,9 @@ impl<H: Hooks> Library<H> {
         .await
     }
 
-    async fn rescan_with(
+    async fn maintenance_step(
         &self,
+        step: Step,
         library: LibraryId,
         now: impl Fn() -> u64,
         scheduler: Option<&Scheduler>,
@@ -1067,12 +1107,12 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(SyncError::Database)?;
         let result = self
-            .file_step(&mut conn, Step::Rescan, library, now, scheduler, edit)
+            .file_step(&mut conn, step, library, now, scheduler, edit)
             .await;
         maintenance_result(&mut conn, library, result).await
     }
 
-    /// A sync or explicit rescan knows which library owns the file queues.
+    /// A sync, rescan or bulk edit knows which library owns the file queues.
     /// Commit them with collection, even if the next request never starts.
     pub(crate) async fn file_step(
         &self,
@@ -1089,14 +1129,14 @@ impl<H: Hooks> Library<H> {
         };
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(database)?;
         let hold = self.pacer.begin();
-        let kernel = if matches!(step, Step::Rescan) {
+        let kernel = if matches!(step, Step::Rescan | Step::Replace) {
             // An unrelated library is off even if capture is suspended.
             // Report kernel incompatibilities before client layout errors.
             let membership = require_synced(&mut tx, library).await;
             if matches!(membership, Err(SyncError::Off)) {
                 return Err(SyncError::Off);
             }
-            // A rescan requires active capture on the current layout. Check
+            // Maintenance requires active capture on the current layout. Check
             // before hooks, even if there will be no file changes to record.
             if !self
                 .replica
@@ -1369,6 +1409,13 @@ impl<H: Hooks> Library<H> {
             let collected = replica.install_step(conn, OPEN_STEP_ROWS).await?;
             replica.record_max_envelope(conn, max).await?;
             return Ok(collected);
+        }
+        if matches!(step, Step::Replace) {
+            let capture = replica.replace_capture(conn).await?;
+            if capture.stale_collections.is_empty() && capture.unsupported_indexes.is_empty() {
+                return replica.collect_reported(conn).await;
+            }
+            return replica.rescan(conn).await;
         }
         if matches!(step, Step::Rescan) {
             return replica.rescan(conn).await;

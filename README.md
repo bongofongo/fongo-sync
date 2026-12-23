@@ -430,7 +430,7 @@ if !capture.recursive_triggers && !capture.unsupported_indexes.is_empty() {
 changing them or collecting pending edits. Run it after index changes.
 If capture is stale, install again before writing. Unsupported indexes
 remain listed even with recursive triggers on. With them off, use
-`edit_and_rescan` for replacements that can conflict on those indexes.
+`edit_with_replacements` for replacements that can conflict on those indexes.
 The report cannot tell whether a past write already missed a deletion.
 
 When applying incoming changes to a table declared with `ON CONFLICT REPLACE`,
@@ -440,11 +440,12 @@ leaves the existing row and its dependents intact. The incoming write waits in
 This override covers the whole statement, including other constraint policies
 on the table and writes in its triggers. It leaves the app's own SQL unchanged.
 
-For a bulk import that needs same-key edits with recursive triggers off,
-an app that has already synced can run the edit and scan in one transaction.
+For a bulk import that can replace rows, an app that has already synced
+can run the edit and check capture in one write transaction. Another
+connection cannot change the indexes between those operations.
 
 ```rust
-let report = library.edit_and_rescan(library_id, now, Some(&scheduler), async |db| {
+let report = library.edit_with_replacements(library_id, now, Some(&scheduler), async |db| {
     sqlx::query("UPDATE OR REPLACE books SET year = ? WHERE id = ?")
         .bind(year)
         .bind(book_id)
@@ -454,12 +455,19 @@ let report = library.edit_and_rescan(library_id, now, Some(&scheduler), async |d
 }).await?;
 ```
 
-Use the supplied connection and let the library commit. The callback runs
-under SQLite’s write lock after the schema check. A failed scan rolls back
-the import too. This operation scans all registered tables and collects
-unrelated pending edits. Use it only when the resulting rows, including
-any cascading deletes, reflect the intended changes. If interrupted during
-commit, check the stored rows before repeating the import.
+Use the supplied connection for data edits only and let the library commit.
+The callback runs under SQLite’s write lock after the schema check. The
+library then collects all pending edits, including unrelated ones. If
+any registered table has stale capture definitions or an unsupported
+unique index, it scans all registered tables first. This applies even
+with recursive triggers on at the end of the callback, since they could
+have been off during a write.
+
+Use this method only when the resulting rows, including any cascading
+deletes, reflect the intended changes. To force a scan for earlier missed
+writes, use `Library::edit_and_rescan` with the same arguments. A failed
+scan rolls back the import too. If interrupted during commit, check the
+stored rows before repeating the import.
 
 If a write already bypassed capture, use `Replica::rescan` with the installed registry
 before the next sync. For example, if a `REPLACE` on a unique index over `abs(year)`
@@ -1772,8 +1780,8 @@ the source. The method starts a write transaction after the file is durable.
 It runs `Hooks::check_schema` under the write lock before the callback.
 If your hook allows older schemas for migration, check that any required
 migration has finished before writing. Use the supplied connection and
-keep the callback short. The library owns the transaction for both
-attachment imports and `edit_and_rescan`. Use `conn.begin()` for a nested
+keep the callback short. The library owns the transaction for attachment
+imports, `edit_with_replacements` and `edit_and_rescan`. Use `conn.begin()` for a nested
 SQLx savepoint. Direct `BEGIN`, `COMMIT` or `ROLLBACK` statements fail the
 operation even if the callback ignores the error. A callback error rolls
 back its SQL changes. If interrupted during commit, check
