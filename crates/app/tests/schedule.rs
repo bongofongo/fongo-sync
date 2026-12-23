@@ -4181,3 +4181,54 @@ async fn an_opt_out_on_either_side_of_the_first_read_survives_recovery() {
         assert_eq!(d.not_due(&server).await, expected);
     }
 }
+
+/// A refusal can reach the app before it can read the schedule at all.
+/// The first successful read must reconcile both sources of stops.
+#[cfg(unix)]
+#[tokio::test]
+async fn device_removal_on_either_side_of_the_first_read_survives_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    for (saved, pending) in [
+        (None, Stop::DeviceRemoved),
+        (Some(Stop::LibraryLapsed), Stop::DeviceRemoved),
+        (Some(Stop::NeedsUpdate), Stop::DeviceRemoved),
+        (Some(Stop::DeviceRemoved), Stop::LibraryLapsed),
+        (Some(Stop::DeviceRemoved), Stop::NeedsUpdate),
+    ] {
+        let mut d = opened_and_synced(&server, "first-read-stop", base()).await;
+        if let Some(stop) = saved {
+            d.scheduler.stop(stop).await;
+        }
+        let path = d.dir.join(SCHEDULE_FILE);
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let before = d.file().unwrap();
+        let prior = kept(&d);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        d.reopen("1.0");
+        d.scheduler.stop(pending).await;
+        std::fs::set_permissions(&path, original).unwrap();
+
+        let preview = d.schedule().await;
+        assert_eq!(
+            preview.stopped_by,
+            Some(Stop::DeviceRemoved),
+            "{saved:?} {pending:?}"
+        );
+        assert_eq!(preview.next_at, None);
+        assert_eq!(d.file().unwrap(), before);
+        assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+        if pending == Stop::DeviceRemoved {
+            let after = kept(&d);
+            assert_eq!(after["started"], prior["started"]);
+            assert_eq!(after["stop_generation"], after["generation"]);
+            assert!(after["generation"].as_u64().unwrap() > prior["generation"].as_u64().unwrap());
+        } else {
+            assert_eq!(d.file().unwrap(), before);
+        }
+        d.reopen("2.0");
+        assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+        assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+    }
+}

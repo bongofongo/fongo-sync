@@ -992,7 +992,11 @@ first successful read, the scheduler keeps that choice when it loads an
 intact schedule for the same library. The next automatic check saves
 the preference alongside any recovered stop or retry deadline. A
 pending request to enable sync cannot override a saved opt-out in
-this case. A newly discovered schedule from a newer build or
+this case. The scheduler also keeps a stop learned before that first
+read if the file has no active stop or the new refusal takes precedence.
+For example, a device removal overrides a subscription lapse or update
+warning while preserving the saved write count.
+A newly discovered schedule from a newer build or
 a different library remains protected.
 Restoring the previous file lets the scheduler pick up pending notifications again.
 If a newer schedule names the same library but has a damaged write counter,

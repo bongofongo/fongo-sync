@@ -925,12 +925,11 @@ impl Scheduler {
             return false;
         }
         // On a cold open we have no earlier bytes to tell whether the
-        // file changed. Preserve a pending opt-out, never an opt-in,
-        // while taking in the first readable schedule for this library.
-        let pending_off = state.read_error.take().is_some()
+        // file changed. Reconcile unsaved restrictions with the first
+        // intact schedule for this library.
+        let recovering = state.read_error.take().is_some()
             && state.last_seen.is_none()
-            && state.file == FileState::NotWritten
-            && state.kept.only_when_asked;
+            && state.file == FileState::NotWritten;
         let (mut kept, whole, bytes) = match read(&self.shared.dir) {
             Read::Failed(kind) => {
                 state.read_error = Some(kind);
@@ -1010,14 +1009,35 @@ impl Scheduler {
         {
             state.stops += 1;
         }
+        let mut retry = false;
+        if recovering && whole {
+            // A pending opt-in cannot clear a saved opt-out.
+            if state.kept.only_when_asked && !kept.only_when_asked {
+                kept.only_when_asked = true;
+                retry = true;
+            }
+            // Keep the recovered write mark. A refusal learned while
+            // the file was inaccessible belongs to the next write,
+            // after every generation on disk, not the in-memory count.
+            if let Some(stop) = self.stop_of(&state.kept)
+                && self
+                    .stop_of(&kept)
+                    .is_none_or(|saved| stop.takes_precedence_over(saved))
+            {
+                kept.failures = 0;
+                kept.stopped = state.kept.stopped.take();
+                kept.stopped_at = state.kept.stopped_at;
+                kept.stop_generation = Some(state.file_generation + 1);
+                retry = true;
+            }
+        }
         state.kept = Kept {
             forgotten: false,
             ..kept
         };
         state.file = if !whole {
             FileState::Unreadable
-        } else if pending_off && !state.kept.only_when_asked {
-            state.kept.only_when_asked = true;
+        } else if retry {
             FileState::NotWritten
         } else {
             FileState::Written
