@@ -259,8 +259,19 @@ async fn restore_scan_pages_past_healthy_files_and_preserves_retries_offline() {
         .await,
         1
     );
+    let pending = b.library.queued_downloads_page(id, None, 1).await.unwrap();
+    assert!(
+        matches!(pending.as_slice(), [(file, FileStatus::ToDownload { requested: true, .. })] if *file == lost)
+    );
     assert_eq!(server.requests(), requests);
     assert_eq!(download().await.unwrap().done, 1);
+    assert!(
+        b.library
+            .queued_downloads_page(id, None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(target.holds(&lost));
 }
 
@@ -1052,6 +1063,21 @@ async fn two_libraries_recover_an_upload_without_resending_stored_chunks() {
             .await
             .unwrap();
             assert_eq!((early.parked, early.bytes), (1, 0));
+            let requests = server.requests();
+            let id = b.credentials.library_id();
+            let page = b.library.queued_downloads_page(id, None, 1).await.unwrap();
+            let status = b.library.file_status(id, &[file]).await.unwrap()[0];
+            assert!(matches!(
+                status,
+                FileStatus::ToDownload {
+                    chunks: 2,
+                    chunks_done: 0,
+                    refused: Some(_),
+                    ..
+                }
+            ));
+            assert_eq!(page, [(file, status)]);
+            assert_eq!(server.requests(), requests);
             assert_eq!(server.count(Endpoint::ChunkDown), 0);
             assert!(!target.holds(&file));
         }

@@ -15,8 +15,9 @@ use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
     StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
-    file_status, join_library, library_status, list_devices, may_drop, note_files, queued_uploads,
-    queued_uploads_page, recoverable_downloads, remove_device, sync, upload,
+    file_status, join_library, library_status, list_devices, may_drop, note_files,
+    queued_downloads_page, queued_uploads, queued_uploads_page, recoverable_downloads,
+    remove_device, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -302,12 +303,26 @@ async fn a_sync_queues_what_it_seals_for_upload_and_what_arrives_automatic_for_d
         [to_download(false, None), FileStatus::Idle]
     );
 
+    let id = b.credentials.library_id();
+    assert_eq!(
+        queued_downloads_page(&mut b.conn, id, None, 10)
+            .await
+            .unwrap(),
+        [(cover, to_download(false, None))]
+    );
+
     // While the server does not offer files, every queued file says so.
     server.set_blobs(false);
     b.sync(&server).await.unwrap();
     assert_eq!(
         b.status(&[cover]).await,
         [to_download(false, Some(FileRefusal::NotOffered))]
+    );
+    assert_eq!(
+        queued_downloads_page(&mut b.conn, id, None, 10)
+            .await
+            .unwrap(),
+        [(cover, to_download(false, Some(FileRefusal::NotOffered)))]
     );
 }
 
@@ -389,6 +404,14 @@ async fn file_status_matches_both_queues_across_pages() {
         .unwrap();
         expected[i] = FileStatus::ToUpload { refused: None };
     }
+    let mut downloads = [0, 127, 128, 511, 1024].map(|i| (files[i], to_download(true, None)));
+    downloads.sort_by_key(|(file, _)| (file.hash, file.size));
+    assert_eq!(
+        queued_downloads_page(&mut a.conn, library, None, usize::MAX)
+            .await
+            .unwrap(),
+        downloads
+    );
     files.extend_from_within(126..130);
     expected.extend_from_within(126..130);
     let start = std::time::Instant::now();
@@ -1720,6 +1743,39 @@ async fn recoverable_downloads_page_by_hash_and_size_without_writing() {
             .execute(&mut a.conn)
             .await
             .unwrap();
+        let downloads = async |a: &mut Dev, after, limit| {
+            queued_downloads_page(&mut a.conn, id, after, limit)
+                .await
+                .unwrap()
+        };
+        assert!(downloads(&mut a, None, 0).await.is_empty());
+        assert_eq!(
+            downloads(&mut a, None, 1).await,
+            [(
+                first,
+                FileStatus::ToDownload {
+                    chunks_done: 1,
+                    chunks: 1,
+                    requested: false,
+                    refused: None
+                }
+            )]
+        );
+        assert_eq!(
+            downloads(&mut a, Some(first), 2).await,
+            [
+                (second, to_download(false, None)),
+                (third, to_download(false, None))
+            ]
+        );
+        assert_eq!(
+            downloads(&mut a, Some(third), 10).await,
+            [
+                (file(3, 1), to_download(false, None)),
+                (file(4, 1), to_download(false, None))
+            ]
+        );
+        assert!(downloads(&mut a, Some(file(4, 1)), 1).await.is_empty());
         let keep = fongo_sync_client::queued_partials(&mut a.conn, id)
             .await
             .unwrap();

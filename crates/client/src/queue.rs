@@ -890,6 +890,87 @@ pub async fn queued_uploads_page(
     read
 }
 
+async fn files_not_offered(conn: &mut SqliteConnection, library: LibraryId) -> Result<bool, Error> {
+    let seen: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT blobs_seen FROM main.fongo_client_state WHERE library = ?")
+            .bind(&library.0[..])
+            .fetch_optional(conn)
+            .await?;
+    Ok(seen.flatten() == Some(0))
+}
+
+impl Queued {
+    fn status(&self, queue: Queue, not_offered: bool) -> FileStatus {
+        let refused = if not_offered {
+            Some(FileRefusal::NotOffered)
+        } else {
+            self.refusal
+        };
+        match queue {
+            Queue::Uploads => FileStatus::ToUpload { refused },
+            Queue::Downloads => FileStatus::ToDownload {
+                chunks_done: self.chunks_done,
+                chunks: chunks_of(&self.file),
+                requested: self.requested,
+                refused,
+            },
+        }
+    }
+}
+
+/// Lists downloads in hash and size order, including unstarted files,
+/// leased files and retries. Each entry reports [`FileStatus::ToDownload`]
+/// even if an upload masks the download in [`file_status`]. Progress is
+/// what the queue recorded, without inspecting the store or claiming work.
+///
+/// Pass `None` first, then the last reference from each page until a page
+/// is empty. A zero limit returns no entries. Each call reads a separate
+/// snapshot unless the caller holds a transaction. The read never upgrades
+/// client tables. Use [`recoverable_downloads`] for offline recovery.
+pub async fn queued_downloads_page(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    after: Option<FileRef>,
+    limit: usize,
+) -> Result<Vec<(FileRef, FileStatus)>, Error> {
+    let mut tx = reading(conn).await?;
+    let read = async {
+        state::check(&mut tx).await?;
+        if !state::exists(&mut tx, "fongo_client_downloads").await? {
+            return Ok(Vec::new());
+        }
+        let not_offered = files_not_offered(&mut tx, library).await?;
+        let mut sql = format!(
+            "SELECT {} FROM main.fongo_client_downloads WHERE library = ?",
+            columns(Queue::Downloads)
+        );
+        if after.is_some() {
+            sql.push_str(" AND (hash, size) > (?, ?)");
+        }
+        sql.push_str(" ORDER BY hash, size LIMIT ?");
+        let mut query = sqlx::query(&sql).bind(&library.0[..]);
+        if let Some(file) = &after {
+            query = query.bind(&file.hash.0[..]).bind(size_of(file)?);
+        }
+        let rows = query
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&mut *tx)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let download = row_of(Queue::Downloads, row)?;
+                Ok((
+                    download.file,
+                    download.status(Queue::Downloads, not_offered),
+                ))
+            })
+            .collect()
+    }
+    .await;
+    tx.rollback().await?;
+    read
+}
+
 /// What the client's queues say of each of `files`, in their order. A read in one transaction; it
 /// sends nothing, and answers [`FileStatus::Idle`] for every file where the client's tables do not
 /// exist yet. A refusal of [`FileRefusal::NotOffered`] is given while the server did not offer
@@ -904,19 +985,7 @@ pub async fn file_status(
         if !state::current(&mut tx).await? {
             return Ok(vec![FileStatus::Idle; files.len()]);
         }
-        let seen: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT blobs_seen FROM main.fongo_client_state WHERE library = ?")
-                .bind(&library.0[..])
-                .fetch_optional(&mut *tx)
-                .await?;
-        let not_offered = seen.flatten() == Some(0);
-        let refused = |r: Option<FileRefusal>| {
-            if not_offered {
-                Some(FileRefusal::NotOffered)
-            } else {
-                r
-            }
-        };
+        let not_offered = files_not_offered(&mut tx, library).await?;
         let mut statuses = HashMap::new();
         let distinct: Vec<_> = files
             .iter()
@@ -956,17 +1025,7 @@ pub async fn file_status(
                         continue;
                     }
                     let r = row_of(queue, &row)?;
-                    let status = match queue {
-                        Queue::Uploads => FileStatus::ToUpload {
-                            refused: refused(r.refusal),
-                        },
-                        Queue::Downloads => FileStatus::ToDownload {
-                            chunks_done: r.chunks_done,
-                            chunks: chunks_of(file),
-                            requested: r.requested,
-                            refused: refused(r.refusal),
-                        },
-                    };
+                    let status = r.status(queue, not_offered);
                     statuses.insert(file, status);
                 }
             }

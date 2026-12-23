@@ -222,8 +222,8 @@ pub use library::{
 pub use moving::move_to_library;
 pub use notify::{ChannelClosed, channel_closed, message_worth_syncing, worth_syncing};
 pub use queue::{
-    FileRefusal, FileStatus, file_status, queued_uploads, queued_uploads_page,
-    recoverable_downloads,
+    FileRefusal, FileStatus, file_status, queued_downloads_page, queued_uploads,
+    queued_uploads_page, recoverable_downloads,
 };
 pub use standing::{Feature, Standing};
 pub use state::{check as check_client_layout, cursor, step_past};

@@ -64,6 +64,11 @@ async fn every_read(state: &str, path: &Path, library: LibraryId) {
     alike!(
         state,
         conn,
+        fongo_sync_client::queued_downloads_page(&mut conn, library, Some(file), 10)
+    );
+    alike!(
+        state,
+        conn,
         fongo_sync_client::queued_uploads_page(&mut conn, library, Some(file.hash), 10)
     );
     alike!(

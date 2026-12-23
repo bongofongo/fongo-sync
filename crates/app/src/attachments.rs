@@ -335,6 +335,26 @@ impl<H: Hooks> Library<H> {
         result
     }
 
+    /// Lists pending downloads and their saved progress in hash and size order.
+    /// Includes unstarted, leased and parked files, even if [`Self::file_status`]
+    /// would show an upload. No network or file store access.
+    ///
+    /// Start with `None` and a positive limit. Continue with the last reference
+    /// until a page is empty. Refresh from the start for newer changes.
+    /// For offline recovery use [`Self::recover_downloads`] instead.
+    pub async fn queued_downloads_page(
+        &self,
+        library: LibraryId,
+        after: Option<FileRef>,
+        limit: usize,
+    ) -> Result<Vec<(FileRef, FileStatus)>, Error> {
+        let mut conn = self.connect().await?;
+        let result =
+            fongo_sync_client::queued_downloads_page(&mut conn, library, after, limit).await;
+        let _ = conn.close().await;
+        result
+    }
+
     /// Checks which completed local copies the application may remove now.
     /// Answers follow the input order, including duplicates. This may query
     /// the server and never deletes files. Uses the same clock and membership

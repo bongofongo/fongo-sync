@@ -2223,6 +2223,27 @@ An existing layout 7 database gets it on the next download. Both
 `recoverable_downloads` and `queued_partials` work without the index
 and leave the schema unchanged.
 
+To display all pending downloads, including files that have yet to start,
+use `queued_downloads_page`. The app can read progress without opening
+the file store or contacting the server.
+
+```rust
+let mut after = None;
+loop {
+    let page = library.queued_downloads_page(library_id, after, 100).await?;
+    let Some(&(last, _)) = page.last() else { break };
+    // Each pair holds a file reference and its FileStatus::ToDownload.
+    after = Some(last);
+}
+```
+
+Pages are ordered by hash and size. Each page reads a fresh snapshot.
+Refresh from the start for changes behind the cursor. The listing shows
+saved chunk counts, whether the file was requested and the latest refusal.
+It includes retries, files held by another worker and downloads that also
+have a pending upload. Use `recoverable_downloads` to select candidates
+for offline recovery.
+
 For an attachment list, pass all visible references to `file_status` in one call.
 It reads both queues in one transaction, batches distinct references by hash and
 size, and returns one answer per input in order, including repeats. An upload
