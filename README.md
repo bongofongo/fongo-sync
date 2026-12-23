@@ -1042,7 +1042,10 @@ The client moves files' bytes through two durable queues, filled by the envelope
 the files each operation makes an automatic field name (`FileChanges::automatic`), by the files
 a claim finds missing, by `fetch`, by a walk of the state's references after an upgrade or a
 change of fetch modes, and by the look each `upload` takes first at the contents the state
-refers to. That look makes sure the server holds every such content the store holds, whoever
+refers to. If a walk stops partway through, the next transfer with those fetch modes starts it
+again, even if a transfer using the previous modes finished in the meantime.
+
+The look makes sure the server holds every such content the store holds, whoever
 named it, so that a file another device named and could not upload, because it named it without
 its bytes or was removed first, is not lost while this device holds it: the client asks the
 server about each content the state refers to the run after an operation names it anew and then

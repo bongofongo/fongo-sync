@@ -288,7 +288,7 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     store: &S,
 ) -> Result<(), Error> {
     let (library, digest) = (run.library, fetch_digest(run.replica));
-    let walk = write(conn, async |tx: &mut SqliteConnection| {
+    let (walk, resets) = write(conn, async |tx: &mut SqliteConnection| {
         sqlx::query(
             "UPDATE main.fongo_client_state SET rescan = 1, fetch_digest = ?1
               WHERE library = ?2 AND fetch_digest IS NOT ?1",
@@ -297,8 +297,8 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         .bind(&library.0[..])
         .execute(&mut *tx)
         .await?;
-        let rescan: i64 =
-            sqlx::query_scalar("SELECT rescan FROM main.fongo_client_state WHERE library = ?")
+        let rescan: (i64, i64) =
+            sqlx::query_as("SELECT rescan, resets FROM main.fongo_client_state WHERE library = ?")
                 .bind(&library.0[..])
                 .fetch_one(&mut *tx)
                 .await?;
@@ -342,10 +342,18 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         }
     }
     write(conn, async |tx: &mut SqliteConnection| {
-        sqlx::query("UPDATE main.fongo_client_state SET rescan = 0 WHERE library = ?")
-            .bind(&library.0[..])
-            .execute(&mut *tx)
-            .await?;
+        // Another connection may have started a different walk while this one
+        // waited on the store. Leave that walk pending even if its runner stopped.
+        sqlx::query(
+            "UPDATE main.fongo_client_state SET rescan = 0
+              WHERE library = ? AND rescan = ? AND fetch_digest = ? AND resets = ?",
+        )
+        .bind(&library.0[..])
+        .bind(walk)
+        .bind(&digest[..])
+        .bind(resets)
+        .execute(&mut *tx)
+        .await?;
         Ok(())
     })
     .await

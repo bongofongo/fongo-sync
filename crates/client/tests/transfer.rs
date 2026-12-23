@@ -1794,6 +1794,59 @@ async fn a_field_turned_automatic_has_its_files_downloaded() {
     assert!(b.store.holds(&text));
 }
 
+/// An older walk finishes after a second connection starts walking a new
+/// registry and is cancelled. The next run must still find the new automatic field.
+#[tokio::test]
+async fn an_older_walk_cannot_finish_an_interrupted_change_of_fetch_modes() {
+    let (server, [mut a, joined]) = blob_server().await;
+    let path = support::scratch("interrupted-walk").join("b.db");
+    let mut b = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+    let cover = a.write("Middlemarch", "cover", &bytes(41, 3000)).await;
+    let text = a.write("Daniel Deronda", "text", &bytes(42, 3000)).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let mut newer = Dev {
+        conn: SqliteConnectOptions::new()
+            .filename(path)
+            .connect()
+            .await
+            .unwrap(),
+        replica: Replica::new(
+            Registry::new(vec![
+                Collection::minted("books", "books", "id")
+                    .field("title")
+                    .file("cover")
+                    .file("text"),
+            ])
+            .unwrap(),
+        ),
+        credentials: b.credentials.clone(),
+        store: b.store.clone(),
+    };
+    let store = b.store.clone();
+    store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+    let first = store.gate(Step::Open);
+    let old = b.download_up_to(&server, 0);
+    tokio::pin!(old);
+    tokio::select! {
+        _ = first.reached() => {}
+        result = &mut old => panic!("older walk did not stop: {result:?}"),
+    }
+    newer.replica.install(&mut newer.conn).await.unwrap();
+    store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+    let second = store.gate(Step::Open);
+    tokio::select! {
+        _ = second.reached() => {}
+        result = newer.download_up_to(&server, 0) => panic!("newer walk did not stop: {result:?}"),
+    }
+    first.release();
+    old.await.unwrap();
+    assert_eq!(newer.download(&server).await.unwrap().done, 2);
+    assert!(store.holds(&cover));
+    assert!(store.holds(&text));
+}
+
 /// A store that cannot open one file: the walk of the state's references after the tables were
 /// made sets that file aside and goes on, and every other file is uploaded or downloaded.
 #[tokio::test]
