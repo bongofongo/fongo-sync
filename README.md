@@ -854,7 +854,8 @@ Resuming a stop from the previous library has no effect on the destination.
 While a library waits for renewal, automatic sync checks again every
 `SchedulePolicy::interval`. If that check loses its connection, the scheduler
 keeps the renewal status and waits another interval before checking again,
-even across an app restart. A manual sync that loses its connection before
+even if the clock moves back during the check or the app restarts.
+A manual sync that loses its connection before
 the deadline leaves that deadline in place. A successful sync clears the stop.
 If two processes check the same lapse and one clears it, a delayed renewal
 refusal, timeout or cancellation of the other check leaves the successful

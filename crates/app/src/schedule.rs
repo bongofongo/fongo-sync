@@ -593,7 +593,7 @@ impl Scheduler {
             if state.running {
                 return None;
             }
-            self.start(&mut state)
+            self.start(&mut state, self.now())
         };
         Some(run.started(conn, replica).await)
     }
@@ -978,7 +978,7 @@ impl Scheduler {
         Ok(installed)
     }
 
-    fn start(&self, state: &mut State) -> Run {
+    fn start(&self, state: &mut State, now: i64) -> Run {
         state.running = true;
         self.publish(state);
         Run {
@@ -988,6 +988,7 @@ impl Scheduler {
             ended: false,
             epoch: state.epoch,
             stops: state.stops,
+            began_at: now,
             checking_renewal: self.stop_of(&state.kept).is_some_and(Stop::rechecks),
             notices: state.seen.notices,
         }
@@ -1022,7 +1023,7 @@ impl Scheduler {
         }
         let next = self.decide(&state.kept, &state.seen, now);
         match next.at {
-            Some(at) if at <= now => Begun::Due(self.start(&mut state)),
+            Some(at) if at <= now => Begun::Due(self.start(&mut state, now)),
             at => {
                 self.publish(&state);
                 Begun::NotDue {
@@ -1324,6 +1325,8 @@ pub struct Run {
     epoch: u64,
     stops: u64,
     checking_renewal: bool,
+    /// A renewal deadline can pass before a clock correction during the run.
+    began_at: i64,
     notices: u64,
 }
 
@@ -1440,12 +1443,13 @@ impl Run {
             }
             Some(_) => {
                 kept.failures = kept.failures.saturating_add(1);
-                // Count a failed check only once due. An earlier manual failure
-                // updates ended_at but must not postpone the automatic check.
+                // A due check stays due if the clock moves back mid-run, unless
+                // another process has already moved the deadline. An early
+                // manual failure must leave the automatic deadline alone.
                 if scheduler.stop_of(kept).is_some_and(Stop::rechecks)
-                    && kept
-                        .stopped_at
-                        .is_none_or(|at| now >= at.saturating_add(ms(scheduler.policy.interval)))
+                    && kept.stopped_at.is_none_or(|at| {
+                        self.began_at.max(now) >= at.saturating_add(ms(scheduler.policy.interval))
+                    })
                 {
                     kept.stopped_at = Some(now);
                 }
@@ -1483,6 +1487,7 @@ impl Drop for Run {
                     epoch: self.epoch,
                     stops: self.stops,
                     checking_renewal: self.checking_renewal,
+                    began_at: self.began_at,
                     notices: self.notices,
                 };
                 drop(runtime.spawn_blocking(move || run.record(ended, &Lock::wait(file, wait))));

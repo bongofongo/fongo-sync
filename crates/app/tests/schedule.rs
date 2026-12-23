@@ -396,6 +396,31 @@ async fn a_refusal_of_standing_stops_automatic_sync_until_one_asked_for_succeeds
 }
 
 #[tokio::test]
+async fn a_due_renewal_check_waits_a_full_interval_after_a_clock_adjustment() {
+    let server = TestServer::new();
+    let t = base();
+    let interval = ms(SchedulePolicy::default().interval);
+    let mut d = opened_and_synced(&server, "renewal-clock", t).await;
+    d.scheduler.stop(Stop::LibraryLapsed).await;
+    d.set_clock(t + interval);
+    let clock = d.clock.clone();
+    let ended = t + interval / 2;
+    let result = d
+        .failing(|| {
+            clock.store(ended, Ordering::SeqCst);
+            Error::Transport(TransportError::new("disconnected"))
+        })
+        .await;
+    assert!(matches!(result, Err(Error::Transport(_))));
+    d.reopen("1.0");
+    let next = ended + interval;
+    d.set_clock(next - 1);
+    assert_eq!(d.not_due(&server).await, (Some(next), Due::Stopped));
+    d.set_clock(next);
+    assert!(d.ran(&server).await);
+}
+
+#[tokio::test]
 async fn a_disconnected_renewal_check_waits_another_interval_even_after_reopen() {
     let server = TestServer::new();
     let t = base();
