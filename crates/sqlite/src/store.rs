@@ -792,18 +792,20 @@ impl Source for Facts<'_> {
     ) -> (usize, Vec<Gid>) {
         // The holders of a value, kept in the collection as their claims in the declared
         // collections, bound as one value however many there are, say, and not deleted there.
+        // CASE keeps SQLite from expanding the list of declared names on every lookup.
+        // Only a competing claim that precedes this one needs a membership check.
         const HOLDERS: &str = "SELECT DISTINCT s.gid FROM main.fongo_shadow s INDEXED BY fongo_shadow_value
               JOIN main.fongo_claims h ON h.gid = s.gid AND h.collection = ?1
              WHERE s.collection = ?1 AND s.field = ?2 AND s.value IS ?3 AND s.is_ref = ?4
                AND NOT EXISTS (SELECT 1 FROM main.fongo_claims o
                                 WHERE o.gid = s.gid
-                                  AND (o.first < h.first OR (o.first = h.first AND o.collection < h.collection))
-                                  AND o.collection IN (
+                                  AND CASE WHEN o.first < h.first OR (o.first = h.first AND o.collection < h.collection)
+                                  THEN o.collection IN (
                                       WITH RECURSIVE names(i) AS (
                                           SELECT 0 UNION ALL SELECT i + 1 FROM names
                                            WHERE i + 1 < json_array_length(?5)
                                       )
-                                      SELECT json_extract(?5, '$[' || i || ']') FROM names))
+                                      SELECT json_extract(?5, '$[' || i || ']') FROM names) END)
                AND NOT EXISTS (SELECT 1 FROM main.fongo_shadow d INDEXED BY fongo_shadow_entity
                                 WHERE d.collection = ?1 AND d.gid = s.gid AND d.field = '$deleted'
                                   AND d.value = 1 AND d.is_ref = 0)";
@@ -1279,6 +1281,23 @@ mod tests {
             };
             facts.keep(&admit(&schema, &c).unwrap()).unwrap();
             assert_eq!(facts.holders(&schema, name, &[("p", &one)]), (0, vec![g]));
+
+            // Force the membership check even for the escaped name at the end of the list.
+            let mut later = c;
+            later.collection = names[0].clone();
+            later.clock.wall_ms += 1;
+            facts.keep(&admit(&schema, &later).unwrap()).unwrap();
+            assert_eq!(
+                facts.holders(&schema, &names[0], &[("p", &one)]),
+                (0, vec![])
+            );
+            let mut fewer = schema.clone();
+            fewer.collections.retain(|c| c.name == names[0]);
+            let expected = (0..=k).map(|i| Gid([10 + i as u8; 16])).collect();
+            assert_eq!(
+                facts.holders(&fewer, &names[0], &[("p", &one)]),
+                (0, expected)
+            );
         }
         db.check().unwrap();
     }
