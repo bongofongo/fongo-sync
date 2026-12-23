@@ -597,13 +597,20 @@ was never recorded.
 Earlier readers can display a grouped notice as a conflict
 on the first field. If a newer build stores a notice this build cannot display, the
 unread count skips it and `Library::mark_all_seen` leaves it for the newer build.
-Both operations use an index of unread IDs. Unread pages use a separate
-index of unread revisions so they can skip acknowledged history even
-within a single revision. A fresh count still decodes
-each unread candidate to check whether the app can display it.
-When marking all shown notices, the library scans unread rows in ID order
-and holds at most 512 IDs at a time. A page containing only unrecognized
-notices still advances the scan. All pages commit in one transaction.
+Unread pages and `mark_all_seen` use the unread revision index to skip
+acknowledged history. Starting at the requested revision, `mark_all_seen`
+works from newest to oldest, breaking ties by descending ID. It holds
+at most 512 ID and revision pairs at a time. A page containing only
+unrecognized notices still advances the scan. All pages commit in one
+transaction.
+
+When the cached unread count matches the revision at the start of that
+transaction, `mark_all_seen` subtracts the visible notices it marked. It
+checks the revision again after commit. A change by another writer forces
+a fresh count, which decodes each unread candidate. After restoring a
+backup, call `Library::unseen` before using the badge or acknowledging
+notices because a backup can reuse a revision. `mark_seen_if_unchanged`
+always refreshes the count from the database.
 
 Unread conflicts are always kept, even beyond the per-kind limit. When
 saving a conflict, the library counts unread conflicts only up to that

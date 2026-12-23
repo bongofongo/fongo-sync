@@ -1232,16 +1232,26 @@ impl<H: Hooks> Library<H> {
     async fn mark(&self, mark: Mark<'_>) -> Result<(), NoticesError> {
         let _notices = self.notice_turn.lock().await;
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
-        let check_restore = matches!(mark, Mark::Unchanged(_));
-        let marked = mark_on(&mut conn, mark).await;
-        if check_restore {
-            // A restored database can reuse the cached revision with a different count.
-            let _ = self.read_unseen(&mut conn, None).await;
-        } else {
-            let _ = self.refresh_unseen(&mut conn).await;
-        }
+        let result = self.mark_and_refresh(&mut conn, mark).await;
         let _ = conn.close().await;
-        marked
+        result
+    }
+
+    async fn mark_and_refresh(
+        &self,
+        conn: &mut SqliteConnection,
+        mark: Mark<'_>,
+    ) -> Result<(), NoticesError> {
+        // Restore-sensitive marks must recount even when the revision matches.
+        let previous =
+            (!matches!(mark, Mark::Unchanged(_))).then(|| *self.unseen_sender().borrow());
+        let marked = mark_on(conn, mark, previous).await;
+        // Recheck the revision after commit. Another writer can already have
+        // changed the inbox, or a leave can have cleared it at the same revision.
+        let _ = self
+            .read_unseen(conn, marked.as_ref().copied().unwrap_or(previous))
+            .await;
+        marked.map(drop)
     }
 
     /// Tells `told` on `conn`, outside any transaction, logging a failure.
@@ -1439,15 +1449,21 @@ async fn unchanged(
     Ok(matches)
 }
 
-async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), NoticesError> {
+async fn mark_on(
+    conn: &mut SqliteConnection,
+    mark: Mark<'_>,
+    previous: Option<Unseen>,
+) -> Result<Option<Unseen>, NoticesError> {
     let mut tx = conn
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(NoticesError::Database)?;
     let Some(version) = readable(&mut tx).await? else {
-        return Ok(());
+        return Ok(None);
     };
+    let mut badge = previous.filter(|last| version > 0 && last.version == version);
     let mut changed = 0;
+    let visible_only = matches!(mark, Mark::UpTo(_));
     match mark {
         Mark::These(shown) => {
             for batch in shown.chunks(MARK_BATCH) {
@@ -1488,11 +1504,21 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
         }
     }
     if changed > 0 {
-        set_version(&mut tx, next_revision(version)?)
+        let next = next_revision(version)?;
+        set_version(&mut tx, next)
             .await
             .map_err(NoticesError::Database)?;
+        // Only UpTo necessarily changed visible notices. A caller can
+        // construct a Shown pair for a notice this build cannot decode.
+        badge = badge.filter(|_| visible_only).and_then(|last| {
+            Some(Unseen {
+                version: next,
+                count: last.count.checked_sub(usize::try_from(changed).ok()?)?,
+            })
+        });
     }
-    tx.commit().await.map_err(NoticesError::Database)
+    tx.commit().await.map_err(NoticesError::Database)?;
+    Ok(badge)
 }
 
 async fn found_on(conn: &mut SqliteConnection) -> Result<Option<Found>, NoticesError> {
@@ -1539,14 +1565,14 @@ mod tests {
                 .unwrap();
         }
         let notices = list(&mut conn, None, 3, Listing::Unseen).await.unwrap();
-        mark_on(&mut conn, Mark::Unchanged(&notices[..1]))
+        mark_on(&mut conn, Mark::Unchanged(&notices[..1]), None)
             .await
             .unwrap();
         assert_eq!(
             list(&mut conn, None, 3, Listing::Unseen).await.unwrap(),
             notices[1..]
         );
-        mark_on(&mut conn, Mark::UpTo(notices[0].rev))
+        mark_on(&mut conn, Mark::UpTo(notices[0].rev), None)
             .await
             .unwrap();
         assert_eq!(unseen(&mut conn, None).await.unwrap().count, 0);
@@ -1650,7 +1676,7 @@ mod tests {
                 }
             );
             let refresh = work.swap(0, Ordering::Relaxed);
-            mark_on(&mut conn, Mark::UpTo(2)).await.unwrap();
+            mark_on(&mut conn, Mark::UpTo(2), None).await.unwrap();
             let mark = work.load(Ordering::Relaxed);
             costs.push((refresh, mark));
             assert_eq!(unseen(&mut conn, None).await.unwrap().count, 0);
@@ -1666,7 +1692,12 @@ mod tests {
     async fn marking_an_old_revision_skips_newer_unread_notices() {
         let mut costs = Vec::new();
         for count in [100, 10000] {
-            let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+            let config = Config::new(
+                SqliteConnectOptions::new().in_memory(true),
+                Registry::new(vec![]).unwrap(),
+            );
+            let library = Library::open(config, (), &()).await.unwrap().library;
+            let mut conn = library.connect().await.unwrap();
             create(&mut conn).await.unwrap();
             sqlx::query(
                 r#"WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
@@ -1680,8 +1711,21 @@ mod tests {
             .await
             .unwrap();
             set_version(&mut conn, 2).await.unwrap();
+            library.publish_unseen(&mut conn).await;
+            let badge = library.notices_changed();
+            assert_eq!(badge.borrow().count, count as usize);
             let work = count_instructions(&mut conn).await;
-            mark_on(&mut conn, Mark::UpTo(1)).await.unwrap();
+            library
+                .mark_and_refresh(&mut conn, Mark::UpTo(1))
+                .await
+                .unwrap();
+            assert_eq!(
+                *badge.borrow(),
+                Unseen {
+                    version: 3,
+                    count: count as usize - 1
+                }
+            );
             costs.push(work.load(Ordering::Relaxed));
             let seen: Vec<i64> =
                 sqlx::query_scalar("SELECT id FROM fongo_app_notices WHERE seen >= rev")
@@ -1694,6 +1738,58 @@ mod tests {
             "SQLite instructions for an old acknowledgement at 100 and 10,000 notices: {costs:?}"
         );
         assert!(costs[1] <= costs[0] * 2, "{costs:?}");
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_recounts_after_another_writer_changes_the_inbox() {
+        let config = Config::new(
+            SqliteConnectOptions::new().in_memory(true),
+            Registry::new(vec![]).unwrap(),
+        );
+        let library = Library::open(config, (), &()).await.unwrap().library;
+        let mut conn = library.connect().await.unwrap();
+        let badge = library.notices_changed();
+        let tell = |key: &str| {
+            Telling::of(
+                &Told::Application {
+                    kind: "book".into(),
+                    key: key.into(),
+                    data: String::new(),
+                },
+                Again::Retell,
+            )
+        };
+        let first = tell_on(&mut conn, &tell("first")).await.unwrap();
+        library.publish_unseen(&mut conn).await;
+        assert_eq!(badge.borrow().count, 1);
+        let second = tell_on(&mut conn, &tell("second")).await.unwrap();
+        library
+            .mark_and_refresh(&mut conn, Mark::UpTo(first.rev))
+            .await
+            .unwrap();
+        assert_eq!(
+            *badge.borrow(),
+            Unseen {
+                version: second.rev + 1,
+                count: 1
+            }
+        );
+
+        // A telling between the commit and badge publication also wins.
+        let previous = *badge.borrow();
+        let candidate = mark_on(&mut conn, Mark::UpTo(second.rev), Some(previous))
+            .await
+            .unwrap();
+        assert_eq!(candidate.unwrap().count, 0);
+        let third = tell_on(&mut conn, &tell("third")).await.unwrap();
+        library.read_unseen(&mut conn, candidate).await.unwrap();
+        assert_eq!(
+            *badge.borrow(),
+            Unseen {
+                version: third.rev,
+                count: 1
+            }
+        );
     }
 
     #[tokio::test]
