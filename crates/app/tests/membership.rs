@@ -733,10 +733,10 @@ async fn pending_upload(dir: &Path, identity: &Identity) -> (u64, Vec<Change>, V
     (cursor, outbox.changes, envelope)
 }
 
-/// One cold start of one device. Only the directory, loopback address and
-/// fault point cross the process boundary. The app loads its identity from disk.
+/// One cold start of one device. Only the directory, loopback address,
+/// clock and fault point cross processes. The app loads its identity from disk.
 async fn sync_child(dir: PathBuf) {
-    use fongo_sync_app::{IfDue, Scheduler};
+    use fongo_sync_app::{Due, IfDue, SchedulePolicy, Scheduler};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let addr: std::net::SocketAddr = std::env::var("FONGO_HTTP_ADDR").unwrap().parse().unwrap();
@@ -745,22 +745,38 @@ async fn sync_child(dir: PathBuf) {
     let store = IdentityFile::new(&dir);
     let own = store.peek().await.unwrap().unwrap();
     assert_eq!(own.server, url);
-    let scheduler = Scheduler::new(&dir, own.library, "1.0");
+    let phase = std::env::var("FONGO_HTTP_PHASE").unwrap();
+    let start: i64 = std::env::var("FONGO_HTTP_START").unwrap().parse().unwrap();
+    let retry = start + i64::try_from(SchedulePolicy::default().first_backoff.as_millis()).unwrap();
+    let at = match phase.as_str() {
+        "early" => retry - 1,
+        "retry" => retry,
+        _ => start,
+    };
+    let scheduler = Scheduler::new(&dir, own.library, "1.0").with_clock(move || at);
     let mut config = Config::new(options(&dir.join("library.db")), registry());
     config.state_dir = Some(dir);
-    let phase = std::env::var("FONGO_HTTP_PHASE").unwrap();
     let opened = Library::open(config, ExitAtAck(phase == "ack"), &())
         .await
         .unwrap();
     assert!(opened.problem.is_none(), "{:?}", opened.problem);
     let library = opened.library;
     let mut conn = library.connect().await.unwrap();
-    let phase = if let Some(phase) = phase.strip_prefix("notified-") {
+    if phase == "early" {
+        // Even a fresh notification must respect the persisted backoff.
         scheduler.notified();
-        phase.to_owned()
+    }
+    let schedule = scheduler
+        .schedule(&mut conn, library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    if matches!(phase.as_str(), "early" | "retry") {
+        assert_eq!(schedule.why, Some(Due::Retry));
+        assert_eq!(schedule.next_at, Some(retry));
     } else {
-        phase
-    };
+        assert_eq!(schedule.why, Some(Due::Open));
+    }
     let transport = ExitAtAppend {
         http: HttpTransport::new(Origin::parse(&url).unwrap()).unwrap(),
         phase,
@@ -771,15 +787,34 @@ async fn sync_child(dir: PathBuf) {
             .unwrap()
             .as_secs()
     };
-    let result = scheduler
-        .sync_if_due(&mut conn, library.replica(), async |_| {
-            library
-                .sync_stored(&transport, &store, now, &mut ExitAtApply(&transport.phase))
-                .await
-        })
-        .await
-        .unwrap();
-    assert!(matches!(result, IfDue::Ran(_)));
+    let result = library
+        .sync_stored_if_due(
+            &scheduler,
+            &transport,
+            &store,
+            now,
+            &mut ExitAtApply(&transport.phase),
+        )
+        .await;
+    match transport.phase.as_str() {
+        "lost" => {
+            assert!(
+                matches!(
+                    result,
+                    Err(SyncError::Client(fongo_sync_client::Error::Transport(_)))
+                ),
+                "{result:?}"
+            );
+            return;
+        }
+        "early" => {
+            assert!(
+                matches!(result.unwrap(), IfDue::NotDue { next_at: Some(t), why: Due::Retry } if t == retry)
+            );
+            return;
+        }
+        _ => assert!(matches!(result.unwrap(), IfDue::Ran(_))),
+    }
     assert!(
         library
             .replica()
@@ -872,6 +907,8 @@ async fn recover_across_exits(journal: &str) {
     assert_eq!(server.requests(), offline);
     let dirs = [first.dir, second.dir];
     drop((first.library, second.library, a, b, http));
+    // Only the scheduler uses this clock. Keep HTTP and SQLite on real time.
+    let start = (server.time() * 1_000).to_string();
     let run = |dir: &Path, phase: &str, expected: i32| {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -882,6 +919,7 @@ async fn recover_across_exits(journal: &str) {
             .env("FONGO_HTTP_CHILD_DIR", dir)
             .env("FONGO_HTTP_ADDR", listener.addr().to_string())
             .env("FONGO_HTTP_PHASE", phase)
+            .env("FONGO_HTTP_START", &start)
             .output()
             .unwrap();
         assert_eq!(
@@ -1065,19 +1103,19 @@ async fn recover_title_conflicts(
                 .unwrap();
             conn.close().await.unwrap();
         }
-        run(&dirs[0], "notified-sync", 0);
+        run(&dirs[0], "sync", 0);
         let before = server.log_len();
         assert!(before > baseline);
         let original = interrupted_title(&dirs[1], baseline).await;
         assert_eq!(original.0, titles[1]);
-        run(&dirs[1], "notified-writing-conflict", 76);
+        run(&dirs[1], "writing-conflict", 76);
         assert_eq!(interrupted_title(&dirs[1], baseline).await, original);
         assert_eq!(server.log_len(), before);
 
-        run(&dirs[1], "notified-committed", 74);
+        run(&dirs[1], "committed", 74);
         let (committed_title, committed_notices) = interrupted_title(&dirs[1], before).await;
         assert_eq!(server.log_len(), before);
-        run(&dirs[1], "notified-after", 72);
+        run(&dirs[1], "after", 72);
         let accepted = server.log_len();
         assert!(accepted > before);
         let appends = server.count(Endpoint::Append);
@@ -1099,8 +1137,8 @@ async fn recover_title_conflicts(
         drop(library);
         assert_eq!(server.requests(), requests);
 
-        run(&dirs[1], "notified-sync", 0);
-        run(&dirs[0], "notified-sync", 0);
+        run(&dirs[1], "sync", 0);
+        run(&dirs[0], "sync", 0);
         assert_eq!(server.log_len(), accepted);
         assert_eq!(server.count(Endpoint::Append), appends);
         let winner = if matches!(
@@ -1147,13 +1185,13 @@ async fn recover_later_edit(
         .await
         .unwrap();
     conn.close().await.unwrap();
-    run(writer, "notified-after", 72);
+    run(writer, "after", 72);
     let (cursor, first, _) = pending_upload(writer, identity).await;
     assert_eq!(cursor, start as u64);
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].value, Value::Text("The Mill".into()));
     assert_eq!(server.log_len(), start + 1);
-    run(reader, "notified-sync", 0);
+    run(reader, "sync", 0);
 
     let requests = server.requests();
     let mut conn = library.connect().await.unwrap();
@@ -1173,13 +1211,24 @@ async fn recover_later_edit(
     assert_eq!(later.value, Value::Text("The Mill on the Floss".into()));
 
     // Stop after committing the old acknowledgement but before the new request.
-    run(writer, "notified-before", 71);
+    run(writer, "before", 71);
     let (cursor, remaining, _) = pending_upload(writer, identity).await;
     assert_eq!(cursor, (start + 1) as u64);
     assert_eq!(remaining, queued.changes[1..]);
     assert_eq!(server.count(Endpoint::Append), appends + 1);
-    run(writer, "notified-sync", 0);
-    run(reader, "notified-sync", 0);
+    // The second upload lands but the connection closes before the reply.
+    // Each retry check starts a new process with only the saved state.
+    server.reset_after(Endpoint::Append, 1);
+    run(writer, "lost", 0);
+    assert_eq!(server.log_len(), start + 2);
+    let pending = pending_upload(writer, identity).await;
+    assert_eq!(pending.1, remaining);
+    let requests = server.requests();
+    run(writer, "early", 0);
+    assert_eq!(server.requests(), requests);
+    assert_eq!(pending_upload(writer, identity).await, pending);
+    run(writer, "retry", 0);
+    run(reader, "sync", 0);
     assert_eq!(server.log_len(), start + 2);
     assert_eq!(server.count(Endpoint::Append), appends + 2);
     for dir in dirs {

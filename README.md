@@ -1696,7 +1696,10 @@ first 17 bytes of the second page. The receiving app keeps the first page and
 its own offline edit. Its cursor stays at the first page. After reopening,
 both apps converge with one log entry per edit.
 
-The third runs automatic sync in fresh child processes. The first app sends
+The third calls `Library::sync_stored_if_due` in fresh child processes.
+With automatic sync enabled and no stop in effect, the opening sync after
+an abrupt exit runs without a notification unless a saved retry delay applies.
+The first app sends
 a note while the second is offline. Both then add notes offline using the
 same local ID for different notes on one shared book. The first app exits
 before sending, restarts and exits after the server accepts its write but
@@ -1719,7 +1722,11 @@ Next, the first app exits after the server accepts a title change. The
 second app syncs, then the first edits the same title again offline. On
 restart, the first app reads back its original upload and exits just before
 sending the revision. Only the revision should remain queued, with its
-original clock. The test checks that both apps end up with the revised
+original clock. The server accepts the revision and drops the reply. A
+fresh process with a notification one millisecond before the retry deadline
+must leave the pending upload unchanged and make no requests. Another
+process at the deadline recovers without a notification or a second upload.
+The test checks that both apps end up with the revised
 title, each edit reaches the server once and neither app reports a conflict.
 
 The same two apps then edit the book’s title offline twice, reversing
