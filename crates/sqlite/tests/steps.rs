@@ -390,7 +390,7 @@ struct Case {
 
 async fn run(conn: &mut SqliteConnection, statements: &[String]) {
     for sql in statements {
-        let _ = sqlx::query(sql).execute(&mut *conn).await;
+        support::writes::attempt(conn, sql).await;
     }
 }
 

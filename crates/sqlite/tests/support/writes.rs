@@ -25,6 +25,26 @@ use sqlx::SqliteConnection;
 
 use super::{key_columns, quoted, rows, text};
 
+/// Generated application writes may collide with existing rows or refer to missing ones.
+/// A broken statement or trigger must fail the history even if both replicas reject it.
+pub async fn attempt(conn: &mut SqliteConnection, sql: &str) {
+    use sqlx::error::ErrorKind;
+
+    if let Err(error) = sqlx::query(sql).execute(conn).await {
+        assert!(
+            matches!(
+                error.as_database_error().map(|db| db.kind()),
+                Some(
+                    ErrorKind::UniqueViolation
+                        | ErrorKind::NotNullViolation
+                        | ErrorKind::ForeignKeyViolation
+                )
+            ),
+            "unexpected application write failure for {sql}: {error}"
+        );
+    }
+}
+
 /// Rows by collection and key, each field by name, so rows read under two registries compare.
 type Rows = BTreeMap<(String, String), BTreeMap<String, Value>>;
 /// Changes by collection, field and clock.

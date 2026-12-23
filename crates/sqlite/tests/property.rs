@@ -708,7 +708,7 @@ impl Peer {
 
     /// Runs the application's own write, which a constraint may refuse.
     async fn run(&mut self, sql: &str) {
-        let _ = sqlx::query(sql).execute(&mut self.conn).await;
+        support::writes::attempt(&mut self.conn, sql).await;
     }
 
     async fn lines(&mut self, sql: &str) -> Vec<String> {
