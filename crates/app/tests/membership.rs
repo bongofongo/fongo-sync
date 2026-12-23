@@ -307,6 +307,24 @@ async fn a_create_stores_the_credentials_first_and_a_lost_answer_is_repeated() {
 /// loses the reply to its write and exits before the second comes back online.
 #[tokio::test]
 async fn two_apps_recover_a_lost_append_over_http_after_reopening() {
+    recover_lost_append(OfflineEdit::None).await;
+}
+
+#[tokio::test]
+async fn two_apps_recover_edits_made_before_retrying_a_lost_append() {
+    recover_lost_append(OfflineEdit::Rename).await;
+    recover_lost_append(OfflineEdit::Replace).await;
+}
+
+enum OfflineEdit {
+    None,
+    Rename,
+    Replace,
+}
+
+async fn recover_lost_append(edit: OfflineEdit) {
+    use fongo_sync_client::sqlite::core::Value;
+
     let server = TestServer::new();
     let listener = server.serve().unwrap();
     let url = listener.url();
@@ -316,13 +334,12 @@ async fn two_apps_recover_a_lost_append_over_http_after_reopening() {
     let second = shelf("http-second", &[]).await;
     let a = IdentityFile::new(&first.dir);
     let b = IdentityFile::new(&second.dir);
-    let code = first
+    let created = first
         .library
         .create(&transport(), &url, &a, None, now)
         .await
-        .unwrap()
-        .credentials
-        .recovery_code();
+        .unwrap();
+    let code = created.credentials.recovery_code();
     second
         .library
         .join(&transport(), &url, &b, &code, now)
@@ -343,7 +360,13 @@ async fn two_apps_recover_a_lost_append_over_http_after_reopening() {
         .library
         .sync_stored(&transport(), &a, now, &mut ())
         .await;
-    assert!(matches!(lost, Err(SyncError::Client(_))), "{lost:?}");
+    assert!(
+        matches!(
+            lost,
+            Err(SyncError::Client(fongo_sync_client::Error::Transport(_)))
+        ),
+        "{lost:?}"
+    );
     assert!(server.log_len() > before);
     drop(first.library);
     drop(a);
@@ -356,11 +379,46 @@ async fn two_apps_recover_a_lost_append_over_http_after_reopening() {
     let expected = ["Middlemarch", "Romola"];
     assert_eq!(second.titles().await, expected);
     let accepted = server.log_len();
+    let appends = server.count(Endpoint::Append);
+    let keys = created.credentials.library();
+    let prior = server.changes(keys);
+    let original = prior
+        .iter()
+        .find(|c| c.field == "title" && c.value == Value::Text("Romola".into()))
+        .unwrap();
 
     let mut config = Config::new(options(&first.dir.join("library.db")), registry());
     config.state_dir = Some(first.dir.clone());
     first.library = Library::open(config, (), &()).await.unwrap().library;
     let a = IdentityFile::new(&first.dir);
+    // Edit while still offline. Reading our accepted envelope back
+    // must acknowledge only the earlier write, even if its row ID
+    // has since been reused for a different book.
+    let mut db = first.conn().await;
+    let requests = server.requests();
+    let expected = match edit {
+        OfflineEdit::None => expected,
+        OfflineEdit::Rename => {
+            sqlx::query("UPDATE books SET title = 'Silas Marner' WHERE id = 1")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            ["Middlemarch", "Silas Marner"]
+        }
+        OfflineEdit::Replace => {
+            sqlx::query("DELETE FROM books WHERE id = 1")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO books (id, title) VALUES (1, 'Silas Marner')")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            ["Middlemarch", "Silas Marner"]
+        }
+    };
+    db.close().await.unwrap();
+    assert_eq!(server.requests(), requests);
     for (device, store) in [(&first, &a), (&second, &b), (&first, &a)] {
         device
             .library
@@ -369,7 +427,32 @@ async fn two_apps_recover_a_lost_append_over_http_after_reopening() {
             .unwrap();
         assert_eq!(device.titles().await, expected);
     }
-    assert_eq!(server.log_len(), accepted);
+    let extra = usize::from(!matches!(edit, OfflineEdit::None));
+    assert_eq!(server.log_len(), accepted + extra);
+    assert_eq!(server.count(Endpoint::Append), appends + extra);
+    assert!(server.sealed_twice(keys).is_empty());
+    let log = server.changes(keys);
+    let revisions: Vec<_> = log[prior.len()..]
+        .iter()
+        .filter(|c| c.field == "title")
+        .collect();
+    assert_eq!(revisions.len(), extra);
+    if let Some(revision) = revisions.first() {
+        assert_eq!(revision.value, Value::Text("Silas Marner".into()));
+        assert_eq!(
+            revision.gid == original.gid,
+            matches!(edit, OfflineEdit::Rename)
+        );
+    }
+    assert!(
+        first
+            .library
+            .replica()
+            .undelivered(&mut first.conn().await)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(server.devices(), 2);
 }
 
