@@ -569,11 +569,15 @@ changing anything; the bundled SQLite of this workspace is such a release, so it
 real keys check the refusal. No key is read back through SQLite's JSON for its reals.
 
 To test another release, unpack its amalgamation (`sqlite3.c` and `sqlite3.h`) in a directory
-and run `make test-sqlite SQLITE_SRC=<dir>` for the adapter and client suites. With a release
-that writes reals as 3.54.1 does, `make test-sqlite-pair SQLITE_SRC=<dir>` also passes the same
-database files back and forth between that release and the bundled one. Both targets check
-the linked SQLite's source ID against the requested header, even on a host with a system
-SQLite that prints the same keys.
+and run `make test-sqlite SQLITE_SRC=<dir>` for the adapter and client suites.
+Run `make test-sqlite-app SQLITE_SRC=<dir>` for the app suite, including
+transaction guards during migrations and attachment saves. The HTTP
+recovery tests need loopback access.
+
+With a release that writes reals as 3.54.1 does, `make test-sqlite-pair SQLITE_SRC=<dir>`
+also passes the same database files back and forth between that release and the
+bundled one. All three targets check the linked SQLite's source ID against the
+requested header, even on a host with a system SQLite that prints the same keys.
 
 For a longer comparison of real keys, run
 `make test-sqlite-reals SQLITE_SRC=<dir>` with SQLite 3.54.1 or a release
