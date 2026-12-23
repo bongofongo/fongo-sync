@@ -1161,6 +1161,7 @@ async fn reopening_an_older_layout_one_database_indexes_existing_notices() {
     a.library.tell("shelf", "one", "pending").await.unwrap();
     a.exec("DROP INDEX fongo_app_notices_rev").await;
     a.exec("DROP INDEX fongo_app_seen_conflicts").await;
+    a.exec("DROP INDEX fongo_app_unread").await;
     let original = a.notices().await;
     let reopened = open(a.dir, a.credentials).await;
     assert_eq!(
@@ -1184,6 +1185,28 @@ async fn reopening_an_older_layout_one_database_indexes_existing_notices() {
             .await,
         1
     );
+    assert_eq!(
+        reopened
+            .count(
+                "SELECT count(*) FROM pragma_index_list('fongo_app_notices')
+            WHERE name = 'fongo_app_unread' AND partial = 1"
+            )
+            .await,
+        1
+    );
+    assert_eq!(reopened.unseen().await, 1);
+    reopened
+        .library
+        .mark_seen_if_unchanged(&original)
+        .await
+        .unwrap();
+    assert_eq!(reopened.unseen().await, 0);
+    reopened
+        .library
+        .tell("shelf", "one", "updated")
+        .await
+        .unwrap();
+    assert_eq!(reopened.unseen().await, 1);
 }
 
 #[tokio::test]

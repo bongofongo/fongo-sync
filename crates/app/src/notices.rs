@@ -638,6 +638,13 @@ pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     ))
     .execute(&mut *conn)
     .await?;
+    // Acknowledged conflicts can remain until the next conflict arrives.
+    // Count and page unread candidates without scanning that history.
+    sqlx::query(&format!(
+        "CREATE INDEX IF NOT EXISTS main.fongo_app_unread ON {NOTICES} (id) WHERE seen < rev"
+    ))
+    .execute(&mut *conn)
+    .await?;
     // Only acknowledged conflicts can be evicted. The unread backlog
     // is unbounded and need not occupy this index.
     sqlx::query(&format!(
@@ -1366,10 +1373,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[tokio::test]
-    async fn saving_a_conflict_does_not_scan_the_unread_backlog() {
-        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
-        create(&mut conn).await.unwrap();
+    async fn count_instructions(conn: &mut SqliteConnection) -> Arc<AtomicUsize> {
         let work = Arc::new(AtomicUsize::new(0));
         let counter = work.clone();
         conn.lock_handle()
@@ -1379,6 +1383,61 @@ mod tests {
                 counter.fetch_add(1, Ordering::Relaxed);
                 true
             });
+        work
+    }
+
+    /// Marking a large conflict backlog seen leaves the rows in place
+    /// until another conflict arrives. A fresh count should visit only
+    /// unread candidates.
+    #[tokio::test]
+    async fn refreshing_the_badge_skips_acknowledged_history() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        create(&mut conn).await.unwrap();
+        let work = count_instructions(&mut conn).await;
+        let mut costs = Vec::new();
+        for count in [100, 10000] {
+            sqlx::query(
+                r#"WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
+                INSERT OR IGNORE INTO fongo_app_notices (id, kind, key, rev, seen, at, data)
+                SELECT n, 'conflict', n, 1, 1, 0, '{"told":"conflict","collection":"books",
+                    "field":"title","remote_won":false}' FROM rows"#,
+            )
+            .bind(count)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE fongo_app_notices SET seen = 0, rev = 2 WHERE id = ?")
+                .bind(count)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            set_version(&mut conn, 2).await.unwrap();
+            work.store(0, Ordering::Relaxed);
+            assert_eq!(
+                unseen(&mut conn, None).await.unwrap(),
+                Unseen {
+                    version: 2,
+                    count: 1
+                }
+            );
+            let refresh = work.swap(0, Ordering::Relaxed);
+            mark_on(&mut conn, Mark::UpTo(2)).await.unwrap();
+            let mark = work.load(Ordering::Relaxed);
+            costs.push((refresh, mark));
+            assert_eq!(unseen(&mut conn, None).await.unwrap().count, 0);
+        }
+        eprintln!("SQLite instructions for refresh and mark at 100 and 10,000 notices: {costs:?}");
+        assert!(
+            costs[1].0 <= costs[0].0 * 2 && costs[1].1 <= costs[0].1 * 2,
+            "{costs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_a_conflict_does_not_scan_the_unread_backlog() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        create(&mut conn).await.unwrap();
+        let work = count_instructions(&mut conn).await;
         let mut costs = Vec::new();
         for count in [300, 10000] {
             sqlx::query("DELETE FROM fongo_app_notices")
@@ -1423,15 +1482,7 @@ mod tests {
     async fn a_short_notice_page_does_not_scan_the_whole_history() {
         let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
         create(&mut conn).await.unwrap();
-        let work = Arc::new(AtomicUsize::new(0));
-        let counter = work.clone();
-        conn.lock_handle()
-            .await
-            .unwrap()
-            .set_progress_handler(1, move || {
-                counter.fetch_add(1, Ordering::Relaxed);
-                true
-            });
+        let work = count_instructions(&mut conn).await;
         let mut costs = Vec::new();
         for count in [100, 10000] {
             sqlx::query(
@@ -1466,15 +1517,7 @@ mod tests {
         let mut conn = library.connect().await.unwrap();
         create(&mut conn).await.unwrap();
         let mut badge = library.notices_changed();
-        let work = Arc::new(AtomicUsize::new(0));
-        let counter = work.clone();
-        conn.lock_handle()
-            .await
-            .unwrap()
-            .set_progress_handler(1, move || {
-                counter.fetch_add(1, Ordering::Relaxed);
-                true
-            });
+        let work = count_instructions(&mut conn).await;
         let mut costs = Vec::new();
         for (revision, count) in [(1, 10), (2, 10000)] {
             sqlx::query("WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
