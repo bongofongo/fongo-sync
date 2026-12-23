@@ -1797,6 +1797,10 @@ async fn replacement_edit_checks_the_locked_schema_and_delivers_deletions() {
         let report = a
             .library
             .edit_with_replacements(id, now, None, async |conn| {
+                // Temporary staging tables do not change capture in main.
+                sqlx::query("CREATE TEMP TABLE staging(id INTEGER)")
+                    .execute(&mut *conn)
+                    .await?;
                 sqlx::query("PRAGMA recursive_triggers = OFF")
                     .execute(&mut *conn)
                     .await?;
@@ -1832,4 +1836,46 @@ async fn replacement_edit_checks_the_locked_schema_and_delivers_deletions() {
         assert_eq!(titles(a).await, ["winner"]);
         assert_eq!(titles(b).await, ["winner"], "{kind}");
     }
+}
+
+/// A unique index can exist for just the statement it constrains. The
+/// schema at collection alone cannot tell which row the edit displaced.
+#[tokio::test]
+async fn replacement_edit_delivers_deletes_even_if_the_index_is_gone() {
+    let server = TestServer::new();
+    let devices = shelves(&server, "short-lived-index", 2).await;
+    let [a, b] = devices.as_slice() else {
+        unreachable!()
+    };
+    a.exec("INSERT INTO books VALUES (1,'one',1),(2,'two',2)")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    a.library
+        .edit_with_replacements(
+            a.credentials.library_id(),
+            || server.time(),
+            None,
+            async |conn| {
+                sqlx::query("PRAGMA recursive_triggers = OFF")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("CREATE UNIQUE INDEX only_during_import ON books(abs(year))")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("UPDATE OR REPLACE books SET year=-1 WHERE id=2")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("DROP INDEX only_during_import")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(titles(a).await, ["two"]);
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(titles(b).await, ["two"]);
 }

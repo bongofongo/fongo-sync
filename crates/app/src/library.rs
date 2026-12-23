@@ -565,6 +565,12 @@ pub(crate) async fn guarded_edit<T>(
     Ok(saved)
 }
 
+async fn main_schema_version(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("PRAGMA main.schema_version")
+        .fetch_one(conn)
+        .await
+}
+
 async fn foreign_keys(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("PRAGMA foreign_keys")
         .fetch_one(conn)
@@ -599,7 +605,7 @@ pub(crate) enum Step {
     /// Compare all registered tables with their images while capture is running.
     Rescan,
     /// Collect an edit, scanning if replacements could bypass capture.
-    Replace,
+    Replace { schema_before: Option<i64> },
     /// Collect every row waiting, in the migrations' transaction.
     CollectAll,
     /// Resume capture, suspended for the migrations, with what they wrote as the baseline.
@@ -1052,11 +1058,13 @@ impl<H: Hooks> Library<H> {
     /// Runs a bulk edit that can replace rows, then collects all pending
     /// edits in the same write transaction. Requires an active library
     /// that has synced. The callback and rollback rules are the same as
-    /// [`Self::edit_and_rescan`]. Use the connection for data edits only.
+    /// [`Self::edit_and_rescan`]. An import can create and drop a unique
+    /// index around its data edits. Leave table migrations to [`Self::open`].
     ///
     /// Checks [`Replica::replace_capture`] under the write lock. If trigger
-    /// definitions are stale or any registered table has an unsupported
-    /// unique index, scans all registered tables. Otherwise collects only
+    /// definitions are stale, any registered table has an unsupported
+    /// unique index, or the main schema version changed during the edit,
+    /// scans all registered tables. Otherwise collects only
     /// pending edits. The callback can change recursive triggers, so the
     /// decision does not rely on their final setting. Use this only when
     /// missing local rows should be sent as deletions.
@@ -1070,8 +1078,16 @@ impl<H: Hooks> Library<H> {
         scheduler: Option<&Scheduler>,
         edit: impl AsyncFnOnce(&mut SqliteConnection) -> Result<(), sqlx::Error>,
     ) -> Result<Collected, SyncError> {
-        self.bulk_edit(Step::Replace, library, now, scheduler, edit)
-            .await
+        self.bulk_edit(
+            Step::Replace {
+                schema_before: None,
+            },
+            library,
+            now,
+            scheduler,
+            edit,
+        )
+        .await
     }
 
     async fn bulk_edit(
@@ -1117,19 +1133,19 @@ impl<H: Hooks> Library<H> {
     pub(crate) async fn file_step(
         &self,
         conn: &mut SqliteConnection,
-        step: Step,
+        mut step: Step,
         library: LibraryId,
         now: impl Fn() -> u64,
         scheduler: Option<&Scheduler>,
         edit: impl AsyncFnOnce(&mut SqliteConnection) -> Result<(), SyncError>,
     ) -> Result<Collected, SyncError> {
-        let database = |error| match step {
+        let database = move |error| match step {
             Step::Prepare => SyncError::Prepare(Problem::of_sql(error)),
             _ => SyncError::Database(error),
         };
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(database)?;
         let hold = self.pacer.begin();
-        let kernel = if matches!(step, Step::Rescan | Step::Replace) {
+        let kernel = if matches!(step, Step::Rescan | Step::Replace { .. }) {
             // An unrelated library is off even if capture is suspended.
             // Report kernel incompatibilities before client layout errors.
             let membership = require_synced(&mut tx, library).await;
@@ -1154,6 +1170,9 @@ impl<H: Hooks> Library<H> {
             fongo_sync_client::cursor(&mut tx, library)
                 .await
                 .map_err(SyncError::Client)?;
+            if let Step::Replace { schema_before } = &mut step {
+                *schema_before = Some(main_schema_version(&mut tx).await.map_err(database)?);
+            }
             edit(&mut tx).await?;
             Kernel::Current
         } else {
@@ -1410,7 +1429,12 @@ impl<H: Hooks> Library<H> {
             replica.record_max_envelope(conn, max).await?;
             return Ok(collected);
         }
-        if matches!(step, Step::Replace) {
+        if let Step::Replace { schema_before } = step {
+            // An index used during the edit may already be gone. Include
+            // the before hook, but ignore changes to temporary objects.
+            if schema_before != Some(main_schema_version(conn).await?) {
+                return replica.rescan(conn).await;
+            }
             let capture = replica.replace_capture(conn).await?;
             if capture.stale_collections.is_empty() && capture.unsupported_indexes.is_empty() {
                 return replica.collect_reported(conn).await;

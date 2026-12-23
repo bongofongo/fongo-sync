@@ -455,13 +455,18 @@ let report = library.edit_with_replacements(library_id, now, Some(&scheduler), a
 }).await?;
 ```
 
-Use the supplied connection for data edits only and let the library commit.
+Use the supplied connection and let the library commit. An import can create
+a unique index for its data edits and drop it before returning. Leave
+table migrations to `Library::open`.
 The callback runs under SQLite’s write lock after the schema check. The
 library then collects all pending edits, including unrelated ones. If
 any registered table has stale capture definitions or an unsupported
-unique index, it scans all registered tables first. This applies even
-with recursive triggers on at the end of the callback, since they could
-have been off during a write.
+unique index, it scans all registered tables first. It also scans if the
+main schema version changed during the edit or the pre-collection hook.
+This catches deletions through indexes already dropped by the time capture
+is checked. Temporary staging tables alone do not trigger a scan.
+These checks apply even with recursive triggers on at the end of the
+callback, since they could have been off during a write.
 
 Use this method only when the resulting rows, including any cascading
 deletes, reflect the intended changes. To force a scan for earlier missed
