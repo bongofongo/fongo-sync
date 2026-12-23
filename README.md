@@ -789,6 +789,12 @@ The move transaction repeats the check in case the database changed during
 registration. A destination already registered stays saved alongside the current
 identity so an updated app can finish the move without creating another library.
 
+Moves also require active change capture. If a check reports
+`MembershipError::Kernel(Error::Suspended)`, finish any schema migration first.
+For interrupted capture or a missing trigger, call `Library::settle` to resume
+capture and collect edits, then retry the move. A hosted remake that already
+stored its approval can continue with `Library::poll_link` in the same process.
+
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
 the settings and write count saved by the service. This leaves pending notifications

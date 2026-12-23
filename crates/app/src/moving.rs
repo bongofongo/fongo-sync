@@ -53,6 +53,9 @@ impl<H: Hooks> Library<H> {
     /// this device away from the devices that sync with it, as a second remake would from those
     /// that followed the first ([`MembershipError::StillServed`]).
     ///
+    /// Capture must be running so that the move can resend the replica. If
+    /// capture was interrupted, [`Library::settle`] can resume it before retrying.
+    ///
     /// The new credentials are stored beside the device's own ([`CredentialStore::store_next`])
     /// before the server is asked, and the database is moved ([`fongo_sync_client::move_to_library`])
     /// only once the server registered them; then they become the device's own
@@ -285,19 +288,29 @@ impl<H: Hooks> Library<H> {
 
     /// Check before registering a destination and again under the write lock.
     /// A move with no client state, or one already committed, skips resend,
-    /// so the client may never have to read the registry itself.
+    /// so the client may never have to read the registry itself. Check the
+    /// registry first so a newer version is reported even with capture off.
     pub(crate) async fn check_move(
         &self,
         conn: &mut SqliteConnection,
     ) -> Result<(), MembershipError> {
         match self.replica().installed(conn).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(MembershipError::Off),
+            Ok(true) => {}
+            Ok(false) => return Err(MembershipError::Off),
             Err(KernelError::NewerLayout { found, .. }) => {
-                Err(MembershipError::NewerKernel { found })
+                return Err(MembershipError::NewerKernel { found });
             }
-            Err(error) => Err(MembershipError::Kernel(error)),
+            Err(error) => return Err(MembershipError::Kernel(error)),
         }
+        if self
+            .replica()
+            .suspended(conn)
+            .await
+            .map_err(MembershipError::Kernel)?
+        {
+            return Err(MembershipError::Kernel(KernelError::Suspended));
+        }
+        Ok(())
     }
 
     /// The move from `current`'s library, under the turn and the sync lock.

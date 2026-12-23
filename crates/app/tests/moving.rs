@@ -1371,6 +1371,85 @@ async fn credentials_whose_first_create_wanted_an_entitlement_give_way_to_a_foll
     }
 }
 
+#[tokio::test]
+async fn suspended_capture_stops_registration_until_edits_can_move() {
+    use fongo_sync_client::sqlite::Error;
+
+    for lost_trigger in [false, true] {
+        let server = Server::default();
+        let (a, b) = pair(&server, "pause-before-move").await;
+        let from = a.on().await;
+        let forced = Remake {
+            force: true,
+            ..asked(from)
+        };
+        if lost_trigger {
+            a.exec("DROP TRIGGER fongo_books_ai").await;
+        } else {
+            a.library
+                .replica()
+                .suspend(&mut a.conn().await)
+                .await
+                .unwrap();
+        }
+        a.add("Romola").await;
+        let requests = server.requests();
+        let result = a.remake_as(&server, forced).await;
+        assert_eq!(server.requests(), requests);
+        assert!(
+            matches!(result, Err(MembershipError::Kernel(Error::Suspended))),
+            "{result:?}"
+        );
+        assert_eq!(a.on().await, from);
+        assert!(!a.next_file().exists());
+
+        a.library.settle().await.unwrap();
+        let code = a
+            .remake_as(&server, forced)
+            .await
+            .unwrap()
+            .credentials
+            .recovery_code();
+        b.follow(&server, &code).await;
+        converge(&[&a, &b], &server).await;
+        assert_eq!(b.titles().await, ["Middlemarch", "Romola"]);
+        assert_eq!(server.libraries().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn suspended_capture_during_registration_keeps_the_new_library_for_retry() {
+    use fongo_sync_client::sqlite::Error;
+    let server = Server::default();
+    let a = shelf("pause-during-create", &["Middlemarch"]).await;
+    let from = a.create(&server).await.credentials.library_id();
+    let forced = Remake {
+        force: true,
+        ..asked(from)
+    };
+    server.hold_on(Endpoint::Create);
+    let pause = async {
+        server.held().await;
+        a.library
+            .replica()
+            .suspend(&mut a.conn().await)
+            .await
+            .unwrap();
+        server.release();
+    };
+    let (result, ()) = tokio::join!(a.remake_as(&server, forced), pause);
+    assert!(matches!(
+        result,
+        Err(MembershipError::Kernel(Error::Suspended))
+    ));
+    assert_eq!(a.on().await, from);
+    let to = a.next().await.credentials.library_id();
+    a.library.settle().await.unwrap();
+    a.finish(to).await.unwrap();
+    assert_eq!(a.on().await, to);
+    assert_eq!(server.libraries().len(), 2);
+}
+
 async fn upgrade_registry(a: &Shelf) -> Registry {
     use fongo_sync_client::sqlite::Replica;
     a.exec("ALTER TABLE books ADD COLUMN review TEXT").await;

@@ -1861,6 +1861,36 @@ async fn a_remake_through_the_site_finishes_only_from_the_library_it_was_started
 }
 
 #[tokio::test]
+async fn suspended_capture_during_a_hosted_remake_keeps_the_grant_for_retry() {
+    use fongo_sync_client::sqlite::Error;
+    let h = Hosting::new();
+    let d = device("paused-remake-link").await;
+    d.linked(&h).await;
+    let old = d.on().await;
+    h.server.delete(old);
+    d.remake_link(&h, old).await.unwrap();
+    let new = *h.site.started().last().unwrap();
+    let mut conn = d.library.connect().await.unwrap();
+    d.library.replica().suspend(&mut conn).await.unwrap();
+    let tokens = h.site.count(Step::Entitlement);
+    h.site.approve();
+    let got = d.settle(&h).await;
+    assert_eq!(h.site.count(Step::Entitlement), tokens);
+    assert!(matches!(
+        got,
+        Err(MembershipError::Kernel(Error::Suspended))
+    ));
+    assert_eq!(d.stage().await, Some(LinkStage::Confirmed));
+    assert_eq!(d.on().await, old);
+
+    d.library.settle().await.unwrap();
+    linked(d.poll(&h).await);
+    assert_eq!(d.on().await, new);
+    assert_eq!(h.site.count(Step::Entitlement), tokens + 1);
+    assert_eq!(h.server.libraries().len(), 2);
+}
+
+#[tokio::test]
 async fn a_newer_registry_during_a_remake_link_stops_before_requesting_entitlement() {
     use fongo_sync_client::sqlite::{Error, Replica};
     let h = Hosting::new();
