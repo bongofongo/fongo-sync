@@ -12,7 +12,8 @@
 //!
 //! What the scheduler knows is held in memory, and a copy of what must survive a restart, the
 //! per-device setting among it, in a file of the state directory the application gives, written
-//! whole: a temporary file, synced, then renamed. Every change is made under a short lock on a
+//! whole by syncing a temporary file and renaming it. On Unix the scheduler then syncs the
+//! directory. Every change is made under a short lock on a
 //! file beside it, after taking in what a scheduler in another process wrote there since this one
 //! last read or wrote it, and written past it, so that two processes of one library, such as a
 //! background service and the application's window, lose neither's changes. A copy that could
@@ -287,7 +288,8 @@ pub enum Status {
 pub enum FileState {
     /// What the scheduler knows, or nothing where it knows nothing worth keeping.
     Written,
-    /// Less than the scheduler knows: the last write failed. It is tried again at every ask.
+    /// The last write failed, possibly after the file became visible but before
+    /// its directory was synced. The scheduler retries at the next ask.
     NotWritten,
     /// Something the scheduler could not read whole: what it could not read was taken as
     /// automatic sync off, the reading that syncs least. The next write replaces it.
@@ -602,9 +604,10 @@ impl Scheduler {
 
     /// Turns automatic sync on or off for this device alone. Off, the device syncs only when
     /// asked. [`Scheduler::forget`] forgets the setting. The setting holds from now on even where
-    /// it could not be written, which the error says, and is written again at the next ask,
-    /// unless a scheduler in another process writes the file first, whose schedule is then taken
-    /// in instead. It cannot be changed while [`SCHEDULE_FILE`] is a newer build's
+    /// it could not be written, which the error says. Repeating the call or checking
+    /// for a due sync retries the write. If another process writes first, its schedule
+    /// is taken in before applying any new setting. It cannot be changed while
+    /// [`SCHEDULE_FILE`] is a newer build's
     /// ([`FileState::Newer`]) or another library's ([`FileState::LeftBehind`]).
     pub async fn set_automatic(&self, on: bool) -> std::io::Result<()> {
         self.locked(move |s, lock| s.set_automatic_under(on, lock))
@@ -623,7 +626,7 @@ impl Scheduler {
             self.publish(&state);
             return Err(std::io::Error::other(refused));
         }
-        if state.kept.only_when_asked != on {
+        if state.kept.only_when_asked != on && state.file != FileState::NotWritten {
             self.publish(&state);
             return Ok(());
         }
@@ -1141,20 +1144,19 @@ impl Scheduler {
             library: Some(state.library),
             ..state.kept.clone()
         };
-        match write(&self.shared.dir, &kept) {
-            Ok(bytes) => {
-                state.file = FileState::Written;
-                state.file_generation = kept.generation;
-                state.last_seen = Some(bytes);
-                state.named = true;
-                state.kept.forgotten = false;
-                Ok(())
-            }
-            Err(error) => {
-                state.file = FileState::NotWritten;
-                Err(error)
-            }
-        }
+        state.file = FileState::NotWritten;
+        let bytes = write(&self.shared.dir, &kept)?;
+        // The rename is visible even if syncing the directory fails. Remember
+        // these bytes so the next refresh retries instead of treating our own
+        // file as a successful write by another process.
+        state.file_generation = kept.generation;
+        state.last_seen = Some(bytes);
+        state.named = true;
+        #[cfg(unix)]
+        std::fs::File::open(&self.shared.dir)?.sync_all()?;
+        state.kept.forgotten = false;
+        state.file = FileState::Written;
+        Ok(())
     }
 
     fn publish(&self, state: &State) {

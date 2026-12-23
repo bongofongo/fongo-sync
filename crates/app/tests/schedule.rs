@@ -3373,3 +3373,59 @@ fn opening_a_scheduler_preserves_old_files_with_similar_names() {
         assert!(dir.join(name).exists(), "{name}");
     }
 }
+
+/// The directory can allow a rename but deny the open for its final sync.
+/// Seeing our own renamed file again must not count as a successful retry.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_visible_schedule_still_needs_its_directory_sync() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "directory-sync", base()).await;
+    d.scheduler.notified();
+    let original = std::fs::metadata(&d.dir).unwrap().permissions();
+    std::fs::set_permissions(&d.dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let saved = d.scheduler.set_automatic(false).await;
+    let visible = kept(&d);
+    let first = d.scheduler.health().borrow().file;
+    let off = d.idle_sync().await;
+    let second = d.scheduler.health().borrow().file;
+    let retried = kept(&d);
+    std::fs::set_permissions(&d.dir, original).unwrap();
+
+    assert_eq!(visible["only_when_asked"], true);
+    assert_eq!(
+        saved.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(first, FileState::NotWritten);
+    assert_eq!(off, IfDue::Off);
+    assert_eq!(second, FileState::NotWritten);
+    assert!(retried["generation"].as_u64().unwrap() > visible["generation"].as_u64().unwrap());
+    assert_eq!(d.idle_sync().await, IfDue::Off);
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+    assert!(kept(&d)["generation"].as_u64().unwrap() > retried["generation"].as_u64().unwrap());
+    d.scheduler.set_automatic(true).await.unwrap();
+    assert_eq!(d.schedule().await.why, Some(Due::Notified));
+    assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+}
+
+/// An app may retry a failed preference save before the next sync check.
+#[tokio::test]
+async fn repeating_an_unsaved_setting_retries_the_write() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "retry-preference", base()).await;
+    let read_only = ReadOnly::new(&d.dir);
+    assert!(d.scheduler.set_automatic(false).await.is_err());
+    assert!(d.scheduler.set_automatic(false).await.is_err());
+    drop(read_only);
+    d.scheduler.set_automatic(false).await.unwrap();
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+    assert_eq!(kept(&d)["only_when_asked"], true);
+    let written = d.file();
+    d.scheduler.set_automatic(false).await.unwrap();
+    assert_eq!(d.file(), written);
+    d.reopen("1.0");
+    assert_eq!(d.idle_sync().await, IfDue::Off);
+}

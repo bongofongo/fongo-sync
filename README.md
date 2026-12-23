@@ -873,6 +873,12 @@ removed regardless of which process saves its result first. Pass sync results
 to `Run::end` for this behavior. An explicit `Scheduler::stop` reports a new
 refusal outside a sync and replaces the previous reason.
 
+On Unix the scheduler syncs the state directory after replacing the schedule
+file. If that step fails, the new file can already be visible while health
+reports `FileState::NotWritten`. The setting still applies in memory. Calling
+`Scheduler::set_automatic` again with the same value retries the save, as
+does the next automatic sync check.
+
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
 the settings and write count saved by the service. This leaves pending notifications
