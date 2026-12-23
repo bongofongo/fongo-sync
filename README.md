@@ -500,10 +500,14 @@ collections alike but for letter case, since SQLite compares trigger names witho
 install or resume where a trigger of the application's has the name of a capture trigger it would
 make.
 
-The application's own triggers on synced tables run for the kernel's writes as for its own. What
-one writes to a synced table as part of the application's write is captured and sent with that
-write, once. What one writes while the kernel applies a change or removes a row found to be one
-with another is not captured and is never sent: it stays on that replica, which then shows
+The application's own triggers on synced tables run for the kernel's writes as for its own.
+If a `BEFORE` trigger skips an insert, update or delete with `RAISE(IGNORE)`, or a constraint
+skips a write with `ON CONFLICT IGNORE`, the row waits in `Applied::held`. A later apply
+retries the write, even with no new changes.
+
+What a trigger writes to a synced table as part of the application's write is captured and
+sent with that write, once. What it writes while the kernel applies a change or removes a
+row found to be one with another is not captured and is never sent: it stays on that replica, which then shows
 something the others do not. A trigger on a synced table may therefore write to synced tables
 only what the kernel writes there itself when it applies the same change. The case that arises is
 a trigger that, when a row is deleted, sets to NULL the references to it that the registry

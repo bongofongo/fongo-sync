@@ -689,6 +689,9 @@ impl Replica {
             )
         };
         match db.exec(&sql, &params) {
+            // A constraint with ON CONFLICT IGNORE or a trigger with RAISE(IGNORE)
+            // can leave no row. Do not give that row a mapping.
+            Ok(0) => return Ok(false),
             Ok(_) => {}
             Err(e) if refused(&e) => return Ok(false),
             Err(e) => return Err(e),
@@ -887,6 +890,9 @@ impl Replica {
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
             match db.exec(&sql, &tables::key_params(db, c, &key)?) {
+                // A trigger can skip the delete. Keep the mapping while the row remains,
+                // but release it if the row was already gone, e.g. through a cascade.
+                Ok(0) if tables::read_row(db, c, &key)?.is_some() => return Ok(false),
                 Ok(_) => {}
                 Err(e) if refused(&e) => return Ok(false),
                 Err(e) => return Err(e),

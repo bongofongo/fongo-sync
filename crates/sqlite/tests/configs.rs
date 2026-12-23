@@ -368,6 +368,98 @@ async fn editing_another_field_after_deleting_a_target_preserves_a_remote_reassi
     assert_eq!(rows, ["new on kept"]);
 }
 
+/// A BEFORE trigger may skip a write without returning an error. The mapping must still
+/// describe the row on disk, so a later apply can retry without another delivery.
+async fn ignored_write(operation: &str, statement: &str, before: &[&str], after: &[&str]) {
+    let world = World::new(5);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    if !before.is_empty() {
+        peers[0]
+            .run("INSERT INTO items VALUES (1, 'a', 'old')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+    }
+    peers[1]
+        .run(&format!(
+            "CREATE TRIGGER skip_write BEFORE {operation} ON items BEGIN SELECT RAISE(IGNORE); END"
+        ))
+        .await;
+    peers[0].run(statement).await;
+    let changes = peers[0].push(&mut hub).await;
+    let applied = peers[1].apply(&changes).await;
+    assert_eq!(applied.held.len(), 1, "{applied:?}");
+    assert!(applied.touched.is_empty(), "{applied:?}");
+    assert_eq!(peers[1].lines(ITEM_ROWS).await, before);
+    assert_eq!(
+        peers[1].int("SELECT count(*) FROM fongo_ids").await,
+        before.len() as i64
+    );
+    peers[1].run("DROP TRIGGER skip_write").await;
+    let retried = peers[1].apply(&[]).await;
+    assert!(retried.held.is_empty(), "{retried:?}");
+    assert_eq!(retried.touched.len(), 1);
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, after);
+}
+
+#[tokio::test]
+async fn an_ignored_insert_waits_without_taking_an_id() {
+    ignored_write(
+        "INSERT",
+        "INSERT INTO items VALUES (1, 'a', 'new')",
+        &[],
+        &["a new"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_ignored_update_waits_without_changing_the_image() {
+    ignored_write(
+        "UPDATE",
+        "UPDATE items SET title = 'new'",
+        &["a old"],
+        &["a new"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_ignored_delete_waits_without_giving_up_the_id() {
+    ignored_write("DELETE", "DELETE FROM items", &["a old"], &[]).await;
+}
+
+/// A local-only unique column can refuse an arriving row without raising a constraint error.
+#[tokio::test]
+async fn an_insert_skipped_by_a_unique_constraint_waits_for_the_value() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT,
+                     slot INTEGER DEFAULT 1 UNIQUE ON CONFLICT IGNORE)",
+    ];
+    let world = World::new(5);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'old', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (2, 'b', 'new', 2)")
+        .await;
+    let changes = peers[0].push(&mut hub).await;
+    let applied = peers[1].apply(&changes).await;
+    assert_eq!(applied.held.len(), 1, "{applied:?}");
+    assert!(applied.touched.is_empty());
+    assert_eq!(peers[1].lines(ITEM_ROWS).await, ["a old"]);
+    peers[1].run("UPDATE items SET slot = 2").await;
+    assert!(peers[1].apply(&[]).await.held.is_empty());
+    assert_eq!(
+        same_everywhere(&mut peers, ITEM_ROWS).await,
+        ["a old", "b new"]
+    );
+}
+
 // What the application's triggers write while the kernel writes is not captured. These two
 // state that limit: the write stays on the replica whose trigger made it and is never sent.
 
