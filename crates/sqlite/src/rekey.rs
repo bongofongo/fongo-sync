@@ -406,7 +406,7 @@ fn fifteen(parts: &[Value]) -> bool {
 fn holds_real(table: &str) -> String {
     format!(
         "({table}.key GLOB '*[.eE]*'
-          AND EXISTS (SELECT 1 FROM json_each({table}.key) WHERE type = 'real'))"
+          AND EXISTS (SELECT 1 FROM main.json_each({table}.key) WHERE type = 'real'))"
     )
 }
 

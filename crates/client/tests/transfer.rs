@@ -351,6 +351,10 @@ async fn file_status_checks_each_reference_once_per_call() {
 async fn file_status_matches_both_queues_across_pages() {
     let (server, [mut a, _]) = blob_server().await;
     a.sync(&server).await.unwrap();
+    sqlx::query("CREATE TEMP VIEW json_each AS SELECT 1 AS value")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
     let library = a.credentials.library_id();
     let mut files: Vec<_> = (0..1025u32)
         .map(|n| FileRef::of(&n.to_be_bytes()))

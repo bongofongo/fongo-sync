@@ -902,7 +902,7 @@ pub async fn file_status(
             for queue in [Queue::Uploads, Queue::Downloads] {
                 let rows = sqlx::query(&format!(
                     "SELECT {}, wanted.key AS position
-                     FROM json_each(?1) AS wanted CROSS JOIN main.{} AS q
+                     FROM main.json_each(?1) AS wanted CROSS JOIN main.{} AS q
                      WHERE q.library = ?2 AND q.hash = substr(?3, 1 + wanted.key * 32, 32)
                        AND q.size = wanted.value",
                     columns(queue),

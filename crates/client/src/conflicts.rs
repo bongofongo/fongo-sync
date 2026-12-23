@@ -145,7 +145,7 @@ pub(crate) async fn pending(
     let mut rows = sqlx::query(
         "SELECT batch, collection, gid, key, field, base, local, remote, remote_won, id
            FROM main.fongo_client_conflicts
-          WHERE library = ?1 AND (batch > id OR batch NOT IN (SELECT value FROM json_each(?2)))
+          WHERE library = ?1 AND (batch > id OR batch NOT IN (SELECT value FROM main.json_each(?2)))
           UNION ALL
          SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, max(id)
            FROM main.fongo_client_conflicts WHERE library = ?1

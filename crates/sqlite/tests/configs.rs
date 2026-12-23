@@ -3212,6 +3212,11 @@ async fn an_identity_added_later_joins_rows_that_already_share_it() {
         .run("INSERT INTO books (title, isbn) VALUES ('C1', '9')")
         .await;
     settle(&mut peers, &mut hub).await;
+    // One connection also has a scratch view named after SQLite's
+    // table function for enumerating declared collections.
+    peers[0]
+        .run("CREATE TEMP VIEW json_each AS SELECT 1 AS value")
+        .await;
     for peer in &mut peers {
         peer.checking = false;
         peer.upgrade(books(true)).await;

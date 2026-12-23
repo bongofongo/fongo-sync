@@ -1312,6 +1312,8 @@ async fn temporary_tables_named_as_the_kernels_hide_nothing_from_it() {
             shadows.iter().any(|n| n == "fongo_meta") && shadows.iter().any(|n| n == "fongo_dirty"),
             "{shadows:?}"
         );
+        // A scratch table can also hide SQLite's JSON table function.
+        peer.run("CREATE TEMP TABLE json_each (value TEXT)").await;
         for name in &shadows {
             peer.run(&format!(
                 "CREATE TEMP TABLE {name} AS SELECT * FROM main.{name} WHERE 0"

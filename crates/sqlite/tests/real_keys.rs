@@ -361,6 +361,7 @@ async fn rows_keyed_by_reals_are_sent_found_and_edited_as_themselves() {
         return;
     }
     let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(&mut u.conn, "CREATE TEMP TABLE json_each (value TEXT)").await;
     run(
         &mut u.conn,
         "INSERT INTO p VALUES (0.1 + 0.2, 'a'), (0.3, 'b'), (1.0 / 3, 'c'), (1e15 + 0.5, 'd'),

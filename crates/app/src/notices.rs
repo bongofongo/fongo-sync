@@ -1389,7 +1389,7 @@ async fn mark_batch(conn: &mut SqliteConnection, shown: &[[i64; 2]]) -> Result<u
     }
     Ok(sqlx::query(&format!(
         "UPDATE main.{NOTICES} SET seen = rev WHERE seen < rev AND (id, rev) IN
-         (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1))"
+         (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM main.json_each(?1))"
     ))
     .bind(serde_json::json!(shown).to_string())
     .execute(conn)
@@ -1408,7 +1408,7 @@ async fn unchanged(
     let mut matches = Vec::new();
     sqlx::query(&format!(
         "SELECT shown.key, n.rev, n.at, n.data
-         FROM json_each(?1) AS shown CROSS JOIN main.{NOTICES} AS n
+         FROM main.json_each(?1) AS shown CROSS JOIN main.{NOTICES} AS n
          WHERE n.id = shown.value AND n.seen < n.rev"
     ))
     .bind(serde_json::json!(ids).to_string())
@@ -1461,7 +1461,7 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
                 }
                 changed += sqlx::query(&format!(
                     "UPDATE main.{NOTICES} SET seen = rev WHERE rev <= ?1 AND seen < rev
-                       AND id IN (SELECT value FROM json_each(?2))"
+                       AND id IN (SELECT value FROM main.json_each(?2))"
                 ))
                 .bind(up_to)
                 .bind(serde_json::json!(ids).to_string())
@@ -1500,6 +1500,38 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_temporary_json_each_view_does_not_prevent_acknowledgement() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        create(&mut conn).await.unwrap();
+        sqlx::query("CREATE TEMP VIEW json_each AS SELECT 1 AS value")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        for key in ["one", "two", "three"] {
+            let told = Told::Application {
+                kind: "draft".into(),
+                key: key.into(),
+                data: String::new(),
+            };
+            tell_on(&mut conn, &Telling::of(&told, Again::Retell))
+                .await
+                .unwrap();
+        }
+        let notices = list(&mut conn, None, 3, Listing::Unseen).await.unwrap();
+        mark_on(&mut conn, Mark::Unchanged(&notices[..1]))
+            .await
+            .unwrap();
+        assert_eq!(
+            list(&mut conn, None, 3, Listing::Unseen).await.unwrap(),
+            notices[1..]
+        );
+        mark_on(&mut conn, Mark::UpTo(notices[0].rev))
+            .await
+            .unwrap();
+        assert_eq!(unseen(&mut conn, None).await.unwrap().count, 0);
+    }
 
     #[tokio::test]
     async fn keyless_replays_adopt_a_seen_legacy_conflict_only_once() {
