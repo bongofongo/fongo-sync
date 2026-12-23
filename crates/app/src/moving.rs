@@ -234,7 +234,8 @@ impl<H: Hooks> Library<H> {
     /// Runs [`Self::sync_stored`] when the scheduler for this library says
     /// it is due. Pass the scheduler for the active identity and its server.
     /// If automatic sync is turned off while waiting for the library turn,
-    /// returns [`IfDue::Off`] without starting the sync. A stop or retry
+    /// or a leave has uninstalled sync by then, returns [`IfDue::Off`]
+    /// without starting the sync. A stop or retry
     /// delay that now prevents the attempt returns [`IfDue::NotDue`].
     /// Cancelling while queued counts as no attempt. Once the stored
     /// sync starts, cancellation counts as a failure.
@@ -267,6 +268,7 @@ impl<H: Hooks> Library<H> {
                 &mut conn,
                 self.replica(),
                 Some(&self.turn),
+                || self.sync_lock(),
                 async |_, run| {
                     let synced = self
                         .sync_stored_held(transport, store, now, apply, Some(run.library), |id| {
@@ -301,11 +303,12 @@ impl<H: Hooks> Library<H> {
         switched: impl FnOnce(LibraryId),
     ) -> Result<Synced, SyncError> {
         let _turn = self.turn.lock().await;
+        let _lock = self.sync_lock()?;
         self.sync_stored_held(transport, store, now, apply, None, switched)
             .await
     }
 
-    /// The caller holds the library turn.
+    /// The caller holds the library turn and sync lock.
     async fn sync_stored_held<T: Transport, S: CredentialStore, A: Apply>(
         &self,
         transport: &T,
@@ -315,7 +318,6 @@ impl<H: Hooks> Library<H> {
         expected: Option<LibraryId>,
         switched: impl FnOnce(LibraryId),
     ) -> Result<Synced, SyncError> {
-        let _lock = self.sync_lock()?;
         let identity = |e| SyncError::Identity(Box::new(e));
         let current = store
             .load()

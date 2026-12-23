@@ -2060,3 +2060,50 @@ async fn a_busy_leave_with_a_locked_keychain_preserves_the_device() {
         assert!(keychain.names().is_empty());
     }
 }
+
+/// A leave removes the identity before uninstalling capture. Hold a writer
+/// so an automatic job sees the old tables and queues behind that leave.
+#[tokio::test]
+async fn a_stored_sync_queued_behind_leave_returns_off_without_a_retry() {
+    use fongo_sync_app::{IfDue, Scheduler, Status};
+
+    let server = TestServer::new();
+    let shelf = shelf("queued-behind-leave", &["Middlemarch"]).await;
+    let id = shelf
+        .create(&server)
+        .await
+        .unwrap()
+        .credentials
+        .library_id();
+    let scheduler = Scheduler::new(&shelf.dir, id, "1");
+    let mut health = scheduler.health();
+    let requests = server.requests();
+    let mut conn = shelf.conn().await;
+    let writer = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let queued = async {
+        shelf.store.removed.notified().await;
+        let mut apply = ();
+        let sync = shelf.library.sync_stored_if_due(
+            &scheduler,
+            &server,
+            &shelf.store,
+            || server.time(),
+            &mut apply,
+        );
+        tokio::pin!(sync);
+        tokio::select! {
+            result = &mut sync => panic!("sync did not wait for leave: {result:?}"),
+            result = health.wait_for(|h| h.status == Status::Syncing) => { drop(result.unwrap()); }
+        }
+        writer.commit().await.unwrap();
+        sync.await
+    };
+    let (left, outcome) = tokio::join!(shelf.library.leave(&shelf.store), queued);
+    left.unwrap();
+    assert!(matches!(outcome, Ok(IfDue::Off)), "{outcome:?}");
+    assert_eq!(server.requests(), requests);
+    assert_eq!(health.borrow().status, Status::Off);
+    assert_eq!(health.borrow().ended_at, None);
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert_eq!(shelf.titles().await, ["Middlemarch"]);
+}

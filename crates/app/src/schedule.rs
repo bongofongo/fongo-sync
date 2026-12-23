@@ -526,7 +526,8 @@ impl Scheduler {
     where
         E: SyncFailure + From<sqlite::Error>,
     {
-        self.sync_if_due_with_turn(conn, replica, None, sync).await
+        self.sync_if_due_with_turn(conn, replica, None, || Ok(None), sync)
+            .await
     }
 
     /// A stored sync waits for the library turn before taking its starting
@@ -536,6 +537,7 @@ impl Scheduler {
         conn: &mut SqliteConnection,
         replica: &Replica,
         turn: Option<&tokio::sync::Mutex<()>>,
+        lock: impl FnOnce() -> Result<Option<crate::SyncLock>, E>,
         sync: impl AsyncFnOnce(&mut SqliteConnection, &mut Run) -> Result<T, E>,
     ) -> Result<IfDue<T>, E>
     where
@@ -589,8 +591,29 @@ impl Scheduler {
         } else {
             None
         };
-        let mut run = run.started(conn, replica).await;
+        // A leave on this opening or another could complete between
+        // admission and acquiring both locks. The starting mark checks
+        // for the kernel tables without another schema scan.
+        let sync_lock = match lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                drop(guard);
+                let result = Err(error);
+                run.end(&result).await;
+                return result;
+            }
+        };
+        let mark = replica.mark(conn).await;
+        if guard.is_some() && matches!(mark, Err(sqlite::Error::NotInstalled)) {
+            self.set_installed(false);
+            drop(sync_lock);
+            drop(guard);
+            run.finish(Some(Ended::NoAttempt), None).await;
+            return Ok(IfDue::Off);
+        }
+        let mut run = run.started(mark);
         let result = sync(conn, &mut run).await;
+        drop(sync_lock);
         drop(guard);
         run.end_with_collection(&result, conn, replica).await;
         result.map(IfDue::Ran)
@@ -687,7 +710,7 @@ impl Scheduler {
             }
             self.start(&mut state, self.now())
         };
-        Some(run.started(conn, replica).await)
+        Some(run.started(replica.mark(conn).await))
     }
 
     /// Turns automatic sync on or off for this device alone. Off, the device syncs only when
@@ -1220,10 +1243,14 @@ impl Scheduler {
         replica: &Replica,
     ) -> Result<bool, sqlite::Error> {
         let installed = replica.installed_state(conn).await? != Installed::Absent;
+        self.set_installed(installed);
+        Ok(installed)
+    }
+
+    fn set_installed(&self, installed: bool) {
         let mut state = self.state();
         state.installed = Some(installed);
         self.publish(&state);
-        Ok(installed)
     }
 
     fn start(&self, state: &mut State, now: i64) -> Run {
@@ -1665,8 +1692,8 @@ pub struct Run {
 }
 
 impl Run {
-    async fn started(mut self, conn: &mut SqliteConnection, replica: &Replica) -> Self {
-        self.started = match replica.mark(conn).await {
+    fn started(mut self, mark: Result<Mark, sqlite::Error>) -> Self {
+        self.started = match mark {
             Ok(mark) => Some(Start {
                 mark,
                 examined: false,
