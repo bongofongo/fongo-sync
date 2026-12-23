@@ -354,12 +354,14 @@ pub(crate) async fn complete(
 ) -> Result<bool, Error> {
     let done = sqlx::query(
         "DELETE FROM main.fongo_client_uploads
-          WHERE library = ? AND hash = ? AND size = ? AND (lease_owner IS NULL OR lease_until <= ?)",
+          WHERE library = ? AND hash = ? AND size = ?
+            AND (lease_owner IS NULL OR lease_until <= ? OR lease_until > ?)",
     )
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
     .bind(at(now))
+    .bind(lease_end(now))
     .execute(&mut *conn)
     .await?
     .rows_affected();
@@ -394,7 +396,17 @@ pub(crate) async fn forget(
 }
 
 /// Seconds a run's hold on a file lasts unless renewed; a run that crashed holds it no longer.
-pub(crate) const LEASE_SECS: u64 = 600;
+const LEASE_SECS: u64 = 600;
+
+/// Also the latest possible expiry of a live lease. A later deadline
+/// means the clock went back since that lease was taken or renewed.
+pub(crate) fn lease_end(now: u64) -> i64 {
+    at(now.saturating_add(LEASE_SECS))
+}
+
+pub(crate) fn lease_live(until: i64, now: u64) -> bool {
+    until > at(now) && until <= lease_end(now)
+}
 
 /// What a run that asked for a row's hold found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,10 +433,10 @@ pub(crate) async fn lease(
         "UPDATE main.fongo_client_uploads SET lease_owner = ?1, lease_until = ?2
           WHERE library = ?3 AND hash = ?4 AND size = ?5
             AND (lease_owner IS ?1
-                 OR ((lease_owner IS NULL OR lease_until <= ?6) AND retry_at <= ?6))",
+                 OR ((lease_owner IS NULL OR lease_until <= ?6 OR lease_until > ?2) AND retry_at <= ?6))",
     )
     .bind(&token[..])
-    .bind(at(now.saturating_add(LEASE_SECS)))
+    .bind(lease_end(now))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -546,7 +558,8 @@ pub(crate) fn chunks_of(file: &FileRef) -> u64 {
 /// each page as the exclusive `after` cursor until a page is empty. A zero limit returns no files.
 ///
 /// Each page reads a separate snapshot without claiming files or upgrading tables. A live lease
-/// skips the file. A later scan can pick up newly expired leases and other changes behind the
+/// skips the file. A lease ending more than ten minutes ahead of `now` counts
+/// as expired after a clock correction. A later scan can pick up newly expired leases and other changes behind the
 /// cursor. A candidate may have only some chunks or no longer be present in the store.
 pub async fn recoverable_downloads(
     conn: &mut SqliteConnection,
@@ -565,14 +578,17 @@ pub async fn recoverable_downloads(
         let mut sql = String::from(
             "SELECT hash, size FROM main.fongo_client_downloads
              WHERE library = ? AND partial IS NOT NULL
-               AND (lease_owner IS NULL OR lease_until <= ?)
+               AND (lease_owner IS NULL OR lease_until <= ? OR lease_until > ?)
                AND (accepting != 0 OR chunks_done > 0 OR lease_owner IS NOT NULL)",
         );
         if after.is_some() {
             sql.push_str(" AND (hash, size) > (?, ?)");
         }
         sql.push_str(" ORDER BY hash, size LIMIT ?");
-        let mut query = sqlx::query(&sql).bind(&library.0[..]).bind(at(now));
+        let mut query = sqlx::query(&sql)
+            .bind(&library.0[..])
+            .bind(at(now))
+            .bind(lease_end(now));
         if let Some(file) = &after {
             query = query.bind(&file.hash.0[..]).bind(size_of(file)?);
         }

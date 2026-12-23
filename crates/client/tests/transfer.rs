@@ -2180,6 +2180,30 @@ async fn a_file_another_run_holds_is_left_to_it_until_its_hold_runs_out() {
     assert!(complete(&server, &a, &file));
 }
 
+/// A dropped upload taken while the clock was fast must not prevent a
+/// later run sending the file after the clock has been corrected.
+#[tokio::test]
+async fn a_clock_correction_releases_a_future_upload_lease() {
+    let (server, [mut a, _]) = blob_server().await;
+    let file = a.write("Middlemarch", "cover", &bytes(12, 400)).await;
+    a.sync(&server).await.unwrap();
+    a.download_up_to(&server, 0).await.unwrap();
+    let now = server.time();
+    server.advance(10 * DAY);
+    a.store.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+    let gate = a.store.gate(Step::Open);
+    tokio::select! {
+        result = a.upload(&server) => panic!("upload did not stop: {result:?}"),
+        () = gate.reached() => {}
+    }
+    assert!(a.queue("fongo_client_uploads").await[0].held);
+    assert_eq!(a.upload(&server).await.unwrap().done, 0);
+    server.with(|s| s.now = now);
+    assert_eq!(a.upload(&server).await.unwrap().done, 1);
+    assert!(complete(&server, &a, &file));
+    assert!(a.queue("fongo_client_uploads").await.is_empty());
+}
+
 /// Files the store cannot serve now are left due as they were, with no try counted, and the run
 /// takes the next in their place; once the store can serve them, the next run sends them.
 #[tokio::test]

@@ -539,6 +539,45 @@ async fn offline_recovery_copies_a_complete_unmarked_download_after_expiry() {
     }
 }
 
+/// A writer stopped just before verifying the durable bytes. Correcting
+/// a fast clock must not postpone offline recovery until that date.
+#[tokio::test]
+async fn a_clock_correction_releases_a_future_download_lease() {
+    let (server, mut b, file, data) = scene("future-lease", ONE_CHUNK).await;
+    let now = server.time();
+    server.advance(10 * DAY);
+    let gate = b.store.gate(Step::ReadToEnd);
+    tokio::select! {
+        _ = run_download(&mut b, &server) => panic!("download did not stop"),
+        () = gate.reached() => {}
+    }
+    let library = b.credentials.library_id();
+    let original = b.token(&file).await.unwrap();
+    let before = server.with(|s| s.requests.len());
+    for (time, expected) in [(server.time(), vec![]), (now, vec![file])] {
+        assert_eq!(
+            fongo_sync_client::recoverable_downloads(&mut b.other, library, time, None, 1)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let status = fongo_sync_client::finish_download(
+        &mut b.other,
+        &b.replica,
+        library,
+        &b.store,
+        || now,
+        file,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, FileStatus::Idle);
+    assert_eq!(server.with(|s| s.requests.len()), before);
+    b.holds_only_verified(&file, &data);
+    assert_ne!(b.accept_calls(&file)[0].as_bytes().as_slice(), original);
+}
+
 /// The original publishes after recovery saw the file missing but before
 /// it reopens the marked partial. Keep the writer stopped until recovery
 /// has reconciled the queue on its own.

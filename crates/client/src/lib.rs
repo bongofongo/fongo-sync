@@ -85,7 +85,9 @@
 //! Transfers run on a connection of their own beside [`sync`]; dropping the future cancels one
 //! safely at any point, at the cost of the chunk in flight. A run that ends with an error lets
 //! go of its file and the next run resumes it; a dropped or crashed run holds it for ten minutes,
-//! after which an online transfer starts an unmarked download afresh. To recover
+//! after which an online transfer starts an unmarked download afresh. A lease
+//! ending more than ten minutes ahead of the clock counts as expired, so
+//! correcting a fast clock cannot leave a file held for days. To recover
 //! complete chunks from an expired writer, call [`finish_download`] first. Use
 //! [`recoverable_downloads`] to find candidates after a restart.
 //!

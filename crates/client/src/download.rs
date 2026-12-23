@@ -50,7 +50,9 @@ use sqlx::{Row, SqliteConnection};
 
 use crate::credentials::Credentials;
 use crate::error::Error;
-use crate::queue::{self, FileRefusal, FileStatus, LEASE_SECS, Queue, Queued, at, size_of};
+use crate::queue::{
+    self, FileRefusal, FileStatus, Queue, Queued, at, lease_end, lease_live, size_of,
+};
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
@@ -191,7 +193,7 @@ async fn claim(
         let holder: Option<Vec<u8>> = r.try_get(5)?;
         let until: i64 = r.try_get(6)?;
         let other = holder.as_deref().filter(|h| *h != owner.as_slice());
-        if other.is_some() && until > at(now) {
+        if other.is_some() && lease_live(until, now) {
             return Ok(Claimed::Busy { chunks_done });
         }
         if matches!(selection, Selection::Local) {
@@ -239,7 +241,7 @@ async fn claim(
         .bind(&token.0[..])
         .bind(i64::try_from(chunks_done).map_err(|_| state::corrupt("a chunk count exceeds i64"))?)
         .bind(&owner[..])
-        .bind(at(now.saturating_add(LEASE_SECS)))
+        .bind(lease_end(now))
         .execute(&mut *tx)
         .await?;
         Ok(Claimed::Mine(Claim {
@@ -272,7 +274,7 @@ async fn progress(
     .bind(size_of(file)?)
     .bind(i64::try_from(chunks).map_err(|_| state::corrupt("a chunk count exceeds i64"))?)
     .bind(&run.token[..])
-    .bind(at(run.now().saturating_add(LEASE_SECS)))
+    .bind(lease_end(run.now()))
     .bind(&token.0[..])
     .execute(&mut *conn)
     .await?
@@ -352,12 +354,17 @@ async fn replace_expired(
     source: Expired,
     copy: Option<&Claim>,
 ) -> Result<bool, Error> {
+    // The clock may have changed again while the copy was made. The
+    // update below also requires the exact expiry checked here.
+    if lease_live(source.until, run.now()) {
+        return Ok(false);
+    }
     let chunks = copy.map_or(0, |claim| claim.chunks_done);
     let changed = sqlx::query(&format!(
         "UPDATE main.fongo_client_downloads SET partial = ?5, chunks_done = ?6,
                 lease_owner = NULL, lease_until = 0
-         WHERE {KEY} AND partial IS ?4 AND accepting = 0 AND lease_owner IS ?10
-           AND lease_until = ?7 AND lease_until <= ?8 AND chunks_done = ?9"
+         WHERE {KEY} AND partial IS ?4 AND accepting = 0 AND lease_owner IS ?9
+           AND lease_until = ?7 AND chunks_done = ?8"
     ))
     .bind(&run.library.0[..])
     .bind(&file.hash.0[..])
@@ -366,7 +373,6 @@ async fn replace_expired(
     .bind(copy.map(|claim| &claim.token.0[..]))
     .bind(i64::try_from(chunks).map_err(|_| state::corrupt("a chunk count exceeds i64"))?)
     .bind(source.until)
-    .bind(at(run.now()))
     .bind(
         i64::try_from(source.chunks_done)
             .map_err(|_| state::corrupt("a chunk count exceeds i64"))?,
@@ -391,7 +397,7 @@ async fn mark(
     let (library, owner) = (run.library, run.token);
     write(conn, async |tx: &mut SqliteConnection| {
         let now = run.now();
-        let until = now.saturating_add(LEASE_SECS);
+        let until = lease_end(now);
         if let Some(source) = replace
             && !replace_expired(tx, run, file, source, Some(claim)).await?
         {
@@ -437,7 +443,7 @@ async fn mark(
         .bind(size_of(file)?)
         .bind(&claim.token.0[..])
         .bind(&owner[..])
-        .bind(at(until))
+        .bind(until)
         .execute(&mut *tx)
         .await?;
         Ok(Marked::Yes)

@@ -1191,7 +1191,10 @@ still be working on, because its lease ran out, starts a fresh token; the slow r
 back, finds its token gone, discards its partial file and accepts nothing. A marked row left by a
 crash is finished by the next run, which reads the marked file through again first. So the store
 only ever accepts bytes that were checked whole, whatever the timing of runs on other
-connections or processes; the lease on a row only spares duplicate work.
+connections or processes. A lease only spares duplicate work. Uploads and downloads
+take or renew a lease for ten minutes. If the device clock moves back and a lease
+ends more than ten minutes in the future, the client treats it as expired. This
+also applies when finding and finishing downloads offline.
 
 A file's state is idle (held, not wanted, or on demand and not asked for), waiting to upload,
 waiting to download with its progress, or being downloaded by another run (said by `fetch`),
