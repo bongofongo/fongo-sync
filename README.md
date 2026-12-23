@@ -1350,7 +1350,11 @@ write count, it skips the callback and reports `Status::Off`. A schedule
 preview that finds the tables gone returns `None`. A missing identity while sync is
 still installed remains an error. If a stop or retry delay now prevents
 the queued job from starting, it returns `IfDue::NotDue` with the reason
-and the next allowed check time, if any. A sync already underway can finish.
+and the next allowed check time, if any. If the clock moved back while the
+job waited, a retry or renewal check recorded in the future counts from
+the time the job notices the correction. The scheduler saves that time so
+reopening at the reported deadline does not start another wait. A sync
+already underway can finish.
 
 If you supply your own callback to the scheduler, pass the
 switch to the running scheduler so the destination keeps its own retry

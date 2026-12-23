@@ -614,7 +614,7 @@ impl Scheduler {
         // scheduler reserved while queued, without holding its file lock.
         let guard = if let Some(job) = &turn {
             let guard = job.mutex.lock().await;
-            if let Some(skipped) = self.deferred_after_wait().await {
+            if let Some(skipped) = self.deferred_after_wait(run.epoch).await {
                 drop(guard);
                 run.finish(Some(Ended::NoAttempt), None).await;
                 return Ok(skipped);
@@ -664,16 +664,27 @@ impl Scheduler {
     /// Refresh after acquiring the library turn. A stop or backoff can
     /// supersede an already due job. Its original local write mark may
     /// have changed, so do not reschedule it on the basis of idle time.
-    async fn deferred_after_wait<T>(&self) -> Option<IfDue<T>> {
-        self.locked(|s, lock| s.refresh(lock)).await;
-        let state = self.state();
-        if !automatic(&state) {
+    async fn deferred_after_wait<T>(&self, epoch: u64) -> Option<IfDue<T>> {
+        let Some((now, next)) = self
+            .locked(move |s, lock| {
+                s.refresh(lock);
+                let mut state = s.state();
+                if !automatic(&state) {
+                    return None;
+                }
+                let now = s.now();
+                // A future failure saved while we waited starts its delay now.
+                // Keep that origin so the next check won't restart the delay.
+                // A queued run must leave a replacement schedule untouched.
+                if state.epoch == epoch && normalize(&mut state.kept, now) {
+                    s.keep(&mut state, "could not record when to sync next");
+                }
+                Some((now, s.decide(&state.kept, &state.seen, now)))
+            })
+            .await
+        else {
             return Some(IfDue::Off);
-        }
-        let now = self.now();
-        let mut kept = state.kept.clone();
-        normalize(&mut kept, now);
-        let next = self.decide(&kept, &state.seen, now);
+        };
         if matches!(next.why, Due::Stopped | Due::Retry) && next.at.is_none_or(|at| at > now) {
             return Some(IfDue::NotDue {
                 next_at: next.at,

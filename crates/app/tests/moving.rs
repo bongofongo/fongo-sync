@@ -2291,6 +2291,49 @@ async fn a_queued_job_respects_a_retry_saved_while_it_waited() {
     assert_eq!(next.next_at, Some(31_000));
 }
 
+/// A different process saves a failure while this job waits for the library.
+/// Its clock was a day ahead. The returned deadline must survive a restart.
+#[tokio::test]
+async fn a_queued_job_keeps_the_corrected_deadline_after_a_clock_change() {
+    use fongo_sync_app::{Due, IfDue, SCHEDULE_FILE, Scheduler, Stop};
+
+    for (why, delay) in [(Due::Retry, 30_000), (Due::Stopped, 900_000)] {
+        let server = Server::default();
+        let a = shelf("queued-clock", &["Middlemarch"]).await;
+        let id = a.create(&server).await.credentials.library_id();
+        let scheduler = Scheduler::new(&a.dir, id, "1").with_clock(|| 1000);
+        let other = scratch("queued-clock-other");
+        let writer = Scheduler::new(&other, id, "1").with_clock(|| 86_401_000);
+        if why == Due::Stopped {
+            writer.stop(Stop::LibraryLapsed).await;
+        } else {
+            let run = writer
+                .begin(&mut a.conn().await, a.library.replica())
+                .await
+                .unwrap();
+            run.end(&Err::<(), _>(SyncError::Off)).await;
+        }
+        let outcome = queued_after_upload(&a, &server, &scheduler, async || {
+            std::fs::copy(other.join(SCHEDULE_FILE), a.dir.join(SCHEDULE_FILE)).unwrap();
+        })
+        .await;
+        let due = 1000 + delay;
+        assert!(
+            matches!(outcome, IfDue::NotDue { why: reason, next_at: Some(at) } if reason == why && at == due),
+            "{outcome:?}"
+        );
+        drop(scheduler);
+
+        let reopened = Scheduler::new(&a.dir, id, "1").with_clock(move || due);
+        let result = a
+            .library
+            .sync_stored_if_due(&reopened, &server, &a.store, || server.time(), &mut ())
+            .await
+            .unwrap();
+        assert!(matches!(result, IfDue::Ran(_)), "{why:?}: {result:?}");
+    }
+}
+
 /// The same cancellation should count differently on either side of
 /// starting the stored sync. A queued job has made no attempt yet.
 #[tokio::test]
