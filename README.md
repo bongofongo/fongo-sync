@@ -1726,12 +1726,15 @@ but the download lease still applies. The test advances the server clock, recove
 the first chunk offline and checks that only the remaining chunk transfers on retry.
 
 Run `cargo test --locked -p fongo-sync-app --test purge resume_after_an_uploader_process_exits`
-on Unix for the upload path. A sender exits after the server stores the first
+on Unix for the upload path. For a two-chunk file, a sender exits after the server stores the first
 chunk and again after it completes the attachment, each time before the client
 receives the reply. Each process reopens the database, identity and attachment
 store. The test checks the server saw exactly two chunk uploads and one completion,
 then fetches the file on the other device despite its earlier incomplete-file
-refusal and checks every byte.
+refusal and checks every byte. For an empty file and a small file, the sender
+exits after the server accepts the whole file. Once the lease expires, the sender
+repeats the single request with the entire encrypted body. The test verifies that
+only one copy is published and the other device can read the original bytes.
 
 On Unix, run `cargo test --locked -p fongo-sync-client --test races -- recover_after_process_exit`
 to check offline recovery on disk. A child process exits after syncing a one-chunk file,

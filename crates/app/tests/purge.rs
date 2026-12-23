@@ -1745,6 +1745,7 @@ mod directory_store {
         if let Some(path) = std::env::var_os(CHILD) {
             let (writer, http, credentials, source, time) = reopen_child(Path::new(&path)).await;
             let (endpoint, code) = match std::env::var("FONGO_UPLOAD_PHASE").unwrap().as_str() {
+                "whole" => (Endpoint::Whole, 74),
                 "chunk" => (Endpoint::ChunkUp, 72),
                 "complete" => (Endpoint::Complete, 73),
                 _ => panic!("unknown upload interruption"),
@@ -1760,6 +1761,16 @@ mod directory_store {
             panic!("upload missed {endpoint:?}: {result:?}");
         }
 
+        for bytes in [
+            vec![],
+            b"cover".to_vec(),
+            vec![83; fongo_sync_client::protocol::FILE_CHUNK_LEN + 31],
+        ] {
+            check_upload_restart(bytes).await;
+        }
+    }
+
+    async fn check_upload_restart(bytes: Vec<u8>) {
         let server = TestServer::new();
         server.offer_files(true);
         server.set_time(Some(server.time()));
@@ -1777,7 +1788,7 @@ mod directory_store {
             .credentials;
         let id = initialize_store(dir).await;
         let source = DirectoryStore::reopen(dir.join("files"), id).await.unwrap();
-        let bytes = vec![83; fongo_sync_client::protocol::FILE_CHUNK_LEN + 31];
+
         let file = source.import(Cursor::new(bytes.clone())).await.unwrap();
         sqlx::query("INSERT INTO books (title, cover) VALUES ('Romola', ?)")
             .bind(file.encode())
@@ -1811,7 +1822,13 @@ mod directory_store {
             .await
             .unwrap();
 
-        for (phase, exit, chunks, complete) in [("chunk", 72, 1, 0), ("complete", 73, 2, 1)] {
+        let whole = bytes.len() <= fongo_sync_client::protocol::FILE_CHUNK_LEN;
+        let phases: &[(&str, i32, usize, usize)] = if whole {
+            &[("whole", 74, 0, 1)]
+        } else {
+            &[("chunk", 72, 1, 0), ("complete", 73, 2, 1)]
+        };
+        for &(phase, exit, chunks, published) in phases {
             let status = child_command(
                 "directory_store::resume_after_an_uploader_process_exits",
                 dir,
@@ -1823,8 +1840,12 @@ mod directory_store {
             .unwrap();
             assert_eq!(status.code(), Some(exit), "{phase}");
             assert_eq!(server.count(Endpoint::ChunkUp), chunks);
-            assert_eq!(server.count(Endpoint::Complete), complete);
-            assert_eq!(server.files(), complete);
+            assert_eq!(
+                server.count(Endpoint::Complete),
+                if whole { 0 } else { published }
+            );
+            assert_eq!(server.count(Endpoint::Whole), usize::from(whole));
+            assert_eq!(server.files(), published);
 
             let writer = open_device(dir).await;
             let source = DirectoryStore::reopen(dir.join("files"), id).await.unwrap();
@@ -1833,7 +1854,14 @@ mod directory_store {
                 .await
                 .unwrap();
             assert_eq!((busy.done, busy.waiting, busy.bytes), (0, 1, 0));
-            if complete == 0 {
+            assert_eq!(
+                writer
+                    .file_status(credentials.library_id(), &[file])
+                    .await
+                    .unwrap(),
+                [FileStatus::ToUpload { refused: None }]
+            );
+            if published == 0 {
                 let early = reader
                     .download(&http, &joined.credentials, &target, clock, 1)
                     .await
@@ -1849,9 +1877,16 @@ mod directory_store {
             .upload(&http, &credentials, &source, clock, 1)
             .await
             .unwrap();
-        assert_eq!((report.done, report.waiting, report.bytes), (1, 0, 0));
-        assert_eq!(server.count(Endpoint::ChunkUp), 2);
-        assert_eq!(server.count(Endpoint::Complete), 1);
+        let resent = if whole {
+            file.layout().unwrap().stored_chunk_len(0).unwrap()
+        } else {
+            0
+        };
+        assert_eq!((report.done, report.waiting, report.bytes), (1, 0, resent));
+        assert_eq!(server.count(Endpoint::Whole), if whole { 2 } else { 0 });
+        assert_eq!(server.count(Endpoint::ChunkUp), if whole { 0 } else { 2 });
+        assert_eq!(server.count(Endpoint::Complete), usize::from(!whole));
+        assert_eq!(server.files(), 1);
         // Automatic fields also queue the sender's own reference. The
         // download pass should find it on disk without requesting chunks.
         let local = writer
@@ -1868,7 +1903,7 @@ mod directory_store {
             [FileStatus::Idle]
         );
 
-        // Fetch immediately despite the receiving device's earlier backoff.
+        // Fetch immediately even if the earlier incomplete download triggered backoff.
         assert_eq!(
             reader
                 .fetch(&http, &joined.credentials, &target, clock, file)
