@@ -1371,6 +1371,114 @@ async fn credentials_whose_first_create_wanted_an_entitlement_give_way_to_a_foll
     }
 }
 
+async fn upgrade_registry(a: &Shelf) -> Registry {
+    use fongo_sync_client::sqlite::Replica;
+    a.exec("ALTER TABLE books ADD COLUMN review TEXT").await;
+    let mut collections = registry().collections().to_vec();
+    let books = collections.iter_mut().find(|c| c.name == "books").unwrap();
+    *books = books.clone().field("review");
+    let registry = Registry::new(collections).unwrap();
+    Replica::new(registry.clone())
+        .install(&mut a.conn().await)
+        .await
+        .unwrap();
+    registry
+}
+
+#[tokio::test]
+async fn a_newer_registry_during_registration_preserves_the_destination_for_retry() {
+    use fongo_sync_client::sqlite::Error;
+
+    let server = Server::default();
+    let a = shelf("upgrade-during-create", &["Middlemarch"]).await;
+    let from = a.create(&server).await.credentials.library_id();
+    let forced = Remake {
+        force: true,
+        ..asked(from)
+    };
+    server.hold_on(Endpoint::Create);
+    let upgrade = async {
+        server.held().await;
+        let registry = upgrade_registry(&a).await;
+        server.release();
+        registry
+    };
+    let (result, registry) = tokio::join!(a.remake_as(&server, forced), upgrade);
+    assert!(
+        matches!(&result, Err(MembershipError::Kernel(Error::NewerRegistry { field, .. })) if field == "review"),
+        "{result:?}"
+    );
+    assert_eq!(a.on().await, from);
+    let to = a.next().await.credentials.library_id();
+    assert_ne!(from, to);
+    assert_eq!(server.libraries().len(), 2);
+    let mut config = Config::new(options(&a.dir.join("library.db")), registry);
+    config.state_dir = Some(a.dir.clone());
+    let updated = Library::open(config, (), &()).await.unwrap().library;
+    updated.finish_move(&a.store, to).await.unwrap();
+    assert_eq!(a.on().await, to);
+    assert_eq!(server.libraries().len(), 2);
+}
+
+/// An older app must leave both identities and the server alone, including
+/// when a previous move committed but its identity switch was interrupted.
+#[tokio::test]
+async fn a_newer_registry_prevents_a_move_and_preserves_an_unfinished_switch() {
+    use fongo_sync_client::sqlite::Error;
+    for interrupted in [false, true] {
+        let server = Server::default();
+        let (a, b) = pair(&server, "upgrade-move").await;
+        let from = a.on().await;
+        delete(&server, &a).await;
+        let target = if interrupted {
+            a.stopped_at(&server, Stop::Moved).await;
+            Some(a.next().await.credentials.library_id())
+        } else {
+            None
+        };
+        let code = b.remake(&server).await;
+        let registry = upgrade_registry(&a).await;
+        let requests = server.requests();
+        let refused = |result: Result<Identity, MembershipError>| {
+            assert!(
+                matches!(&result, Err(MembershipError::Kernel(Error::NewerRegistry { field, .. })) if field == "review"),
+                "{result:?}"
+            );
+        };
+        if let Some(to) = target {
+            refused(a.finish(to).await);
+        }
+        refused(
+            a.remake_as(
+                &server,
+                Remake {
+                    force: true,
+                    ..asked(from)
+                },
+            )
+            .await,
+        );
+        refused(a.followed(&server, &code).await);
+        assert_eq!(server.requests(), requests);
+        assert_eq!(a.on().await, from);
+        assert_eq!(
+            a.store
+                .load_next()
+                .await
+                .unwrap()
+                .map(|i| i.credentials.library_id()),
+            target
+        );
+        if let Some(to) = target {
+            let mut config = Config::new(options(&a.dir.join("library.db")), registry);
+            config.state_dir = Some(a.dir.clone());
+            let updated = Library::open(config, (), &()).await.unwrap().library;
+            updated.finish_move(&a.store, to).await.unwrap();
+            assert_eq!(a.on().await, to);
+        }
+    }
+}
+
 /// A remake is refused while the server still serves the library this device syncs with, or
 /// cannot be asked, unless forced; it asks only once it knows the library it asks of is the one
 /// the caller saw.

@@ -1860,6 +1860,39 @@ async fn a_remake_through_the_site_finishes_only_from_the_library_it_was_started
     assert_eq!(d.on().await, elsewhere.credentials.library_id());
 }
 
+#[tokio::test]
+async fn a_newer_registry_during_a_remake_link_stops_before_requesting_entitlement() {
+    use fongo_sync_client::sqlite::{Error, Replica};
+    let h = Hosting::new();
+    let d = device("upgrade-remake-link").await;
+    d.linked(&h).await;
+    let old = d.on().await;
+    h.server.delete(old);
+    d.remake_link(&h, old).await.unwrap();
+    let mut conn = d.library.connect().await.unwrap();
+    sqlx::query("ALTER TABLE books ADD COLUMN review TEXT")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let newer = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field("review"),
+    ])
+    .unwrap();
+    Replica::new(newer).install(&mut conn).await.unwrap();
+    let tokens = h.site.count(Step::Entitlement);
+    h.site.approve();
+    let got = d.settle(&h).await;
+    assert!(
+        matches!(&got, Err(MembershipError::Kernel(Error::NewerRegistry { field, .. })) if field == "review"),
+        "{got:?}"
+    );
+    assert_eq!(h.site.count(Step::Entitlement), tokens);
+    assert_eq!(h.server.libraries().len(), 1);
+    assert_eq!(d.on().await, old);
+}
+
 /// A grant given after the library was made anew with a token, while its remake through the
 /// site waited for the user, is kept with the library moved to, which it was given for.
 #[tokio::test]

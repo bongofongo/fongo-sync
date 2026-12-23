@@ -1227,9 +1227,7 @@ impl<H: Hooks> Library<H> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
-        if !self.installed(&mut conn).await? {
-            return Err(MembershipError::Off);
-        }
+        self.check_move(&mut conn).await?;
         let current = store
             .load()
             .await

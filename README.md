@@ -781,6 +781,14 @@ device identity and holds it through any unfinished move and the last sync round
 opener holds the lock, the call returns `SyncError::Busy` without reading the identity or
 contacting the server. The scheduler counts this as no attempt.
 
+Before remaking a library, following another device or finishing an interrupted
+move, the app checks that its registry is compatible with the database. If a
+newer app added a field this version lacks, update the app before retrying.
+A hosted remake checks again after approval, before requesting an entitlement.
+The move transaction repeats the check in case the database changed during
+registration. A destination already registered stays saved alongside the current
+identity so an updated app can finish the move without creating another library.
+
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
 the settings and write count saved by the service. This leaves pending notifications

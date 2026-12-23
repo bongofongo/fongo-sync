@@ -2,7 +2,7 @@
 //! with: one device makes it ([`Library::remake`]), the others follow it ([`Library::follow`]).
 
 use fongo_sync_client::protocol::LibraryId;
-use fongo_sync_client::sqlite::{Installed, Replica};
+use fongo_sync_client::sqlite::{Error as KernelError, Replica};
 use fongo_sync_client::{Apply, Credentials, Error as ClientError, Standing, Transport};
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
@@ -167,7 +167,7 @@ impl<H: Hooks> Library<H> {
         to: LibraryId,
     ) -> Result<Identity, MembershipError> {
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
-        self.syncs(&mut conn).await?;
+        self.check_move(&mut conn).await?;
         let current = store
             .load()
             .await
@@ -271,7 +271,7 @@ impl<H: Hooks> Library<H> {
         store: &S,
         seen: LibraryId,
     ) -> Result<Identity, MembershipError> {
-        self.syncs(conn).await?;
+        self.check_move(conn).await?;
         let current = store
             .load()
             .await
@@ -283,16 +283,20 @@ impl<H: Hooks> Library<H> {
         Ok(current)
     }
 
-    async fn syncs(&self, conn: &mut SqliteConnection) -> Result<(), MembershipError> {
-        match self
-            .replica()
-            .installed_state(conn)
-            .await
-            .map_err(MembershipError::Kernel)?
-        {
-            Installed::Absent => Err(MembershipError::Off),
-            Installed::Newer(found) => Err(MembershipError::NewerKernel { found }),
-            _ => Ok(()),
+    /// Check before registering a destination and again under the write lock.
+    /// A move with no client state, or one already committed, skips resend,
+    /// so the client may never have to read the registry itself.
+    pub(crate) async fn check_move(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<(), MembershipError> {
+        match self.replica().installed(conn).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(MembershipError::Off),
+            Err(KernelError::NewerLayout { found, .. }) => {
+                Err(MembershipError::NewerKernel { found })
+            }
+            Err(error) => Err(MembershipError::Kernel(error)),
         }
     }
 
@@ -411,6 +415,7 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(MembershipError::Database)?;
         let hold = self.pacer().begin();
+        self.check_move(&mut tx).await?;
         let moved = match fongo_sync_client::move_to_library(&mut tx, replica, from, to).await {
             Ok(_) => tx
                 .commit()
