@@ -846,6 +846,12 @@ impl Scheduler {
             return false;
         }
         if !whole {
+            // A partial file may turn automatic sync off, never on. As
+            // at open, a setting we cannot read means only when asked.
+            // Remember these bytes so restoring the previous file is
+            // recognized as a change even if its generation is unchanged.
+            state.kept.only_when_asked |= kept.only_when_asked;
+            state.last_seen = Some(bytes);
             state.file = FileState::Unreadable;
             return false;
         }

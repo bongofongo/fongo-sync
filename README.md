@@ -785,7 +785,9 @@ When a window and a background service share a schedule, both should use the sam
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
 the settings and write count saved by the service. This leaves pending notifications
 and the schedule file untouched. `Scheduler::sync_if_due` applies the saved changes
-to the running scheduler and its health stream.
+to the running scheduler and its health stream. If the scheduler cannot read the
+automatic sync setting, it pauses automatic runs and reports `FileState::Unreadable`.
+Restoring the previous file lets the scheduler pick up pending notifications again.
 
 After `Scheduler::resume`, `Scheduler::forget` or a fresh start with
 `Scheduler::anew`, earlier runs can finish without changing the new schedule. A reset

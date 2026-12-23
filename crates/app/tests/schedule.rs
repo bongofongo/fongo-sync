@@ -2672,3 +2672,35 @@ async fn a_preview_reads_settings_from_another_process_without_recording_an_atte
     assert!(d.ran(&server).await);
     assert_eq!(d.schedule().await.why, Some(Due::Idle));
 }
+
+/// A setting lost while the scheduler is running is as uncertain as
+/// one missing at open. Repair can restore exactly the previous bytes.
+#[tokio::test]
+async fn an_unreadable_setting_stops_automatic_sync_until_repaired() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "lost-setting", base()).await;
+    let path = d.dir.join(SCHEDULE_FILE);
+    for damaged in [
+        r#"{"layout":1,"only_wh"#,
+        r#"{"layout":1,"only_when_asked":"unknown"}"#,
+        r#"{"layout":1,"only_when_asked":true,"failures":"unknown"}"#,
+    ] {
+        let original = d.file().unwrap();
+        d.scheduler.notified();
+        std::fs::write(&path, damaged).unwrap();
+        assert_eq!(d.idle_sync().await, IfDue::Off, "{damaged}");
+        let health = d.scheduler.health().borrow().clone();
+        assert_eq!(
+            (health.automatic, health.file),
+            (false, FileState::Unreadable)
+        );
+        assert!(!d.schedule().await.automatic);
+        assert_eq!(d.file().unwrap(), damaged.as_bytes());
+
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(d.schedule().await.why, Some(Due::Notified));
+        assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+        assert_eq!(d.not_due(&server).await.1, Due::Idle);
+    }
+}
