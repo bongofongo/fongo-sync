@@ -105,7 +105,7 @@ pub(crate) async fn keep(
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO main.fongo_client_conflicts
                 (library, batch, collection, gid, key, field, base, local, remote, remote_won)
-             VALUES (?1, coalesce(?2, (SELECT coalesce(max(seq), 0) + 1 FROM sqlite_sequence
+             VALUES (?1, coalesce(?2, (SELECT coalesce(max(seq), 0) + 1 FROM main.sqlite_sequence
                                         WHERE name = 'fongo_client_conflicts'), 1),
                      ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              RETURNING id",
@@ -145,7 +145,7 @@ pub(crate) async fn pending(
     let mut rows = sqlx::query(
         "SELECT batch, collection, gid, key, field, base, local, remote, remote_won, id
            FROM main.fongo_client_conflicts
-          WHERE library = ?1 AND batch NOT IN (SELECT value FROM json_each(?2))
+          WHERE library = ?1 AND (batch > id OR batch NOT IN (SELECT value FROM json_each(?2)))
           UNION ALL
          SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, max(id)
            FROM main.fongo_client_conflicts WHERE library = ?1
@@ -161,6 +161,11 @@ pub(crate) async fn pending(
             through = r.try_get(9)?;
             continue;
         };
+        // A batch starts with its first row. In particular, an older row
+        // cannot belong to an in-memory batch that started after it.
+        if batch <= 0 || batch > r.try_get::<i64, _>(9)? {
+            return Err(corrupt("a kept conflict has an invalid batch id"));
+        }
         let gid: &[u8] = r.try_get(2)?;
         let base: Option<&[u8]> = r.try_get(5)?;
         let conflict = Conflict {
@@ -172,7 +177,11 @@ pub(crate) async fn pending(
             base: base.map(decode).transpose()?,
             local: decode(r.try_get(6)?)?,
             remote: decode(r.try_get(7)?)?,
-            remote_won: r.try_get(8)?,
+            remote_won: match r.try_get::<i64, _>(8)? {
+                0 => false,
+                1 => true,
+                _ => return Err(corrupt("a kept conflict has an invalid winner")),
+            },
         };
         current.entry(batch).or_default().0.push(conflict);
     }
@@ -248,7 +257,18 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // Damage that points to the current batch must not make the
+        // older row disappear from the read and then be forgotten.
+        sqlx::query("UPDATE main.fongo_client_conflicts SET batch = 3 WHERE id = 2")
+            .execute(&mut conn)
+            .await
+            .unwrap();
         let current = Batches::from([(3, Batch::default())]);
+        assert!(pending(&mut conn, lib, current.clone()).await.is_err());
+        sqlx::query("UPDATE main.fongo_client_conflicts SET batch = 1 WHERE id = 2")
+            .execute(&mut conn)
+            .await
+            .unwrap();
         let (reports, through) = pending(&mut conn, lib, current).await.unwrap();
         assert_eq!(through, Some(rows + 2));
         assert_eq!(reports.len(), 2);
@@ -292,6 +312,12 @@ mod tests {
                 fongo_sync_sqlite::Collection::minted("books", "books", "id").field("a"),
             ])
             .unwrap();
+            // An application's auto-numbered scratch table creates a
+            // separate temp.sqlite_sequence on the same connection.
+            sqlx::query("CREATE TEMP TABLE scratch (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+                .execute(&mut conn)
+                .await
+                .unwrap();
             let first = keep(&mut conn, lib, &[c("a"), c("b")], &[], &registry)
                 .await
                 .unwrap()

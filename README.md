@@ -1000,6 +1000,13 @@ is called once a pull has read the whole log, before the outbox is sent.
 `Ok` and reports them, so a sync whose send fails loses none; `sync_with` keeps them so only when
 `Apply::keeps_conflicts` says to, and otherwise leaves them to the application, which has each
 apply's in `Apply::apply`.
+
+If reading saved conflicts fails, the client leaves the backlog in place.
+A saved winner flag outside 0 or 1, a nonpositive batch ID or a batch ID
+greater than the row's ID indicates corrupt data. A sync can discover this
+after sending local edits. Once the database is repaired, retry sync to
+recover the reports. The client tracks acknowledged uploads separately.
+
 A sync shares the database with other writers: local writes are collected in bounded steps
 before each apply, each apply takes a bounded number of changes in whole envelopes, each envelope
 sent holds a bounded number, and once a sync has held SQLite's write lock for a while it leaves it

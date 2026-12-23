@@ -1413,6 +1413,87 @@ async fn a_conflict_found_by_a_sync_whose_send_fails_is_reported() {
     assert!(report.applied.conflicts.is_empty(), "{report:#?}");
 }
 
+/// A failed send leaves two reports in one batch. A bad second row must
+/// fail the whole read, even after the first row has already decoded.
+#[tokio::test]
+async fn damaged_saved_conflicts_survive_until_the_batch_can_be_read() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'a'), (1, 'b')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    a.run("UPDATE notes SET body = body || ' remote'").await;
+    a.sync(&server).await.unwrap();
+    b.run("UPDATE notes SET body = body || ' local'").await;
+    server.fail_if(is_append);
+    assert!(matches!(b.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+
+    b.run("CREATE TEMP TABLE intact AS SELECT * FROM main.fongo_client_conflicts")
+        .await;
+    let last: i64 = sqlx::query_scalar("SELECT max(id) FROM intact")
+        .fetch_one(&mut b.conn)
+        .await
+        .unwrap();
+    for damage in [
+        "remote_won = 2",
+        "batch = id + 1",
+        "batch = 0",
+        "remote = x'FF'",
+    ] {
+        b.run(&format!(
+            "UPDATE main.fongo_client_conflicts SET {damage} WHERE id = {last}"
+        ))
+        .await;
+        let result = b.sync(&server).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Database(fongo_sync_client::sqlite::Error::Corrupt(
+                    _
+                )))
+            ),
+            "{damage}: {result:?}"
+        );
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM main.fongo_client_conflicts")
+            .fetch_one(&mut b.conn)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 2);
+        b.run(&format!(
+            "UPDATE main.fongo_client_conflicts SET (batch, remote_won, remote) =
+            (SELECT batch, remote_won, remote FROM intact WHERE id = {last}) WHERE id = {last}"
+        ))
+        .await;
+    }
+    let report = b.sync(&server).await.unwrap();
+    let mut edits: Vec<_> = report
+        .applied
+        .conflicts
+        .into_iter()
+        .map(|c| (c.local, c.remote))
+        .collect();
+    edits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(
+        edits,
+        [
+            (
+                Value::Text("a local".into()),
+                Value::Text("a remote".into())
+            ),
+            (
+                Value::Text("b local".into()),
+                Value::Text("b remote".into())
+            ),
+        ]
+    );
+    assert!(b.sync(&server).await.unwrap().applied.conflicts.is_empty());
+    assert_no_change_sent_twice(&server, b.credentials.library());
+}
+
 /// Keeps every conflict its applies report.
 #[derive(Default)]
 struct Keeping(Vec<Conflict>);
