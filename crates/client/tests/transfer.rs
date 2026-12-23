@@ -2565,6 +2565,57 @@ async fn a_clock_correction_releases_a_cancelled_upload_retry() {
     assert!(a.queue("fongo_client_uploads").await.is_empty());
 }
 
+/// The report counts every due file even at a zero limit. Compare with
+/// that baseline to isolate the SQLite cost of selecting the first file.
+#[tokio::test]
+async fn selecting_one_file_does_not_sort_the_whole_ready_queue() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let mut costs = Vec::new();
+    for table in ["fongo_client_uploads", "fongo_client_downloads"] {
+        sqlx::query(&format!(
+            "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n < 20000)
+             INSERT INTO {table} (library, hash, size, queued_at, lease_owner, lease_until)
+             SELECT ?1, CAST(printf('%032x', n) AS BLOB), 100, 1, zeroblob(16), ?2 FROM files"
+        ))
+        .bind(&a.credentials.library_id().0[..])
+        .bind((server.time() + 600) as i64)
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+        let mut ticks = Vec::new();
+        for limit in [0, 0, 1] {
+            let work = Arc::new(AtomicUsize::new(0));
+            let count = work.clone();
+            a.conn
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(100, move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            let report = if table == "fongo_client_uploads" {
+                a.upload_up_to(&server, limit).await.unwrap()
+            } else {
+                a.download_up_to(&server, limit).await.unwrap()
+            };
+            a.conn
+                .lock_handle()
+                .await
+                .unwrap()
+                .remove_progress_handler();
+            assert_eq!(report.waiting, 20000);
+            ticks.push(work.load(Ordering::Relaxed));
+        }
+        costs.push((table, ticks[1], ticks[2]));
+    }
+    eprintln!("SQLite ticks for counting and taking one file: {costs:?}");
+    assert!(costs.iter().all(|(_, baseline, one)| *one < baseline + 100));
+}
+
 /// Files the store cannot serve now are left due as they were, with no try counted, and the run
 /// takes the next in their place; once the store can serve them, the next run sends them.
 #[tokio::test]

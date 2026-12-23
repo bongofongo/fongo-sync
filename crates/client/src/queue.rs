@@ -98,11 +98,29 @@ pub(crate) enum Queue {
 }
 
 impl Queue {
-    pub(crate) fn table(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
-            Queue::Uploads => "main.fongo_client_uploads",
-            Queue::Downloads => "main.fongo_client_downloads",
+            Queue::Uploads => "fongo_client_uploads",
+            Queue::Downloads => "fongo_client_downloads",
         }
+    }
+
+    fn order(self) -> &'static str {
+        match self {
+            Queue::Uploads => "queued_at, hash, size",
+            Queue::Downloads => "requested DESC, size, queued_at, hash",
+        }
+    }
+
+    pub(crate) async fn index_ready(self, conn: &mut SqliteConnection) -> Result<(), Error> {
+        let table = self.name();
+        sqlx::query(&format!(
+            "CREATE INDEX IF NOT EXISTS main.{table}_ready ON {table} (library, {}) WHERE retry_at <= 0",
+            self.order()
+        ))
+        .execute(conn)
+        .await?;
+        Ok(())
     }
 }
 
@@ -241,27 +259,42 @@ pub(crate) async fn due(
     after: Option<&Queued>,
     max: usize,
 ) -> Result<Vec<Queued>, Error> {
-    let (order, past) = match queue {
-        Queue::Uploads => (
-            "queued_at, hash, size",
-            "(queued_at, hash, size) > (?, ?, ?)",
-        ),
-        Queue::Downloads => (
-            "requested DESC, size, queued_at, hash",
-            "(-requested, size, queued_at, hash) > (?, ?, ?, ?)",
-        ),
-    };
-    let after_sql = if after.is_some() {
-        format!("AND {past}")
-    } else {
-        String::new()
+    let table = queue.name();
+    let columns = columns(queue);
+    let order = queue.order();
+    // Read ready rows in queue order and merge in just the elapsed retries.
+    // Keep both reads in one statement so a concurrent requeue cannot move
+    // a file between snapshots. Only the retry branch needs a sort.
+    let ready = format!(
+        "SELECT {columns} FROM main.{table} INDEXED BY {table}_ready
+          WHERE library = ?1 AND retry_at <= 0"
+    );
+    let (ready, past) = match (queue, after) {
+        (_, None) => (ready, ""),
+        (Queue::Uploads, Some(_)) => {
+            let past = "AND (queued_at, hash, size) > (?4, ?5, ?6)";
+            (format!("{ready} {past}"), past)
+        }
+        (Queue::Downloads, Some(_)) => {
+            // Requested sorts descending. Seek within that priority first,
+            // then start the lower priority at its first row.
+            let same = "AND requested = ?4 AND (size, queued_at, hash) > (?5, ?6, ?7)";
+            (
+                format!("{ready} {same} UNION ALL {ready} AND requested < ?4"),
+                "AND (-requested, size, queued_at, hash) > (-?4, ?5, ?6, ?7)",
+            )
+        }
     };
     let sql = format!(
-        "SELECT {} FROM {} WHERE library = ? AND retry_at <= ? {after_sql} ORDER BY {order} LIMIT ?",
-        columns(queue),
-        queue.table()
+        "{ready} UNION ALL
+         SELECT {columns} FROM main.{table} INDEXED BY {table}_due
+          WHERE library = ?1 AND retry_at > 0 AND retry_at <= ?2 {past}
+          ORDER BY {order} LIMIT ?3"
     );
-    let mut q = sqlx::query(&sql).bind(&library.0[..]).bind(at(now));
+    let mut q = sqlx::query(&sql)
+        .bind(&library.0[..])
+        .bind(at(now))
+        .bind(i64::try_from(max).unwrap_or(i64::MAX));
     if let Some(row) = after {
         q = match queue {
             Queue::Uploads => q
@@ -269,16 +302,13 @@ pub(crate) async fn due(
                 .bind(&row.file.hash.0[..])
                 .bind(size_of(&row.file)?),
             Queue::Downloads => q
-                .bind(-i64::from(row.requested))
+                .bind(i64::from(row.requested))
                 .bind(size_of(&row.file)?)
                 .bind(row.queued_at)
                 .bind(&row.file.hash.0[..]),
         };
     }
-    let rows = q
-        .bind(i64::try_from(max).unwrap_or(i64::MAX))
-        .fetch_all(&mut *conn)
-        .await?;
+    let rows = q.fetch_all(&mut *conn).await?;
     rows.iter().map(|r| row_of(queue, r)).collect()
 }
 
@@ -290,8 +320,8 @@ pub(crate) async fn count_due(
     now: u64,
 ) -> Result<usize, Error> {
     let n: i64 = sqlx::query_scalar(&format!(
-        "SELECT count(*) FROM {} WHERE library = ? AND retry_at <= ?",
-        queue.table()
+        "SELECT count(*) FROM main.{} WHERE library = ? AND retry_at <= ?",
+        queue.name()
     ))
     .bind(&library.0[..])
     .bind(at(now))
@@ -308,9 +338,9 @@ pub(crate) async fn row(
     file: &FileRef,
 ) -> Result<Option<Queued>, Error> {
     let found = sqlx::query(&format!(
-        "SELECT {} FROM {} WHERE library = ? AND hash = ? AND size = ?",
+        "SELECT {} FROM main.{} WHERE library = ? AND hash = ? AND size = ?",
         columns(queue),
-        queue.table()
+        queue.name()
     ))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
@@ -460,9 +490,9 @@ pub(crate) async fn release(
     token: &[u8; 16],
 ) -> Result<(), Error> {
     sqlx::query(&format!(
-        "UPDATE {} SET lease_owner = NULL
+        "UPDATE main.{} SET lease_owner = NULL
           WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
-        queue.table()
+        queue.name()
     ))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
@@ -597,13 +627,13 @@ pub(crate) async fn park(
     };
     let wait = wait_sql("?1", "tries");
     sqlx::query(&format!(
-        "UPDATE {} SET refusal = ?1, tries = tries + 1,
+        "UPDATE main.{} SET refusal = ?1, tries = tries + 1,
             retry_at = CASE WHEN added != ?2 THEN retry_at
                             WHEN ?3 = 0 THEN 0
                             ELSE ?4 + min(?5, coalesce(?3, {wait})) END,
             lease_owner = NULL, lease_until = ?6
          WHERE library = ?7 AND hash = ?8 AND size = ?9 AND lease_owner IS ?10",
-        queue.table()
+        queue.name()
     ))
     .bind(refusal.and_then(FileRefusal::code))
     .bind(row.added)

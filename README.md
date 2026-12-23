@@ -1127,6 +1127,12 @@ Return zero only at the end. A count larger than the supplied buffer is a store
 error. If verification hits this error, the client keeps the downloaded bytes
 so it can check them again locally.
 
+On first use, each transfer queue builds an index for files ready without
+a retry delay. Uploads take the oldest first. Downloads take requested files
+first, then smaller files, then older ones. Each page merges those ready
+files with retries whose wait has elapsed. Only those retries need sorting.
+The report still counts every due file left in the queue.
+
 A store that cannot serve a file now, as when the folder holding it is away, answers
 `StoreError::not_now` for it, from any operation: a transfer run lets go of that file and leaves
 its queue row due as it was, keeping a download's progress, with no try counted, no refusal and
