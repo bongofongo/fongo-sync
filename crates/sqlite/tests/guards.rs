@@ -265,6 +265,32 @@ async fn installed(world: &World) -> (SqliteConnection, Replica) {
     (c, replica)
 }
 
+#[tokio::test]
+async fn rescan_rolls_back_with_the_callers_transaction_and_capture_continues() {
+    let (mut conn, replica) = installed(&World::new(30)).await;
+    sent(&replica, &mut conn).await;
+    let before = dump(&mut conn).await;
+    run(&mut conn, "BEGIN IMMEDIATE").await;
+    run(
+        &mut conn,
+        "UPDATE books SET title = 'rolled back' WHERE id = 1",
+    )
+    .await;
+    let report = replica.rescan(&mut conn).await.unwrap();
+    assert!(!report.more);
+    let out = replica.outbox(&mut conn, u32::MAX).await.unwrap();
+    assert!(sends(&out.changes, "rolled back"));
+    assert!(sends(&out.changes, "Romola"));
+    run(&mut conn, "ROLLBACK").await;
+    assert_eq!(dump(&mut conn).await, before);
+    run(&mut conn, "UPDATE books SET title = 'kept' WHERE id = 1").await;
+    replica.collect(&mut conn).await.unwrap();
+    let out = sent(&replica, &mut conn).await;
+    assert!(!sends(&out, "rolled back"));
+    assert!(sends(&out, "Romola"));
+    assert!(sends(&out, "kept"));
+}
+
 /// Every public entry point that reads or writes the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
@@ -278,6 +304,7 @@ enum Call {
     Uninstall,
     Collect,
     CollectStep,
+    Rescan,
     UncollectedRows,
     Outbox,
     Acknowledge,
@@ -317,6 +344,7 @@ const CALLS: &[Call] = &[
     Call::Uninstall,
     Call::Collect,
     Call::CollectStep,
+    Call::Rescan,
     Call::UncollectedRows,
     Call::Outbox,
     Call::Acknowledge,
@@ -364,6 +392,7 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
         Call::Suspended => replica.suspended(conn).await.map(|v| v.to_string()),
         Call::Resume => replica.resume(conn, Resume::Send).await.map(none),
         Call::Uninstall => replica.uninstall(conn).await.map(none),
+        Call::Rescan => replica.rescan(conn).await.map(|_| String::new()),
         Call::Collect => replica.collect(conn).await.map(|_| String::new()),
         Call::CollectStep => replica
             .collect_step(conn, 1)
@@ -636,9 +665,8 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             _ => ok(read),
         },
         Laid::Suspended | Laid::TriggersLost | Laid::OddFlag => match call {
-            Install | InstallStep | Collect | CollectStep | Apply | UncollectedRows | PurgeStep => {
-                refused("Suspended")
-            }
+            Install | InstallStep | Collect | CollectStep | Rescan | Apply | UncollectedRows
+            | PurgeStep => refused("Suspended"),
             Installed | InstalledWithRegistry | Suspended => ("Ok(true)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             // Without a record, suspending records one.
@@ -817,6 +845,7 @@ async fn trace(conn: &mut SqliteConnection, intruder: Option<&'static Intruder>)
 enum Writer {
     Collect,
     CollectStep,
+    Rescan,
     Apply,
     Install,
     InstallStep,
@@ -831,6 +860,7 @@ enum Writer {
 const WRITERS: &[Writer] = &[
     Writer::Collect,
     Writer::CollectStep,
+    Writer::Rescan,
     Writer::Apply,
     Writer::Install,
     Writer::InstallStep,
@@ -844,6 +874,7 @@ const WRITERS: &[Writer] = &[
 
 async fn write(w: Writer, replica: &Replica, conn: &mut SqliteConnection) -> Result<(), Error> {
     match w {
+        Writer::Rescan => replica.rescan(conn).await.map(drop),
         Writer::Collect => replica.collect(conn).await.map(drop),
         Writer::CollectStep => replica.collect_step(conn, 100).await.counted().map(drop),
         Writer::Apply => replica.apply(conn, &[]).await.map(drop),

@@ -84,7 +84,7 @@ and what other devices still write to it kept as for any field the registry does
 Declaring a retired field again later takes what its column then holds as the oldest
 write, so what the application wrote there while it was retired loses to any write of the field
 made elsewhere. The database records every field a registry it was installed under declared
-for each collection, and every operation that reads the registry (an install, resume, suspend,
+for each collection, and every operation that reads the registry (an install, resume, rescan, suspend,
 collect, apply, resend, purge or declaration) refuses one that lacks such a field, with
 `Error::NewerRegistry` naming it, before changing anything, unless the registry retires it. On a
 database whose capture is suspended, an install answers `Error::Suspended` first and a suspend
@@ -187,6 +187,17 @@ delete and a create: the record there is removed and a new one made at its key, 
 with it off SQLite runs no trigger for a row such a statement removes because another row takes
 its value, so the removal is never collected and the row stays on the other devices. With it on
 the removal is sent as a delete.
+
+If a write already bypassed capture, use `Replica::rescan` with the installed registry
+before the next sync. For example, after a `REPLACE` removed a different row without
+running its delete trigger, a rescan collects the deletion and the surviving row's edits.
+It compares all registered tables with their stored images, reinstalls capture triggers
+and collects pending edits in one write transaction. Handle the returned `Collected`
+report as for `collect_reported`, including file changes. The scan holds the write lock
+throughout, so reserve it for recovery. Use it only when the current local rows reflect
+intended changes. Every missing row counts as a deletion, and a key reused without
+a recorded deletion counts as an edit. A scan cannot recover intermediate writes or
+edits already overwritten by sync. If capture is suspended, use `Replica::resume`.
 
 A natural key holds no blob. A blob written to a natural key column fails the statement that
 writes it, with SQLite's `JSON cannot hold BLOB values`, as the key the capture triggers record is

@@ -46,6 +46,12 @@ pub enum Resume {
     Baseline,
 }
 
+enum Install {
+    Normal(Option<usize>),
+    Resume(Resume),
+    Rescan,
+}
+
 /// About how many rows written since the last collect one bounded step collects. On a fast laptop
 /// a step of 1,000 rows that depend on no later ones took 65 to 230 ms in a library of tens of
 /// thousands of changes, and up to 340 ms in rollback-journal mode and 0.6 s in WAL mode in one of
@@ -2190,7 +2196,7 @@ impl Replica {
     /// [`Collected::more`] false.
     pub async fn install_reported(&self, conn: &mut SqliteConnection) -> Result<Collected> {
         with_db(conn, |db| {
-            db.atomically_writing(|db| self.install_in(db, None, None))
+            db.atomically_writing(|db| self.install_in(db, Install::Normal(None)))
         })
         .await
     }
@@ -2218,29 +2224,49 @@ impl Replica {
         rows: usize,
     ) -> Result<Collected> {
         with_db(conn, |db| {
-            db.atomically_writing(|db| self.install_in(db, None, Some(rows)))
+            db.atomically_writing(|db| self.install_in(db, Install::Normal(Some(rows))))
         })
         .await
     }
 
-    /// With `resuming`, marks the rows written while suspended before the step that brings rows
-    /// to their targets, which would otherwise overwrite those writes unrecorded. With `take`,
-    /// the step is bounded.
-    fn install_in(
-        &self,
-        db: &Db,
-        resuming: Option<Resume>,
-        take: Option<usize>,
-    ) -> Result<Collected> {
-        // Only a resume compares the tables whose capture was off with the images; an install
-        // would put the triggers back over rows written meanwhile, unrecorded.
+    /// Compares every registered table with its stored images and collects
+    /// local differences as edits in one write transaction. Use this before
+    /// the next sync if a write bypassed capture, for example when SQLite
+    /// silently removed another row during a `REPLACE`. A missing row is a
+    /// deletion, and a reused key is an edit unless capture recorded the
+    /// deletion. Intermediate writes cannot be reconstructed.
+    ///
+    /// Use the installed registry. As with [`Replica::resume`] and
+    /// [`Resume::Send`], this reinstalls triggers, finishes pending adoptions
+    /// and collects all pending edits. The scan holds the write lock for
+    /// the entire operation. Check [`Collected::files`] as for a collect.
+    /// Capture must be running. If suspended, call [`Replica::resume`] instead.
+    pub async fn rescan(&self, conn: &mut SqliteConnection) -> Result<Collected> {
+        with_db(conn, |db| {
+            db.atomically_writing(|db| self.install_in(db, Install::Rescan))
+        })
+        .await
+    }
+
+    /// Compare tables before bringing rows to their targets, which would
+    /// otherwise overwrite writes the triggers missed.
+    fn install_in(&self, db: &Db, mode: Install) -> Result<Collected> {
         let kernel = read(db)?;
         let lost = self.lost(&kernel);
         let untrusted = self.untrusted(&kernel);
+        let (take, how) = match mode {
+            Install::Normal(take) => (take, None),
+            Install::Resume(how) => (None, Some(how)),
+            Install::Rescan => (None, None),
+        };
         let resuming = match kernel.state {
-            State::Current { suspended: true } => Some((resuming.ok_or(Error::Suspended)?, None)),
+            State::Current { suspended: true } => Some((how.ok_or(Error::Suspended)?, None)),
             State::Current { suspended: false } | State::Older(_) if !lost.is_empty() => {
-                Some((resuming.ok_or(Error::Suspended)?, Some(lost)))
+                Some((how.ok_or(Error::Suspended)?, Some(lost)))
+            }
+            state if matches!(mode, Install::Rescan) => {
+                state.current()?;
+                Some((Resume::Send, None))
             }
             State::Current { suspended: false } | State::Absent | State::Older(_) => None,
             other => {
@@ -3131,7 +3157,7 @@ impl Replica {
         how: Resume,
     ) -> Result<Collected> {
         with_db(conn, |db| {
-            db.atomically_writing(|db| self.install_in(db, Some(how), None))
+            db.atomically_writing(|db| self.install_in(db, Install::Resume(how)))
         })
         .await
     }

@@ -263,6 +263,8 @@ enum Steps {
     Install,
     /// A first install over rows found in the tables, then steps of collecting.
     First,
+    /// A full comparison while capture remains enabled.
+    Rescan,
     /// A resume, which collects whole.
     Resume,
     /// A resume that takes what changed while capture was off as this replica's baseline.
@@ -289,7 +291,7 @@ enum Steps {
 async fn begin(op: Steps) -> (SqliteConnection, Replica) {
     let world = World::new(7);
     match op {
-        Steps::Collect | Steps::Install => {
+        Steps::Collect | Steps::Install | Steps::Rescan => {
             let (conn, replica, _) = setting(&world).await;
             (conn, replica)
         }
@@ -358,6 +360,7 @@ async fn away(world: &World) -> (SqliteConnection, Replica) {
 async fn call(op: Steps, i: usize, replica: &Replica, conn: &mut SqliteConnection) -> Option<bool> {
     let done = match (op, i) {
         (Steps::Install | Steps::First | Steps::Upgrade, 0) => replica.install_step(conn, 1).await,
+        (Steps::Rescan, _) => replica.rescan(conn).await,
         (Steps::ResumeBaseline | Steps::UpgradeBaseline, _) => {
             return replica
                 .resume(conn, fongo_sync_sqlite::Resume::Baseline)
@@ -507,7 +510,8 @@ async fn every_statement_of_every_step(op: Steps) -> u64 {
         calls > 1
             || matches!(
                 op,
-                Steps::Resume
+                Steps::Rescan
+                    | Steps::Resume
                     | Steps::ResumeBaseline
                     | Steps::UpgradeBaseline
                     | Steps::UpgradeSend
@@ -531,6 +535,11 @@ async fn a_step_of_collecting_stopped_at_any_statement_changes_nothing_and_the_s
 async fn a_step_of_installing_stopped_at_any_statement_changes_nothing_and_the_steps_finish() {
     every_statement_of_every_step(Steps::Install).await;
     every_statement_of_every_step(Steps::First).await;
+}
+
+#[tokio::test]
+async fn a_rescan_stopped_at_any_statement_changes_nothing_and_completes_when_run_again() {
+    every_statement_of_every_step(Steps::Rescan).await;
 }
 
 #[tokio::test]
@@ -627,6 +636,7 @@ async fn a_step_dropped_where_it_waits_is_whole_or_not_done_and_the_steps_finish
         Steps::Install,
         Steps::First,
         Steps::Resume,
+        Steps::Rescan,
         Steps::Suspend,
         Steps::SuspendAway,
         Steps::ResumeAway,

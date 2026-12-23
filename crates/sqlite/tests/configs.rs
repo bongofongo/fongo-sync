@@ -192,6 +192,48 @@ async fn with_recursive_triggers_a_replace_that_removes_a_row_at_another_key_sen
     }
 }
 
+/// Recover a missed delete before any remote apply can write the old row back.
+#[tokio::test]
+async fn rescan_recovers_a_replace_without_changing_the_surviving_identity() {
+    for statement in REPLACING {
+        let world = World::new(1);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, ITEMS, items).await;
+        peers[0].run("PRAGMA recursive_triggers = OFF").await;
+        peers[0]
+            .run("INSERT INTO items (id, code, title) VALUES (1, 'X', 'a'), (2, 'Y', 'b')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        let p = &mut peers[0];
+        let removed = p.gid("items", 1).await;
+        let survivor = p.gid("items", 2).await;
+        p.run(statement).await;
+        let waiting = p.writes.installing(&mut p.conn, &p.replica, &p.taken).await;
+        let report = p.replica.rescan(&mut p.conn).await.unwrap();
+        assert!(!report.more);
+        assert!(report.produced > 0);
+        assert_eq!(p.replica.rescan(&mut p.conn).await.unwrap().produced, 0);
+        p.writes.installed(&mut p.conn, &p.replica, waiting).await;
+        assert_eq!(p.gid("items", 2).await, survivor);
+        let sent = p.push(&mut hub).await;
+        assert!(
+            sent.iter().any(|c| c.gid == removed && c.field == DELETED),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|c| c.gid == survivor && c.field == "title"),
+            "{sent:?}"
+        );
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ITEM_ROWS).await,
+            ["X b2"],
+            "{statement}"
+        );
+    }
+}
+
 // Natural keys holding a blob or a real.
 
 #[tokio::test]

@@ -779,6 +779,7 @@ async fn a_field_kept_as_this_replicas_own_refers_to_its_file() {
         .resume(&mut a, fongo_sync_sqlite::Resume::Baseline)
         .await
         .unwrap();
+    assert_eq!(replica.rescan(&mut a).await.unwrap().produced, 0);
     assert!(sent(&replica, &mut a).await.is_empty());
     assert_eq!(
         replica.refers(&mut a, &[hash(1), hash(2)]).await.unwrap(),
@@ -1214,6 +1215,10 @@ async fn whole_collects_installs_and_resumes_report_their_files() {
         .await
         .unwrap();
     assert_eq!(resumed.files, changes(&[file(3)], &[file(2)]));
+    with_file(&mut a, "UPDATE books SET cover = ?1", file(4)).await;
+    let rescanned = replica.rescan(&mut a).await.unwrap();
+    assert_eq!(rescanned.files, changes(&[file(4)], &[file(3)]));
+    assert!(!rescanned.more);
 }
 
 /// A device retires only while its state is exactly what it has merged: one call says so.
