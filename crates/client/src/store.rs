@@ -96,7 +96,7 @@ pub trait FileStore: Send + Sync {
 /// A file's bytes, read in order.
 pub trait FileReader {
     /// Reads into `buf` from where the last read stopped, returning how many bytes it read; 0 at
-    /// the end.
+    /// the end. Short reads are allowed. A count above `buf.len()` is a store error.
     fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = Result<usize, StoreError>> + Send;
 }
 
@@ -106,6 +106,7 @@ pub trait PartialFile {
     fn length(&mut self) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Reads into `buf` from `at`, returning how many bytes it read; 0 at the end.
+    /// Short reads are allowed. A count above `buf.len()` is a store error.
     fn read_at(
         &mut self,
         at: u64,

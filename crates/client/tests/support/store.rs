@@ -92,6 +92,10 @@ pub struct Inner {
     pub stop_at_open: Option<usize>,
     /// The store becomes unavailable while verifying a partial file.
     pub away_on_read: bool,
+    /// Cap successful reads to simulate a store returning short pieces.
+    pub read_limit: Option<usize>,
+    /// Return a count exceeding the supplied buffer for this file.
+    pub overreport: Option<FileRef>,
     /// Flips the first byte of every write.
     pub write_wrong: bool,
     /// Bytes read through readers, for counting.
@@ -238,7 +242,16 @@ pub struct Reader {
 impl FileReader for Reader {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, StoreError> {
         self.store.op(&self.file)?;
-        let n = buf.len().min(self.bytes.len() - self.at);
+        let (limit, invalid) = self
+            .store
+            .with(|s| (s.read_limit, s.overreport == Some(self.file)));
+        if invalid {
+            return Ok(buf.len() + 1);
+        }
+        let n = buf
+            .len()
+            .min(self.bytes.len() - self.at)
+            .min(limit.unwrap_or(usize::MAX));
         buf[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
         self.at += n;
         self.store.with(|s| s.read += n as u64);
@@ -299,9 +312,15 @@ impl PartialFile for Partial {
         if self.store.with(|s| s.away_on_read) {
             return Err(not_now());
         }
+        let (limit, invalid) = self
+            .store
+            .with(|s| (s.read_limit, s.overreport == Some(self.key.0)));
+        if invalid {
+            return Ok(buf.len() + 1);
+        }
         let (n, end) = self.live(|l| {
             let at = (at as usize).min(l.len());
-            let n = buf.len().min(l.len() - at);
+            let n = buf.len().min(l.len() - at).min(limit.unwrap_or(usize::MAX));
             buf[..n].copy_from_slice(&l[at..at + n]);
             (n, n > 0 && at + n == l.len())
         });

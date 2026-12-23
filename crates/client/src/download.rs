@@ -56,7 +56,7 @@ use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
     DAY, FetchModes, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, begin_transfer,
-    file_failure, not_now, refused, store_error, write,
+    file_failure, not_now, read_count, refused, store_error, write,
 };
 use crate::transport::Transport;
 
@@ -1139,7 +1139,8 @@ async fn copy_verified<S: FileStore>(
             .read_at(offset, &mut buf[..limit])
             .await
             .map_err(store_error)?;
-        if n == 0 || n > limit {
+        let n = read_count(n, limit)?;
+        if n == 0 {
             return Ok(Copied::Unusable);
         }
         if let Some((_, hash)) = &mut prefix {
@@ -1241,11 +1242,15 @@ async fn verified<P: PartialFile>(partial: &mut P, file: &FileRef) -> Result<boo
     let mut buf = vec![0; READ_LEN];
     let mut at = 0;
     while at < file.size {
-        let n = partial.read_at(at, &mut buf).await.map_err(store_error)?;
+        let limit = (file.size - at).min(READ_LEN as u64) as usize;
+        let n = partial
+            .read_at(at, &mut buf[..limit])
+            .await
+            .map_err(store_error)?;
+        let n = read_count(n, limit)?;
         if n == 0 {
             return Ok(false);
         }
-        let n = n.min(usize::try_from(file.size - at).unwrap_or(usize::MAX));
         hasher.update(&buf[..n]);
         at += n as u64;
     }

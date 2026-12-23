@@ -141,6 +141,17 @@ pub(crate) fn store_error(error: crate::store::StoreError) -> Error {
     Error::Store(error)
 }
 
+/// Reject an impossible count before indexing the buffer or treating the
+/// contents as damaged. A store read error preserves a durable partial.
+pub(crate) fn read_count(n: usize, limit: usize) -> Result<usize, Error> {
+    if n > limit {
+        return Err(Error::Store(crate::store::StoreError::new(
+            "file store reported more bytes than the read buffer holds",
+        )));
+    }
+    Ok(n)
+}
+
 /// Runs `f` in a transaction of its own, which takes the write lock first ([`writing`]).
 pub(crate) async fn write<F, R>(conn: &mut SqliteConnection, f: F) -> Result<R, Error>
 where
@@ -835,7 +846,7 @@ async fn feed<R: FileReader>(
     pending: &mut Vec<u8>,
 ) -> Result<bool, Error> {
     if pending.is_empty() {
-        let n = reader.read(buf).await.map_err(store_error)?;
+        let n = read_count(reader.read(buf).await.map_err(store_error)?, buf.len())?;
         if n == 0 {
             return Ok(false);
         }

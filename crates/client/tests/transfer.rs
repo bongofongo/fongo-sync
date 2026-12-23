@@ -2717,6 +2717,55 @@ async fn a_damaged_download_backs_off_whatever_the_discard_of_its_partial_file_a
     }
 }
 
+#[tokio::test]
+async fn an_invalid_read_count_parks_only_the_affected_upload() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let data = bytes(93, FILE_CHUNK_LEN + 90_000);
+    let file = a.write("Middlemarch", "cover", &data).await;
+    let other = a.write("Romola", "cover", b"other").await;
+    a.sync(&server).await.unwrap();
+    a.store.with(|s| s.overreport = Some(file));
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 1, None));
+    assert!(!complete(&server, &a, &file));
+    assert!(complete(&server, &a, &other));
+    server.advance(3_600);
+    // Reads straddle a chunk boundary. The unread tail must be fed exactly once.
+    a.store.with(|s| {
+        s.overreport = None;
+        s.read_limit = Some(17_321);
+        s.read = 0;
+    });
+    assert_eq!(a.upload(&server).await.unwrap().done, 1);
+    assert_eq!(a.store.with(|s| s.read), file.size);
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 2);
+    assert_eq!(b.store.get(&file), Some(data));
+}
+
+#[tokio::test]
+async fn an_invalid_read_count_keeps_a_download_for_local_verification() {
+    for len in [123, 90_000] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let data = bytes(94, len);
+        let file = a.write("Middlemarch", "cover", &data).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        b.store.with(|s| s.overreport = Some(file));
+        let report = b.download(&server).await.unwrap();
+        assert_eq!((report.done, report.parked), (0, 1));
+        assert!(b.accepted().is_empty());
+        b.store.with(|s| {
+            s.overreport = None;
+            s.read_limit = Some(113);
+        });
+        server.advance(3_600);
+        let retry = b.download(&server).await.unwrap();
+        assert_eq!((retry.done, retry.bytes), (1, 0));
+        assert_eq!(b.store.get(&file), Some(data));
+    }
+}
+
 /// A store failure on one file sets that file aside and the run goes on with the next.
 #[tokio::test]
 async fn a_store_failure_on_one_file_parks_it_and_the_run_goes_on() {
