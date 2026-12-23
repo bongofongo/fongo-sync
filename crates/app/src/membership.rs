@@ -415,6 +415,9 @@ impl<H: Hooks> Library<H> {
     /// A newer kernel layout returns [`MembershipError::NewerKernel`] before any
     /// removal. If uninstalling fails or detects a newer layout after identity
     /// removal, the library tries to restore the identity it loaded before leaving.
+    /// If loading failed, it checks for database contention before removing the
+    /// identity. Another connection can still take a lock during removal. In that
+    /// case there is no copy to restore and the caller should retry the leave.
     ///
     /// A later create or join makes this device a new one, which adopts the rows here as a join
     /// does: joining the same library again duplicates, on every device, each row that has no
@@ -436,7 +439,33 @@ impl<H: Hooks> Library<H> {
             Installed::Absent => true,
             _ => false,
         };
-        let identity = store.load().await.ok().flatten();
+        let identity = match store.load().await {
+            Ok(identity) => identity,
+            Err(_) if absent => None,
+            Err(_) => {
+                // A locked keychain leaves no identity to restore. Check for
+                // writers and, in rollback journal mode, readers that would
+                // block COMMIT. Release the lock before calling the store,
+                // which can wait for user input or use SQLite itself.
+                let mut tx = conn
+                    .begin_with("BEGIN EXCLUSIVE")
+                    .await
+                    .map_err(KernelError::from)
+                    .map_err(MembershipError::Kernel)?;
+                let installed = replica
+                    .installed_state(&mut tx)
+                    .await
+                    .map_err(MembershipError::Kernel)?;
+                tx.rollback()
+                    .await
+                    .map_err(KernelError::from)
+                    .map_err(MembershipError::Kernel)?;
+                if let Installed::Newer(found) = installed {
+                    return Err(MembershipError::NewerKernel { found });
+                }
+                None
+            }
+        };
         store.remove().await.map_err(MembershipError::Store)?;
         if store
             .load()

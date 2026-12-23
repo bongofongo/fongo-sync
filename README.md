@@ -817,6 +817,13 @@ before replacing or removing its identity file. The same applies when a
 filesystem error prevents reading that file. Fix the I/O problem and retry.
 Explicit removal still works for files that can be read but cannot be decoded.
 
+If a locked keychain prevents `Library::leave` from loading the identity,
+the app checks that SQLite can take the lock needed to remove the sync tables
+before deleting the identity file. If the database is already busy and the
+wait times out, the file stays in place. The app releases this lock before
+calling the credential store. A later database failure can still interrupt
+the leave after removal. Retry `leave` to finish in that case.
+
 Before remaking a library, following another device or finishing an interrupted
 move, the app checks that its registry is compatible with the database. If a
 newer app added a field this version lacks, update the app before retrying.

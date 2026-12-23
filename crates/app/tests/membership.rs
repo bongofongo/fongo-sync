@@ -1442,3 +1442,67 @@ async fn a_create_that_keeps_the_secrets_in_the_file_tells_it() {
     assert!(shelf.library.notices().await.unwrap().is_empty());
     assert_eq!(shelf.count_tables("fongo_app_notices").await, 0);
 }
+
+/// A locked keychain leaves no identity in memory to restore. If the
+/// database is already busy, leave must keep the stored identity intact.
+#[tokio::test]
+async fn a_busy_leave_with_a_locked_keychain_preserves_the_device() {
+    let server = TestServer::new();
+    for writer in [true, false] {
+        let shelf = shelf("locked-keychain-busy-leave", &["Middlemarch"]).await;
+        let keychain = Arc::new(MemoryKeychain::new());
+        let store = IdentityFile::new(&shelf.dir).with_keychain(keychain.clone());
+        let created = shelf
+            .library
+            .create(&server, SERVER, &store, None, || server.time())
+            .await
+            .unwrap();
+        let database = options(&shelf.dir.join("library.db")).busy_timeout(Duration::ZERO);
+        let mut config = Config::new(database, registry());
+        config.state_dir = Some(shelf.dir.clone());
+        let library = Library::open(config, (), &()).await.unwrap().library;
+        let mut conn = shelf.conn().await;
+        sqlx::query("PRAGMA journal_mode = DELETE")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let mut blocker = conn
+            .begin_with(if writer { "BEGIN IMMEDIATE" } else { "BEGIN" })
+            .await
+            .unwrap();
+        sqlx::query("SELECT * FROM books")
+            .fetch_all(&mut *blocker)
+            .await
+            .unwrap();
+        keychain.fail(Some(KeychainError::Unavailable));
+        let result = library.leave(&store).await;
+        blocker.rollback().await.unwrap();
+        keychain.fail(None);
+        assert!(
+            matches!(result, Err(MembershipError::Kernel(_))),
+            "{result:?}"
+        );
+        assert!(
+            store.path().exists(),
+            "identity removed with writer={writer}"
+        );
+        assert!(!store.keychain_items_left().unwrap());
+        let saved = store.load().await.unwrap().unwrap();
+        assert_eq!(library_of(&saved), library_of(&created));
+        assert_eq!(
+            saved.credentials.device_id(),
+            created.credentials.device_id()
+        );
+        library
+            .sync(&server, &saved.credentials, || server.time(), &mut ())
+            .await
+            .unwrap();
+        keychain.fail(Some(KeychainError::Unavailable));
+        library.leave(&store).await.unwrap();
+        assert_eq!(shelf.installed().await, Installed::Absent);
+        assert!(!store.path().exists());
+        keychain.fail(None);
+        assert!(store.remove_keychain_items_left().await.unwrap());
+        assert!(keychain.names().is_empty());
+    }
+}
