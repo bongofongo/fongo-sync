@@ -630,19 +630,27 @@ and the row keeps the application's write. Declaring such a row the same as anot
 (`Refusal::TooLarge`) until the value is shortened, and a merge by identity from elsewhere that
 would give the row up waits, reported in `Applied::held`, until it is. A delete of the row's
 record from elsewhere waits too, reported in `Applied::held`, with the row and the write it holds
-back left as they are; once the value is shortened, the delete removes the row. A registry that
-declares a field over a column already holding such a value does not hold that row back: the
-upgrade adopts the value found, as the oldest write, into the outbox, and the device's sync stops
-with `ChangeTooLarge` as described below. A row of a natural collection moved to another key is
+back left as they are. Once the write fits, the delete removes the row.
+
+An upgrade that declares a field over an existing column or groups fields into a set respects
+the same limit. If a value or a whole set is too large, the row waits, including the other
+values the upgrade found and any local edit still to collect. The row's image keeps the clocks
+of the pending values across opens. A later edit replaces the pending value of the field or
+set it changes. Untouched values keep their original clocks, so shortening one field cannot
+make another field found at upgrade outrank a newer edit from elsewhere. Earlier builds
+could already have put an oversized change in the outbox. Upgrading leaves it there.
+
+A row of a natural collection moved to another key is
 two rows to the kernel: the removal at the old key is sent, and only the row at the new key is
 held. While any row is held the device has a write it has not sent, so it never settles: no file
 retired anywhere in the library is deleted, and `may_drop` answers no on that device, until the
-value is shortened.
+write fits.
 
 Before any sync has recorded a limit, a collect knows only the replica's own, none by default:
 a first install over rows already in the tables, or any collect made before the first sync,
-collects a long value into the outbox. Such a change, one a registry upgrade adopted from a column
-it newly declares, one collected before the server lowered its limit, and one put in the outbox again by `resend_all` after the server lowered it (a value
+collects a long value into the outbox. Such a change, one an earlier build adopted during a
+registry upgrade, one collected before the server lowered its limit, and one put in the outbox
+again by `resend_all` after the server lowered it (a value
 of this device's or one it received, sent while the limit was higher), stops the device from
 sending: every sync fails with `ChangeTooLarge`, naming the
 collection, field, entity and local row, and goes on applying what it receives. It cannot be

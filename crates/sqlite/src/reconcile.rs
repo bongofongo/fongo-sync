@@ -347,6 +347,13 @@ impl Replica {
                     }
                 }
             }
+            // The image of a deferred upgrade already holds its found
+            // values. Keep them until collecting can merge them by clock.
+            if let Some(im) = &image {
+                for field in image::deferred(im) {
+                    target.remove(field);
+                }
+            }
             planned.push(Planned {
                 collection: c.name.clone(),
                 gid: rid(i),
@@ -878,7 +885,13 @@ impl Replica {
         // A row a merge or a delete gives up that holds a write back whole, or waits behind one
         // that does, waits, as one another table holds does, until the write can be sent and is
         // collected onto its entity.
-        if rows.slots[i].doomed && cx.keeps_write(&c.name, &key) {
+        if rows.slots[i].doomed
+            && (cx.keeps_write(&c.name, &key)
+                || rows.slots[i]
+                    .image
+                    .as_ref()
+                    .is_some_and(|im| image::deferred(im).next().is_some()))
+        {
             return Ok(false);
         }
         let kept = row_for

@@ -96,10 +96,10 @@ pub struct Collected {
 /// keeps the held row's write. A row naming one that was sent before is collected as usual.
 /// A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
 /// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
-/// reported in [`Applied::held`], until the write fits; a delete then removes the row. A field a
-/// registry upgrade declares over a column already holding such a value does not hold the row
-/// back: the upgrade adopts the value into the outbox, where it stops the device's sync (see
-/// `fongo-sync-client`'s `ChangeTooLarge`). A natural row moved to another key is two rows here: the removal at the old key is
+/// reported in [`Applied::held`], until the write fits. A delete then removes the row.
+/// An upgrade that declares new fields or regroups a set holds a row back by the same
+/// limit. The values it found retain their original clocks until sent or edited.
+/// A natural row moved to another key is two rows here. The removal at the old key is
 /// collected, and only the row at the new key is held.
 ///
 /// While a row is held the database has a write not yet sent, so the device never settles: no
@@ -1098,8 +1098,15 @@ pub(crate) fn rows_of(db: &Db, collection: &str, gid: Gid) -> Result<Vec<(String
     Ok(rows)
 }
 
-/// Changes recorded, and the entities whose rows they may change.
-type Recorded = (Vec<Change>, BTreeSet<(String, Gid)>);
+/// An upgrade plans plain fields first and then sets. Keep each write's
+/// local key until we know whether all the writes to that row can travel.
+#[derive(Default)]
+struct Upgrade {
+    max: Option<u64>,
+    writes: Vec<(String, Vec<Change>)>,
+    affected: BTreeSet<(String, Gid)>,
+    waiting: BTreeSet<String>,
+}
 
 /// Each kept entry of each field of each entity, as an inspection reads them.
 type Kept = BTreeMap<(String, Gid), BTreeMap<String, Vec<(Value, Hlc)>>>;
@@ -1411,8 +1418,8 @@ impl Replica {
 
     /// This replica, with every collect it makes holding back whole each row whose pending
     /// write includes a change that seals, alone, to an envelope longer than `max` bytes, as
-    /// [`fongo_sync_protocol::sealed_len`] counts it, though not a value a registry upgrade
-    /// adopts from a column it newly declares. Every collect, by any replica, also holds
+    /// [`fongo_sync_protocol::sealed_len`] counts it. This includes values an upgrade
+    /// adopts from columns it newly declares. Every collect, by any replica, also holds
     /// rows back by the limit recorded in the database ([`Replica::record_max_envelope`]), and
     /// takes the smaller of the two. With `None`, the default, this replica sets no limit of its
     /// own. An application that knows its server's limit before it first syncs, as at a first
@@ -1437,8 +1444,7 @@ impl Replica {
     /// already in the tables, a resume, a suspend, a collect or a step of one, an apply, a
     /// declaration), holds back whole each row whose pending write includes a change that seals,
     /// alone, to a longer envelope ([`TooLarge`]), taking the smaller of this and the replica's
-    /// own [`Replica::with_max_envelope`]. A registry upgrade declaring a field over a column
-    /// already holding such a value holds no row back: it adopts the value into the outbox. Kept in the kernel's tables, it lasts across opens
+    /// own [`Replica::with_max_envelope`]. The record in the kernel's tables lasts across opens
     /// until recorded again; uninstalling forgets it. `fongo-sync-client`'s sync records the
     /// server's limit as it begins, before it collects anything. Returns whether the record
     /// changed; a record already right is only read, taking no write lock. Refused, changing
@@ -2360,11 +2366,6 @@ impl Replica {
                     added.push(f.name.clone());
                 }
             }
-            if !added.is_empty() {
-                let (changes, more) = self.adopt_fields(&mut cx, idx, &added)?;
-                adopted.extend(changes);
-                set.extend(more);
-            }
             let old: Option<Vec<BTreeSet<&str>>> = match &was_together {
                 Some(Value::Text(was)) => Some(
                     was.split(',')
@@ -2385,10 +2386,19 @@ impl Replica {
                     .collect(),
                 None => (0..c.together.len()).collect(),
             };
-            if !drawn.is_empty() {
-                let (changes, more) = self.complete_sets(&mut cx, idx, &drawn, &added)?;
-                adopted.extend(changes);
-                set.extend(more);
+            if !added.is_empty() || !drawn.is_empty() {
+                let mut upgrade = Upgrade {
+                    max: self.envelope_limit(db)?,
+                    ..Upgrade::default()
+                };
+                if !added.is_empty() {
+                    self.adopt_fields(&mut cx, idx, &added, &mut upgrade)?;
+                }
+                if !drawn.is_empty() {
+                    self.complete_sets(&mut cx, idx, &drawn, &added, &mut upgrade)?;
+                }
+                self.check_upgrade(db, c, &mut upgrade, &mut adopted)?;
+                set.extend(upgrade.affected);
             }
             // A field that leaves a set shows its own latest write that the merge still holds,
             // where the wider set showed it NULL: the rows are written again from the merge.
@@ -2612,13 +2622,17 @@ impl Replica {
     /// Records the values rows hold for fields new to an adopted collection, as the oldest
     /// possible writes, so they fill gaps but never overwrite what any replica wrote. Entities
     /// that hold values for those fields from elsewhere are brought up to date too.
-    fn adopt_fields(&self, cx: &mut Ctx, idx: usize, added: &[String]) -> Result<Recorded> {
+    fn adopt_fields(
+        &self,
+        cx: &mut Ctx,
+        idx: usize,
+        added: &[String],
+        upgrade: &mut Upgrade,
+    ) -> Result<()> {
         let c = self.collection(idx);
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
-        let mut changes = Vec::new();
-        let mut set = BTreeSet::new();
         let mapped = db.query(
             "SELECT key, gid FROM main.fongo_ids WHERE collection = ?1",
             &[Value::Text(c.name.clone())],
@@ -2650,9 +2664,20 @@ impl Replica {
                     found.push(FieldEdit::Set(f.clone(), self.shared(db, c, f, &value)?));
                 }
             }
+            // The fields we found must wait with any pre-existing write on
+            // the same row, even if every new field fits by itself.
+            if image::deferred(&m.image).next().is_some()
+                || upgrade.max.is_some_and(|max| {
+                    let edits = plan::edits(&self.schema, &c.name, Some(&m.image), Some(&row));
+                    self.too_large_of(&c.name, &key, &edits, Some(max))
+                        .is_some()
+                })
+            {
+                upgrade.waiting.insert(key.clone());
+            }
             self.write_image(db, &c.name, &key, &m.image)?;
             if grouped {
-                set.insert((c.name.clone(), gid));
+                upgrade.affected.insert((c.name.clone(), gid));
             }
             if found.is_empty() {
                 continue;
@@ -2664,19 +2689,18 @@ impl Replica {
             let mut recorded =
                 plan::record(&self.schema, &c.name, &found, Some(&target), None, clock);
             self.date_by_stamps(cx, c, &row, 0, &mut recorded)?;
-            changes.extend(recorded);
-            set.insert((c.name.clone(), gid));
+            upgrade.writes.push((key, recorded));
+            upgrade.affected.insert((c.name.clone(), gid));
         }
         for f in added {
             for r in db.query(
                 "SELECT DISTINCT gid FROM main.fongo_shadow WHERE collection = ?1 AND field = ?2",
                 &[Value::Text(c.name.clone()), Value::Text(f.clone())],
             )? {
-                set.insert((c.name.clone(), as_gid(&r[0])?));
+                upgrade.affected.insert((c.name.clone(), as_gid(&r[0])?));
             }
         }
-        db.check()?;
-        Ok((changes, set))
+        db.check()
     }
 
     /// After the sets `drawn` of fields that change together are drawn anew, writes made before
@@ -2693,13 +2717,12 @@ impl Replica {
         idx: usize,
         drawn: &[usize],
         added: &[String],
-    ) -> Result<Recorded> {
+        upgrade: &mut Upgrade,
+    ) -> Result<()> {
         let c = self.collection(idx);
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
-        let mut changes = Vec::new();
-        let mut set = BTreeSet::new();
         let mut done = BTreeSet::new();
         let mapped = db.query(
             "SELECT key, gid FROM main.fongo_ids WHERE collection = ?1 ORDER BY key",
@@ -2723,6 +2746,20 @@ impl Replica {
             if !done.insert(target.canonical) {
                 continue;
             }
+            // A previous upgrade may still be waiting to publish a field in
+            // the new set. Its value is in the image, not yet in the facts.
+            // When fields were added, adopt_fields already found such rows.
+            let marked = added.is_empty() && marked_at(db, &c.name, &key)?.is_some();
+            let pending = if upgrade.waiting.contains(&key) || marked {
+                mapping(db, &c.name, &key)?
+                    .map(|m| m.image)
+                    .filter(|im| image::deferred(im).next().is_some())
+            } else {
+                None
+            };
+            if pending.is_some() || (marked && upgrade.max.is_some()) {
+                upgrade.waiting.insert(key.clone());
+            }
             let members = if target.live.is_empty() {
                 target.members.clone()
             } else {
@@ -2735,7 +2772,25 @@ impl Replica {
                 let mut whole = true;
                 let mut fills = false;
                 for f in fields {
-                    let held = facts.register(&self.schema, &c.name, &members, f)?;
+                    let mut held = facts.register(&self.schema, &c.name, &members, f)?;
+                    if let Some(im) = &pending
+                        && let Some((value, clock)) = image::pending(im, f)?
+                        && wins(
+                            Strategy::Lww,
+                            held.as_ref().map(|(v, k)| (v, k)),
+                            &value,
+                            &clock,
+                        )
+                    {
+                        // A value found with no earlier edits stays an
+                        // adoption even after a second upgrade.
+                        if clock.wall_ms == 0 {
+                            fills = true;
+                            found.push(FieldEdit::Set(f.clone(), value));
+                            continue;
+                        }
+                        held = Some((value, clock));
+                    }
                     let unheld = held.is_none();
                     let value = match held {
                         Some((value, clock)) => {
@@ -2765,22 +2820,61 @@ impl Replica {
                         None => continue,
                     },
                 };
-                changes.extend(plan::record(
-                    &self.schema,
-                    &c.name,
-                    &found,
-                    Some(&target),
-                    None,
-                    clock,
+                upgrade.writes.push((
+                    key.clone(),
+                    plan::record(&self.schema, &c.name, &found, Some(&target), None, clock),
                 ));
-                set.insert((c.name.clone(), gid));
+                upgrade.affected.insert((c.name.clone(), gid));
             }
         }
-        db.check()?;
-        Ok((changes, set))
+        db.check()
     }
 
-    /// Marks a row that holds text read altered, whose values no change may carry, for a
+    /// Defer every field and set of a row if even one would put an unsendable
+    /// change in the outbox. A later collect retries them with their clocks.
+    fn check_upgrade(
+        &self,
+        db: &Db,
+        c: &Collection,
+        upgrade: &mut Upgrade,
+        adopted: &mut Vec<Change>,
+    ) -> Result<()> {
+        if let Some(max) = upgrade.max {
+            for (key, changes) in &upgrade.writes {
+                // The same field can be written to several group members.
+                // An owner field can even have more recipients than the rest.
+                let mut seen = BTreeSet::new();
+                let edits: Vec<_> = changes
+                    .iter()
+                    .filter(|ch| seen.insert(&ch.field))
+                    .map(|ch| FieldEdit::Set(ch.field.clone(), ch.value.clone()))
+                    .collect();
+                if self.too_large_of(&c.name, key, &edits, Some(max)).is_some() {
+                    upgrade.waiting.insert(key.clone());
+                }
+            }
+        }
+        let mut pending = BTreeMap::new();
+        for (key, changes) in upgrade.writes.drain(..) {
+            if upgrade.waiting.contains(&key) {
+                pending.entry(key).or_insert_with(Vec::new).extend(changes);
+            } else {
+                adopted.extend(changes);
+            }
+        }
+        for (key, changes) in pending {
+            let Some(mut m) = mapping(db, &c.name, &key)? else {
+                return Err(Error::Corrupt("an upgrade lost its row".into()));
+            };
+            image::defer(&mut m.image, &changes);
+            self.write_image(db, &c.name, &key, &m.image)?;
+            self.leave_marked(db, &c.name, &key)?;
+        }
+        Ok(())
+    }
+
+    /// Marks a row held at upgrade without disturbing any earlier mark. A row
+    /// that holds text read altered, whose values no change may carry, is left for a
     /// collect to hold ([`Unsendable`]); what a field new to the registry holds in it is then
     /// sent as an edit once the application has rewritten the text.
     fn leave_marked(&self, db: &Db, collection: &str, key: &str) -> Result<()> {
@@ -3106,6 +3200,11 @@ impl Replica {
                     Value::Blob(bytes) => image::decode(bytes)?,
                     _ => return Err(Error::Corrupt("an image is not a blob".into())),
                 };
+                // A rebuild can invalidate every trigger's mark. The image
+                // still establishes that the kernel owes an adoption.
+                if image::deferred(&image).next().is_some() {
+                    mark(&c.name, &key, false)?;
+                }
                 let changed: Vec<&str> = c
                     .fields
                     .iter()

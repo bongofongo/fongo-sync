@@ -542,7 +542,7 @@ impl Replica {
             written.extend(grouped(&mut session, &cx.recorded, changes.len()));
             changes.extend(cx.recorded.iter().cloned());
         }
-        for i in order {
+        'rows: for i in order {
             let item = &items[i];
             let placed = if cx.installing
                 && item.seq == 0
@@ -598,6 +598,45 @@ impl Replica {
                 cx.too_large.push(too);
                 items[i].waits = true;
                 continue;
+            }
+            // An upgrade may have found these values before the application
+            // edited the row. Keep the original clocks for untouched fields.
+            // The planner expands an edit to a set to all its fields, so one
+            // edit replaces that set's pending write whole.
+            if let (Some(gid), Some(m)) = (item.keeps, &item.mapped)
+                && image::deferred(&m.image).next().is_some()
+            {
+                let mut pending: BTreeMap<Hlc, Vec<FieldEdit>> = BTreeMap::new();
+                for f in &c.fields {
+                    if !found
+                        .iter()
+                        .any(|e| matches!(e, FieldEdit::Set(field, _) if *field == f.name))
+                        && let Some((value, clock)) = image::pending(&m.image, &f.name)?
+                    {
+                        pending
+                            .entry(clock)
+                            .or_default()
+                            .push(FieldEdit::Set(f.name.clone(), value));
+                    }
+                }
+                for edits in pending.values() {
+                    if let Some(too) = self.too_large_of(&name, &item.key, edits, max) {
+                        cx.too_large.push(too);
+                        items[i].waits = true;
+                        continue 'rows;
+                    }
+                }
+                let Ok(target) = session.target(&name, gid) else {
+                    items[i].waits = true;
+                    continue;
+                };
+                for (clock, edits) in pending {
+                    let recorded =
+                        plan::record(&self.schema, &name, &edits, Some(&target), None, clock);
+                    written.extend(grouped(&mut session, &recorded, changes.len()));
+                    changes.extend(recorded);
+                }
+                touched.insert((name.clone(), gid));
             }
             if !found.is_empty() {
                 let entity = item.keeps.or(item.old);
@@ -1289,7 +1328,7 @@ impl Replica {
 
     /// The first of `found` that seals, alone, to an envelope longer than `max`, or failing
     /// that the first set write in it that does.
-    fn too_large_of(
+    pub(crate) fn too_large_of(
         &self,
         collection: &str,
         key: &str,

@@ -754,3 +754,86 @@ async fn a_step_kept_from_the_lock_leaves_the_connection_sound() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// An upgrade that has to defer a whole row, or the next collect after
+/// the application shortens the value. Both start with an empty outbox.
+async fn oversized_upgrade(releasing: bool) -> (SqliteConnection, Replica) {
+    let mut conn = World::new(71).connect(0).await;
+    run(
+        &mut conn,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, a TEXT, b TEXT)",
+    )
+    .await;
+    let table = Collection::minted("t", "t", "id").field("title");
+    let old =
+        Replica::new(Registry::new(vec![table.clone()]).unwrap()).with_max_envelope(Some(400));
+    old.install(&mut conn).await.unwrap();
+    run(&mut conn, "INSERT INTO t VALUES (1, 'book', NULL, NULL)").await;
+    old.collect(&mut conn).await.unwrap();
+    let outbox = old.outbox(&mut conn, u32::MAX).await.unwrap();
+    old.acknowledge(&mut conn, outbox.through).await.unwrap();
+    run(
+        &mut conn,
+        &format!(
+            "UPDATE t SET title = 'edited', a = '{}', b = 'found'",
+            "x".repeat(500)
+        ),
+    )
+    .await;
+    let replica = Replica::new(Registry::new(vec![table.field("a").field("b")]).unwrap());
+    if releasing {
+        assert_eq!(
+            replica
+                .install_reported(&mut conn)
+                .await
+                .unwrap()
+                .too_large
+                .len(),
+            1
+        );
+        run(&mut conn, "UPDATE t SET a = 'short'").await;
+    }
+    (conn, replica)
+}
+
+#[tokio::test]
+async fn interrupted_upgrade_and_release_retry_without_partial_writes() {
+    for releasing in [false, true] {
+        let operation = async |r: &Replica, conn: &mut SqliteConnection| {
+            if releasing {
+                r.collect_reported(conn).await
+            } else {
+                r.install_reported(conn).await
+            }
+        };
+        let (mut conn, replica) = oversized_upgrade(releasing).await;
+        let watch = Statements::watch(&mut conn).await;
+        let ok = operation(&replica, &mut conn).await.unwrap();
+        let count = watch.count();
+        assert_eq!(ok.too_large.len(), usize::from(!releasing));
+        assert_eq!(ok.produced, if releasing { 3 } else { 0 });
+        let expected = dump(&mut conn).await;
+        for n in 1..=count {
+            let (mut conn, replica) = oversized_upgrade(releasing).await;
+            let before = dump(&mut conn).await;
+            let watch = Statements::watch(&mut conn).await;
+            watch.stop_at(n);
+            let result = operation(&replica, &mut conn).await;
+            watch.stop_at(0);
+            if result.is_err() {
+                assert_eq!(
+                    dump(&mut conn).await,
+                    before,
+                    "partial result at statement {n}, releasing {releasing}"
+                );
+                operation(&replica, &mut conn).await.unwrap();
+            }
+            assert_eq!(
+                dump(&mut conn).await,
+                expected,
+                "different result at statement {n}, releasing {releasing}"
+            );
+        }
+        assert!(count > 0);
+    }
+}
