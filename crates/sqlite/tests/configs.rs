@@ -180,7 +180,6 @@ const REPLACING: [&str; 3] = [
 ];
 
 #[tokio::test]
-#[ignore = "a requirement, not met here: with recursive_triggers off, a row a REPLACE removes at another key is never marked, so its delete is never sent"]
 async fn a_replace_that_removes_a_row_at_another_key_sends_its_delete() {
     for statement in REPLACING {
         replace_at_another_key(statement, false).await;
@@ -3881,4 +3880,42 @@ async fn a_replace_policy_cannot_evict_another_record_during_apply() {
             ["a theirs", "c ours"]
         );
     }
+}
+
+#[tokio::test]
+async fn replace_marks_every_conflict_but_sends_only_actual_deletions() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT, title TEXT UNIQUE, scope TEXT DEFAULT 'local')",
+        "CREATE UNIQUE INDEX codes ON items (scope, code COLLATE NOCASE)",
+    ];
+    let world = World::new(6);
+    let mut peers = peers_in(&world, 2, schema, items).await;
+    let mut hub = Vec::new();
+    let p = &mut peers[0];
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run(
+        "INSERT INTO items(id, code, title) VALUES (1,'X','one'), (2,'Y','two'), (3,'Z','three')",
+    )
+    .await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    let p = &mut peers[0];
+    let survivor = p.gid("items", 3).await;
+    p.run("INSERT OR IGNORE INTO items(code, title) VALUES ('x','two')")
+        .await;
+    p.run("INSERT INTO items(code, title) VALUES ('x','two') ON CONFLICT DO NOTHING")
+        .await;
+    assert!(p.push(&mut hub).await.is_empty());
+    p.run("UPDATE OR REPLACE items SET code = 'x', title = 'two' WHERE id = 3")
+        .await;
+    let sent = p.push_in_steps(&mut hub, 1).await;
+    assert_eq!(
+        sent.iter()
+            .filter(|c| c.field == DELETED && c.gid != survivor)
+            .count(),
+        2
+    );
+    assert_eq!(p.gid("items", 3).await, survivor);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["x two"]);
 }

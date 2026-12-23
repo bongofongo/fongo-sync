@@ -1,7 +1,7 @@
 //! The application's tables: reading a row by its key, the triggers that notice its writes, and
 //! what its definitions say about NULL.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fongo_sync_core::Value;
 use fongo_sync_core::model::Row;
@@ -24,10 +24,9 @@ pub(crate) const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
 const QUIET: &str = "WHEN COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
 
-/// The end of [`QUIET`] with a further condition joined to it, as an update trigger named
-/// `fongo_<collection>_au` has it only where it runs for rows that keep their key: by it a
-/// reader of the schema knows that trigger for one that leaves a row whose key changed to the
-/// trigger laid for those.
+/// An extra condition after [`QUIET`] on a base trigger signals that it
+/// relies on companion triggers. An update delegates key moves and an
+/// insert has a pair of triggers to capture replacements.
 pub(crate) const LEAVES: &str = "<> 1 AND ";
 
 /// Counts `$n` writes in [`crate::store::WRITTEN`]. A count that is missing or not an integer
@@ -163,9 +162,11 @@ pub(crate) fn no_blob_in_key(db: &Db, c: &Collection) -> Result<()> {
 /// Whether the capture triggers on `c`'s table are those this build lays for it, given `texts`,
 /// the texts of the triggers in the database whose names start with `fongo`: a trigger whose text
 /// is one this build lays has its name.
-pub(crate) fn laid(texts: &BTreeSet<&str>, c: &Collection) -> bool {
+pub(crate) fn laid(texts: &BTreeSet<&str>, c: &Collection, conflicts: Option<&str>) -> bool {
     // By its text, which names it: a name the text quotes is stored unquoted.
-    triggers(c).iter().all(|sql| texts.contains(sql.as_str()))
+    triggers(c, conflicts)
+        .iter()
+        .all(|sql| texts.contains(sql.as_str()))
 }
 
 /// The condition that picks a row by its key, bound from `?1` on by [`key_params`].
@@ -418,7 +419,7 @@ pub(crate) fn natural_key(db: &Db, c: &Collection, values: &[Value]) -> Result<O
     Ok((key.len() <= db.length_limit()).then_some(key))
 }
 
-pub(crate) fn triggers(c: &Collection) -> Vec<String> {
+pub(crate) fn triggers(c: &Collection, conflicts: Option<&str>) -> Vec<String> {
     let name = &c.name;
     let table = quoted(&c.table);
     let old = key_json(c, "OLD.");
@@ -499,10 +500,13 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
                             ELSE excluded.gone END;"
         ),
     };
-    vec![
+    // LEAVES in the insert trigger tells a later open to expect the two
+    // BEFORE triggers too, even if one of them has been dropped.
+    let insert = if conflicts.is_some() { " AND 1" } else { "" };
+    let mut capture = vec![
         // A row inserted at a key another row left is a new row there.
         format!(
-            "CREATE TRIGGER fongo_{name}_ai AFTER INSERT ON {table} {QUIET} BEGIN {COUNT_WRITE};
+            "CREATE TRIGGER fongo_{name}_ai AFTER INSERT ON {table} {QUIET}{insert} BEGIN {COUNT_WRITE};
              INSERT INTO fongo_dirty (collection, key, at, seq) VALUES ('{name}', {new}, {NOW}, {THIS_WRITE})
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
                 gone = CASE WHEN gone > 0 THEN 2 ELSE 0 END; END"
@@ -530,9 +534,80 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
                 gone = 2; END"
         ),
-    ]
+    ];
+    if let Some(conflicts) = conflicts {
+        // REPLACE can remove several rows without firing any delete triggers.
+        // Mark candidates while the indexes still point to them. Do not say
+        // they are gone: IGNORE and upserts can leave them in place, and the
+        // same key may be written back. Keep any earlier mark intact.
+        let key = key_json(c, "candidate.");
+        for (event, suffix, except) in [
+            ("INSERT", "ai", String::new()),
+            ("UPDATE", "au", format!(" AND {key} <> {old}")),
+        ] {
+            let from = format!("FROM {table} AS candidate WHERE ({conflicts}){except}");
+            capture.push(format!(
+                "CREATE TRIGGER {trigger} BEFORE {event} ON {table}
+                 {QUIET} AND EXISTS (SELECT 1 {from})
+                 BEGIN {COUNT_WRITE};
+                 INSERT INTO fongo_dirty (collection, key, at, seq)
+                 SELECT '{name}', {key}, {NOW}, {THIS_WRITE} {from}
+                 ON CONFLICT (collection, key) DO NOTHING; END",
+                trigger = quoted(&format!("fongo_{name}$replace_{suffix}")),
+            ));
+        }
+    }
+    capture
 }
 
+/// Look up other keys a write can displace, using each ordinary unique
+/// index's own collations. NULL never conflicts. An expression or partial
+/// index would need the application's expression or predicate.
+fn conflicts(
+    db: &Db,
+    c: &Collection,
+    indexes: &[Vec<Value>],
+    rowid: Option<&str>,
+) -> Result<String> {
+    // Indexes can name columns and collations outside the registry.
+    let quote = |s: &str| quoted(&s.replace('"', "\"\""));
+    let keys = c.key_columns();
+    let mut probes = Vec::new();
+    if let Some(alias) = rowid
+        && !keys.contains(&alias)
+    {
+        probes.push(format!("candidate.{0} = NEW.{0}", quote(alias)));
+    }
+    for index in indexes {
+        let parts = db.query(
+            "SELECT name, coll FROM main.pragma_index_xinfo(?1, 'main') WHERE key",
+            &index[..1],
+        )?;
+        if parts.iter().any(|p| p[0] == Value::Null) || parts.is_empty() {
+            continue;
+        }
+        let mut binary = BTreeSet::new();
+        let mut terms = Vec::new();
+        for part in &parts {
+            let name = as_text(&part[0])?;
+            let coll = as_text(&part[1])?;
+            if coll.eq_ignore_ascii_case("BINARY") {
+                binary.insert(name);
+            }
+            terms.push(format!(
+                "candidate.{0} COLLATE {1} = NEW.{0}",
+                quote(name),
+                quote(coll)
+            ));
+        }
+        if !keys.iter().all(|k| binary.contains(k)) {
+            probes.push(terms.join(" AND "));
+        }
+    }
+    Ok(probes.join(" OR "))
+}
+
+/// Returns the conflict lookup for each collection that needs one.
 /// Refuses a registry the tables cannot carry, before anything is laid down. Every table is one
 /// of the main database that no temporary table hides, and no two collections share one. A
 /// minted key is the table's `INTEGER PRIMARY KEY`. A natural key is held unique by the rowid,
@@ -542,7 +617,7 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
 /// affinity. A local dependent names a column that exists, and a local default given as SQL
 /// prepares. The connection binds to a statement as many variables as the kernel's own statements
 /// and a write of a row of each collection bind.
-pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
+pub(crate) fn check(db: &Db, registry: &Registry) -> Result<BTreeMap<String, String>> {
     let bad = |message: String| Err(Error::Registry(message));
     let allowed = db.variable_limit();
     if allowed < KERNEL_VARIABLES {
@@ -552,6 +627,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         ));
     }
     let mut tables = BTreeSet::new();
+    let mut probes = BTreeMap::new();
     for c in registry.collections() {
         let table = &c.table;
         if !in_main(db, table)? {
@@ -574,11 +650,16 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         let declared = |column: &str| info.iter().find(|i| i.name == column);
         let primary: Vec<&ColumnInfo> = info.iter().filter(|i| i.primary).collect();
         let indexed = db.query(
-            "SELECT 1 FROM main.pragma_index_list(?1, 'main') WHERE origin = 'pk'",
+            r#"SELECT name, origin FROM main.pragma_index_list(?1, 'main') WHERE "unique" AND NOT partial"#,
             &[Value::Text(table.clone())],
         )?;
         let rowid = match primary[..] {
-            [only] if only.declared.eq_ignore_ascii_case("INTEGER") && indexed.is_empty() => {
+            [only]
+                if only.declared.eq_ignore_ascii_case("INTEGER")
+                    && !indexed
+                        .iter()
+                        .any(|i| matches!(&i[1], Value::Text(origin) if origin == "pk")) =>
+            {
                 Some(only.name.as_str())
             }
             _ => None,
@@ -705,8 +786,12 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
                  at most {allowed} to a statement (SQLITE_LIMIT_VARIABLE_NUMBER)"
             ));
         }
+        let probe = conflicts(db, c, &indexed, rowid)?;
+        if !probe.is_empty() {
+            probes.insert(c.name.clone(), probe);
+        }
     }
-    Ok(())
+    Ok(probes)
 }
 
 /// The most variables a statement of the kernel's own binds, whatever the registry: recording the

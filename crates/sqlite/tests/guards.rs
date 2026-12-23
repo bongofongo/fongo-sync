@@ -1856,6 +1856,8 @@ async fn a_trigger_named_as_a_capture_trigger_is_refused() {
         "fongo_books_au",
         "FONGO_notes_AD",
         "Fongo_Notes$Moved_AU",
+        "fongo_books$replace_ai",
+        "FONGO_books$replace_AU",
     ];
     for (n, name) in names.into_iter().enumerate() {
         let mut c = database(&world, n as u64).await;
@@ -2308,5 +2310,23 @@ async fn temporary_objects_named_as_sqlite_s_pragmas_break_no_call() {
             assert!(again.is_ok(), "{kind} {name}: {again:?}");
             assert!(sends(&sent(&replica, &mut conn).await, "Middlemarch"));
         }
+    }
+}
+
+#[tokio::test]
+async fn missing_replace_capture_requires_resume() {
+    for name in ["fongo_books$replace_ai", "fongo_books$replace_au"] {
+        let world = World::new(11);
+        let mut c = database(&world, 0).await;
+        let replica = Replica::new(registry());
+        replica.install(&mut c).await.unwrap();
+        drop_triggers(&mut c, name).await;
+        assert!(replica.suspended(&mut c).await.unwrap());
+        assert!(matches!(
+            replica.collect(&mut c).await,
+            Err(Error::Suspended)
+        ));
+        replica.resume(&mut c, Resume::Send).await.unwrap();
+        assert!(!replica.suspended(&mut c).await.unwrap());
     }
 }

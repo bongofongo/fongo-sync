@@ -1025,7 +1025,8 @@ impl<H: Hooks> Library<H> {
 
     /// Runs a bulk edit and [`Self::rescan`] in one write transaction.
     /// Use this for imports that can bypass capture, such as SQLite
-    /// `UPDATE OR REPLACE` with recursive triggers off. The scan compares
+    /// `UPDATE OR REPLACE` on a partial unique index with recursive
+    /// triggers off. The scan compares
     /// all registered tables, including unrelated pending edits. Prefer
     /// ordinary captured writes for routine edits.
     ///

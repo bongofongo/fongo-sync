@@ -896,8 +896,15 @@ fn capture_names_free(db: &Db, registry: &Registry) -> Result<()> {
         .collections()
         .iter()
         .flat_map(|c| {
-            ["_ai", "_au", "_ad", "$moved_au"]
-                .map(|s| format!("fongo_{}{s}", c.name).to_lowercase())
+            [
+                "_ai",
+                "_au",
+                "_ad",
+                "$moved_au",
+                "$replace_ai",
+                "$replace_au",
+            ]
+            .map(|s| format!("fongo_{}{s}", c.name).to_lowercase())
         })
         .collect();
     for row in db.query(
@@ -2262,7 +2269,8 @@ impl Replica {
     /// Compares every registered table with its stored images and collects
     /// local differences as edits in one write transaction. Use this before
     /// the next sync if a write bypassed capture, for example when SQLite
-    /// silently removed another row during a `REPLACE`. A missing row is a
+    /// silently removed another row during a `REPLACE` on a partial unique
+    /// index with recursive triggers off. A missing row is a
     /// deletion, and a reused key is an edit unless capture recorded the
     /// deletion. Intermediate writes cannot be reconstructed.
     ///
@@ -2305,7 +2313,7 @@ impl Replica {
             }
         };
         capture_names_free(db, &self.registry)?;
-        tables::check(db, &self.registry)?;
+        let probes = tables::check(db, &self.registry)?;
         if kernel.state != State::Absent {
             self.kinds_kept(db)?;
         }
@@ -2334,7 +2342,10 @@ impl Replica {
                 Some((_, Some(only))) => only.contains(&idx),
                 None => false,
             };
-            if matches!(c.key, Key::Natural { .. }) && !compared && !tables::laid(&texts, c) {
+            if matches!(c.key, Key::Natural { .. })
+                && !compared
+                && !tables::laid(&texts, c, probes.get(&c.name).map(String::as_str))
+            {
                 unguarded.insert(idx);
             }
         }
@@ -2342,7 +2353,7 @@ impl Replica {
             made_here("trigger", name, sql, true)
         })?;
         for c in self.registry.collections() {
-            for sql in tables::triggers(c) {
+            for sql in tables::triggers(c, probes.get(&c.name).map(String::as_str)) {
                 db.exec(&sql, &[])?;
             }
         }

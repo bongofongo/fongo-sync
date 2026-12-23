@@ -348,7 +348,7 @@ holds the rows it cannot write, each reported in `Applied::held` with
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again. Of a
-collection's two update triggers one runs for an update: one where the row keeps its key, which
+collection's two after-update triggers one runs for an update: one where the row keeps its key, which
 only stamps its mark, and one where the key changed. Measured in SQLite's instructions against
 the single update trigger of earlier builds, an update off the key costs 8 to 13% less; one that
 names key columns without changing them (`SET k = k, n = n + 1`, a write of every column,
@@ -362,10 +362,21 @@ is an edit of the record there, and only its
 changed fields are sent, since SQLite runs no delete trigger for the row it replaces. That rule
 is permanent: later versions keep it. With the pragma on, `REPLACE` at a row's own key is a
 delete and a create: the record there is removed and a new one made at its key, as for a
-`DELETE` and an `INSERT`. Enable recursive triggers on the writing connection
-for automatic capture of rows removed by `REPLACE` or `OR REPLACE` at a
-different key. With recursive triggers off, SQLite skips the delete trigger
-when another row takes a unique value. The deleted row can remain on peers.
+`DELETE` and an `INSERT`.
+
+With recursive triggers off, SQLite skips the delete trigger when another row
+takes a unique value. At install, the replica adds capture for ordinary unique
+indexes on columns and named `INTEGER PRIMARY KEY` columns that can displace
+a different key. Before an insert or update it looks up the keys that could
+be displaced. Collection checks which rows actually disappeared. Install
+again after changing indexes or opening a database installed by an older
+build, before making these writes.
+
+For partial unique indexes, indexes on expressions, or explicit writes to
+an unnamed rowid, enable recursive triggers on the writing connection to
+capture every removal. Otherwise a deletion can go unsent. If the same key
+is reused before collection with recursive triggers off, capture can see
+only the final row at that key.
 
 When applying incoming changes to a table declared with `ON CONFLICT REPLACE`,
 the replica uses `INSERT OR ABORT` and `UPDATE OR ABORT`. A unique conflict
@@ -396,7 +407,7 @@ any cascading deletes, reflect the intended changes. If interrupted during
 commit, check the stored rows before repeating the import.
 
 If a write already bypassed capture, use `Replica::rescan` with the installed registry
-before the next sync. For example, after a `REPLACE` removed a different row without
+before the next sync. For example, after a `REPLACE` on a partial unique index removed a row without
 running its delete trigger, a rescan collects the deletion and the surviving row's edits.
 It compares all registered tables with their stored images, reinstalls capture triggers
 and collects pending edits in one write transaction. Handle the returned `Collected`

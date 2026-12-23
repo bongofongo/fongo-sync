@@ -307,7 +307,7 @@ pub(crate) struct Kernel {
     adopted: BTreeSet<String>,
     /// The kernel's triggers, by name, with the table each is on.
     triggers: BTreeMap<String, String>,
-    /// The update triggers that leave a row whose key changed to a trigger of its own.
+    /// Triggers that rely on companion triggers for key moves or replacements.
     leaving: BTreeSet<String>,
 }
 
@@ -324,8 +324,15 @@ impl Kernel {
                 .triggers
                 .get(&format!("fongo_{collection}{MOVED}"))
                 .is_some_and(|on| on.eq_ignore_ascii_case(table));
+        let replacing = self.leaving.contains(&format!("fongo_{collection}_ai"))
+            && ["ai", "au"].iter().any(|suffix| {
+                !self
+                    .triggers
+                    .get(&format!("fongo_{collection}$replace_{suffix}"))
+                    .is_some_and(|on| on.eq_ignore_ascii_case(table))
+            });
         self.adopted.contains(collection)
-            && (moved || self.on(collection, table, false).len() < CAPTURE.len())
+            && (moved || replacing || self.on(collection, table, false).len() < CAPTURE.len())
     }
 
     /// The collections ever adopted that lack any capture trigger, judged without a registry, on
@@ -373,7 +380,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
         "SELECT type, name, tbl_name,
                 CASE WHEN type = 'table' THEN
                     CASE WHEN name NOT LIKE 'fongo!_%' ESCAPE '!' THEN sql END
-                ELSE name LIKE '%!_au' ESCAPE '!' AND instr(sql, '{LEAVES}') > 0 END
+                ELSE instr(sql, '{LEAVES}') > 0 END
            FROM main.sqlite_master
           WHERE type = 'table' OR (type = 'trigger' AND name LIKE 'fongo!_%' ESCAPE '!')"
     );
