@@ -604,9 +604,11 @@ at most 512 ID and revision pairs at a time. A page containing only
 unrecognized notices still advances the scan. All pages commit in one
 transaction.
 
-When the cached unread count matches the revision at the start of that
-transaction, `mark_all_seen` subtracts the visible notices it marked. It
-checks the revision again after commit. A change by another writer forces
+When the cached unread count matches the revision at the start of the
+transaction, `mark_all_seen` and `mark_seen` subtract the visible notices
+they marked. For a selection, `mark_seen` decodes only the notices that
+changed. Repeated selections count once, even across batches. Both methods
+check the revision again after commit. A change by another writer forces
 a fresh count, which decodes each unread candidate. After restoring a
 backup, call `Library::unseen` before using the badge or acknowledging
 notices because a backup can reuse a revision. `mark_seen_if_unchanged`

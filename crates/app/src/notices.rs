@@ -1400,21 +1400,62 @@ const POSITIONS: &str = "WITH RECURSIVE shown(i) AS (
 
 /// Match the pair, so a stale revision cannot match a different notice
 /// that happened to be shown in the same batch.
+fn mark_sql() -> String {
+    format!(
+        "UPDATE main.{NOTICES} SET seen = rev WHERE seen < rev AND (id, rev) IN
+         ({POSITIONS} SELECT json_extract(?1, '$[' || i || '][0]'),
+                             json_extract(?1, '$[' || i || '][1]') FROM shown)"
+    )
+}
+
 async fn mark_batch(conn: &mut SqliteConnection, shown: &[[i64; 2]]) -> Result<u64, NoticesError> {
     if shown.is_empty() {
         return Ok(0);
     }
-    Ok(sqlx::query(&format!(
-        "UPDATE main.{NOTICES} SET seen = rev WHERE seen < rev AND (id, rev) IN
-         ({POSITIONS} SELECT json_extract(?1, '$[' || i || '][0]'),
-                             json_extract(?1, '$[' || i || '][1]') FROM shown)"
+    Ok(sqlx::query(&mark_sql())
+        .bind(serde_json::json!(shown).to_string())
+        .bind(shown.len() as i64)
+        .execute(conn)
+        .await
+        .map_err(NoticesError::Database)?
+        .rows_affected())
+}
+
+/// Public Shown pairs can also name notices this build cannot display.
+/// Return only IDs from the update so SQLite need not buffer a batch of
+/// potentially large payloads. Decode each changed row once, even when
+/// several pairs in the selection match it.
+async fn mark_selected(
+    conn: &mut SqliteConnection,
+    pairs: &[[i64; 2]],
+) -> Result<(u64, u64), NoticesError> {
+    let ids: Vec<i64> = sqlx::query_scalar(&format!("{} RETURNING id", mark_sql()))
+        .bind(serde_json::json!(pairs).to_string())
+        .bind(pairs.len() as i64)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(NoticesError::Database)?;
+    if ids.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut visible = 0;
+    sqlx::query(&format!(
+        "{POSITIONS}
+         SELECT n.data FROM shown CROSS JOIN main.{NOTICES} AS n
+         WHERE n.id = json_extract(?1, '$[' || i || ']')"
     ))
-    .bind(serde_json::json!(shown).to_string())
-    .bind(shown.len() as i64)
-    .execute(conn)
+    .bind(serde_json::json!(ids).to_string())
+    .bind(ids.len() as i64)
+    .try_map(|row: sqlx::sqlite::SqliteRow| {
+        if decode(row.try_get(0)?).is_some() {
+            visible += 1;
+        }
+        Ok(())
+    })
+    .fetch_all(conn)
     .await
-    .map_err(NoticesError::Database)?
-    .rows_affected())
+    .map_err(NoticesError::Database)?;
+    Ok((ids.len() as u64, visible))
 }
 
 /// Look up only the displayed IDs. The JSON array position ties each
@@ -1463,12 +1504,18 @@ async fn mark_on(
     };
     let mut badge = previous.filter(|last| version > 0 && last.version == version);
     let mut changed = 0;
-    let visible_only = matches!(mark, Mark::UpTo(_));
+    let mut hidden = 0;
     match mark {
         Mark::These(shown) => {
             for batch in shown.chunks(MARK_BATCH) {
                 let pairs: Vec<_> = batch.iter().map(|s| [s.id, s.rev]).collect();
-                changed += mark_batch(&mut tx, &pairs).await?;
+                if badge.is_some() {
+                    let (marked, visible) = mark_selected(&mut tx, &pairs).await?;
+                    changed += marked;
+                    hidden += marked - visible;
+                } else {
+                    changed += mark_batch(&mut tx, &pairs).await?;
+                }
             }
         }
         Mark::Unchanged(notices) => {
@@ -1508,12 +1555,12 @@ async fn mark_on(
         set_version(&mut tx, next)
             .await
             .map_err(NoticesError::Database)?;
-        // Only UpTo necessarily changed visible notices. A caller can
-        // construct a Shown pair for a notice this build cannot decode.
-        badge = badge.filter(|_| visible_only).and_then(|last| {
+        badge = badge.and_then(|last| {
             Some(Unseen {
                 version: next,
-                count: last.count.checked_sub(usize::try_from(changed).ok()?)?,
+                count: last
+                    .count
+                    .checked_sub(usize::try_from(changed - hidden).ok()?)?,
             })
         });
     }
@@ -1691,6 +1738,7 @@ mod tests {
     #[tokio::test]
     async fn marking_an_old_revision_skips_newer_unread_notices() {
         let mut costs = Vec::new();
+        let mut selected = Vec::new();
         for count in [100, 10000] {
             let config = Config::new(
                 SqliteConnectOptions::new().in_memory(true),
@@ -1733,11 +1781,73 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(seen, [1]);
+            let one = Shown { id: 2, rev: 2 };
+            let stale = Shown { id: 3, rev: 1 };
+            work.store(0, Ordering::Relaxed);
+            library
+                .mark_and_refresh(&mut conn, Mark::These(&[one, stale, one]))
+                .await
+                .unwrap();
+            selected.push(work.load(Ordering::Relaxed));
+            assert_eq!(
+                *badge.borrow(),
+                Unseen {
+                    version: 4,
+                    count: count as usize - 2
+                }
+            );
+            let fresh = unseen(&mut conn, None).await.unwrap();
+            assert_eq!(*badge.borrow(), fresh);
         }
         eprintln!(
             "SQLite instructions for an old acknowledgement at 100 and 10,000 notices: {costs:?}"
         );
         assert!(costs[1] <= costs[0] * 2, "{costs:?}");
+        eprintln!(
+            "SQLite instructions for selected notices at 100 and 10,000 notices: {selected:?}"
+        );
+        assert!(selected[1] <= selected[0] * 2, "{selected:?}");
+    }
+
+    #[tokio::test]
+    async fn selected_marks_count_visible_changes_once_across_batches() {
+        let config = Config::new(
+            SqliteConnectOptions::new().in_memory(true),
+            Registry::new(vec![]).unwrap(),
+        );
+        let library = Library::open(config, (), &()).await.unwrap().library;
+        let mut conn = library.connect().await.unwrap();
+        create(&mut conn).await.unwrap();
+        sqlx::query(r#"INSERT INTO fongo_app_notices (id, kind, key, rev, at, data) VALUES
+            (1, 'future', 'a', 1, 0, '{"told":"future"}'),
+            (2, 'conflict', 'b', 1, 0, '{"told":"conflict","collection":"books","field":"title","remote_won":false}'),
+            (3, 'conflict', 'c', 2, 0, '{"told":"conflict","collection":"books","field":"title","remote_won":true}')"#)
+            .execute(&mut conn).await.unwrap();
+        set_version(&mut conn, 2).await.unwrap();
+        library.publish_unseen(&mut conn).await;
+        let badge = library.notices_changed();
+        assert_eq!(badge.borrow().count, 2);
+        let mut selected = vec![Shown { id: 2, rev: 1 }; MARK_BATCH + 1];
+        selected.extend([Shown { id: 1, rev: 1 }, Shown { id: 3, rev: 1 }]);
+        library
+            .mark_and_refresh(&mut conn, Mark::These(&selected))
+            .await
+            .unwrap();
+        let fresh = unseen(&mut conn, None).await.unwrap();
+        assert_eq!(
+            fresh,
+            Unseen {
+                version: 3,
+                count: 1
+            }
+        );
+        assert_eq!(*badge.borrow(), fresh);
+        let seen: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM fongo_app_notices WHERE seen >= rev ORDER BY id")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(seen, [1, 2]);
     }
 
     #[tokio::test]
