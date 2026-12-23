@@ -1775,6 +1775,18 @@ async fn another_process() {
             ["resume"] => scheduler.resume(|_| true).await,
             ["forget"] => scheduler.forget().await.unwrap(),
             ["anew", library] => scheduler.anew(LibraryId::from_hex(library).unwrap()).await,
+            ["success"] => {
+                let mut db = SqliteConnectOptions::new()
+                    .in_memory(true)
+                    .connect()
+                    .await
+                    .unwrap();
+                sqlx::query(SCHEMA[0]).execute(&mut db).await.unwrap();
+                let replica = replica();
+                replica.install(&mut db).await.unwrap();
+                let run = scheduler.begin(&mut db, &replica).await.unwrap();
+                run.end(&Ok::<_, Error>(())).await;
+            }
             ["look"] => scheduler.resume(|_| false).await,
             ["quit"] => return,
             _ => panic!("{line}"),
@@ -1962,6 +1974,55 @@ async fn a_late_cancellation_does_not_delay_a_resumed_sync() {
         assert_eq!(kept(&d)["failures"], 0);
         assert!(d.ran(&server).await);
     }
+}
+
+/// An older run may first see the schedule several writes after its reset.
+#[tokio::test]
+async fn a_late_cancellation_cannot_overwrite_a_success_after_resume() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "late-after-resume", base()).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("stop");
+    other.tell("resume");
+    other.tell("success");
+    let saved = kept(&d);
+    drop(run);
+    assert_eq!(kept(&d), saved);
+    assert_eq!(d.status(), Status::Idle);
+}
+
+#[tokio::test]
+async fn a_late_cancellation_cannot_restore_a_forgotten_schedule_after_a_setting_change() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "late-after-forget", base()).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell("forget");
+    other.tell("off");
+    let saved = kept(&d);
+    drop(run);
+    assert_eq!(kept(&d), saved);
+    assert!(!d.scheduler.health().borrow().automatic);
+}
+
+/// A device can leave and rejoin the same library under a new identity.
+#[tokio::test]
+async fn a_late_refusal_cannot_stop_a_fresh_schedule_of_the_same_library() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "late-after-rejoin", base()).await;
+    let mut other = Other::start(&d);
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    other.tell(&format!("anew {}", d.library().to_hex()));
+    other.tell("success");
+    let saved = kept(&d);
+    run.end(&Err::<(), _>(Chosen(Ended::Stopped(Stop::DeviceRemoved))))
+        .await;
+    assert_eq!(kept(&d), saved);
+    assert_eq!(d.status(), Status::Idle);
 }
 
 /// Forgetting writes the library's forgotten schedule past every generation, which a scheduler

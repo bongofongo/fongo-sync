@@ -635,6 +635,7 @@ impl Scheduler {
         state.kept.failures = 0;
         state.kept.ended_at = None;
         state.kept.stop_generation = Some(state.next_generation());
+        state.kept.reset_generation = state.kept.stop_generation;
         state.epoch += 1;
         self.keep(
             &mut state,
@@ -683,6 +684,7 @@ impl Scheduler {
         self.take_in(&mut state, lock);
         let mut forgotten = State::new(state.library);
         forgotten.kept.forgotten = true;
+        forgotten.kept.reset_generation = Some(state.next_generation());
         forgotten.kept.generation = state.kept.generation;
         forgotten.file_generation = state.file_generation;
         forgotten.last_seen = state.last_seen.take();
@@ -719,6 +721,7 @@ impl Scheduler {
             library: Some(library.to_hex()),
             only_when_asked: state.kept.only_when_asked,
             generation: state.kept.generation,
+            reset_generation: Some(state.next_generation()),
             ..Kept::default()
         };
         state.library = library;
@@ -836,7 +839,11 @@ impl Scheduler {
         let resumed = kept.stopped.is_none()
             && kept.ended_at.is_none()
             && (changed || state.kept.stopped.is_some());
-        if kept.forgotten || resumed {
+        // A later setting change or completed sync may already have
+        // replaced the first file written after the reset.
+        let reset =
+            kept.reset_generation.is_some() && kept.reset_generation != state.kept.reset_generation;
+        if reset || kept.forgotten || resumed {
             state.epoch += 1;
         } else if kept.stopped.is_some()
             && (changed
@@ -1372,6 +1379,10 @@ struct Kept {
     /// share both reason and time, and a setting change advances only generation.
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_generation: Option<u64>,
+    /// Last resume, forget or fresh start. Runs begun before it cannot
+    /// change the schedule, even if they missed the reset itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset_generation: Option<u64>,
 }
 
 impl Kept {
@@ -1521,6 +1532,7 @@ fn read(dir: &Path) -> Read {
         stopped: parse(&fields, "stopped", &mut whole),
         stopped_at: parse(&fields, "stopped_at", &mut whole),
         stop_generation: parse(&fields, "stop_generation", &mut whole),
+        reset_generation: parse(&fields, "reset_generation", &mut whole),
     };
     Read::Kept { kept, whole, bytes }
 }
