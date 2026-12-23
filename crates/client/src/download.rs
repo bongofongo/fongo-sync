@@ -75,6 +75,8 @@ fn wanted(mode: Option<Fetch>, requested: bool) -> bool {
 struct Claim {
     /// The partial file this run works on.
     token: PartialToken,
+    /// A previous run released this token, possibly before recording progress.
+    resuming: bool,
     /// The row is marked: `token`'s partial file was checked whole and is being accepted.
     accepting: bool,
     chunks_done: u64,
@@ -252,6 +254,7 @@ async fn claim(
                     },
                     copy: Claim {
                         token: fresh,
+                        resuming: false,
                         accepting: false,
                         chunks_done: queue::chunks_of(file),
                         added: r.try_get(0)?,
@@ -260,9 +263,6 @@ async fn claim(
                         stale: None,
                     },
                 });
-            }
-            if !accepting && chunks_done == 0 {
-                return Ok(Claimed::Gone);
             }
         }
         let (token, chunks_done, stale) = match partial {
@@ -296,6 +296,7 @@ async fn claim(
         .await?;
         Ok(Claimed::Mine(Claim {
             token,
+            resuming: partial.is_some() && other.is_none(),
             accepting,
             chunks_done,
             added: r.try_get(0)?,
@@ -821,7 +822,8 @@ pub async fn fetch<T: Transport, S: FileStore>(
 /// queue. Check [`FileStore::open`] for availability since [`FileStatus::Idle`]
 /// can also mean nothing wants the file.
 ///
-/// A released partial keeps its complete chunks. If any are missing,
+/// A released partial can be complete even if SQLite never recorded
+/// the final chunk. Check the bytes before relying on the count. If any are missing,
 /// [`download`] or [`fetch`] can resume it later. A live lease returns
 /// [`FileStatus::Downloading`]. After expiry, a marked file is rechecked
 /// directly when its length matches. For a marked file restored at a
@@ -1188,8 +1190,8 @@ async fn prepare<S: FileStore>(
     let mut done = claim.chunks_done.min(chunks);
     // Reconcile recorded progress before a missing blob or failed request
     // can leave the queue reporting bytes the store no longer has.
-    let local = if done > 0 {
-        let (mut partial, len) = open_partial(store, &file, token).await?;
+    let local = if claim.resuming && chunks > 0 {
+        let (mut partial, mut len) = open_partial(store, &file, token).await?;
         if len < (done * chunk_len).min(file.size) {
             done = len / chunk_len;
             if !progress(run, conn, &file, token, done).await? {
@@ -1198,15 +1200,26 @@ async fn prepare<S: FileStore>(
                 return Ok(Prepared::Ended(Outcome::Elsewhere));
             }
         }
-        if done == chunks {
+        if len >= file.size {
             if len > file.size {
                 partial.truncate(file.size).await.map_err(store_error)?;
+                len = file.size;
             }
             // Also flush a truncation left by an earlier failed sync.
             partial.sync().await.map_err(store_error)?;
-            return finish(run, conn, store, row, claim, partial, false)
-                .await
-                .map(Prepared::Ended);
+            if done == chunks {
+                return finish(run, conn, store, row, claim, partial, false)
+                    .await
+                    .map(Prepared::Ended);
+            }
+            // A durable write can outlive a failed SQLite update. If the
+            // extra bytes are wrong, retain the recorded prefix for resume.
+            if verified(&mut partial, &file).await? {
+                drop(partial);
+                return accept_verified(run, conn, store, &file, claim, None)
+                    .await
+                    .map(Prepared::Ended);
+            }
         }
         Some((partial, len))
     } else {

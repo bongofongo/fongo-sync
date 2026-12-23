@@ -791,13 +791,12 @@ pub async fn recoverable_downloads(
         if !state::has_partials(&mut tx, library).await? {
             return Ok(Vec::new());
         }
-        // Mirror Selection::Local. An expired writer may have persisted the
-        // entire file before recording even its first chunk.
+        // Even a released writer may have persisted the entire file
+        // before SQLite failed to record its first chunk.
         let mut sql = String::from(
             "SELECT hash, size FROM main.fongo_client_downloads
              WHERE library = ? AND partial IS NOT NULL
-               AND (lease_owner IS NULL OR lease_until <= ? OR lease_until > ?)
-               AND (accepting != 0 OR chunks_done > 0 OR lease_owner IS NOT NULL)",
+               AND (lease_owner IS NULL OR lease_until <= ? OR lease_until > ?)",
         );
         if after.is_some() {
             sql.push_str(" AND (hash, size) > (?, ?)");

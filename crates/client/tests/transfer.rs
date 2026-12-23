@@ -1418,6 +1418,86 @@ async fn a_lost_partial_is_not_reported_as_complete_while_the_server_lacks_it() 
     assert_eq!(b.store.get(&file), Some(content));
 }
 
+/// The store synced the last chunk, then SQLite refused the progress
+/// update or the single-chunk acceptance mark. The run released its lease.
+#[tokio::test]
+async fn durable_bytes_outlive_a_failed_final_download_update() {
+    for (size, offline, damaged) in [
+        (127, true, false),
+        (FILE_CHUNK_LEN + 17, true, false),
+        (127, false, false),
+        (FILE_CHUNK_LEN + 17, false, false),
+        (FILE_CHUNK_LEN + 17, true, true),
+    ] {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let content = bytes(73, size);
+        let file = a.write("Romola", "cover", &content).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        sqlx::query(
+            "CREATE TEMP TRIGGER interrupt BEFORE UPDATE ON main.fongo_client_downloads
+            WHEN NEW.chunks_done = 2 OR NEW.accepting = 1
+            BEGIN SELECT raise(ABORT, 'interrupted'); END",
+        )
+        .execute(&mut b.conn)
+        .await
+        .unwrap();
+        assert!(matches!(b.download(&server).await, Err(Error::Database(_))));
+        sqlx::query("DROP TRIGGER temp.interrupt")
+            .execute(&mut b.conn)
+            .await
+            .unwrap();
+        let row = b.queue("fongo_client_downloads").await[0];
+        assert_eq!(
+            (row.progress, row.held),
+            (i64::from(size > FILE_CHUNK_LEN), false)
+        );
+        b.store.with(|s| {
+            let (durable, _) = s.partials.values_mut().next().unwrap();
+            assert_eq!(durable, &content);
+            if damaged {
+                durable[size - 1] ^= 1;
+            }
+        });
+        b.store.crash(false);
+        let library = b.credentials.library_id();
+        let at = server.time();
+        let before = server.with(|s| s.requests.len());
+        server.fail_if(|r| r.target.contains("/blobs/"));
+        if offline {
+            assert_eq!(
+                recoverable_downloads(&mut b.conn, library, at, None, 1)
+                    .await
+                    .unwrap(),
+                [file]
+            );
+            let status = b.offline(file, at).await;
+            assert_eq!(server.with(|s| s.requests.len()), before);
+            if damaged {
+                assert!(matches!(
+                    status,
+                    FileStatus::ToDownload { chunks_done: 1, .. }
+                ));
+                assert!(b.accepted().is_empty());
+                server.behave();
+                let report = b.download(&server).await.unwrap();
+                assert_eq!(
+                    report.bytes,
+                    file.layout().unwrap().stored_chunk_len(1).unwrap()
+                );
+            } else {
+                assert_eq!(status, FileStatus::Idle);
+            }
+        } else {
+            let report = b.download(&server).await.unwrap();
+            assert_eq!((report.done, report.bytes), (1, 0));
+        }
+        assert_eq!(b.accepted(), [(file, true)]);
+        assert_eq!(b.store.get(&file), Some(content));
+    }
+}
+
 /// Verification can be interrupted after the final durable write. Even
 /// if the server loses the blob, the store can still finish a sound copy.
 #[tokio::test]
@@ -1520,10 +1600,14 @@ async fn recoverable_downloads_page_by_hash_and_size_without_writing() {
                 .unwrap()
         };
         assert!(page(&mut a, 100, None, 0).await.is_empty());
-        assert_eq!(page(&mut a, 99, None, usize::MAX).await, [first, second]);
+        assert_eq!(
+            page(&mut a, 99, None, usize::MAX).await,
+            [first, second, file(3, 1)]
+        );
         assert_eq!(page(&mut a, 100, None, 1).await, [first]);
         assert_eq!(page(&mut a, 100, Some(first), 2).await, [second, third]);
-        assert!(page(&mut a, 100, Some(third), 2).await.is_empty());
+        assert_eq!(page(&mut a, 100, Some(third), 2).await, [file(3, 1)]);
+        assert!(page(&mut a, 100, Some(file(3, 1)), 2).await.is_empty());
         sqlx::query("PRAGMA query_only = OFF")
             .execute(&mut a.conn)
             .await

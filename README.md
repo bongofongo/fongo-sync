@@ -1934,7 +1934,9 @@ to find local files worth checking. Pass Unix seconds, start with `None` and a
 positive page size, then pass the last file of each page as `Some(file)` until
 the page is empty. Advance even when a file stays queued. Each page reads the
 queue without claiming work. Scan again later for leases that expire behind
-the cursor. Listed files may still need more chunks.
+the cursor. Listed files may still need more chunks. A released partial can
+appear with zero recorded chunks if the store finished writing before a
+database update failed.
 
 For an attachment list, pass all visible references to `file_status` in one call.
 It reads both queues in one transaction, batches distinct references by hash and
@@ -1944,7 +1946,11 @@ takes precedence if the same reference is also queued for download.
 While offline, call `finish_download(conn, replica, library_id, store, now, file)`
 with a clock returning Unix seconds. It checks a queued file without a network
 request, even during backoff. It can finish a complete local copy after the
-store becomes available again. Missing chunks wait for a later online transfer.
+store becomes available again. Both offline recovery and online retry
+check a released partial that contains the full file, even if the queue
+never recorded its final chunk. If the extra bytes fail verification,
+the next online transfer resumes from the recorded progress and checks
+the whole file before accepting it.
 It never requests an on-demand file or creates state for a new library.
 An existing queue from an older build may need a layout upgrade. Check `FileStore::open` before showing
 the attachment because `FileStatus::Idle` can also mean nothing is queued.
