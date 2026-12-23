@@ -941,9 +941,23 @@ impl<H: Hooks> Library<H> {
     }
 
     /// Marks these notices seen, as they were shown: one told again since stays unseen, as does
-    /// one no longer kept, which is not an error.
+    /// one no longer kept, which is not an error. A restored backup can reuse
+    /// both numbers in [`Shown`]. Use [`Self::mark_seen_if_unchanged`] for
+    /// dialogs that may stay open across a restore.
     pub async fn mark_seen(&self, shown: &[Shown]) -> Result<(), NoticesError> {
         self.mark(Mark::These(shown)).await
+    }
+
+    /// Marks only notices whose ID, revision, timestamp and decoded content
+    /// still match the listing. Pass the original entries from [`Self::notices`].
+    /// Checks and marks share a write transaction. A changed or missing notice
+    /// is skipped without preventing other matches from being marked.
+    ///
+    /// Identical notices with the same timestamp and numbers cannot be
+    /// distinguished after a restore. Discard open dialogs on restore if
+    /// every occurrence requires a separate acknowledgement.
+    pub async fn mark_seen_if_unchanged(&self, notices: &[Notice]) -> Result<(), NoticesError> {
+        self.mark(Mark::Unchanged(notices)).await
     }
 
     /// Marks seen the notices this build can list through `up_to`, the greatest
@@ -1032,8 +1046,14 @@ impl<H: Hooks> Library<H> {
     async fn mark(&self, mark: Mark<'_>) -> Result<(), NoticesError> {
         let _notices = self.notice_turn.lock().await;
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
+        let check_restore = matches!(mark, Mark::Unchanged(_));
         let marked = mark_on(&mut conn, mark).await;
-        let _ = self.refresh_unseen(&mut conn).await;
+        if check_restore {
+            // A restored database can reuse the cached revision with a different count.
+            let _ = self.read_unseen(&mut conn, None).await;
+        } else {
+            let _ = self.refresh_unseen(&mut conn).await;
+        }
         let _ = conn.close().await;
         marked
     }
@@ -1050,6 +1070,7 @@ impl<H: Hooks> Library<H> {
 
 enum Mark<'a> {
     These(&'a [Shown]),
+    Unchanged(&'a [Notice]),
     UpTo(i64),
 }
 
@@ -1129,6 +1150,18 @@ async fn tell_on(conn: &mut SqliteConnection, telling: &Telling) -> Result<Shown
     })
 }
 
+async fn mark_one(conn: &mut SqliteConnection, s: Shown) -> Result<u64, NoticesError> {
+    Ok(sqlx::query(&format!(
+        "UPDATE main.{NOTICES} SET seen = ?2 WHERE id = ?1 AND seen < ?2 AND ?2 = rev"
+    ))
+    .bind(s.id)
+    .bind(s.rev)
+    .execute(conn)
+    .await
+    .map_err(NoticesError::Database)?
+    .rows_affected())
+}
+
 async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), NoticesError> {
     let mut tx = conn
         .begin_with("BEGIN IMMEDIATE")
@@ -1141,15 +1174,24 @@ async fn mark_on(conn: &mut SqliteConnection, mark: Mark<'_>) -> Result<(), Noti
     match mark {
         Mark::These(shown) => {
             for s in shown {
-                changed += sqlx::query(&format!(
-                    "UPDATE main.{NOTICES} SET seen = ?2 WHERE id = ?1 AND seen < ?2 AND ?2 = rev"
+                changed += mark_one(&mut tx, *s).await?;
+            }
+        }
+        Mark::Unchanged(notices) => {
+            for notice in notices {
+                let data: Option<String> = sqlx::query_scalar(&format!(
+                    "SELECT data FROM main.{NOTICES}
+                     WHERE id = ?1 AND rev = ?2 AND at = ?3 AND seen < rev"
                 ))
-                .bind(s.id)
-                .bind(s.rev)
-                .execute(&mut *tx)
+                .bind(notice.id)
+                .bind(notice.rev)
+                .bind(notice.at)
+                .fetch_optional(&mut *tx)
                 .await
-                .map_err(NoticesError::Database)?
-                .rows_affected();
+                .map_err(NoticesError::Database)?;
+                if data.as_deref().and_then(decode).as_ref() == Some(&notice.told) {
+                    changed += mark_one(&mut tx, notice.shown()).await?;
+                }
             }
         }
         Mark::UpTo(up_to) => {

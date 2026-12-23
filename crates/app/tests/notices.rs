@@ -1149,6 +1149,78 @@ async fn marking_many_conflicts_seen_commits_once() {
     );
 }
 
+#[tokio::test]
+async fn marking_unchanged_notices_skips_mismatches_and_commits_once() {
+    let server = TestServer::new();
+    let a = shelf("mark-unchanged", new_library(&server).await.unwrap()).await;
+    for key in ["first", "second", "third"] {
+        a.library.tell("shelf", key, "pending").await.unwrap();
+    }
+    let mut listing = a.notices().await;
+    listing[1].at -= 1;
+    let before = a.library.unseen().await.unwrap();
+    a.exec(
+        "CREATE TRIGGER refuse_first BEFORE UPDATE OF seen ON fongo_app_notices
+            WHEN NEW.id = 1 BEGIN SELECT RAISE(ABORT, 'first'); END",
+    )
+    .await;
+    assert!(a.library.mark_seen_if_unchanged(&listing).await.is_err());
+    assert_eq!(a.library.unseen().await.unwrap(), before);
+    a.exec("DROP TRIGGER refuse_first").await;
+    a.library.mark_seen_if_unchanged(&listing).await.unwrap();
+    let after = *a.library.notices_changed().borrow();
+    assert_eq!(
+        after,
+        Unseen {
+            count: 1,
+            version: before.version + 1
+        }
+    );
+    let current = a.notices().await;
+    assert!(current[0].seen && !current[1].seen && current[2].seen);
+    a.library.mark_seen_if_unchanged(&listing).await.unwrap();
+    assert_eq!(a.library.unseen().await.unwrap(), after);
+}
+
+/// A restored database can reuse both numbers of a notice on a different
+/// book. Keep the original dialog open across two branches of the same file.
+#[tokio::test]
+async fn a_restored_database_cannot_acknowledge_a_different_conflict_from_a_stale_listing() {
+    let (server, a, b) = two_shelves("restored-conflict", 2).await;
+    b.exec("UPDATE books SET title = 'Remote'").await;
+    b.sync(&server).await.unwrap();
+    server.refuse_appends(Some(ErrorCode::Internal));
+    let db = a.dir.join("library.db");
+    let backup = a.dir.join("before-conflict.db");
+    std::fs::copy(&db, &backup).unwrap();
+    a.exec("UPDATE books SET title = 'Local' WHERE id = 1")
+        .await;
+    assert!(a.sync(&server).await.is_err());
+    let shown = a.notices().await;
+    assert_eq!(conflicts(&shown), 1);
+
+    std::fs::copy(backup, db).unwrap();
+    a.exec("UPDATE books SET title = 'Local' WHERE id = 2")
+        .await;
+    assert!(a.sync(&server).await.is_err());
+    // Both dialogs can be shown within the same second.
+    a.exec(&format!(
+        "UPDATE fongo_app_notices SET at = {}",
+        shown[0].at
+    ))
+    .await;
+    let current = a.notices().await;
+    assert_eq!(conflicts(&current), 1);
+    assert_eq!(shown[0].shown(), current[0].shown());
+    assert_ne!(shown[0].told, current[0].told);
+    let before = a.library.unseen().await.unwrap();
+    a.library.mark_seen_if_unchanged(&shown).await.unwrap();
+    assert_eq!(a.notices().await, current);
+    assert_eq!(a.library.unseen().await.unwrap(), before);
+    a.library.mark_seen_if_unchanged(&current).await.unwrap();
+    assert_eq!(a.unseen().await, 0);
+}
+
 /// A background round must pick up another window's acknowledgement.
 /// An explicit read also works if a restored database reused a revision.
 #[tokio::test]

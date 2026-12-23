@@ -344,7 +344,7 @@ async fn conflicting_titles(
         phone_title
     };
     println!("Both devices edited the title. Sync kept {winner:?}.");
-    phone.library.mark_seen(&[notice.shown()]).await?;
+    phone.library.mark_seen_if_unchanged(&notices).await?;
     assert_eq!(server.requests(), requests);
 
     // Retrying acknowledges the accepted edit without telling the user twice.

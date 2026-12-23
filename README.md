@@ -41,9 +41,19 @@ first. The phone discovers the conflict during its pull, then loses the
 reply to its own upload. After reopening offline, the phone reads
 `Told::Conflict` from `Library::notices`. The notice’s `remote_won` flag
 tells the phone whether the desktop’s title won. The example marks just
-that notice seen with `Library::mark_seen` and `Notice::shown`. Retrying
-sync leaves the notice marked seen, sends no duplicate append and gives
-both devices the same title.
+that notice seen with `Library::mark_seen_if_unchanged`. Retrying sync
+leaves the notice marked seen, sends no duplicate append and gives both
+devices the same title.
+
+If a dialog can stay open across a database restore, keep the original
+`Notice` entries from `Library::notices` and pass the ones displayed to
+`Library::mark_seen_if_unchanged`. A restored database can reuse both
+the ID and revision in `Notice::shown`, the pair checked by
+`Library::mark_seen`. The new method also checks the timestamp and
+decoded contents in the same transaction as the acknowledgement.
+It skips changed or missing notices and refreshes the unread count.
+If even identical notices with the same ID, revision and timestamp need
+separate acknowledgement, close the dialogs and reload after a restore.
 
 Each version pairs its SQLite schema with the matching registry.
 The example checks `PRAGMA user_version` in `Migrations::pending`
