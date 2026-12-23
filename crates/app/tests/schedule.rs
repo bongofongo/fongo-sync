@@ -1175,7 +1175,7 @@ async fn temporary_files_left_behind_stop_nothing() {
     for n in 0..256 {
         std::fs::write(left(n), b"{").unwrap();
     }
-    let old = dir.join(format!(".{SCHEDULE_FILE}.1.1"));
+    let old = dir.join(format!(".{SCHEDULE_FILE}.1.300"));
     std::fs::write(&old, b"{").unwrap();
     let file = std::fs::File::options().write(true).open(&old).unwrap();
     file.set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
@@ -1201,6 +1201,9 @@ async fn temporary_files_left_behind_stop_nothing() {
         .await
         .unwrap();
     assert!(matches!(ran, IfDue::Ran(_)));
+    for n in 0..256 {
+        assert_eq!(std::fs::read(left(n)).unwrap(), b"{", "occupied name {n}");
+    }
     assert_eq!(scheduler.health().borrow().file, FileState::Written);
 }
 
@@ -3310,4 +3313,63 @@ async fn an_invalid_write_mark_cannot_clear_a_stop_or_enable_automatic_sync() {
     assert_eq!(d.schedule().await.why, Some(Due::Notified));
     assert_eq!(d.idle_sync().await, IfDue::Ran(()));
     assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+}
+
+/// The first schedule read succeeds. The final decision waits on the
+/// file lock and finishes after its caller has already gone away.
+#[tokio::test]
+async fn cancelling_the_final_schedule_wait_keeps_the_notification_due() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "cancel-before-start", t).await;
+    d.scheduler.notified();
+    let before = d.file();
+    let lock = Arc::new(std::fs::File::create(d.dir.join(SCHEDULE_LOCK_FILE)).unwrap());
+    let holder = lock.clone();
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let signal = waiting.clone();
+    let once = std::sync::Once::new();
+    d.scheduler = d.scheduler.with_clock(move || {
+        once.call_once(|| {
+            holder.lock().unwrap();
+            signal.notify_one();
+        });
+        t
+    });
+    let mut health = d.scheduler.health();
+    tokio::select! {
+        result = d.idle_sync() => panic!("ran before the lock was released: {result:?}"),
+        () = waiting.notified() => {}
+    }
+    lock.unlock().unwrap();
+    // The background decision can publish Syncing and then Idle before
+    // this task wakes. Wait for a change before checking the final state.
+    tokio::time::timeout(Duration::from_secs(10), health.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    eventually(|| d.status() == Status::Idle).await;
+    assert_eq!(d.file(), before);
+    assert_eq!(d.schedule().await.why, Some(Due::Notified));
+    assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+    assert_eq!(d.schedule().await.why, Some(Due::Idle));
+}
+
+#[test]
+fn opening_a_scheduler_preserves_old_files_with_similar_names() {
+    let dir = state_dir("scheduler-backups");
+    let backups = [
+        ".schedule.json.backup",
+        ".schedule.json.1.2.old",
+        ".schedule.json.01.2",
+    ];
+    for name in backups {
+        let file = std::fs::File::create(dir.join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+    }
+    let _scheduler = Scheduler::new(&dir, LibraryId([7; 16]), "1.0");
+    for name in backups {
+        assert!(dir.join(name).exists(), "{name}");
+    }
 }

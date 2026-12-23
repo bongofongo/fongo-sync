@@ -62,7 +62,6 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -1155,24 +1154,18 @@ fn text(bytes: &[u8]) -> Option<(String, &[u8])> {
 
 /// Replaces the file `name` in `dir` with `bytes`, all or nothing.
 fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
     remove_temporaries(dir, LEFT_TEMPORARY);
-    let temporary = dir.join(format!(
-        "{TEMPORARY}{}.{}",
-        std::process::id(),
-        TEMPORARIES.fetch_add(1, Ordering::Relaxed)
-    ));
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let (temporary, mut file) = crate::temporary::create(dir, TEMPORARY, &mut options)?;
     let written = (|| {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&temporary)?;
         #[cfg(unix)]
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, dir.join(name))
     })();
     if written.is_err() {
@@ -1191,7 +1184,7 @@ fn remove_temporaries(dir: &Path, age: Duration) {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(TEMPORARY) {
+        if !crate::temporary::matches(&entry.file_name(), TEMPORARY) {
             continue;
         }
         let old = entry

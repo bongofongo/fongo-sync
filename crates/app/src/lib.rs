@@ -40,6 +40,7 @@ mod pacer;
 mod purge;
 mod round;
 mod schedule;
+mod temporary;
 
 pub use fence::Refused;
 pub use hosted::{

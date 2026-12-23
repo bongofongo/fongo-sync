@@ -1303,3 +1303,18 @@ async fn an_earlier_stores_list_is_not_taken_while_its_identities_are_there() {
         assert!(!keychain.names().contains(&item_of(&theirs)), "{kept}");
     }
 }
+
+#[tokio::test]
+async fn identity_cleanup_preserves_files_with_similar_names() {
+    let d = dir("keep-similar");
+    let store = IdentityFile::new(&d);
+    let backups = [".identity.notes", ".identity.1.2.old", ".identity.01.2"];
+    for name in backups {
+        std::fs::write(d.join(name), b"keep").unwrap();
+    }
+    store.store(&identity()).await.unwrap();
+    store.remove().await.unwrap();
+    for name in backups {
+        assert_eq!(std::fs::read(d.join(name)).unwrap(), b"keep");
+    }
+}

@@ -28,7 +28,6 @@
 use std::fs::TryLockError;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1799,7 +1798,6 @@ fn parse<T: serde::de::DeserializeOwned>(
 
 /// Writes `kept` whole, and answers the bytes written.
 fn write(dir: &Path, kept: &Kept) -> std::io::Result<Vec<u8>> {
-    static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
     let mut fields = match serde_json::to_value(kept)? {
         Value::Object(fields) => fields,
         _ => Map::new(),
@@ -1807,19 +1805,15 @@ fn write(dir: &Path, kept: &Kept) -> std::io::Result<Vec<u8>> {
     fields.insert("layout".to_owned(), Value::from(LAYOUT));
     let bytes = serde_json::to_vec(&Value::Object(fields))?;
     std::fs::create_dir_all(dir)?;
-    let temporary = dir.join(format!(
-        ".{SCHEDULE_FILE}.{}.{}",
-        std::process::id(),
-        TEMPORARIES.fetch_add(1, Ordering::Relaxed)
-    ));
+    let (temporary, mut file) = crate::temporary::create(
+        dir,
+        &format!(".{SCHEDULE_FILE}."),
+        &mut std::fs::OpenOptions::new(),
+    )?;
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, dir.join(SCHEDULE_FILE))
     })();
     if written.is_err() {
@@ -1889,13 +1883,16 @@ fn remove_left_temporaries(dir: &Path) {
     };
     let prefix = format!(".{SCHEDULE_FILE}.");
     for entry in entries.flatten() {
+        if !crate::temporary::matches(&entry.file_name(), &prefix) {
+            continue;
+        }
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > LEFT_TEMPORARY);
-        if old && entry.file_name().to_string_lossy().starts_with(&prefix) {
+        if old {
             let _ = std::fs::remove_file(entry.path());
         }
     }
