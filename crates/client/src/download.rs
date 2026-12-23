@@ -955,8 +955,8 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         .map_err(|_| refused(ErrorCode::Internal))?;
     for n in done..info.chunks {
         let mut tries = 0;
-        let plain = loop {
-            let stored = match remote.get(Route::BlobChunk(library, id, n)).await? {
+        loop {
+            let mut stored = match remote.get(Route::BlobChunk(library, id, n)).await? {
                 Ok(stored) => stored,
                 Err(ErrorCode::BlobNotFound | ErrorCode::BlobIncomplete) => {
                     return Ok(not_on_server());
@@ -964,16 +964,18 @@ async fn download_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
                 Err(code) => return Err(refused(code)),
             };
             report.bytes += stored.len() as u64;
-            match opener.open(n, &stored) {
-                Ok(plain) => break plain,
+            match opener.open_in_place(n, &mut stored) {
+                Ok(plain) => {
+                    partial
+                        .write_at(n * chunk_len, plain)
+                        .await
+                        .map_err(store_error)?;
+                    break;
+                }
                 Err(_) if tries == 0 => tries += 1,
                 Err(_) => return Ok(damaged()),
             }
-        };
-        partial
-            .write_at(n * chunk_len, &plain)
-            .await
-            .map_err(store_error)?;
+        }
         partial.sync().await.map_err(store_error)?;
         if info.chunks > 1 && !progress(run, conn, &file, token, n + 1).await? {
             drop(partial);

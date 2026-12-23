@@ -1136,6 +1136,13 @@ during this check, the next run can verify the complete local copy even if
 the server has since lost the attachment. Both `download` and `fetch` still need
 the server’s capabilities response with file support enabled.
 
+The client opens a downloaded chunk directly in its response buffer and writes
+the file bytes to the partial file before fetching the next chunk. For custom
+transfers, `FileOpener::open_in_place` returns a slice into the supplied buffer.
+Use `FileOpener::open` to keep the original stored bytes. Both require checking
+the assembled file against its reference. On upload, `FileSealer` waits to
+allocate the next chunk until it receives more bytes or needs to emit padding.
+
 Use a connection with no open transaction for `upload`, `download`, `fetch`,
 `finish_download` and `may_drop`. Each checks the connection first and returns
 `Error::ConnectionUnsound` if a transaction is open. This keeps file acceptance
