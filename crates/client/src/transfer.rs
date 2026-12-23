@@ -9,6 +9,7 @@
 //! candidate to retire, which the settle phase judges again from one read of the state.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 use fongo_sync_protocol::api::{
     BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities, CompleteBlob, CompleteBlobs, ErrorCode,
@@ -837,25 +838,24 @@ fn refusal_of_begin<T: Transport, N: Fn() -> u64 + Sync>(
     }
 }
 
-/// Reads the next piece of the file into the sealer, taking every chunk it gives out. Returns
-/// false once the reader is at its end.
+/// Feed directly from the read buffer. A short read can straddle a chunk
+/// boundary, so retain its unread tail until the caller takes the full chunk.
 async fn feed<R: FileReader>(
     reader: &mut R,
     sealer: &mut FileSealer,
     buf: &mut [u8],
-    pending: &mut Vec<u8>,
+    pending: &mut Range<usize>,
 ) -> Result<bool, Error> {
-    if pending.is_empty() {
+    if Range::is_empty(pending) {
         let n = read_count(reader.read(buf).await.map_err(store_error)?, buf.len())?;
         if n == 0 {
             return Ok(false);
         }
-        pending.extend_from_slice(&buf[..n]);
+        *pending = 0..n;
     }
-    if let Ok(took) = sealer.feed(pending) {
-        pending.drain(..took);
-    } else {
-        pending.clear();
+    // A failed sealer reports the same error when the caller asks for a chunk.
+    if let Ok(took) = sealer.feed(&buf[pending.clone()]) {
+        pending.start += took;
     }
     Ok(true)
 }
@@ -916,7 +916,7 @@ async fn upload_whole<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     };
     let mut sealer = FileSealer::new(run.credentials.library(), file)
         .map_err(|_| refused(ErrorCode::Internal))?;
-    let (mut buf, mut pending) = (vec![0; READ_LEN], Vec::new());
+    let (mut buf, mut pending) = (vec![0; READ_LEN], 0..0);
     let mut chunk = None;
     loop {
         match sealer.next_chunk() {
@@ -1001,7 +1001,7 @@ async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let mut sealer = FileSealer::new(run.credentials.library(), file)
         .map_err(|_| refused(ErrorCode::Internal))?;
     let mut digest = BlobDigest::new(info.chunks);
-    let (mut buf, mut pending) = (vec![0; READ_LEN], Vec::new());
+    let (mut buf, mut pending) = (vec![0; READ_LEN], 0..0);
     let mut more = true;
     loop {
         let chunk = match sealer.next_chunk() {
