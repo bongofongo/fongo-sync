@@ -5,6 +5,10 @@
 #[allow(dead_code)]
 mod support;
 
+#[cfg(unix)]
+#[path = "races/restart.rs"]
+mod restart;
+
 use std::future::Future;
 
 use fongo_sync_client::protocol::{BlobId, FILE_CHUNK_LEN, FileRef};
@@ -187,16 +191,19 @@ fn bytes(n: u8, len: usize) -> Vec<u8> {
 /// A device that wrote an automatic file of `len` bytes and uploaded it, and a device on a
 /// database file that has synced its reference, walked its references and not downloaded it.
 async fn scene(name: &str, len: usize) -> (Server, Dev, FileRef, Vec<u8>) {
+    scene_in(&support::scratch(name), name.len() as u8, len).await
+}
+
+async fn scene_in(dir: &std::path::Path, seed: u8, len: usize) -> (Server, Dev, FileRef, Vec<u8>) {
     let server = Server::new();
     server.set_blobs(true);
     let made = create_library(&server, now).await.unwrap();
     let joined = join_library(&server, &made.recovery_code(), now)
         .await
         .unwrap();
-    let dir = support::scratch(name);
     let mut a = Dev::at(dir.join("a.db").to_str().unwrap(), made).await;
     let mut b = Dev::at(dir.join("b.db").to_str().unwrap(), joined).await;
-    let data = bytes(name.len() as u8, len);
+    let data = bytes(seed, len);
     let file = a.store.put(&data);
     sqlx::query("INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)")
         .bind(file.encode())

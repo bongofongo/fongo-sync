@@ -1118,6 +1118,12 @@ If the copy fails verification, the original stays queued. If the original
 transfer makes progress or finishes during copying, recovery discards the
 extra copy.
 
+On Unix, run `cargo test --locked -p fongo-sync-client --test races -- recover_after_process_exit`
+to check offline recovery on disk. A child process exits after syncing a one-chunk file,
+after marking it verified in SQLite, or after publishing it by rename. The parent reopens
+the database and store after each exit and checks the final bytes and queue. This covers
+process termination with a test store. Test your own store on the target filesystem too.
+
 A download is assembled in a partial file named by the content and a random token the client
 makes, and recorded on the file's queue row. The store must write a partial file only through
 the handles it gave for that token, keep each token's file apart, finish each write before its

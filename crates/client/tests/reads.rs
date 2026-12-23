@@ -13,6 +13,7 @@ use fongo_sync_client::sqlite::core::Gid;
 use fongo_sync_client::sqlite::{FileChanges, Mark, Replica, installed};
 use fongo_sync_client::{
     create_library, cursor, file_status, fingerprint, log_fault, note_files, queued_uploads,
+    recoverable_downloads,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -60,6 +61,11 @@ async fn every_read(state: &str, path: &Path, library: LibraryId) {
     alike!(state, conn, installed(&mut conn));
     alike!(state, conn, replica.installed_state(&mut conn));
     alike!(state, conn, queued_uploads(&mut conn, library));
+    alike!(
+        state,
+        conn,
+        recoverable_downloads(&mut conn, library, now(), None, 10)
+    );
     let mark = Mark {
         node: [0; 16],
         written: 0,
