@@ -421,6 +421,8 @@ impl<H: Hooks> Library<H> {
     /// the identity from `store`, even if it cannot be decoded, and checks that it
     /// is gone. A storage error returns [`MembershipError::Store`] and an identity
     /// still present returns [`MembershipError::NotRemoved`], both before uninstalling.
+    /// If removal itself fails while the kernel is installed, the library tries
+    /// to restore the loaded identity only if a fresh read confirms it is gone.
     ///
     /// Next removes change capture and the kernel and client tables, then any
     /// identity saved for a move, then the notices ([`Library::notices`]) and the
@@ -482,8 +484,19 @@ impl<H: Hooks> Library<H> {
                 .map_err(MembershipError::Store)?;
             (None, Some(restore))
         } else {
-            store.remove().await.map_err(MembershipError::Store)?;
-            (loaded.ok().flatten(), None)
+            let identity = loaded.ok().flatten();
+            if let Err(error) = store.remove().await {
+                // Removal can fail after unlinking, for instance while syncing
+                // the directory. Only undo a removal we can confirm.
+                if !absent
+                    && let Some(saved) = &identity
+                    && matches!(store.load().await, Ok(None))
+                {
+                    keep(store, saved).await?;
+                }
+                return Err(MembershipError::Store(error));
+            }
+            (identity, None)
         };
         let result = match store.load().await {
             // Never replace an identity the store still holds.

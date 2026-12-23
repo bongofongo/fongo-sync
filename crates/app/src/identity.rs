@@ -868,7 +868,14 @@ impl CredentialStore for IdentityFile {
         // keychain cleanup to remove_next once the uninstall has committed.
         let reference = if self.before_change(IDENTITY_FILE)?.and_then(named).is_some() {
             let bytes = Zeroizing::new(std::fs::read(self.path()).map_err(IdentityError::Io)?);
-            self.unlink_identity(IDENTITY_FILE)?;
+            if let Err(error) = self.unlink_identity(IDENTITY_FILE) {
+                // Directory sync can fail after unlink, before we can return
+                // the rollback function to the library.
+                if matches!(self.path().try_exists(), Ok(false)) {
+                    write_file(&self.dir, IDENTITY_FILE, &bytes).map_err(IdentityError::Io)?;
+                }
+                return Err(error.into());
+            }
             Some(bytes)
         } else {
             self.remove().await?;

@@ -65,6 +65,8 @@ struct Store {
     loading: tokio::sync::Notify,
     keeps_on_remove: AtomicBool,
     fail_empty_load: AtomicBool,
+    fail_remove: AtomicBool,
+    writes: AtomicUsize,
     removed: tokio::sync::Notify,
     /// A database whose kernel tables the next remove marks as of a newer layout, as a newer
     /// build opening the library in another program meanwhile would.
@@ -94,6 +96,7 @@ impl CredentialStore for Store {
     }
 
     async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         *self.kept.lock().unwrap() = Some(identity.clone());
         Ok(())
     }
@@ -110,6 +113,9 @@ impl CredentialStore for Store {
         if !self.keeps_on_remove.load(Ordering::SeqCst) {
             *self.kept.lock().unwrap() = None;
             self.removed.notify_one();
+        }
+        if self.fail_remove.swap(false, Ordering::SeqCst) {
+            return Err("removal failed".into());
         }
         Ok(())
     }
@@ -1272,6 +1278,43 @@ async fn leaving_restores_the_identity_when_the_write_lock_is_busy() {
     );
     assert_ne!(shelf.installed().await, Installed::Absent);
     shelf.sync(&server).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_removal_error_restores_only_a_missing_device() {
+    let server = TestServer::new();
+    let shelf = shelf("partial-removal", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    for retained in [true, false] {
+        let writes = shelf.store.writes.load(Ordering::SeqCst);
+        shelf
+            .store
+            .keeps_on_remove
+            .store(retained, Ordering::SeqCst);
+        shelf.store.fail_remove.store(true, Ordering::SeqCst);
+        let refused = shelf.library.leave(&shelf.store).await;
+        assert!(
+            matches!(refused, Err(MembershipError::Store(ref e)) if e.to_string() == "removal failed"),
+            "{refused:?}"
+        );
+        assert_ne!(shelf.installed().await, Installed::Absent);
+        let saved = shelf
+            .store
+            .kept()
+            .expect("lost device after partial removal");
+        assert_eq!(
+            saved.credentials.device_id(),
+            created.credentials.device_id()
+        );
+        assert_eq!(
+            shelf.store.writes.load(Ordering::SeqCst),
+            writes + usize::from(!retained)
+        );
+        shelf.sync(&server).await.unwrap();
+    }
+    shelf.library.leave(&shelf.store).await.unwrap();
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert!(shelf.store.kept().is_none());
 }
 
 #[tokio::test]

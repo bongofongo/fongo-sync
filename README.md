@@ -807,6 +807,11 @@ skip occupied names. Cleanup of interrupted writes leaves other names alone.
 On Unix, `IdentityFile` opens the state directory before removing either
 identity and syncs the directory before cleaning up keychain items. If the
 directory sync fails, retry removal even if the file has already disappeared.
+If removal reports an error while sync is installed, `Library::leave` keeps
+the sync tables and tries to restore the loaded identity when a fresh read
+confirms it is missing. With a locked keychain, `IdentityFile` can restore
+a missing reference file without reading the secrets. Restoration can itself
+fail if the storage problem persists.
 
 If a build without a keychain saves the same identity in the file, the
 previous keychain item stays tracked. After removal or replacement, a
