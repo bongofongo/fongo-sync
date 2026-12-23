@@ -1603,7 +1603,10 @@ impl KeptMark {
 
     fn mark(&self) -> Option<Mark> {
         let mut node = [0; 16];
-        if self.node.len() != 32 || !self.node.is_ascii() {
+        if self.written < 0
+            || self.node.len() != 32
+            || !self.node.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return None;
         }
         for (i, byte) in node.iter_mut().enumerate() {
@@ -1728,7 +1731,14 @@ fn read(dir: &Path) -> Read {
                 true
             }
         },
-        started: parse(&fields, "started", &mut whole),
+        // Validate the mark before deciding whether this file is whole.
+        // Falling back only in since() would let a malformed mark clear
+        // a stop or turn automatic sync back on in a running scheduler.
+        started: parse::<KeptMark>(&fields, "started", &mut whole).filter(|started| {
+            let valid = started.mark().is_some();
+            whole &= valid;
+            valid
+        }),
         ended_at: parse(&fields, "ended_at", &mut whole),
         failures: parse(&fields, "failures", &mut whole).unwrap_or(0),
         stopped: parse(&fields, "stopped", &mut whole),

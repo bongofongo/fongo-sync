@@ -3180,3 +3180,42 @@ async fn a_damaged_library_identifier_pauses_sync_until_repaired() {
         assert_eq!(d.idle_sync().await, IfDue::Ran(()), "{case}");
     }
 }
+
+/// A write mark can have the right JSON types but still be unusable.
+/// Only an intact schedule may restart automatic sync after device removal.
+#[tokio::test]
+async fn an_invalid_write_mark_cannot_clear_a_stop_or_enable_automatic_sync() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "invalid-write-mark", base()).await;
+    d.scheduler.stop(Stop::DeviceRemoved).await;
+    d.scheduler.set_automatic(false).await.unwrap();
+    let mut other = Other::start(&d);
+    other.tell("on");
+    other.tell("resume");
+    other.tell("success");
+    let repaired = kept(&d);
+    let path = d.dir.join(SCHEDULE_FILE);
+    d.scheduler.notified();
+    for (node, written) in [
+        ("abc".to_owned(), 0),
+        ("zz".repeat(16), 0),
+        ("+1".repeat(16), 0),
+        ("é".repeat(16), 0),
+        ("ab".repeat(16), -1),
+    ] {
+        let mut damaged = repaired.clone();
+        damaged["started"] = serde_json::json!({ "node": node, "written": written });
+        let bytes = serde_json::to_vec(&damaged).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let preview = d.schedule().await;
+        assert_eq!(preview.stopped_by, Some(Stop::DeviceRemoved), "{node}");
+        assert!(!preview.automatic);
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+        assert_eq!(d.file().unwrap(), bytes);
+    }
+    std::fs::write(&path, repaired.to_string()).unwrap();
+    assert_eq!(d.schedule().await.why, Some(Due::Notified));
+    assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+}
