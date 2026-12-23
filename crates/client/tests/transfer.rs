@@ -4061,6 +4061,67 @@ const DOWNLOADS_OF_LAYOUT_FIVE: [&str; 2] = [
     ON fongo_client_downloads (library, retry_at, size)",
 ];
 
+/// Opening an old database offline must show its saved queues before the
+/// first transfer upgrades them. Layouts 5 and 6 lack the upload heal flag.
+#[tokio::test]
+async fn file_status_reads_legacy_queues_without_upgrading() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let incoming = a.write("Middlemarch", "cover", b"incoming").await;
+    a.sync(&server).await.unwrap();
+    let outgoing = b.write("Romola", "cover", b"outgoing").await;
+    b.sync(&server).await.unwrap();
+    let id = b.credentials.library_id();
+    let files = [incoming, outgoing, incoming];
+    let expected = [
+        to_download(false, None),
+        FileStatus::ToUpload { refused: None },
+        to_download(false, None),
+    ];
+    assert_eq!(b.status(&files).await, expected);
+    // Automatic covers are queued for download even on the writer. The
+    // individual status gives the pending upload priority on every layout.
+    let mut downloads = [(incoming, expected[0]), (outgoing, expected[0])];
+    downloads.sort_by_key(|(file, _)| (file.hash, file.size));
+
+    as_layout_six(&mut b).await;
+    sqlx::query("DROP TABLE fongo_client_moved")
+        .execute(&mut b.conn)
+        .await
+        .unwrap();
+    for layout in [6, 5] {
+        if layout == 5 {
+            for sql in [
+                "DROP INDEX fongo_client_downloads_partials",
+                "ALTER TABLE fongo_client_downloads DROP COLUMN accepting",
+                "ALTER TABLE fongo_client_downloads DROP COLUMN partial",
+                "UPDATE fongo_client_meta SET layout = 5",
+            ] {
+                sqlx::query(sql).execute(&mut b.conn).await.unwrap();
+            }
+        }
+        sqlx::query("PRAGMA query_only = ON")
+            .execute(&mut b.conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            queued_uploads(&mut b.conn, id).await.unwrap(),
+            [outgoing.hash]
+        );
+        assert_eq!(
+            queued_downloads_page(&mut b.conn, id, None, 10)
+                .await
+                .unwrap(),
+            downloads
+        );
+        assert_eq!(b.status(&files).await, expected, "layout {layout}");
+        assert_eq!(layout_of(&mut b).await, layout);
+        sqlx::query("PRAGMA query_only = OFF")
+            .execute(&mut b.conn)
+            .await
+            .unwrap();
+    }
+}
+
 async fn columns_of_downloads(dev: &mut Dev) -> Vec<String> {
     sqlx::query_scalar("SELECT name FROM pragma_table_info('fongo_client_downloads') ORDER BY cid")
         .fetch_all(&mut dev.conn)

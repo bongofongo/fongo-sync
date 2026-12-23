@@ -971,10 +971,10 @@ pub async fn queued_downloads_page(
     read
 }
 
-/// What the client's queues say of each of `files`, in their order. A read in one transaction; it
-/// sends nothing, and answers [`FileStatus::Idle`] for every file where the client's tables do not
-/// exist yet. A refusal of [`FileRefusal::NotOffered`] is given while the server did not offer
-/// files when last asked, whatever the row says.
+/// Returns queue status in input order from one local snapshot. Reads layouts
+/// 5 and 6 without upgrading them. Before file queues exist, every file is
+/// [`FileStatus::Idle`]. If the server did not offer files when last asked,
+/// queued files report [`FileRefusal::NotOffered`] regardless of the saved refusal.
 pub async fn file_status(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -982,7 +982,7 @@ pub async fn file_status(
 ) -> Result<Vec<FileStatus>, Error> {
     let mut tx = reading(conn).await?;
     let read = async {
-        if !state::current(&mut tx).await? {
+        if !state::has_file_queues(&mut tx).await? {
             return Ok(vec![FileStatus::Idle; files.len()]);
         }
         let not_offered = files_not_offered(&mut tx, library).await?;
@@ -1001,15 +1001,20 @@ pub async fn file_status(
                 .collect::<Result<Vec<_>, _>>()?;
             let sizes = serde_json::to_string(&sizes).expect("integer arrays serialise");
             for queue in [Queue::Uploads, Queue::Downloads] {
+                // Only the transfer worker uses heal. Project its default
+                // so the same row decoder works before layout 7 added it.
+                let fields = match queue {
+                    Queue::Uploads => "hash, size, queued_at, added, refusal, 0 AS heal",
+                    Queue::Downloads => columns(queue),
+                };
                 let rows = sqlx::query(&format!(
                     "WITH RECURSIVE wanted(i) AS (
                          VALUES(0) UNION ALL SELECT i + 1 FROM wanted WHERE i + 1 < ?4
                      )
-                     SELECT {}, i AS position
+                     SELECT {fields}, i AS position
                      FROM wanted CROSS JOIN main.{} AS q
                      WHERE q.library = ?2 AND q.hash = substr(?3, 1 + i * 32, 32)
                        AND q.size = json_extract(?1, '$[' || i || ']')",
-                    columns(queue),
                     queue.name()
                 ))
                 .bind(&sizes)

@@ -408,9 +408,13 @@ async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
     }
 }
 
-/// Whether the client's tables are of this build's layout, refusing a later one, reading only.
-pub(crate) async fn current(conn: &mut SqliteConnection) -> Result<bool, Error> {
-    Ok(matches!(layout(conn).await?, Layout::Current))
+/// Layout 5 introduced both file queues. Their status fields can be
+/// read before the first transfer upgrades the tables.
+pub(crate) async fn has_file_queues(conn: &mut SqliteConnection) -> Result<bool, Error> {
+    Ok(matches!(
+        layout(conn).await?,
+        Layout::Five | Layout::Six | Layout::Current
+    ))
 }
 
 /// Checks the client table layout without creating or upgrading tables.

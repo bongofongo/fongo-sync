@@ -2246,7 +2246,9 @@ for offline recovery.
 
 For an attachment list, pass all visible references to `file_status` in one call.
 It reads both queues in one transaction, batches distinct references by hash and
-size, and returns one answer per input in order, including repeats. An upload
+size, and returns one answer per input in order, including repeats. On client
+layouts 5 and 6 it shows saved progress and refusals before the first transfer
+upgrades the database. Earlier layouts have no file queues. An upload
 takes precedence if the same reference is also queued for download.
 
 While offline, call `finish_download(conn, replica, library_id, store, now, file)`
