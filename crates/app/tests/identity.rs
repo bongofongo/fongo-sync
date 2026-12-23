@@ -1364,3 +1364,90 @@ async fn identity_removal_requires_a_directory_handle_before_unlinking() {
         assert!(keychain.names().is_empty());
     }
 }
+
+/// An app build without a keychain can save an identity previously stored
+/// by a build with one. The old item must stay tracked across that change.
+#[tokio::test]
+async fn file_only_rewrites_keep_the_previous_keychain_item_tracked() {
+    for next in [false, true] {
+        for replace in [false, true] {
+            let d = dir("file-only-rewrite");
+            let keychain = keychain();
+            let store = IdentityFile::new(&d).with_keychain(keychain.clone());
+            let mut saved = identity();
+            if next {
+                store.store_next(&saved).await.unwrap();
+            } else {
+                store.store(&saved).await.unwrap();
+            }
+            let old = item_of(&saved);
+            let plain = IdentityFile::new(&d);
+            saved.registration = Registration::Member;
+            if next {
+                plain.store_next(&saved).await.unwrap();
+                same(&plain.load_next().await.unwrap().unwrap(), &saved);
+            } else {
+                plain.store(&saved).await.unwrap();
+                same(&plain.load().await.unwrap().unwrap(), &saved);
+            }
+            assert!(!store.keychain_items_left().unwrap());
+            assert!(store.remove_keychain_items_left().await.unwrap());
+            assert_eq!(keychain.names(), std::slice::from_ref(&old));
+            match (next, replace) {
+                (true, true) => plain.store_next(&identity()).await.unwrap(),
+                (true, false) => plain.remove_next().await.unwrap(),
+                (false, true) => plain.store(&identity()).await.unwrap(),
+                (false, false) => plain.remove().await.unwrap(),
+            }
+            let reopened = IdentityFile::new(&d).with_keychain(keychain.clone());
+            assert_eq!(keychain.names(), [old]);
+            assert!(
+                reopened.keychain_items_left().unwrap(),
+                "next={next} replace={replace}"
+            );
+            assert!(reopened.remove_keychain_items_left().await.unwrap());
+            assert!(keychain.names().is_empty());
+            assert!(!reopened.keychain_items_left().unwrap());
+        }
+    }
+}
+
+/// Losing the last file naming an item without recording it would make
+/// retrying cleanup impossible. A failed save must leave the file usable.
+#[tokio::test]
+async fn an_unwritable_cleanup_list_preserves_the_last_reference_to_an_item() {
+    for operation in ["remove", "replace", "rewrite", "switch"] {
+        let d = dir("list-failure");
+        let keychain = keychain();
+        let store = IdentityFile::new(&d).with_keychain(keychain.clone());
+        let saved = identity();
+        store.store(&saved).await.unwrap();
+        let plain = IdentityFile::new(&d);
+        let other = identity();
+        if operation == "switch" {
+            plain.store_next(&other).await.unwrap();
+        }
+        let list = d.join(KEYCHAIN_LEFT_FILE);
+        std::fs::create_dir(&list).unwrap();
+        let result = match operation {
+            "remove" => plain.remove().await,
+            "replace" => plain.store(&other).await,
+            "rewrite" => plain.store(&saved).await,
+            _ => plain.switch_to_next().await,
+        };
+        std::fs::rename(&list, d.join("aside")).unwrap();
+        assert!(result.is_err(), "{operation}");
+        same(&store.load().await.unwrap().unwrap(), &saved);
+        assert!(!store.secrets_in_file().unwrap());
+        assert_eq!(keychain.names(), [item_of(&saved)]);
+        if operation == "switch" {
+            same(&plain.load_next().await.unwrap().unwrap(), &other);
+            plain.switch_to_next().await.unwrap();
+        } else {
+            plain.remove().await.unwrap();
+        }
+        assert!(store.keychain_items_left().unwrap());
+        assert!(store.remove_keychain_items_left().await.unwrap());
+        assert!(keychain.names().is_empty());
+    }
+}

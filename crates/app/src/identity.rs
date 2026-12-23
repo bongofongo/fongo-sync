@@ -38,6 +38,8 @@
 //! on the list while the file holds the secrets itself, since the keychain may have taken them
 //! after the store stopped waiting for it, and such an item goes once its identity is removed or
 //! replaced, never while another process may be moving those secrets into the keychain.
+//! This includes a rewrite by a store without a keychain. If the cleanup list cannot
+//! record a known item, the operation fails before removing its file reference.
 //! [`IdentityFile::keychain_items_left`] says whether any is left. While a file is there that
 //! cannot be read, nothing is deleted, since the item it names cannot be told from those left.
 //! The keychain calls of one store run one at a time on a thread of their own, in the order they
@@ -396,7 +398,7 @@ impl IdentityFile {
             return Ok(false);
         };
         let identity = decoded.identity(*held);
-        let (stored, writing) = self.to_keychain(&identity, false).await;
+        let (stored, writing) = self.to_keychain(&identity).await;
         let written = if stored == Stored::Yes {
             self.encode(&identity, Place::Keychain).and_then(|bytes| {
                 write_file(&self.dir, IDENTITY_FILE, &bytes).map_err(IdentityError::Io)
@@ -453,19 +455,13 @@ impl IdentityFile {
 
     async fn write_identity(&self, file: &str, identity: &Identity) -> Result<(), IdentityError> {
         u16::try_from(identity.server.len()).map_err(|_| IdentityError::ServerTooLong)?;
-        let before = named_item(&self.dir, file, &self.magic).ok().flatten();
-        let now = item_name(
-            identity.credentials.library_id(),
-            identity.credentials.device_id(),
-        );
-        if let Some(before) = &before
-            && *before != now
-        {
-            self.list(before);
+        // A store without a keychain can rewrite the very same identity
+        // with its secrets in the file. Track the old item before losing
+        // that reference, even when the two device ids are identical.
+        if let Some(before) = named_item(&self.dir, file, &self.magic).ok().flatten() {
+            self.list(&before)?;
         }
-        let (stored, writing) = self
-            .to_keychain(identity, before.as_ref() == Some(&now))
-            .await;
+        let (stored, writing) = self.to_keychain(identity).await;
         let place = match stored {
             Stored::Yes => Place::Keychain,
             Stored::Refused | Stored::Unsure => Place::File,
@@ -492,7 +488,7 @@ impl IdentityFile {
         if let Some(decoded) = decoded {
             let name = item_name(decoded.library, decoded.device);
             match decoded.secrets {
-                Secrets::InKeychain => self.list(&name),
+                Secrets::InKeychain => self.list(&name)?,
                 Secrets::Here(_) => also = Some(name),
             }
         }
@@ -530,7 +526,7 @@ impl IdentityFile {
             .flatten()
             && Some(&before) != now.as_ref()
         {
-            self.list(&before);
+            self.list(&before)?;
         }
         // A deletion reads the two files one after the other, and must not see the rename
         // between its reads.
@@ -625,22 +621,19 @@ impl IdentityFile {
         decode_secrets(rest)
     }
 
-    /// Puts `name` on the list of items to delete.
-    fn list(&self, name: &str) {
-        if let Err(error) = self.left.change(|names| names.push(name.to_owned())) {
-            tracing::warn!(%error, "the list of keychain items to delete could not be written");
-        }
+    /// Record an existing item before replacing or removing the file
+    /// that names it. If this fails, leave the identity available for retry.
+    fn list(&self, name: &str) -> Result<(), IdentityError> {
+        self.left
+            .change(|names| names.push(name.to_owned()))
+            .map_err(IdentityError::Io)?;
+        Ok(())
     }
 
-    /// Writes `credentials` to the keychain and reads them back, under the lock on
-    /// [`KEYCHAIN_LOCK_FILE`], which is returned to be held until the file is written. The item's
-    /// name goes on the list first, and comes off where the keychain refused, unless it was on
-    /// the list already or the file names the item as holding the secrets (`named`).
-    async fn to_keychain(
-        &self,
-        identity: &Identity,
-        named: bool,
-    ) -> (Stored, Option<KeychainLock>) {
+    /// Writes credentials to the keychain and reads them back under the
+    /// lock on [`KEYCHAIN_LOCK_FILE`], returned until the file is written.
+    /// On refusal, remove only a listing added by this attempt.
+    async fn to_keychain(&self, identity: &Identity) -> (Stored, Option<KeychainLock>) {
         if self.keychain.is_none() {
             return (Stored::Refused, None);
         }
@@ -692,7 +685,6 @@ impl IdentityFile {
         };
         if stored == Stored::Refused
             && !listed
-            && !named
             && let Err(error) = self.left.change(|names| names.retain(|n| *n != name))
         {
             tracing::warn!(%error, "the list of keychain items to delete could not be written");

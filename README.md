@@ -808,6 +808,13 @@ On Unix, `IdentityFile` opens the state directory before removing either
 identity and syncs the directory before cleaning up keychain items. If the
 directory sync fails, retry removal even if the file has already disappeared.
 
+If a build without a keychain saves the same identity in the file, the
+previous keychain item stays tracked. After removal or replacement, a
+build with access to that keychain can use `IdentityFile::keychain_items_left`
+and `IdentityFile::remove_keychain_items_left` to finish cleanup. If the
+cleanup list cannot record a known item, the store returns an I/O error
+before replacing or removing its identity file.
+
 Before remaking a library, following another device or finishing an interrupted
 move, the app checks that its registry is compatible with the database. If a
 newer app added a field this version lacks, update the app before retrying.
