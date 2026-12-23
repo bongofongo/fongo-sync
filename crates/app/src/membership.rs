@@ -241,7 +241,8 @@ pub enum MembershipError {
     #[error("the server refused this device's registration for good")]
     Refused(#[source] ClientError),
     /// The server refused for now, as for a library whose subscription lapsed, or no answer came:
-    /// call again, which registers nothing twice.
+    /// call again, which registers nothing twice. A local client error such as
+    /// [`ClientError::NewerClientTables`] may require an app update first.
     #[error(transparent)]
     Client(ClientError),
     /// The store holds the identity of a library this device was registered in, though sync is
@@ -429,8 +430,10 @@ impl<H: Hooks> Library<H> {
     /// last round's findings. If interrupted, call `leave` again to finish. Leaving
     /// a library that does not sync still removes stored identities and notices.
     ///
-    /// A newer kernel layout returns [`MembershipError::NewerKernel`] before any
-    /// removal. While the kernel is installed, a read error confirming removal
+    /// Checks for a newer kernel layout ([`MembershipError::NewerKernel`]) and,
+    /// while installed, a newer client layout ([`MembershipError::Client`] with
+    /// [`ClientError::NewerClientTables`]) before removal and again at uninstall.
+    /// While the kernel is installed, a read error confirming removal
     /// or a failed uninstall makes the library try to restore the identity it
     /// loaded before leaving. If loading failed, it checks for database contention
     /// before removal and uses [`CredentialStore::remove_unloaded`] so stores
@@ -446,16 +449,7 @@ impl<H: Hooks> Library<H> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
-        let replica = self.replica();
-        let absent = match replica
-            .installed_state(&mut conn)
-            .await
-            .map_err(MembershipError::Kernel)?
-        {
-            Installed::Newer(found) => return Err(MembershipError::NewerKernel { found }),
-            Installed::Absent => true,
-            _ => false,
-        };
+        let absent = self.check_leave_layouts(&mut conn).await? == Installed::Absent;
         let loaded = store.load().await;
         let (identity, restore) = if loaded.is_err() && !absent {
             // A locked keychain leaves no identity to restore. Check for
@@ -467,17 +461,11 @@ impl<H: Hooks> Library<H> {
                 .await
                 .map_err(KernelError::from)
                 .map_err(MembershipError::Kernel)?;
-            let installed = replica
-                .installed_state(&mut tx)
-                .await
-                .map_err(MembershipError::Kernel)?;
+            self.check_leave_layouts(&mut tx).await?;
             tx.rollback()
                 .await
                 .map_err(KernelError::from)
                 .map_err(MembershipError::Kernel)?;
-            if let Installed::Newer(found) = installed {
-                return Err(MembershipError::NewerKernel { found });
-            }
             let restore = store
                 .remove_unloaded()
                 .await
@@ -503,21 +491,8 @@ impl<H: Hooks> Library<H> {
             Ok(Some(_)) => return Err(MembershipError::NotRemoved),
             Err(e) => Err(MembershipError::Store(e)),
             Ok(None) if absent => Ok(()),
-            // Wait for writers and readers on SQLx's worker. Taking the lock
-            // inside the kernel can block the task that would release it.
             // Include both transaction boundaries in the restoration path.
-            Ok(None) => async {
-                let _notices = self.notice_turn.lock().await;
-                let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-                replica.uninstall(&mut tx).await?;
-                tx.commit().await?;
-                Ok::<(), KernelError>(())
-            }
-            .await
-            .map_err(|e| match e {
-                KernelError::NewerLayout { found, .. } => MembershipError::NewerKernel { found },
-                e => MembershipError::Kernel(e),
-            }),
+            Ok(None) => self.uninstall_for_leave(&mut conn).await,
         };
         if !absent && result.is_err() {
             if let Some(restore) = restore {
@@ -534,6 +509,51 @@ impl<H: Hooks> Library<H> {
             .map_err(MembershipError::Database)?;
         let _ = self.refresh_unseen(&mut conn).await;
         Ok(())
+    }
+
+    async fn check_leave_layouts(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<Installed, MembershipError> {
+        let installed = self
+            .replica()
+            .installed_state(conn)
+            .await
+            .map_err(MembershipError::Kernel)?;
+        match installed {
+            Installed::Newer(found) => return Err(MembershipError::NewerKernel { found }),
+            Installed::Absent => (),
+            _ => fongo_sync_client::check_client_layout(conn)
+                .await
+                .map_err(MembershipError::Client)?,
+        }
+        Ok(installed)
+    }
+
+    async fn uninstall_for_leave(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<(), MembershipError> {
+        let _notices = self.notice_turn.lock().await;
+        // Wait for writers and readers on SQLx's worker. Taking the lock
+        // inside the kernel can block the task that would release it.
+        let mut tx = conn
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(KernelError::from)
+            .map_err(MembershipError::Kernel)?;
+        // The store ran outside the database lock. Recheck both layouts
+        // before uninstall drops all fongo_client_ tables.
+        if self.check_leave_layouts(&mut tx).await? != Installed::Absent {
+            self.replica()
+                .uninstall(&mut tx)
+                .await
+                .map_err(MembershipError::Kernel)?;
+        }
+        tx.commit()
+            .await
+            .map_err(KernelError::from)
+            .map_err(MembershipError::Kernel)
     }
 
     async fn register<T: Transport, S: CredentialStore>(

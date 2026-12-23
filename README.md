@@ -824,6 +824,13 @@ before replacing or removing its identity file. The same applies when a
 filesystem error prevents reading that file. Fix the I/O problem and retry.
 Explicit removal still works for files that can be read but cannot be decoded.
 
+With sync installed, `Library::leave` checks both the kernel and client
+table layouts before touching the credential store. A newer client layout
+returns `MembershipError::Client` with `NewerClientTables`. The app checks
+again in the transaction that removes the tables. If another process
+upgraded either layout during credential removal, the tables stay intact
+and the app tries to restore the identity.
+
 If a locked keychain prevents `Library::leave` from loading the identity,
 the app checks that SQLite can take the lock needed to remove the sync tables
 before deleting the identity file. If the database is already busy and the

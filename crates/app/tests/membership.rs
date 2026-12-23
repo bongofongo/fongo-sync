@@ -68,9 +68,8 @@ struct Store {
     fail_remove: AtomicBool,
     writes: AtomicUsize,
     removed: tokio::sync::Notify,
-    /// A database whose kernel tables the next remove marks as of a newer layout, as a newer
-    /// build opening the library in another program meanwhile would.
-    newer_on_remove: Mutex<Option<PathBuf>>,
+    /// A database and statement that the next remove uses to simulate an upgrade.
+    newer_on_remove: Mutex<Option<(PathBuf, &'static str)>>,
 }
 
 impl Store {
@@ -103,11 +102,9 @@ impl CredentialStore for Store {
 
     async fn remove(&self) -> Result<(), BoxError> {
         let newer = self.newer_on_remove.lock().unwrap().take();
-        if let Some(database) = newer {
+        if let Some((database, upgrade)) = newer {
             let mut conn = options(&database).connect().await?;
-            sqlx::query("UPDATE fongo_meta SET value = 1000 WHERE key = 'layout'")
-                .execute(&mut conn)
-                .await?;
+            sqlx::query(upgrade).execute(&mut conn).await?;
             conn.close().await?;
         }
         if !self.keeps_on_remove.load(Ordering::SeqCst) {
@@ -1088,6 +1085,66 @@ async fn a_leave_refuses_tables_of_a_newer_layout_changing_nothing() {
     assert_eq!(shelf.installed().await, Installed::Newer(1000));
 }
 
+async fn leave_with_newer_client(during_removal: bool) {
+    let server = TestServer::new();
+    let shelf = shelf("leave-newer-client", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    shelf.sync(&server).await.unwrap();
+    let mut conn = shelf.conn().await;
+    let installed = shelf.installed().await;
+    let writes = shelf.store.writes.load(Ordering::SeqCst);
+    let upgrade = "UPDATE fongo_client_meta SET layout = 1000";
+    if during_removal {
+        *shelf.store.newer_on_remove.lock().unwrap() =
+            Some((shelf.dir.join("library.db"), upgrade));
+    } else {
+        assert_eq!(
+            sqlx::query(upgrade)
+                .execute(&mut conn)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+    }
+
+    let refused = shelf.library.leave(&shelf.store).await;
+    assert!(
+        matches!(
+            refused,
+            Err(MembershipError::Client(
+                fongo_sync_client::Error::NewerClientTables { found: 1000, .. }
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        shelf.store.writes.load(Ordering::SeqCst),
+        writes + usize::from(during_removal)
+    );
+    let kept = shelf.store.kept().unwrap();
+    assert_eq!(library_of(&kept), library_of(&created));
+    assert_eq!(kept.registration, Registration::Member);
+    assert_eq!(shelf.installed().await, installed);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT layout FROM fongo_client_meta")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap(),
+        1000
+    );
+}
+
+#[tokio::test]
+async fn leave_preserves_newer_client_tables_and_identity() {
+    leave_with_newer_client(false).await;
+}
+
+#[tokio::test]
+async fn leave_restores_identity_if_newer_client_tables_appear_during_removal() {
+    leave_with_newer_client(true).await;
+}
+
 fn refusal(code: ErrorCode) -> Response {
     Response {
         status: code.status(),
@@ -1394,7 +1451,10 @@ async fn a_leave_that_finds_a_newer_layout_late_stores_the_identity_again() {
     let server = TestServer::new();
     let shelf = shelf("leave-newer-late", &["Middlemarch"]).await;
     let created = shelf.create(&server).await.unwrap();
-    *shelf.store.newer_on_remove.lock().unwrap() = Some(shelf.dir.join("library.db"));
+    *shelf.store.newer_on_remove.lock().unwrap() = Some((
+        shelf.dir.join("library.db"),
+        "UPDATE fongo_meta SET value = 1000 WHERE key = 'layout'",
+    ));
     let refused = shelf.library.leave(&shelf.store).await;
     assert!(
         matches!(refused, Err(MembershipError::NewerKernel { found: 1000 })),
