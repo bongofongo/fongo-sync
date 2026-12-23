@@ -1238,6 +1238,7 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
         indexes,
         [
             "fongo_client_downloads_due",
+            "fongo_client_downloads_partials",
             "fongo_client_named_due",
             "fongo_client_uploads_due"
         ]

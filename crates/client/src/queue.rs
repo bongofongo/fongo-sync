@@ -118,6 +118,13 @@ impl Queue {
         self,
         conn: &mut SqliteConnection,
     ) -> Result<(), Error> {
+        // Existing layout-seven queues gain the recovery index on their
+        // next download. Offline listings must also work on read-only stores.
+        if self == Queue::Downloads {
+            sqlx::query(state::DOWNLOAD_PARTIALS)
+                .execute(&mut *conn)
+                .await?;
+        }
         let table = self.name();
         for (suffix, condition) in [
             ("free_ready", "lease_owner IS NULL AND retry_at <= 0"),

@@ -182,6 +182,13 @@ const UPLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS main.fongo_client_uploads_
 const DOWNLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS main.fongo_client_downloads_due
     ON fongo_client_downloads (library, retry_at, size)";
 
+/// Recovery and cleanup visit only downloads with saved tokens. Cover both
+/// reads so SQLite can skip the wider queue even before ANALYZE runs.
+pub(crate) const DOWNLOAD_PARTIALS: &str =
+    "CREATE INDEX IF NOT EXISTS main.fongo_client_downloads_partials
+    ON fongo_client_downloads (library, hash, size, partial, lease_owner, lease_until)
+    WHERE partial IS NOT NULL";
+
 /// Conflicts applies, and [`crate::Apply::caught_up`] where a sync keeps them, found that no sync
 /// has returned yet, in order; `batch` is the `id` of the first conflict of the apply, or the
 /// `caught_up`, that found it. Ids are never used twice, so a sync forgets only what it read.
@@ -571,6 +578,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             DOWNLOADS,
             UPLOADS_DUE,
             DOWNLOADS_DUE,
+            DOWNLOAD_PARTIALS,
             NAMED,
             NAMED_DUE,
             CONFLICTS,

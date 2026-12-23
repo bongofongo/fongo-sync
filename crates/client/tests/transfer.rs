@@ -1546,6 +1546,77 @@ async fn a_complete_partial_is_verified_even_after_the_server_loses_the_blob() {
 }
 
 #[tokio::test]
+async fn partial_scans_skip_downloads_that_never_started() {
+    let (server, [mut a, _]) = blob_server().await;
+    a.sync(&server).await.unwrap();
+    let id = a.credentials.library_id();
+    let now = server.time();
+    let file = FileRef {
+        hash: ContentHash([1; 32]),
+        size: 4097,
+    };
+    sqlx::query(
+        "INSERT INTO fongo_client_downloads
+        (library, hash, size, queued_at, partial) VALUES (?, ?, 4097, 0, zeroblob(16))",
+    )
+    .bind(&id.0[..])
+    .bind(&file.hash.0[..])
+    .execute(&mut a.conn)
+    .await
+    .unwrap();
+
+    let scan = async |a: &mut Dev| {
+        let page = recoverable_downloads(&mut a.conn, id, now, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(page, [file]);
+        let queued = fongo_sync_client::queued_partials(&mut a.conn, id)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, file);
+    };
+    scan(&mut a).await;
+    let (_, small) = a.sqlite_cost(scan).await;
+    // Every unstarted file sorts before the one interrupted download.
+    sqlx::query(
+        "WITH RECURSIVE sizes(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM sizes WHERE n<4096)
+        INSERT INTO fongo_client_downloads (library, hash, size, queued_at)
+        SELECT ?, ?, n, 0 FROM sizes",
+    )
+    .bind(&id.0[..])
+    .bind(&file.hash.0[..])
+    .execute(&mut a.conn)
+    .await
+    .unwrap();
+    let (_, large) = a.sqlite_cost(scan).await;
+    eprintln!(
+        "SQLite instructions for partial scans with 0 and 4096 unstarted files: {small}, {large}"
+    );
+    assert!(large <= small + 100, "{small}, {large}");
+
+    // A database from a previous build supports both reads without a
+    // schema write. The next download adds the index to its populated queue.
+    sqlx::query("DROP INDEX fongo_client_downloads_partials")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA query_only = ON")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    scan(&mut a).await;
+    sqlx::query("PRAGMA query_only = OFF")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    a.download_up_to(&server, 0).await.unwrap();
+    scan(&mut a).await;
+    let (_, upgraded) = a.sqlite_cost(scan).await;
+    assert!(upgraded <= small + 100, "{small}, {upgraded}");
+}
+
+#[tokio::test]
 async fn recoverable_downloads_page_by_hash_and_size_without_writing() {
     let (server, [mut a, _]) = blob_server().await;
     a.sync(&server).await.unwrap();

@@ -2198,6 +2198,12 @@ the cursor. Listed files may still need more chunks. A released partial can
 appear with zero recorded chunks if the store finished writing before a
 database update failed.
 
+Recovery and cleanup can use an index containing only downloads with
+partial files. New databases get it when the client creates its tables.
+An existing layout 7 database gets it on the next download. Both
+`recoverable_downloads` and `queued_partials` work without the index
+and leave the schema unchanged.
+
 For an attachment list, pass all visible references to `file_status` in one call.
 It reads both queues in one transaction, batches distinct references by hash and
 size, and returns one answer per input in order, including repeats. An upload
