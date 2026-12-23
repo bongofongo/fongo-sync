@@ -40,6 +40,8 @@ pub enum Step {
     Discard,
     /// After a read of a partial file that reached its end: the whole file was read.
     ReadToEnd,
+    /// Before looking up a partial file by token.
+    Partial,
     /// Before a write to a partial file.
     Write,
     /// Before the open numbered [`Inner::stop_at_open`].
@@ -370,6 +372,7 @@ impl FileStore for MemStore {
     }
 
     async fn partial(&self, file: &FileRef, token: &PartialToken) -> Result<Partial, StoreError> {
+        self.stop_at(Step::Partial).await;
         self.op(file)?;
         let key = (*file, *token);
         self.with(|s| {

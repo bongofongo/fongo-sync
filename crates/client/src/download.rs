@@ -683,6 +683,22 @@ pub async fn finish_download<S: FileStore>(
                     }
                     result => {
                         discard_unnamed(store, &file, &copy.token).await;
+                        // A store using the default reopen_partial may have
+                        // recreated the source after the writer published it.
+                        // Tokens never return to the queue once removed.
+                        let named: bool = sqlx::query_scalar(&format!(
+                            "SELECT EXISTS(SELECT 1 FROM main.fongo_client_downloads
+                             WHERE {KEY} AND partial IS ?4)"
+                        ))
+                        .bind(&library.0[..])
+                        .bind(&file.hash.0[..])
+                        .bind(size_of(&file)?)
+                        .bind(&source.token.0[..])
+                        .fetch_one(&mut *conn)
+                        .await?;
+                        if !named {
+                            discard_unnamed(store, &file, &source.token).await;
+                        }
                         if let Err(error) = result
                             && !not_now(&error)
                         {
@@ -1007,7 +1023,14 @@ async fn copy_verified<S: FileStore>(
     source: Expired,
     target: &PartialToken,
 ) -> Result<Copied, Error> {
-    let (mut src, mut len) = open_partial(store, file, &source.token).await?;
+    let Some(mut src) = store
+        .reopen_partial(file, &source.token)
+        .await
+        .map_err(store_error)?
+    else {
+        return Ok(Copied::Unusable);
+    };
+    let mut len = src.length().await.map_err(store_error)?;
     let mut prefix = None;
     if len < file.size {
         // Copy only whole chunks known to have been synced before the crash.
@@ -1108,13 +1131,28 @@ async fn accept_marked<S: FileStore>(
         .await?;
         return Ok(Outcome::Done);
     }
-    let mut partial = store
-        .partial(file, &claim.token)
+    let whole = match store
+        .reopen_partial(file, &claim.token)
         .await
-        .map_err(store_error)?;
-    let whole = verified(&mut partial, file).await?;
-    drop(partial);
+        .map_err(store_error)?
+    {
+        Some(mut partial) => verified(&mut partial, file).await?,
+        None => false,
+    };
     if !whole {
+        // The previous run can publish between prepare's open and this read.
+        if store.open(file).await.map_err(store_error)?.is_some() {
+            let_go(
+                conn,
+                store,
+                run.library,
+                file,
+                &claim.token,
+                Some(claim.added),
+            )
+            .await?;
+            return Ok(Outcome::Done);
+        }
         let_go(conn, store, run.library, file, &claim.token, None).await?;
         return Ok(Outcome::Park(None, run.now()));
     }

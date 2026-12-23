@@ -115,6 +115,18 @@ impl FileStore for Disk<'_> {
             .map_err(StoreError::new)
     }
 
+    async fn reopen_partial(
+        &self,
+        _: &FileRef,
+        token: &PartialToken,
+    ) -> Result<Option<Handle>, StoreError> {
+        match File::open(self.path(token)) {
+            Ok(f) => Ok(Some(self.handle(f))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StoreError::new(e)),
+        }
+    }
+
     async fn accept(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
         if self.stop == MARKED {
             exit(MARKED);

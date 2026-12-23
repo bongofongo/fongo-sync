@@ -539,35 +539,27 @@ async fn offline_recovery_copies_a_complete_unmarked_download_after_expiry() {
     }
 }
 
-/// The original writer finishes while its replacement is copying.
+/// The original publishes after recovery saw the file missing but before
+/// it reopens the marked partial. Keep the writer stopped until recovery
+/// has reconciled the queue on its own.
 #[tokio::test]
-async fn offline_recovery_discards_its_copy_if_the_original_finishes_first() {
-    let (server, mut b, file, data) = scene("offline-original", ONE_CHUNK).await;
-    let checked = b.store.gate(Step::ReadToEnd);
-    let original_done = Notify::new();
-    let original = async {
-        let report = download(
-            &mut b.conn,
-            &b.replica,
-            &server,
-            &b.credentials,
-            &b.store,
-            || server.time(),
-            1,
-        )
-        .await
-        .unwrap();
-        original_done.notify_one();
-        assert_eq!(report.done, 1);
-    };
+async fn offline_recovery_notices_publication_while_reopening_a_marked_file() {
+    let (server, mut b, file, data) = scene("published-during-reopen", ONE_CHUNK).await;
+    let accepting = b.store.gate(Step::Accept);
+    let published = b.store.gate(Step::Accepted);
+    let original = download(
+        &mut b.conn,
+        &b.replica,
+        &server,
+        &b.credentials,
+        &b.store,
+        || server.time(),
+        1,
+    );
     let recovery = async {
-        checked.reached().await;
-        let token: Vec<u8> = sqlx::query_scalar("SELECT partial FROM fongo_client_downloads")
-            .fetch_one(&mut b.other)
-            .await
-            .unwrap();
+        accepting.reached().await;
         server.advance(STALL);
-        let copying = b.store.gate(Step::Write);
+        let opening = b.store.gate(Step::Partial);
         let finish = fongo_sync_client::finish_download(
             &mut b.other,
             &b.replica,
@@ -577,19 +569,73 @@ async fn offline_recovery_discards_its_copy_if_the_original_finishes_first() {
             file,
         );
         let (status, ()) = tokio::join!(finish, async {
-            copying.reached().await;
-            checked.release();
-            original_done.notified().await;
-            copying.release();
+            opening.reached().await;
+            accepting.release();
+            published.reached().await;
+            opening.release();
         });
         assert_eq!(status.unwrap(), FileStatus::Idle);
-        token
+        published.release();
     };
-    let ((), token) = tokio::join!(original, recovery);
+    let (result, ()) = tokio::join!(original, recovery);
+    assert_eq!(result.unwrap().done, 1);
+    assert_eq!(b.accept_calls(&file).len(), 1);
     b.holds_only_verified(&file, &data);
-    let calls = b.accept_calls(&file);
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].as_bytes().as_slice(), token);
+}
+
+/// The original writer finishes while its replacement is copying.
+#[tokio::test]
+async fn offline_recovery_discards_its_copy_if_the_original_finishes_first() {
+    for step in [Step::Partial, Step::Write] {
+        let (server, mut b, file, data) = scene("offline-original", ONE_CHUNK).await;
+        let checked = b.store.gate(Step::ReadToEnd);
+        let original_done = Notify::new();
+        let original = async {
+            let report = download(
+                &mut b.conn,
+                &b.replica,
+                &server,
+                &b.credentials,
+                &b.store,
+                || server.time(),
+                1,
+            )
+            .await
+            .unwrap();
+            original_done.notify_one();
+            assert_eq!(report.done, 1);
+        };
+        let recovery = async {
+            checked.reached().await;
+            let token: Vec<u8> = sqlx::query_scalar("SELECT partial FROM fongo_client_downloads")
+                .fetch_one(&mut b.other)
+                .await
+                .unwrap();
+            server.advance(STALL);
+            let copying = b.store.gate(step);
+            let finish = fongo_sync_client::finish_download(
+                &mut b.other,
+                &b.replica,
+                b.credentials.library_id(),
+                &b.store,
+                || server.time(),
+                file,
+            );
+            let (status, ()) = tokio::join!(finish, async {
+                copying.reached().await;
+                checked.release();
+                original_done.notified().await;
+                copying.release();
+            });
+            assert_eq!(status.unwrap(), FileStatus::Idle);
+            token
+        };
+        let ((), token) = tokio::join!(original, recovery);
+        b.holds_only_verified(&file, &data);
+        let calls = b.accept_calls(&file);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].as_bytes().as_slice(), token);
+    }
 }
 
 #[tokio::test]

@@ -1124,6 +1124,12 @@ after marking it verified in SQLite, or after publishing it by rename. The paren
 the database and store after each exit and checks the final bytes and queue. This covers
 process termination with a test store. Test your own store on the target filesystem too.
 
+For a filesystem store, implement `FileStore::reopen_partial` by opening the existing
+file read-only without creating it. Return `Ok(None)` if it disappeared. Recovery
+can race with another run renaming the file into place. The default calls `partial`
+for compatibility, so stores using it must ensure a repeated `accept` cannot replace
+a published file with an empty partial recreated under the same token.
+
 A download is assembled in a partial file named by the content and a random token the client
 makes, and recorded on the file's queue row. The store must write a partial file only through
 the handles it gave for that token, keep each token's file apart, finish each write before its
