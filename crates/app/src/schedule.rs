@@ -641,7 +641,8 @@ impl Scheduler {
 
     /// Records a refusal that stands, learned outside a sync; it ends the count of failures, as
     /// one a sync ends with does. It outlives a sync running as it is recorded, even one that
-    /// succeeds. A failure to record is logged.
+    /// succeeds. A refusal that requires manual intervention takes precedence
+    /// over a subscription check that would keep polling. A failure to record is logged.
     pub async fn stop(&self, stop: Stop) {
         self.locked(move |s, lock| s.stop_under(stop, lock)).await;
     }
@@ -1385,6 +1386,8 @@ impl Run {
     /// that was no attempt changes nothing. When two processes check an existing
     /// lapse, a late renewal refusal, transient failure or cancellation after
     /// the other check cleared it leaves the successful schedule intact.
+    /// If the two checks report different stops, one that prevents further
+    /// automatic checks takes precedence over one that schedules another check.
     /// A failure to record is logged. Once the future is
     /// first polled the end is recorded, even if it is then dropped.
     pub fn end<T, E: SyncFailure>(
@@ -1453,17 +1456,23 @@ impl Run {
         }
         kept.ended_at = Some(now);
         match ended {
+            // A concurrent renewal refusal can move the next check, but
+            // must never keep a removed device polling.
+            Some(Ended::Stopped(stop))
+                if !newer_stop
+                    || (!stop.rechecks()
+                        && scheduler.stop_of(kept).is_some_and(Stop::rechecks)) =>
+            {
+                kept.failures = 0;
+                kept.stopped = Some(KeptStop::of(stop, &scheduler.version));
+                kept.stopped_at = Some(now);
+                kept.stop_generation = Some(next);
+            }
             _ if newer_stop => {}
             None => {
                 kept.failures = 0;
                 kept.stopped = None;
                 kept.stopped_at = None;
-            }
-            Some(Ended::Stopped(stop)) => {
-                kept.failures = 0;
-                kept.stopped = Some(KeptStop::of(stop, &scheduler.version));
-                kept.stopped_at = Some(now);
-                kept.stop_generation = Some(next);
             }
             Some(_) => {
                 kept.failures = kept.failures.saturating_add(1);

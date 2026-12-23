@@ -1974,7 +1974,7 @@ async fn another_process() {
             ["resume"] => scheduler.resume(|_| true).await,
             ["forget"] => scheduler.forget().await.unwrap(),
             ["anew", library] => scheduler.anew(LibraryId::from_hex(library).unwrap()).await,
-            ["success" | "failed"] => {
+            ["success" | "failed" | "lapsed" | "removed"] => {
                 let mut db = SqliteConnectOptions::new()
                     .in_memory(true)
                     .connect()
@@ -1984,11 +1984,13 @@ async fn another_process() {
                 let replica = replica();
                 replica.install(&mut db).await.unwrap();
                 let run = scheduler.begin(&mut db, &replica).await.unwrap();
-                if line == "failed" {
-                    run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
-                } else {
-                    run.end(&Ok::<_, Error>(())).await;
-                }
+                let result = match line.as_str() {
+                    "failed" => Err(Chosen(Ended::Failed)),
+                    "lapsed" => Err(Chosen(Ended::Stopped(Stop::LibraryLapsed))),
+                    "removed" => Err(Chosen(Ended::Stopped(Stop::DeviceRemoved))),
+                    _ => Ok(()),
+                };
+                run.end(&result).await;
             }
             ["look"] => scheduler.resume(|_| false).await,
             ["quit"] => return,
@@ -2210,6 +2212,36 @@ async fn a_late_renewal_timeout_keeps_the_success_recorded_elsewhere() {
         assert!(d.unreachable().await.is_err());
         d.reopen("1.0");
         assert_eq!(d.schedule().await.backoff.unwrap().failures, 1);
+    }
+}
+
+/// Two checks of the same subscription can finish in either order.
+/// A removed device must stop polling even if the lapse was recorded first.
+#[tokio::test]
+async fn overlapping_renewal_checks_keep_device_removal_in_either_order() {
+    let server = TestServer::new();
+    for (first, last) in [
+        ("lapsed", Stop::DeviceRemoved),
+        ("removed", Stop::LibraryLapsed),
+    ] {
+        let t = base();
+        let mut d = opened_and_synced(&server, &format!("overlap-{first}"), t).await;
+        d.scheduler.stop(Stop::NotEntitled).await;
+        let interval = ms(d.scheduler.policy().interval);
+        d.set_clock(t + interval);
+        let mut other = Other::start(&d);
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        other.tell(first);
+        run.end(&Err::<(), _>(Chosen(Ended::Stopped(last)))).await;
+        assert_eq!(d.status(), Status::Stopped(Stop::DeviceRemoved), "{first}");
+        d.reopen("1.0");
+        d.set_clock(t + 3 * interval);
+        d.scheduler.notified();
+        assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+        assert_eq!(d.schedule().await.stopped_by, Some(Stop::DeviceRemoved));
+        d.scheduler.resume(|s| s == Stop::DeviceRemoved).await;
+        assert!(d.ran(&server).await);
     }
 }
 

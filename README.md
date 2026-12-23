@@ -862,7 +862,9 @@ A successful sync clears the stop.
 If two processes check the same lapse and one clears it, a delayed renewal
 refusal, timeout or cancellation of the other check leaves the successful
 schedule intact. A new attempt that fails still triggers backoff. A separate
-refusal such as device removal still stops automatic sync.
+refusal such as device removal still stops automatic sync. If overlapping
+checks report both a subscription lapse and device removal, the device stays
+removed regardless of which process saves its result first.
 
 When a window and a background service share a schedule, both should use the same
 state directory. A window can call `Scheduler::schedule` to preview the next sync using
