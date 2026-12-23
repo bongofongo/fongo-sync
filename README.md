@@ -380,10 +380,16 @@ row matching the other columns in that unique index, which can mean the
 whole table for a single-column index. For large imports, omit the column
 on insert or supply the intended value directly to keep the lookup indexed.
 
-For unique indexes on expressions, enable recursive triggers on the
-writing connection to capture every removal. Otherwise a deletion can go
-unsent. If the same key is reused before collection with recursive triggers
-off, capture can see only the final row at that key.
+Capture also handles unique index terms such as `lower(email)` and
+`trim(upper(code))`. Each term can nest the one-argument SQLite functions
+`lower`, `upper`, `trim`, `ltrim`, `rtrim` and `length` around an ordinary
+column other than the rowid. Use unquoted function names and a simple
+column reference. A term can specify a collation and sort order.
+For other expressions, including calls on generated columns, enable
+recursive triggers on the writing connection to capture every removal.
+Otherwise a deletion can go unsent. If the same key is reused before
+collection with recursive triggers off, capture can see only the final
+row at that key.
 
 When applying incoming changes to a table declared with `ON CONFLICT REPLACE`,
 the replica uses `INSERT OR ABORT` and `UPDATE OR ABORT`. A unique conflict
@@ -414,8 +420,9 @@ any cascading deletes, reflect the intended changes. If interrupted during
 commit, check the stored rows before repeating the import.
 
 If a write already bypassed capture, use `Replica::rescan` with the installed registry
-before the next sync. For example, after a `REPLACE` on a unique expression index removed a row without
-running its delete trigger, a rescan collects the deletion and the surviving row's edits.
+before the next sync. For example, if a `REPLACE` on a unique index over `abs(year)`
+removed a row without running its delete trigger, a rescan collects the deletion
+and the surviving row's edits.
 It compares all registered tables with their stored images, reinstalls capture triggers
 and collects pending edits in one write transaction. Handle the returned `Collected`
 report as for `collect_reported`, including file changes. The scan holds the write lock

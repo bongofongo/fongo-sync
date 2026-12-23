@@ -570,6 +570,82 @@ fn unnamed_rowid(db: &Db, table: &str) -> Result<Option<&'static str>> {
     }))
 }
 
+/// The nth key term in a CREATE INDEX. Commas inside calls and quoted
+/// names do not separate terms. SQLite reports their positions in seqno.
+fn index_term(mut sql: &str, mut position: i64) -> Option<Vec<&str>> {
+    while sql_token(&mut sql)? != "(" {}
+    let mut depth = 0;
+    let mut term = Vec::new();
+    while let Some(token) = sql_token(&mut sql) {
+        match token {
+            "(" => depth += 1,
+            ")" if depth == 0 => return (position == 0).then_some(term),
+            ")" => depth -= 1,
+            "," if depth == 0 => {
+                if position == 0 {
+                    return Some(term);
+                }
+                position -= 1;
+                continue;
+            }
+            _ => {}
+        }
+        if position == 0 {
+            term.push(token);
+        }
+    }
+    None
+}
+
+/// Rebuild only unary functions that can be applied to the supplied value
+/// before SQLite checks the row. Arbitrary expressions can fail for rows
+/// outside a partial index or depend on column affinity that NEW lacks.
+/// The enclosing index supplies the collation independently through xinfo.
+fn unary_term<'a>(
+    mut tokens: &[&str],
+    info: &'a [ColumnInfo],
+) -> Option<(&'a str, String, String)> {
+    let mut calls = String::new();
+    let mut count = 0;
+    while let [function, "(", rest @ ..] = tokens {
+        let function = function.to_ascii_lowercase();
+        if !matches!(
+            function.as_str(),
+            "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "length"
+        ) {
+            return None;
+        }
+        calls.push_str(&function);
+        calls.push('(');
+        count += 1;
+        tokens = rest;
+    }
+    let (column, mut rest) = tokens.split_first()?;
+    if count == 0 || !rest.get(..count)?.iter().all(|token| *token == ")") {
+        return None;
+    }
+    rest = &rest[count..];
+    if let [keyword, _, tail @ ..] = rest
+        && keyword.eq_ignore_ascii_case("collate")
+    {
+        rest = tail;
+    }
+    if !rest.is_empty()
+        && !matches!(rest, [s] if s.eq_ignore_ascii_case("asc") || s.eq_ignore_ascii_case("desc"))
+    {
+        return None;
+    }
+    let name = match column.as_bytes().first()? {
+        b'"' | b'`' | b'[' => &column[1..column.len() - 1],
+        b'\'' => return None,
+        _ => column,
+    };
+    let column = info
+        .iter()
+        .find(|col| col.name.eq_ignore_ascii_case(name))?;
+    Some((&column.name, calls, ")".repeat(count)))
+}
+
 /// Look up other keys a write can displace, using each unique column
 /// index's own collations and predicate. NULL never conflicts.
 fn conflicts(
@@ -596,26 +672,55 @@ fn conflicts(
     {
         probes.push(format!("candidate.{0} = NEW.{0}", quote(alias)));
     }
-    for index in indexes {
+    'indexes: for index in indexes {
         let parts = db.query(
-            "SELECT name, coll FROM main.pragma_index_xinfo(?1, 'main') WHERE key",
+            "SELECT name, coll, seqno FROM main.pragma_index_xinfo(?1, 'main') WHERE key",
             &index[..1],
         )?;
-        if parts.iter().any(|p| p[0] == Value::Null) || parts.is_empty() {
+        if parts.is_empty() {
             continue;
         }
+        let partial = as_int(&index[2])? != 0;
+        let definition = if partial || parts.iter().any(|p| p[0] == Value::Null) {
+            let rows = db.query(
+                "SELECT sql FROM main.sqlite_master WHERE type = 'index' AND name = ?1",
+                &index[..1],
+            )?;
+            let row = rows
+                .first()
+                .ok_or_else(|| Error::Corrupt("missing index definition".into()))?;
+            as_text(&row[0])?.to_string()
+        } else {
+            String::new()
+        };
         let mut binary = BTreeSet::new();
         let mut terms = Vec::new();
         let mut missing = Vec::new();
         let mut possible = Vec::new();
         for part in &parts {
-            let name = as_text(&part[0])?;
             let coll = as_text(&part[1])?;
-            if coll.eq_ignore_ascii_case("BINARY") {
-                binary.insert(name);
-            }
+            let (name, calls, close) = if part[0] == Value::Null {
+                let Some(tokens) = index_term(&definition, as_int(&part[2])?) else {
+                    continue 'indexes;
+                };
+                let Some(expression) = unary_term(&tokens, info) else {
+                    continue 'indexes;
+                };
+                // An automatically allocated INTEGER PRIMARY KEY is unknown
+                // to a BEFORE INSERT trigger.
+                if rowid == Some(expression.0) {
+                    continue 'indexes;
+                }
+                expression
+            } else {
+                let name = as_text(&part[0])?;
+                if coll.eq_ignore_ascii_case("BINARY") {
+                    binary.insert(name);
+                }
+                (name, String::new(), String::new())
+            };
             let term = format!(
-                "candidate.{0} COLLATE {1} = NEW.{0}",
+                "{calls}candidate.{0}{close} COLLATE {1} = {calls}NEW.{0}{close}",
                 quote(name),
                 quote(coll)
             );
@@ -635,17 +740,8 @@ fn conflicts(
             continue;
         }
         let terms = terms.join(" AND ");
-        let source = if as_int(&index[2])? != 0 {
-            let rows = db.query(
-                "SELECT sql FROM main.sqlite_master WHERE type = 'index' AND name = ?1",
-                &index[..1],
-            )?;
-            let predicate = rows
-                .first()
-                .and_then(|r| match &r[0] {
-                    Value::Text(sql) => index_predicate(sql),
-                    _ => None,
-                })
+        let source = if partial {
+            let predicate = index_predicate(&definition)
                 .ok_or_else(|| Error::Corrupt("missing partial index predicate".into()))?;
             // Keep the table's own name in scope for qualified columns.
             // Check the existing row only. An incoming row outside the index

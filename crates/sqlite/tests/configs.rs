@@ -4211,3 +4211,109 @@ async fn reinstall_reuses_unchanged_capture_and_refreshes_it_for_new_indexes() {
         1
     );
 }
+
+/// The two codes compare differently as stored, but an expression in
+/// the unique index folds them to the same value.
+#[tokio::test]
+async fn replace_through_an_expression_index_sends_the_displaced_row() {
+    for index in [
+        "CREATE UNIQUE INDEX codes ON items(lower(code))",
+        r#"CREATE UNIQUE INDEX "codes(,)" ON items (title, LOWER( /* , */ "code" ) COLLATE NOCASE DESC) WHERE title IS NOT NULL"#,
+        "CREATE UNIQUE INDEX codes ON items (trim(lower([code])) ASC)",
+        "CREATE UNIQUE INDEX codes ON items(length(rtrim(ltrim(code))))",
+    ] {
+        for write in [
+            "REPLACE INTO items VALUES (2, 'x', 'live')",
+            "UPDATE OR REPLACE items SET code='x' WHERE id=2",
+        ] {
+            let schema = &[
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT, title TEXT)",
+                index,
+            ];
+            let world = World::new(15);
+            let mut peers = peers_in(&world, 2, schema, items).await;
+            let mut hub = Vec::new();
+            peers[0].run("PRAGMA recursive_triggers = OFF").await;
+            peers[0]
+                .run("INSERT INTO items VALUES (1,'X','live'), (2,'yy','live'), (3,NULL,'other')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            world.later(5);
+            let p = &mut peers[0];
+            let removed = p.gid("items", 1).await;
+            let survivor = p.gid("items", 2).await;
+            p.run(write).await;
+            let sent = p.push_in_steps(&mut hub, 1).await;
+            assert!(
+                sent.iter()
+                    .any(|ch| ch.gid == removed && ch.field == DELETED)
+            );
+            assert_eq!(p.gid("items", 2).await, survivor);
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, ITEM_ROWS).await,
+                ["- other", "x live"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn expression_replace_seeks_the_index_and_handles_default_substitution() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'X', title TEXT)",
+        "CREATE UNIQUE INDEX codes ON items(upper(trim(code))) WHERE title IS NOT NULL",
+    ];
+    let world = World::new(16);
+    let mut peers = peers_in(&world, 2, schema, items).await;
+    let mut hub = Vec::new();
+    peers[0].run("PRAGMA recursive_triggers = OFF").await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1,' x ','old'), (2,'y','kept'), (3,'x',NULL)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    let p = &mut peers[0];
+    p.run("BEGIN").await;
+    p.run(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+           INSERT INTO items(code,title) SELECT 'code' || i, 'live' FROM n",
+    )
+    .await;
+    let work = p.count_work().await;
+    p.run("UPDATE OR REPLACE items SET code='X' WHERE id=2")
+        .await;
+    support::lock(&mut p.conn).await.remove_progress_handler();
+    assert!(
+        work.load(Ordering::Relaxed) < 5,
+        "replacement scanned the table"
+    );
+    p.run("ROLLBACK").await;
+
+    p.run("UPDATE OR REPLACE items SET code=NULL WHERE id=2")
+        .await;
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, ITEM_ROWS).await,
+        ["X kept", "x -"]
+    );
+}
+
+/// Evaluating an index expression outside its predicate could make an
+/// otherwise valid application write fail with integer overflow.
+#[tokio::test]
+async fn unsupported_expression_indexes_leave_application_writes_alone() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code INTEGER, title TEXT)",
+        "CREATE UNIQUE INDEX risky ON items(abs(code)) WHERE title IS NOT NULL",
+        "CREATE UNIQUE INDEX complex ON items(substr(title, 1, 2), lower(title))",
+    ];
+    let world = World::new(17);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    p.run("INSERT INTO items VALUES (1,-9223372036854775808,NULL)")
+        .await;
+    let triggers = "SELECT count(*) FROM sqlite_master
+                    WHERE type='trigger' AND name GLOB 'fongo_items$replace_*'";
+    assert_eq!(p.int(triggers).await, 0);
+}
