@@ -878,12 +878,34 @@ async fn snapshot<T>(
     Ok(value)
 }
 
-async fn unseen(conn: &mut SqliteConnection) -> Result<Unseen, NoticesError> {
+async fn unseen(
+    conn: &mut SqliteConnection,
+    previous: Option<Unseen>,
+) -> Result<Unseen, NoticesError> {
     let Standing {
         version,
         has_notices,
     } = standing(conn).await?;
     if !has_notices {
+        return Ok(Unseen { version, count: 0 });
+    }
+    // A telling or acknowledgement advances the revision. Leaving drops
+    // the notices but keeps that revision, and the table can already have
+    // been recreated by the time another process looks.
+    if let Some(last) = previous
+        && version > 0
+        && last.version == version
+    {
+        if last.count == 0
+            || sqlx::query_scalar::<_, bool>(&format!(
+                "SELECT EXISTS(SELECT 1 FROM main.{NOTICES})"
+            ))
+            .fetch_one(conn)
+            .await
+            .map_err(NoticesError::Database)?
+        {
+            return Ok(last);
+        }
         return Ok(Unseen { version, count: 0 });
     }
     let mut count = 0;
@@ -950,18 +972,22 @@ impl<H: Hooks> Library<H> {
 
     /// How many notices this build can list are unseen, with the revision from the same snapshot.
     /// Updates [`Library::notices_changed`] on this opening and its clones. An application
-    /// whose syncs run in another process can ask from time to time.
+    /// whose syncs run in another process can ask from time to time. This reads
+    /// the notices even if the revision is unchanged, as after restoring a backup.
     pub async fn unseen(&self) -> Result<Unseen, NoticesError> {
         let _notices = self.notice_turn.lock().await;
         let mut conn = self.connect().await.map_err(NoticesError::Database)?;
-        let read = self.refresh_unseen(&mut conn).await;
+        // An explicit read always checks the stored notices, even after
+        // a database restore that reused a revision.
+        let read = self.read_unseen(&mut conn, None).await;
         let _ = conn.close().await;
         read
     }
 
     /// Starts with the count and revision read at open, or zeroes when they could
     /// not be read. This library and its clones update the stream when they tell,
-    /// mark, collect, sync or leave. Call [`Library::unseen`] to refresh after
+    /// mark, collect, sync or leave. Automatic refreshes reuse the count at the
+    /// same revision. Call [`Library::unseen`] after restoring a backup, to pick up
     /// changes by another opening or process, or to check for a read error.
     pub fn notices_changed(&self) -> tokio::sync::watch::Receiver<Unseen> {
         self.unseen_sender().subscribe()
@@ -987,12 +1013,19 @@ impl<H: Hooks> Library<H> {
         &self,
         conn: &mut SqliteConnection,
     ) -> Result<Unseen, NoticesError> {
-        let read = snapshot(conn, unseen).await?;
-        self.unseen_sender().send_if_modified(|kept| {
-            let changed = *kept != read;
-            *kept = read;
-            changed
-        });
+        let previous = *self.unseen_sender().borrow();
+        self.read_unseen(conn, Some(previous)).await
+    }
+
+    async fn read_unseen(
+        &self,
+        conn: &mut SqliteConnection,
+        previous: Option<Unseen>,
+    ) -> Result<Unseen, NoticesError> {
+        let read = snapshot(conn, async |conn| unseen(conn, previous).await).await?;
+        if *self.unseen_sender().borrow() != read {
+            self.unseen_sender().send_replace(read);
+        }
         Ok(read)
     }
 
@@ -1155,4 +1188,70 @@ async fn found_on(conn: &mut SqliteConnection) -> Result<Option<Found>, NoticesE
             .await
             .map_err(NoticesError::Database)?;
     Ok(value.and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn an_idle_sync_does_not_rescan_unread_conflicts() {
+        let config = Config::new(
+            SqliteConnectOptions::new().in_memory(true),
+            Registry::new(vec![]).unwrap(),
+        );
+        let library = Library::open(config, (), &()).await.unwrap().library;
+        let mut conn = library.connect().await.unwrap();
+        create(&mut conn).await.unwrap();
+        let mut badge = library.notices_changed();
+        let work = Arc::new(AtomicUsize::new(0));
+        let counter = work.clone();
+        conn.lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1, move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        let mut costs = Vec::new();
+        for (revision, count) in [(1, 10), (2, 10000)] {
+            sqlx::query("WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
+                 INSERT OR IGNORE INTO fongo_app_notices (kind, key, rev, at, data)
+                 SELECT 'conflict', n, ?2, 0, json_object('told','conflict','collection','books',
+                    'key', printf('[%d]', n), 'field','title','remote_won',json('false')) FROM rows")
+                .bind(count as i64).bind(revision).execute(&mut conn).await.unwrap();
+            set_version(&mut conn, revision).await.unwrap();
+            library.publish_unseen(&mut conn).await;
+            assert_eq!(
+                *badge.borrow_and_update(),
+                Unseen {
+                    version: revision,
+                    count
+                }
+            );
+            work.store(0, Ordering::Relaxed);
+            library.publish_unseen(&mut conn).await;
+            costs.push(work.load(Ordering::Relaxed));
+            assert!(!badge.has_changed().unwrap());
+        }
+        conn.lock_handle().await.unwrap().remove_progress_handler();
+        // Another process can leave and rejoin between two refreshes
+        // without advancing the last telling's number.
+        forget(&mut conn).await.unwrap();
+        create(&mut conn).await.unwrap();
+        library.publish_unseen(&mut conn).await;
+        assert_eq!(
+            *badge.borrow(),
+            Unseen {
+                version: 2,
+                count: 0
+            }
+        );
+        eprintln!("SQLite instructions per idle refresh at 10 and 10,000 conflicts: {costs:?}");
+        assert!(costs[1] <= costs[0] * 2, "{costs:?}");
+    }
 }

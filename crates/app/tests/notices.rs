@@ -1079,3 +1079,38 @@ async fn marking_many_conflicts_seen_commits_once() {
         }
     );
 }
+
+/// A background round must pick up another window's acknowledgement.
+/// An explicit read also works if a restored database reused a revision.
+#[tokio::test]
+async fn an_idle_round_and_an_explicit_refresh_observe_other_writers() {
+    let server = TestServer::new();
+    let a = shelf("idle-notices", new_library(&server).await.unwrap()).await;
+    a.sync(&server).await.unwrap();
+    let other = open(a.dir.clone(), a.credentials.clone()).await;
+    let badge = a.library.notices_changed();
+    let first = a.library.tell("shelf", "first", "").await.unwrap();
+    assert_eq!(badge.borrow().count, 1);
+    let db = a.dir.join("library.db");
+    let backup = a.dir.join("before-mark.db");
+    std::fs::copy(&db, &backup).unwrap();
+    other.library.mark_seen(&[first]).await.unwrap();
+    a.sync(&server).await.unwrap();
+    let seen = *badge.borrow();
+    assert_eq!(seen.count, 0);
+    assert_eq!(seen.version, first.rev + 1);
+
+    // All connections are closed. Take the other branch from the same
+    // backup, with a second telling in place of the acknowledgement.
+    std::fs::copy(backup, db).unwrap();
+    other.library.tell("shelf", "second", "").await.unwrap();
+    let read = a.library.unseen().await.unwrap();
+    assert_eq!(
+        read,
+        Unseen {
+            version: seen.version,
+            count: 2
+        }
+    );
+    assert_eq!(*badge.borrow(), read);
+}
