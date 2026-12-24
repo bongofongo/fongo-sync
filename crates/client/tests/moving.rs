@@ -298,6 +298,7 @@ impl Dev {
             "fongo_client_downloads",
             "fongo_client_named",
             "fongo_client_conflicts",
+            "fongo_client_refused",
             "fongo_client_moved",
         ] {
             let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
@@ -527,6 +528,7 @@ async fn a_row_in_every_table(dev: &mut Dev) {
         "INSERT INTO fongo_client_conflicts
             (library, batch, collection, gid, field, local, remote, remote_won)
          VALUES (?1, 1, 'books', zeroblob(16), 'title', x'00', x'00', 1)",
+        "INSERT INTO fongo_client_refused (library, seq, reason) VALUES (?1, 97, 1)",
     ] {
         sqlx::query(sql)
             .bind(&library.0[..])
@@ -537,8 +539,8 @@ async fn a_row_in_every_table(dev: &mut Dev) {
 }
 
 /// A move that fails at any of its writes leaves every client table and the outbox as they were;
-/// one that succeeds keeps nothing of the old library but its downloads, from their start, and its
-/// conflicts, records the new one from position 0, to be walked into the queues, and records that
+/// one that succeeds keeps nothing of the old library but its downloads, from their start, its
+/// conflicts and its refusals, records the new one from position 0, to be walked into the queues, and records that
 /// the database moved from the old one to it, as from a library it had left for the old one, and
 /// no longer from the new one, to which it moves back.
 #[tokio::test]
@@ -567,6 +569,7 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
     for (table, write) in [
         ("fongo_outbox", "INSERT"),
         ("fongo_client_conflicts", "UPDATE"),
+        ("fongo_client_refused", "UPDATE"),
         ("fongo_client_downloads", "INSERT"),
         ("fongo_client_state", "DELETE"),
         ("fongo_client_appended", "DELETE"),
@@ -641,11 +644,13 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
         .await,
         [format!("{new} 11 9 7 1 0 0 NULL 0")]
     );
-    assert_eq!(
-        a.column("SELECT hex(library) FROM fongo_client_conflicts")
-            .await,
-        [new]
-    );
+    for table in ["fongo_client_conflicts", "fongo_client_refused"] {
+        assert_eq!(
+            a.column(&format!("SELECT hex(library) FROM {table}")).await,
+            std::slice::from_ref(&new),
+            "{table}"
+        );
+    }
     for table in [
         "fongo_client_appended",
         "fongo_client_passed",

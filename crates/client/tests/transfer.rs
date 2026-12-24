@@ -4367,6 +4367,7 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
         DOWNLOADS_OF_LAYOUT_FIVE[1],
         "UPDATE fongo_client_state SET rescan = 0, fetch_digest = NULL",
         "DROP TABLE fongo_client_moved",
+        "DROP TABLE fongo_client_refused",
         "UPDATE fongo_client_meta SET layout = 5",
     ] {
         sqlx::query(sql).execute(&mut b.conn).await.unwrap();
@@ -4407,7 +4408,7 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
     }
 
     let report = b.download(&server).await.unwrap();
-    assert_eq!(layout_of(&mut b).await, 7);
+    assert_eq!(layout_of(&mut b).await, 8);
     assert_eq!(report.done, 1, "{report:?}");
     assert_eq!(b.store.get(&cover), Some(bytes(60, 700)));
     for (table, rows) in kept.iter().zip(&before) {
@@ -4836,6 +4837,7 @@ async fn as_layout_six(dev: &mut Dev) {
     for sql in [
         "DROP TABLE fongo_client_named",
         "ALTER TABLE fongo_client_uploads DROP COLUMN heal",
+        "DROP TABLE fongo_client_refused",
         "UPDATE fongo_client_meta SET layout = 6",
     ] {
         sqlx::query(sql).execute(&mut dev.conn).await.unwrap();
@@ -4856,7 +4858,7 @@ async fn tables_of_layout_six_are_upgraded_and_their_walk_names_what_the_state_r
     b.download(&server).await.unwrap();
     as_layout_six(&mut b).await;
     b.download(&server).await.unwrap();
-    assert_eq!(layout_of(&mut b).await, 7);
+    assert_eq!(layout_of(&mut b).await, 8);
     assert_eq!(rows_of(&mut b, "fongo_client_named").await.len(), 1);
     b.store.put(&data);
     assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
@@ -5301,7 +5303,7 @@ async fn an_upgrade_from_layout_six_walks_only_into_the_contents_and_queues_noth
     as_layout_six(&mut b).await;
     let opened = b.store.with(|s| s.opened.len());
     let report = b.upload_up_to(&server, 5).await.unwrap();
-    assert_eq!(layout_of(&mut b).await, 7);
+    assert_eq!(layout_of(&mut b).await, 8);
     assert_eq!(uploaded(&report), (0, 0, None));
     assert_eq!(b.store.with(|s| s.opened.len()), opened);
     assert_eq!(b.queue("fongo_client_uploads").await, parked);

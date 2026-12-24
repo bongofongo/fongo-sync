@@ -15,9 +15,9 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Conflict, Held, HeldReason, Replica};
 use fongo_sync_client::{
-    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, Standing,
-    SyncReport, Transport, TransportError, add_device, clock_offset, create_library, join_library,
-    max_envelope, sync, sync_with, worth_syncing,
+    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Refused, Request, Response,
+    Standing, SyncReport, Transport, TransportError, add_device, clock_offset, create_library,
+    join_library, max_envelope, sync, sync_with, worth_syncing,
 };
 use sqlx::SqliteConnection;
 use support::{
@@ -500,6 +500,106 @@ async fn an_envelope_forged_in_this_devices_name_is_refused_and_counted() {
     assert_eq!(report.refused_total, 1);
     assert_eq!(a.settings().await, ["mine=x"]);
     assert_eq!(a.cursor().await, 2);
+}
+
+/// `b` sends one envelope, which the server serves damaged, and `a` has a row to send.
+async fn damaged_for(server: &Server) -> [Peer; 2] {
+    let [mut a, mut b] = pair(server).await;
+    let id = a.credentials.library_id();
+    b.run("INSERT INTO settings VALUES ('theirs', 'x')").await;
+    b.sync(server).await.unwrap();
+    let mut damaged = server.log(id)[0].clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    server.replace(id, 1, damaged);
+    a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
+    [a, b]
+}
+
+/// The cursor moves past a damaged envelope, so no later sync reads it: one whose send fails
+/// keeps what it refused for the next that returns, whichever way each is made, and that one
+/// forgets it.
+#[tokio::test]
+async fn a_refusal_by_a_sync_whose_send_fails_is_reported_by_the_next_that_succeeds() {
+    for with in [false, true] {
+        let server = Server::new();
+        let [mut a, b] = damaged_for(&server).await;
+        server.fail_if(is_append);
+        for _ in 0..2 {
+            let failed = match with {
+                true => sync_keeping(&mut a, &server).await,
+                false => a.sync(&server).await,
+            };
+            assert!(matches!(failed, Err(Error::Transport(_))), "{failed:?}");
+            assert_eq!(a.cursor().await, 1);
+        }
+        server.behave();
+        let report = a.sync(&server).await.unwrap();
+        let refused: Vec<_> = report
+            .refused
+            .iter()
+            .map(|r| (r.seq, r.device, r.reason))
+            .collect();
+        let device = b.credentials.device_id();
+        assert_eq!(refused, [(1, Some(device), Refusal::BadSignature)]);
+        assert_eq!(report.refused_total, 1);
+        // Returned once, it is forgotten.
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!((report.refused.len(), report.refused_total), (0, 0));
+    }
+}
+
+/// Writes each refusal it is given to a table of the application, and then fails if told to.
+struct Noting {
+    fails: bool,
+}
+
+impl Apply for Noting {
+    async fn refused(
+        &mut self,
+        conn: &mut SqliteConnection,
+        refused: &[Refused],
+    ) -> Result<(), Error> {
+        for one in refused {
+            sqlx::query("INSERT INTO missing VALUES (?)")
+                .bind(one.seq as i64)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+        match self.fails {
+            true => Err(Error::Application("told to".into())),
+            false => Ok(()),
+        }
+    }
+}
+
+/// What an application writes of a refusal is committed with the cursor past it or not at all, so
+/// it is written once, though the send then fails.
+#[tokio::test]
+async fn an_application_records_a_refusal_in_the_transaction_that_moves_the_cursor_past_it() {
+    let server = Server::new();
+    let [mut a, _b] = damaged_for(&server).await;
+    a.run("CREATE TABLE missing (seq INTEGER)").await;
+    server.fail_if(is_append);
+    for (fails, cursor, missing) in [(true, 0, &[][..]), (false, 1, &["1"]), (true, 1, &["1"])] {
+        let mut noting = Noting { fails };
+        let failed = sync_with(
+            &mut a.conn,
+            &a.replica,
+            &server,
+            &a.credentials,
+            now,
+            &mut noting,
+        )
+        .await;
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(a.cursor().await, cursor);
+        let noted = a.lines("SELECT CAST(seq AS TEXT) FROM missing").await;
+        assert_eq!(noted, missing);
+    }
+    server.behave();
+    assert_eq!(a.sync(&server).await.unwrap().refused_total, 1);
 }
 
 #[tokio::test]

@@ -11,10 +11,11 @@
 //! the state's references are to be walked into the download queue or only into the contents and
 //! the fetch modes they were last walked under, and the contents the state refers to with when the
 //! server was last asked whether it holds each. And the conflicts applies, and
-//! [`crate::Apply::caught_up`] where a sync keeps them, found that no sync has returned yet; and
-//! the libraries the database moved from, which it syncs no more. No secret is stored here.
+//! [`crate::Apply::caught_up`] where a sync keeps them, found that no sync has returned yet; the
+//! envelopes skipped that no sync has returned yet; and the libraries the database moved from,
+//! which it syncs no more. No secret is stored here.
 //!
-//! The tables are of layout 7, recorded in `fongo_client_meta`. Layouts 1 to 6 are upgraded in
+//! The tables are of layout 8, recorded in `fongo_client_meta`. Layouts 1 to 7 are upgraded in
 //! place, in one transaction. A device whose tables are upgraded from before layout 4 counts as
 //! having skipped an envelope, since an earlier layout kept no record of it: it never retires a
 //! file again until it joins afresh. One upgraded from before layout 6 is marked (`rescan` 1) to
@@ -27,7 +28,8 @@
 //! accepted; layout 7 adds the contents the state refers to, marks an upload only the look at them
 //! queued, and adds the record of the libraries moved from, which builds of layouts 2 to 6 never
 //! read: each refuses these tables by their recorded layout, as below, so none syncs such a
-//! library. Layout 1 kept no record of its layout: a sync of a layout-1 build on these tables asks
+//! library; layout 8 adds the envelopes skipped that no sync has returned, and what an earlier
+//! layout's sync skipped and never returned is not known. Layout 1 kept no record of its layout: a sync of a layout-1 build on these tables asks
 //! the server for its capabilities, adds a row with cursor 0 for a library that has none, and then
 //! fails reading the column `through`, which layout 2 renamed, before it reads the log or writes
 //! anything else. A build of layout 2 or later reads the layout first, so every sync of it that
@@ -58,7 +60,7 @@ use crate::error::Error;
 use crate::fault::LogFault;
 
 /// The layout of the client's tables this build reads and writes.
-pub(crate) const LAYOUT: i64 = 7;
+pub(crate) const LAYOUT: i64 = 8;
 
 pub(crate) const META: &str =
     "CREATE TABLE IF NOT EXISTS main.fongo_client_meta (layout INTEGER NOT NULL)";
@@ -206,6 +208,18 @@ pub(crate) const CONFLICTS: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client
     remote BLOB NOT NULL,
     remote_won INTEGER NOT NULL)";
 
+/// Envelopes skipped, each kept in the transaction that moved the cursor past it, that no sync has
+/// returned yet, in order: where, the device it named, unverified, and why, as [`crate::refused`]
+/// numbers it. `more` counts those skipped after it that are not kept one by one. Ids are never
+/// used twice, so a sync forgets only what it read.
+pub(crate) const REFUSED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_refused (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    library BLOB NOT NULL,
+    seq INTEGER NOT NULL,
+    device BLOB,
+    reason INTEGER NOT NULL,
+    more INTEGER NOT NULL DEFAULT 0)";
+
 /// Libraries this database moved from with [`crate::move_to_library`], each with the library it
 /// moved to from there, or on to since: a sync, transfer or fetch of one is refused.
 const MOVED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_moved (
@@ -313,6 +327,8 @@ pub(crate) struct State {
     pub(crate) fault: Option<LogFault>,
     /// How many times a fault was resolved; a sync that loaded another count writes nothing.
     pub(crate) resets: i64,
+    /// An envelope was skipped that no sync has returned.
+    pub(crate) refused: bool,
 }
 
 /// An envelope recorded before it was appended, with the outbox position it covers and the head
@@ -354,6 +370,7 @@ enum Layout {
     Four,
     Five,
     Six,
+    Seven,
     Current,
 }
 
@@ -399,6 +416,7 @@ async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
         [4] => Ok(Layout::Four),
         [5] => Ok(Layout::Five),
         [6] => Ok(Layout::Six),
+        [7] => Ok(Layout::Seven),
         [LAYOUT] => Ok(Layout::Current),
         [later] if later > LAYOUT => Err(Error::NewerClientTables {
             found: later,
@@ -419,7 +437,7 @@ pub(crate) enum FileQueues {
 pub(crate) async fn file_queues(conn: &mut SqliteConnection) -> Result<FileQueues, Error> {
     Ok(match layout(conn).await? {
         Layout::Five => FileQueues::Basic,
-        Layout::Six | Layout::Current => FileQueues::WithPartials,
+        Layout::Six | Layout::Seven | Layout::Current => FileQueues::WithPartials,
         _ => FileQueues::Absent,
     })
 }
@@ -456,7 +474,7 @@ pub(crate) async fn has_partials(
     library: LibraryId,
 ) -> Result<bool, Error> {
     match layout(conn).await? {
-        Layout::Current => check_moved(conn, library).await?,
+        Layout::Seven | Layout::Current => check_moved(conn, library).await?,
         Layout::Six => {}
         _ => return Ok(false),
     }
@@ -516,7 +534,7 @@ async fn add_columns(
     Ok(())
 }
 
-/// Makes the client's tables of [`LAYOUT`], upgrading layouts 1 to 6 in place, in one
+/// Makes the client's tables of [`LAYOUT`], upgrading layouts 1 to 7 in place, in one
 /// transaction.
 async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     let mut tx = writing(conn).await?;
@@ -541,7 +559,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     }
     if !matches!(
         found,
-        Layout::Three | Layout::Four | Layout::Five | Layout::Six | Layout::Current
+        Layout::Three | Layout::Four | Layout::Five | Layout::Six | Layout::Seven | Layout::Current
     ) && exists(&mut tx, "fongo_client_state").await?
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_THREE).await?;
@@ -552,7 +570,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     }
     if !matches!(
         found,
-        Layout::Four | Layout::Five | Layout::Six | Layout::Current
+        Layout::Four | Layout::Five | Layout::Six | Layout::Seven | Layout::Current
     ) && exists(&mut tx, "fongo_client_state").await?
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FOUR).await?;
@@ -562,9 +580,9 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             .await?;
     }
     if !matches!(found, Layout::Current) {
-        if exists(&mut tx, "fongo_client_state").await? {
+        if !matches!(found, Layout::Seven) && exists(&mut tx, "fongo_client_state").await? {
             add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FIVE).await?;
-            // No earlier layout kept the contents the state refers to: the state's references
+            // No layout before 7 kept the contents the state refers to: the state's references
             // are walked into them, and into the download queue where an earlier layout kept none.
             let sql = if matches!(found, Layout::Six) {
                 "UPDATE main.fongo_client_state SET rescan = 2 WHERE rescan = 0"
@@ -593,6 +611,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             NAMED,
             NAMED_DUE,
             CONFLICTS,
+            REFUSED,
             MOVED,
         ] {
             sqlx::query(sql).execute(&mut *tx).await?;
@@ -662,8 +681,9 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
     let row = sqlx::query(
         "SELECT cursor, sending_through, sending_envelope, sending_after, stopped_seq,
                 stopped_digest, passing_seq, passing_digest, anchor, chain_seq, chain,
-                fault_kind, fault_seq, fault_other, resets, anchor_seq, sending_claims
-         FROM main.fongo_client_state WHERE library = ?",
+                fault_kind, fault_seq, fault_other, resets, anchor_seq, sending_claims,
+                EXISTS (SELECT 1 FROM main.fongo_client_refused r WHERE r.library = s.library)
+         FROM main.fongo_client_state s WHERE library = ?",
     )
     .bind(&library.0[..])
     .fetch_optional(&mut *conn)
@@ -722,6 +742,7 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
             .collect::<Result<_, Error>>()?,
         stopped,
         passing,
+        refused: row.try_get(17)?,
     })
 }
 
@@ -1480,11 +1501,16 @@ pub(crate) async fn move_library(
         tx.rollback().await?;
         return Ok(0);
     }
-    sqlx::query("UPDATE main.fongo_client_conflicts SET library = ?1 WHERE library = ?2")
+    // Reported by the next sync of `to`; the refusals with their places in `from`'s log.
+    for table in ["fongo_client_conflicts", "fongo_client_refused"] {
+        sqlx::query(&format!(
+            "UPDATE main.{table} SET library = ?1 WHERE library = ?2"
+        ))
         .bind(to)
         .bind(from)
         .execute(&mut *tx)
         .await?;
+    }
     // Blobs are named by the library's key, so each download starts over under `to`.
     sqlx::query(
         "INSERT INTO main.fongo_client_downloads (library, hash, size, queued_at, requested)
@@ -1561,7 +1587,12 @@ async fn read_cursor(
         return Ok(None);
     }
     let sql = match layout(conn).await? {
-        Layout::Three | Layout::Four | Layout::Five | Layout::Six | Layout::Current => {
+        Layout::Three
+        | Layout::Four
+        | Layout::Five
+        | Layout::Six
+        | Layout::Seven
+        | Layout::Current => {
             "SELECT CASE WHEN anchor_seq < cursor AND chain_seq <= anchor_seq THEN anchor_seq
                          ELSE cursor END
              FROM main.fongo_client_state WHERE library = ?"

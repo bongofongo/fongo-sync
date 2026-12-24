@@ -195,6 +195,7 @@ mod library;
 mod moving;
 mod notify;
 mod queue;
+mod refused;
 mod rpc;
 mod standing;
 mod state;
