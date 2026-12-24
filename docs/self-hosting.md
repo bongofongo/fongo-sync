@@ -619,26 +619,18 @@ Restoring the coordinator's storage to an earlier point rolls the log back, and 
 
 ## Checking your server
 
-The only executable statements of the contract today are:
-
-- [pinned_contract.rs][pinned] and [pinned.rs][pinnedbytes], the exact bytes of messages, signatures
-  and envelopes, which a server in another language can use as test vectors;
-- `TestServer` and its tests ([testkit tests][testkittests]), and the client's own test server and
-  tests ([client tests][clienttests]).
-
-There is no conformance suite that runs against any server. The testkit's `Device::sync` and
-`settle` take a `TestServer`, not a transport ([testkit devices.rs][testkitdevices]), and many tests
-rely on switches that make the test server fail. None can be pointed at yours unchanged.
-
-What you can do is run the client against it. Every call of `fongo-sync-client` takes a transport,
-and `HttpTransport` is one for a real address. A first check, not compiled as part of this
-repository:
+`fongo_sync_testkit::conformance::check` ([conformance][conformance]) sends requests to any server
+through a transport and judges the answers by this page. Run it against a test deployment: it
+leaves libraries behind, with some four megabytes of files where the server offers files, and sends
+some hundreds of requests, several at once, which a rate limit has to let through. `HttpTransport`
+is a transport for a real address. The example is not compiled as part of this repository; the one
+in the module's documentation, which checks a `TestServer`, is.
 
 ```rust
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fongo_sync_client::{create_library, join_library, list_devices};
 use fongo_sync_http::{HttpTransport, Origin};
+use fongo_sync_testkit::conformance::{Options, check};
 
 let now = || {
     SystemTime::now()
@@ -646,23 +638,55 @@ let now = || {
         .map_or(0, |d| d.as_secs())
 };
 let server = HttpTransport::new(Origin::parse("http://127.0.0.1:8080")?)?;
-let first = create_library(&server, now).await?;
-let second = join_library(&server, &first.recovery_code(), now).await?;
-assert_eq!(list_devices(&server, &second, now).await?.devices.len(), 2);
+let report = check(&server, Options { now: &now, entitlement: None }).await;
+println!("{report}");
+assert!(report.passed());
 ```
 
-To exchange rows, give two databases these credentials and call `fongo_sync_client::sync` on each in
-turn. The tests of [membership.rs][membershiptests] with `over_http` in their names do so through
-`HttpTransport` with whole applications, and are the closest model to copy. They cover little of
-what this page asks. Test the rest yourself, in particular:
+A server that creates a library only with an entitlement needs `entitlement`, a function that gives
+a token the server takes for the library id it is called with.
 
-- two appends at once, and a crash between storing and answering;
-- a request sent twice, at once and just inside the skew;
-- each row of the tables in [api][api];
-- a claim racing a deletion, and a removal racing an append.
+The report names every check, the section of this page it tests, and whether it passed, failed or
+was skipped, with the reason. The checks cover:
 
-`TestServer` covers less than the protocol. It has no notifications, waits before deletion, bound on
-blob records or rate limits ([server.rs][testserver], `TestServer`). It also has no
+- requests: the capabilities, the order of the checks, signatures, nonces sent twice and at once,
+  the skew, body limits and the error codes;
+- the log: numbering, appends at once, the same envelope twice, refused envelopes, and pages;
+- devices: adding, listing, the limit, removal, and what a removed device is refused;
+- two and three devices with SQLite databases that edit apart and converge;
+- files, where the capabilities offer them: uploads in chunks and whole, reading, queries, claims,
+  claiming appends, `settled` and the bytes counted.
+
+What the capabilities do not offer is skipped, and so is what this page lists as unclear, unless
+both readings have a part in common, which is then checked.
+
+Passing is necessary, not sufficient. The suite sees only answers. It cannot move the server's
+clock, stop the server, lapse or delete a library, or wait for days, and a race that a server loses
+only sometimes may not show. Test the rest yourself, in particular:
+
+- a crash between storing an envelope and answering its number;
+- a request sent again just inside the skew, up to twice `skew_secs` after it was first sent;
+- a log read from a lagging replica, or after a backup was restored;
+- a claim racing a deletion, and a removal racing an append;
+- the deletion of retired blobs, with the waits before it;
+- notifications;
+- a library that is not entitled, over its allowance, lapsed or deleted, and a full log;
+- rate limits.
+
+The other executable statements of the contract are:
+
+- [pinned_contract.rs][pinned] and [pinned.rs][pinnedbytes], the exact bytes of messages,
+  signatures and envelopes, which a server in another language can use as test vectors;
+- `TestServer` and its tests ([testkit tests][testkittests]), and the client's own test server and
+  tests ([client tests][clienttests]). Both servers pass the suite ([testkit][conformancetests],
+  [client][clientconformance]), and servers broken on purpose fail it.
+
+The tests of [membership.rs][membershiptests] with `over_http` in their names run whole
+applications through `HttpTransport`, and are the closest model to copy for a test of your own
+application.
+
+`TestServer` covers less than the protocol. It has no notifications, waits before deletion, bound
+on blob records or rate limits ([server.rs][testserver], `TestServer`). It also has no
 `max_library_bytes`, `max_page_bytes` or `max_blob_bytes`, no `library_lapsed`, and sends no `Date`
 header.
 
@@ -730,10 +754,13 @@ one of them is changed, the choice is yours; what a client tolerates is given wh
 [api]: ../crates/protocol/src/api/mod.rs
 [blobs]: ../crates/protocol/src/api/blobs.rs
 [client]: ../crates/client/src/lib.rs
+[clientconformance]: ../crates/client/tests/conformance.rs
 [clientnotify]: ../crates/client/src/notify.rs
 [clientserver]: ../crates/client/tests/support/mod.rs
 [clienttests]: ../crates/client/tests
 [clock]: ../crates/client/src/clock.rs
+[conformance]: ../crates/testkit/src/conformance/mod.rs
+[conformancetests]: ../crates/testkit/tests/conformance.rs
 [d1-limits]: https://developers.cloudflare.com/d1/platform/limits/
 [d1-replicas]: https://developers.cloudflare.com/d1/best-practices/read-replication/
 [devices]: ../crates/client/src/devices.rs
@@ -760,7 +787,6 @@ one of them is changed, the choice is yours; what a client tolerates is given wh
 [standing]: ../crates/client/src/standing.rs
 [status]: ../crates/client/src/status.rs
 [sync]: ../crates/client/src/sync.rs
-[testkitdevices]: ../crates/testkit/src/devices.rs
 [testkittests]: ../crates/testkit/tests/server.rs
 [testserver]: ../crates/testkit/src/server.rs
 [transport]: ../crates/client/src/transport.rs
