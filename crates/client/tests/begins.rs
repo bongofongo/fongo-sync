@@ -3,17 +3,29 @@
 //! calls no busy handler where a transaction that has read would begin to write, so a deferred
 //! transaction that writes fails at once while another connection writes, where one that took
 //! the lock first waits. Only the lines below begin otherwise, each for the reason given; none
-//! begins with sqlx's `begin_with`, which a dropped future can leave open with nothing to end it.
+//! begins with sqlx's `begin_with`, which inside a transaction fails and rolls that back.
 
+use std::future::poll_fn;
 use std::path::Path;
+use std::task::Poll;
+
+use fongo_sync_client::protocol::{ContentHash, LibraryId};
+use fongo_sync_client::sqlite::FileChanges;
+use fongo_sync_client::{note_files, queued_uploads};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions, Connection};
 
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "begin.rs",
-        "let mut tx = conn.begin().await?;",
-        "`writing`, whose first statement takes the write lock",
+        "return Ok(conn.begin().await?);",
+        "`begin`, under `writing` and `reading`, with no transaction open",
     ),
-    ("begin.rs", "Ok(conn.begin().await?)", "`reading`"),
+    (
+        "begin.rs",
+        "Ok(finish(conn.begin())?)",
+        "`begin`, inside a transaction",
+    ),
     (
         "sync.rs",
         "let _ = sqlx::query(\"BEGIN\").execute(&mut *tx).await;",
@@ -87,4 +99,72 @@ fn every_transaction_says_whether_it_writes() {
         .map(|((file, line, _), _)| format!("{file}: {line}"))
         .collect();
     assert!(stale.is_empty(), "allowed lines no longer there: {stale:?}");
+}
+
+/// Runs `call` until it has waited `waits` times, then drops it: whether it was still running.
+async fn dropped_after<T>(call: impl Future<Output = T>, waits: usize) -> bool {
+    let mut call = Box::pin(call);
+    let mut waited = 0;
+    poll_fn(|cx| match call.as_mut().poll(cx) {
+        Poll::Ready(_) => Poll::Ready(false),
+        Poll::Pending if waited == waits => Poll::Ready(true),
+        Poll::Pending => {
+            waited += 1;
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// A call inside the application's transaction works in a savepoint of it. Dropped at any point,
+/// as by a timeout, it takes back what it did and leaves the application's transaction open, with
+/// what the application wrote in it. A begin of sqlx 0.9's dropped there ends that transaction.
+#[tokio::test]
+async fn a_call_dropped_at_any_point_leaves_the_callers_transaction_whole() {
+    let library = LibraryId([7; 16]);
+    let mut changes = FileChanges::default();
+    changes.dropped.push(ContentHash([1; 32]));
+    for writes in [false, true] {
+        let mut waits = 0;
+        loop {
+            let mut conn = SqliteConnectOptions::new()
+                .in_memory(true)
+                .connect()
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE mine (x)")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            note_files(&mut conn, library, &changes, 1).await.unwrap();
+            let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query("INSERT INTO mine VALUES ('before')")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let dropped = if writes {
+                dropped_after(note_files(&mut tx, library, &changes, 2), waits).await
+            } else {
+                dropped_after(queued_uploads(&mut tx, library), waits).await
+            };
+            sqlx::query("INSERT INTO mine VALUES ('after')")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+            let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM mine")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(
+                kept, 0,
+                "writes: {writes}, dropped after {waits} waits: the application's transaction ended early"
+            );
+            if !dropped {
+                break;
+            }
+            waits += 1;
+        }
+        assert!(waits > 3, "the call was dropped at {waits} points");
+    }
 }

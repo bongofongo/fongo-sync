@@ -20,7 +20,7 @@ use fongo_sync_sqlite::{
 };
 use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::peer::{Peer, same_everywhere, settle};
 use support::world::World;
 
@@ -113,9 +113,9 @@ async fn kernel_objects(conn: &mut SqliteConnection) -> Vec<String> {
         .unwrap();
     let mut names = Vec::new();
     for schema in schemas {
-        let found: Vec<String> = sqlx::query_scalar(&format!(
+        let found: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT name FROM \"{schema}\".sqlite_master WHERE name LIKE 'fongo!_%' ESCAPE '!'"
-        ))
+        )))
         .fetch_all(&mut *conn)
         .await
         .unwrap();
@@ -143,7 +143,10 @@ async fn refused_on(conn: &mut SqliteConnection, registry: Registry) {
 async fn refused(schema: &[&str], registry: Registry) {
     let mut conn = World::new(50).connect(0).await;
     for sql in schema {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(*sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
     refused_on(&mut conn, registry).await;
 }
@@ -1030,7 +1033,10 @@ async fn a_database_whose_text_is_not_utf8_is_refused_at_install() {
             let mut conn = World::new(54).connect(0).await;
             let set = format!("PRAGMA encoding = '{encoding}'");
             for sql in [set.as_str()].iter().chain(schema).chain([&write]) {
-                sqlx::query(sql).execute(&mut conn).await.unwrap();
+                sqlx::query(AssertSqlSafe(*sql))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
             }
             let replica = Replica::new(registry);
             let whole = replica.install_reported(&mut conn).await;
@@ -1113,13 +1119,14 @@ async fn file_peer(path: &PathBuf, journal: &str, wall: &Arc<AtomicI64>) -> Peer
         .await
         .unwrap();
     set_wall(&mut conn, wall).await;
-    let mode: String = sqlx::query_scalar(&format!("PRAGMA journal_mode = {journal}"))
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
+    let mode: String =
+        sqlx::query_scalar(AssertSqlSafe(format!("PRAGMA journal_mode = {journal}")))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
     assert_eq!(mode.to_lowercase(), journal.to_lowercase());
     for sql in LIBRARY {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     let mut peer = Peer {
         conn,
@@ -1369,7 +1376,7 @@ async fn writes_before_the_epoch(start: i64, maker: Option<Made>) {
         .unwrap();
     set_wall(&mut conn, &wall).await;
     for sql in LIBRARY {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     let mut early = Peer {
         conn,
@@ -1464,7 +1471,10 @@ async fn an_identity_column_of_no_type_or_a_blob_is_refused_at_install() {
         .unwrap();
         if matches!(kind, "NUMERIC" | "ANY") {
             let mut conn = World::new(50).connect(0).await;
-            sqlx::query(&table).execute(&mut conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(table.as_str()))
+                .execute(&mut conn)
+                .await
+                .unwrap();
             Replica::new(registry).install(&mut conn).await.unwrap();
         } else {
             refused(&[&table], registry).await;
@@ -1588,12 +1598,17 @@ async fn the_least_integer_and_its_real_in_an_identity_column_follow_storage_cla
             .enumerate()
         {
             let mut conn = world.connect(i as u64).await;
-            sqlx::query(&schema).execute(&mut conn).await.unwrap();
-            replica.install(&mut conn).await.unwrap();
-            sqlx::query(&format!("INSERT INTO t (k, v) VALUES ({k}, 'p{i}')"))
+            sqlx::query(AssertSqlSafe(schema.as_str()))
                 .execute(&mut conn)
                 .await
                 .unwrap();
+            replica.install(&mut conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO t (k, v) VALUES ({k}, 'p{i}')"
+            )))
+            .execute(&mut conn)
+            .await
+            .unwrap();
             conns.push(conn);
         }
         let mut sent = Vec::new();
@@ -1718,7 +1733,10 @@ async fn a_natural_key_is_held_unique_by_an_index_within_it() {
         format!("{table}); CREATE UNIQUE INDEX one ON prefs (key)"),
     ] {
         let mut conn = World::new(51).connect(0).await;
-        sqlx::raw_sql(&held).execute(&mut conn).await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(held.as_str()))
+            .execute(&mut conn)
+            .await
+            .unwrap();
         let installed = Replica::new(prefs()).install(&mut conn).await;
         assert!(installed.is_ok(), "{held}: {installed:?}");
     }
@@ -1729,7 +1747,10 @@ async fn a_natural_key_is_held_unique_by_an_index_within_it() {
         format!("{table}); CREATE UNIQUE INDEX folded ON prefs (scope, lower(key))"),
     ] {
         let mut conn = World::new(51).connect(0).await;
-        sqlx::raw_sql(&open).execute(&mut conn).await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(open.as_str()))
+            .execute(&mut conn)
+            .await
+            .unwrap();
         refused_on(&mut conn, prefs()).await;
     }
 }
@@ -1813,7 +1834,10 @@ async fn a_row_taking_more_variables_than_the_connection_binds_is_refused_at_ins
             let mut from = world.connect(0).await;
             let mut to = world.connect(1).await;
             for conn in [&mut from, &mut to] {
-                sqlx::raw_sql(&table).execute(&mut *conn).await.unwrap();
+                sqlx::raw_sql(AssertSqlSafe(table.as_str()))
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
             }
             limit_variables(&mut to, 12).await;
             if fields == 12 {
@@ -1836,7 +1860,10 @@ async fn a_row_taking_more_variables_than_the_connection_binds_is_refused_at_ins
                 ),
                 format!("UPDATE items SET {}", sets("b").join(", ")),
             ] {
-                sqlx::raw_sql(&sql).execute(&mut from).await.unwrap();
+                sqlx::raw_sql(AssertSqlSafe(sql.as_str()))
+                    .execute(&mut from)
+                    .await
+                    .unwrap();
                 replica.collect(&mut from).await.unwrap();
                 let outbox = replica.outbox(&mut from, u32::MAX).await.unwrap();
                 replica
@@ -1962,7 +1989,7 @@ async fn an_install_asks_for_as_many_variables_as_the_kernels_widest_statement()
 
     let mut conn = World::new(55).connect(0).await;
     for sql in LIBRARY {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     limit_variables(&mut conn, (widest - 1) as c_int).await;
     refused_on(&mut conn, reporting_library()).await;
@@ -2003,16 +2030,19 @@ async fn a_row_held_for_a_limit_lowered_since_the_install_says_so() {
     let mut to = world.connect(1).await;
     let replica = Replica::new(registry());
     for conn in [&mut from, &mut to] {
-        sqlx::raw_sql(&table).execute(&mut *conn).await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(table.as_str()))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         replica.install(&mut *conn).await.unwrap();
     }
     limit_variables(&mut to, 12).await;
     let values: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(AssertSqlSafe(format!(
         "INSERT INTO items ({}) VALUES ({})",
         names.join(", "),
         values.join(", ")
-    ))
+    )))
     .execute(&mut from)
     .await
     .unwrap();
@@ -2204,7 +2234,9 @@ async fn exact_or_refused(
     for peer in peers.iter_mut() {
         peer.checking = false;
     }
-    let written = sqlx::query(write).execute(&mut peers[0].conn).await;
+    let written = sqlx::query(AssertSqlSafe(write))
+        .execute(&mut peers[0].conn)
+        .await;
     assert!(
         written.is_ok(),
         "the application's own write failed: {written:?}"
@@ -2289,7 +2321,9 @@ async fn a_blob_written_to_a_natural_key_fails_the_write() {
                 format!("INSERT INTO {table} ({column}, n) VALUES ({blob}, 2)"),
                 format!("UPDATE {table} SET {column} = {blob}"),
             ] {
-                let written = sqlx::query(&write).execute(&mut peers[0].conn).await;
+                let written = sqlx::query(AssertSqlSafe(write.as_str()))
+                    .execute(&mut peers[0].conn)
+                    .await;
                 assert!(
                     matches!(&written, Err(e) if e.to_string().contains("JSON cannot hold BLOB")),
                     "{write}: {written:?}"
@@ -2320,12 +2354,15 @@ async fn a_blob_already_in_a_natural_key_is_refused_by_an_install_or_a_resume() 
             for how in [Resume::Send, Resume::Baseline] {
                 let mut conn = World::new(43).connect(0).await;
                 for sql in KEYED {
-                    sqlx::query(sql).execute(&mut conn).await.unwrap();
+                    sqlx::query(*sql).execute(&mut conn).await.unwrap();
                 }
                 let replica = Replica::new(keyed());
                 replica.install(&mut conn).await.unwrap();
                 replica.suspend(&mut conn).await.unwrap();
-                sqlx::query(&written).execute(&mut conn).await.unwrap();
+                sqlx::query(AssertSqlSafe(written.as_str()))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
                 let resumed = replica.resume(&mut conn, how).await;
                 assert!(
                     matches!(resumed, Err(Error::Registry(_))),
@@ -2352,11 +2389,14 @@ async fn unguarded(conn: &mut SqliteConnection) {
         let earlier = sql.replace(guard, "NEW.\"label\"");
         if earlier != sql {
             changed += 1;
-            sqlx::query(&format!("DROP TRIGGER \"{name}\""))
+            sqlx::query(AssertSqlSafe(format!("DROP TRIGGER \"{name}\"")))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
-            sqlx::query(&earlier).execute(&mut *conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(earlier.as_str()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
         }
     }
     assert!(changed > 0, "no trigger refuses a blob in the key");
@@ -2382,7 +2422,7 @@ async fn looks_for_blob_keys(conn: &mut SqliteConnection, replica: &Replica) -> 
 async fn an_install_over_triggers_that_let_a_blob_into_a_key_refuses_the_blob() {
     let mut conn = World::new(44).connect(0).await;
     for sql in KEYED {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     let replica = Replica::new(keyed());
     replica.install(&mut conn).await.unwrap();
@@ -2479,7 +2519,7 @@ async fn an_install_while_a_temporary_table_hides_a_synced_one_is_refused() {
     ] {
         let mut conn = World::new(63).connect(0).await;
         for sql in ITEMS {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
         }
         sqlx::query(hiding).execute(&mut conn).await.unwrap();
         refused_on(&mut conn, items()).await;
@@ -2942,8 +2982,8 @@ fn without_status() -> Registry {
 async fn dump(conn: &mut SqliteConnection) -> Vec<String> {
     let mut out = Vec::new();
     for schema in ["main", "temp"] {
-        let objects: Vec<(String, String, Option<String>)> = sqlx::query_as(&format!(
-            "SELECT type, name, sql FROM {schema}.sqlite_master ORDER BY type, name"
+        let objects: Vec<(String, String, Option<String>)> = sqlx::query_as(AssertSqlSafe(
+            format!("SELECT type, name, sql FROM {schema}.sqlite_master ORDER BY type, name"),
         ))
         .fetch_all(&mut *conn)
         .await

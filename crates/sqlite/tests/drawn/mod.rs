@@ -12,7 +12,7 @@ use std::str::FromStr;
 
 use proptest::test_runner::{Config, RngSeed, TestRunner};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 
 /// The seed every run starts from unless `GEN_SEED` gives another.
 pub const DEFAULT_SEED: u64 = 20_261_127;
@@ -55,7 +55,7 @@ pub fn runtime() -> tokio::runtime::Runtime {
 /// Runs each statement, failing on the first error.
 pub async fn execute(conn: &mut SqliteConnection, statements: &[String]) -> Result<(), String> {
     for sql in statements {
-        sqlx::query(sql)
+        sqlx::query(AssertSqlSafe(sql.as_str()))
             .execute(&mut *conn)
             .await
             .map_err(|e| format!("{sql}: {e}"))?;

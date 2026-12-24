@@ -44,7 +44,7 @@ use fongo_sync_sqlite::{Collection, Registry, Replica};
 use libsqlite3_sys as ffi;
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 use support::Counted;
 use support::world::World;
 
@@ -533,7 +533,7 @@ impl<'s> Both<'s> {
             let mut conn = world.connect(i as u64).await;
             count_blobs(&mut conn, i as u8).await;
             for sql in SCHEMA {
-                sqlx::query(sql).execute(&mut conn).await.unwrap();
+                sqlx::query(*sql).execute(&mut conn).await.unwrap();
             }
             let replica = Replica::new(registry());
             replica.install(&mut conn).await.unwrap();
@@ -725,7 +725,10 @@ impl<'s> Both<'s> {
         accepted: bool,
     ) -> Result<Option<sqlx::sqlite::SqliteQueryResult>, String> {
         use sqlx::error::ErrorKind;
-        match sqlx::query(sql).execute(&mut self.conns[i]).await {
+        match sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut self.conns[i])
+            .await
+        {
             Ok(done) if accepted && done.rows_affected() == 1 => Ok(Some(done)),
             Ok(done) => Err(format!(
                 "replica {i}: {sql} affected {} rows, sim accepted: {accepted}",
@@ -1258,7 +1261,7 @@ fn a_key_changed_away_and_back_does_not_overwrite_a_concurrent_note() {
         for n in 0..2 {
             let mut conn = world.connect(n).await;
             for sql in SCHEMA {
-                sqlx::query(sql).execute(&mut conn).await.unwrap();
+                sqlx::query(*sql).execute(&mut conn).await.unwrap();
             }
             let replica = Replica::new(registry());
             replica.install(&mut conn).await.unwrap();
@@ -1266,7 +1269,10 @@ fn a_key_changed_away_and_back_does_not_overwrite_a_concurrent_note() {
         }
         async fn run(peer: &mut (SqliteConnection, Replica), sql: &str) -> Vec<Change> {
             for s in sql.split(';').filter(|s| !s.trim().is_empty()) {
-                sqlx::query(s).execute(&mut peer.0).await.unwrap();
+                sqlx::query(AssertSqlSafe(s))
+                    .execute(&mut peer.0)
+                    .await
+                    .unwrap();
             }
             peer.1.collect(&mut peer.0).await.unwrap();
             let outbox = peer.1.outbox(&mut peer.0, 1000).await.unwrap();
@@ -1314,7 +1320,7 @@ fn a_natural_row_removed_and_made_again_sends_the_fields_it_left_null() {
         let world = World::new(0);
         let mut conn = world.connect(0).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
         }
         let replica = Replica::new(registry());
         replica.install(&mut conn).await.unwrap();
@@ -1546,7 +1552,7 @@ fn a_natural_row_removed_and_made_again_outlives_an_earlier_removal_elsewhere() 
         for n in 0..2 {
             let mut conn = world.connect(n).await;
             for sql in SCHEMA {
-                sqlx::query(sql).execute(&mut conn).await.unwrap();
+                sqlx::query(*sql).execute(&mut conn).await.unwrap();
             }
             let replica = Replica::new(registry());
             replica.install(&mut conn).await.unwrap();
@@ -1554,7 +1560,10 @@ fn a_natural_row_removed_and_made_again_outlives_an_earlier_removal_elsewhere() 
         }
         async fn run(peer: &mut (SqliteConnection, Replica), sql: &str) -> Vec<Change> {
             for s in sql.split(';').filter(|s| !s.trim().is_empty()) {
-                sqlx::query(s).execute(&mut peer.0).await.unwrap();
+                sqlx::query(AssertSqlSafe(s))
+                    .execute(&mut peer.0)
+                    .await
+                    .unwrap();
             }
             peer.1.collect(&mut peer.0).await.unwrap();
             let outbox = peer.1.outbox(&mut peer.0, 1000).await.unwrap();

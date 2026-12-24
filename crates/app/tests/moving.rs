@@ -19,7 +19,7 @@ use fongo_sync_client::{
 };
 use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use zeroize::Zeroizing;
 
 const SCHEMA: [&str; 2] = [
@@ -374,12 +374,18 @@ impl<S: CredentialStore> Shelf<S> {
 
     async fn exec(&self, sql: &str) {
         let mut conn = self.conn().await;
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
 
     async fn rows(&self, sql: &str) -> Vec<String> {
         let mut conn = self.conn().await;
-        sqlx::query_scalar(sql).fetch_all(&mut conn).await.unwrap()
+        sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_all(&mut conn)
+            .await
+            .unwrap()
     }
 
     async fn titles(&self) -> Vec<String> {

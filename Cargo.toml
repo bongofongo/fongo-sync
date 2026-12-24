@@ -21,9 +21,10 @@ hmac = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = { version = "1", features = ["zeroize_derive"] }
-sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio"] }
-# Exactly the version sqlx links, and moved with it: the crates work on the connection's own handle.
-libsqlite3-sys = "=0.30.1"
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
+# One exact version, which decides the SQLite bundled (0.39.1 holds 3.54.1): sqlx takes a range of
+# them. The crates work on the handle of sqlx's own connection, so both must link the same one.
+libsqlite3-sys = "=0.39.1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros"] }
 proptest = "1"

@@ -12,7 +12,7 @@ use fongo_sync_client::{Credentials, Request, Response, Transport, TransportErro
 use fongo_sync_testkit::seeded::{Replicas, Rng, Schedule, assert_settled, play};
 use fongo_sync_testkit::{Device, Endpoint, TestServer, join, new_library};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use tokio::sync::Notify;
 
 const SCHEMA: [&str; 3] = [
@@ -77,7 +77,10 @@ impl<H: Hooks> Shelf<H> {
 
     async fn exec(&self, sql: &str) {
         let mut conn = self.conn().await;
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
     }
 

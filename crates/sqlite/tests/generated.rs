@@ -66,6 +66,7 @@ use drawn::spec::{self, Mistake, Profile, Spec, Stage};
 use drawn::tally::Tally;
 use fongo_sync_sqlite::{Error, Replica};
 use proptest::prelude::*;
+use sqlx::AssertSqlSafe;
 use support::Counted;
 use support::world::World;
 
@@ -1092,7 +1093,10 @@ async fn peer_on(
 ) -> support::peer::Peer {
     let mut conn = clocks.connect(n).await;
     for sql in schema {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(*sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
     let mut peer = support::peer::Peer {
         conn,

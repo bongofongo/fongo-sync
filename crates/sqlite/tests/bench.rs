@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value};
 use fongo_sync_sqlite::{COLLECT_ROWS, Collection, Registry, Replica};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::statements::Statements;
 
 const ROWS: i64 = 50_000;
@@ -73,13 +73,13 @@ async fn database() -> SqliteConnection {
         .await
         .unwrap();
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     conn
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 async fn drain(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {

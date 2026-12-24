@@ -15,7 +15,7 @@ use fongo_sync_client::{
     sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, Connection, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 use support::store::MemStore;
 use support::{Server, is_append, now, scratch};
 use tokio::sync::oneshot;
@@ -82,7 +82,7 @@ impl Dev {
             .await
             .unwrap();
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
         }
         let replica = Replica::new(registry());
         replica.install(&mut conn).await.unwrap();
@@ -99,7 +99,10 @@ impl Dev {
     }
 
     async fn run(&mut self, sql: &str) {
-        sqlx::query(sql).execute(&mut self.conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
     }
 
     async fn sync(&mut self, server: &Server) -> Result<SyncReport, Error> {
@@ -245,7 +248,7 @@ impl Dev {
     }
 
     async fn column(&mut self, sql: &str) -> Vec<String> {
-        let mut values: Vec<String> = sqlx::query_scalar(sql)
+        let mut values: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap();

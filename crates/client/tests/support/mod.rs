@@ -31,7 +31,7 @@ use fongo_sync_client::{
     Credentials, Error, Method, Request, Response, SyncReport, Transport, TransportError, sync,
 };
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 
 pub const NOW: u64 = 1_700_000_000;
 
@@ -1605,7 +1605,10 @@ impl Peer {
     ) -> Peer {
         let mut conn = options.foreign_keys(true).connect().await.unwrap();
         for sql in SCHEMA.iter().chain(rows) {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(*sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         }
         replica.install(&mut conn).await.unwrap();
         Peer {
@@ -1637,14 +1640,17 @@ impl Peer {
         let _ = std::fs::remove_file(path);
         let path = path.to_str().unwrap();
         assert!(!path.contains('\''));
-        sqlx::query(&format!("VACUUM INTO '{path}'"))
+        sqlx::query(AssertSqlSafe(format!("VACUUM INTO '{path}'")))
             .execute(&mut self.conn)
             .await
             .unwrap();
     }
 
     pub async fn run(&mut self, sql: &str) {
-        sqlx::query(sql).execute(&mut self.conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
     }
 
     pub async fn sync(&mut self, server: &Server) -> Result<SyncReport, Error> {
@@ -1665,7 +1671,7 @@ impl Peer {
     }
 
     pub async fn lines(&mut self, sql: &str) -> Vec<String> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap()

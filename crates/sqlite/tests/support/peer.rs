@@ -9,7 +9,7 @@ use super::Counted;
 use fongo_sync_sqlite::core::{Change, Gid};
 use fongo_sync_sqlite::{Applied, Declared, Registry, Replica, Resume};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 
 pub struct Peer {
     pub conn: SqliteConnection,
@@ -36,7 +36,10 @@ impl Peer {
             .await
             .unwrap();
         for sql in schema {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(*sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         }
         Peer {
             conn,
@@ -58,7 +61,10 @@ impl Peer {
     ) -> Peer {
         let mut conn = world.connect(n).await;
         for sql in schema {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(*sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         }
         let mut peer = Peer {
             conn,
@@ -195,18 +201,21 @@ impl Peer {
     }
 
     pub async fn run(&mut self, sql: &str) {
-        sqlx::query(sql).execute(&mut self.conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
     }
 
     pub async fn lines(&mut self, sql: &str) -> Vec<String> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap()
     }
 
     pub async fn int(&mut self, sql: &str) -> i64 {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_one(&mut self.conn)
             .await
             .unwrap()

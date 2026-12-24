@@ -14,7 +14,7 @@ use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Inspection, Replica};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 use support::Counted;
 use support::library::{self, existing, registry, write};
 use support::world::World;
@@ -80,7 +80,7 @@ async fn tables(conn: &mut SqliteConnection) -> Vec<Vec<Vec<Value>>> {
 async fn database(world: &World, n: u64) -> SqliteConnection {
     let mut conn = world.connect(n).await;
     for sql in library::SCHEMA {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     conn
 }
@@ -133,7 +133,10 @@ async fn finish_migrated(
     .await;
     let mut other = database(world, 7).await;
     for sql in migration {
-        sqlx::query(sql).execute(&mut other).await.unwrap();
+        sqlx::query(AssertSqlSafe(*sql))
+            .execute(&mut other)
+            .await
+            .unwrap();
     }
     replica.install(&mut other).await.unwrap();
     replica.apply(&mut other, &outbox).await.unwrap();
@@ -702,7 +705,7 @@ fn layouts_three_to_six_are_upgraded_in_place() {
                 downgrade.push("DROP INDEX fongo_dirty_order");
             }
             for sql in downgrade {
-                sqlx::query(sql).execute(&mut a).await.unwrap();
+                sqlx::query(AssertSqlSafe(sql)).execute(&mut a).await.unwrap();
             }
             if stepped {
                 replica.install_step(&mut a, 3).await.unwrap();
@@ -1050,7 +1053,7 @@ fn a_migration_while_records_wait() {
                 before.suspend(conn).await.unwrap();
                 w.later(1);
                 for sql in migration {
-                    sqlx::query(sql).execute(&mut *conn).await.unwrap();
+                    sqlx::query(*sql).execute(&mut *conn).await.unwrap();
                 }
                 after
                     .resume(conn, fongo_sync_sqlite::Resume::Baseline)

@@ -170,6 +170,29 @@ file-based identity. The example passes the recovery code in memory and
 uses `TestServer` directly. It needs no server setup or network connection
 to run once built. The directories are removed when the example returns.
 
+## Requirements
+
+Every crate but `fongo-sync-core` and `fongo-sync-protocol` needs Rust 1.94, sqlx 0.9.1 and
+`libsqlite3-sys` 0.39.1, which bundles SQLite 3.54.1. Earlier revisions used sqlx 0.8.6 and SQLite
+3.46.0, in which a database file opened with a crafted `-wal` file beside it can return stale bytes
+of the process's memory (RUSTSEC-2026-0459, CVE-2026-119375). An application moves with them:
+
+- Only one `libsqlite3-sys` can be linked into a program, and the kernel works on the application's
+  own sqlx connections, so the application's sqlx must be 0.9 too. One that uses `libsqlite3-sys`
+  itself asks for `=0.39.1`.
+- An application that patched `libsqlite3-sys` with a vendored build for the advisory removes the
+  patch: a patch of 0.30.1 no longer applies, and one of 0.39.1 would replace the release tested
+  here.
+- sqlx 0.9 takes SQL built at run time only inside `sqlx::AssertSqlSafe`, which says it holds no
+  data from outside. Bind such data; a literal needs nothing.
+- A database written under SQLite 3.46.0 needs no conversion.
+- An application that links a system's SQLite instead of the bundled one takes the fix from there:
+  it is in SQLite 3.54.0 and later.
+- In sqlx 0.9.1, a `begin` inside a transaction that fails, or is dropped before it answers, rolls
+  back the outer transaction, and the outer `commit` still returns `Ok`. The kernel does not begin
+  that way inside an application's transaction. Do not put a timeout around a nested `begin`, in
+  a hook of a sync either, and give up on the outer transaction when one fails.
+
 ## Workspace crates
 
 | crate | holds |
@@ -574,21 +597,28 @@ reads, once in a process, how the SQLite linked writes a few hundred reals that 
 apart, and under one that writes them otherwise an install refuses a registry keying a
 collection by a column of `REAL` affinity (declared `REAL`, `FLOAT` or `DOUBLE`, say), and every
 call refuses where it meets a real in a natural key, all with `Error::RealKeys` and before
-changing anything; the bundled SQLite of this workspace is such a release, so its own tests of
-real keys check the refusal. No key is read back through SQLite's JSON for its reals.
+changing anything. This workspace bundles SQLite 3.54.1, under which its tests of real keys run
+whole; they check the refusal too, on connections made to write fifteen digits. An application
+that links a system's SQLite instead may meet it. No key is read back through SQLite's JSON for
+its reals.
 
 To test another release, unpack its amalgamation (`sqlite3.c` and `sqlite3.h`) in a directory
-and run `make test-sqlite SQLITE_SRC=<dir>` for the adapter and client suites.
+and run `make test-sqlite SQLITE_SRC=<dir>` for the adapter and client suites. Under a release
+that writes fifteen digits, the tests of real keys check only the refusal. The source of
+`libsqlite3-sys` 0.30.1, which earlier builds used, holds one, SQLite 3.46.0, in its `sqlite3`
+directory.
 Run `make test-sqlite-app SQLITE_SRC=<dir>` for the app suite, including
 transaction guards during migrations and attachment saves. The HTTP
 recovery tests need loopback access.
 
-With a release that writes reals as 3.54.1 does, `make test-sqlite-pair SQLITE_SRC=<dir>`
+With a release that writes fifteen digits, `make test-sqlite-pair SQLITE_SRC=<dir>`
 also passes the same database files back and forth between that release and the
 bundled one. On the second round trip, each device edits two rows whose keys
-the bundled SQLite rounds to the same text. The test checks that both devices
+the older SQLite rounds to the same text. The test checks that both devices
 recover the edits and a deletion on returning to the newer SQLite without
-reinstalling the sync tables. All three targets check the linked SQLite's source ID against the
+reinstalling the sync tables. The target asks each release how it writes reals, so
+it also works where the bundled one is the older, and refuses two that write alike. All three
+targets check the linked SQLite's source ID against the
 requested header, even on a host with a system SQLite that prints the same keys.
 
 For a longer comparison of real keys, run
@@ -612,6 +642,10 @@ matched byte for byte over the boundary cases, the finite results from
 400 million random draws and all 4,278,190,080 finite single-precision
 bit patterns converted to double precision. The random draws sample the
 much larger double-precision range.
+
+A database an earlier build wrote under SQLite 3.46.0 opens under 3.54.1 with nothing done to it
+first: `crates/client/tests/old_build.rs` opens one that revision `bd41f69` wrote. What follows is
+about reals in its natural keys alone.
 
 A database kept under a release writing fifteen digits, by an earlier build or by the capture
 triggers while this one refused, holds records and marks under that text, and two rows it writes
@@ -1812,8 +1846,9 @@ binaries at once, [cargo-deny](https://embarkstudios.github.io/cargo-deny/), and
 [Lean](#verification) through `elan`. `make advisories` checks `Cargo.lock` against the
 advisory database; it is not part of `make check`, since that database changes without this
 repository changing. `make msrv` checks each crate with the oldest Rust its manifest declares,
-1.88 or, for `fongo-sync-app`, 1.89, and needs those toolchains installed. Before a release,
-`make release-check` runs `make check`, both of these and the speed suite.
+1.94 or, for `fongo-sync-core` and `fongo-sync-protocol`, which build without sqlx, 1.88, and
+needs those toolchains installed. Before a release, `make release-check` runs `make check`, both
+of these and the speed suite.
 
 ## Files
 

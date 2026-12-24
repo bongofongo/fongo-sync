@@ -16,7 +16,7 @@ use std::str::FromStr;
 use fongo_sync_client::sqlite::Replica;
 use fongo_sync_client::{Credentials, Error};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 
 use conformance::{Options, Report, check};
 use support::Server;
@@ -37,7 +37,10 @@ impl Device {
         let options = SqliteConnectOptions::from_str("sqlite::memory:").unwrap();
         let mut conn = options.foreign_keys(true).connect().await.unwrap();
         for statement in schema {
-            sqlx::query(statement).execute(&mut conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(*statement))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         }
         replica.install(&mut conn).await?;
         Ok(Device {
@@ -48,7 +51,9 @@ impl Device {
     }
 
     pub async fn execute(&mut self, statement: &str) -> Result<u64, Error> {
-        let done = sqlx::query(statement).execute(&mut self.conn).await;
+        let done = sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut self.conn)
+            .await;
         Ok(done.unwrap().rows_affected())
     }
 

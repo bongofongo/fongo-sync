@@ -43,5 +43,7 @@ cp write_fixture.rs.txt "$OLD/crates/testkit/tests/write_fixture.rs"
 cd "$OLD" && FIXTURE_DIR=/an/empty/directory cargo test --locked -p fongo-sync-testkit --test write_fixture
 ```
 
-It ran with that revision's own `Cargo.lock` and toolchain, Rust 1.97.1. Each run makes other
+It ran with that revision's own `Cargo.lock` and toolchain, Rust 1.97.1. That lock bundles SQLite
+3.46.0, whose number the file's header holds as the last to write it, so the test also shows that
+a database written under 3.46.0 opens under the SQLite bundled now. Each run makes other
 keys, ids and times.

@@ -8,10 +8,10 @@ mod support;
 
 use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collected, Collection, Error, Refusal, Registry, Replica, Resume, Unsent};
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 use support::Counted;
 use support::peer::{Peer, later, same_everywhere, settle};
-use support::world::World;
+use support::world::{World, pass_under_fifteen_digits};
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
@@ -74,7 +74,10 @@ impl Devices {
         for i in 0..2 {
             let mut conn = world.connect(i).await;
             for sql in SCHEMA.iter().chain(before.iter().filter(|_| i == 0)) {
-                sqlx::query(sql).execute(&mut conn).await.unwrap();
+                sqlx::query(AssertSqlSafe(*sql))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
             }
             if steps {
                 while replica.install_step(&mut conn, 1).await.unwrap().more {}
@@ -94,7 +97,7 @@ impl Devices {
 
     async fn run(&mut self, i: usize, sql: &str) {
         for statement in sql.split(';').filter(|s| !s.trim().is_empty()) {
-            sqlx::query(statement)
+            sqlx::query(AssertSqlSafe(statement))
                 .execute(&mut self.conns[i])
                 .await
                 .unwrap();
@@ -162,21 +165,21 @@ impl Devices {
     }
 
     async fn lines(&mut self, i: usize, sql: &str) -> Vec<String> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conns[i])
             .await
             .unwrap()
     }
 
     async fn ints(&mut self, i: usize, sql: &str) -> Vec<i64> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conns[i])
             .await
             .unwrap()
     }
 
     async fn int(&mut self, i: usize, sql: &str) -> i64 {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_one(&mut self.conns[i])
             .await
             .unwrap()
@@ -422,6 +425,16 @@ async fn a_real_in_a_key_is_sent_as_written_or_refused() {
             }
         }
     }
+}
+
+/// Under a SQLite that writes a real with fifteen digits, the collect, the step or the apply that
+/// meets one in a key refuses.
+#[test]
+fn a_real_in_a_key_is_refused_under_fifteen_digits() {
+    pass_under_fifteen_digits(&[
+        "a_real_in_a_key_is_sent_as_written_or_refused",
+        "a_row_moved_from_the_largest_real_to_infinity_is_sent_moved",
+    ]);
 }
 
 /// A row moved from the largest real to infinity, which SQLite writing fifteen digits writes
@@ -972,7 +985,7 @@ async fn a_field_declared_over_text_that_is_not_utf8_holds_its_row() {
     for i in 0..2 {
         let mut conn = world.connect(i).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
         }
         Replica::new(narrow()).install(&mut conn).await.unwrap();
         conns.push(conn);
