@@ -4,8 +4,9 @@ LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
 check: fmt-check lint doc deny test wasm lean lean-diff
 
-# Before a release: what `check` runs, the oldest Rust each crate declares, and the speed suite.
-release-check: check msrv speed
+# Before a release: what `check` runs, the oldest Rust each crate declares, the speed suite, and
+# last, so that an open advisory keeps none of these from running, the security advisories.
+release-check: check msrv speed advisories
 
 fmt-check:
 	cargo fmt --all --check
@@ -23,8 +24,9 @@ deny:
 		|| { echo 'make deny needs cargo-deny: cargo install cargo-deny --locked' >&2; exit 1; }
 	cargo deny check bans licenses sources
 
-# Security advisories against Cargo.lock. Not part of `check`: the advisory database changes
-# without this repository changing.
+# Security advisories against Cargo.lock. Part of `release-check` and not of `check`: the advisory
+# database changes without this repository changing, and would fail a change for a reason its
+# author cannot fix.
 advisories:
 	@cargo deny --version >/dev/null 2>&1 \
 		|| { echo 'make advisories needs cargo-deny: cargo install cargo-deny --locked' >&2; exit 1; }
