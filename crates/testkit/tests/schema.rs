@@ -1,5 +1,7 @@
-use fongo_sync_client::sqlite::{Collection, Registry};
+use fongo_sync_client::sqlite::core::Value;
+use fongo_sync_client::sqlite::{Collection, LocalDefault, Registry, Replica};
 use fongo_sync_testkit::schema::{LeftOut, left_out};
+use fongo_sync_testkit::{Device, TestServer, join, new_library, settle};
 use sqlx::{Connection, SqliteConnection};
 
 const SCHEMA: [&str; 4] = [
@@ -29,6 +31,14 @@ fn shelves() -> Collection {
 
 fn loan(column: &str, collection: &str) -> LeftOut {
     LeftOut::Unsynced {
+        table: "loans".into(),
+        columns: vec![column.into()],
+        collection: collection.into(),
+    }
+}
+
+fn undeclared(column: &str, collection: &str) -> LeftOut {
+    LeftOut::Undeclared {
         table: "loans".into(),
         columns: vec![column.into()],
         collection: collection.into(),
@@ -242,4 +252,110 @@ async fn temporary_objects_named_as_sqlite_s_pragmas_change_nothing_reported() {
             );
         }
     }
+}
+
+/// A plain field carries a local id as the device that wrote it numbers its rows: the loan of one
+/// book arrives as the loan of another.
+#[tokio::test]
+async fn a_local_id_synced_as_a_plain_field_names_another_row_elsewhere_and_is_reported() {
+    let registry = Registry::new(vec![
+        books(),
+        shelves(),
+        Collection::minted("loans", "loans", "id")
+            .field("book_id")
+            .reference("shelf_id", "shelves")
+            .field("borrower"),
+    ])
+    .unwrap();
+    let server = TestServer::new();
+    let first = new_library(&server).await.unwrap();
+    let second = join(&server, &first).await.unwrap();
+    let mut devices = Vec::new();
+    for credentials in [first, second] {
+        let replica = Replica::new(registry.clone());
+        let device = Device::in_memory(&SCHEMA, replica, credentials).await;
+        devices.push(device.unwrap());
+    }
+    for (device, write) in [
+        (0, "INSERT INTO books (id, title) VALUES (1, 'Middlemarch')"),
+        (0, "INSERT INTO loans (book_id, borrower) VALUES (1, 'Ann')"),
+        (1, "INSERT INTO books (id, title) VALUES (1, 'Emma')"),
+    ] {
+        devices[device].execute(write).await.unwrap();
+    }
+    settle(&mut devices, &server).await.unwrap();
+    let mut lent = Vec::new();
+    for device in &mut devices {
+        let title: String =
+            sqlx::query_scalar("SELECT title FROM books JOIN loans ON loans.book_id = books.id")
+                .fetch_one(&mut device.conn)
+                .await
+                .unwrap();
+        lent.push(title);
+    }
+    assert_eq!(lent, ["Middlemarch", "Emma"]);
+
+    assert_eq!(
+        left_out(&mut devices[0].conn, &registry).await.unwrap(),
+        [undeclared("book_id", "books")],
+        "the key declared as a reference is left alone"
+    );
+}
+
+#[tokio::test]
+async fn a_key_between_synced_tables_is_reported_unless_its_column_is_declared_local() {
+    let mut conn = schema().await;
+    let loans = || Collection::minted("loans", "loans", "id").field("borrower");
+    let registry = Registry::new(vec![books(), shelves(), loans()]).unwrap();
+    assert_eq!(
+        left_out(&mut conn, &registry).await.unwrap(),
+        [
+            undeclared("book_id", "books"),
+            undeclared("shelf_id", "shelves")
+        ]
+    );
+    let registry = Registry::new(vec![
+        books().local_dependent("loans", "book_id"),
+        shelves(),
+        loans().local_default("shelf_id", LocalDefault::Value(Value::Null)),
+    ])
+    .unwrap();
+    assert_eq!(left_out(&mut conn, &registry).await.unwrap(), []);
+    // Declaring a column a local dependent does not keep a field from being sent.
+    let registry = Registry::new(vec![
+        books().local_dependent("loans", "book_id"),
+        shelves().local_dependent("loans", "shelf_id"),
+        loans().field("book_id"),
+    ])
+    .unwrap();
+    assert_eq!(
+        left_out(&mut conn, &registry).await.unwrap(),
+        [undeclared("book_id", "books")]
+    );
+}
+
+/// The key of a row synced by its fields is the same everywhere, and so is a column that is not
+/// the local id: a plain field carries either.
+#[tokio::test]
+async fn a_key_naming_no_local_id_is_not_reported_between_synced_tables() {
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    run(
+        &mut conn,
+        &[
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT UNIQUE)",
+            "CREATE TABLE tags (name TEXT NOT NULL PRIMARY KEY)",
+            "CREATE TABLE loans (id INTEGER PRIMARY KEY, isbn TEXT REFERENCES books(isbn), \
+             tag TEXT REFERENCES tags)",
+        ],
+    )
+    .await;
+    let registry = Registry::new(vec![
+        books().field("isbn"),
+        Collection::natural("tags", "tags", &["name"]).field("name"),
+        Collection::minted("loans", "loans", "id")
+            .field("isbn")
+            .field("tag"),
+    ])
+    .unwrap();
+    assert_eq!(left_out(&mut conn, &registry).await.unwrap(), []);
 }

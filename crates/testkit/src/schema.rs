@@ -1,7 +1,7 @@
 //! Checks of an application's schema against its registry, for its tests: what an install accepts
 //! but the application may not mean.
 
-use fongo_sync_client::sqlite::{Collection, Key, Registry};
+use fongo_sync_client::sqlite::{Collection, Key, Kind, Registry};
 use sqlx::sqlite::SqliteConnection;
 
 /// What [`left_out`] reports.
@@ -38,14 +38,33 @@ pub enum LeftOut {
     /// does not name its schema reaches instead: what the application writes there is neither
     /// captured nor synced, and what it reads there is not the synced table's.
     Shadowed { table: String },
+    /// A foreign key between the tables of two collections, naming a row by its local id, that no
+    /// field declares as a reference.
+    ///
+    /// Each device numbers its own rows. Declared as a plain field, the id arrives on another
+    /// device as it was written, and names a different row there or none; with no field, it stays
+    /// on the device that wrote it. Declare the column with
+    /// [`Collection::reference`](fongo_sync_client::sqlite::Collection::reference) or
+    /// [`Collection::owner`](fongo_sync_client::sqlite::Collection::owner).
+    Undeclared {
+        /// The table that holds the key, which is synced.
+        table: String,
+        /// The columns of its foreign key, in order.
+        columns: Vec<String>,
+        /// The collection whose table the key names.
+        collection: String,
+    },
 }
 
 /// What the registry may not mean, sorted: every foreign key from a table outside the registry to
 /// a collection's table, except one declared as a local dependent of that collection (a key of
-/// several columns is declared by naming the column that holds the collection's key); every key
-/// naming a table that is not there; every table the registry names that is not there; and every
-/// temporary table or view hiding one it names. A report, not a refusal: a table may be meant to
-/// stay on its device, and declaring it a local dependent says so.
+/// several columns is declared by naming the column that holds the collection's key); every
+/// foreign key from one collection's table to the local id of another's row that no field declares
+/// as a reference, except one whose column has no field and is declared a local dependent or given
+/// a local default; every key naming a table that is not there; every table the registry names
+/// that is not there; and every temporary table or view hiding one it names. A report, not a
+/// refusal: a table may be meant to stay on its device, and declaring it a local dependent says
+/// so.
 ///
 /// Only the main schema's tables are read. Tables whose names start with `fongo_`, which are the
 /// kernel's, and SQLite's own are left out.
@@ -114,9 +133,6 @@ pub async fn left_out(
                 });
                 continue;
             }
-            if synced(table).is_some() {
-                continue;
-            }
             let Some(collection) = synced(parent) else {
                 continue;
             };
@@ -141,11 +157,35 @@ pub async fn left_out(
                             && holds_the_key(collection, refers(k).as_deref())
                     })
             });
-            if !declared {
-                found.push(LeftOut::Unsynced {
-                    table: table.clone(),
+            let (table, collection_name) = (table.clone(), collection.name.clone());
+            let Some(child) = synced(&table) else {
+                if !declared {
+                    found.push(LeftOut::Unsynced {
+                        table,
+                        columns,
+                        collection: collection_name,
+                    });
+                }
+                continue;
+            };
+            // A row synced by its fields has the same key everywhere, which a plain field carries.
+            let undeclared = matches!(collection.key, Key::Minted { .. })
+                && key.iter().any(|k| {
+                    let named = |column: &str| column.eq_ignore_ascii_case(&k.3);
+                    holds_the_key(collection, refers(k).as_deref())
+                        && match child.fields.iter().find(|f| named(&f.name)) {
+                            Some(f) => !matches!(&f.kind, Kind::Ref { collection, .. }
+                                if *collection == collection_name),
+                            None => {
+                                !declared && !child.local_defaults.iter().any(|(c, _)| named(c))
+                            }
+                        }
+                });
+            if undeclared {
+                found.push(LeftOut::Undeclared {
+                    table,
                     columns,
-                    collection: collection.name.clone(),
+                    collection: collection_name,
                 });
             }
         }
