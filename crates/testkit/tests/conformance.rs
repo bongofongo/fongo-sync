@@ -5,8 +5,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 use fongo_sync_client::protocol::api::{
-    Appended, BATCHES_PATH, BatchPage, CAPABILITIES_PATH, Capabilities, ErrorBody, ErrorCode,
-    LIBRARIES_PATH, ReadBatches, Route, StoredBatch,
+    AddDevice, Appended, BATCHES_PATH, BatchPage, CAPABILITIES_PATH, Capabilities, DeviceRecord,
+    Devices, ErrorBody, ErrorCode, LIBRARIES_PATH, ReadBatches, RemoveDevice, Route, SignedWrapKey,
+    StoredBatch,
 };
 use fongo_sync_client::protocol::{
     HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
@@ -148,10 +149,12 @@ struct Case {
 }
 
 fn case(check: &'static str, fault: &'static str, rewrite: Rewrite) -> Case {
+    let server = TestServer::new();
+    server.offer_removal(true);
     Case {
         check,
         fault,
-        server: TestServer::new(),
+        server,
         rewrite,
     }
 }
@@ -721,6 +724,198 @@ async fn each_fault_in_the_log_fails_its_check() {
     find_out(broken_log_checks()).await;
 }
 
+/// A server that rewrites every device list it answers with.
+fn lists(
+    rewrite: impl Fn(&TestServer, &Request, &mut Vec<DeviceRecord>) + Send + Sync + 'static,
+) -> Rewrite {
+    Box::new(move |server, request, mut response| {
+        let list = serde_json::from_slice::<Devices>(&response.body);
+        if let (200..300, Ok(mut list)) = (response.status, list) {
+            rewrite(server, request, &mut list.devices);
+            response.body = serde_json::to_vec(&list).unwrap();
+        }
+        response
+    })
+}
+
+/// A server that lists each key with the first wrap key it was added with, or with the last.
+fn wrap_keys(keeps_first: bool) -> Rewrite {
+    let kept: Mutex<HashMap<[u8; 32], Option<SignedWrapKey>>> = Mutex::default();
+    lists(move |_, request, devices| {
+        let mut kept = kept.lock().unwrap();
+        if let Ok(add) = serde_json::from_slice::<AddDevice>(&request.body) {
+            let wrap = kept.entry(add.device_key.to_bytes()).or_insert(add.wrap);
+            if !keeps_first {
+                *wrap = add.wrap;
+            }
+        }
+        for device in devices {
+            if let Some(wrap) = kept.get(device.public_key.as_bytes()) {
+                device.wrap = *wrap;
+            }
+        }
+    })
+}
+
+const LISTED: &str =
+    "every key is listed in the order added, with the wrap key and proof it registered";
+const LIMIT: &str =
+    "a device past max_devices is device_limit, the recovery key and removed ones not counted";
+
+fn broken_device_checks() -> Vec<Case> {
+    use ErrorCode::*;
+
+    vec![
+        case(
+            LISTED,
+            "leaves the recovery key out of the list",
+            lists(|_, _, devices| devices.retain(|d| !d.recovery)),
+        ),
+        case(
+            LISTED,
+            "does not mark the recovery key",
+            lists(|_, _, devices| devices.iter_mut().for_each(|d| d.recovery = false)),
+        ),
+        case(
+            LISTED,
+            "drops the proof of membership",
+            lists(|_, _, devices| devices.iter_mut().for_each(|d| d.member_proof = None)),
+        ),
+        case(
+            LISTED,
+            "drops the wrap key",
+            lists(|_, _, devices| devices.iter_mut().for_each(|d| d.wrap = None)),
+        ),
+        case(
+            LISTED,
+            "lists the newest device first",
+            lists(|_, _, devices| devices.reverse()),
+        ),
+        case(
+            "adding a device that is listed succeeds and changes nothing",
+            "takes a new wrap key for a device that is listed",
+            wrap_keys(false),
+        ),
+        case(
+            "a device whose wrap key it did not sign is invalid_proof and is not listed",
+            "does not check who signed a wrap key",
+            serves(InvalidProof, on(Endpoint::AddDevice)),
+        ),
+        case(
+            "last_seen is the start of the hour of the key's last request",
+            "shows the second a device was last seen",
+            lists(|server, _, devices| {
+                let now = server.time();
+                let second = now + u64::from(now % 3600 == 0);
+                devices.iter_mut().for_each(|d| d.last_seen = Some(second));
+            }),
+        ),
+        case(
+            "last_seen is the start of the hour of the key's last request",
+            "never moves last_seen",
+            lists(|_, _, devices| devices.iter_mut().for_each(|d| d.last_seen = Some(3600))),
+        ),
+        case(
+            "removing the recovery key is forbidden, and removing a stranger changes nothing",
+            "lets the recovery key be removed",
+            serves(Forbidden, on(Endpoint::RemoveDevice)),
+        ),
+        case(
+            "a device that is removed stays listed, marked removed, and its envelopes stay",
+            "drops the record of a removed device",
+            lists(|_, _, devices| devices.retain(|d| !d.removed)),
+        ),
+        case(
+            "a removed device is device_removed on every route",
+            "lets a removed device read the log",
+            serves(DeviceRemoved, on(Endpoint::Read)),
+        ),
+        case(
+            "a removed device is device_removed on every route",
+            "recognises a held envelope before it looks whether its sender was removed",
+            Box::new(|server, request, response| {
+                let held = log_of(server, request).contains(&request.body);
+                if held && code(&response) == Some(DeviceRemoved) {
+                    return served(request);
+                }
+                response
+            }),
+        ),
+        case(
+            "only a request the removed key signed learns that it was removed",
+            "tells anyone who names a removed device that it was",
+            {
+                let removed: Mutex<HashSet<String>> = Mutex::default();
+                Box::new(move |_, request, response| {
+                    let device = header(request, HEADER_DEVICE);
+                    let mut removed = removed.lock().unwrap();
+                    match code(&response) {
+                        Some(DeviceRemoved) => {
+                            removed.insert(device);
+                        }
+                        Some(BadSignature) if removed.contains(&device) => {
+                            return refusal(DeviceRemoved);
+                        }
+                        _ => {}
+                    }
+                    response
+                })
+            },
+        ),
+        case(
+            "a removed device that is added again is served, with the wrap key and proof it sends",
+            "keeps the wrap key a removed device had",
+            wrap_keys(true),
+        ),
+        case(
+            "a device may remove itself",
+            "refuses a device that names itself",
+            Box::new(|_, request, response| {
+                let named = serde_json::from_slice::<RemoveDevice>(&request.body);
+                match named {
+                    Ok(named) if named.device.to_hex() == header(request, HEADER_DEVICE) => {
+                        refusal(Forbidden)
+                    }
+                    _ => response,
+                }
+            }),
+        ),
+        case(LIMIT, "keeps to no limit", serves(DeviceLimit, anywhere)),
+        case(
+            LIMIT,
+            "counts the devices that were removed",
+            Box::new(|_, request, response| {
+                let list = serde_json::from_slice::<Devices>(&response.body);
+                match (Endpoint::of(request), list) {
+                    (Endpoint::AddDevice, Ok(list)) if list.devices.len() > 9 => {
+                        refusal(DeviceLimit)
+                    }
+                    _ => response,
+                }
+            }),
+        ),
+        case(
+            "devices that edit apart converge, and one that joins later reads it all",
+            "holds back the newest envelope",
+            pages(|_, _, page| {
+                if !page.more {
+                    page.batches.pop();
+                }
+            }),
+        ),
+        case(
+            "a client that is removed stops syncing until it joins again",
+            "serves a removed device",
+            serves(DeviceRemoved, anywhere),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn each_fault_with_devices_fails_its_check() {
+    find_out(broken_device_checks()).await;
+}
+
 #[tokio::test]
 async fn a_server_that_bounds_its_pages_in_bytes_passes() {
     let server = TestServer::new();
@@ -861,7 +1056,12 @@ async fn a_date_header_from_the_servers_clock_passes_and_none_is_skipped() {
 /// Every check that can fail is shown to by some broken server above.
 #[tokio::test]
 async fn every_check_has_a_broken_server_that_fails_it() {
-    let shown: BTreeSet<&str> = [broken_request_checks(), broken_log_checks()]
+    let broken = [
+        broken_request_checks(),
+        broken_log_checks(),
+        broken_device_checks(),
+    ];
+    let shown: BTreeSet<&str> = broken
         .iter()
         .flatten()
         .map(|c| c.check)

@@ -31,6 +31,7 @@
 //! # }
 //! ```
 
+mod devices;
 mod log;
 mod probe;
 mod requests;
@@ -160,6 +161,7 @@ pub async fn check<T: Transport>(transport: &T, options: Options<'_>) -> Report 
     };
     requests::run(&suite, &mut report).await;
     log::run(&suite, &mut report).await;
+    devices::run(&suite, &mut report).await;
     for &(section, name, why) in LEFT_OUT {
         let skipped = async { Err(Stop::Skipped(why.to_owned())) };
         report.run(section, name, skipped).await;
