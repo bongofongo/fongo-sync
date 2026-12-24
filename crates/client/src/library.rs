@@ -8,6 +8,7 @@ use fongo_sync_protocol::{
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::rpc::{Body, Rpc, json};
+use crate::transfer::server_failure;
 use crate::transport::{Method, Transport};
 
 /// Registers a new library on the server with `credentials` as its first device, made by
@@ -43,7 +44,9 @@ use crate::transport::{Method, Transport};
 /// A server over a temporary limit, such as one on how often libraries are created, refuses with
 /// [`ErrorCode::RateLimited`], also when the call checks whether a lost create took effect
 /// ([`Error::is_temporary`]): whether the create took effect is then unknown. Call again later
-/// with the same credentials.
+/// with the same credentials. The same holds where the server, or a gateway before it, fails at that
+/// check, as with a status of 500 or more: the call fails with the check's own [`Error::Server`],
+/// never with the refusal it was checking.
 ///
 /// `now` gives the current unix time in seconds, for request timestamps.
 pub async fn create_library_with<T: Transport>(
@@ -148,7 +151,8 @@ async fn create<T: Transport>(
             .map_err(Error::maybe_sent)
         {
             Ok(Some(devices)) => devices,
-            Err(error) if error.is_temporary() => return Err(error),
+            // The check learnt nothing, so the refusal may be untrue.
+            Err(error) if error.is_temporary() || server_failure(&error) => return Err(error),
             Err(
                 gone @ Error::Server {
                     code: ErrorCode::LibraryDeleted | ErrorCode::LibraryLapsed,
