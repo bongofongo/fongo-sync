@@ -3789,8 +3789,9 @@ async fn a_value_a_table_or_its_triggers_refuse_is_held_and_everything_else_appl
     let schema = [
         "CREATE TABLE books (id INTEGER PRIMARY KEY,
                              title TEXT CHECK (title IS NULL OR typeof(title) = 'text'))",
+        "CREATE TABLE attempted (title TEXT)",
         "CREATE TRIGGER boom AFTER UPDATE OF title ON books WHEN NEW.title = 'boom'
-         BEGIN SELECT json('{'); END",
+         BEGIN INSERT INTO attempted VALUES (NEW.title); SELECT json('{'); END",
         "CREATE TABLE tags (
             book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
             tag TEXT NOT NULL,
@@ -3827,6 +3828,41 @@ async fn a_value_a_table_or_its_triggers_refuse_is_held_and_everything_else_appl
         change("tags", tag, "tag", Value::Blob(vec![1, 2, 3]), SOON),
         change("books", three, "title", Value::Text("fine".into()), SOON),
     ];
+    // A failed trigger that already wrote must roll back the entire apply.
+    // Make the counted write independent of capture trigger ordering.
+    let receiver = &mut peers[1];
+    let before = receiver.replica.inspect(&mut receiver.conn).await.unwrap();
+    let result = receiver.replica.apply(&mut receiver.conn, &batch).await;
+    assert!(
+        matches!(
+            result,
+            Err(fongo_sync_sqlite::Error::Sqlite {
+                code: libsqlite3_sys::SQLITE_ERROR,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        receiver.replica.inspect(&mut receiver.conn).await.unwrap(),
+        before
+    );
+    assert_eq!(receiver.int("SELECT count(*) FROM attempted").await, 0);
+    assert_eq!(
+        receiver
+            .lines("SELECT title FROM books ORDER BY title")
+            .await,
+        ["one", "three", "two"]
+    );
+
+    // With the same error before any writes, only the refused rows wait.
+    receiver.run("DROP TRIGGER boom").await;
+    receiver
+        .run(
+            "CREATE TRIGGER boom BEFORE UPDATE OF title ON books WHEN NEW.title = 'boom'
+         BEGIN SELECT json('{'); END",
+        )
+        .await;
     let applied = peers[1].apply(&batch).await;
     assert_eq!(applied.waiting, 3, "{:#?}", applied.held);
     assert_eq!(
