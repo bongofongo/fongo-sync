@@ -1016,6 +1016,36 @@ async fn what_an_application_trigger_writes_during_a_local_write_is_sent() {
     );
 }
 
+// Text in another encoding than UTF-8.
+
+/// The kernel reads the keys it records as UTF-8 bytes. In a database of another encoding it would
+/// find no row by them and leave every write marked, unsent and unreported.
+#[tokio::test]
+async fn a_database_whose_text_is_not_utf8_is_refused_at_install() {
+    for encoding in ["UTF-16le", "UTF-16be"] {
+        for (schema, registry, write) in [
+            (ITEMS, items(), "INSERT INTO items VALUES (1, 'a', 'one')"),
+            (KEYED, keyed(), "INSERT INTO tags VALUES ('a', 1)"),
+        ] {
+            let mut conn = World::new(54).connect(0).await;
+            let set = format!("PRAGMA encoding = '{encoding}'");
+            for sql in [set.as_str()].iter().chain(schema).chain([&write]) {
+                sqlx::query(sql).execute(&mut conn).await.unwrap();
+            }
+            let replica = Replica::new(registry);
+            let whole = replica.install_reported(&mut conn).await;
+            let step = replica.install_step(&mut conn, 1).await;
+            for installed in [whole, step] {
+                assert!(
+                    matches!(&installed, Err(Error::Registry(m)) if m.contains(encoding)),
+                    "{encoding}: {installed:?}"
+                );
+            }
+            assert_eq!(kernel_objects(&mut conn).await, Vec::<String>::new());
+        }
+    }
+}
+
 // A synced table in an attached database.
 
 #[tokio::test]

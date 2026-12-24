@@ -370,7 +370,8 @@ identity column declared with no type, as a blob, or as `ANY` in a `STRICT` tabl
 SQLite 3.54.1 keeps -9223372036854775808 and its real as distinct types, so two replicas
 holding one each report the other's row as held. SQLite 3.55.0 stores both as integers
 and the rows merge); a local dependent naming a
-table or column that does not exist; a local default whose SQL does not prepare; and a
+table or column that does not exist; a local default whose SQL does not prepare; a database
+whose text encoding (`PRAGMA encoding`) is not UTF-8; and a
 connection that binds to a statement (`SQLITE_LIMIT_VARIABLE_NUMBER`) fewer variables than the
 kernel's widest statement binds, 11, or than writing a row of a collection binds: one per field,
 plus one per local default given as a value and one for a minted key, or, for a natural key, the

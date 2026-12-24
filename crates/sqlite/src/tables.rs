@@ -872,8 +872,8 @@ impl CapturePlan {
 /// columns is declared `BLOB`, which the recorded key does not carry. Key and identity columns
 /// compare as `BINARY`, as the model compares them. A stamp is a column declared with integer
 /// affinity. A local dependent names a column that exists, and a local default given as SQL
-/// prepares. The connection binds to a statement as many variables as the kernel's own statements
-/// and a write of a row of each collection bind.
+/// prepares. The database stores text as UTF-8. The connection binds to a statement as many
+/// variables as the kernel's own statements and a write of a row of each collection bind.
 pub(crate) fn check(db: &Db, registry: &Registry) -> Result<CapturePlan> {
     let bad = |message: String| Err(Error::Registry(message));
     let allowed = db.variable_limit();
@@ -881,6 +881,16 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<CapturePlan> {
         return bad(format!(
             "the kernel's own statements bind up to {KERNEL_VARIABLES} variables, and this \
              connection binds at most {allowed} to a statement (SQLITE_LIMIT_VARIABLE_NUMBER)"
+        ));
+    }
+    // The kernel reads the keys it records as the bytes of their text, which are UTF-8 only there.
+    let encoding = db.query("PRAGMA encoding", &[])?;
+    let encoding = encoding.first().map(|r| as_text(&r[0])).transpose()?;
+    if encoding != Some("UTF-8") {
+        return bad(format!(
+            "the database stores text as {}; the kernel needs one whose encoding is UTF-8, which \
+             is set before its first table is made",
+            encoding.unwrap_or("an unknown encoding")
         ));
     }
     let mut tables = BTreeSet::new();
