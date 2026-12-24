@@ -14,7 +14,7 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
-    StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
+    Response, StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
     file_status, join_library, library_status, list_devices, may_drop, note_files,
     queued_downloads_page, queued_uploads, queued_uploads_page, recoverable_downloads,
     remove_device, sync, upload,
@@ -1164,6 +1164,148 @@ async fn a_rate_limited_download_stops_and_the_next_run_finishes() {
     assert_eq!(report.parked, 0, "{report:?}");
     assert_eq!(b.store.get(&files[0]), Some(small));
     assert_eq!(b.store.get(&files[1]), Some(large));
+}
+
+/// A gateway's answer where the server behind it is down, and a server's own failure.
+fn outages() -> [Response; 2] {
+    let answer = |status, kind: &str, body: Vec<u8>| Response {
+        status,
+        headers: vec![("content-type".into(), kind.into())],
+        body,
+    };
+    let internal = serde_json::to_vec(&ErrorBody::new(ErrorCode::Internal)).unwrap();
+    [
+        answer(502, "text/html", b"<h1>Bad gateway</h1>".to_vec()),
+        answer(500, "application/json", internal),
+    ]
+}
+
+/// Whether a request is about one file's bytes, and not which files the server holds.
+fn moves_a_file(r: &Request) -> bool {
+    r.target.contains("/blobs/") && !r.target.ends_with("/query")
+}
+
+/// A server that fails at every file stops the run at the first: none is set aside, and the next
+/// run finishes every file at once.
+#[tokio::test]
+async fn an_upload_the_server_fails_at_stops_and_the_next_run_finishes() {
+    for outage in outages() {
+        let (server, [mut a, _b]) = blob_server().await;
+        let files = [
+            a.write("Middlemarch", "cover", &bytes(31, 300)).await,
+            a.write("Romola", "cover", &bytes(32, 400)).await,
+            a.write("Felix Holt", "text", &bytes(33, 2 * FILE_CHUNK_LEN + 5))
+                .await,
+        ];
+        a.sync(&server).await.unwrap();
+        let status = outage.status;
+        server.respond(move |r| moves_a_file(r).then(|| outage.clone()));
+        let error = a.upload(&server).await;
+        assert!(
+            matches!(error, Err(Error::Server { status: s, .. }) if s == status),
+            "{error:?}"
+        );
+        server.behave();
+        let report = a.upload(&server).await.unwrap();
+        assert_eq!(uploaded(&report), (3, 0, None), "{report:?}");
+        assert!(files.iter().all(|f| complete(&server, &a, f)));
+    }
+}
+
+/// The same of downloads, one of which had failed on its own before.
+#[tokio::test]
+async fn a_download_the_server_fails_at_stops_and_the_next_run_finishes() {
+    for outage in outages() {
+        let (server, [mut a, mut b]) = blob_server().await;
+        let small = a.write("Middlemarch", "cover", &bytes(34, 300)).await;
+        let large = bytes(35, 2 * FILE_CHUNK_LEN + 9);
+        let large = a.write("Romola", "cover", &large).await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        // Not on the server yet: each is set aside, and is due again a day later.
+        for _ in 0..4 {
+            assert_eq!(b.download(&server).await.unwrap().parked, 2);
+            server.with(|s| s.now += DAY);
+        }
+        a.upload(&server).await.unwrap();
+        let status = outage.status;
+        server.respond(move |r| moves_a_file(r).then(|| outage.clone()));
+        let error = b.download(&server).await;
+        assert!(
+            matches!(error, Err(Error::Server { status: s, .. }) if s == status),
+            "{error:?}"
+        );
+        server.behave();
+        let report = b.download(&server).await.unwrap();
+        assert_eq!((report.done, report.parked), (2, 0), "{report:?}");
+        assert!(b.store.holds(&small) && b.store.holds(&large));
+    }
+}
+
+/// A refusal with a code this build does not know is not the server failing: it sets the file it
+/// answers aside, and the run goes on.
+#[tokio::test]
+async fn a_refusal_of_no_known_code_parks_only_the_affected_upload() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let refused = a.write("Middlemarch", "cover", &bytes(44, 300)).await;
+    a.write("Romola", "cover", &bytes(45, 400)).await;
+    a.sync(&server).await.unwrap();
+    let id = id_of(&a, &refused).to_hex();
+    server.respond(move |r| {
+        (moves_a_file(r) && r.target.contains(&id)).then(|| Response {
+            status: 422,
+            headers: Vec::new(),
+            body: br#"{"code":"from_a_later_version"}"#.to_vec(),
+        })
+    });
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (1, 1, None), "{report:?}");
+}
+
+/// One file the server fails at every time is set aside by the third run that comes to it, which
+/// goes on to the files behind it.
+#[tokio::test]
+async fn a_file_the_server_always_fails_at_holds_the_others_up_for_two_runs() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let covers = [(41, 300), (42, 400), (43, 500)].map(|(n, len)| bytes(n, len));
+    let mut files = Vec::new();
+    for cover in &covers {
+        files.push(a.write("Middlemarch", "cover", cover).await);
+        a.sync(&server).await.unwrap();
+        server.with(|s| s.now += 1);
+    }
+    let fails_at = |file: &FileRef| {
+        let [_, internal] = outages();
+        let id = id_of(&a, file).to_hex();
+        move |r: &Request| (moves_a_file(r) && r.target.contains(&id)).then(|| internal.clone())
+    };
+    let (first, second) = (fails_at(&files[0]), fails_at(&files[0]));
+
+    server.respond(first);
+    for _ in 0..2 {
+        assert!(a.upload(&server).await.is_err());
+        assert_eq!(a.queue("fongo_client_uploads").await[0].tries, 0);
+    }
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (2, 1, None), "{report:?}");
+    assert_eq!(a.upload(&server).await.unwrap().waiting, 0);
+    server.behave();
+    server.with(|s| s.now += 3_600);
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (1, 0, None), "{report:?}");
+
+    b.sync(&server).await.unwrap();
+    server.respond(second);
+    for _ in 0..2 {
+        assert!(b.download(&server).await.is_err());
+        assert_eq!(b.queue("fongo_client_downloads").await[0].tries, 0);
+    }
+    let report = b.download(&server).await.unwrap();
+    assert_eq!((report.done, report.parked), (2, 1), "{report:?}");
+    server.behave();
+    server.with(|s| s.now += 3_600);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(files.iter().all(|f| b.store.holds(f)));
 }
 
 /// A temporary limit met while settling, after the rows went through, is noted as a failure that
