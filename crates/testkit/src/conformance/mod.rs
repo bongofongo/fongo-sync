@@ -6,9 +6,9 @@
 //! repository; each check names the section of it that it tests.
 //!
 //! Run it against a test deployment. It makes a few libraries through the protocol's own routes and
-//! leaves them there, and it sends some hundreds of requests, several at once, so a server that
-//! limits how often it is asked has to allow that many. A refusal for being asked too often fails
-//! the check that met it.
+//! leaves them there, with some four megabytes of files where the server offers files, and it sends
+//! some hundreds of requests, several at once, so a server that limits how often it is asked has to
+//! allow that many. A refusal for being asked too often fails the check that met it.
 //!
 //! Passing is necessary and not sufficient. The suite cannot move the server's clock, stop the
 //! server between storing and answering, lapse or delete a library or wait out a deletion; the
@@ -32,6 +32,7 @@
 //! ```
 
 mod devices;
+mod files;
 mod log;
 mod probe;
 mod requests;
@@ -162,6 +163,7 @@ pub async fn check<T: Transport>(transport: &T, options: Options<'_>) -> Report 
     requests::run(&suite, &mut report).await;
     log::run(&suite, &mut report).await;
     devices::run(&suite, &mut report).await;
+    files::run(&suite, &mut report).await;
     for &(section, name, why) in LEFT_OUT {
         let skipped = async { Err(Stop::Skipped(why.to_owned())) };
         report.run(section, name, skipped).await;
@@ -212,6 +214,31 @@ const LEFT_OUT: &[(&str, &str, &str)] = &[
         "What a server may never do to the log",
         "the log is never shorter than it was, on any instance or after a restore",
         "not checked from outside: it takes a lagging replica or a restored backup",
+    ),
+    (
+        "Retirement, `settled` and deletion",
+        "a blob is deleted only once it is retired, unclaimed and settled past, after the wait",
+        "not checked from outside: it takes days to pass (and see U5 and U12)",
+    ),
+    (
+        "Retirement, `settled` and deletion",
+        "a malformed request about files is refused as malformed in a library not entitled",
+        "not checked from outside: the protocol has no route that lapses a library (and see U13)",
+    ),
+    (
+        "Claims",
+        "a claiming append of no envelope is malformed_envelope",
+        "the contract is unclear (U6); either that or malformed_request passes",
+    ),
+    (
+        "Devices and removal",
+        "a wrap key whose proof does not verify, for a device already listed, is refused or ignored",
+        "the contract is unclear (U7)",
+    ),
+    (
+        "Notifications",
+        "the head is announced to connected devices, and a removed device's channel is closed",
+        "not checked from outside: a transport carries no WebSocket (and see U8)",
     ),
     (
         "Deleting and lapsing libraries",

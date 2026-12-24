@@ -5,9 +5,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 use fongo_sync_client::protocol::api::{
-    AddDevice, Appended, BATCHES_PATH, BatchPage, CAPABILITIES_PATH, Capabilities, DeviceRecord,
-    Devices, ErrorBody, ErrorCode, LIBRARIES_PATH, ReadBatches, RemoveDevice, Route, SignedWrapKey,
-    StoredBatch,
+    AddDevice, Appended, BATCHES_PATH, BatchPage, BlobInfo, CAPABILITIES_PATH, Capabilities,
+    DeviceRecord, Devices, ErrorBody, ErrorCode, LIBRARIES_PATH, ReadBatches, RemoveDevice, Route,
+    SignedWrapKey, StoredBatch,
 };
 use fongo_sync_client::protocol::{
     HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
@@ -162,7 +162,7 @@ fn case(check: &'static str, fault: &'static str, rewrite: Rewrite) -> Case {
 /// Runs the suite on each broken server; its check has to fail, with something to say.
 async fn find_out(cases: Vec<Case>) {
     for case in cases {
-        let entitled = case.check.contains("without a token");
+        let entitled = case.check == TOKENS || case.check.contains("without a token");
         if entitled {
             case.server.require_entitlement(TOKEN);
         }
@@ -916,6 +916,246 @@ async fn each_fault_with_devices_fails_its_check() {
     find_out(broken_device_checks()).await;
 }
 
+/// A server that rewrites the JSON it answers `endpoint` with.
+fn json_of(
+    endpoint: Endpoint,
+    rewrite: impl Fn(&mut serde_json::Value) + Send + Sync + 'static,
+) -> Rewrite {
+    Box::new(move |_, request, mut response| {
+        if Endpoint::of(request) == endpoint && response.status == 200 {
+            let mut body = serde_json::from_slice(&response.body).unwrap();
+            rewrite(&mut body);
+            response.body = body.to_string().into();
+        }
+        response
+    })
+}
+
+const IN_CHUNKS: &str =
+    "a file uploaded in chunks, in any order and resumed, is read back as it was sent";
+const NOT_THERE: &str = "a blob never begun is blob_not_found and one not complete is not served";
+const COMPLETING: &str =
+    "a blob is completed only with every chunk and the digest of the chunks held";
+const QUERY_AND_CLAIM: &str =
+    "a query names the blobs that are complete, and a claim those that are not";
+const MOST_IDS: &str =
+    "a list of max_query_ids ids is accepted and one of more is malformed_request";
+const CLAIMING: &str = "a claiming append is numbered and refused as any append is";
+const STATUS: &str = "the status counts the stored bytes of files, complete or not";
+const LARGEST: &str = "a blob larger than max_blob_bytes is blob_too_large";
+const TOKENS: &str =
+    "a token the server takes is answered with the status, and another is not_entitled";
+
+fn broken_file_checks() -> Vec<Case> {
+    use ErrorCode::*;
+
+    let cases = vec![
+        case(
+            "a begin whose size and chunk count no file has is malformed_request",
+            "takes any size and chunk count",
+            serves(MalformedRequest, on(Endpoint::Begin)),
+        ),
+        case(
+            IN_CHUNKS,
+            "serves a chunk with a byte changed",
+            Box::new(|_, request, mut response| {
+                if Endpoint::of(request) == Endpoint::ChunkDown && response.status == 200 {
+                    response.body[30] ^= 1;
+                }
+                response
+            }),
+        ),
+        case(
+            IN_CHUNKS,
+            "does not say which chunks it holds",
+            json_of(Endpoint::Begin, |state| {
+                state["have"] = serde_json::json!([])
+            }),
+        ),
+        case(
+            "a complete blob never changes, and requests that would not change it succeed",
+            "takes other bytes for a complete blob",
+            serves(BlobMismatch, on(Endpoint::ChunkUp)),
+        ),
+        case(
+            "a complete blob never changes, and requests that would not change it succeed",
+            "refuses to complete a blob again",
+            {
+                let completed: Mutex<HashSet<String>> = Mutex::default();
+                Box::new(move |_, request, response| {
+                    let served = matches!(
+                        (Endpoint::of(request), response.status),
+                        (Endpoint::Whole, 200)
+                    );
+                    let blob = request.target.rsplit_once('/').unwrap().0.to_owned();
+                    let mut completed = completed.lock().unwrap();
+                    if served {
+                        completed.insert(blob);
+                    } else if Endpoint::of(request) == Endpoint::Complete
+                        && completed.contains(&blob)
+                    {
+                        return refusal(BlobMismatch);
+                    }
+                    response
+                })
+            },
+        ),
+        case(
+            COMPLETING,
+            "completes a blob that lacks a chunk",
+            serves(BlobIncomplete, on(Endpoint::Complete)),
+        ),
+        case(
+            COMPLETING,
+            "does not compare the digest",
+            serves(BlobMismatch, on(Endpoint::Complete)),
+        ),
+        case(
+            NOT_THERE,
+            "serves a chunk of a blob that is not complete",
+            serves(BlobIncomplete, on(Endpoint::ChunkDown)),
+        ),
+        case(
+            NOT_THERE,
+            "takes a chunk of a blob never begun",
+            serves(BlobNotFound, on(Endpoint::ChunkUp)),
+        ),
+        case(
+            "a chunk of the wrong length or past the last is malformed_request",
+            "takes a chunk of any length",
+            serves(MalformedRequest, on(Endpoint::ChunkUp)),
+        ),
+        case(
+            "a chunk longer than any can be is too_large",
+            "calls a chunk that is too long malformed",
+            mistakes(TooLarge, MalformedRequest, anywhere),
+        ),
+        case(
+            LARGEST,
+            "takes a larger blob than it states",
+            states(|caps| caps.max_blob_bytes = Some(5 << 20)),
+        ),
+        case(
+            "a blob of one chunk is stored whole in one request",
+            "answers with another size",
+            json_of(Endpoint::Whole, |info| info["size"] = 41.into()),
+        ),
+        case(
+            "a library's blobs are not shown to another library",
+            "looks for a blob in every library",
+            {
+                let stored: Mutex<HashMap<String, Response>> = Mutex::default();
+                Box::new(move |_, request, response| {
+                    let blob = request.target.split("/blobs/").nth(1).unwrap_or("");
+                    let mut stored = stored.lock().unwrap();
+                    match (Endpoint::of(request), response.status) {
+                        (Endpoint::Whole, 200) => {
+                            let blob = blob.trim_end_matches("/whole").to_owned();
+                            stored.insert(blob, response.clone());
+                        }
+                        (Endpoint::Blob, 404) => {
+                            return stored.get(blob).cloned().unwrap_or(response);
+                        }
+                        _ => {}
+                    }
+                    response
+                })
+            },
+        ),
+        case(
+            QUERY_AND_CLAIM,
+            "says that it holds nothing complete",
+            json_of(Endpoint::Query, |named| {
+                named["complete"] = serde_json::json!([])
+            }),
+        ),
+        case(
+            QUERY_AND_CLAIM,
+            "says that nothing claimed is missing",
+            json_of(Endpoint::Claim, |named| {
+                named["missing"] = serde_json::json!([])
+            }),
+        ),
+        case(
+            MOST_IDS,
+            "takes a list of any length",
+            serves(MalformedRequest, on(Endpoint::Query)),
+        ),
+        case(
+            MOST_IDS,
+            "takes fewer ids than it states",
+            states(|caps| caps.max_query_ids = Some(65)),
+        ),
+        case(
+            CLAIMING,
+            "answers a claiming append without a number of its own",
+            Box::new(|_, request, response| match Endpoint::of(request) {
+                Endpoint::ClaimingAppend if response.status == 200 => served(request),
+                _ => response,
+            }),
+        ),
+        case(
+            CLAIMING,
+            "does not check the signature of an envelope with claims",
+            serves(EnvelopeBadSignature, on(Endpoint::ClaimingAppend)),
+        ),
+        case(
+            "a position past the head is malformed_request, to settle at or to retire through",
+            "lets a device settle past the head",
+            serves(MalformedRequest, on(Endpoint::Settled)),
+        ),
+        case(
+            "settling again or lower, and retiring a blob not held, succeed and change nothing",
+            "refuses to retire a blob it does not hold",
+            Box::new(|_, request, response| match Endpoint::of(request) {
+                Endpoint::Retire if response.status == 204 => refusal(BlobNotFound),
+                _ => response,
+            }),
+        ),
+        case(
+            STATUS,
+            "counts no file",
+            json_of(Endpoint::Status, |status| status["used_bytes"] = 0.into()),
+        ),
+        case(
+            TOKENS,
+            "takes any token once the library exists",
+            serves(NotEntitled, on(Endpoint::Entitlement)),
+        ),
+    ];
+    for case in &cases {
+        case.server.offer_files(true);
+    }
+    cases
+}
+
+#[tokio::test]
+async fn each_fault_with_files_fails_its_check() {
+    find_out(broken_file_checks()).await;
+}
+
+/// `TestServer` states no largest blob, so a server around it keeps to one.
+#[tokio::test]
+async fn a_server_that_keeps_to_its_largest_blob_passes() {
+    let states = states(|caps| caps.max_blob_bytes = Some(5 << 20));
+    let bounded = Broken {
+        server: full(),
+        fault: Box::new(move |server, request, response| {
+            let begun = serde_json::from_slice::<BlobInfo>(&request.body);
+            match (Endpoint::of(request), begun) {
+                (Endpoint::Begin, Ok(info)) if info.is_valid() && info.size > 5 << 20 => {
+                    refusal(ErrorCode::BlobTooLarge)
+                }
+                _ => states(server, request, response),
+            }
+        }),
+    };
+    let report = run(&bounded, &bounded.server, false).await;
+    assert!(report.passed(), "{report}");
+    let found = report.checks.iter().find(|c| c.name == LARGEST).unwrap();
+    assert_eq!(found.outcome, Outcome::Passed);
+}
+
 #[tokio::test]
 async fn a_server_that_bounds_its_pages_in_bytes_passes() {
     let server = TestServer::new();
@@ -1060,6 +1300,7 @@ async fn every_check_has_a_broken_server_that_fails_it() {
         broken_request_checks(),
         broken_log_checks(),
         broken_device_checks(),
+        broken_file_checks(),
     ];
     let shown: BTreeSet<&str> = broken
         .iter()
