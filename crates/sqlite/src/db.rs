@@ -382,10 +382,13 @@ impl Db {
     }
 
     /// [`Db::atomically`], and once more, with each application write apart, if the first run
-    /// was undone for a write that only that can undo alone.
+    /// was undone for a write that only that can undo alone. A first run that succeeded, whatever
+    /// refusal it passed over, was not undone and must not run again. The mode is this call's
+    /// alone: it starts with writes as they are and puts back what it found.
     fn repeating<T>(&self, mut work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
+        let found = self.writes.replace(Writes::Plain);
         let owing = self.owes_parents();
-        let outcome = self.atomically(|db| {
+        let mut outcome = self.atomically(|db| {
             let out = work(db)?;
             if !owing && self.owes_parents() {
                 self.writes.set(Writes::Repeat);
@@ -396,11 +399,12 @@ impl Db {
             }
             Ok(out)
         });
-        if self.writes.get() != Writes::Repeat || !self.in_transaction() {
-            return outcome;
+        if outcome.is_err() && self.writes.get() == Writes::Repeat && self.in_transaction() {
+            self.writes.set(Writes::Apart);
+            outcome = self.atomically(&mut work);
         }
-        self.writes.set(Writes::Apart);
-        self.atomically(&mut work)
+        self.writes.set(found);
+        outcome
     }
 
     fn in_transaction(&self) -> bool {
@@ -628,4 +632,81 @@ pub(crate) fn quoted(name: &str) -> String {
 /// a temporary table of the same name would otherwise hide.
 pub(crate) fn main_table(name: &str) -> String {
     format!("main.\"{name}\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::{Connection, SqliteConnection};
+
+    use super::*;
+    use crate::replica::with_db;
+
+    /// A parent whose delete is refused only after a cascade ran, and a child whose key is
+    /// checked at COMMIT.
+    async fn refusing() -> SqliteConnection {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        for sql in [
+            "CREATE TABLE items (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE history (item INTEGER REFERENCES items(id) ON DELETE CASCADE)",
+            "CREATE TABLE loans (item INTEGER REFERENCES items(id) ON DELETE RESTRICT)",
+            "CREATE TABLE seen (item INTEGER REFERENCES items(id) ON DELETE CASCADE)",
+            "CREATE TABLE later (item INTEGER REFERENCES items(id) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE log (n INTEGER)",
+            "INSERT INTO items VALUES (1)",
+            "INSERT INTO history VALUES (1)",
+            "INSERT INTO loans VALUES (1)",
+            "INSERT INTO seen VALUES (1)",
+        ] {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        conn
+    }
+
+    fn count(db: &Db, table: &str) -> i64 {
+        let rows = db.query(&format!("SELECT count(*) FROM {table}"), &[]);
+        as_int(&rows.unwrap()[0][0]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_operation_that_kept_its_work_despite_a_refusal_does_not_run_again() {
+        let mut conn = refusing().await;
+        with_db(&mut conn, |db| {
+            db.atomically_writing(|db| {
+                db.exec("INSERT INTO log VALUES (1)", &[])?;
+                let _ = db.write_application("DELETE FROM items", &[]);
+                Ok(())
+            })?;
+            assert_eq!(count(db, "log"), 1, "applied once");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_operation_after_one_that_ran_again_makes_its_writes_as_they_are() {
+        let mut conn = refusing().await;
+        with_db(&mut conn, |db| {
+            let mut runs = 0;
+            let refused = db.atomically_writing(|db| {
+                runs += 1;
+                db.write_application("DELETE FROM items", &[])
+            })?;
+            assert!(matches!(refused, ApplicationWrite::Refused(_)));
+            assert_eq!(runs, 2);
+            // The first write leaves a deferred key violated, which the second mends.
+            db.atomically_writing(|db| {
+                for sql in [
+                    "INSERT INTO later VALUES (2)",
+                    "INSERT INTO items VALUES (2)",
+                ] {
+                    let written = db.write_application(sql, &[])?;
+                    assert!(matches!(written, ApplicationWrite::Changed(1)), "{sql}");
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    }
 }
