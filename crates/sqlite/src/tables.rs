@@ -1208,13 +1208,24 @@ pub(crate) struct Cascade {
 /// kernel. A row synced by its natural key can be named only by such a key. None where SQLite
 /// enforces no foreign keys, as it then does neither.
 pub(crate) fn cascades(db: &Db, registry: &Registry) -> Result<Vec<Cascade>> {
+    // The registered tables are named, rather than found by a pass over the schema, most of which
+    // is the kernel's own.
+    let tables = registry.collections().iter();
+    let tables: Vec<String> = tables
+        .map(|c| format!("({})", sql_text(&c.table)))
+        .collect();
     let rows = db.query(
-        r#"SELECT m.name, k.id, k."table", k.on_delete, k."from",
-                  COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(k."table", 'main') AS p
-                                     WHERE p.pk = k.seq + 1))
-             FROM main.sqlite_master AS m, main.pragma_foreign_key_list(m.name, 'main') AS k
-            WHERE m.type = 'table' AND k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
-            ORDER BY m.name, k.id, k.seq"#,
+        &format!(
+            r#"WITH m(name) AS (VALUES {})
+               SELECT m.name, k.id, k."table", k.on_delete, k."from",
+                      COALESCE(k."to", (SELECT p.name
+                                          FROM main.pragma_table_info(k."table", 'main') AS p
+                                         WHERE p.pk = k.seq + 1))
+                 FROM m CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+                WHERE k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+                ORDER BY m.name, k.id, k.seq"#,
+            tables.join(", ")
+        ),
         &[],
     )?;
     let on = |table: &Value| -> Result<Option<usize>> {
