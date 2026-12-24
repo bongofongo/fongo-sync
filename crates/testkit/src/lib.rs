@@ -12,12 +12,16 @@
 //!   rows and the same merged state.
 //! - [`seeded`] plays writes, syncs and delivery faults drawn from a seed against such replicas,
 //!   or against the application's own around them, then checks that they settled and converged.
+//! - [`conformance::check`] asks a server, this one or one at a real address, whether it keeps to
+//!   the contract in `docs/self-hosting.md`, for those who build one.
 //! - [`http::serve`] answers HTTP on a loopback port with a closure, for the other services an
 //!   application talks to, such as a site it signs in through.
 //! - [`schema::left_out`] lists the tables outside the registry that name a synced table, whose
-//!   rows stay on one device while the rows they name sync.
+//!   rows stay on one device while the rows they name sync, and the foreign keys between synced
+//!   tables that no field declares as a reference, whose local ids name other rows elsewhere.
 //!
-//! Nothing here opens a connection beyond loopback, reads the environment or writes a file.
+//! Nothing here opens a connection beyond loopback, but through a transport it is given, reads the
+//! environment or writes a file.
 //!
 //! # Example
 //!
@@ -56,6 +60,7 @@
 //! # }
 //! ```
 
+pub mod conformance;
 mod devices;
 pub mod http;
 pub mod schema;

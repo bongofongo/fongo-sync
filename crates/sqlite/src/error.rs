@@ -7,6 +7,7 @@ pub enum Error {
     #[error("sqlite: {message} (code {code})")]
     Sqlite { code: i32, message: String },
     /// The registry cannot be used: it does not hold together, the tables cannot carry it, the
+    /// database stores text in another encoding than UTF-8 (refused at install and resume), the
     /// connection binds to a statement fewer variables than the kernel's own statements or a
     /// write of a row of a collection bind (`SQLITE_LIMIT_VARIABLE_NUMBER`, refused at install
     /// and resume), or it gives a collection another key, or a field another kind, than a

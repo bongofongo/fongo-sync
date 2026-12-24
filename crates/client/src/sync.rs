@@ -25,6 +25,7 @@ use crate::error::Error;
 use crate::fault::LogFault;
 use crate::files::{self, FilesReport};
 use crate::queue::{self, Queue};
+use crate::refused;
 use crate::rpc::{Body, Rpc, json};
 use crate::state::{self, Digest32, Sending};
 use crate::transport::{Method, Transport};
@@ -36,7 +37,7 @@ const MAX_PAGES: usize = 1_000;
 /// Envelopes read to look for a recorded envelope whose append was not answered.
 const LOOK_FOR: u32 = 16;
 /// Refusals listed in [`SyncReport::refused`]; [`SyncReport::refused_total`] counts them all.
-const REFUSALS_LISTED: usize = 100;
+pub(crate) const REFUSALS_LISTED: usize = 100;
 /// The encoded size of a batch of one change with an empty collection and field and a null value.
 const SMALLEST_BATCH: usize = 3 + 1 + 16 + 1 + 1 + 8 + 4 + 16;
 
@@ -250,11 +251,20 @@ impl Newer {
 }
 
 /// One envelope skipped and never applied. It does not stop the sync, and the cursor moves past
-/// it, so it is not read again.
+/// it, so it is not read again: its changes are missing on this device until some device that
+/// holds them sends them again. Nothing this device can call asks for that. They come back when
+/// the same fields are edited again on another device; when a device that holds them resolves a
+/// [`LogFault`](crate::LogFault) of its own with [`crate::resend_all`], which refuses to run
+/// without one; or when the devices move to a new library ([`crate::move_to_library`]), as each
+/// then sends everything it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refused {
+    /// Its place in the log it was read from.
     pub seq: u64,
-    /// The device the envelope names, when it could be read.
+    /// The device the envelope names as its author, when it could be read. Its signature vouches
+    /// for the name only where `reason` is [`Refusal::Undecryptable`], [`Refusal::Malformed`] or
+    /// [`Refusal::SteppedPast`]; for any other reason anyone, the server included, may have
+    /// written it.
     pub device: Option<DeviceId>,
     pub reason: Refusal,
 }
@@ -301,9 +311,13 @@ pub struct SyncReport {
     /// the application shortens the value. `unsendable` lists the rows held back whole because
     /// they cannot be sent as they are written, each sent once the application rewrites it.
     pub applied: Applied,
-    /// The first refusals, at most 100.
+    /// The first refusals, at most 100: those of earlier syncs that returned no report, as when
+    /// their send failed, and then this sync's. Each is kept in the database, in the transaction
+    /// that moves the cursor past the envelope, until a sync that returns `Ok` reports it; should
+    /// forgetting it then fail, or another sync on this database return it at the same time, it
+    /// is reported twice.
     pub refused: Vec<Refused>,
-    /// Every refusal in this sync, listed or not.
+    /// Every refusal `refused` stands for, listed or not.
     pub refused_total: usize,
     /// Set when the pull stopped at an envelope from an unlisted signer. What came before it was
     /// applied and the outbox was still sent.
@@ -379,7 +393,8 @@ pub struct SyncReport {
 /// progress made.
 ///
 /// An envelope this build cannot read is either skipped or stopped at. One that is damaged or
-/// forged is skipped and listed in [`SyncReport::refused`]: it does not decode in the formats this
+/// forged is skipped and listed in [`SyncReport::refused`], by the next sync that returns `Ok`
+/// should this one fail: it does not decode in the formats this
 /// build writes, names another library, is signed by the recovery key, fails its signature, does
 /// not decrypt at an epoch no later than this device's, or decrypts to a batch that does not
 /// decode for any reason but those below. One that a later version of the protocol may have
@@ -499,9 +514,9 @@ pub struct SyncReport {
 ///   settles nor retires files. [`Standing::LibraryFull`](crate::Standing::LibraryFull) on an
 ///   append is the same.
 /// - The sync's [`SyncReport`] is lost with the error, though what it applied is kept, and the
-///   conflicts it found are reported by the next sync that returns `Ok`, unless it was a
-///   [`sync_with`] whose [`Apply`] keeps none: they then count as reported, and the application
-///   reads them as they are applied, in [`Apply::apply`].
+///   envelopes it refused and the conflicts it found are reported by the next sync that returns
+///   `Ok`. Only a [`sync_with`] whose [`Apply`] keeps no conflicts leaves none for it: they then
+///   count as reported, and the application reads them as they are applied, in [`Apply::apply`].
 ///
 /// A server over one of its temporary limits refuses with
 /// [`ErrorCode::RateLimited`](fongo_sync_protocol::api::ErrorCode::RateLimited), at whichever
@@ -592,9 +607,9 @@ pub async fn max_envelope<T: Transport>(transport: &T) -> Result<Option<u64>, Er
 /// what it does between transactions, and how it paces them. [`sync`] uses `()`, which keeps every
 /// default.
 ///
-/// [`Apply::apply`] and [`Apply::caught_up`] are given the connection inside a transaction the
-/// client opened, and must neither commit nor roll it back; a savepoint of their own is fine, as
-/// [`Replica::apply`] makes one. Everything they write there is the application's, and is
+/// [`Apply::apply`], [`Apply::refused`] and [`Apply::caught_up`] are given the connection inside a
+/// transaction the client opened, and must neither commit nor roll it back; a savepoint of their
+/// own is fine, as [`Replica::apply`] makes one. Everything they write there is the application's, and is
 /// committed or rolled back with whatever the client writes in that transaction. A write to a
 /// synced table is a local edit like any other, collected by the next apply.
 ///
@@ -704,6 +719,24 @@ pub trait Apply: Send {
     ) -> impl Future<Output = Result<Option<Applied>, Error>> + Send {
         let _ = (conn, replica);
         async { Ok(None) }
+    }
+
+    /// Given the envelopes skipped since the last apply, at most the first 100, in the transaction
+    /// that moves the cursor past them, which it must neither commit nor roll back: nothing reads
+    /// them again, so an application that keeps its own record of what is missing writes it here,
+    /// committed with the cursor or not at all. Called only where there are some, after
+    /// [`Apply::apply`] where that runs in the same transaction, and again with the same ones where
+    /// the transaction fails and is tried once more. When it fails, the sync does, as with
+    /// [`Apply::apply`]. By default it does nothing.
+    ///
+    /// Whatever it does, [`SyncReport::refused`] lists them too.
+    fn refused(
+        &mut self,
+        conn: &mut SqliteConnection,
+        refused: &[Refused],
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        let _ = (conn, refused);
+        async { Ok(()) }
     }
 
     /// Called between two of the sync's write transactions: after one has committed and before
@@ -897,7 +930,7 @@ async fn run<T: Transport, A: Apply>(
     let (caps, clock_offset) = rpc.capabilities_and_offset().await?;
     let started = now();
     let cursor = saved.cursor;
-    let limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
+    let mut limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
     let mut keys = Keys::new(credentials);
     let mut report = SyncReport::default();
     report.files.offered = caps.blobs;
@@ -927,7 +960,8 @@ async fn run<T: Transport, A: Apply>(
         reach: saved.reach,
         stopped: None,
         passing: saved.passing,
-        skipped: None,
+        refused: Vec::new(),
+        refused_total: 0,
     };
     let keeps_conflicts = !settles || apply.keeps_conflicts();
     let mut steps = Steps {
@@ -984,7 +1018,7 @@ async fn run<T: Transport, A: Apply>(
         conn,
         &mut steps,
         &mut keys,
-        limit,
+        &mut limit,
         &mut pull,
         &mut report,
     )
@@ -1193,8 +1227,21 @@ async fn run<T: Transport, A: Apply>(
         }
         merge_reports(&mut report.applied, fields, sets);
     }
-    if let Some(through) = through {
-        // Should this fail, the conflicts stay kept, and the next sync reports them again.
+    let mut refused_through = None;
+    if saved.refused || report.refused_total > 0 {
+        let (mut kept, total, last) = refused::pending(conn, library).await?;
+        refused_through = last;
+        // Another sync may have returned and forgotten this one's meanwhile.
+        for own in std::mem::take(&mut report.refused) {
+            if kept.len() < REFUSALS_LISTED && !kept.contains(&own) {
+                kept.push(own);
+            }
+        }
+        report.refused_total = report.refused_total.max(total).max(kept.len());
+        report.refused = kept;
+    }
+    if through.is_some() || refused_through.is_some() {
+        // Should this fail, they stay kept, and the next sync reports them again.
         let (mut tx, began) = match steps.begin(conn).await {
             Ok(begun) => begun,
             Err(Error::ConnectionUnsound { source }) => {
@@ -1205,7 +1252,17 @@ async fn run<T: Transport, A: Apply>(
                 return Ok(report);
             }
         };
-        match conflicts::forget(&mut tx, library, through).await {
+        let forgotten = async {
+            if let Some(through) = through {
+                conflicts::forget(&mut tx, library, through).await?;
+            }
+            if let Some(through) = refused_through {
+                refused::forget(&mut tx, library, through).await?;
+            }
+            Ok(())
+        }
+        .await;
+        match forgotten {
             Ok(()) => {
                 tx.commit().await?;
                 steps.committed(began);
@@ -1606,9 +1663,12 @@ struct Pull {
     stopped: Option<(u64, Digest32)>,
     /// An envelope the application chose to step past.
     passing: Option<(u64, Digest32)>,
-    /// The first envelope this sync refused or stepped past, until the cursor is stored past it
-    /// with the record that the device skipped it.
-    skipped: Option<u64>,
+    /// The first envelopes this sync refused or stepped past, at most [`REFUSALS_LISTED`], until
+    /// the cursor is stored past them with the record that the device skipped them. Each is at or
+    /// before `read`.
+    refused: Vec<Refused>,
+    /// How many `refused` stands for.
+    refused_total: usize,
 }
 
 impl Pull {
@@ -1655,8 +1715,12 @@ impl Pull {
             } else {
                 None
             };
-            if let Some(seq) = self.skipped.filter(|&seq| seq <= self.read) {
-                files::record_skipped(&mut tx, library, seq).await?;
+            if let Some(first) = self.refused.first() {
+                files::record_skipped(&mut tx, library, first.seq).await?;
+                refused::keep(&mut tx, library, &self.refused, self.refused_total).await?;
+                begin_watch(&mut tx).await?;
+                steps.apply.refused(&mut tx, &self.refused).await?;
+                end_watch(&mut tx).await?;
             }
             if let Some(applied) = &applied {
                 files::take(&mut tx, library, &applied.files, steps.now).await?;
@@ -1694,9 +1758,11 @@ impl Pull {
         steps.committed(began);
         self.landed = None;
         self.moved.clear();
-        if self.skipped.is_some_and(|seq| seq <= self.read) {
-            self.skipped = None;
+        if !self.refused.is_empty() {
             report.files.skipped = true;
+            report.refused_total += std::mem::take(&mut self.refused_total);
+            let room = REFUSALS_LISTED.saturating_sub(report.refused.len());
+            report.refused.extend(self.refused.drain(..).take(room));
         }
         if self.passing.is_some_and(|(seq, _)| seq <= self.read) {
             self.passing = None;
@@ -1713,13 +1779,14 @@ impl Pull {
 
 /// Reads pages after `pull.read` until the log ends, an unlisted signer blocks, an envelope a later
 /// version may have written stops it, or the page limit.
-/// Stores the cursor after each page unless changes are held to be applied together.
+/// Stores the cursor after each page unless changes are held to be applied together. Lowers
+/// `limit` as [`read_fitting`] does.
 async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     rpc: &Rpc<'_, T, N>,
     conn: &mut SqliteConnection,
     steps: &mut Steps<'_, A>,
     keys: &mut Keys<'_>,
-    limit: u32,
+    limit: &mut u32,
     pull: &mut Pull,
     report: &mut SyncReport,
 ) -> Result<(), Error> {
@@ -1770,13 +1837,14 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         let stopped_next = std::mem::take(&mut first) && pull.stopped_at == Some(pull.read + 1);
         // The first page begins with the envelope at the cursor, to see that it is still there.
         let probing = std::mem::take(&mut probe);
-        let limit = match (stopped_next, probing) {
-            (true, false) => 1,
-            (true, true) => 2,
-            (false, _) => limit,
+        let mut least = if probing { 2 } else { 1 };
+        let limit = if stopped_next {
+            &mut least
+        } else {
+            &mut *limit
         };
         let after = if probing { pull.read - 1 } else { pull.read };
-        let page = read_page(rpc, keys.credentials, after, limit).await?;
+        let page = read_fitting(rpc, keys.credentials, after, limit).await?;
         let mut batches = &page.batches[..];
         if probing {
             let Some((at_cursor, rest)) = batches.split_first() else {
@@ -1828,10 +1896,9 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                     pull.held.extend(changes)
                 }
                 Opened::Refused(refused) => {
-                    pull.skipped.get_or_insert(batch.seq);
-                    report.refused_total += 1;
-                    if report.refused.len() < REFUSALS_LISTED {
-                        report.refused.push(refused);
+                    pull.refused_total += 1;
+                    if pull.refused.len() < REFUSALS_LISTED {
+                        pull.refused.push(refused);
                     }
                 }
                 Opened::Unlisted(device) => {
@@ -1930,7 +1997,7 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     conn: &mut SqliteConnection,
     steps: &mut Steps<'_, A>,
     credentials: &Credentials,
-    limit: u32,
+    limit: &mut u32,
     pull: &mut Pull,
     from: u64,
     mut chain: Digest32,
@@ -1940,7 +2007,7 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     let mut last = None;
     while at < pull.read && *pages < MAX_PAGES {
         *pages += 1;
-        let page = read_page(rpc, credentials, at, limit).await?;
+        let page = read_fitting(rpc, credentials, at, limit).await?;
         let before = at;
         for batch in page.batches.iter().take_while(|b| b.seq <= pull.read) {
             let digest = state::digest(&batch.envelope);
@@ -1995,6 +2062,23 @@ async fn read_page<T: Transport, N: Fn() -> u64 + Sync>(
         .map_err(|_| Error::MalformedResponse("a batch page does not decode"))?;
     check_page(&page, after, limit)?;
     Ok(page)
+}
+
+/// [`read_page`], asked for again at half the `limit`, down to one envelope, while the transport
+/// runs out of time for the answer. The lower limit stays for the pages after it, so a link too
+/// slow for a server's pages pays for finding their size once a sync.
+async fn read_fitting<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    after: u64,
+    limit: &mut u32,
+) -> Result<BatchPage, Error> {
+    loop {
+        match read_page(rpc, credentials, after, *limit).await {
+            Err(Error::Transport(e)) if e.is_too_slow() && *limit > 1 => *limit /= 2,
+            page => return page,
+        }
+    }
 }
 
 /// Where `envelope` is among the next few envelopes in the log after `after`, comparing bytes

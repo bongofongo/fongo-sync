@@ -370,6 +370,52 @@ async fn an_identity_declared_over_hundreds_of_rows_recording_no_shape_joins_the
     upgraded_over(150, 64, true).await;
 }
 
+/// An application keeps, in the transaction that reads them, the ids of rows it names from a table
+/// of its own. Each finds its row later, also where the row was given up for another.
+#[tokio::test]
+async fn ids_kept_for_many_rows_find_them_after_two_of_them_become_one() {
+    let mut peer = Peer::new(SCHEMA, registry(false)).await;
+    peer.run(
+        "INSERT INTO series (code, name) VALUES ('c1', 'one'), ('c1', 'two'), ('c2', 'alone')",
+    )
+    .await;
+    peer.push(&mut Vec::new()).await;
+    peer.run("BEGIN IMMEDIATE").await;
+    peer.run("INSERT INTO series (code, name) VALUES ('c3', 'new')")
+        .await;
+    let kept = peer
+        .replica
+        .gids_of(&mut peer.conn, "series", &[1, 2, 3, 4, 9])
+        .await
+        .unwrap();
+    peer.run("COMMIT").await;
+    assert_eq!(kept[3..], [None, None], "a row not collected, and no row");
+    let kept: Vec<_> = kept[..3].iter().map(|gid| gid.unwrap()).collect();
+    assert_ne!(kept[0], kept[1]);
+
+    peer.upgrade(registry(true)).await;
+    peer.run("DELETE FROM series WHERE code = 'c2'").await;
+    peer.push(&mut Vec::new()).await;
+    let row = peer.int("SELECT id FROM series WHERE code = 'c1'").await;
+    let mut found = Vec::new();
+    for gid in &kept {
+        let key = peer.replica.key_for_gid(&mut peer.conn, "series", *gid);
+        found.push(key.await.unwrap());
+    }
+    let key = Some(format!("[{row}]"));
+    assert_eq!(found, [key.clone(), key, None]);
+
+    let now = peer
+        .replica
+        .gids_of(&mut peer.conn, "series", &[row, 3 - row, 3])
+        .await
+        .unwrap();
+    assert!(kept.contains(&now[0].unwrap()));
+    assert_eq!(now[1..], [None, None], "a row given up, and one removed");
+    let unknown = peer.replica.gids_of(&mut peer.conn, "no_such", &[1, 2]);
+    assert_eq!(unknown.await.unwrap(), [None, None]);
+}
+
 /// A series the upgrade joins to another, whose row a table outside the registry holds so that
 /// it cannot be removed, stands on with its own id in its mapping. Asked with others, in any
 /// order, its id names the group, as asked alone: the checks here name references through

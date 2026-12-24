@@ -12,6 +12,7 @@ fongo-sync-client = { path = "../client" }
 # size on the wire is its size.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tracing = "0.1"
 url = "2.5"
 
@@ -19,5 +20,4 @@ url = "2.5"
 # Turns decompression on in reqwest for the tests, as another crate in an application's build may,
 # so they show the transport turns it off itself.
 reqwest = { version = "0.12", default-features = false, features = ["gzip", "deflate"] }
-tokio = { workspace = true, features = ["time"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

@@ -160,23 +160,42 @@ async fn setting(world: &World) -> (SqliteConnection, Replica, Vec<Change>) {
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Apply,
+    /// An apply in which one table refuses a delete after another cascaded from it, so that it
+    /// is undone and starts again.
+    Refused,
     Collect,
+}
+
+/// [`setting`], with what makes `op` do what it says.
+async fn setting_for(op: Op) -> (SqliteConnection, Replica, Vec<Change>) {
+    let (mut conn, replica, batch) = setting(&World::new(7)).await;
+    if matches!(op, Op::Refused) {
+        for sql in [
+            "CREATE TABLE pins (note_id INTEGER REFERENCES notes(id) ON DELETE RESTRICT)",
+            "CREATE TABLE seen (note_id INTEGER REFERENCES notes(id) ON DELETE CASCADE)",
+            "INSERT INTO pins SELECT id FROM notes WHERE body = 'slow'",
+            "INSERT INTO seen SELECT id FROM notes WHERE body = 'slow'",
+        ] {
+            run(&mut conn, sql).await;
+        }
+    }
+    (conn, replica, batch)
 }
 
 async fn perform(op: Op, replica: &Replica, conn: &mut SqliteConnection, batch: &[Change]) -> bool {
     match op {
-        Op::Apply => replica.apply(conn, batch).await.is_ok(),
+        Op::Apply | Op::Refused => replica.apply(conn, batch).await.is_ok(),
         Op::Collect => replica.collect(conn).await.is_ok(),
     }
 }
 
 async fn every_statement(op: Op) -> u64 {
-    let (mut conn, replica, batch) = setting(&World::new(7)).await;
+    let (mut conn, replica, batch) = setting_for(op).await;
     assert!(perform(op, &replica, &mut conn, &batch).await);
     let expected = shown(&mut conn).await;
     let mut n = 1;
     loop {
-        let (mut conn, replica, batch) = setting(&World::new(7)).await;
+        let (mut conn, replica, batch) = setting_for(op).await;
         let before = dump(&mut conn).await;
         let statements = Statements::watch(&mut conn).await;
         statements.stop_at(n);
@@ -208,6 +227,16 @@ async fn an_apply_stopped_at_any_statement_changes_nothing_and_completes_when_ru
     let statements = every_statement(Op::Apply).await;
     eprintln!("apply: {statements} statements");
     assert!(statements > 50, "{statements}");
+}
+
+#[tokio::test]
+async fn an_apply_starting_again_stopped_at_any_statement_changes_nothing() {
+    let (mut conn, replica, batch) = setting_for(Op::Refused).await;
+    let statements = Statements::watch(&mut conn).await;
+    assert_eq!(replica.apply(&mut conn, &batch).await.unwrap().waiting, 1);
+    assert!(statements.started("ROLLBACK TO fongo_write") > 0);
+    let statements = every_statement(Op::Refused).await;
+    eprintln!("an apply starting again: {statements} statements");
 }
 
 #[tokio::test]

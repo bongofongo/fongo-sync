@@ -1,11 +1,12 @@
-.PHONY: check release-check deep bench speed speed-bench fmt-check lint doc deny advisories test test-sqlite test-sqlite-app test-sqlite-pair test-sqlite-reals wasm lean lean-diff
+.PHONY: check release-check deep bench speed speed-bench fmt-check lint doc deny advisories test test-sqlite test-sqlite-app test-sqlite-pair test-sqlite-reals wasm msrv lean lean-diff
 
 LAKE := $(shell command -v lake || echo $(HOME)/.elan/bin/lake)
 
 check: fmt-check lint doc deny test wasm lean lean-diff
 
-# Before a release: what `check` runs, and the speed suite.
-release-check: check speed
+# Before a release: what `check` runs, the oldest Rust each crate declares, the speed suite, and
+# last, so that an open advisory keeps none of these from running, the security advisories.
+release-check: check msrv speed advisories
 
 fmt-check:
 	cargo fmt --all --check
@@ -23,8 +24,9 @@ deny:
 		|| { echo 'make deny needs cargo-deny: cargo install cargo-deny --locked' >&2; exit 1; }
 	cargo deny check bans licenses sources
 
-# Security advisories against Cargo.lock. Not part of `check`: the advisory database changes
-# without this repository changing.
+# Security advisories against Cargo.lock. Part of `release-check` and not of `check`: the advisory
+# database changes without this repository changing, and would fail a change for a reason its
+# author cannot fix.
 advisories:
 	@cargo deny --version >/dev/null 2>&1 \
 		|| { echo 'make advisories needs cargo-deny: cargo install cargo-deny --locked' >&2; exit 1; }
@@ -96,6 +98,20 @@ test-sqlite-pair: $(SQLITE_LIB)/libsqlite3.a
 
 wasm:
 	cargo build -p fongo-sync-protocol --target wasm32-unknown-unknown --locked
+
+# Each crate checked by the oldest Rust it declares: the `rust-version` of its own manifest, or
+# the workspace's where it takes that one. Not part of `check`: it compiles every dependency
+# again under each of those toolchains.
+RUST_VERSION := sed -n 's/^rust-version = "\(.*\)"/\1/p'
+msrv:
+	@set -e; workspace=$$($(RUST_VERSION) Cargo.toml); \
+	for manifest in crates/*/Cargo.toml; do \
+		version=$$($(RUST_VERSION) $$manifest); version=$${version:-$$workspace}; \
+		rustup run $$version cargo --version >/dev/null 2>&1 \
+			|| { echo "make msrv needs Rust $$version: rustup toolchain install $$version --profile minimal" >&2; exit 1; }; \
+		echo "$$manifest under Rust $$version"; \
+		cargo +$$version check --locked --all-features --manifest-path $$manifest; \
+	done
 
 # The long runs: the core's property tests on a new seed and its work and simulation suites at
 # more cases, the adapter's property tests at thousands of cases and the exhaustive test at larger

@@ -8,9 +8,10 @@
 //! so that the application can ask for an update; a build that reads it continues from there.
 //! [`step_past`] gives up one such envelope, for one that no build will read.
 //!
-//! The crate picks no HTTP client and no async runtime. An application implements [`Transport`]
-//! over whatever HTTP client it uses; every request and response is plain bytes and headers, and
-//! every future this crate returns is `Send`.
+//! The crate picks no HTTP client. An application implements [`Transport`] over whatever HTTP
+//! client it uses; every request and response is plain bytes and headers, and every future this
+//! crate returns is `Send`. Storage goes through sqlx, which the workspace builds with its
+//! `runtime-tokio` feature.
 //!
 //! Secrets live in [`Credentials`], which the application keeps wherever it keeps secrets and
 //! passes in on each call. This crate never writes them to disk or to the database, and never
@@ -55,7 +56,8 @@
 //!
 //! A store that cannot serve a file now, as when the folder holding it is away, answers
 //! [`StoreError::not_now`] for it: a transfer run leaves that file due as it was, with its
-//! progress, sets nothing aside and starts no backoff, and takes the next file in its place.
+//! progress, sets nothing aside and starts no backoff, and takes the next file in its place. One
+//! with no room to write to answers [`StoreError::full`], which ends the run in the same way.
 //!
 //! Whether a file is fetched as it appears or only on request is a property of its field in the
 //! registry ([`fongo_sync_sqlite::Fetch`]). A file fetched on demand and never asked for has no
@@ -193,6 +195,7 @@ mod library;
 mod moving;
 mod notify;
 mod queue;
+mod refused;
 mod rpc;
 mod standing;
 mod state;

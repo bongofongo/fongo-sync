@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use fongo_sync_app::{
     Config, Library, NOTICES_KEPT_PER_KIND, Notice, NoticesError, SyncError, Synced, Told, Unseen,
 };
-use fongo_sync_client::Credentials;
 use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
+use fongo_sync_client::{Credentials, Refusal};
 use fongo_sync_testkit::{Endpoint, TestServer, join, new_library};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
@@ -538,6 +538,68 @@ async fn a_round_cannot_claim_success_with_a_stale_report() {
     .await;
     b.sync(&server).await.unwrap();
     assert_eq!(b.count("SELECT count(*) FROM books").await, 1);
+}
+
+/// An envelope damaged on the server is never read again, so what is told of it is kept with the
+/// cursor past it: it outlives a round whose send is refused and a report that could not be saved,
+/// is there after a restart, and once seen is not told again.
+#[tokio::test]
+async fn a_damaged_envelope_is_told_once_whatever_the_round_and_the_restart_after_it_do() {
+    let (server, a, b) = two_shelves("refused", 1).await;
+    let mut damaged = server.envelopes()[0].clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    server.append_raw(&damaged);
+    let told = Told::Refused {
+        seq: 2,
+        device: Some(a.credentials.device_id()),
+        why: Refusal::BadSignature,
+    };
+    b.exec("INSERT INTO books (title) VALUES ('Romola')").await;
+    server.refuse_appends(Some(ErrorCode::NotEntitled));
+    assert!(b.sync(&server).await.is_err());
+    let reopened = open(b.dir.clone(), b.credentials.clone()).await;
+    let [notice] = &reopened.notices().await[..] else {
+        panic!("{:?}", reopened.notices().await);
+    };
+    assert_eq!((&notice.told, notice.seen), (&told, false));
+    assert_eq!(reopened.unseen().await, 1);
+
+    reopened.library.mark_seen(&[notice.shown()]).await.unwrap();
+    server.refuse_appends(None);
+    // The round that succeeds reports the refusal, but has nothing new to tell.
+    let synced = reopened.sync(&server).await.unwrap();
+    assert_eq!(synced.last().unwrap().refused_total, 1);
+    reopened.sync(&server).await.unwrap();
+    let after = reopened.notices().await;
+    assert_eq!(after.len(), 1);
+    assert_eq!((after[0].shown(), after[0].seen), (notice.shown(), true));
+
+    // Another is told though the round's report is lost after the client gave it.
+    server.append_raw(b"\x01junk");
+    reopened
+        .exec(
+            "CREATE TRIGGER reject_report BEFORE UPDATE ON fongo_app_meta
+             WHEN NEW.key = 'found' BEGIN SELECT RAISE(ABORT, 'report failed'); END",
+        )
+        .await;
+    let failed = reopened.sync(&server).await;
+    assert!(matches!(failed, Err(SyncError::Report(_))), "{failed:?}");
+    let unread = reopened.library.unseen_notices_page(None, 9).await.unwrap();
+    assert!(
+        matches!(
+            &unread[..],
+            [Notice {
+                told: Told::Refused {
+                    seq: 4,
+                    device: None,
+                    why: Refusal::Malformed
+                },
+                ..
+            }]
+        ),
+        "{unread:?}"
+    );
 }
 
 /// A copy of this database syncing as this device is told.

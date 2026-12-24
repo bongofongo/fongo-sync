@@ -1,9 +1,9 @@
 use std::fmt::Write as _;
 
-use fongo_sync_client::SyncReport;
-use fongo_sync_client::protocol::LibraryId;
+use fongo_sync_client::protocol::{DeviceId, LibraryId};
 use fongo_sync_client::sqlite::core::Gid;
 use fongo_sync_client::sqlite::{Applied, Collected, Held, Registry, TooLarge, Unsendable, Unsent};
+use fongo_sync_client::{Refusal, Refused, SyncReport};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection, Row};
@@ -73,6 +73,28 @@ pub enum Told {
     /// copy of this database, such as a backup restored, syncs as this device; otherwise two
     /// copies of another device's database sync as that device.
     Copied { node: Gid, here: bool },
+    /// An envelope the server served was skipped, as the client's
+    /// [`Refused`](fongo_sync_client::Refused) reports it: changes one device sent could not be
+    /// read here and are missing on this device until they are sent again. The other devices may
+    /// have read them. It is told once for each place `seq` in a library's log, and stays seen
+    /// once marked.
+    ///
+    /// `device` is the device the envelope names as its author, `None` where not even that could
+    /// be read. Where `why` is anything but [`Refusal::Undecryptable`], [`Refusal::Malformed`] or
+    /// [`Refusal::SteppedPast`] no signature vouches for it: say that the changes claim to come
+    /// from that device, not that they do.
+    ///
+    /// Nothing this device can call brings the changes back, and what they were is not known.
+    /// The application can tell the user which device to look at. The changes come when the same
+    /// fields are edited again on a device that has them; when such a device resolves a
+    /// [`LogFault`](fongo_sync_client::LogFault) of its own with
+    /// [`resend_all`](fongo_sync_client::resend_all), which refuses to run without one; or when
+    /// the devices move to a new library, as each then sends everything it holds.
+    Refused {
+        seq: u64,
+        device: Option<DeviceId>,
+        why: Refusal,
+    },
     /// Claiming, settling or retiring files stopped short, after the rows were exchanged.
     FilesFailed { message: String },
     /// The device's secrets are kept where its credential store would rather not keep them, as
@@ -293,6 +315,11 @@ enum Stored {
         node: String,
         here: bool,
     },
+    Refused {
+        seq: u64,
+        device: Option<String>,
+        why: String,
+    },
     FilesFailed {
         message: String,
     },
@@ -358,6 +385,33 @@ fn unsent_from(name: &str) -> Option<Unsent> {
         "key_not_utf8" => Some(Unsent::KeyNotUtf8),
         _ => None,
     }
+}
+
+fn refusal_name(why: Refusal) -> &'static str {
+    match why {
+        Refusal::Malformed => "malformed",
+        Refusal::WrongLibrary => "wrong_library",
+        Refusal::RecoveryKey => "recovery_key",
+        Refusal::UnknownDevice => "unknown_device",
+        Refusal::BadSignature => "bad_signature",
+        Refusal::Undecryptable => "undecryptable",
+        Refusal::SteppedPast => "stepped_past",
+        _ => "other",
+    }
+}
+
+fn refusal_from(name: &str) -> Option<Refusal> {
+    [
+        Refusal::Malformed,
+        Refusal::WrongLibrary,
+        Refusal::RecoveryKey,
+        Refusal::UnknownDevice,
+        Refusal::BadSignature,
+        Refusal::Undecryptable,
+        Refusal::SteppedPast,
+    ]
+    .into_iter()
+    .find(|&why| refusal_name(why) == name)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -464,6 +518,15 @@ impl Telling {
                     here,
                 },
             ),
+            Told::Refused { seq, device, why } => (
+                "refused".to_string(),
+                seq.to_string(),
+                Stored::Refused {
+                    seq,
+                    device: device.map(|d| hex(&d.0)),
+                    why: refusal_name(why).to_string(),
+                },
+            ),
             Told::FilesFailed { message } => (
                 "files_failed".to_string(),
                 String::new(),
@@ -561,6 +624,14 @@ fn told_from(stored: Stored) -> Option<Told> {
         Stored::Copied { node, here } => Told::Copied {
             node: Gid::from_hex(&node)?,
             here,
+        },
+        Stored::Refused { seq, device, why } => Told::Refused {
+            seq,
+            device: match device {
+                Some(device) => Some(DeviceId(unhex(&device)?.try_into().ok()?)),
+                None => None,
+            },
+            why: refusal_from(&why)?,
         },
         Stored::FilesFailed { message } => Told::FilesFailed { message },
         Stored::SecretsInFile => Told::SecretsInFile,
@@ -687,6 +758,24 @@ pub(crate) fn of_collected(collected: &Collected) -> Vec<Telling> {
     too_large(&collected.too_large, &mut out);
     unsendable(&collected.unsendable, &mut out);
     out
+}
+
+/// What the envelopes one transaction skipped tell, kept in it. A place in the log is told once,
+/// though the log is read again from its start; another library's log has places of its own.
+pub(crate) fn of_refused(refused: &[Refused], library: LibraryId) -> Vec<Telling> {
+    refused
+        .iter()
+        .map(|one| {
+            let told = Told::Refused {
+                seq: one.seq,
+                device: one.device,
+                why: one.reason,
+            };
+            let mut telling = Telling::of(&told, Again::Keep);
+            telling.key = serde_json::json!([hex(&library.0), one.seq]).to_string();
+            telling
+        })
+        .collect()
 }
 
 /// What a round that succeeded tells beyond its applies: its conflicts as it leaves them, which
@@ -1126,9 +1215,10 @@ impl<H: Hooks> Library<H> {
     /// collection, even offline, what syncs of this library told on this device
     /// in any process, and what the application told ([`Library::tell`]), each kind
     /// kept to [`NOTICES_KEPT_PER_KIND`]. Each is kept in the transaction that found it: an
-    /// apply's conflicts with the apply, so that none is lost to a round that fails later, and
-    /// what a round found as a whole once it has succeeded. Leaving sync forgets them. One a
-    /// newer build told, of a kind this build does not know, is left out.
+    /// apply's conflicts with the apply, and an envelope skipped with the client's cursor past it,
+    /// so that none is lost to a round that fails later, and what a round found as a whole once it
+    /// has succeeded. Leaving sync forgets them. One a newer build told, of a kind this build does
+    /// not know, is left out.
     ///
     /// They are kept in two tables of the database, `fongo_app_notices` and `fongo_app_meta`,
     /// which an open of a synced library, a create, a join or the first telling lays down. Their
@@ -1795,6 +1885,46 @@ mod tests {
         assert_eq!(both.len(), 2);
         assert_eq!(both[1], before[0]);
         assert!(!both[0].seen);
+    }
+
+    #[tokio::test]
+    async fn every_reason_an_envelope_is_refused_for_is_told_once_in_each_library() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let refused: Vec<Refused> = [
+            Refusal::Malformed,
+            Refusal::WrongLibrary,
+            Refusal::RecoveryKey,
+            Refusal::UnknownDevice,
+            Refusal::BadSignature,
+            Refusal::Undecryptable,
+            Refusal::SteppedPast,
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(reason, seq)| Refused {
+            seq,
+            device: (seq > 1).then_some(DeviceId([0xab; 16])),
+            reason,
+        })
+        .collect();
+        for library in [LibraryId([1; 16]), LibraryId([2; 16])] {
+            let tellings = of_refused(&refused, library);
+            let rev = keep(&mut conn, &tellings, 1).await.unwrap().unwrap();
+            assert_eq!(keep(&mut conn, &tellings, 2).await.unwrap(), None);
+            let mut told = list(&mut conn, None, 99, Listing::All).await.unwrap();
+            told.retain(|n| n.rev == rev);
+            told.reverse();
+            let want: Vec<Told> = refused
+                .iter()
+                .map(|r| Told::Refused {
+                    seq: r.seq,
+                    device: r.device,
+                    why: r.reason,
+                })
+                .collect();
+            let told: Vec<Told> = told.into_iter().map(|n| n.told).collect();
+            assert_eq!(told, want);
+        }
     }
 
     async fn count_instructions(conn: &mut SqliteConnection) -> Arc<AtomicUsize> {

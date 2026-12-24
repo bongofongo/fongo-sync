@@ -1293,6 +1293,129 @@ async fn a_join_adopts_the_rows_here_and_a_lost_answer_is_repeated() {
     assert_eq!(second.titles().await, ["Middlemarch", "Romola"]);
 }
 
+/// Two devices of one library that both hold "Adam Bede", "Middlemarch" and "Romola", the second
+/// then removed by the first. The removed one edits all the same, as does the other.
+async fn removed_with_edits(server: &TestServer, name: &str) -> (Shelf, Shelf) {
+    server.offer_removal(true);
+    let a = shelf(
+        &format!("{name}-a"),
+        &["Adam Bede", "Middlemarch", "Romola"],
+    )
+    .await;
+    let b = shelf(&format!("{name}-b"), &[]).await;
+    let created = a.create(server).await.unwrap();
+    a.sync(server).await.unwrap();
+    let joined = b
+        .join(server, &created.credentials.recovery_code())
+        .await
+        .unwrap();
+    b.sync(server).await.unwrap();
+    assert_eq!(b.titles().await, ["Adam Bede", "Middlemarch", "Romola"]);
+    fongo_sync_client::remove_device(
+        server,
+        &created.credentials,
+        joined.credentials.device_id(),
+        || server.time(),
+    )
+    .await
+    .unwrap();
+    for (shelf, edits) in [
+        (
+            &b,
+            &[
+                "INSERT INTO books (title) VALUES ('Felix Holt')",
+                "UPDATE books SET title = 'Middlemarch, 1871' WHERE title = 'Middlemarch'",
+                "DELETE FROM books WHERE title = 'Adam Bede'",
+            ][..],
+        ),
+        (&a, &["INSERT INTO books (title) VALUES ('Silas Marner')"]),
+    ] {
+        let mut conn = shelf.conn().await;
+        for sql in edits {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+    }
+    let refused = b.sync(server).await.unwrap_err();
+    assert!(
+        matches!(&refused, SyncError::Client(e)
+            if e.standing() == Some(fongo_sync_client::Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+    (a, b)
+}
+
+/// The way back for a removed device: registering its stored credentials again, once the user gave
+/// the code they show, restores its key, and its next sync sends every edit it made meanwhile.
+#[tokio::test]
+async fn a_removed_device_rejoins_with_its_stored_credentials_and_loses_no_edit() {
+    let server = TestServer::new();
+    let (a, b) = removed_with_edits(&server, "rejoin").await;
+    let stored = b.store.kept().unwrap();
+    let code = stored.credentials.recovery_code();
+
+    // Neither a mistyped code nor another library's passes the check, and nothing is asked.
+    assert!(Credentials::for_recovery_code("not a code").is_err());
+    let other = Credentials::for_new_library().unwrap().recovery_code();
+    let of = |code: &str| Credentials::for_recovery_code(code).unwrap().library_id();
+    assert_ne!(of(&other), stored.credentials.library_id());
+    assert_eq!(of(&code), stored.credentials.library_id());
+    // A join is for a library that does not sync.
+    let join = b.join(&server, &code).await;
+    assert!(
+        matches!(join, Err(MembershipError::AlreadySyncs)),
+        "{join:?}"
+    );
+    assert!(b.sync(&server).await.is_err(), "still removed");
+
+    // The second time the device is not removed, and nothing changes.
+    for _ in 0..2 {
+        let rejoined =
+            fongo_sync_client::join_library_with(&server, &stored.credentials, || server.time())
+                .await
+                .unwrap();
+        assert!(rejoined.proof_kept, "{rejoined:?}");
+        for shelf in [&b, &a, &b] {
+            shelf.sync(&server).await.unwrap();
+        }
+        assert_eq!(server.devices(), 2, "the same device, restored");
+        for shelf in [&a, &b] {
+            assert_eq!(
+                shelf.titles().await,
+                ["Felix Holt", "Middlemarch, 1871", "Romola", "Silas Marner"]
+            );
+        }
+    }
+}
+
+/// Leaving and joining again is no way back for a removed device: it comes as a new one, whose
+/// rows stand beside the library's and whose unsent edits and deletions of those are not made.
+#[tokio::test]
+async fn a_removed_device_that_leaves_and_joins_again_duplicates_its_rows() {
+    let server = TestServer::new();
+    let (a, b) = removed_with_edits(&server, "leave-join").await;
+    let code = b.store.kept().unwrap().credentials.recovery_code();
+    b.library.leave(&b.store).await.unwrap();
+    b.join(&server, &code).await.unwrap();
+    for shelf in [&b, &a, &b] {
+        shelf.sync(&server).await.unwrap();
+    }
+    assert_eq!(server.devices(), 3);
+    for shelf in [&a, &b] {
+        assert_eq!(
+            shelf.titles().await,
+            [
+                "Adam Bede",
+                "Felix Holt",
+                "Middlemarch",
+                "Middlemarch, 1871",
+                "Romola",
+                "Romola",
+                "Silas Marner"
+            ]
+        );
+    }
+}
+
 /// A library that syncs is neither created nor joined again, and nothing is asked.
 #[tokio::test]
 async fn a_library_that_syncs_is_not_created_or_joined_again() {

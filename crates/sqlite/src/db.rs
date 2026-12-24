@@ -20,6 +20,18 @@ pub(crate) enum ApplicationWrite {
     Refused(i32),
 }
 
+/// How an operation makes its writes to the application's tables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writes {
+    /// As they are. SQLite undoes a write it refuses, but does not always show that it did.
+    Plain,
+    /// As they are, and one was refused after it changed something, or left a deferred foreign
+    /// key violated: the operation is undone and starts again with each write apart.
+    Repeat,
+    /// Each in a savepoint of its own, so that undoing one is certain.
+    Apart,
+}
+
 pub(crate) struct Db {
     raw: NonNull<ffi::sqlite3>,
     statements: RefCell<HashMap<String, NonNull<ffi::sqlite3_stmt>>>,
@@ -31,6 +43,7 @@ pub(crate) struct Db {
     /// In a debug build, the rows changed by statements that may write the facts, and the
     /// rollbacks, which may undo such writes; see [`Db::facts_written`].
     facts_written: Cell<u64>,
+    writes: Cell<Writes>,
 }
 
 impl Db {
@@ -43,6 +56,7 @@ impl Db {
             failed: RefCell::new(None),
             altered: Cell::new(0),
             facts_written: Cell::new(0),
+            writes: Cell::new(Writes::Plain),
         }
     }
 
@@ -341,8 +355,10 @@ impl Db {
         });
         if outcome.is_err() {
             // An interrupted statement may already have ended the transaction, so neither
-            // statement is required to succeed.
-            let _ = self.exec_unchecked("ROLLBACK TO fongo");
+            // statement is required to succeed. Work not known to be undone must not run again.
+            if self.exec_unchecked("ROLLBACK TO fongo").is_err() {
+                self.writes.set(Writes::Plain);
+            }
             let _ = self.exec_unchecked("RELEASE fongo");
         }
         outcome
@@ -350,17 +366,44 @@ impl Db {
 
     /// [`Db::atomically`], taking the write lock first when no transaction is open, so that while
     /// another connection writes it waits in the busy handler rather than fail at its first write.
-    pub(crate) fn atomically_writing<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+    /// `work` may run twice, the first run undone; see [`Db::write_application`].
+    pub(crate) fn atomically_writing<T>(&self, work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
         if self.in_transaction() {
-            return self.atomically(work);
+            return self.repeating(work);
         }
         self.exec("BEGIN IMMEDIATE", &[])?;
         let outcome = self
-            .atomically(work)
+            .repeating(work)
             .and_then(|out| self.exec("COMMIT", &[]).map(|_| out));
         if outcome.is_err() {
             let _ = self.exec_unchecked("ROLLBACK");
         }
+        outcome
+    }
+
+    /// [`Db::atomically`], and once more, with each application write apart, if the first run
+    /// was undone for a write that only that can undo alone. A first run that succeeded, whatever
+    /// refusal it passed over, was not undone and must not run again. The mode is this call's
+    /// alone: it starts with writes as they are and puts back what it found.
+    fn repeating<T>(&self, mut work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
+        let found = self.writes.replace(Writes::Plain);
+        let owing = self.owes_parents();
+        let mut outcome = self.atomically(|db| {
+            let out = work(db)?;
+            if !owing && self.owes_parents() {
+                self.writes.set(Writes::Repeat);
+                return Err(Error::Sqlite {
+                    code: ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
+                    message: "a deferred foreign key is violated".into(),
+                });
+            }
+            Ok(out)
+        });
+        if outcome.is_err() && self.writes.get() == Writes::Repeat && self.in_transaction() {
+            self.writes.set(Writes::Apart);
+            outcome = self.atomically(&mut work);
+        }
+        self.writes.set(found);
         outcome
     }
 
@@ -374,49 +417,95 @@ impl Db {
         unsafe { ffi::sqlite3_total_changes64(self.raw.as_ptr()) }
     }
 
-    /// Only a clean refusal can leave a row waiting. RAISE(FAIL), RAISE(ABORT)
-    /// and RAISE(ROLLBACK) share a result code. FAIL can keep earlier writes
-    /// of the statement, including a trigger's writes, and ROLLBACK ends the
-    /// transaction. Return the original error in either case. SQLite can count
-    /// trigger work even when ABORT undoes it, so err on the side of rollback.
+    /// Whether a deferred foreign key is violated, which would fail a COMMIT now. It runs no
+    /// statement. SQLite says whether there is any, not how many.
+    fn owes_parents(&self) -> bool {
+        let (mut now, mut highest) = (0, 0);
+        // SAFETY: the handle is open and used by this thread only; both numbers outlive the call.
+        unsafe {
+            ffi::sqlite3_db_status(
+                self.raw.as_ptr(),
+                ffi::SQLITE_DBSTATUS_DEFERRED_FKS,
+                &mut now,
+                &mut highest,
+                0,
+            );
+        }
+        now != 0
+    }
+
+    /// Writes to an application's table. A refused write leaves its row waiting, so all it did
+    /// must be undone first. SQLite undoes a statement that a constraint refuses, but
+    /// RAISE(FAIL) and ON CONFLICT FAIL keep what the statement wrote before them, and the count
+    /// of changes takes in work that was undone. So a refusal is known to be clean only where
+    /// that count stood still, or a foreign key was violated, which always aborts the statement.
+    /// Otherwise the operation starts again with a savepoint around each write, which no other
+    /// operation pays for.
+    ///
+    /// Apart, a write that leaves a deferred foreign key violated is refused too, as COMMIT
+    /// would otherwise fail for it; with writes as they are, [`Db::repeating`] finds that one
+    /// did once a later write has had the chance to mend it. Where one was violated before the
+    /// write, nothing tells whether it added another, and it stands.
+    ///
+    /// A trigger that fails after changes were made still ends the operation with its error, as
+    /// RAISE(ROLLBACK), which ends the transaction, always does.
     pub(crate) fn write_application(
         &self,
         sql: &str,
         params: &[Value],
     ) -> Result<ApplicationWrite> {
-        let before = self.total_changes();
-        match self.exec(sql, params) {
-            Ok(n) => Ok(ApplicationWrite::Changed(n)),
-            Err(Error::Sqlite { code, .. })
-                if matches!(
-                    code & 0xff,
-                    ffi::SQLITE_CONSTRAINT
-                        | ffi::SQLITE_ERROR
-                        | ffi::SQLITE_TOOBIG
-                        | ffi::SQLITE_MISMATCH
-                        | ffi::SQLITE_RANGE
-                ) && self.in_transaction()
-                    // A foreign-key violation always aborts the statement, even
-                    // when SQLite counted work it rolled back (e.g. a delete).
-                    && (code == ffi::SQLITE_CONSTRAINT_FOREIGNKEY || self.total_changes() == before) =>
-            {
-                Ok(ApplicationWrite::Refused(code))
-            }
-            Err(e) => Err(e),
+        let apart = self.writes.get() == Writes::Apart;
+        if apart {
+            self.exec("SAVEPOINT fongo_write", &[])?;
         }
+        let owing = self.owes_parents();
+        let before = self.total_changes();
+        let written = match self.exec(sql, params) {
+            Ok(_) if apart && !owing && self.owes_parents() => {
+                ApplicationWrite::Refused(ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
+            }
+            Ok(n) => ApplicationWrite::Changed(n),
+            Err(e) => {
+                let Error::Sqlite { code, message } = &e else {
+                    return Err(e);
+                };
+                if !refuses(*code) || !self.in_transaction() {
+                    return Err(e);
+                }
+                let clean =
+                    *code == ffi::SQLITE_CONSTRAINT_FOREIGNKEY || self.total_changes() == before;
+                if !clean && !by_constraint(*code, message) {
+                    return Err(e);
+                }
+                if !clean && !apart {
+                    self.writes.set(Writes::Repeat);
+                    return Err(e);
+                }
+                ApplicationWrite::Refused(*code)
+            }
+        };
+        if apart {
+            if matches!(written, ApplicationWrite::Refused(_)) {
+                self.exec("ROLLBACK TO fongo_write", &[])?;
+            }
+            self.exec("RELEASE fongo_write", &[])?;
+        }
+        Ok(written)
     }
 
     fn exec_unchecked(&self, sql: &str) -> Result<()> {
         let stmt = self.statement(sql)?;
         // SAFETY: the statement is prepared and takes no parameters.
+        let done = unsafe { ffi::sqlite3_step(stmt.as_ptr()) } == ffi::SQLITE_DONE;
+        let outcome = if done { Ok(()) } else { Err(self.failure()) };
+        // SAFETY: resetting a statement that failed returns its error again, already read.
         unsafe {
-            ffi::sqlite3_step(stmt.as_ptr());
             ffi::sqlite3_reset(stmt.as_ptr());
         }
         if cfg!(debug_assertions) {
             self.note_facts_written(sql, stmt.as_ptr());
         }
-        Ok(())
+        outcome
     }
 
     /// Counts what `sql`, just run as `stmt`, may have changed of the facts: the rows it changed
@@ -456,6 +545,27 @@ impl Drop for Db {
             }
         }
     }
+}
+
+/// Whether SQLite failed a write for what it wrote, rather than for the state of the database.
+fn refuses(code: c_int) -> bool {
+    matches!(
+        code & 0xff,
+        ffi::SQLITE_CONSTRAINT
+            | ffi::SQLITE_ERROR
+            | ffi::SQLITE_TOOBIG
+            | ffi::SQLITE_MISMATCH
+            | ffi::SQLITE_RANGE
+    )
+}
+
+/// Whether a constraint of a table refused a write, rather than a trigger. SQLite makes ON DELETE
+/// RESTRICT a trigger of its own, so only the message tells it from an application's RAISE. One
+/// that raises that message has its write undone like any other.
+fn by_constraint(code: c_int, message: &str) -> bool {
+    code & 0xff == ffi::SQLITE_CONSTRAINT
+        && (code != ffi::SQLITE_CONSTRAINT_TRIGGER
+            || message.eq_ignore_ascii_case("FOREIGN KEY constraint failed"))
 }
 
 /// A kernel value as stored: references as their 16 bytes, NaN as its bits (SQLite would store
@@ -522,4 +632,81 @@ pub(crate) fn quoted(name: &str) -> String {
 /// a temporary table of the same name would otherwise hide.
 pub(crate) fn main_table(name: &str) -> String {
     format!("main.\"{name}\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::{Connection, SqliteConnection};
+
+    use super::*;
+    use crate::replica::with_db;
+
+    /// A parent whose delete is refused only after a cascade ran, and a child whose key is
+    /// checked at COMMIT.
+    async fn refusing() -> SqliteConnection {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        for sql in [
+            "CREATE TABLE items (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE history (item INTEGER REFERENCES items(id) ON DELETE CASCADE)",
+            "CREATE TABLE loans (item INTEGER REFERENCES items(id) ON DELETE RESTRICT)",
+            "CREATE TABLE seen (item INTEGER REFERENCES items(id) ON DELETE CASCADE)",
+            "CREATE TABLE later (item INTEGER REFERENCES items(id) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE log (n INTEGER)",
+            "INSERT INTO items VALUES (1)",
+            "INSERT INTO history VALUES (1)",
+            "INSERT INTO loans VALUES (1)",
+            "INSERT INTO seen VALUES (1)",
+        ] {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        conn
+    }
+
+    fn count(db: &Db, table: &str) -> i64 {
+        let rows = db.query(&format!("SELECT count(*) FROM {table}"), &[]);
+        as_int(&rows.unwrap()[0][0]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_operation_that_kept_its_work_despite_a_refusal_does_not_run_again() {
+        let mut conn = refusing().await;
+        with_db(&mut conn, |db| {
+            db.atomically_writing(|db| {
+                db.exec("INSERT INTO log VALUES (1)", &[])?;
+                let _ = db.write_application("DELETE FROM items", &[]);
+                Ok(())
+            })?;
+            assert_eq!(count(db, "log"), 1, "applied once");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_operation_after_one_that_ran_again_makes_its_writes_as_they_are() {
+        let mut conn = refusing().await;
+        with_db(&mut conn, |db| {
+            let mut runs = 0;
+            let refused = db.atomically_writing(|db| {
+                runs += 1;
+                db.write_application("DELETE FROM items", &[])
+            })?;
+            assert!(matches!(refused, ApplicationWrite::Refused(_)));
+            assert_eq!(runs, 2);
+            // The first write leaves a deferred key violated, which the second mends.
+            db.atomically_writing(|db| {
+                for sql in [
+                    "INSERT INTO later VALUES (2)",
+                    "INSERT INTO items VALUES (2)",
+                ] {
+                    let written = db.write_application(sql, &[])?;
+                    assert!(matches!(written, ApplicationWrite::Changed(1)), "{sql}");
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    }
 }

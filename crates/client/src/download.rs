@@ -56,7 +56,7 @@ use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
     DAY, FetchModes, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, begin_transfer,
-    file_failure, not_now, read_count, refused, store_error, write,
+    file_failure, not_now, read_count, refused, server_failure, store_error, write,
 };
 use crate::transport::Transport;
 
@@ -275,7 +275,7 @@ async fn claim(
         // correction after cancellation can start that same wait again.
         // Offline recovery may run before the deadline and must preserve it.
         let claimed_retry = match selection {
-            Selection::Due(_) => 0,
+            Selection::Due(_) => retry_at.min(0),
             Selection::Local | Selection::Requested => {
                 let wait: i64 = r.try_get(8)?;
                 retry_at.min(at(now).saturating_add(wait))
@@ -615,8 +615,10 @@ async fn accepted(
 /// ten minutes, after which the next run starts that file afresh.
 ///
 /// It fails, leaving the row as it was, on a transport error, [`Error::ClockSkew`], a removed
-/// device, a server over a temporary limit ([`Error::is_temporary`]) or a database error. Run it
-/// on a connection of its own, beside [`crate::sync`].
+/// device, a server over a temporary limit ([`Error::is_temporary`]) or a database error, and, as
+/// [`crate::upload`] does, where the server fails, until the third run in which that meets the
+/// same file. A store with no room ([`crate::StoreError::full`]) ends it the same way, as
+/// [`Error::Store`]. Run it on a connection of its own, beside [`crate::sync`].
 ///
 /// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
 /// request that failed never left this device: an earlier request of the same call may have reached
@@ -844,7 +846,8 @@ pub async fn fetch<T: Transport, S: FileStore>(
 /// transfer. A missing source or one with no complete recorded chunk
 /// resets progress to zero. A failed copy leaves the expired writer's row intact. Store errors
 /// during copying are returned directly except for [`crate::StoreError::not_now`],
-/// which leaves the file queued. Other store failures are handled as in [`download`].
+/// which leaves the file queued. Other store failures are handled as in [`download`], which
+/// returns only [`crate::StoreError::full`].
 ///
 /// Requires a connection with no open transaction. See [`crate::check_connection`].
 pub async fn finish_download<S: FileStore>(
@@ -1023,6 +1026,13 @@ async fn record(
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) if not_now(&error) => Outcome::Away,
+        Err(error)
+            if server_failure(&error)
+                && queue::server_failed(conn, Queue::Downloads, library, &row.file, owner)
+                    .await? =>
+        {
+            return Err(error);
+        }
         Err(error) if file_failure(&error) => Outcome::Park(None, Retry::Backoff),
         Err(error) => {
             // A run that ends lets the file go at once; one dropped holds it until its lease

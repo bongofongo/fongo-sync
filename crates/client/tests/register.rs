@@ -5,7 +5,7 @@
 #[allow(dead_code)]
 mod support;
 
-use fongo_sync_client::protocol::api::{DeviceRecord, ErrorCode, LIBRARIES_PATH};
+use fongo_sync_client::protocol::api::{DeviceRecord, ErrorBody, ErrorCode, LIBRARIES_PATH};
 use fongo_sync_client::protocol::{
     LibraryKeys, ListedMemberProof, MemberCheck, SigningKey, WrapKey, WrapSecret,
 };
@@ -124,6 +124,51 @@ async fn a_repeated_create_whose_check_is_rate_limited_fails_as_temporary() {
     server.behave();
     create_library_with(&server, &made, now).await.unwrap();
     assert_eq!(server.with(|s| s.libraries.len()), 1);
+}
+
+/// A repeated create whose check of the library it may have made meets an outage fails with the
+/// outage, never as the library existing or as not entitled, and the next repeat succeeds.
+#[tokio::test]
+async fn a_repeated_create_whose_check_meets_an_outage_does_not_read_as_refused() {
+    let internal = serde_json::to_vec(&ErrorBody::new(ErrorCode::Internal)).unwrap();
+    let outages = [
+        (502, b"<h1>Bad gateway</h1>".to_vec()),
+        (408, b"<h1>Request timeout</h1>".to_vec()),
+        (500, internal),
+    ];
+    for refusal in [ErrorCode::LibraryExists, ErrorCode::NotEntitled] {
+        for (outage, page) in &outages {
+            let server = Server::new();
+            let made = Credentials::for_new_library().unwrap();
+            lose_first(&server, is_create);
+            assert_lost(create_library_with(&server, &made, now).await);
+            server.behave();
+            let (outage, page) = (*outage, page.clone());
+            server.respond(move |r| {
+                let (status, body) = if is_create(r) {
+                    let body = serde_json::to_vec(&ErrorBody::new(refusal)).unwrap();
+                    (refusal.status(), body)
+                } else if is_device_list(r) {
+                    (outage, page.clone())
+                } else {
+                    return None;
+                };
+                Some(Response {
+                    status,
+                    headers: Vec::new(),
+                    body,
+                })
+            });
+            let got = create_library_with(&server, &made, now).await;
+            assert!(
+                matches!(&got, Err(Error::Server { status, .. }) if *status == outage),
+                "{refusal:?}, {outage}: {got:?}"
+            );
+            server.behave();
+            create_library_with(&server, &made, now).await.unwrap();
+            assert_eq!(server.with(|s| s.libraries.len()), 1);
+        }
+    }
 }
 
 /// A create is reported unsent where it, or the read before it, never left; once it was sent, a

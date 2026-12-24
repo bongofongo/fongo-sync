@@ -1016,6 +1016,36 @@ async fn what_an_application_trigger_writes_during_a_local_write_is_sent() {
     );
 }
 
+// Text in another encoding than UTF-8.
+
+/// The kernel reads the keys it records as UTF-8 bytes. In a database of another encoding it would
+/// find no row by them and leave every write marked, unsent and unreported.
+#[tokio::test]
+async fn a_database_whose_text_is_not_utf8_is_refused_at_install() {
+    for encoding in ["UTF-16le", "UTF-16be"] {
+        for (schema, registry, write) in [
+            (ITEMS, items(), "INSERT INTO items VALUES (1, 'a', 'one')"),
+            (KEYED, keyed(), "INSERT INTO tags VALUES ('a', 1)"),
+        ] {
+            let mut conn = World::new(54).connect(0).await;
+            let set = format!("PRAGMA encoding = '{encoding}'");
+            for sql in [set.as_str()].iter().chain(schema).chain([&write]) {
+                sqlx::query(sql).execute(&mut conn).await.unwrap();
+            }
+            let replica = Replica::new(registry);
+            let whole = replica.install_reported(&mut conn).await;
+            let step = replica.install_step(&mut conn, 1).await;
+            for installed in [whole, step] {
+                assert!(
+                    matches!(&installed, Err(Error::Registry(m)) if m.contains(encoding)),
+                    "{encoding}: {installed:?}"
+                );
+            }
+            assert_eq!(kernel_objects(&mut conn).await, Vec::<String>::new());
+        }
+    }
+}
+
 // A synced table in an attached database.
 
 #[tokio::test]
@@ -3823,6 +3853,431 @@ async fn a_failing_trigger_cannot_leak_side_effects_into_the_callers_transaction
     receiver.run("DROP TRIGGER check_write").await;
     assert!(receiver.apply(&changes).await.held.is_empty());
     assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a one"]);
+}
+
+const RESTRICT: &str = "REFERENCES items(id) ON DELETE RESTRICT";
+const CASCADE: &str = "REFERENCES items(id) ON DELETE CASCADE";
+const REQUIRED: &str = "NOT NULL REFERENCES items(id) ON DELETE SET NULL";
+
+/// Two tables this device keeps to itself name an item another device deletes, and one of them
+/// refuses the delete with `code`. SQLite runs the actions of foreign keys one after another, so
+/// the other can lose its row first. The whole delete is undone, and only the item waits.
+async fn a_refused_delete_waits(loans: &str, history: &str, code: i32) {
+    let world = World::new(5);
+    let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'old')")
+        .await;
+    let mut hub = Vec::new();
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    let receiver = &mut peers[1];
+    for sql in [
+        &format!("CREATE TABLE loans (item_id INTEGER {loans})"),
+        &format!("CREATE TABLE history (item_id INTEGER {history})"),
+        "INSERT INTO loans VALUES (1)",
+        "INSERT INTO history VALUES (1)",
+    ] {
+        receiver.run(sql).await;
+    }
+    peers[0].run("DELETE FROM items").await;
+    peers[0]
+        .run("INSERT INTO items VALUES (2, 'b', 'new')")
+        .await;
+    peers[0].push(&mut hub).await;
+
+    let receiver = &mut peers[1];
+    // In a transaction of the caller's, as a client applies; the operations below make their own.
+    receiver.run("BEGIN IMMEDIATE").await;
+    let applied = receiver.pull(&hub).await;
+    receiver.run("COMMIT").await;
+    let reasons: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+    assert_eq!(
+        reasons,
+        [Some(HeldReason::Sqlite { code })],
+        "{loans}, {history}"
+    );
+    assert_eq!(receiver.lines(ITEM_ROWS).await, ["a old", "b new"]);
+    for table in ["loans", "history"] {
+        let kept = format!("SELECT count(*) FROM {table}");
+        assert_eq!(receiver.int(&kept).await, 1, "{loans}, {history}: {table}");
+    }
+
+    // Each later operation tries the row again, whatever else it does.
+    receiver
+        .run("UPDATE items SET title = 'newer' WHERE code = 'b'")
+        .await;
+    assert_eq!(receiver.push(&mut hub).await.len(), 1);
+    assert_eq!(receiver.apply(&[]).await.waiting, 1);
+    for table in ["loans", "history"] {
+        receiver.run(&format!("DELETE FROM {table}")).await;
+    }
+    assert_eq!(receiver.apply(&[]).await.waiting, 0);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["b newer"]);
+}
+
+#[tokio::test]
+async fn a_delete_one_table_restricts_after_another_cascaded_waits_until_it_is_let_go() {
+    let code = ffi::SQLITE_CONSTRAINT_TRIGGER;
+    a_refused_delete_waits(RESTRICT, CASCADE, code).await;
+    a_refused_delete_waits(CASCADE, RESTRICT, code).await;
+}
+
+#[tokio::test]
+async fn a_delete_setting_null_where_a_table_refuses_it_waits_until_it_is_let_go() {
+    let code = ffi::SQLITE_CONSTRAINT_NOTNULL;
+    a_refused_delete_waits(REQUIRED, CASCADE, code).await;
+    a_refused_delete_waits(CASCADE, REQUIRED, code).await;
+}
+
+const DEFERRED: &str = "REFERENCES items(id) DEFERRABLE INITIALLY DEFERRED";
+
+/// SQLite checks a deferred foreign key at COMMIT, long after the delete that broke it. The
+/// kernel must find that delete, or the whole sync would fail for as long as the row is named.
+#[tokio::test]
+async fn a_delete_a_deferred_foreign_key_refuses_waits_until_it_is_let_go() {
+    let code = ffi::SQLITE_CONSTRAINT_FOREIGNKEY;
+    a_refused_delete_waits(DEFERRED, CASCADE, code).await;
+    a_refused_delete_waits(CASCADE, DEFERRED, code).await;
+}
+
+/// A batch can break a deferred foreign key with one write and mend it with a later one, also
+/// while another row of it is refused for one it leaves broken.
+#[tokio::test]
+async fn a_deferred_foreign_key_mended_within_the_batch_holds_nothing() {
+    const SCHEMA: &[&str] = &[
+        "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT,
+                              tag TEXT REFERENCES tags(name) DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE tags (name TEXT NOT NULL PRIMARY KEY)",
+    ];
+    fn registry() -> Registry {
+        Registry::new(vec![
+            Collection::minted("things", "things", "id")
+                .field("name")
+                .field("tag"),
+            Collection::natural("tags", "tags", &["name"]).field("name"),
+        ])
+        .unwrap()
+    }
+    const ROWS: &str = "SELECT name || ' ' || COALESCE(tag, '-') FROM things
+                        UNION ALL SELECT 'tag ' || name FROM tags ORDER BY 1";
+    for blocked in [false, true] {
+        let world = World::new(5);
+        let mut peers = peers_in(&world, 2, SCHEMA, registry).await;
+        peers[0]
+            .run("INSERT INTO tags VALUES ('gone'), ('old')")
+            .await;
+        peers[0]
+            .run("INSERT INTO things VALUES (1, 'one', 'old')")
+            .await;
+        let mut hub = Vec::new();
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        if blocked {
+            peers[1]
+                .run("CREATE TABLE pins (tag TEXT REFERENCES tags(name) DEFERRABLE INITIALLY DEFERRED)")
+                .await;
+            peers[1].run("INSERT INTO pins VALUES ('gone')").await;
+        }
+        for sql in [
+            "INSERT INTO tags VALUES ('new')",
+            "UPDATE things SET tag = 'new'",
+            "INSERT INTO things VALUES (2, 'two', 'new')",
+            "DELETE FROM tags WHERE name IN ('gone', 'old')",
+        ] {
+            peers[0].run(sql).await;
+        }
+        peers[0].push(&mut hub).await;
+        let applied = peers[1].pull(&hub).await;
+        let reasons: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+        let rows = peers[1].lines(ROWS).await;
+        if blocked {
+            let code = ffi::SQLITE_CONSTRAINT_FOREIGNKEY;
+            assert_eq!(reasons, [Some(HeldReason::Sqlite { code })]);
+            assert_eq!(rows, ["one new", "tag gone", "tag new", "two new"]);
+            peers[1].run("DELETE FROM pins").await;
+            assert_eq!(peers[1].apply(&[]).await.waiting, 0);
+        } else {
+            assert_eq!(reasons, []);
+        }
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ROWS).await,
+            ["one new", "tag new", "two new"]
+        );
+    }
+}
+
+/// SQLite says only whether any deferred foreign key is broken. Where the caller broke one
+/// before the operation, no write of the kernel's is blamed for it.
+#[tokio::test]
+async fn a_deferred_violation_of_the_callers_holds_no_row() {
+    let world = World::new(5);
+    let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'old')")
+        .await;
+    let mut hub = Vec::new();
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    peers[0].run("DELETE FROM items").await;
+    peers[0].push(&mut hub).await;
+    let receiver = &mut peers[1];
+    receiver
+        .run(&format!("CREATE TABLE loans (item_id INTEGER {DEFERRED})"))
+        .await;
+    receiver.run("BEGIN IMMEDIATE").await;
+    receiver.run("INSERT INTO loans VALUES (7)").await;
+    assert_eq!(receiver.pull(&hub).await.waiting, 0);
+    receiver.run("DELETE FROM loans").await;
+    receiver.run("COMMIT").await;
+    settle(&mut peers, &mut hub).await;
+    assert!(same_everywhere(&mut peers, ITEM_ROWS).await.is_empty());
+}
+
+const TAGS: &str = "CREATE TABLE tags (name TEXT NOT NULL PRIMARY KEY)";
+
+/// Things name a tag in a plain field, the only way to name a row synced by its natural key.
+fn tagged() -> Registry {
+    Registry::new(vec![
+        Collection::natural("tags", "tags", &["name"]).field("name"),
+        Collection::minted("things", "things", "id")
+            .field("name")
+            .field("tag"),
+    ])
+    .unwrap()
+}
+
+const TAGGED_ROWS: &str = "SELECT name || ' ' || COALESCE(tag, '-') FROM things
+                           UNION ALL SELECT 'tag ' || name FROM tags ORDER BY 1";
+
+/// Two peers with tags `a` and `b` and a thing `old` under `a`, whose foreign key does `action`.
+async fn tagged_peers(world: &World, hub: &mut Vec<Change>, action: &str) -> Vec<Peer> {
+    let things = format!(
+        "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT, note TEXT,
+                              tag TEXT REFERENCES tags(name) ON DELETE {action})"
+    );
+    let mut peers = peers_in(world, 2, &[TAGS, &things], tagged).await;
+    peers[0].run("INSERT INTO tags VALUES ('a'), ('b')").await;
+    peers[0]
+        .run("INSERT INTO things (id, name, tag) VALUES (1, 'old', 'a')")
+        .await;
+    settle(&mut peers, hub).await;
+    world.later(5);
+    peers
+}
+
+/// One device deletes a tag while another files a new thing under it. SQLite must not remove or
+/// change that thing where the delete arrives, unseen by the kernel.
+#[tokio::test]
+async fn a_deleted_natural_row_another_row_names_waits_until_it_is_let_go() {
+    for (action, settled_by) in [
+        ("CASCADE", "UPDATE things SET tag = 'b' WHERE name = 'new'"),
+        ("CASCADE", "DELETE FROM things WHERE name = 'new'"),
+        ("SET NULL", "UPDATE things SET tag = 'b' WHERE name = 'new'"),
+        (
+            "SET DEFAULT",
+            "UPDATE things SET tag = 'b' WHERE name = 'new'",
+        ),
+    ] {
+        let world = World::new(5);
+        let mut hub = Vec::new();
+        let mut peers = tagged_peers(&world, &mut hub, action).await;
+        peers[0].run("DELETE FROM tags WHERE name = 'a'").await;
+        peers[1]
+            .run("INSERT INTO things (id, name, tag) VALUES (2, 'new', 'a')")
+            .await;
+        peers[0].push(&mut hub).await;
+        let applied = peers[1].sync(&mut hub).await;
+        let held: Vec<_> = applied
+            .held
+            .iter()
+            .map(|h| (h.collection.as_str(), h.reason))
+            .collect();
+        assert_eq!(
+            held,
+            [("tags", Some(HeldReason::StillReferenced))],
+            "{action}"
+        );
+        let kept = "SELECT count(*) FROM things WHERE name = 'new' AND tag = 'a'";
+        assert_eq!(peers[1].int(kept).await, 1, "{action}");
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+
+        peers[1].run(settled_by).await;
+        settle(&mut peers, &mut hub).await;
+        let mut expected = vec!["tag b"];
+        if settled_by.starts_with("UPDATE") {
+            expected.insert(0, "new b");
+        }
+        if action != "CASCADE" {
+            expected.insert(1, "old -");
+        }
+        assert_eq!(
+            same_everywhere(&mut peers, TAGGED_ROWS).await,
+            expected,
+            "{action}, {settled_by}"
+        );
+    }
+}
+
+/// What the deleting device's own cascade did arrives with the delete, so nothing waits.
+#[tokio::test]
+async fn a_natural_row_deleted_with_the_rows_that_name_it_holds_nothing() {
+    for (action, expected) in [
+        ("CASCADE", vec!["tag b"]),
+        ("SET NULL", vec!["old -", "tag b"]),
+    ] {
+        let world = World::new(5);
+        let mut hub = Vec::new();
+        let mut peers = tagged_peers(&world, &mut hub, action).await;
+        peers[0].run("DELETE FROM tags WHERE name = 'a'").await;
+        peers[0].push(&mut hub).await;
+        assert!(peers[1].pull(&hub).await.held.is_empty(), "{action}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, TAGGED_ROWS).await, expected);
+    }
+}
+
+/// A table can name its own rows by their natural key. A row that names only itself is no reason
+/// to wait, and a tree goes from its leaves up within one apply.
+#[tokio::test]
+async fn a_tree_of_natural_rows_is_deleted_whole_unless_another_device_added_to_it() {
+    fn folders() -> Registry {
+        Registry::new(vec![
+            Collection::natural("folders", "folders", &["path"])
+                .field("path")
+                .field("parent"),
+        ])
+        .unwrap()
+    }
+    const SCHEMA: &[&str] = &["CREATE TABLE folders (path TEXT NOT NULL PRIMARY KEY,
+                                   parent TEXT REFERENCES folders ON DELETE CASCADE)"];
+    const ROWS: &str = "SELECT path FROM folders ORDER BY 1";
+    for added in [false, true] {
+        let world = World::new(5);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, SCHEMA, folders).await;
+        peers[0]
+            .run("INSERT INTO folders VALUES ('a', 'a'), ('ab', 'a'), ('abc', 'ab'), ('abcd', 'abc')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        if added {
+            peers[1]
+                .run("INSERT INTO folders VALUES ('abe', 'ab')")
+                .await;
+        }
+        peers[0].run("DELETE FROM folders WHERE path = 'a'").await;
+        peers[0].push(&mut hub).await;
+        let held = peers[1].pull(&hub).await.held;
+        if added {
+            assert!(
+                held.iter()
+                    .all(|h| h.reason == Some(HeldReason::StillReferenced)),
+                "{held:?}"
+            );
+            assert_eq!(peers[1].lines(ROWS).await, ["a", "ab", "abe"]);
+            peers[1].run("DELETE FROM folders WHERE path = 'abe'").await;
+        } else {
+            assert!(held.is_empty(), "{held:?}");
+        }
+        settle(&mut peers, &mut hub).await;
+        assert!(same_everywhere(&mut peers, ROWS).await.is_empty());
+    }
+}
+
+/// A foreign key that would change only what this device keeps to itself, or that SQLite does not
+/// enforce, loses nothing the kernel answers for.
+#[tokio::test]
+async fn a_foreign_key_that_changes_no_synced_row_holds_no_delete() {
+    for (note, enforced) in [("tag", true), ("note", true), ("tag", false)] {
+        let world = World::new(5);
+        let mut hub = Vec::new();
+        let things = format!(
+            "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT, note TEXT, tag TEXT,
+                                  FOREIGN KEY ({note}) REFERENCES tags(name) ON DELETE SET NULL)"
+        );
+        let mut peers = peers_in(&world, 2, &[TAGS, &things], tagged).await;
+        peers[0].run("INSERT INTO tags VALUES ('a')").await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        if !enforced {
+            peers[1].run("PRAGMA foreign_keys = OFF").await;
+        }
+        peers[1]
+            .run(&format!(
+                "INSERT INTO things (name, {note}) VALUES ('new', 'a')"
+            ))
+            .await;
+        peers[0].run("DELETE FROM tags").await;
+        peers[0].push(&mut hub).await;
+        let held = peers[1].pull(&hub).await.held.len();
+        assert_eq!(held, usize::from(note == "tag" && enforced), "{note}");
+    }
+}
+
+/// Undoing one refused write must not hide a trigger that keeps part of another, or lose what
+/// the caller wrote before the operation.
+#[tokio::test]
+async fn a_trigger_failure_beside_a_refused_delete_still_keeps_nothing() {
+    for (action, ends) in [("FAIL", false), ("ROLLBACK", true)] {
+        let world = World::new(5);
+        let mut peers = peers_in(&world, 2, ITEMS, items).await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1, 'a', 'old')")
+            .await;
+        let mut hub = Vec::new();
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[0].run("DELETE FROM items").await;
+        peers[0]
+            .run("INSERT INTO items VALUES (2, 'b', 'new')")
+            .await;
+        let changes = peers[0].push(&mut hub).await;
+        let receiver = &mut peers[1];
+        for sql in [
+            "CREATE TABLE loans (item_id INTEGER REFERENCES items(id) ON DELETE RESTRICT)",
+            "CREATE TABLE history (item_id INTEGER REFERENCES items(id) ON DELETE CASCADE)",
+            "INSERT INTO loans VALUES (1)",
+            "INSERT INTO history VALUES (1)",
+            "CREATE TABLE audit (entry TEXT)",
+            &format!(
+                "CREATE TRIGGER check_write AFTER INSERT ON items BEGIN
+                     INSERT INTO audit VALUES ('attempt');
+                     SELECT RAISE({action}, 'stop');
+                 END"
+            ),
+        ] {
+            receiver.run(sql).await;
+        }
+        let alone = dump(&mut receiver.conn).await;
+        receiver.run("BEGIN IMMEDIATE").await;
+        receiver.run("INSERT INTO audit VALUES ('caller')").await;
+        let before = dump(&mut receiver.conn).await;
+        let result = receiver.replica.apply(&mut receiver.conn, &changes).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Sqlite {
+                    code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                    ..
+                })
+            ),
+            "{action}: {result:?}"
+        );
+        let expected = if ends { &alone } else { &before };
+        assert_eq!(&dump(&mut receiver.conn).await, expected, "{action}");
+        if !ends {
+            receiver.run("COMMIT").await;
+        }
+        receiver.run("DROP TRIGGER check_write").await;
+        assert_eq!(receiver.apply(&changes).await.waiting, 1);
+        receiver.run("DELETE FROM loans").await;
+        assert_eq!(receiver.apply(&[]).await.waiting, 0);
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["b new"]);
+    }
 }
 
 /// A table's default conflict policy must not delete a second entity and

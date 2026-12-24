@@ -15,9 +15,9 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Conflict, Held, HeldReason, Replica};
 use fongo_sync_client::{
-    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, Standing,
-    SyncReport, Transport, TransportError, add_device, clock_offset, create_library, join_library,
-    max_envelope, sync, sync_with, worth_syncing,
+    Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Refused, Request, Response,
+    Standing, SyncReport, Transport, TransportError, add_device, clock_offset, create_library,
+    join_library, max_envelope, sync, sync_with, worth_syncing,
 };
 use sqlx::SqliteConnection;
 use support::{
@@ -502,6 +502,106 @@ async fn an_envelope_forged_in_this_devices_name_is_refused_and_counted() {
     assert_eq!(a.cursor().await, 2);
 }
 
+/// `b` sends one envelope, which the server serves damaged, and `a` has a row to send.
+async fn damaged_for(server: &Server) -> [Peer; 2] {
+    let [mut a, mut b] = pair(server).await;
+    let id = a.credentials.library_id();
+    b.run("INSERT INTO settings VALUES ('theirs', 'x')").await;
+    b.sync(server).await.unwrap();
+    let mut damaged = server.log(id)[0].clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    server.replace(id, 1, damaged);
+    a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
+    [a, b]
+}
+
+/// The cursor moves past a damaged envelope, so no later sync reads it: one whose send fails
+/// keeps what it refused for the next that returns, whichever way each is made, and that one
+/// forgets it.
+#[tokio::test]
+async fn a_refusal_by_a_sync_whose_send_fails_is_reported_by_the_next_that_succeeds() {
+    for with in [false, true] {
+        let server = Server::new();
+        let [mut a, b] = damaged_for(&server).await;
+        server.fail_if(is_append);
+        for _ in 0..2 {
+            let failed = match with {
+                true => sync_keeping(&mut a, &server).await,
+                false => a.sync(&server).await,
+            };
+            assert!(matches!(failed, Err(Error::Transport(_))), "{failed:?}");
+            assert_eq!(a.cursor().await, 1);
+        }
+        server.behave();
+        let report = a.sync(&server).await.unwrap();
+        let refused: Vec<_> = report
+            .refused
+            .iter()
+            .map(|r| (r.seq, r.device, r.reason))
+            .collect();
+        let device = b.credentials.device_id();
+        assert_eq!(refused, [(1, Some(device), Refusal::BadSignature)]);
+        assert_eq!(report.refused_total, 1);
+        // Returned once, it is forgotten.
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!((report.refused.len(), report.refused_total), (0, 0));
+    }
+}
+
+/// Writes each refusal it is given to a table of the application, and then fails if told to.
+struct Noting {
+    fails: bool,
+}
+
+impl Apply for Noting {
+    async fn refused(
+        &mut self,
+        conn: &mut SqliteConnection,
+        refused: &[Refused],
+    ) -> Result<(), Error> {
+        for one in refused {
+            sqlx::query("INSERT INTO missing VALUES (?)")
+                .bind(one.seq as i64)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+        match self.fails {
+            true => Err(Error::Application("told to".into())),
+            false => Ok(()),
+        }
+    }
+}
+
+/// What an application writes of a refusal is committed with the cursor past it or not at all, so
+/// it is written once, though the send then fails.
+#[tokio::test]
+async fn an_application_records_a_refusal_in_the_transaction_that_moves_the_cursor_past_it() {
+    let server = Server::new();
+    let [mut a, _b] = damaged_for(&server).await;
+    a.run("CREATE TABLE missing (seq INTEGER)").await;
+    server.fail_if(is_append);
+    for (fails, cursor, missing) in [(true, 0, &[][..]), (false, 1, &["1"]), (true, 1, &["1"])] {
+        let mut noting = Noting { fails };
+        let failed = sync_with(
+            &mut a.conn,
+            &a.replica,
+            &server,
+            &a.credentials,
+            now,
+            &mut noting,
+        )
+        .await;
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(a.cursor().await, cursor);
+        let noted = a.lines("SELECT CAST(seq AS TEXT) FROM missing").await;
+        assert_eq!(noted, missing);
+    }
+    server.behave();
+    assert_eq!(a.sync(&server).await.unwrap().refused_total, 1);
+}
+
 #[tokio::test]
 async fn a_device_missing_from_a_stale_list_is_found_on_the_one_refresh() {
     let server = Server::new();
@@ -616,6 +716,67 @@ async fn a_page_longer_than_asked_for_is_an_error() {
         Err(Error::MalformedResponse(_))
     ));
     assert_eq!(a.cursor().await, 1);
+}
+
+/// A link that carries no page of more than `at_most` envelopes in the time a request has, noting
+/// the size of each page asked for.
+struct SlowLink<'a> {
+    server: &'a Server,
+    at_most: usize,
+    asked: Mutex<Vec<u32>>,
+}
+
+impl Transport for SlowLink<'_> {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if let (Method::Get, Some((Route::Batches(_), Some(query)))) =
+            (request.method, Route::parse(&request.target))
+        {
+            let read = ReadBatches::parse_query(query).unwrap();
+            self.asked.lock().unwrap().push(read.limit.unwrap());
+            let response = self.server.send(request).await?;
+            let page = BatchPage::decode(&response.body).unwrap();
+            if page.batches.len() > self.at_most {
+                return Err(TransportError::too_slow("timed out"));
+            }
+            return Ok(response);
+        }
+        self.server.send(request).await
+    }
+}
+
+/// A page too large for the link is asked for again at half the size, down to a single envelope,
+/// and the rest of the sync keeps to the size that arrived.
+#[tokio::test]
+async fn a_page_too_slow_to_arrive_is_asked_for_again_smaller() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_page_batches = None);
+    let [mut a, mut b] = pair(&server).await;
+    for n in 0..20 {
+        a.run(&format!("INSERT INTO settings VALUES ('k{n}', 'x')"))
+            .await;
+        a.sync(&server).await.unwrap();
+    }
+    let link = |at_most| SlowLink {
+        server: &server,
+        at_most,
+        asked: Mutex::default(),
+    };
+
+    // Not even one envelope arrives: the sync fails once it has asked for one.
+    let none = link(0);
+    let error = sync(&mut b.conn, &b.replica, &none, &b.credentials, now).await;
+    assert!(matches!(error, Err(Error::Transport(_))), "{error:?}");
+    let asked = none.asked.into_inner().unwrap();
+    assert_eq!(asked, [256, 128, 64, 32, 16, 8, 4, 2, 1]);
+
+    let slow = link(9);
+    let report = sync(&mut b.conn, &b.replica, &slow, &b.credentials, now)
+        .await
+        .unwrap();
+    assert_eq!((report.head, report.more), (20, false));
+    let asked = slow.asked.into_inner().unwrap();
+    assert_eq!(asked, [256, 128, 64, 32, 16, 8, 8, 8]);
+    assert_converged(&mut [a, b]).await;
 }
 
 /// Answers every page read with one envelope that is not an envelope, and says more follow.
@@ -852,10 +1013,14 @@ async fn a_rate_limited_sync_fails_as_temporary_and_the_next_sends_everything() 
     let server = Server::new();
     let [mut a, mut b] = pair(&server).await;
     a.run("INSERT INTO settings VALUES ('font', 'serif')").await;
-    for limited in [is_append as fn(&Request) -> bool, |r| {
+    let stated = serde_json::to_vec(&ErrorBody::new(ErrorCode::RateLimited)).unwrap();
+    // A gateway before the server answers its own limit in a body that is not the protocol's.
+    let bodies = [&stated[..], b"<h1>Too many requests</h1>", b"", b"{}"];
+    let limits = [is_append as fn(&Request) -> bool, |r| {
         r.method == Method::Get
-    }] {
-        server.rate_limit_if(limited);
+    }];
+    for (limited, body) in limits.iter().flat_map(|l| bodies.map(|b| (*l, b.to_vec()))) {
+        server.respond(move |r| answer_if(limited(r), 429, &body));
         let error = a.sync(&server).await.unwrap_err();
         assert!(
             matches!(

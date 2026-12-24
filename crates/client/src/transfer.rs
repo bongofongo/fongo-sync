@@ -85,15 +85,33 @@ pub(crate) fn not_now(error: &Error) -> bool {
 }
 
 /// Whether a failure is the file's own, to set it aside and go on with the next: the store
-/// failed on it, or the server answered it in a way this build does not expect. A transport
-/// failure, a clock too far off, a removed device, a library the server no longer serves, a server
-/// over a temporary limit or a database failure ends the run.
+/// failed on it, or the server answered it in a way this build does not expect. A store with no
+/// room, a transport failure, a clock too far off, a removed device, a library the server no longer serves, a server
+/// over a temporary limit or a database failure ends the run, and so does a [`server_failure`]
+/// until it has met the same file in several runs.
 pub(crate) fn file_failure(error: &Error) -> bool {
     match error {
-        Error::Store(_) | Error::MalformedResponse(_) => true,
+        Error::Store(e) => !e.is_full(),
+        Error::MalformedResponse(_) => true,
         Error::Server { code, .. } => !ends_the_run(*code),
         _ => false,
     }
+}
+
+/// Whether the server, or a gateway before it, failed rather than answered what it was asked: most
+/// likely it would fail at the next request too. A gateway also says so with a status of 408, where
+/// its time for the request ran out, or 425, where it would not pass the request on yet.
+pub(crate) fn server_failure(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Server {
+            status: 500..,
+            code: ErrorCode::Internal | ErrorCode::Unknown,
+        } | Error::Server {
+            status: 408 | 425,
+            code: ErrorCode::Unknown,
+        }
+    )
 }
 
 /// Whether a refusal is the run's rather than one request's.
@@ -108,13 +126,17 @@ fn ends_the_run(code: ErrorCode) -> bool {
 }
 
 /// A request's answer: its body, or the code the server refused it with. Any other failure is
-/// the run's.
+/// the run's, or one with no code to act on, kept with its status for [`server_failure`].
 pub(crate) type Answer = Result<Vec<u8>, ErrorCode>;
 
 fn answer(result: Result<Vec<u8>, Error>) -> Result<Answer, Error> {
     match result {
         Ok(body) => Ok(Ok(body)),
-        Err(Error::Server { code, .. }) if !ends_the_run(code) => Ok(Err(code)),
+        Err(Error::Server { code, .. })
+            if !ends_the_run(code) && !matches!(code, ErrorCode::Internal | ErrorCode::Unknown) =>
+        {
+            Ok(Err(code))
+        }
         Err(error) => Err(error),
     }
 }
@@ -486,6 +508,11 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// temporary limit ([`Error::is_temporary`]) or a database error. `now` gives the current unix
 /// time in seconds.
 ///
+/// It fails too, with every file still due, where the server fails: a status of 500 or more with
+/// [`ErrorCode::Internal`] or no code this build knows, as a gateway answers for a server that is
+/// down, or a status of 408 or 425 with no code this build knows. The third run in which that meets
+/// the same file sets it aside with the backoff and goes on with the next.
+///
 /// Run it on a connection of its own, beside [`crate::sync`]; a run dropped at any point is
 /// taken up again by a later one, once its hold on the file it was sending has run out.
 ///
@@ -565,6 +592,19 @@ pub async fn upload<T: Transport, S: FileStore>(
             let outcome = match upload_one(&run, conn, store, row, &mut report).await {
                 Ok(outcome) => outcome,
                 Err(error) if not_now(&error) => Outcome::Away,
+                Err(error)
+                    if server_failure(&error)
+                        && queue::server_failed(
+                            conn,
+                            Queue::Uploads,
+                            library,
+                            &row.file,
+                            token,
+                        )
+                        .await? =>
+                {
+                    return Err(error);
+                }
                 Err(error) if file_failure(&error) => Outcome::Park(None, Retry::Backoff),
                 Err(error) => {
                     // A run that ends lets the file go at once; one dropped holds it until

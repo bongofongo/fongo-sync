@@ -602,6 +602,40 @@ pub(crate) async fn release(
     Ok(())
 }
 
+/// The runs in which the server may fail at a file, the last of which sets it aside.
+const SERVER_FAILURES: i64 = 3;
+
+/// Counts a run that ends as the server failed at `file`, which stays due, and lets go of
+/// `token`'s hold on it. Whether it did: not once this run is the last of [`SERVER_FAILURES`],
+/// which sets the file aside and goes on, so that a file the server always fails at does not keep
+/// those behind it waiting for ever.
+///
+/// A row whose `retry_at` is zero or less is due at once; below zero, it is the number of such
+/// runs since the file was last queued or set aside. They are kept apart from `tries`, which
+/// counts failures of the file's own, however long ago.
+pub(crate) async fn server_failed(
+    conn: &mut SqliteConnection,
+    queue: Queue,
+    library: LibraryId,
+    file: &FileRef,
+    token: &[u8; 16],
+) -> Result<bool, Error> {
+    let counted = sqlx::query(&format!(
+        "UPDATE main.{} SET retry_at = min(retry_at, 0) - 1, lease_owner = NULL
+          WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ? AND retry_at > ?",
+        queue.name()
+    ))
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .bind(&token[..])
+    .bind(1 - SERVER_FAILURES)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(counted == 1)
+}
+
 const FIRST_RETRY: u64 = 3_600;
 const MAX_DOUBLINGS: i64 = 30;
 const DAMAGED_WAIT: u64 = 7 * crate::transfer::DAY;

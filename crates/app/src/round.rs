@@ -3,9 +3,12 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
+use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{self, Applied, Collected, Error as KernelError, Replica};
-use fongo_sync_client::{Apply, Credentials, Error as ClientError, Pace, SyncReport, Transport};
+use fongo_sync_client::{
+    Apply, Credentials, Error as ClientError, Pace, Refused, SyncReport, Transport,
+};
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
@@ -190,6 +193,7 @@ impl SyncLock {
 struct Paced<'a, A, H> {
     apply: &'a mut A,
     hooks: &'a H,
+    library: LibraryId,
     pace: Pace,
     at: i64,
 }
@@ -252,6 +256,22 @@ impl<A: Apply, H: Hooks> Apply for Paced<'_, A, H> {
                 .map_err(noticed)?;
         }
         Ok(applied)
+    }
+
+    async fn refused(
+        &mut self,
+        conn: &mut SqliteConnection,
+        refused: &[Refused],
+    ) -> Result<(), ClientError> {
+        self.hooks
+            .check_schema(conn)
+            .await
+            .map_err(ClientError::Application)?;
+        self.apply.refused(conn, refused).await?;
+        notices::keep(conn, &notices::of_refused(refused, self.library), self.at)
+            .await
+            .map_err(noticed)?;
+        Ok(())
     }
 
     fn between(
@@ -457,6 +477,7 @@ impl<H: Hooks> Library<H> {
         let mut paced = Paced {
             apply,
             hooks: self.hooks(),
+            library: credentials.library_id(),
             pace,
             at,
         };
@@ -574,12 +595,14 @@ mod tests {
         let mut paced = Paced {
             apply: &mut (),
             hooks: &Refuse,
+            library: LibraryId([1; 16]),
             pace: Pace::default(),
             at: 0,
         };
         for result in [
             paced.collect(&mut conn, &replica, 1).await.map(drop),
             paced.apply(&mut conn, &replica, &[]).await.map(drop),
+            paced.refused(&mut conn, &[]).await,
             paced.caught_up(&mut conn, &replica).await.map(drop),
         ] {
             assert!(

@@ -1,6 +1,8 @@
 //! Moving a library to a synced library made anew, as when the server deleted the one it synced
 //! with: one device makes it ([`Library::remake`]), the others follow it ([`Library::follow`]).
 
+use std::fmt;
+
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::{Error as KernelError, Replica};
 use fongo_sync_client::{Apply, Credentials, Error as ClientError, Standing, Transport};
@@ -17,8 +19,8 @@ use crate::notices::Told;
 use crate::round::{SyncError, Synced};
 use crate::schedule::{IfDue, Scheduler};
 
-/// A remake as its caller asked for it.
-#[derive(Debug, Clone, Copy)]
+/// A remake as its caller asked for it. `Debug` hides the entitlement.
+#[derive(Clone, Copy)]
 pub struct Remake<'a> {
     /// The library the caller saw this one sync with: where it syncs with another by the time the
     /// move holds the sync lock, nothing is done ([`MembershipError::LibraryChanged`]).
@@ -29,6 +31,16 @@ pub struct Remake<'a> {
     /// Makes the library anew even where the server of the library this one syncs with still
     /// serves it to this device.
     pub force: bool,
+}
+
+impl fmt::Debug for Remake<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Remake")
+            .field("seen", &self.seen)
+            .field("entitlement", &self.entitlement.map(|_| ".."))
+            .field("force", &self.force)
+            .finish()
+    }
 }
 
 /// What a move goes to.
@@ -700,4 +712,24 @@ async fn registered<T: Transport, S: CredentialStore>(
         return Err(MembershipError::Refused(refused));
     }
     Err(MembershipError::Client(refused))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remakes_debug_output_hides_the_entitlement() {
+        let asked = Remake {
+            seen: LibraryId([0xab; 16]),
+            entitlement: Some("token-secret"),
+            force: true,
+        };
+        for text in [format!("{asked:?}"), format!("{asked:#?}")] {
+            assert!(!text.contains("token-secret"), "{text}");
+            for shown in ["LibraryId(abab", "entitlement: Some(", "force: true"] {
+                assert!(text.contains(shown), "no {shown} in {text}");
+            }
+        }
+    }
 }

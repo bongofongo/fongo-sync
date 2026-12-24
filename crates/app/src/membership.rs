@@ -406,7 +406,10 @@ impl<H: Hooks> Library<H> {
     /// same library and server stored while sync is still off is repeated with the same
     /// credentials, and capture is installed in steps once the server has registered the device.
     ///
-    /// Offer a rejoin with a removed device's stored credentials only behind the recovery code or
+    /// This is not how a removed device comes back, whose library still syncs
+    /// ([`MembershipError::AlreadySyncs`]): it registers its stored [`Identity::credentials`] again
+    /// with [`fongo_sync_client::join_library_with`], keeping its identity and what it had not
+    /// sent, and then [`crate::Scheduler::resume`]s. Offer that only behind the recovery code or
     /// the operating system's own lock: see `fongo-sync-client` on removal.
     pub async fn join<T: Transport, S: CredentialStore>(
         &self,

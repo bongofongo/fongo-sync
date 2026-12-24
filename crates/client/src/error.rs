@@ -17,7 +17,8 @@ pub enum Error {
     Transport(#[source] TransportError),
     /// The server refused the request. `code` is the one this client acts on: the code the server
     /// sent where this version knows it, otherwise the fallback the server sent with it where this
-    /// version knows that, otherwise [`ErrorCode::Unknown`].
+    /// version knows that, otherwise [`ErrorCode::RateLimited`] for a status of 429, as a gateway
+    /// before the server answers over a limit of its own, and [`ErrorCode::Unknown`] for any other.
     #[error("server refused the request ({status}): {}", code.message())]
     Server { status: u16, code: ErrorCode },
     /// The server refused the request's timestamp: this device's clock is too far from the
@@ -145,8 +146,9 @@ pub enum Error {
          the close, and open a fresh one (from a pool, detach and close it rather than return it)"
     )]
     ConnectionUnsound { source: Option<Box<Error>> },
-    /// The application's [`crate::FileStore`] failed. [`crate::upload`] does not return it: it
-    /// sets the file the store failed on aside and goes on with the next.
+    /// The application's [`crate::FileStore`] failed. [`crate::upload`] and [`crate::download`]
+    /// return it only where the store has no room ([`StoreError::full`]): they set a file it
+    /// failed on otherwise aside and go on with the next.
     #[error("the file store failed: {0}")]
     Store(#[source] StoreError),
     /// The server's capabilities say it does not offer what the call needs. Nothing was sent but

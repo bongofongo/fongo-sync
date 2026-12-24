@@ -1,3 +1,5 @@
+use std::fmt;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -21,12 +23,26 @@ const LABEL: &[u8] = b"fongo-sync/v1/request\0";
 /// `nonce` is 16 random bytes chosen afresh for every request. A server refuses a second request
 /// with the same device id and nonce while the first is inside the skew window; that is its whole
 /// defence against replay, so identical requests sent in the same second stay distinct.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` hides the nonce and the signature: whoever reads them can send the request as the device
+/// where the first never reached the server.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RequestAuth {
     pub device: DeviceId,
     pub timestamp: u64,
     pub nonce: [u8; 16],
     pub signature: Signature,
+}
+
+impl fmt::Debug for RequestAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestAuth")
+            .field("device", &self.device)
+            .field("timestamp", &self.timestamp)
+            .field("nonce", &"..")
+            .field("signature", &"..")
+            .finish()
+    }
 }
 
 impl RequestAuth {
@@ -218,6 +234,21 @@ mod tests {
         now: u64,
     ) -> Result<(), RequestError> {
         verify_request(auth, &key().verifying_key(), method, path, body, now, 300)
+    }
+
+    #[test]
+    fn a_request_auths_debug_output_hides_its_nonce_and_signature() {
+        let auth = signed();
+        let signature = hex::encode(&auth.signature.to_bytes()[..32]);
+        assert!(format!("{:?}", auth.signature).contains(&signature));
+        for text in [format!("{auth:?}"), format!("{auth:#?}")] {
+            let packed: String = text.split_whitespace().collect();
+            assert!(!packed.contains("9,9,9"), "{text}");
+            assert!(!text.contains(&signature), "{text}");
+            for shown in ["DeviceId(", "timestamp: 1000", "nonce", "signature"] {
+                assert!(text.contains(shown), "no {shown} in {text}");
+            }
+        }
     }
 
     #[test]

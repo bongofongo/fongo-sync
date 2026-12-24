@@ -47,6 +47,7 @@ use std::time::Duration;
 use fongo_sync_client::protocol::SEALED_CHUNK_LEN;
 use fongo_sync_client::protocol::api::Route;
 use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
+use tokio::time::timeout;
 
 mod origin;
 
@@ -56,10 +57,16 @@ pub use reqwest;
 
 /// How long a connection may take to open.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// A server that stops sending mid-answer is given up on after this long without a byte.
+/// A server that has gone silent is given up on after this long without a byte of its answer. The
+/// wait for the first byte is longer by what sending the request's body may take, as nothing here
+/// tells when the last byte of it has left: a body of a megabyte or more is bounded by
+/// [`REQUEST_TIMEOUT`] alone.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// A whole request, answer included: long enough for a page at [`PAGE_LIMIT`] over a slow link,
-/// short enough that a server trickling bytes cannot hold a sync for ever.
+/// A whole request, answer included: short enough that a server trickling bytes cannot hold a sync
+/// for ever. A page at [`PAGE_LIMIT`] takes a link of some 3.6 Mbit/s to arrive within it; over a
+/// slower one the sync asks for smaller pages ([`TransportError::too_slow`]). It bounds sending too:
+/// a file chunk of 4 MiB takes a link that carries some 115 kbit/s of it, and below that no chunk
+/// is ever sent; an application for slower links sets a longer one in [`Settings`].
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The largest answer to a read of the log. A page's size is bounded only by capabilities a
@@ -73,13 +80,20 @@ pub const CHUNK_LIMIT: usize = SEALED_CHUNK_LEN;
 /// error. All are small JSON.
 pub const JSON_LIMIT: usize = 1 << 20;
 
+/// Bytes a second a request's body is allowed for before the server's silence counts against it. A
+/// link much slower carries no body of note within [`REQUEST_TIMEOUT`].
+const SLOWEST_SEND: u64 = 4 << 10;
+
 /// What a transport is built with. [`Settings::default`] holds the constants of this crate and
 /// a user agent naming it; an application names itself instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub user_agent: String,
     pub connect_timeout: Duration,
+    /// How long the server may send nothing, once the request's body has had time to be sent. See
+    /// [`READ_TIMEOUT`].
     pub read_timeout: Duration,
+    /// The whole request, sending its body and reading its answer included.
     pub request_timeout: Duration,
     pub page_limit: usize,
     pub chunk_limit: usize,
@@ -115,6 +129,7 @@ pub enum BuildError {
 pub struct HttpTransport {
     client: reqwest::Client,
     origin: Origin,
+    read_timeout: Duration,
     page_limit: usize,
     chunk_limit: usize,
     json_limit: usize,
@@ -129,10 +144,10 @@ impl HttpTransport {
     /// Refuses an origin [`Origin::require_secure`] refuses.
     pub fn with_settings(origin: Origin, settings: &Settings) -> Result<HttpTransport, BuildError> {
         origin.require_secure()?;
-        let builder = client_builder(
+        // Without reqwest's read timeout, which runs while a body is still being sent.
+        let builder = builder(
             &settings.user_agent,
             settings.connect_timeout,
-            settings.read_timeout,
             settings.request_timeout,
         );
         let client = origin
@@ -142,6 +157,7 @@ impl HttpTransport {
         Ok(HttpTransport {
             client,
             origin,
+            read_timeout: settings.read_timeout,
             page_limit: settings.page_limit,
             chunk_limit: settings.chunk_limit,
             json_limit: settings.json_limit,
@@ -162,17 +178,22 @@ impl HttpTransport {
 }
 
 /// A reqwest client builder as this crate's transport is built: the user agent and timeouts
-/// given, no redirect followed (a 3xx is the answer), and no decompression.
+/// given, no redirect followed (a 3xx is the answer), and no decompression. Unlike the transport's,
+/// `read` is reqwest's own read timeout, which also runs while a request's body is being sent: a
+/// body that takes longer to send fails.
 pub fn client_builder(
     user_agent: &str,
     connect: Duration,
     read: Duration,
     request: Duration,
 ) -> reqwest::ClientBuilder {
+    builder(user_agent, connect, request).read_timeout(read)
+}
+
+fn builder(user_agent: &str, connect: Duration, request: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(user_agent)
         .connect_timeout(connect)
-        .read_timeout(read)
         .timeout(request)
         .redirect(reqwest::redirect::Policy::none())
         .no_gzip()
@@ -220,9 +241,15 @@ pub fn unsent(e: &reqwest::Error) -> bool {
 }
 
 /// The body, refused once it passes `limit` bytes whatever its `Content-Length` said.
-pub async fn read_limited(
+pub async fn read_limited(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Failure> {
+    read_body(response, limit, Duration::MAX).await
+}
+
+/// [`read_limited`], given up on after `idle` without a byte.
+async fn read_body(
     mut response: reqwest::Response,
     limit: usize,
+    idle: Duration,
 ) -> Result<Vec<u8>, Failure> {
     let ceiling = match response.content_length() {
         Some(len) if len > limit as u64 => return Err(Failure::TooLarge),
@@ -230,7 +257,11 @@ pub async fn read_limited(
         None => limit,
     };
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| Failure::of(&e))? {
+    while let Some(chunk) = timeout(idle, response.chunk())
+        .await
+        .map_err(|_| Failure::Timeout)?
+        .map_err(|e| Failure::of(&e))?
+    {
         if chunk.len() > limit - body.len() {
             return Err(Failure::TooLarge);
         }
@@ -280,6 +311,7 @@ impl Transport for HttpTransport {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
         };
+        let sending = Duration::from_secs(request.body.len() as u64 / SLOWEST_SEND);
         let mut builder = self.client.request(
             method,
             format!("{}{}", self.origin.as_str(), request.target),
@@ -290,15 +322,18 @@ impl Transport for HttpTransport {
         if request.method == Method::Post {
             builder = builder.body(request.body);
         }
-        let response = builder.send().await.map_err(|e| {
-            let failure = Failure::of(&e);
-            tracing::debug!(endpoint, %failure, "sync request got no response");
-            if unsent(&e) {
-                TransportError::unsent(failure)
-            } else {
-                TransportError::new(failure)
-            }
-        })?;
+        let response = timeout(self.read_timeout.saturating_add(sending), builder.send())
+            .await
+            .map_err(|_| (Failure::Timeout, false))
+            .and_then(|sent| sent.map_err(|e| (Failure::of(&e), unsent(&e))))
+            .map_err(|(failure, unsent)| {
+                tracing::debug!(endpoint, %failure, "sync request got no response");
+                if unsent {
+                    TransportError::unsent(failure)
+                } else {
+                    TransportError::new(failure)
+                }
+            })?;
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -307,10 +342,15 @@ impl Transport for HttpTransport {
                 Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
             })
             .collect();
-        let body = read_limited(response, limit).await.map_err(|failure| {
-            tracing::debug!(endpoint, status, %failure, "sync server's answer was not read");
-            TransportError::new(failure)
-        })?;
+        let body = read_body(response, limit, self.read_timeout)
+            .await
+            .map_err(|failure| {
+                tracing::debug!(endpoint, status, %failure, "sync server's answer was not read");
+                match failure {
+                    Failure::Timeout => TransportError::too_slow(failure),
+                    _ => TransportError::new(failure),
+                }
+            })?;
         if !(200..300).contains(&status) {
             tracing::debug!(endpoint, status, "sync server refused a request");
         }

@@ -47,8 +47,9 @@ use crate::sync::in_transaction;
 /// of `from` is dropped, with its position in the log, the envelope being sent, where its appends
 /// landed, the files it was to claim and to retire, its upload queue and the contents the state
 /// refers to as last walked; its download queue moves
-/// to `to`, each file from its start, as do the conflicts no sync has returned yet, which the next
-/// sync of `to` returns; a record of `to` is made, its position 0, where a sync of `to` had not
+/// to `to`, each file from its start, as do the conflicts and the
+/// refusals ([`crate::SyncReport::refused`]) no sync has returned yet, which the next sync of `to`
+/// returns, each refusal with its place in `from`'s log; a record of `to` is made, its position 0, where a sync of `to` had not
 /// made one already; and the database records that it moved from `from` to `to`. The first sync of
 /// `to` so reads its whole log, and its applying changes that the replica already holds changes
 /// nothing.

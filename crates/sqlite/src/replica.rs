@@ -333,7 +333,8 @@ pub enum HeldReason {
     /// a distinct value and sync it to the other replicas before restoring the
     /// desired value.
     ConstraintCycle,
-    /// Another row in a registered table still refers to this local row.
+    /// Another row in a registered table still refers to this local row, by a declared
+    /// reference or a foreign key whose `ON DELETE` action would remove or change it.
     /// Deletion waits so a cascade cannot discard that row. Check for a
     /// held reference that needs a live target, then sync its reassignment.
     StillReferenced,
@@ -1276,6 +1277,8 @@ pub(crate) struct Ctx<'d> {
     /// Whether `sqlite_sequence` was there when first asked. An application's `AUTOINCREMENT`
     /// table creates it along with itself, so the answer holds for the rest of the operation.
     pub sequence: Option<bool>,
+    /// The foreign keys [`tables::cascades`] finds, read before the operation's first delete.
+    pub cascades: Option<Vec<tables::Cascade>>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -1352,6 +1355,7 @@ impl<'d> Ctx<'d> {
             behind: Vec::new(),
             recorded: Vec::new(),
             sequence: None,
+            cascades: None,
         })
     }
 
@@ -4681,6 +4685,7 @@ impl Replica {
     }
 
     /// The global id of a row in a minted collection, once it has been collected or applied.
+    /// Like [`Replica::gid_for_key`], the group's own when the entity has been merged with others.
     pub async fn gid_of(
         &self,
         conn: &mut SqliteConnection,
@@ -4696,6 +4701,14 @@ impl Replica {
 
     /// [`Replica::gid_of`] of each of `local_ids`, in their order, read in one savepoint, so
     /// from one state of the database.
+    ///
+    /// These are the ids to keep in tables of the application's own that name many synced rows,
+    /// read inside the transaction that keeps them, in place of a query of the kernel's tables:
+    /// [`Replica::key_for_gid`] finds the row again by an id kept, also once the row's entity is
+    /// merged with another and its own row given up. `None` for an id no row has, for a row not
+    /// yet collected, for one whose removal is collected, and for every id where the registry
+    /// lacks the collection. An id kept before a merge can differ from the one answered after it,
+    /// so compare rows, not ids.
     pub async fn gids_of(
         &self,
         conn: &mut SqliteConnection,
