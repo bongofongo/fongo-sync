@@ -229,7 +229,9 @@ take effect. Never use `quota_exceeded` for it ([api][api], "Temporary limits").
 - It reads at most 128 MiB of a page, one chunk's length of a chunk, and 1 MiB of anything else,
   the device list among them. The answer to a begin lists every chunk held, at some 88 bytes each,
   so an upload past about 11,900 chunks, some 46 GiB, cannot be resumed (*derived*).
-- It gives up after 30 seconds without a byte, or 300 seconds in all.
+- It gives up after 30 seconds without a byte of the answer, or 300 seconds in all. A request with
+  a body gets time to be sent on top of the 30 seconds: 4 KiB a second, so 300 seconds alone bound
+  a body of more than about a megabyte.
 
 An application may supply a transport of its own with other bounds.
 

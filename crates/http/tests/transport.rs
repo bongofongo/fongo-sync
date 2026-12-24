@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fongo_sync_client::protocol::SEALED_CHUNK_LEN;
 use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
@@ -35,8 +35,8 @@ impl Seen {
 
 enum Answer {
     Bytes(Vec<u8>),
-    /// Holds the connection open and never answers.
-    Hang,
+    /// Sends these bytes, then holds the connection open and sends no more.
+    Stall(Vec<u8>),
 }
 
 /// A server on a loopback port, alive for the rest of the test.
@@ -47,6 +47,15 @@ struct Server {
 
 impl Server {
     fn start(answer: impl Fn(&Seen) -> Answer + Send + Sync + 'static) -> Server {
+        Server::reading_slowly(Duration::ZERO, answer)
+    }
+
+    /// One that waits `pause` before each read of a request's body, 8 KiB at most, as a request
+    /// arrives over a slow link.
+    fn reading_slowly(
+        pause: Duration,
+        answer: impl Fn(&Seen) -> Answer + Send + Sync + 'static,
+    ) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = Origin::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -56,7 +65,7 @@ impl Server {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let (answer, log) = (answer.clone(), log.clone());
-                std::thread::spawn(move || serve(stream, &*answer, &log));
+                std::thread::spawn(move || serve(stream, pause, &*answer, &log));
             }
         });
         Server { origin, seen }
@@ -67,7 +76,12 @@ impl Server {
     }
 }
 
-fn serve(mut stream: TcpStream, answer: &dyn Fn(&Seen) -> Answer, log: &Mutex<Vec<Seen>>) {
+fn serve(
+    mut stream: TcpStream,
+    pause: Duration,
+    answer: &dyn Fn(&Seen) -> Answer,
+    log: &Mutex<Vec<Seen>>,
+) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let head_end = loop {
@@ -97,6 +111,7 @@ fn serve(mut stream: TcpStream, answer: &dyn Fn(&Seen) -> Answer, log: &Mutex<Ve
         .unwrap_or(0);
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < length {
+        std::thread::sleep(pause);
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => return,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
@@ -113,7 +128,10 @@ fn serve(mut stream: TcpStream, answer: &dyn Fn(&Seen) -> Answer, log: &Mutex<Ve
         Answer::Bytes(bytes) => {
             let _ = stream.write_all(&bytes);
         }
-        Answer::Hang => std::thread::sleep(Duration::from_secs(30)),
+        Answer::Stall(bytes) => {
+            let _ = stream.write_all(&bytes);
+            std::thread::sleep(Duration::from_secs(30));
+        }
     }
 }
 
@@ -484,7 +502,7 @@ fn a_failed_request_names_no_address_or_query_in_its_error_or_log() {
 
 /// A request that times out and one with no server to reach; their errors' text.
 async fn fail_twice() -> Vec<String> {
-    let slow = Server::start(|_| Answer::Hang);
+    let slow = Server::start(|_| Answer::Stall(Vec::new()));
     let timed_out =
         HttpTransport::with_settings(slow.origin, &settings(Duration::from_millis(100)))
             .unwrap()
@@ -572,7 +590,7 @@ async fn a_request_the_server_read_is_never_unsent() {
         .unwrap_err();
     assert!(!cut.is_unsent());
 
-    let slow = Server::start(|_| Answer::Hang);
+    let slow = Server::start(|_| Answer::Stall(Vec::new()));
     let timed_out =
         HttpTransport::with_settings(slow.origin.clone(), &settings(Duration::from_millis(100)))
             .unwrap()
@@ -581,6 +599,51 @@ async fn a_request_the_server_read_is_never_unsent() {
             .unwrap_err();
     assert!(!timed_out.is_unsent());
     assert_eq!(slow.seen().len(), 1);
+}
+
+/// Limits a slow send passes and a stalled answer does not reach in full: 100 ms without a byte,
+/// 20 s in all.
+fn impatient(origin: &Origin) -> HttpTransport {
+    let settings = Settings {
+        read_timeout: Duration::from_millis(100),
+        ..settings(Duration::from_secs(20))
+    };
+    HttpTransport::with_settings(origin.clone(), &settings).unwrap()
+}
+
+/// The read timeout is for a server that has gone silent, not for a request still being sent: a
+/// chunk that takes many times that long to send is answered.
+#[tokio::test]
+async fn a_request_sent_slower_than_the_read_timeout_is_answered() {
+    let server = Server::reading_slowly(Duration::from_millis(1), |_| {
+        Answer::Bytes(http(200, &[], b"{}"))
+    });
+    let body = vec![7; SEALED_CHUNK_LEN];
+    let target = format!("/v1/libraries/{LIBRARY}/blobs/{BLOB}/chunks/0");
+    let started = Instant::now();
+    let answer = impatient(&server.origin).send(post(target, body)).await;
+    assert_eq!(answer.map(|a| a.status).map_err(|e| e.to_string()), Ok(200));
+    assert!(started.elapsed() > Duration::from_millis(300));
+    assert_eq!(server.seen()[0].body.len(), SEALED_CHUNK_LEN);
+}
+
+/// Before its answer, to a request with no body or a short one, and in the middle of it.
+#[tokio::test]
+async fn a_server_gone_silent_is_given_up_on_long_before_the_request_timeout() {
+    let server = Server::start(|seen| {
+        Answer::Stall(if seen.target.ends_with("/chunks/1") {
+            b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nsome of it".to_vec()
+        } else {
+            Vec::new()
+        })
+    });
+    let t = impatient(&server.origin);
+    for request in [capabilities(), create(), chunk(1)] {
+        let started = Instant::now();
+        assert_eq!(failure(t.send(request).await), Some(Failure::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+    assert_eq!(server.seen().len(), 3);
 }
 
 /// `Origin::configure` drops a proxy the application's builder names for plain `http://`, and
