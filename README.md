@@ -1179,7 +1179,16 @@ or this device as it leaves: the server refuses every request of the removed dev
 notification channel, which `channel_closed` says not to open again, and stops waiting for it
 before deleting files, which a lost device left in the library would hold back for good. The
 removed device keeps what it had not sent, and sends it if it rejoins with its stored
-credentials; the application tells the user that until then it will not arrive. Removal is all
+credentials; the application tells the user that until then it will not arrive. To rejoin, the
+application asks for the recovery code, checks that `Credentials::for_recovery_code` reads it as one
+of the stored credentials' library, calls `join_library_with` with the stored credentials, never
+with those just made, and then `Scheduler::resume` for `Stop::DeviceRemoved`. The server restores
+the device's own key, which needs a free place among the library's devices, and the next sync sends
+the edits made meanwhile. That call touches no database, so the notices and the queues of files are
+kept; a file those edits name may have been deleted from the server while the device was removed. On
+a device that was not removed it changes nothing. `Library::leave` followed by `Library::join` is no
+substitute: it makes a new device, whose rows duplicate the library's and whose unsent deletions are
+lost. Removal is all
 the protection there is, and the server provides it: the removed device still holds the library
 secret, so it can add itself back, read what it obtains, and sign envelopes the others still
 apply wherever the server places them. It protects the library only from someone who can neither
