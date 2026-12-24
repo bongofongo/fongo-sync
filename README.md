@@ -975,12 +975,15 @@ has yet to arrive.
 
 To refuse a row and let sync retry it, use `RAISE(ABORT, ...)` in a `BEFORE`
 trigger before making any writes. A trigger that calls `RAISE(FAIL, ...)` can
-leave part of the failed statement in the database. If SQLite counts changes
-during a failed write, the replica rolls back its operation and returns the
-SQLite error. This includes changes made by the trigger itself, even when
-SQLite may already have undone them. A foreign-key violation always undoes
-the statement, so that row can wait for a later apply. The caller can retry
-a failed operation after correcting the trigger.
+leave part of the failed statement in the database. If a trigger fails a write
+after SQLite counted changes, the replica rolls back its operation and returns
+the SQLite error. This includes changes made by the trigger itself, even when
+SQLite may already have undone them. The caller can retry a failed operation
+after correcting the trigger. A write that a table's own constraint refuses is
+always undone, and its row waits for a later apply. That includes a delete that
+`ON DELETE RESTRICT`, or `ON DELETE SET NULL` on a `NOT NULL` column, refuses
+after another table's cascade ran. An operation that meets such a refusal is
+undone and run a second time, with a savepoint around each application write.
 
 `RAISE(ROLLBACK, ...)` or a constraint with `ON CONFLICT ROLLBACK` can end
 the entire transaction, including any work the caller did before invoking

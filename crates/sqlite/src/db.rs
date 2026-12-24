@@ -20,6 +20,18 @@ pub(crate) enum ApplicationWrite {
     Refused(i32),
 }
 
+/// How an operation makes its writes to the application's tables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writes {
+    /// As they are. SQLite undoes a write it refuses, but does not always show that it did.
+    Plain,
+    /// As they are, and one was refused after it changed something: the operation is undone and
+    /// starts again with each write apart.
+    Repeat,
+    /// Each in a savepoint of its own, so that undoing one is certain.
+    Apart,
+}
+
 pub(crate) struct Db {
     raw: NonNull<ffi::sqlite3>,
     statements: RefCell<HashMap<String, NonNull<ffi::sqlite3_stmt>>>,
@@ -31,6 +43,7 @@ pub(crate) struct Db {
     /// In a debug build, the rows changed by statements that may write the facts, and the
     /// rollbacks, which may undo such writes; see [`Db::facts_written`].
     facts_written: Cell<u64>,
+    writes: Cell<Writes>,
 }
 
 impl Db {
@@ -43,6 +56,7 @@ impl Db {
             failed: RefCell::new(None),
             altered: Cell::new(0),
             facts_written: Cell::new(0),
+            writes: Cell::new(Writes::Plain),
         }
     }
 
@@ -341,8 +355,10 @@ impl Db {
         });
         if outcome.is_err() {
             // An interrupted statement may already have ended the transaction, so neither
-            // statement is required to succeed.
-            let _ = self.exec_unchecked("ROLLBACK TO fongo");
+            // statement is required to succeed. Work not known to be undone must not run again.
+            if self.exec_unchecked("ROLLBACK TO fongo").is_err() {
+                self.writes.set(Writes::Plain);
+            }
             let _ = self.exec_unchecked("RELEASE fongo");
         }
         outcome
@@ -350,18 +366,30 @@ impl Db {
 
     /// [`Db::atomically`], taking the write lock first when no transaction is open, so that while
     /// another connection writes it waits in the busy handler rather than fail at its first write.
-    pub(crate) fn atomically_writing<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+    /// `work` may run twice, the first run undone; see [`Db::write_application`].
+    pub(crate) fn atomically_writing<T>(&self, work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
         if self.in_transaction() {
-            return self.atomically(work);
+            return self.repeating(work);
         }
         self.exec("BEGIN IMMEDIATE", &[])?;
         let outcome = self
-            .atomically(work)
+            .repeating(work)
             .and_then(|out| self.exec("COMMIT", &[]).map(|_| out));
         if outcome.is_err() {
             let _ = self.exec_unchecked("ROLLBACK");
         }
         outcome
+    }
+
+    /// [`Db::atomically`], and once more, with each application write apart, if the first run
+    /// was undone for a write that only that can undo alone.
+    fn repeating<T>(&self, mut work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
+        let outcome = self.atomically(&mut work);
+        if self.writes.get() != Writes::Repeat || !self.in_transaction() {
+            return outcome;
+        }
+        self.writes.set(Writes::Apart);
+        self.atomically(&mut work)
     }
 
     fn in_transaction(&self) -> bool {
@@ -374,49 +402,69 @@ impl Db {
         unsafe { ffi::sqlite3_total_changes64(self.raw.as_ptr()) }
     }
 
-    /// Only a clean refusal can leave a row waiting. RAISE(FAIL), RAISE(ABORT)
-    /// and RAISE(ROLLBACK) share a result code. FAIL can keep earlier writes
-    /// of the statement, including a trigger's writes, and ROLLBACK ends the
-    /// transaction. Return the original error in either case. SQLite can count
-    /// trigger work even when ABORT undoes it, so err on the side of rollback.
+    /// Writes to an application's table. A refused write leaves its row waiting, so all it did
+    /// must be undone first. SQLite undoes a statement that a constraint refuses, but
+    /// RAISE(FAIL) and ON CONFLICT FAIL keep what the statement wrote before them, and the count
+    /// of changes takes in work that was undone. So a refusal is known to be clean only where
+    /// that count stood still, or a foreign key was violated, which always aborts the statement.
+    /// Otherwise the operation starts again with a savepoint around each write, which no other
+    /// operation pays for.
+    ///
+    /// A trigger that fails after changes were made still ends the operation with its error, as
+    /// RAISE(ROLLBACK), which ends the transaction, always does.
     pub(crate) fn write_application(
         &self,
         sql: &str,
         params: &[Value],
     ) -> Result<ApplicationWrite> {
-        let before = self.total_changes();
-        match self.exec(sql, params) {
-            Ok(n) => Ok(ApplicationWrite::Changed(n)),
-            Err(Error::Sqlite { code, .. })
-                if matches!(
-                    code & 0xff,
-                    ffi::SQLITE_CONSTRAINT
-                        | ffi::SQLITE_ERROR
-                        | ffi::SQLITE_TOOBIG
-                        | ffi::SQLITE_MISMATCH
-                        | ffi::SQLITE_RANGE
-                ) && self.in_transaction()
-                    // A foreign-key violation always aborts the statement, even
-                    // when SQLite counted work it rolled back (e.g. a delete).
-                    && (code == ffi::SQLITE_CONSTRAINT_FOREIGNKEY || self.total_changes() == before) =>
-            {
-                Ok(ApplicationWrite::Refused(code))
-            }
-            Err(e) => Err(e),
+        let apart = self.writes.get() == Writes::Apart;
+        if apart {
+            self.exec("SAVEPOINT fongo_write", &[])?;
         }
+        let before = self.total_changes();
+        let written = match self.exec(sql, params) {
+            Ok(n) => ApplicationWrite::Changed(n),
+            Err(e) => {
+                let Error::Sqlite { code, message } = &e else {
+                    return Err(e);
+                };
+                if !refuses(*code) || !self.in_transaction() {
+                    return Err(e);
+                }
+                let clean =
+                    *code == ffi::SQLITE_CONSTRAINT_FOREIGNKEY || self.total_changes() == before;
+                if !clean && !by_constraint(*code, message) {
+                    return Err(e);
+                }
+                if !clean && !apart {
+                    self.writes.set(Writes::Repeat);
+                    return Err(e);
+                }
+                ApplicationWrite::Refused(*code)
+            }
+        };
+        if apart {
+            if matches!(written, ApplicationWrite::Refused(_)) {
+                self.exec("ROLLBACK TO fongo_write", &[])?;
+            }
+            self.exec("RELEASE fongo_write", &[])?;
+        }
+        Ok(written)
     }
 
     fn exec_unchecked(&self, sql: &str) -> Result<()> {
         let stmt = self.statement(sql)?;
         // SAFETY: the statement is prepared and takes no parameters.
+        let done = unsafe { ffi::sqlite3_step(stmt.as_ptr()) } == ffi::SQLITE_DONE;
+        let outcome = if done { Ok(()) } else { Err(self.failure()) };
+        // SAFETY: resetting a statement that failed returns its error again, already read.
         unsafe {
-            ffi::sqlite3_step(stmt.as_ptr());
             ffi::sqlite3_reset(stmt.as_ptr());
         }
         if cfg!(debug_assertions) {
             self.note_facts_written(sql, stmt.as_ptr());
         }
-        Ok(())
+        outcome
     }
 
     /// Counts what `sql`, just run as `stmt`, may have changed of the facts: the rows it changed
@@ -456,6 +504,27 @@ impl Drop for Db {
             }
         }
     }
+}
+
+/// Whether SQLite failed a write for what it wrote, rather than for the state of the database.
+fn refuses(code: c_int) -> bool {
+    matches!(
+        code & 0xff,
+        ffi::SQLITE_CONSTRAINT
+            | ffi::SQLITE_ERROR
+            | ffi::SQLITE_TOOBIG
+            | ffi::SQLITE_MISMATCH
+            | ffi::SQLITE_RANGE
+    )
+}
+
+/// Whether a constraint of a table refused a write, rather than a trigger. SQLite makes ON DELETE
+/// RESTRICT a trigger of its own, so only the message tells it from an application's RAISE. One
+/// that raises that message has its write undone like any other.
+fn by_constraint(code: c_int, message: &str) -> bool {
+    code & 0xff == ffi::SQLITE_CONSTRAINT
+        && (code != ffi::SQLITE_CONSTRAINT_TRIGGER
+            || message.eq_ignore_ascii_case("FOREIGN KEY constraint failed"))
 }
 
 /// A kernel value as stored: references as their 16 bytes, NaN as its bits (SQLite would store

@@ -3825,6 +3825,141 @@ async fn a_failing_trigger_cannot_leak_side_effects_into_the_callers_transaction
     assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a one"]);
 }
 
+const RESTRICT: &str = "REFERENCES items(id) ON DELETE RESTRICT";
+const CASCADE: &str = "REFERENCES items(id) ON DELETE CASCADE";
+const REQUIRED: &str = "NOT NULL REFERENCES items(id) ON DELETE SET NULL";
+
+/// Two tables this device keeps to itself name an item another device deletes, and one of them
+/// refuses the delete with `code`. SQLite runs the actions of foreign keys one after another, so
+/// the other can lose its row first. The whole delete is undone, and only the item waits.
+async fn a_refused_delete_waits(loans: &str, history: &str, code: i32) {
+    let world = World::new(5);
+    let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'old')")
+        .await;
+    let mut hub = Vec::new();
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    let receiver = &mut peers[1];
+    for sql in [
+        &format!("CREATE TABLE loans (item_id INTEGER {loans})"),
+        &format!("CREATE TABLE history (item_id INTEGER {history})"),
+        "INSERT INTO loans VALUES (1)",
+        "INSERT INTO history VALUES (1)",
+    ] {
+        receiver.run(sql).await;
+    }
+    peers[0].run("DELETE FROM items").await;
+    peers[0]
+        .run("INSERT INTO items VALUES (2, 'b', 'new')")
+        .await;
+    peers[0].push(&mut hub).await;
+
+    let receiver = &mut peers[1];
+    let applied = receiver.pull(&hub).await;
+    let reasons: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+    assert_eq!(
+        reasons,
+        [Some(HeldReason::Sqlite { code })],
+        "{loans}, {history}"
+    );
+    assert_eq!(receiver.lines(ITEM_ROWS).await, ["a old", "b new"]);
+    for table in ["loans", "history"] {
+        let kept = format!("SELECT count(*) FROM {table}");
+        assert_eq!(receiver.int(&kept).await, 1, "{loans}, {history}: {table}");
+    }
+
+    // Each later operation tries the row again, whatever else it does.
+    receiver
+        .run("UPDATE items SET title = 'newer' WHERE code = 'b'")
+        .await;
+    assert_eq!(receiver.push(&mut hub).await.len(), 1);
+    assert_eq!(receiver.apply(&[]).await.waiting, 1);
+    for table in ["loans", "history"] {
+        receiver.run(&format!("DELETE FROM {table}")).await;
+    }
+    assert_eq!(receiver.apply(&[]).await.waiting, 0);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["b newer"]);
+}
+
+#[tokio::test]
+async fn a_delete_one_table_restricts_after_another_cascaded_waits_until_it_is_let_go() {
+    let code = ffi::SQLITE_CONSTRAINT_TRIGGER;
+    a_refused_delete_waits(RESTRICT, CASCADE, code).await;
+    a_refused_delete_waits(CASCADE, RESTRICT, code).await;
+}
+
+#[tokio::test]
+async fn a_delete_setting_null_where_a_table_refuses_it_waits_until_it_is_let_go() {
+    let code = ffi::SQLITE_CONSTRAINT_NOTNULL;
+    a_refused_delete_waits(REQUIRED, CASCADE, code).await;
+    a_refused_delete_waits(CASCADE, REQUIRED, code).await;
+}
+
+/// Undoing one refused write must not hide a trigger that keeps part of another, or lose what
+/// the caller wrote before the operation.
+#[tokio::test]
+async fn a_trigger_failure_beside_a_refused_delete_still_keeps_nothing() {
+    for (action, ends) in [("FAIL", false), ("ROLLBACK", true)] {
+        let world = World::new(5);
+        let mut peers = peers_in(&world, 2, ITEMS, items).await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1, 'a', 'old')")
+            .await;
+        let mut hub = Vec::new();
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[0].run("DELETE FROM items").await;
+        peers[0]
+            .run("INSERT INTO items VALUES (2, 'b', 'new')")
+            .await;
+        let changes = peers[0].push(&mut hub).await;
+        let receiver = &mut peers[1];
+        for sql in [
+            "CREATE TABLE loans (item_id INTEGER REFERENCES items(id) ON DELETE RESTRICT)",
+            "CREATE TABLE history (item_id INTEGER REFERENCES items(id) ON DELETE CASCADE)",
+            "INSERT INTO loans VALUES (1)",
+            "INSERT INTO history VALUES (1)",
+            "CREATE TABLE audit (entry TEXT)",
+            &format!(
+                "CREATE TRIGGER check_write AFTER INSERT ON items BEGIN
+                     INSERT INTO audit VALUES ('attempt');
+                     SELECT RAISE({action}, 'stop');
+                 END"
+            ),
+        ] {
+            receiver.run(sql).await;
+        }
+        let alone = dump(&mut receiver.conn).await;
+        receiver.run("BEGIN IMMEDIATE").await;
+        receiver.run("INSERT INTO audit VALUES ('caller')").await;
+        let before = dump(&mut receiver.conn).await;
+        let result = receiver.replica.apply(&mut receiver.conn, &changes).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Sqlite {
+                    code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                    ..
+                })
+            ),
+            "{action}: {result:?}"
+        );
+        let expected = if ends { &alone } else { &before };
+        assert_eq!(&dump(&mut receiver.conn).await, expected, "{action}");
+        if !ends {
+            receiver.run("COMMIT").await;
+        }
+        receiver.run("DROP TRIGGER check_write").await;
+        assert_eq!(receiver.apply(&changes).await.waiting, 1);
+        receiver.run("DELETE FROM loans").await;
+        assert_eq!(receiver.apply(&[]).await.waiting, 0);
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["b new"]);
+    }
+}
+
 /// A table's default conflict policy must not delete a second entity and
 /// cascade to its children while applying the first entity's write.
 #[tokio::test]
