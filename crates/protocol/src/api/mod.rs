@@ -506,6 +506,8 @@ mod error;
 mod notify;
 mod route;
 
+use std::fmt;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -682,7 +684,9 @@ impl Capabilities {
 /// A device that repeats a create whose answer it lost is refused the id; it learns that its
 /// first create took effect by reading the device list with its own key, and that the library was
 /// deleted since by that read's [`ErrorCode::LibraryDeleted`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` hides `proof` and `entitlement`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawCreateLibrary")]
 pub struct CreateLibrary {
     pub library: LibraryId,
@@ -707,6 +711,20 @@ pub struct CreateLibrary {
     /// present it, as with [`Entitlement`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entitlement: Option<String>,
+}
+
+impl fmt::Debug for CreateLibrary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateLibrary")
+            .field("library", &self.library)
+            .field("device_key", &self.device_key)
+            .field("recovery_key", &self.recovery_key)
+            .field("proof", &"..")
+            .field("wrap", &self.wrap)
+            .field("member_proof", &self.member_proof)
+            .field("entitlement", &self.entitlement.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 impl CreateLibrary {
@@ -1207,6 +1225,32 @@ mod tests {
         entitled.entitlement = Some("token".into());
         assert!(entitled.verify());
         assert!(!request.verify_wrap());
+    }
+
+    #[test]
+    fn a_create_librarys_debug_output_hides_its_entitlement_and_proof() {
+        let device = SigningKey::from_bytes(&[1; 32]);
+        let recovery = SigningKey::from_bytes(&[2; 32]).verifying_key();
+        let library = LibraryId([3; 16]);
+        let mut request =
+            CreateLibrary::with_wrap_key(library, &device, recovery, WrapKey([5; 32]));
+        let without = format!("{request:?}");
+        assert!(without.contains("entitlement: None"), "{without}");
+        request.entitlement = Some("token-secret".into());
+        let proof = crate::hex::encode(&request.proof.to_bytes()[..32]);
+        assert!(format!("{:?}", request.proof).contains(&proof));
+        for text in [format!("{request:?}"), format!("{request:#?}")] {
+            assert!(!text.contains("token-secret"), "{text}");
+            assert!(!text.contains(&proof), "{text}");
+            for shown in [
+                "LibraryId(0303",
+                "WrapKey(0505",
+                "proof",
+                "entitlement: Some(",
+            ] {
+                assert!(text.contains(shown), "no {shown} in {text}");
+            }
+        }
     }
 
     #[test]

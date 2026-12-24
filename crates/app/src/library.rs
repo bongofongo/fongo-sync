@@ -1,3 +1,4 @@
+use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,8 +42,9 @@ pub const OPEN_STEP_ROWS: usize = 1;
 /// many rows as waited when it began.
 const PASSES: usize = 8;
 
-/// What a [`Library`] is opened with.
-#[derive(Debug, Clone)]
+/// What a [`Library`] is opened with. Of `database`, `Debug` shows only the file: the options'
+/// own output shows every pragma, SQLCipher's `key` among them.
+#[derive(Clone)]
 pub struct Config {
     /// How to connect to the application's database: its file, and the settings every connection
     /// of the application's uses, such as `foreign_keys` and a busy timeout. Each piece of work
@@ -65,6 +67,19 @@ pub struct Config {
     /// [`Library`] and its clones share a turn. Separate opens can run concurrently even in
     /// one process.
     pub state_dir: Option<PathBuf>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("database", &self.database.get_filename())
+            .field("registry", &self.registry)
+            .field("collect_rows", &self.collect_rows)
+            .field("pacer", &self.pacer)
+            .field("rounds", &self.rounds)
+            .field("state_dir", &self.state_dir)
+            .finish()
+    }
 }
 
 impl Config {
@@ -366,7 +381,8 @@ pub struct Settled {
 /// One database of the application's, synced or not yet, with its registry, pacer and hooks.
 /// Holds no connection between calls, and nothing once per process: any number can be open at
 /// once, each opened when first used. A clone shares the pacer and the hooks.
-#[derive(Debug)]
+///
+/// `Debug` shows the database's file alone, as that of [`Config`] does.
 pub struct Library<H: Hooks = ()> {
     database: SqliteConnectOptions,
     replica: Arc<Replica>,
@@ -388,6 +404,22 @@ pub struct Library<H: Hooks = ()> {
     pub(crate) link: Arc<tokio::sync::Mutex<Option<PendingLink>>>,
     pub(crate) shown: Arc<std::sync::Mutex<Option<Shown>>>,
     pub(crate) abandoning: Arc<Abandoning>,
+}
+
+impl<H: Hooks + fmt::Debug> fmt::Debug for Library<H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Library")
+            .field("database", &self.database.get_filename())
+            .field("replica", &self.replica)
+            .field("pacer", &self.pacer)
+            .field("hooks", &self.hooks)
+            .field("collect_rows", &self.collect_rows)
+            .field("rounds", &self.rounds)
+            .field("state_dir", &self.state_dir)
+            .field("link", &self.link)
+            .field("shown", &self.shown)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<H: Hooks> Clone for Library<H> {

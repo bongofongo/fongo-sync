@@ -1,3 +1,5 @@
+use std::fmt;
+
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -102,12 +104,22 @@ pub enum EnvelopeError {
     Batch(DecodeError),
 }
 
-/// A verified, decrypted envelope.
-#[derive(Debug, Clone, PartialEq)]
+/// A verified, decrypted envelope. `Debug` counts its changes and shows none of them.
+#[derive(Clone, PartialEq)]
 pub struct Opened {
     pub device: DeviceId,
     pub epoch: u32,
     pub changes: Vec<Change>,
+}
+
+impl fmt::Debug for Opened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Opened")
+            .field("device", &self.device)
+            .field("epoch", &self.epoch)
+            .field("changes", &self.changes.len())
+            .finish()
+    }
 }
 
 /// The length of the envelope [`seal`] makes of a batch whose encoding
@@ -258,6 +270,21 @@ mod tests {
 
     fn sealed() -> Vec<u8> {
         seal(&changes(), &library(), 0, &device(), [9; 24])
+    }
+
+    #[test]
+    fn an_opened_envelopes_debug_output_counts_its_changes_and_shows_none() {
+        let opened = Opened {
+            device: DeviceId([0xab; 16]),
+            epoch: 7,
+            changes: changes(),
+        };
+        for text in [format!("{opened:?}"), format!("{opened:#?}")] {
+            assert!(!text.contains("hello"), "{text}");
+            for shown in ["DeviceId(abab", "epoch: 7", "changes: 1"] {
+                assert!(text.contains(shown), "no {shown} in {text}");
+            }
+        }
     }
 
     #[test]

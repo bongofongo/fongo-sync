@@ -1,6 +1,8 @@
 use std::fmt;
 use std::future::Future;
 
+use fongo_sync_protocol::{HEADER_DEVICE, HEADER_TIMESTAMP};
+
 /// The HTTP methods the protocol uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -20,7 +22,10 @@ impl Method {
 /// One request to the server. `target` is the path and query, which the transport appends to the
 /// server's origin unchanged: requests are signed over the target exactly as written, so a
 /// transport that rewrites it, or a server mounted under a further path prefix, fails to verify.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` shows the size of the body, and the value of a header only where it is known to
+/// authorise nothing.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub method: Method,
     pub target: String,
@@ -28,12 +33,56 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
-/// The server's answer, whatever its status.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The server's answer, whatever its status. `Debug` shows as little of it as of a [`Request`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+/// The headers whose values `Debug` shows. Any other may hold a credential, as a hosted site's
+/// grant, a request's nonce and signature or a cookie do, so only its name is shown.
+const SHOWN_HEADERS: [&str; 6] = [
+    "content-type",
+    "content-length",
+    "date",
+    "retry-after",
+    HEADER_DEVICE,
+    HEADER_TIMESTAMP,
+];
+
+/// `headers` for `Debug`, by [`SHOWN_HEADERS`].
+fn shown<N: AsRef<str>>(headers: &[(N, String)]) -> Vec<(&str, &str)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let name = name.as_ref();
+            let known = SHOWN_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h));
+            (name, if known { value } else { ".." })
+        })
+        .collect()
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("target", &self.target)
+            .field("headers", &shown(&self.headers))
+            .field("body", &format_args!("{} bytes", self.body.len()))
+            .finish()
+    }
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("headers", &shown(&self.headers))
+            .field("body", &format_args!("{} bytes", self.body.len()))
+            .finish()
+    }
 }
 
 /// The request did not complete: no connection, a timeout, a reset. Whether the server acted on
@@ -140,4 +189,90 @@ pub trait Transport: Send + Sync {
         &self,
         request: Request,
     ) -> impl Future<Output = Result<Response, TransportError>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fails if either form of `value`'s debug output holds one of `secrets`, as text or as the
+    /// numbers its bytes print as, or lacks one of `shown`.
+    fn check(value: &impl fmt::Debug, secrets: &[&str], shown: &[&str]) {
+        for text in [format!("{value:?}"), format!("{value:#?}")] {
+            let numbers: String = text.split_whitespace().collect();
+            for secret in secrets {
+                let bytes = format!("{:?}", secret.as_bytes()).replace(' ', "");
+                assert!(!text.contains(secret), "{secret} in {text}");
+                assert!(!numbers.contains(&bytes[1..bytes.len() - 1]), "{text}");
+            }
+            for part in shown {
+                assert!(text.contains(part), "no {part} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_requests_debug_output_hides_what_authorises_it_and_its_body() {
+        let request = Request {
+            method: Method::Post,
+            target: "/v1/libraries/0a/entitlement".to_owned(),
+            headers: vec![
+                ("content-type", "application/json".to_owned()),
+                ("authorization", "Bearer grant-secret".to_owned()),
+                ("x-fongo-device", "0b0c".to_owned()),
+                ("x-fongo-timestamp", "1700000000".to_owned()),
+                ("x-fongo-nonce", "nonce-secret".to_owned()),
+                ("x-fongo-signature", "signature-secret".to_owned()),
+            ],
+            body: b"body-secret".to_vec(),
+        };
+        check(
+            &request,
+            &[
+                "grant-secret",
+                "nonce-secret",
+                "signature-secret",
+                "body-secret",
+            ],
+            &[
+                "Post",
+                "/v1/libraries/0a/entitlement",
+                "application/json",
+                "authorization",
+                "0b0c",
+                "1700000000",
+                "x-fongo-nonce",
+                "x-fongo-signature",
+                "11 bytes",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_responses_debug_output_hides_its_body_and_the_headers_it_does_not_know() {
+        let response = Response {
+            status: 418,
+            headers: vec![
+                (
+                    "Date".to_owned(),
+                    "Sun, 06 Nov 1994 08:49:37 GMT".to_owned(),
+                ),
+                ("retry-after".to_owned(), "30".to_owned()),
+                ("set-cookie".to_owned(), "session=cookie-secret".to_owned()),
+            ],
+            body: b"token-secret".to_vec(),
+        };
+        check(
+            &response,
+            &["cookie-secret", "token-secret"],
+            &[
+                "418",
+                "Sun, 06 Nov 1994 08:49:37 GMT",
+                "retry-after",
+                "30",
+                "set-cookie",
+                "12 bytes",
+            ],
+        );
+    }
 }

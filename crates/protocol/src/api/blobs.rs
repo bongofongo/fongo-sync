@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use thiserror::Error;
 
@@ -309,10 +310,16 @@ pub struct LibraryStatus {
 /// An opaque token the server's policy reads; a server without one ignores it. A stale token, one
 /// the policy reads but no longer acts on, leaves the status as it was and is answered with it; one
 /// the server cannot verify is refused with
-/// [`ErrorCode::NotEntitled`](super::ErrorCode::NotEntitled).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// [`ErrorCode::NotEntitled`](super::ErrorCode::NotEntitled). `Debug` hides it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entitlement {
     pub entitlement: String,
+}
+
+impl fmt::Debug for Entitlement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Entitlement(..)")
+    }
 }
 
 /// Removes a device, which may be the sender. From then on the server refuses the removed
@@ -351,6 +358,17 @@ mod tests {
     use crate::file::{ContentHash, FileRef};
 
     const SEALED: u64 = SEALED_CHUNK_LEN as u64;
+
+    #[test]
+    fn an_entitlements_debug_output_hides_the_token() {
+        let entitlement = Entitlement {
+            entitlement: "token-secret".into(),
+        };
+        for text in [format!("{entitlement:?}"), format!("{entitlement:#?}")] {
+            assert!(!text.contains("token-secret"), "{text}");
+            assert!(text.contains("Entitlement"), "{text}");
+        }
+    }
 
     #[test]
     fn layouts_are_valid_shapes() {

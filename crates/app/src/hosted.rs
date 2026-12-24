@@ -403,8 +403,9 @@ fn site_label(label: &str) -> Result<String, MembershipError> {
     Ok(label.to_owned())
 }
 
-/// What the user needs to confirm a link on the site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the user needs to confirm a link on the site. `Debug` hides the code: whoever reads it in
+/// a log while it lasts could confirm the link in the user's place.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LinkStarted {
     /// The code to type on the site, like `BCDF-GHJK`. Show it.
@@ -413,6 +414,16 @@ pub struct LinkStarted {
     pub verification_uri: String,
     /// Seconds of the site's until the code expires.
     pub expires_in: u64,
+}
+
+impl fmt::Debug for LinkStarted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkStarted")
+            .field("user_code", &"..")
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
 }
 
 /// Where a link stands after one poll of the site.
@@ -443,8 +454,9 @@ pub struct LinkStatus {
     pub remake_waiting: bool,
 }
 
-/// Where the device's link to a hosted site stands.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where the device's link to a hosted site stands. `Debug` hides the code, as that of
+/// [`LinkStarted`] does.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LinkStage {
     /// A code waits for the user on the site: show it again, and keep polling.
@@ -468,6 +480,27 @@ pub enum LinkStage {
     /// The site answered that it no longer accepts the device's grant, which is forgotten: link
     /// again, or abandon the link.
     Revoked,
+}
+
+impl fmt::Debug for LinkStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LinkStage::Waiting {
+                user_code: _,
+                verification_uri,
+                expires_at,
+            } => f
+                .debug_struct("Waiting")
+                .field("user_code", &"..")
+                .field("verification_uri", verification_uri)
+                .field("expires_at", expires_at)
+                .finish(),
+            LinkStage::Confirmed => f.write_str("Confirmed"),
+            LinkStage::Linked => f.write_str("Linked"),
+            LinkStage::Unfinished => f.write_str("Unfinished"),
+            LinkStage::Revoked => f.write_str("Revoked"),
+        }
+    }
 }
 
 /// What abandoning a link left behind.
@@ -563,7 +596,7 @@ impl Abandoning {
 
 /// What a status shows of a link being confirmed, kept apart so that a status never waits on a
 /// poll.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Shown {
     site: String,
     library: LibraryId,
@@ -572,6 +605,19 @@ pub(crate) struct Shown {
     expires_at: SystemTime,
     expires: Instant,
     granted: bool,
+}
+
+impl fmt::Debug for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shown")
+            .field("site", &self.site)
+            .field("library", &self.library)
+            .field("user_code", &"..")
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_at", &self.expires_at)
+            .field("granted", &self.granted)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<H: Hooks> Library<H> {
@@ -1340,5 +1386,50 @@ impl<H: Hooks> Library<H> {
         {
             shown.granted = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_debug_output_of_a_link_under_way_hides_the_code_to_type() {
+        let user_code = "BCDF-GHJK".to_owned();
+        let verification_uri = "https://site.example/link".to_owned();
+        let started = LinkStarted {
+            user_code: user_code.clone(),
+            verification_uri: verification_uri.clone(),
+            expires_in: 600,
+        };
+        let stage = LinkStage::Waiting {
+            user_code: user_code.clone(),
+            verification_uri: verification_uri.clone(),
+            expires_at: SystemTime::UNIX_EPOCH,
+        };
+        let shown = Shown {
+            site: "https://site.example".to_owned(),
+            library: LibraryId([1; 16]),
+            user_code,
+            verification_uri,
+            expires_at: SystemTime::UNIX_EPOCH,
+            expires: Instant::now(),
+            granted: false,
+        };
+        for text in [
+            format!("{started:?}"),
+            format!("{started:#?}"),
+            format!("{stage:?}"),
+            format!("{stage:#?}"),
+            format!("{shown:?}"),
+            format!("{shown:#?}"),
+        ] {
+            assert!(!text.contains("BCDF-GHJK"), "{text}");
+            assert!(text.contains("user_code"), "{text}");
+            assert!(text.contains("https://site.example/link"), "{text}");
+        }
+        assert!(format!("{started:?}").contains("expires_in: 600"));
+        assert!(format!("{stage:?}").starts_with("Waiting"));
+        assert_eq!(format!("{:?}", LinkStage::Linked), "Linked");
     }
 }

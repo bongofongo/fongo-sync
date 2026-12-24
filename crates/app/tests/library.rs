@@ -205,6 +205,26 @@ async fn migrations_run_with_capture_suspended_and_what_they_write_is_the_baseli
     );
 }
 
+/// The connect options may set SQLCipher's `key`, which their own debug output shows.
+#[tokio::test]
+async fn debug_output_shows_the_databases_file_and_not_its_key() {
+    let (path, conn) = database("debug", None).await;
+    conn.close().await.unwrap();
+    let config = Config::new(
+        options(&path).pragma("key", "'database-secret'"),
+        registry(vec![books()]),
+    );
+    let of_config = [format!("{config:?}"), format!("{config:#?}")];
+    let opened = Library::open(config, (), &()).await.unwrap();
+    let of_library = [format!("{opened:?}"), format!("{:#?}", opened.library)];
+    for text in of_config.iter().chain(&of_library) {
+        assert!(!text.contains("database-secret"), "{text}");
+        for shown in ["library.db", "books", "collect_rows"] {
+            assert!(text.contains(shown), "no {shown} in {text}");
+        }
+    }
+}
+
 /// The lock the migrations ran under is gone once the open returns, and the library holds no
 /// connection.
 #[tokio::test]
