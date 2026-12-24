@@ -3929,6 +3929,58 @@ async fn an_unreadable_setting_stops_automatic_sync_until_repaired() {
     }
 }
 
+/// A partial file can advance the highest generation seen without ever
+/// recording the device removal that this process could not save.
+#[tokio::test]
+async fn an_unsaved_removal_survives_a_partial_schedule_before_repair() {
+    let server = TestServer::new();
+    for (resumed, from_run) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut d = opened_and_synced(&server, "repair-pending-stop", base()).await;
+        let path = d.dir.join(SCHEDULE_FILE);
+        let original = d.file().unwrap();
+        let backup = d.dir.join("saved-schedule");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        if from_run {
+            let Device { conn, replica, .. } = &mut d.device;
+            let run = d.scheduler.begin(conn, replica).await.unwrap();
+            run.end(&Err::<(), _>(Chosen(Ended::Stopped(Stop::DeviceRemoved))))
+                .await;
+        } else {
+            d.scheduler.stop(Stop::DeviceRemoved).await;
+        }
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(backup, &path).unwrap();
+        assert_eq!(d.file().unwrap(), original);
+
+        let mut other = Other::start(&d);
+        other.tell("success");
+        if resumed {
+            other.tell("stop");
+            other.tell("resume");
+        }
+        let repaired = d.file().unwrap();
+        let mut damaged = kept(&d);
+        damaged["started"] = "unknown".into();
+        let bytes = serde_json::to_vec(&damaged).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+        assert_eq!(d.file().unwrap(), bytes);
+
+        std::fs::write(&path, &repaired).unwrap();
+        let expected = (!resumed).then_some(Stop::DeviceRemoved);
+        assert_eq!(d.schedule().await.stopped_by, expected);
+        assert_eq!(d.file().unwrap(), repaired);
+        if resumed {
+            assert_eq!(d.idle_sync().await, IfDue::Ran(()));
+        } else {
+            assert_eq!(d.not_due(&server).await, (None, Due::Stopped));
+        }
+        d.reopen("1.0");
+        assert_eq!(d.schedule().await.stopped_by, expected);
+    }
+}
+
 /// A damaged write mark does not invalidate a later stop or retry
 /// saved by the service for the same library.
 #[tokio::test]

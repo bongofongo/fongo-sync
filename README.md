@@ -1440,10 +1440,13 @@ scheduler keeps the new result and retries a request to turn automatic
 sync off. Turning sync back on locally or forgetting the schedule
 clears this pending preference. A newly learned refusal also survives
 a concurrent sync if the saved schedule has no active stop or the new
-refusal takes precedence. A reset or explicit resume on disk supersedes
-the pending refusal. Before the first sync, turning automatic sync on
-in another process leaves an unsaved stop in place, even if the device
-could not create its first schedule file.
+refusal takes precedence. Reading a damaged schedule in the meantime
+does not discard the unsaved refusal. Once the file is repaired, the
+scheduler can save the refusal alongside the other process’s result.
+A reset or explicit resume on disk supersedes the pending refusal.
+Before the first sync, turning automatic sync on in another process
+leaves an unsaved stop in place, even if the device could not create
+its first schedule file.
 
 If the user turned automatic sync off before the
 first successful read, the scheduler keeps that choice when it loads an

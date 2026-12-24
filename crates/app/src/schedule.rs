@@ -393,6 +393,9 @@ struct State {
     /// Generation observed when the user opted out, until file replacement.
     /// A restored backup can contain an earlier forget.
     pending_opt_out: Option<u64>,
+    /// A refusal this process has not saved. Reading a partial schedule
+    /// can change both file status and generation without resolving it.
+    pending_stop: bool,
     /// The highest generation the file was seen to hold: the next write goes past it.
     file_generation: u64,
     /// The file as this scheduler last wrote it, or read it at the open or to take it in: one
@@ -877,6 +880,7 @@ impl Scheduler {
             self.start_destination(&mut state, lock, library, before);
         }
         state.kept.failures = 0;
+        state.pending_stop = true;
         state.kept.stopped = Some(KeptStop::of(stop, &self.version));
         state.kept.stopped_at = Some(self.now());
         state.kept.stop_generation = NonZeroU64::new(state.next_generation());
@@ -901,6 +905,7 @@ impl Scheduler {
             self.publish(&state);
             return;
         }
+        state.pending_stop = false;
         state.kept.stopped = None;
         state.kept.stopped_at = None;
         state.kept.failures = 0;
@@ -1002,6 +1007,7 @@ impl Scheduler {
             ..Kept::default()
         };
         state.pending_opt_out = None;
+        state.pending_stop = false;
         state.library = library;
         state.seen = Seen::default();
         state.switched = None;
@@ -1134,14 +1140,6 @@ impl Scheduler {
             }
             Read::Kept { kept, whole, bytes } => (kept, whole, bytes),
         };
-        // Compare with the last known generation before accounting for
-        // this writer. Both processes may have picked the same next number.
-        let pending_stop = state.file == FileState::NotWritten
-            && state.kept.stopped.is_some()
-            && state
-                .kept
-                .stop_generation
-                .is_some_and(|n| n.get() > state.file_generation);
         state.file_generation = state.file_generation.max(kept.generation);
         if state.last_seen.as_ref() == Some(&bytes) {
             return false;
@@ -1186,7 +1184,7 @@ impl Scheduler {
         // Before the first sync a preference write also has no end time.
         // A writer that never saw our unsaved stop cannot have cleared it
         // by implication. An explicit reset below still takes precedence.
-        let resumed = !pending_stop
+        let resumed = !state.pending_stop
             && kept.stopped.is_none()
             && kept.ended_at.is_none()
             && (changed || state.kept.stopped.is_some());
@@ -1216,7 +1214,7 @@ impl Scheduler {
             && if recovering {
                 self.recover_pending(state, &mut kept)
             } else {
-                pending_stop && !restarted && self.recover_stop(state, &mut kept)
+                state.pending_stop && !restarted && self.recover_stop(state, &mut kept)
             };
         // A resume resets the run history but preserves the preference.
         // A forget may already have been followed by a resume and a sync.
@@ -1233,6 +1231,10 @@ impl Scheduler {
                 retry = true;
             }
         }
+        // Only a recovered local refusal has a generation beyond the file.
+        state.pending_stop = kept
+            .stop_generation
+            .is_some_and(|n| n.get() > state.file_generation);
         state.kept = Kept {
             forgotten: false,
             ..kept
@@ -1555,6 +1557,7 @@ impl Scheduler {
         state.file_generation = kept.generation;
         state.last_seen = Some(bytes);
         state.pending_opt_out = None;
+        state.pending_stop = false;
         state.named = true;
         #[cfg(unix)]
         std::fs::File::open(&self.shared.dir)?.sync_all()?;
@@ -1682,6 +1685,7 @@ impl State {
             file: FileState::Written,
             read_error: None,
             pending_opt_out: None,
+            pending_stop: false,
             file_generation: 0,
             last_seen: None,
             named: false,
@@ -1995,6 +1999,7 @@ impl Run {
                 kept.stopped = Some(KeptStop::of(stop, &scheduler.version));
                 kept.stopped_at = Some(now);
                 kept.stop_generation = NonZeroU64::new(next);
+                state.pending_stop = true;
             }
             None => {
                 kept.success_generation = NonZeroU64::new(next);
@@ -2002,6 +2007,7 @@ impl Run {
                 if scheduler.stop_of(kept).is_some() {
                     kept.stopped = None;
                     kept.stopped_at = None;
+                    state.pending_stop = false;
                 }
             }
             Some(_) => {
