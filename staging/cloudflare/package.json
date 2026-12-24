@@ -1,0 +1,11 @@
+{
+  "name": "fongo-sync-staging-test",
+  "private": true,
+  "type": "module",
+  "description": "Test-only fongo-sync server for Cloudflare. No dependencies.",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test 'test/*.test.js'",
+    "serve": "node local/serve.js"
+  }
+}

@@ -1,0 +1,796 @@
+// What the conformance suite cannot see from outside: the clock, a stop between two writes, races,
+// the full log and allowance, a library's end, and what someone without a token can do. Every test
+// runs for a server that keeps bodies in R2 and for one that keeps them in its Durable Objects.
+
+import assert from "node:assert/strict";
+import { mock, test as nodeTest } from "node:test";
+import { localServer } from "../local/platform.js";
+import { ALLOWANCE, LIMITS, PATIENCE, SEALED_CHUNK_LEN, concat, readBody, toHex } from "../src/wire.js";
+import { sha256 } from "../src/auth.js";
+import { CREATE_KEY, Device, Member, ORIGIN, refusedWith, token } from "./client.js";
+
+const START = 1_800_000_000;
+const blobId = (n) => toHex(new Uint8Array(32).fill(n));
+
+/** Stops the clock at `START` for one test; `set` moves it, in unix seconds. */
+function clock(t) {
+  mock.timers.enable({ apis: ["Date"], now: START * 1000 });
+  t.after(() => mock.timers.reset());
+  return { set: (secs) => mock.timers.setTime(secs * 1000) };
+}
+
+/** Lets `limits[name]` be `value` for one test. */
+function limit(t, limits, name, value) {
+  const before = limits[name];
+  limits[name] = value;
+  t.after(() => (limits[name] = before));
+}
+
+/** Holds the next `operation` on the bucket: `reached` resolves when it is held. */
+function hold(bucket, operation) {
+  const [reached, released] = [Promise.withResolvers(), Promise.withResolvers()];
+  bucket.before = async (called) => {
+    if (called !== operation) return;
+    bucket.before = async () => {};
+    reached.resolve();
+    await released.promise;
+  };
+  return { reached: reached.promise, release: released.resolve };
+}
+
+/** Holds the second signature check from now, which for an append is that of its envelope. */
+function holdEnvelope() {
+  const { subtle } = globalThis.crypto;
+  const plain = subtle.verify;
+  const [reached, released] = [Promise.withResolvers(), Promise.withResolvers()];
+  let checks = 0;
+  subtle.verify = async (...args) => {
+    if (++checks === 2) {
+      subtle.verify = plain;
+      reached.resolve();
+      await released.promise;
+    }
+    return plain.apply(subtle, args);
+  };
+  return { reached: reached.promise, release: released.resolve };
+}
+
+/** Makes the member's database refuse the statement that starts so, until the answer is called. */
+function breakStatement(member, start) {
+  const { sql } = member.storage;
+  const plain = sql.exec;
+  sql.exec = (query, ...values) => {
+    if (query.startsWith(start)) throw new Error("the database is out of reach");
+    return plain(query, ...values);
+  };
+  return () => (sql.exec = plain);
+}
+
+/** `request` with a body that arrives only when `finish` is called. */
+function slowly(request, bytes) {
+  let finish;
+  const body = new ReadableStream({
+    start(controller) {
+      finish = () => {
+        controller.enqueue(bytes);
+        controller.close();
+      };
+    },
+  });
+  const { url, headers } = request;
+  return { request: new Request(url, { method: "POST", headers, body, duplex: "half" }), finish };
+}
+
+const soon = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+const seqOf = async (answer) => (await answer.json()).seq;
+
+/** Every test, for a server that keeps bodies in `store`. */
+export function testServer(store) {
+  const isR2 = store === "r2";
+  const test = (name, run) => nodeTest(`${store}: ${name}`, run);
+  const serverWith = (vars) => localServer(store, { STAGING_CREATE_KEY: CREATE_KEY, ...vars });
+
+  /** How many bodies the server holds, in all its libraries. */
+  function stored({ env }) {
+    if (isR2) return env.BODIES.objects.size;
+    const count = (storage) => {
+      const hasTable = storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'bodies'").toArray();
+      if (hasTable.length === 0) return 0;
+      return storage.sql.exec("SELECT count(DISTINCT key) AS n FROM bodies").toArray()[0].n;
+    };
+    return [...env.LIBRARIES.storages.values()].reduce((sum, storage) => sum + count(storage), 0);
+  }
+
+  /**
+   * Holds the next append as late as another request can still come between: with R2 while its body
+   * is stored, and otherwise while its signature is checked.
+   */
+  const holdAppend = ({ env }) => (isR2 ? hold(env.BODIES, "put") : holdEnvelope());
+
+  test("nothing is served without the staging environment's own configuration", async () => {
+    for (const FONGO_ENVIRONMENT of [undefined, "production", ""]) {
+      const server = await serverWith({ FONGO_ENVIRONMENT });
+      await refusedWith(await server.fetch(new Request(`${ORIGIN}/v1/capabilities`)), "internal");
+      const member = await Member.start(server);
+      await refusedWith(await member.sendCreate({ entitlement: await token(member.library) }), "internal");
+      assert.equal(server.env.LIBRARIES.storages.size, 0);
+    }
+  });
+
+  test("nothing is served where it is not said where bodies go", async () => {
+    for (const vars of [{ BODY_STORE: undefined }, { BODY_STORE: "kv" }, { BODY_STORE: "r2", BODIES: undefined }]) {
+      const server = await serverWith(vars);
+      await refusedWith(await server.fetch(new Request(`${ORIGIN}/v1/capabilities`)), "internal");
+      const member = await Member.start(server);
+      await refusedWith(await member.sendCreate({ entitlement: await token(member.library) }), "internal");
+      assert.equal(server.env.LIBRARIES.storages.size, 0);
+    }
+  });
+
+  test("every answer names the environment and may not be cached", async () => {
+    const server = await serverWith();
+    const member = await Member.create(server);
+    const missing = await server.fetch(new Request(`${ORIGIN}/v1/nothing`));
+    const capabilities = await server.fetch(new Request(`${ORIGIN}/v1/capabilities`));
+    assert.equal(capabilities.headers.get("x-fongo-body-store"), store);
+    assert.match(capabilities.headers.get("date"), /^\w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d GMT$/);
+    for (const answer of [missing, capabilities, await member.get("devices"), await member.get("status")]) {
+      assert.equal(answer.headers.get("x-fongo-environment"), "staging-test");
+      assert.match(answer.headers.get("cache-control"), /no-store/);
+    }
+  });
+
+  test("without a token for that library nobody creates one or makes the server store anything", async () => {
+    const server = await serverWith();
+    const member = await Member.start(server);
+    const now = Math.floor(Date.now() / 1000);
+    for (const entitlement of [
+      undefined,
+      null,
+      "",
+      "conformance",
+      await token("00".repeat(16)),
+      await token(member.library, now - 1),
+      await token(member.library, now + 2 * 24 * 3600),
+      await token(member.library, now + 60, "08".repeat(32)),
+    ]) {
+      await refusedWith(await member.sendCreate({ entitlement }), "not_entitled");
+    }
+    await refusedWith(await member.get("devices"), "library_not_found");
+    await refusedWith(await member.append(), "library_not_found");
+    assert.ok(member.storage.isEmpty);
+    if (isR2) assert.deepEqual(server.env.BODIES.counts, { put: 0, get: 0, list: 0, delete: 0 });
+
+    // A deployment without a key, or with one too short, creates nothing for anyone.
+    for (const STAGING_CREATE_KEY of [undefined, "", "0707"]) {
+      const closed = await Member.start(await serverWith({ STAGING_CREATE_KEY }));
+      const entitlement = await token(closed.library);
+      await refusedWith(await closed.sendCreate({ entitlement }), "not_entitled");
+    }
+  });
+
+  test("a refused create's nonce is used up, and a later create with a token works", async () => {
+    const server = await serverWith();
+    const member = await Member.start(server);
+    const request = await member.device.request("POST", "/v1/libraries", {
+      library: member.library,
+      device_key: member.device.publicKey,
+      recovery_key: member.recovery.publicKey,
+      proof: "00".repeat(64),
+    });
+    await refusedWith(await server.fetch(request.clone()), "invalid_proof");
+    await refusedWith(await server.fetch(request.clone()), "replayed_request");
+    assert.equal((await member.sendCreate({ entitlement: await token(member.library) })).status, 201);
+  });
+
+  test("a stranger's create of a library that exists stores nothing", async () => {
+    const server = await serverWith();
+    const member = await Member.create(server);
+    const rows = () => member.rows("SELECT count(*) AS n FROM nonces")[0].n;
+    const before = rows();
+    const stranger = new Member(server, member.library, await Device.generate(), member.recovery);
+    for (let i = 0; i < 3; i++) await refusedWith(await stranger.sendCreate(), "library_exists");
+    assert.equal(rows(), before);
+    // One by the library's own device is remembered, on every route.
+    const nonce = "ab".repeat(16);
+    const signed = await member.device.request("POST", "/v1/libraries", {
+      library: member.library,
+      device_key: member.device.publicKey,
+      recovery_key: member.recovery.publicKey,
+      proof: "00".repeat(64),
+    }, { nonce });
+    await refusedWith(await server.fetch(signed), "invalid_proof");
+    server.env.LIBRARIES.evict(member.library);
+    await refusedWith(await member.get("devices", { nonce }), "replayed_request");
+  });
+
+  test("keys that devices could not read back are not stored", async () => {
+    const member = await Member.create(await serverWith());
+    for (const device_key of ["00".repeat(32), `01${"00".repeat(31)}`, "ff".repeat(32)]) {
+      await refusedWith(await member.post("devices", { device_key }), "malformed_request");
+    }
+    const { devices } = await (await member.get("devices")).json();
+    assert.equal(devices.length, 2);
+  });
+
+  test("one library's device and token are of no use in another", async () => {
+    const server = await serverWith();
+    const [one, other] = [await Member.create(server), await Member.create(server)];
+    const stranger = new Member(server, other.library, one.device, one.recovery);
+    await refusedWith(await stranger.get("devices"), "unknown_device");
+    await refusedWith(await stranger.append(), "unknown_device");
+    const entitlement = await token(one.library);
+    await refusedWith(await other.post("entitlement", { entitlement }), "not_entitled");
+    assert.equal((await one.post("entitlement", { entitlement })).status, 200);
+  });
+
+  test("a nonce is kept until its request is too old, up to twice the skew", async (t) => {
+    const time = clock(t);
+    const member = await Member.create(await serverWith());
+    const skew = LIMITS.skew_secs;
+    const request = await member.request("GET", "devices", undefined, { at: START + skew });
+    const again = () => member.server.fetch(request.clone());
+    assert.equal((await again()).status, 200);
+    for (const later of [skew + 1, 2 * skew]) {
+      time.set(START + later);
+      member.server.env.LIBRARIES.evict(member.library);
+      // The fresh request clears out old nonces first, and must not take this one with them.
+      assert.equal((await member.get("devices")).status, 200);
+      await refusedWith(await again(), "replayed_request");
+    }
+    time.set(START + 2 * skew + 1);
+    await refusedWith(await again(), "stale_request");
+    time.set(START + 4 * skew);
+    member.server.env.LIBRARIES.evict(member.library);
+    await member.get("devices");
+    assert.equal(member.rows("SELECT count(*) AS n FROM nonces")[0].n, 1);
+  });
+
+  test("a request sent again cannot outlive its nonce by sending its body slowly", async (t) => {
+    const time = clock(t);
+    const member = await Member.create(await serverWith());
+    const second = await Device.generate();
+    const add = await member.request("POST", "devices", { device_key: second.publicKey });
+    const bytes = new Uint8Array(await add.clone().arrayBuffer());
+    assert.equal((await member.server.fetch(add.clone())).status, 201);
+    assert.equal((await member.post("devices/remove", { device: second.id })).status, 200);
+
+    time.set(START + LIMITS.skew_secs);
+    member.server.env.LIBRARIES.evict(member.library);
+    const slow = slowly(add, bytes);
+    const answer = member.server.fetch(slow.request);
+    await soon();
+    time.set(START + LIMITS.skew_secs + 1);
+    slow.finish();
+    await refusedWith(await answer, "stale_request");
+    const { devices } = await (await member.get("devices")).json();
+    assert.equal(devices.at(-1).removed, true);
+  });
+
+  /** A request whose signature is false and whose body stops short of its end after `length` bytes. */
+  function forged(member, route, length, part = length) {
+    let sent = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        if (sent >= length) return new Promise(() => {});
+        sent += part;
+        controller.enqueue(new Uint8Array(part));
+      },
+    });
+    const headers = {
+      "x-fongo-device": member.device.id,
+      "x-fongo-timestamp": String(Math.floor(Date.now() / 1000)),
+      "x-fongo-nonce": "00".repeat(16),
+      "x-fongo-signature": "00".repeat(64),
+    };
+    const url = `${ORIGIN}/v1/libraries/${member.library}/${route}`;
+    return member.server.fetch(new Request(url, { method: "POST", headers, body, duplex: "half" }));
+  }
+
+  test("bodies nobody has yet been shown to have signed take little memory, and not for ever", async (t) => {
+    const member = await Member.create(await serverWith());
+    limit(t, PATIENCE.chunk, "ms", 300);
+    const began = Date.now();
+    let refusedAtOnce = 0;
+    const answers = await Promise.all(
+      Array.from({ length: 20 }, async () => {
+        const answer = await forged(member, `blobs/${blobId(1)}/chunks/0`, 4 << 20, 1 << 20);
+        if (Date.now() - began < 250) refusedAtOnce++;
+        return answer;
+      }),
+    );
+    assert.ok(refusedAtOnce >= 12, `${refusedAtOnce}`);
+    for (const answer of answers) await refusedWith(answer, "rate_limited");
+    // What they held is given back.
+    assert.equal((await member.post(`blobs/${blobId(1)}/whole`, new Uint8Array(4 << 20 | 40))).status, 200);
+  });
+
+  test("forged chunks and envelopes held open do not keep a device from being removed", async (t) => {
+    const member = await Member.create(await serverWith());
+    const second = await member.join();
+    for (const kind of ["chunk", "envelope"]) limit(t, PATIENCE[kind], "ms", 500);
+    const chunks = Array.from({ length: 12 }, () => forged(member, `blobs/${blobId(1)}/chunks/0`, 4 << 20));
+    await soon();
+    assert.equal((await member.append()).status, 200);
+    const envelopes = Array.from({ length: 24 }, () => forged(member, "batches", 1 << 20));
+    await soon();
+    assert.equal((await member.post("settled", { seq: 1 })).status, 204);
+    assert.equal((await member.post("devices/remove", { device: second.device.id })).status, 200);
+    await refusedWith(await member.append(), "rate_limited");
+    await Promise.all([...chunks, ...envelopes]);
+    assert.equal((await member.append()).status, 200);
+  });
+
+  test("a body in many small parts is held as one piece", async () => {
+    const bytes = crypto.getRandomValues(new Uint8Array(60_000));
+    let sent = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        if (sent === bytes.length) controller.close();
+        else controller.enqueue(bytes.subarray(sent, ++sent));
+      },
+    });
+    const request = new Request(ORIGIN, { method: "POST", body, duplex: "half" });
+    let held = 0;
+    const read = await readBody(request, 64 << 10, PATIENCE.small, (taken) => (held += taken));
+    assert.deepEqual(read, bytes);
+    assert.ok(held >= bytes.length && held <= 64 << 10, `${held}`);
+  });
+
+  test("a nonce written in capitals is the same nonce", async () => {
+    const member = await Member.create(await serverWith());
+    const request = await member.request("GET", "devices", undefined, { nonce: "ab".repeat(16) });
+    assert.equal((await member.server.fetch(request.clone())).status, 200);
+    const shouted = new Request(request);
+    for (const name of ["x-fongo-nonce", "x-fongo-device", "x-fongo-signature"]) {
+      shouted.headers.set(name, shouted.headers.get(name).toUpperCase());
+    }
+    await refusedWith(await member.server.fetch(shouted), "replayed_request");
+  });
+
+  test("last_seen is the hour of the last request", async (t) => {
+    const time = clock(t);
+    const member = await Member.create(await serverWith());
+    time.set(START + 7300);
+    const { devices } = await (await member.get("devices")).json();
+    assert.equal(devices[0].last_seen, START + 7300 - ((START + 7300) % 3600));
+    assert.equal(devices[1].last_seen, undefined);
+  });
+
+  test("everything kept outlives the instance", async () => {
+    const member = await Member.create(await serverWith());
+    const second = await member.join();
+    assert.equal(await seqOf(await member.append()), 1);
+    assert.equal((await member.post(`blobs/${blobId(1)}/whole`, new Uint8Array(50))).status, 200);
+    const [log, devices] = [await member.log(), await (await member.get("devices")).json()];
+    member.server.env.LIBRARIES.evict(member.library);
+    assert.deepEqual(await second.log(), log);
+    assert.equal((await (await second.get("devices")).json()).devices.length, devices.devices.length);
+    assert.equal(await seqOf(await second.append()), 2);
+    assert.equal((await second.get(`blobs/${blobId(1)}/chunks/0`)).status, 200);
+  });
+
+  test("an append that fails at any step takes no number and leaves nothing", async () => {
+    const member = await Member.create(await serverWith());
+    const envelope = await member.device.envelope(member.library);
+    // With R2 the first fails before the transaction, and the rest within it, after a body is stored.
+    if (isR2) {
+      const { BODIES } = member.server.env;
+      BODIES.before = async () => {
+        throw new Error("R2 is down");
+      };
+      await refusedWith(await member.append(envelope), "internal");
+      BODIES.before = async () => {};
+    }
+    for (const statement of ["INSERT INTO log", ...(isR2 ? [] : ["INSERT INTO bodies"])]) {
+      const mend = breakStatement(member, statement);
+      await refusedWith(await member.append(envelope), "internal");
+      mend();
+      assert.deepEqual(await member.log(), []);
+      assert.equal(stored(member.server), 0);
+    }
+    assert.equal(await seqOf(await member.append(envelope)), 1);
+    assert.equal(stored(member.server), 1);
+  });
+
+  test("an append sent again after the server stopped in the middle of it has one number", async () => {
+    const member = await Member.create(await serverWith());
+    const envelope = await member.device.envelope(member.library);
+    const held = holdAppend(member.server);
+    const lost = member.append(envelope);
+    await held.reached;
+    member.server.env.LIBRARIES.evict(member.library);
+    assert.equal(await seqOf(await member.append(envelope)), 1);
+    held.release();
+    assert.equal(await seqOf(await lost), 1);
+    assert.deepEqual(await member.log(), [{ seq: 1, envelope: toHex(envelope) }]);
+    assert.equal(stored(member.server), 1);
+  });
+
+  test("appends at once are numbered without a gap, and copies of one are one", async () => {
+    const member = await Member.create(await serverWith());
+    const second = await member.join();
+    if (isR2) {
+      // Bodies are stored in an order unlike the one they came in.
+      let turn = 0;
+      member.server.env.BODIES.before = () => new Promise((resolve) => setTimeout(resolve, (turn++ * 7) % 5));
+    }
+    const copy = await member.device.envelope(member.library);
+    const answers = await Promise.all([
+      ...Array.from({ length: 6 }, () => member.append()),
+      ...Array.from({ length: 6 }, () => second.append()),
+      ...Array.from({ length: 6 }, () => member.append(copy)),
+    ]);
+    const numbers = await Promise.all(answers.map(seqOf));
+    assert.equal(new Set(numbers.slice(12)).size, 1);
+    assert.deepEqual([...new Set(numbers)].sort((a, b) => a - b), Array.from({ length: 13 }, (_, i) => i + 1));
+    const log = await member.log();
+    assert.deepEqual(log.map(({ seq }) => seq), Array.from({ length: 13 }, (_, i) => i + 1));
+    assert.equal(log[numbers[12] - 1].envelope, toHex(copy));
+    assert.equal(stored(member.server), 13);
+  });
+
+  test("a device removed while its append is stored has not appended", async () => {
+    const member = await Member.create(await serverWith());
+    const second = await member.join();
+    const held = holdAppend(member.server);
+    const append = second.append();
+    await held.reached;
+    assert.equal((await member.post("devices/remove", { device: second.device.id })).status, 200);
+    held.release();
+    await refusedWith(await append, "device_removed");
+    assert.deepEqual(await member.log(), []);
+    assert.equal(stored(member.server), 0);
+  });
+
+  test("a page whose bodies cannot all be read is refused, not shortened", async () => {
+    const member = await Member.create(await serverWith());
+    for (let i = 0; i < 3; i++) await member.append();
+    const [{ object: key }] = member.rows("SELECT object FROM log WHERE seq = 2");
+    const { BODIES } = member.server.env;
+    const put = (bytes) => {
+      if (isR2) return BODIES.objects.set(key, bytes);
+      return member.rows("INSERT OR REPLACE INTO bodies VALUES (?, 0, ?)", key, bytes.slice().buffer);
+    };
+    const bytes = isR2
+      ? BODIES.objects.get(key)
+      : new Uint8Array(member.rows("SELECT bytes FROM bodies WHERE key = ?", key)[0].bytes);
+    if (isR2) BODIES.objects.delete(key);
+    else member.rows("DELETE FROM bodies WHERE key = ?", key);
+    await refusedWith(await member.get("batches?after=0"), "internal");
+    put(bytes.slice(1));
+    await refusedWith(await member.get("batches?after=0"), "internal");
+    put(bytes);
+    assert.equal((await member.log()).length, 3);
+  });
+
+  test("a full log refuses new envelopes and still knows its own", async (t) => {
+    const member = await Member.create(await serverWith());
+    const envelope = await member.device.envelope(member.library);
+    limit(t, LIMITS, "max_library_bytes", envelope.length + 10);
+    assert.equal(await seqOf(await member.append(envelope)), 1);
+    await refusedWith(await member.append(), "library_full");
+    assert.equal(await seqOf(await member.append(envelope)), 1);
+    assert.equal(stored(member.server), 1);
+  });
+
+  test("two appends at once do not both take the last of the room", async (t) => {
+    const member = await Member.create(await serverWith());
+    const envelopes = [await member.device.envelope(member.library), await member.device.envelope(member.library)];
+    limit(t, LIMITS, "max_library_bytes", envelopes[0].length + 10);
+    const held = holdAppend(member.server);
+    const late = member.append(envelopes[0]);
+    await held.reached;
+    assert.equal(await seqOf(await member.append(envelopes[1])), 1);
+    held.release();
+    await refusedWith(await late, "library_full");
+    assert.equal(stored(member.server), 1);
+  });
+
+  test("files past the allowance are refused, and what is stored still works", async (t) => {
+    const member = await Member.create(await serverWith());
+    limit(t, ALLOWANCE, "bytes", 100);
+    const [bytes, more] = [new Uint8Array(80), new Uint8Array(56)];
+    assert.equal((await member.post(`blobs/${blobId(1)}/whole`, bytes)).status, 200);
+    await refusedWith(await member.post(`blobs/${blobId(2)}/whole`, more), "quota_exceeded");
+    // The same bytes again add nothing, and an upload may begin below the allowance.
+    assert.equal((await member.post(`blobs/${blobId(1)}/whole`, bytes)).status, 200);
+    assert.equal((await member.post(`blobs/${blobId(3)}`, { size: 56, chunks: 1 })).status, 200);
+    await refusedWith(await member.post(`blobs/${blobId(3)}/chunks/0`, more), "quota_exceeded");
+    const status = await (await member.get("status")).json();
+    assert.deepEqual(status, { entitled: true, used_bytes: 80, allowance_bytes: 100 });
+    assert.equal(stored(member.server), 1);
+  });
+
+  test("a chunk replaced leaves no object behind and counts once", async () => {
+    const member = await Member.create(await serverWith());
+    const path = `blobs/${blobId(1)}`;
+    await member.post(path, { size: 50, chunks: 1 });
+    for (const fill of [1, 2, 3]) {
+      assert.equal((await member.post(`${path}/chunks/0`, new Uint8Array(50).fill(fill))).status, 204);
+    }
+    assert.equal(stored(member.server), 1);
+    assert.equal((await (await member.get("status")).json()).used_bytes, 50);
+  });
+
+  test("completing judges the chunks held when it completes, not those it began with", async (t) => {
+    const [good, bad] = [new Uint8Array(50).fill(1), new Uint8Array(50).fill(2)];
+    const digest = toHex(await sha256(await sha256(good)));
+    const { subtle } = globalThis.crypto;
+    const plain = subtle.digest;
+    t.after(() => (subtle.digest = plain));
+    for (const [replacement, outcome] of [[bad, "blob_mismatch"], [good, undefined]]) {
+      const member = await Member.create(await serverWith());
+      const path = `blobs/${blobId(1)}`;
+      await member.post(path, { size: 50, chunks: 1 });
+      await member.post(`${path}/chunks/0`, good);
+      // Hold the hash over the chunks' hashes, which for one chunk is that of 32 bytes.
+      const [reached, released] = [Promise.withResolvers(), Promise.withResolvers()];
+      subtle.digest = async (algorithm, bytes) => {
+        if (bytes.length === 32 && toHex(bytes) === toHex(await plain.call(subtle, algorithm, good).then((b) => new Uint8Array(b)))) {
+          subtle.digest = plain;
+          reached.resolve();
+          await released.promise;
+        }
+        return plain.call(subtle, algorithm, bytes);
+      };
+      const complete = member.post(`${path}/complete`, { digest });
+      await reached.promise;
+      assert.equal((await member.post(`${path}/chunks/0`, replacement)).status, 204);
+      released.resolve();
+      const [answer, read] = [await complete, await member.get(`${path}/chunks/0`)];
+      if (outcome) {
+        await refusedWith(answer, outcome);
+        await refusedWith(read, "blob_incomplete");
+      } else {
+        assert.equal(answer.status, 200);
+        assert.deepEqual(new Uint8Array(await read.arrayBuffer()), good);
+      }
+    }
+  });
+
+  test("claims, retirements and settled positions are kept as the contract has them", async () => {
+    const member = await Member.create(await serverWith());
+    const second = await member.join();
+    const [held, unheld] = [blobId(1), blobId(2)];
+    await member.post(`blobs/${held}/whole`, new Uint8Array(50));
+    const envelope = await member.device.envelope(member.library);
+    const claiming = concat([Uint8Array.of(2), new Uint8Array(32).fill(1), new Uint8Array(32).fill(2), envelope]);
+    assert.equal(await seqOf(await member.post("batches/claiming", claiming)), 1);
+    for (let i = 0; i < 6; i++) await member.append();
+    const claims = () => member.rows("SELECT blob, seq FROM claims ORDER BY blob").map((row) => ({ ...row }));
+    assert.deepEqual(claims(), [{ blob: held, seq: 1 }, { blob: unheld, seq: 1 }]);
+    // A copy the log holds is answered its number, and claims at the head.
+    assert.equal(await seqOf(await member.post("batches/claiming", claiming)), 1);
+    assert.deepEqual(claims(), [{ blob: held, seq: 7 }, { blob: unheld, seq: 7 }]);
+
+    const retire = (through) => member.post("blobs/retire", { through, ids: [held, unheld] });
+    const kept = () => member.rows("SELECT blob, through FROM retirements ORDER BY through");
+    await refusedWith(await retire(8), "malformed_request");
+    assert.equal((await retire(7)).status, 204);
+    assert.deepEqual(kept(), []);
+    for (let through = 8; through <= 13; through++) {
+      await member.append();
+      assert.equal((await retire(through)).status, 204);
+      assert.equal((await retire(through)).status, 204);
+    }
+    assert.deepEqual(kept().map((row) => row.through), [8, 9, 10, 11]);
+    assert.ok(kept().every((row) => row.blob === held));
+
+    for (const seq of [5, 3]) assert.equal((await second.post("settled", { seq })).status, 204);
+    await member.post("devices/remove", { device: second.device.id });
+    assert.equal((await member.post("devices", { device_key: second.device.publicKey })).status, 201);
+    const settled = member.rows("SELECT settled FROM devices WHERE id = ?", second.device.id);
+    assert.equal(settled[0].settled, 5);
+  });
+
+  test("a library ends when its time is up, with its files, and its id is never used again", async (t) => {
+    const time = clock(t);
+    const server = await serverWith({ LIBRARY_TTL_DAYS: "2" });
+    const [member, other] = [await Member.create(server), await Member.start(server)];
+    const { LIBRARIES } = server.env;
+    await member.append();
+    await member.post(`blobs/${blobId(1)}/whole`, new Uint8Array(50));
+    time.set(START + 2 * 86_400 - 1);
+    await LIBRARIES.runAlarms();
+    assert.equal((await member.get("devices")).status, 200);
+    assert.equal((await other.sendCreate({ entitlement: await token(other.library) })).status, 201);
+    await other.append();
+
+    const held = holdAppend(server);
+    const late = member.append();
+    await held.reached;
+    time.set(START + 2 * 86_400);
+    let failures = 1;
+    if (isR2) {
+      server.env.BODIES.before = async (operation) => {
+        if (operation === "list" && failures-- > 0) throw new Error("R2 is down");
+      };
+    }
+    await LIBRARIES.runAlarms();
+    assert.equal(stored(server), isR2 ? 3 : 1);
+    held.release();
+    await refusedWith(await late, "library_deleted");
+    time.set(START + 2 * 86_400 + 3600);
+    await LIBRARIES.runAlarms();
+    assert.equal(stored(server), 1);
+    assert.equal((await other.log()).length, 1);
+
+    LIBRARIES.evict(member.library);
+    for (const route of ["devices", "batches?after=0", "notifications", "status", `blobs/${blobId(1)}`]) {
+      await refusedWith(await member.get(route), "library_deleted");
+      const unsigned = new Request(`${ORIGIN}/v1/libraries/${member.library}/${route}`, { method: "PUT" });
+      await refusedWith(await server.fetch(unsigned), "library_deleted");
+    }
+    const entitlement = await token(member.library);
+    await refusedWith(await member.sendCreate({ entitlement }), "library_exists");
+  });
+
+  test("a library is over when its time is up, though its alarm was lost", async (t) => {
+    const time = clock(t);
+    const server = await serverWith({ LIBRARY_TTL_DAYS: "1" });
+    const member = await Member.create(server);
+    await member.append();
+    member.storage.alarmAt = null;
+    time.set(START + 86_400);
+    const unsigned = () => server.fetch(new Request(`${ORIGIN}/v1/libraries/${member.library}/status`));
+    await refusedWith(await member.append(), "library_deleted");
+    await refusedWith(await unsigned(), "library_deleted");
+    await refusedWith(await member.sendCreate({ entitlement: await token(member.library) }), "library_exists");
+    // One that cannot be set does not change the answer.
+    const { storage } = member;
+    storage.alarmAt = null;
+    storage.setAlarm = async () => {
+      throw new Error("the spending limit is reached");
+    };
+    await refusedWith(await unsigned(), "library_deleted");
+    delete storage.setAlarm;
+    await refusedWith(await unsigned(), "library_deleted");
+    // Those requests had the alarm set again, and it does its work.
+    assert.notEqual(member.storage.alarmAt, null);
+    await server.env.LIBRARIES.runAlarms();
+    assert.equal(stored(server), 0);
+    assert.equal(member.rows("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'log'")[0].n, 0);
+    await refusedWith(await unsigned(), "library_deleted");
+    assert.equal(member.storage.alarmAt, null);
+  });
+
+  test("an alarm that fails at any step is set again", async (t) => {
+    const time = clock(t);
+    const server = await serverWith({ LIBRARY_TTL_DAYS: "1" });
+    const member = await Member.create(server);
+    await member.append();
+    time.set(START + 86_400);
+    const { transactionSync } = member.storage;
+    member.storage.transactionSync = () => {
+      throw new Error("the daily limit is reached");
+    };
+    await server.env.LIBRARIES.runAlarms();
+    delete member.storage.transactionSync;
+    assert.equal(member.storage.transactionSync, transactionSync);
+    assert.ok(member.storage.alarmAt > Date.now());
+    time.set(START + 86_400 + 3600);
+    await server.env.LIBRARIES.runAlarms();
+    assert.equal(stored(server), 0);
+  });
+
+  test("a body past its limit is refused though its length is not stated", async () => {
+    const member = await Member.create(await serverWith());
+    const signed = await member.request("POST", "settled", new Uint8Array(70_000));
+    let read = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        read += 10_000;
+        controller.enqueue(new Uint8Array(10_000));
+      },
+    });
+    const endless = new Request(signed.url, { method: "POST", headers: signed.headers, body, duplex: "half" });
+    await refusedWith(await member.server.fetch(endless), "too_large");
+    assert.ok(read < 200_000, `${read}`);
+  });
+
+  // What only one store can do.
+
+  if (isR2) {
+    test("two uploads at once do not both take the last of the allowance", async (t) => {
+      const member = await Member.create(await serverWith());
+      limit(t, ALLOWANCE, "bytes", 100);
+      const held = hold(member.server.env.BODIES, "put");
+      const late = member.post(`blobs/${blobId(1)}/whole`, new Uint8Array(80));
+      await held.reached;
+      assert.equal((await member.post(`blobs/${blobId(2)}/whole`, new Uint8Array(80))).status, 200);
+      held.release();
+      await refusedWith(await late, "quota_exceeded");
+      await refusedWith(await member.get(`blobs/${blobId(1)}`), "blob_not_found");
+      assert.equal((await (await member.get("status")).json()).used_bytes, 80);
+    });
+
+    test("a chunk on its way when the blob is completed does not change it", async () => {
+      const member = await Member.create(await serverWith());
+      const path = `blobs/${blobId(1)}`;
+      const [good, bad] = [new Uint8Array(50).fill(1), new Uint8Array(50).fill(2)];
+      await member.post(path, { size: 50, chunks: 1 });
+      await member.post(`${path}/chunks/0`, good);
+      const held = hold(member.server.env.BODIES, "put");
+      const late = member.post(`${path}/chunks/0`, bad);
+      await held.reached;
+      const digest = toHex(await sha256(await sha256(good)));
+      assert.equal((await member.post(`${path}/complete`, { digest })).status, 200);
+      held.release();
+      await refusedWith(await late, "blob_mismatch");
+      const read = new Uint8Array(await (await member.get(`${path}/chunks/0`)).arrayBuffer());
+      assert.deepEqual(read, good);
+      assert.equal(stored(member.server), 1);
+    });
+
+    test("an ended library's objects go though they fill many listings", async (t) => {
+      const time = clock(t);
+      const server = await serverWith({ LIBRARY_TTL_DAYS: "1" });
+      const member = await Member.create(server);
+      for (let i = 0; i < 7; i++) await member.append();
+      server.env.BODIES.pageSize = 3;
+      time.set(START + 86_400);
+      await server.env.LIBRARIES.runAlarms();
+      assert.equal(stored(server), 0);
+    });
+
+    test("a read under way when the library ends is answered library_deleted", async (t) => {
+      const time = clock(t);
+      const server = await serverWith({ LIBRARY_TTL_DAYS: "1" });
+      const member = await Member.create(server);
+      await member.append();
+      const held = hold(server.env.BODIES, "get");
+      const read = member.get("batches?after=0");
+      await held.reached;
+      time.set(START + 86_400);
+      await server.env.LIBRARIES.runAlarms();
+      held.release();
+      await refusedWith(await read, "library_deleted");
+    });
+
+    test("a library keeps the store it was made with", async () => {
+      const server = await serverWith();
+      const member = await Member.create(server);
+      await member.append();
+      server.env.BODY_STORE = "durable-object";
+      const other = await Member.create(server);
+      for (const each of [member, other]) await each.append();
+      assert.equal(server.env.BODIES.objects.size, 2);
+      assert.equal(other.rows("SELECT count(*) AS n FROM bodies")[0].n, 1);
+      assert.deepEqual([(await member.log()).length, (await other.log()).length], [2, 1]);
+    });
+  } else {
+    test("a full chunk is kept in rows that fit any documented limit, and read back whole", async () => {
+      const server = await serverWith();
+      assert.equal(server.env.BODIES, undefined);
+      const member = await Member.create(server);
+      const seed = crypto.getRandomValues(new Uint8Array(65_521));
+      const bytes = new Uint8Array(SEALED_CHUNK_LEN).map((_, i) => seed[i % seed.length]);
+      const path = `blobs/${blobId(1)}`;
+      assert.equal((await member.post(`${path}/whole`, bytes)).status, 200);
+      const parts = member.rows("SELECT length(bytes) AS length FROM bodies ORDER BY part");
+      assert.deepEqual(parts.map(({ length }) => length), [1 << 20, 1 << 20, 1 << 20, 1 << 20, 40]);
+      member.server.env.LIBRARIES.evict(member.library);
+      const read = new Uint8Array(await (await member.get(`${path}/chunks/0`)).arrayBuffer());
+      assert.ok(Buffer.from(read).equals(Buffer.from(bytes)));
+    });
+
+    test("a chunk that fails to replace another leaves the other as it was", async () => {
+      const member = await Member.create(await serverWith());
+      const path = `blobs/${blobId(1)}`;
+      const [first, next] = [new Uint8Array(50).fill(1), new Uint8Array(50).fill(2)];
+      await member.post(path, { size: 50, chunks: 1 });
+      await member.post(`${path}/chunks/0`, first);
+      const before = member.rows("SELECT key FROM bodies");
+      // The last thing the transaction does is to drop the body that was replaced.
+      const mend = breakStatement(member, "DELETE FROM bodies");
+      await refusedWith(await member.post(`${path}/chunks/0`, next), "internal");
+      mend();
+      assert.deepEqual(member.rows("SELECT key FROM bodies"), before);
+      const { have } = await (await member.post(path, { size: 50, chunks: 1 })).json();
+      assert.equal(have[0].sha256, toHex(await sha256(first)));
+      assert.equal((await (await member.get("status")).json()).used_bytes, 50);
+    });
+  }
+}

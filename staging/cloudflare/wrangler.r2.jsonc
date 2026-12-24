@@ -1,0 +1,22 @@
+// The staging test server that keeps the bodies of envelopes and files in R2. It names no
+// account, zone, route or custom domain, and shares nothing with any other Worker: see README.md
+// before changing that.
+{
+  "name": "fongo-sync-staging-test-r2",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "vars": {
+    // The Worker serves nothing unless this is exactly so.
+    "FONGO_ENVIRONMENT": "staging-test",
+    "BODY_STORE": "r2",
+    // Each library and its files are deleted this many days after its creation: 1 to 30.
+    "LIBRARY_TTL_DAYS": "7"
+  },
+  "secrets": { "required": ["STAGING_CREATE_KEY"] },
+  "durable_objects": { "bindings": [{ "name": "LIBRARIES", "class_name": "Library" }] },
+  "exports": { "Library": { "type": "durable-object", "storage": "sqlite" } },
+  "r2_buckets": [{ "binding": "BODIES", "bucket_name": "fongo-sync-staging-test-bodies" }]
+}

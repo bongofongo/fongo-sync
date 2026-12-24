@@ -1,0 +1,53 @@
+// The staging test server for fongo-sync: test-only, for synthetic data. This Worker serves the
+// capabilities and hands every request about a library to that library's Durable Object.
+
+import { storeFor } from "./bodies.js";
+import {
+  ENVIRONMENT,
+  LIMITS,
+  PATIENCE,
+  answerTo,
+  hexField,
+  json,
+  longestBody,
+  parseJson,
+  parseTarget,
+  readBody,
+  refuse,
+  targetOf,
+} from "./wire.js";
+
+export { Library } from "./library.js";
+
+async function serve(request, env) {
+  // A deployment that was not made from this directory's configuration serves nothing.
+  if (env.FONGO_ENVIRONMENT !== ENVIRONMENT) throw new Error("FONGO_ENVIRONMENT is not staging-test");
+  const store = storeFor(env);
+  const route = parseTarget(targetOf(request.url)) ?? refuse("not_found");
+  const object = (library) => env.LIBRARIES.get(env.LIBRARIES.idFromName(library));
+  if (route.library) return object(route.library).fetch(request);
+
+  const longest = longestBody(route, request.method);
+  if (route.name === "capabilities") {
+    const answer = json(200, LIMITS);
+    answer.headers.set("date", new Date().toUTCString());
+    // For whoever tests both deployments to see which one this is.
+    answer.headers.set("x-fongo-body-store", store);
+    return answer;
+  }
+  // Only its body says which library a create is for.
+  const body = await readBody(request, longest, PATIENCE.small);
+  const library = hexField(parseJson(body).library, 16);
+  const { url, method, headers } = request;
+  return object(library).fetch(new Request(url, { method, headers, body }));
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await serve(request, env);
+    } catch (error) {
+      return answerTo(error);
+    }
+  },
+};
