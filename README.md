@@ -1777,8 +1777,11 @@ Physical devices and a deployed server are separate tests.
 make check
 ```
 
-`make check` formats, lints, checks the dependencies' licences and sources, tests, builds the
-protocol for wasm and checks the proofs, as CI does. It needs
+`make check` runs the CI checks locally. It checks formatting, runs Clippy,
+checks dependency licences and sources, runs the tests, builds the protocol
+for WebAssembly and checks the Lean proofs and their agreement with the
+Rust examples. It also runs `make doc`, which treats API documentation
+warnings as errors. It needs
 [cargo-nextest](https://nexte.st), which runs every test in a process of its own with all test
 binaries at once, [cargo-deny](https://embarkstudios.github.io/cargo-deny/), and
 [Lean](#verification) through `elan`. `make advisories` checks `Cargo.lock` against the
