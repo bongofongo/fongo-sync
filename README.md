@@ -2216,6 +2216,11 @@ answers, and a partial file it does not drop is left behind, as a crash can leav
 that passes a file away still pays two short write transactions for it, to take and let go of
 its hold.
 
+A store with no room to write to answers `StoreError::full`, as `DirectoryStore` does on a full
+disk or past a quota. That ends the run with `Error::Store`, so that no more is fetched for the
+store to refuse, and leaves every file due, with its progress; the next run goes on once there is
+room.
+
 `may_drop` says yes only when no upload of the content is queued, no automatic field names it,
 nothing of the device's own that could name it is unsent, being sent or appended without its
 claim, and the server answers that it holds the file complete. If another connection

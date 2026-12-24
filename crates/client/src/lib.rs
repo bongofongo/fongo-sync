@@ -56,7 +56,8 @@
 //!
 //! A store that cannot serve a file now, as when the folder holding it is away, answers
 //! [`StoreError::not_now`] for it: a transfer run leaves that file due as it was, with its
-//! progress, sets nothing aside and starts no backoff, and takes the next file in its place.
+//! progress, sets nothing aside and starts no backoff, and takes the next file in its place. One
+//! with no room to write to answers [`StoreError::full`], which ends the run in the same way.
 //!
 //! Whether a file is fetched as it appears or only on request is a property of its field in the
 //! registry ([`fongo_sync_sqlite::Fetch`]). A file fetched on demand and never asked for has no

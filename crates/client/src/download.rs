@@ -617,7 +617,8 @@ async fn accepted(
 /// It fails, leaving the row as it was, on a transport error, [`Error::ClockSkew`], a removed
 /// device, a server over a temporary limit ([`Error::is_temporary`]) or a database error, and, as
 /// [`crate::upload`] does, where the server fails, until the third run in which that meets the
-/// same file. Run it on a connection of its own, beside [`crate::sync`].
+/// same file. A store with no room ([`crate::StoreError::full`]) ends it the same way, as
+/// [`Error::Store`]. Run it on a connection of its own, beside [`crate::sync`].
 ///
 /// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
 /// request that failed never left this device: an earlier request of the same call may have reached
@@ -845,7 +846,8 @@ pub async fn fetch<T: Transport, S: FileStore>(
 /// transfer. A missing source or one with no complete recorded chunk
 /// resets progress to zero. A failed copy leaves the expired writer's row intact. Store errors
 /// during copying are returned directly except for [`crate::StoreError::not_now`],
-/// which leaves the file queued. Other store failures are handled as in [`download`].
+/// which leaves the file queued. Other store failures are handled as in [`download`], which
+/// returns only [`crate::StoreError::full`].
 ///
 /// Requires a connection with no open transaction. See [`crate::check_connection`].
 pub async fn finish_download<S: FileStore>(

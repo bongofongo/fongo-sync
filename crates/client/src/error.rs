@@ -145,8 +145,9 @@ pub enum Error {
          the close, and open a fresh one (from a pool, detach and close it rather than return it)"
     )]
     ConnectionUnsound { source: Option<Box<Error>> },
-    /// The application's [`crate::FileStore`] failed. [`crate::upload`] does not return it: it
-    /// sets the file the store failed on aside and goes on with the next.
+    /// The application's [`crate::FileStore`] failed. [`crate::upload`] and [`crate::download`]
+    /// return it only where the store has no room ([`StoreError::full`]): they set a file it
+    /// failed on otherwise aside and go on with the next.
     #[error("the file store failed: {0}")]
     Store(#[source] StoreError),
     /// The server's capabilities say it does not offer what the call needs. Nothing was sent but

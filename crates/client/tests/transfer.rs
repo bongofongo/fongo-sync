@@ -3716,6 +3716,41 @@ async fn a_store_failure_on_one_download_parks_it_and_the_run_goes_on() {
     assert!(b.accepted().iter().all(|(_, right)| *right));
 }
 
+/// A store with no room left ends the run at the first write, before anything more is fetched
+/// for it to refuse, and sets no file aside: the next run with room finishes every one.
+#[tokio::test]
+async fn a_download_the_store_has_no_room_for_stops_and_the_next_run_finishes() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let files = [
+        a.write("Middlemarch", "cover", &bytes(46, 400)).await,
+        a.write("Romola", "cover", &bytes(47, 500)).await,
+        a.write("Felix Holt", "cover", &bytes(48, 2 * FILE_CHUNK_LEN + 5))
+            .await,
+    ];
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    b.store.with(|s| s.full = true);
+    let from = server.with(|s| s.requests.len());
+    let error = b.download(&server).await;
+    assert!(
+        matches!(&error, Err(Error::Store(e)) if e.is_full()),
+        "{error:?}"
+    );
+    let chunks = server.with(|s| {
+        let after = s.requests[from..].iter();
+        after.filter(|(_, t)| t.contains("/chunks/")).count()
+    });
+    assert_eq!(chunks, 1);
+    for row in b.queue("fongo_client_downloads").await {
+        assert_eq!((row.tries, row.held), (0, false), "{row:?}");
+    }
+    b.store.with(|s| s.full = false);
+    let report = b.download(&server).await.unwrap();
+    assert_eq!((report.done, report.parked), (3, 0), "{report:?}");
+    assert!(files.iter().all(|f| b.store.holds(f)));
+}
+
 struct FlakyReader {
     bytes: Vec<u8>,
     at: usize,

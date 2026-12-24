@@ -85,13 +85,14 @@ pub(crate) fn not_now(error: &Error) -> bool {
 }
 
 /// Whether a failure is the file's own, to set it aside and go on with the next: the store
-/// failed on it, or the server answered it in a way this build does not expect. A transport
-/// failure, a clock too far off, a removed device, a library the server no longer serves, a server
+/// failed on it, or the server answered it in a way this build does not expect. A store with no
+/// room, a transport failure, a clock too far off, a removed device, a library the server no longer serves, a server
 /// over a temporary limit or a database failure ends the run, and so does a [`server_failure`]
 /// until it has met the same file in several runs.
 pub(crate) fn file_failure(error: &Error) -> bool {
     match error {
-        Error::Store(_) | Error::MalformedResponse(_) => true,
+        Error::Store(e) => !e.is_full(),
+        Error::MalformedResponse(_) => true,
         Error::Server { code, .. } => !ends_the_run(*code),
         _ => false,
     }
