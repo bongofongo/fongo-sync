@@ -2,7 +2,8 @@
 name = "fongo-sync-client"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# What sqlx 0.9 needs.
+rust-version = "1.94"
 publish.workspace = true
 license.workspace = true
 
