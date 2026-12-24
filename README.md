@@ -1461,6 +1461,10 @@ For example, a device removal overrides a subscription lapse or update
 warning while preserving the saved write count.
 If the first readable schedule is damaged, the scheduler keeps the manual
 sync result in memory until it can compare it with an intact schedule.
+If the damaged file names the library and has a valid generation, the
+scheduler uses that generation to distinguish a repaired reset marker
+from a later reset. A later reset supersedes the pending result even
+when the other process’s clock is behind.
 An unreadable setting pauses automatic sync during repair. That pause
 does not override the setting in the repaired file.
 

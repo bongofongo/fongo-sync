@@ -4892,6 +4892,62 @@ async fn a_partial_read_before_repair_preserves_the_manual_sync_result() {
     }
 }
 
+/// A reset already in the file predates the manual attempt. A later
+/// reset supersedes it even if the other process has an earlier clock.
+#[tokio::test]
+async fn a_repaired_reset_generation_distinguishes_old_and_new_resumes() {
+    let server = TestServer::new();
+    let t = base();
+    for (newer, intermediate) in [(false, false), (true, false), (true, true)] {
+        let mut d = opened_and_synced(&server, "first-read-reset", t).await;
+        d.scheduler.stop(Stop::DeviceRemoved).await;
+        d.scheduler.resume(|_| true).await;
+        d.ending(Ended::Failed).await.unwrap_err();
+        let path = d.dir.join(SCHEDULE_FILE);
+        let saved = d.file().unwrap();
+        let mut partial = kept(&d);
+        let backup = d.dir.join("saved-schedule");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        d.reopen("1.0");
+        let finished = t + 1000;
+        d.set_clock(finished);
+        let Device { conn, replica, .. } = &mut d.device;
+        let run = d.scheduler.begin(conn, replica).await.unwrap();
+        run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+        std::fs::remove_dir(&path).unwrap();
+
+        partial["reset_generation"] = "unknown".into();
+        partial["only_when_asked"] = "unknown".into();
+        std::fs::write(&path, partial.to_string()).unwrap();
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+        std::fs::write(&path, &saved).unwrap();
+        if newer {
+            d.set_clock(t);
+            let mut other = Other::start(&d);
+            other.tell("stop");
+            other.tell("resume");
+            other.tell("failed");
+            d.set_clock(finished);
+        }
+        if intermediate {
+            // Read the new reset once before the rest of the file is repaired.
+            let replacement = d.file().unwrap();
+            let mut partial = kept(&d);
+            partial["only_when_asked"] = "unknown".into();
+            std::fs::write(&path, partial.to_string()).unwrap();
+            assert_eq!(d.idle_sync().await, IfDue::Off);
+            std::fs::write(&path, replacement).unwrap();
+        }
+        let (at, failures) = if newer { (t, 1) } else { (finished, 2) };
+        let deadline = at + ms(SchedulePolicy::default().backoff(failures));
+        assert_eq!(d.not_due(&server).await, (Some(deadline), Due::Retry));
+        d.reopen("1.0");
+        assert_eq!(d.schedule().await.backoff.unwrap().failures, failures);
+        assert_eq!(d.not_due(&server).await, (Some(deadline), Due::Retry));
+    }
+}
+
 /// A manual sync can fail while the existing schedule is inaccessible.
 /// Its retry must survive both the first read and a subsequent restart.
 #[cfg(unix)]

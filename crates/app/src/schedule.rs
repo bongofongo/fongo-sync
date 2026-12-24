@@ -398,7 +398,7 @@ struct State {
     pending_stop: bool,
     /// A manual result from before the first read, kept separately while
     /// partial files supply provisional settings and retry counts.
-    pending_result: Option<Box<Kept>>,
+    pending_result: Option<Box<PendingResult>>,
     /// The highest generation the file was seen to hold: the next write goes past it.
     file_generation: u64,
     /// The file as this scheduler last wrote it, or read it at the open or to take it in: one
@@ -421,6 +421,14 @@ struct State {
     epoch: u64,
     /// A run may clear or replace only a stop recorded before it began.
     stops: u64,
+}
+
+#[derive(Clone)]
+struct PendingResult {
+    local: Kept,
+    /// The first partial file's generation, when it named this library.
+    /// An intervening partial read must not move this boundary.
+    observed: Option<NonZeroU64>,
 }
 
 /// What the schedule knows only while the process lives.
@@ -1162,7 +1170,10 @@ impl Scheduler {
         if recovering && !whole && state.kept.ended_at.is_some() && state.kept.stopped.is_none() {
             // Once a partial file is adopted its failure count may already
             // include the saved streak. Only merge our own attempts on repair.
-            state.pending_result = Some(Box::new(state.kept.clone()));
+            state.pending_result = Some(Box::new(PendingResult {
+                local: state.kept.clone(),
+                observed: kept.library.and(NonZeroU64::new(kept.generation)),
+            }));
         }
         // On joining a library explicitly named by the file, take in
         // the readable fields just as at open, including any stop.
@@ -1225,11 +1236,17 @@ impl Scheduler {
             } else {
                 state.pending_stop && !restarted && self.recover_stop(state, &mut kept)
             };
-        if whole
-            && let Some(local) = state.pending_result.take()
-            && !restarted
-        {
-            retry |= self.recover_result(&local, state.file_generation, &mut kept);
+        if whole && let Some(pending) = state.pending_result.take() {
+            // Repair can reveal an old reset that the partial file hid.
+            // A reset written after that file supersedes the pending result,
+            // even if an intermediate read already adopted its generation.
+            let reset_since = match (pending.observed, kept.reset_generation) {
+                (Some(observed), Some(at)) => at > observed,
+                _ => reset,
+            };
+            if !reset_since && !resumed {
+                retry |= self.recover_result(&pending.local, state.file_generation, &mut kept);
+            }
         }
         // A resume resets the run history but preserves the preference.
         // A forget may already have been followed by a resume and a sync.
