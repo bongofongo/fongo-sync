@@ -7,7 +7,8 @@
 //!
 //! Run it against a test deployment. It makes a few libraries through the protocol's own routes and
 //! leaves them there, and it sends some hundreds of requests, several at once, so a server that
-//! limits how often it is asked has to allow that many. A refusal for being asked too often fails the check that met it.
+//! limits how often it is asked has to allow that many. A refusal for being asked too often fails
+//! the check that met it.
 //!
 //! Passing is necessary and not sufficient. The suite cannot move the server's clock, stop the
 //! server between storing and answering, lapse or delete a library or wait out a deletion; the
@@ -30,6 +31,7 @@
 //! # }
 //! ```
 
+mod log;
 mod probe;
 mod requests;
 
@@ -157,6 +159,7 @@ pub async fn check<T: Transport>(transport: &T, options: Options<'_>) -> Report 
         return report;
     };
     requests::run(&suite, &mut report).await;
+    log::run(&suite, &mut report).await;
     for &(section, name, why) in LEFT_OUT {
         let skipped = async { Err(Stop::Skipped(why.to_owned())) };
         report.run(section, name, skipped).await;
@@ -192,6 +195,21 @@ const LEFT_OUT: &[(&str, &str, &str)] = &[
         "Body limits",
         "a request refused for being one too many takes no effect",
         "not checked from outside: no capability states such a limit (and see U15)",
+    ),
+    (
+        "Appending",
+        "an envelope is stored for good before its number is answered",
+        "not checked from outside: it takes stopping the server between the two",
+    ),
+    (
+        "Appending",
+        "an append past max_library_bytes is refused",
+        "the contract is unclear (U4)",
+    ),
+    (
+        "What a server may never do to the log",
+        "the log is never shorter than it was, on any instance or after a restore",
+        "not checked from outside: it takes a lagging replica or a restored backup",
     ),
     (
         "Deleting and lapsing libraries",

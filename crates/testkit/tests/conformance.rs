@@ -5,13 +5,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 use fongo_sync_client::protocol::api::{
-    BATCHES_PATH, CAPABILITIES_PATH, Capabilities, ErrorBody, ErrorCode, LIBRARIES_PATH,
+    Appended, BATCHES_PATH, BatchPage, CAPABILITIES_PATH, Capabilities, ErrorBody, ErrorCode,
+    LIBRARIES_PATH, ReadBatches, Route, StoredBatch,
 };
 use fongo_sync_client::protocol::{
     HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
 use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
-use fongo_sync_testkit::conformance::{Options, Outcome, Report, check};
+use fongo_sync_testkit::conformance::{Check, Options, Outcome, Report, check};
 use fongo_sync_testkit::{Endpoint, TestServer};
 
 const TOKEN: &str = "a token the server takes";
@@ -202,14 +203,9 @@ fn broken_request_checks() -> Vec<Case> {
         case(
             "the capabilities are served unsigned and name protocol version 1",
             "serves a later version alone",
-            Box::new(|_, request, mut response| {
-                if request.target == CAPABILITIES_PATH {
-                    let mut caps: Capabilities = serde_json::from_slice(&response.body).unwrap();
-                    caps.protocol_version = 2;
-                    caps.protocol_versions = vec![2];
-                    response.body = serde_json::to_vec(&caps).unwrap();
-                }
-                response
+            states(|caps| {
+                caps.protocol_version = 2;
+                caps.protocol_versions = vec![2];
             }),
         ),
         case(
@@ -469,6 +465,281 @@ fn broken_request_checks() -> Vec<Case> {
     ]
 }
 
+/// A server that rewrites every page of the log it serves.
+fn pages(
+    rewrite: impl Fn(&TestServer, &Request, &mut BatchPage) + Send + Sync + 'static,
+) -> Rewrite {
+    Box::new(move |server, request, mut response| {
+        if Endpoint::of(request) == Endpoint::Read && response.status == 200 {
+            let mut page = BatchPage::decode(&response.body).unwrap();
+            rewrite(server, request, &mut page);
+            response.body = page.encode();
+        }
+        response
+    })
+}
+
+/// A server that states other capabilities than it keeps to.
+fn states(change: impl Fn(&mut Capabilities) + Send + Sync + 'static) -> Rewrite {
+    Box::new(move |_, request, mut response| {
+        if request.target == CAPABILITIES_PATH && response.status == 200 {
+            let mut caps: Capabilities = serde_json::from_slice(&response.body).unwrap();
+            change(&mut caps);
+            response.body = serde_json::to_vec(&caps).unwrap();
+        }
+        response
+    })
+}
+
+/// The whole log a request to `target` reads from.
+fn log_of(server: &TestServer, request: &Request) -> Vec<Vec<u8>> {
+    match Route::parse(&request.target) {
+        Some((Route::Batches(library), _)) => server.log(library),
+        _ => Vec::new(),
+    }
+}
+
+/// Cuts a page to `max` bytes, or one envelope.
+fn cut(page: &mut BatchPage, max: usize) {
+    let mut bytes = 0;
+    let held = page.batches.len();
+    let mut fit = page.batches.iter().take_while(|b| {
+        bytes += b.envelope.len();
+        bytes <= max
+    });
+    let fit = fit.by_ref().count().max(1).min(held);
+    page.batches.truncate(fit);
+    page.more |= fit < held;
+}
+
+const EVERY_DEVICE: &str =
+    "envelopes are numbered 1, 2, 3 and read back at their numbers by every device";
+
+fn broken_log_checks() -> Vec<Case> {
+    use ErrorCode::*;
+
+    vec![
+        case(
+            "a new library has an empty log",
+            "shows one library another's log",
+            pages(|server, _, page| {
+                let other = server.libraries().into_iter().map(|id| server.log(id));
+                if let (true, Some(log)) = (page.batches.is_empty(), other.max_by_key(Vec::len)) {
+                    let stored = log.into_iter().next();
+                    page.batches
+                        .extend(stored.map(|envelope| StoredBatch { seq: 1, envelope }));
+                }
+            }),
+        ),
+        case(
+            EVERY_DEVICE,
+            "numbers envelopes from 0",
+            Box::new(|_, request, response| {
+                if Endpoint::of(request) == Endpoint::Append && response.status == 200 {
+                    let Appended { seq } = serde_json::from_slice(&response.body).unwrap();
+                    return answer(200, format!(r#"{{"seq": {}}}"#, seq - 1));
+                }
+                response
+            }),
+        ),
+        case(
+            EVERY_DEVICE,
+            "renumbers an envelope in a page",
+            pages(|_, _, page| {
+                for batch in page.batches.iter_mut().filter(|b| b.seq == 3) {
+                    batch.seq = 4;
+                }
+            }),
+        ),
+        case(
+            EVERY_DEVICE,
+            "drops the last envelope and says that none follows",
+            pages(|_, _, page| {
+                if !page.more {
+                    page.batches.pop();
+                }
+            }),
+        ),
+        case(
+            EVERY_DEVICE,
+            "swaps two envelopes in a page",
+            pages(|_, _, page| {
+                if let [first, second] = &mut page.batches[..] {
+                    std::mem::swap(&mut first.envelope, &mut second.envelope);
+                }
+            }),
+        ),
+        case(
+            EVERY_DEVICE,
+            "drops an envelope and closes the gap",
+            pages(|server, request, page| {
+                let log = log_of(server, request);
+                for batch in page.batches.iter_mut().filter(|b| b.seq >= 2) {
+                    batch.envelope = log.get(batch.seq as usize).unwrap_or(&log[0]).clone();
+                }
+            }),
+        ),
+        case(
+            "a body that is not exactly one envelope is malformed_envelope",
+            "takes a length that is not minimal",
+            serves(MalformedEnvelope, |r| r.body.get(62) == Some(&0)),
+        ),
+        case(
+            "a body that is not exactly one envelope is malformed_envelope",
+            "calls it a malformed request",
+            mistakes(MalformedEnvelope, MalformedRequest, anywhere),
+        ),
+        case(
+            "an envelope another key sealed is envelope_wrong_device",
+            "does not compare the envelope's device with the request's",
+            serves(EnvelopeWrongDevice, anywhere),
+        ),
+        case(
+            "an envelope altered after it was sealed is envelope_bad_signature",
+            "does not check the envelope's signature",
+            serves(EnvelopeBadSignature, anywhere),
+        ),
+        case(
+            "an envelope sealed for another library is envelope_wrong_library",
+            "does not look at the envelope's library",
+            serves(EnvelopeWrongLibrary, anywhere),
+        ),
+        case(
+            "an append that is refused stores nothing and takes no number",
+            "stores an envelope before it checks its signature",
+            Box::new(|server, request, response| {
+                if code(&response) == Some(EnvelopeBadSignature) {
+                    server.append_raw(&request.body);
+                }
+                response
+            }),
+        ),
+        case(
+            "an envelope sent twice keeps its number or is stored again at the head",
+            "answers the head for an envelope it recognised",
+            {
+                let seen: Mutex<HashSet<Vec<u8>>> = Mutex::default();
+                Box::new(move |server, request, response| {
+                    if Endpoint::of(request) == Endpoint::Append
+                        && response.status == 200
+                        && !seen.lock().unwrap().insert(request.body.clone())
+                    {
+                        let head = log_of(server, request).len();
+                        return answer(200, format!(r#"{{"seq": {head}}}"#));
+                    }
+                    response
+                })
+            },
+        ),
+        case(
+            "a page starts after the number asked for, keeps to the limit and says if more follow",
+            "never says that more follow",
+            pages(|_, request, page| {
+                if request.target.ends_with("limit=1") {
+                    page.more = false;
+                }
+            }),
+        ),
+        case(
+            "a page starts after the number asked for, keeps to the limit and says if more follow",
+            "says that more follow a page that ends the log",
+            pages(|_, request, page| {
+                if request.target.ends_with("limit=2") {
+                    page.more = !page.batches.is_empty();
+                }
+            }),
+        ),
+        case(
+            "a page starts after the number asked for, keeps to the limit and says if more follow",
+            "does not keep to the limit",
+            pages(|server, request, page| {
+                let log = log_of(server, request);
+                if let ([only], true) = (&page.batches[..], request.target.ends_with("limit=1")) {
+                    let seq = only.seq + 1;
+                    let next = log.get(only.seq as usize).cloned();
+                    page.batches
+                        .extend(next.map(|envelope| StoredBatch { seq, envelope }));
+                    page.more = (seq as usize) < log.len();
+                }
+            }),
+        ),
+        case(
+            "a read at or past the head gives an empty page with no more to follow",
+            "refuses a read past the head",
+            Box::new(|server, request, response| {
+                let head = log_of(server, request).len() as u64;
+                let query = request.target.split_once('?').map(|(_, query)| query);
+                match query.and_then(|q| ReadBatches::parse_query(q).ok()) {
+                    Some(read) if read.after > head => refusal(MalformedRequest),
+                    _ => response,
+                }
+            }),
+        ),
+        case(
+            "a page holds no more envelopes than max_page_batches, whatever the limit asks",
+            "serves longer pages than it states",
+            states(|caps| caps.max_page_batches = Some(1)),
+        ),
+        case(
+            "a page holds no more bytes than max_page_bytes, unless it is a single envelope",
+            "serves more bytes than it states",
+            states(|caps| caps.max_page_bytes = Some(2000)),
+        ),
+        case(
+            "what the log held stays at its number unchanged, for every device",
+            "rewrites its first envelope once the log is long",
+            pages(|server, request, page| {
+                let long = log_of(server, request).len() > 14;
+                for batch in page.batches.iter_mut().filter(|b| long && b.seq == 1) {
+                    batch.envelope.reverse();
+                }
+            }),
+        ),
+        case(
+            "what the log held stays at its number unchanged, for every device",
+            "shows one device another log",
+            {
+                let first: Mutex<HashMap<String, String>> = Mutex::default();
+                pages(move |server, request, page| {
+                    let library = request.target.split("/batches").next().unwrap().to_owned();
+                    let device = header(request, HEADER_DEVICE);
+                    let mut first = first.lock().unwrap();
+                    let reader = first.entry(library).or_insert_with(|| device.clone());
+                    if *reader != device && log_of(server, request).len() > 14 {
+                        for batch in page.batches.iter_mut().filter(|b| b.seq > 10) {
+                            batch.envelope.reverse();
+                        }
+                    }
+                })
+            },
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn each_fault_in_the_log_fails_its_check() {
+    find_out(broken_log_checks()).await;
+}
+
+#[tokio::test]
+async fn a_server_that_bounds_its_pages_in_bytes_passes() {
+    let server = TestServer::new();
+    server.page_batches(100);
+    let state = states(|caps| caps.max_page_bytes = Some(2000));
+    let bound = pages(|_, _, page| cut(page, 2000));
+    let bounded = Broken {
+        server,
+        fault: Box::new(move |server, request, response| {
+            bound(server, request, state(server, request, response))
+        }),
+    };
+    let report = run(&bounded, &bounded.server, false).await;
+    assert!(report.passed(), "{report}");
+    let name = "a page holds no more bytes than max_page_bytes, unless it is a single envelope";
+    let found = report.checks.iter().find(|c| c.name == name).unwrap();
+    assert_eq!(found.outcome, Outcome::Passed);
+}
+
 /// A server that sends `date` with its capabilities.
 fn dated(date: &'static str) -> Rewrite {
     Box::new(move |_, request, mut response| {
@@ -485,46 +756,83 @@ async fn each_fault_in_checking_a_request_fails_its_check() {
 }
 
 const COPIES: &str = "of copies of one request sent at once, one is served";
+const APPENDS: &str = "appends sent at once take one number each and leave no gap";
 
-/// A server that looks a nonce up, and records it only once it has answered.
+/// A server that goes wrong only where requests alike in `key` are answered at once: each but the
+/// first gets the answer `fault` makes of its own.
 struct Racing {
     server: TestServer,
+    key: fn(&Request) -> String,
+    fault: fn(&Request, Response) -> Response,
     answering: Mutex<HashMap<String, usize>>,
 }
 
 impl Transport for Racing {
     async fn send(&self, request: Request) -> Result<Response, TransportError> {
-        let signature = header(&request, HEADER_SIGNATURE);
+        let key = (self.key)(&request);
         let racing = {
             let mut answering = self.answering.lock().unwrap();
-            let count = answering.entry(signature.clone()).or_default();
+            let count = answering.entry(key.clone()).or_default();
             *count += 1;
             *count > 1
         };
         let response = self.server.send(request.clone()).await?;
         tokio::task::yield_now().await;
-        *self.answering.lock().unwrap().get_mut(&signature).unwrap() -= 1;
-        if racing && code(&response) == Some(ErrorCode::ReplayedRequest) {
-            return Ok(served(&request));
-        }
-        Ok(response)
+        *self.answering.lock().unwrap().get_mut(&key).unwrap() -= 1;
+        Ok(if racing {
+            (self.fault)(&request, response)
+        } else {
+            response
+        })
     }
+}
+
+/// The checks that fail against a server that goes wrong only at once.
+async fn failed_racing(
+    key: fn(&Request) -> String,
+    fault: fn(&Request, Response) -> Response,
+) -> Vec<&'static str> {
+    let racing = Racing {
+        server: TestServer::new(),
+        key,
+        fault,
+        answering: Mutex::default(),
+    };
+    let report = run(&racing, &racing.server, false).await;
+    let failed = |c: &&Check| matches!(c.outcome, Outcome::Failed(_));
+    report
+        .checks
+        .iter()
+        .filter(failed)
+        .map(|c| c.name)
+        .collect()
 }
 
 #[tokio::test]
 async fn a_server_that_records_a_nonce_too_late_is_found_out() {
-    let racing = Racing {
-        server: TestServer::new(),
-        answering: Mutex::default(),
-    };
-    let report = run(&racing, &racing.server, false).await;
-    let failed: Vec<_> = report
-        .checks
-        .iter()
-        .filter(|c| matches!(c.outcome, Outcome::Failed(_)))
-        .map(|c| c.name)
-        .collect();
-    assert_eq!(failed, [COPIES], "{report}");
+    let failed = failed_racing(
+        |request| header(request, HEADER_SIGNATURE),
+        |request, response| match code(&response) {
+            Some(ErrorCode::ReplayedRequest) => served(request),
+            _ => response,
+        },
+    );
+    assert_eq!(failed.await, [COPIES]);
+}
+
+#[tokio::test]
+async fn a_server_that_gives_two_appends_one_number_is_found_out() {
+    let failed = failed_racing(
+        |request| request.target.clone(),
+        |request, response| match Endpoint::of(request) {
+            Endpoint::Append if response.status == 200 => {
+                let Appended { seq } = serde_json::from_slice(&response.body).unwrap();
+                answer(200, format!(r#"{{"seq": {}}}"#, seq - 1))
+            }
+            _ => response,
+        },
+    );
+    assert_eq!(failed.await, [APPENDS]);
 }
 
 #[tokio::test]
@@ -553,10 +861,11 @@ async fn a_date_header_from_the_servers_clock_passes_and_none_is_skipped() {
 /// Every check that can fail is shown to by some broken server above.
 #[tokio::test]
 async fn every_check_has_a_broken_server_that_fails_it() {
-    let shown: BTreeSet<&str> = broken_request_checks()
+    let shown: BTreeSet<&str> = [broken_request_checks(), broken_log_checks()]
         .iter()
+        .flatten()
         .map(|c| c.check)
-        .chain([COPIES])
+        .chain([COPIES, APPENDS])
         .collect();
     let server = full();
     server.require_entitlement(TOKEN);
