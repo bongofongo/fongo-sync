@@ -19,7 +19,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "db.rs",
-        "let outcome = self.atomically(&mut work);",
+        "let outcome = self.atomically(|db| {",
         "`atomically_writing`, inside a transaction already open or after `BEGIN IMMEDIATE`",
     ),
     (

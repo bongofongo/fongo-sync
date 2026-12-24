@@ -3857,7 +3857,10 @@ async fn a_refused_delete_waits(loans: &str, history: &str, code: i32) {
     peers[0].push(&mut hub).await;
 
     let receiver = &mut peers[1];
+    // In a transaction of the caller's, as a client applies; the operations below make their own.
+    receiver.run("BEGIN IMMEDIATE").await;
     let applied = receiver.pull(&hub).await;
+    receiver.run("COMMIT").await;
     let reasons: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
     assert_eq!(
         reasons,
@@ -3896,6 +3899,111 @@ async fn a_delete_setting_null_where_a_table_refuses_it_waits_until_it_is_let_go
     let code = ffi::SQLITE_CONSTRAINT_NOTNULL;
     a_refused_delete_waits(REQUIRED, CASCADE, code).await;
     a_refused_delete_waits(CASCADE, REQUIRED, code).await;
+}
+
+const DEFERRED: &str = "REFERENCES items(id) DEFERRABLE INITIALLY DEFERRED";
+
+/// SQLite checks a deferred foreign key at COMMIT, long after the delete that broke it. The
+/// kernel must find that delete, or the whole sync would fail for as long as the row is named.
+#[tokio::test]
+async fn a_delete_a_deferred_foreign_key_refuses_waits_until_it_is_let_go() {
+    let code = ffi::SQLITE_CONSTRAINT_FOREIGNKEY;
+    a_refused_delete_waits(DEFERRED, CASCADE, code).await;
+    a_refused_delete_waits(CASCADE, DEFERRED, code).await;
+}
+
+/// A batch can break a deferred foreign key with one write and mend it with a later one, also
+/// while another row of it is refused for one it leaves broken.
+#[tokio::test]
+async fn a_deferred_foreign_key_mended_within_the_batch_holds_nothing() {
+    const SCHEMA: &[&str] = &[
+        "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT,
+                              tag TEXT REFERENCES tags(name) DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE tags (name TEXT NOT NULL PRIMARY KEY)",
+    ];
+    fn registry() -> Registry {
+        Registry::new(vec![
+            Collection::minted("things", "things", "id")
+                .field("name")
+                .field("tag"),
+            Collection::natural("tags", "tags", &["name"]).field("name"),
+        ])
+        .unwrap()
+    }
+    const ROWS: &str = "SELECT name || ' ' || COALESCE(tag, '-') FROM things
+                        UNION ALL SELECT 'tag ' || name FROM tags ORDER BY 1";
+    for blocked in [false, true] {
+        let world = World::new(5);
+        let mut peers = peers_in(&world, 2, SCHEMA, registry).await;
+        peers[0]
+            .run("INSERT INTO tags VALUES ('gone'), ('old')")
+            .await;
+        peers[0]
+            .run("INSERT INTO things VALUES (1, 'one', 'old')")
+            .await;
+        let mut hub = Vec::new();
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        if blocked {
+            peers[1]
+                .run("CREATE TABLE pins (tag TEXT REFERENCES tags(name) DEFERRABLE INITIALLY DEFERRED)")
+                .await;
+            peers[1].run("INSERT INTO pins VALUES ('gone')").await;
+        }
+        for sql in [
+            "INSERT INTO tags VALUES ('new')",
+            "UPDATE things SET tag = 'new'",
+            "INSERT INTO things VALUES (2, 'two', 'new')",
+            "DELETE FROM tags WHERE name IN ('gone', 'old')",
+        ] {
+            peers[0].run(sql).await;
+        }
+        peers[0].push(&mut hub).await;
+        let applied = peers[1].pull(&hub).await;
+        let reasons: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+        let rows = peers[1].lines(ROWS).await;
+        if blocked {
+            let code = ffi::SQLITE_CONSTRAINT_FOREIGNKEY;
+            assert_eq!(reasons, [Some(HeldReason::Sqlite { code })]);
+            assert_eq!(rows, ["one new", "tag gone", "tag new", "two new"]);
+            peers[1].run("DELETE FROM pins").await;
+            assert_eq!(peers[1].apply(&[]).await.waiting, 0);
+        } else {
+            assert_eq!(reasons, []);
+        }
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ROWS).await,
+            ["one new", "tag new", "two new"]
+        );
+    }
+}
+
+/// SQLite says only whether any deferred foreign key is broken. Where the caller broke one
+/// before the operation, no write of the kernel's is blamed for it.
+#[tokio::test]
+async fn a_deferred_violation_of_the_callers_holds_no_row() {
+    let world = World::new(5);
+    let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'old')")
+        .await;
+    let mut hub = Vec::new();
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    peers[0].run("DELETE FROM items").await;
+    peers[0].push(&mut hub).await;
+    let receiver = &mut peers[1];
+    receiver
+        .run(&format!("CREATE TABLE loans (item_id INTEGER {DEFERRED})"))
+        .await;
+    receiver.run("BEGIN IMMEDIATE").await;
+    receiver.run("INSERT INTO loans VALUES (7)").await;
+    assert_eq!(receiver.pull(&hub).await.waiting, 0);
+    receiver.run("DELETE FROM loans").await;
+    receiver.run("COMMIT").await;
+    settle(&mut peers, &mut hub).await;
+    assert!(same_everywhere(&mut peers, ITEM_ROWS).await.is_empty());
 }
 
 /// Undoing one refused write must not hide a trigger that keeps part of another, or lose what

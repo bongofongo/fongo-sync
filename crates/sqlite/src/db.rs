@@ -25,8 +25,8 @@ pub(crate) enum ApplicationWrite {
 enum Writes {
     /// As they are. SQLite undoes a write it refuses, but does not always show that it did.
     Plain,
-    /// As they are, and one was refused after it changed something: the operation is undone and
-    /// starts again with each write apart.
+    /// As they are, and one was refused after it changed something, or left a deferred foreign
+    /// key violated: the operation is undone and starts again with each write apart.
     Repeat,
     /// Each in a savepoint of its own, so that undoing one is certain.
     Apart,
@@ -384,7 +384,18 @@ impl Db {
     /// [`Db::atomically`], and once more, with each application write apart, if the first run
     /// was undone for a write that only that can undo alone.
     fn repeating<T>(&self, mut work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
-        let outcome = self.atomically(&mut work);
+        let owing = self.owes_parents();
+        let outcome = self.atomically(|db| {
+            let out = work(db)?;
+            if !owing && self.owes_parents() {
+                self.writes.set(Writes::Repeat);
+                return Err(Error::Sqlite {
+                    code: ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
+                    message: "a deferred foreign key is violated".into(),
+                });
+            }
+            Ok(out)
+        });
         if self.writes.get() != Writes::Repeat || !self.in_transaction() {
             return outcome;
         }
@@ -402,6 +413,23 @@ impl Db {
         unsafe { ffi::sqlite3_total_changes64(self.raw.as_ptr()) }
     }
 
+    /// Whether a deferred foreign key is violated, which would fail a COMMIT now. It runs no
+    /// statement. SQLite says whether there is any, not how many.
+    fn owes_parents(&self) -> bool {
+        let (mut now, mut highest) = (0, 0);
+        // SAFETY: the handle is open and used by this thread only; both numbers outlive the call.
+        unsafe {
+            ffi::sqlite3_db_status(
+                self.raw.as_ptr(),
+                ffi::SQLITE_DBSTATUS_DEFERRED_FKS,
+                &mut now,
+                &mut highest,
+                0,
+            );
+        }
+        now != 0
+    }
+
     /// Writes to an application's table. A refused write leaves its row waiting, so all it did
     /// must be undone first. SQLite undoes a statement that a constraint refuses, but
     /// RAISE(FAIL) and ON CONFLICT FAIL keep what the statement wrote before them, and the count
@@ -409,6 +437,11 @@ impl Db {
     /// that count stood still, or a foreign key was violated, which always aborts the statement.
     /// Otherwise the operation starts again with a savepoint around each write, which no other
     /// operation pays for.
+    ///
+    /// Apart, a write that leaves a deferred foreign key violated is refused too, as COMMIT
+    /// would otherwise fail for it; with writes as they are, [`Db::repeating`] finds that one
+    /// did once a later write has had the chance to mend it. Where one was violated before the
+    /// write, nothing tells whether it added another, and it stands.
     ///
     /// A trigger that fails after changes were made still ends the operation with its error, as
     /// RAISE(ROLLBACK), which ends the transaction, always does.
@@ -421,8 +454,12 @@ impl Db {
         if apart {
             self.exec("SAVEPOINT fongo_write", &[])?;
         }
+        let owing = self.owes_parents();
         let before = self.total_changes();
         let written = match self.exec(sql, params) {
+            Ok(_) if apart && !owing && self.owes_parents() => {
+                ApplicationWrite::Refused(ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
+            }
             Ok(n) => ApplicationWrite::Changed(n),
             Err(e) => {
                 let Error::Sqlite { code, message } = &e else {

@@ -982,8 +982,10 @@ SQLite may already have undone them. The caller can retry a failed operation
 after correcting the trigger. A write that a table's own constraint refuses is
 always undone, and its row waits for a later apply. That includes a delete that
 `ON DELETE RESTRICT`, or `ON DELETE SET NULL` on a `NOT NULL` column, refuses
-after another table's cascade ran. An operation that meets such a refusal is
-undone and run a second time, with a savepoint around each application write.
+after another table's cascade ran, and one that would leave a deferred foreign
+key violated for COMMIT to fail on, unless the caller's transaction had already
+violated one. An operation that meets such a refusal is undone and run a second
+time, with a savepoint around each application write.
 
 `RAISE(ROLLBACK, ...)` or a constraint with `ON CONFLICT ROLLBACK` can end
 the entire transaction, including any work the caller did before invoking
