@@ -1242,6 +1242,59 @@ async fn a_download_the_server_fails_at_stops_and_the_next_run_finishes() {
     }
 }
 
+/// A rate limit a gateway answers for the server, in a body that is not the protocol's.
+fn gateway_limit() -> Response {
+    Response {
+        status: 429,
+        headers: vec![("content-type".into(), "text/html".into())],
+        body: b"<h1>Too many requests</h1>".to_vec(),
+    }
+}
+
+/// A gateway over its rate limit stops an upload run as the server's own limit does: it says
+/// nothing about the file, so none is set aside, and the next run finishes every file at once.
+#[tokio::test]
+async fn an_upload_a_gateway_rate_limits_stops_and_the_next_run_finishes() {
+    let (server, [mut a, _b]) = blob_server().await;
+    let files = [
+        a.write("Middlemarch", "cover", &bytes(31, 300)).await,
+        a.write("Felix Holt", "text", &bytes(33, 2 * FILE_CHUNK_LEN + 5))
+            .await,
+    ];
+    a.sync(&server).await.unwrap();
+    server.respond(|r| moves_a_file(r).then(gateway_limit));
+    // More runs than set aside a file the server fails at.
+    for _ in 0..4 {
+        let result = a.upload(&server).await;
+        assert!(result.as_ref().is_err_and(rate_limited), "{result:?}");
+    }
+    server.behave();
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(uploaded(&report), (2, 0, None), "{report:?}");
+    assert!(files.iter().all(|f| complete(&server, &a, f)));
+}
+
+/// The same of downloads.
+#[tokio::test]
+async fn a_download_a_gateway_rate_limits_stops_and_the_next_run_finishes() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let small = a.write("Middlemarch", "cover", &bytes(34, 300)).await;
+    let large = bytes(35, 2 * FILE_CHUNK_LEN + 9);
+    let large = a.write("Romola", "cover", &large).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    server.respond(|r| moves_a_file(r).then(gateway_limit));
+    for _ in 0..4 {
+        let result = b.download(&server).await;
+        assert!(result.as_ref().is_err_and(rate_limited), "{result:?}");
+    }
+    server.behave();
+    let report = b.download(&server).await.unwrap();
+    assert_eq!((report.done, report.parked), (2, 0), "{report:?}");
+    assert!(b.store.holds(&small) && b.store.holds(&large));
+}
+
 /// A refusal with a code this build does not know is not the server failing: it sets the file it
 /// answers aside, and the run goes on.
 #[tokio::test]

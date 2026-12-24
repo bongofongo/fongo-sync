@@ -1013,10 +1013,14 @@ async fn a_rate_limited_sync_fails_as_temporary_and_the_next_sends_everything() 
     let server = Server::new();
     let [mut a, mut b] = pair(&server).await;
     a.run("INSERT INTO settings VALUES ('font', 'serif')").await;
-    for limited in [is_append as fn(&Request) -> bool, |r| {
+    let stated = serde_json::to_vec(&ErrorBody::new(ErrorCode::RateLimited)).unwrap();
+    // A gateway before the server answers its own limit in a body that is not the protocol's.
+    let bodies = [&stated[..], b"<h1>Too many requests</h1>", b"", b"{}"];
+    let limits = [is_append as fn(&Request) -> bool, |r| {
         r.method == Method::Get
-    }] {
-        server.rate_limit_if(limited);
+    }];
+    for (limited, body) in limits.iter().flat_map(|l| bodies.map(|b| (*l, b.to_vec()))) {
+        server.respond(move |r| answer_if(limited(r), 429, &body));
         let error = a.sync(&server).await.unwrap_err();
         assert!(
             matches!(

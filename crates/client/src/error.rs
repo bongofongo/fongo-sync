@@ -17,7 +17,8 @@ pub enum Error {
     Transport(#[source] TransportError),
     /// The server refused the request. `code` is the one this client acts on: the code the server
     /// sent where this version knows it, otherwise the fallback the server sent with it where this
-    /// version knows that, otherwise [`ErrorCode::Unknown`].
+    /// version knows that, otherwise [`ErrorCode::RateLimited`] for a status of 429, as a gateway
+    /// before the server answers over a limit of its own, and [`ErrorCode::Unknown`] for any other.
     #[error("server refused the request ({status}): {}", code.message())]
     Server { status: u16, code: ErrorCode },
     /// The server refused the request's timestamp: this device's clock is too far from the
