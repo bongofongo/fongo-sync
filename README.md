@@ -1459,6 +1459,11 @@ An update warning learned before that read preserves the saved retry
 deadline for other versions.
 For example, a device removal overrides a subscription lapse or update
 warning while preserving the saved write count.
+If the first readable schedule is damaged, the scheduler keeps the manual
+sync result in memory until it can compare it with an intact schedule.
+An unreadable setting pauses automatic sync during repair. That pause
+does not override the setting in the repaired file.
+
 If a manual sync failed before the first successful read, the retry
 delay runs from that failure. Earlier saved failures count toward
 backoff unless a local success or reset broke the streak. A standing

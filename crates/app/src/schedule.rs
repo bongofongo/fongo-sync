@@ -396,6 +396,9 @@ struct State {
     /// A refusal this process has not saved. Reading a partial schedule
     /// can change both file status and generation without resolving it.
     pending_stop: bool,
+    /// A manual result from before the first read, kept separately while
+    /// partial files supply provisional settings and retry counts.
+    pending_result: Option<Box<Kept>>,
     /// The highest generation the file was seen to hold: the next write goes past it.
     file_generation: u64,
     /// The file as this scheduler last wrote it, or read it at the open or to take it in: one
@@ -1008,6 +1011,7 @@ impl Scheduler {
         };
         state.pending_opt_out = None;
         state.pending_stop = false;
+        state.pending_result = None;
         state.library = library;
         state.seen = Seen::default();
         state.switched = None;
@@ -1155,6 +1159,11 @@ impl Scheduler {
             }
             return false;
         }
+        if recovering && !whole && state.kept.ended_at.is_some() && state.kept.stopped.is_none() {
+            // Once a partial file is adopted its failure count may already
+            // include the saved streak. Only merge our own attempts on repair.
+            state.pending_result = Some(Box::new(state.kept.clone()));
+        }
         // On joining a library explicitly named by the file, take in
         // the readable fields just as at open, including any stop.
         if !whole && (state.named || kept.library.is_none()) {
@@ -1216,6 +1225,12 @@ impl Scheduler {
             } else {
                 state.pending_stop && !restarted && self.recover_stop(state, &mut kept)
             };
+        if whole
+            && let Some(local) = state.pending_result.take()
+            && !restarted
+        {
+            retry |= self.recover_result(&local, state.file_generation, &mut kept);
+        }
         // A resume resets the run history but preserves the preference.
         // A forget may already have been followed by a resume and a sync.
         if whole && let Some(observed) = state.pending_opt_out {
@@ -1284,27 +1299,33 @@ impl Scheduler {
             kept.only_when_asked = true;
             retry = true;
         }
-        if self.recover_stop(state, kept) {
-            retry = true;
-        } else if state.kept.failures == 0
-            && state.kept.stopped.is_none()
-            && state.kept.success_generation.is_some()
-            && let Some(finished) = state.kept.ended_at
+        self.recover_stop(state, kept)
+            || self.recover_result(&state.kept, state.file_generation, kept)
+            || retry
+    }
+
+    /// Reconcile only the result. An unreadable setting in a partial file
+    /// paused automatic sync but was never a request to turn it off.
+    fn recover_result(&self, local: &Kept, file_generation: u64, kept: &mut Kept) -> bool {
+        if local.failures == 0
+            && local.stopped.is_none()
+            && local.success_generation.is_some()
+            && let Some(finished) = local.ended_at
             && !kept.forgotten
             && self.stop_of(kept).is_none()
             && kept.ended_at.is_some_and(|at| at < finished)
         {
             // Only a strictly later success can displace the saved
             // result. Keep its mark and idle interval together.
-            kept.started = state.kept.started.clone();
+            kept.started = local.started.clone();
             kept.ended_at = Some(finished);
-            kept.success_generation = NonZeroU64::new(state.file_generation + 1);
+            kept.success_generation = NonZeroU64::new(file_generation + 1);
             kept.failures = 0;
             // No stop applies to this build. Preserve any update warning
             // for a different build that still uses the same directory.
-            retry = true;
-        } else if state.kept.failures > 0
-            && let Some(failed_at) = state.kept.ended_at
+            return true;
+        } else if local.failures > 0
+            && let Some(failed_at) = local.ended_at
             && !kept.forgotten
             && self.stop_of(kept).is_none()
             && kept.ended_at.is_none_or(|at| at <= failed_at)
@@ -1312,18 +1333,17 @@ impl Scheduler {
             // The two counts cover distinct attempts. A successful
             // manual sync or reset while the file was inaccessible
             // broke the earlier streak.
-            let previous = if state.kept.success_generation.is_some()
-                || state.kept.reset_generation.is_some()
+            let previous = if local.success_generation.is_some() || local.reset_generation.is_some()
             {
                 0
             } else {
                 kept.failures
             };
-            kept.failures = previous.saturating_add(state.kept.failures);
+            kept.failures = previous.saturating_add(local.failures);
             kept.ended_at = Some(failed_at);
-            retry = true;
+            return true;
         }
-        retry
+        false
     }
 
     /// Whether the database holds the kernel's tables, which health then says.
@@ -1558,6 +1578,7 @@ impl Scheduler {
         state.last_seen = Some(bytes);
         state.pending_opt_out = None;
         state.pending_stop = false;
+        state.pending_result = None;
         state.named = true;
         #[cfg(unix)]
         std::fs::File::open(&self.shared.dir)?.sync_all()?;
@@ -1686,6 +1707,7 @@ impl State {
             read_error: None,
             pending_opt_out: None,
             pending_stop: false,
+            pending_result: None,
             file_generation: 0,
             last_seen: None,
             named: false,

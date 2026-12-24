@@ -4823,6 +4823,75 @@ async fn device_removal_on_either_side_of_the_first_read_survives_recovery() {
     }
 }
 
+/// A damaged file encountered between an I/O error and a repair is
+/// insufficient to reconcile a manual sync with the saved retry streak.
+#[tokio::test]
+async fn a_partial_read_before_repair_preserves_the_manual_sync_result() {
+    let server = TestServer::new();
+    let t = base();
+    for (succeeded, newer) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = opened_and_synced(&server, "first-read-partial", t).await;
+        d.scheduler.notified();
+        d.ending(Ended::Failed).await.unwrap_err();
+        let path = d.dir.join(SCHEDULE_FILE);
+        let saved = d.file().unwrap();
+        let backup = d.dir.join("saved-schedule");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        d.reopen("1.0");
+        let finished = t + 1000;
+        d.set_clock(finished);
+        if succeeded {
+            d.asked(&server).await.unwrap();
+        } else {
+            let Device { conn, replica, .. } = &mut d.device;
+            let run = d.scheduler.begin(conn, replica).await.unwrap();
+            run.end(&Err::<(), _>(Chosen(Ended::Failed))).await;
+        }
+        std::fs::remove_dir(&path).unwrap();
+
+        let mut partial: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        partial["started"] = "unknown".into();
+        partial["only_when_asked"] = "unknown".into();
+        std::fs::write(&path, partial.to_string()).unwrap();
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+        std::fs::write(&path, &saved).unwrap();
+        if newer {
+            d.set_clock(finished + 1000);
+            let (command, expected) = if succeeded {
+                ("failed", Due::Retry)
+            } else {
+                ("success", Due::Idle)
+            };
+            Other::start(&d).tell(command);
+            let replacement = d.file().unwrap();
+            assert_eq!(d.not_due(&server).await.1, expected);
+            assert_eq!(d.file().unwrap(), replacement);
+            continue;
+        }
+
+        let policy = SchedulePolicy::default();
+        let (delay, why) = if succeeded {
+            (policy.interval, Due::Idle)
+        } else {
+            (policy.backoff(2), Due::Retry)
+        };
+        let deadline = finished + ms(delay);
+        let preview = d.schedule().await;
+        assert_eq!((preview.next_at, preview.why), (Some(deadline), Some(why)));
+        assert_eq!(d.file().unwrap(), saved);
+        assert_eq!(d.not_due(&server).await, (Some(deadline), why));
+        assert_eq!(kept(&d)["ended_at"], finished);
+        assert_eq!(kept(&d)["failures"], if succeeded { 0 } else { 2 });
+        d.reopen("1.0");
+        assert!(d.schedule().await.automatic);
+        if !succeeded {
+            assert_eq!(d.not_due(&server).await, (Some(deadline), why));
+        }
+    }
+}
+
 /// A manual sync can fail while the existing schedule is inaccessible.
 /// Its retry must survive both the first read and a subsequent restart.
 #[cfg(unix)]
