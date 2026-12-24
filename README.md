@@ -1792,7 +1792,8 @@ warnings as errors. It needs
 binaries at once, [cargo-deny](https://embarkstudios.github.io/cargo-deny/), and
 [Lean](#verification) through `elan`. `make advisories` checks `Cargo.lock` against the
 advisory database; it is run by hand, since that database changes without this repository
-changing.
+changing. `make msrv` checks each crate with the oldest Rust its manifest declares, 1.88 or, for
+`fongo-sync-app`, 1.89; it needs those toolchains installed, and is run before a release.
 
 ## Files
 
