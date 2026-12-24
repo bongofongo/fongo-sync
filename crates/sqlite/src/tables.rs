@@ -10,7 +10,7 @@ use fongo_sync_core::plan::Columns;
 use crate::db::{Db, as_int, as_text, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::key_text;
-use crate::registry::{Collection, Key, LocalDefault, Registry};
+use crate::registry::{Collection, Key, Kind, LocalDefault, Registry};
 use crate::store::TABLE_LIST;
 
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
@@ -1182,6 +1182,69 @@ fn held_unique(db: &Db, table: &str, fields: &[String]) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// A foreign key between registered tables that no field declares.
+pub(crate) struct Cascade {
+    /// The collection whose rows hold the key, and the one whose rows it names.
+    pub from: usize,
+    pub to: usize,
+    /// Each column of the key, with the column it names.
+    pub columns: Vec<(String, String)>,
+}
+
+/// The foreign keys between registered tables that no field declares and through which SQLite,
+/// deleting a row of one, would remove a row of another or change a field of it, unseen by the
+/// kernel. A row synced by its natural key can be named only by such a key. None where SQLite
+/// enforces no foreign keys, as it then does neither.
+pub(crate) fn cascades(db: &Db, registry: &Registry) -> Result<Vec<Cascade>> {
+    let rows = db.query(
+        r#"SELECT m.name, k.id, k."table", k.on_delete, k."from",
+                  COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(k."table", 'main') AS p
+                                     WHERE p.pk = k.seq + 1))
+             FROM main.sqlite_master AS m, main.pragma_foreign_key_list(m.name, 'main') AS k
+            WHERE m.type = 'table' AND k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+            ORDER BY m.name, k.id, k.seq"#,
+        &[],
+    )?;
+    let on = |table: &Value| -> Result<Option<usize>> {
+        let table = as_text(table)?;
+        let mut all = registry.collections().iter();
+        Ok(all.position(|c| c.table.eq_ignore_ascii_case(table)))
+    };
+    let mut found = Vec::new();
+    for key in rows.chunk_by(|a, b| a[..2] == b[..2]) {
+        let (Some(from), Some(to)) = (on(&key[0][0])?, on(&key[0][2])?) else {
+            continue;
+        };
+        // A key naming no column of a table without a primary key is one SQLite cannot use.
+        if key.iter().any(|r| r[5] == Value::Null) {
+            continue;
+        }
+        let columns = key
+            .iter()
+            .map(|r| Ok((as_text(&r[4])?.to_string(), as_text(&r[5])?.to_string())))
+            .collect::<Result<Vec<_>>>()?;
+        let (c, named) = (&registry.collections()[from], &registry.collections()[to]);
+        let field = |column: &str| {
+            let mut fields = c.fields.iter();
+            fields.find(|f| f.name.eq_ignore_ascii_case(column))
+        };
+        let declared = columns.iter().any(|(column, _)| {
+            field(column).is_some_and(
+                |f| matches!(&f.kind, Kind::Ref { collection, .. } if *collection == named.name),
+            )
+        });
+        let changes = as_text(&key[0][3])? == "CASCADE"
+            || columns.iter().any(|(column, _)| field(column).is_some());
+        if changes && !declared {
+            found.push(Cascade { from, to, columns });
+        }
+    }
+    if !found.is_empty() && db.query("PRAGMA foreign_keys", &[])? != [[Value::Int(1)]] {
+        found.clear();
+    }
+    Ok(found)
 }
 
 /// Which synced columns never hold NULL, read from the tables' definitions: those declared

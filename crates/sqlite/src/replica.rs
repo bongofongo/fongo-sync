@@ -333,7 +333,8 @@ pub enum HeldReason {
     /// a distinct value and sync it to the other replicas before restoring the
     /// desired value.
     ConstraintCycle,
-    /// Another row in a registered table still refers to this local row.
+    /// Another row in a registered table still refers to this local row, by a declared
+    /// reference or a foreign key whose `ON DELETE` action would remove or change it.
     /// Deletion waits so a cascade cannot discard that row. Check for a
     /// held reference that needs a live target, then sync its reassignment.
     StillReferenced,
@@ -1276,6 +1277,8 @@ pub(crate) struct Ctx<'d> {
     /// Whether `sqlite_sequence` was there when first asked. An application's `AUTOINCREMENT`
     /// table creates it along with itself, so the answer holds for the rest of the operation.
     pub sequence: Option<bool>,
+    /// The foreign keys [`tables::cascades`] finds, read before the operation's first delete.
+    pub cascades: Option<Vec<tables::Cascade>>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -1352,6 +1355,7 @@ impl<'d> Ctx<'d> {
             behind: Vec::new(),
             recorded: Vec::new(),
             sequence: None,
+            cascades: None,
         })
     }
 

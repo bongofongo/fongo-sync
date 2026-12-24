@@ -315,7 +315,10 @@ reused, the kernel cannot tell whether the application meant to name the new row
 If another row in a registered table still points to a row sync needs to
 delete, the deletion waits with `HeldReason::StillReferenced`. This keeps
 SQLite from cascading a delete through a row whose update failed. A row
-that points only to itself can still be deleted.
+that points only to itself can still be deleted. A row points to another by a
+declared reference, or by a foreign key on plain fields whose `ON DELETE` action
+would remove the row or change one of its fields. Only the latter can name a row
+synced by its natural key.
 
 For example, one device adds a child with a required, non-owning reference
 while another deletes the parent offline. The child cannot accept NULL

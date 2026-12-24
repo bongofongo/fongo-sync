@@ -945,6 +945,10 @@ impl Replica {
                 }
             }
         }
+        if self.cascades(cx, idx, &key)? {
+            rows.slots[i].note_hold(cx, HeldReason::StillReferenced);
+            return Ok(false);
+        }
         let sql = format!(
             "DELETE FROM {} WHERE {}",
             main_table(&c.table),
@@ -980,6 +984,44 @@ impl Replica {
             cx.touch(idx, &kept, report, false);
         }
         Ok(true)
+    }
+
+    /// Whether deleting the row at `key` would have a foreign key that no field declares remove
+    /// or change another registered row, as [`tables::cascades`] finds them.
+    fn cascades(&self, cx: &mut Ctx, idx: usize, key: &str) -> Result<bool> {
+        let db = cx.db;
+        if cx.cascades.is_none() {
+            cx.cascades = Some(tables::cascades(db, &self.registry)?);
+        }
+        let c = self.collection(idx);
+        for cascade in cx.cascades.iter().flatten().filter(|k| k.to == idx) {
+            // The column named comes first, as its collation is the one a foreign key compares by.
+            let mut on: Vec<String> = cascade
+                .columns
+                .iter()
+                .map(|(from, to)| format!("gone.{} = other.{}", quoted(to), quoted(from)))
+                .collect();
+            if cascade.from == idx {
+                let itself: Vec<String> = c
+                    .key_columns()
+                    .iter()
+                    .map(|k| format!("gone.{k} IS other.{k}", k = quoted(k)))
+                    .collect();
+                on.push(format!("NOT ({})", itself.join(" AND ")));
+            }
+            let sql = format!(
+                "SELECT 1 FROM (SELECT * FROM {} WHERE {}) AS gone CROSS JOIN {} AS other
+                  WHERE {} LIMIT 1",
+                main_table(&c.table),
+                where_key(c),
+                main_table(&self.collection(cascade.from).table),
+                on.join(" AND "),
+            );
+            if !db.query(&sql, &tables::key_params(db, c, key)?)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Before a row a merge gave up is removed, moves to the row kept the rows that name it and
