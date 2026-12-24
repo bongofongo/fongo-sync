@@ -168,7 +168,10 @@ pub enum Removal {
 /// read anything sealed under the secret that it obtains, and sign envelopes the others still
 /// apply wherever the server places them, as they apply every envelope the removed key appended
 /// before. Removing a lost phone protects the library from someone who can neither use the
-/// application on it nor extract its stored secrets, and from no one else.
+/// application on it nor extract its stored secrets, and from no one else. Where the secrets of a
+/// lost or stolen device may have been extracted, move the other devices to a new library, which
+/// has a new secret: in `fongo-sync-app`, a forced `Library::remake` on one and `Library::follow`
+/// on the rest. `docs/security.md` in the repository gives the steps and what they do not undo.
 ///
 /// A device that is lost and not removed never settles, and holds back the deletion of retired
 /// files in the whole library for good: suggest removing it. Removing the last device that is

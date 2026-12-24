@@ -22,8 +22,9 @@
 //!
 //! [`api`] holds the routes that upload a file in chunks or whole, read it back, ask which files
 //! a server holds, and let devices claim and retire files so that a server can delete those the
-//! log no longer refers to. This crate defines the format and the messages; no client or server for
-//! them exists in this repository yet.
+//! log no longer refers to. This crate defines the format and the messages. `fongo-sync-client`
+//! uploads, downloads and fetches files through these routes, and the server in
+//! `fongo-sync-testkit` serves them for tests.
 //!
 //! # What a device relies on the server for
 //!
