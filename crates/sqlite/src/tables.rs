@@ -1119,8 +1119,8 @@ struct ColumnInfo {
     generated: bool,
 }
 
-// Index expressions can read generated columns, but the registry must
-// still see only the ordinary columns returned by pragma_table_info.
+// Index expressions can read generated columns. The registry can only
+// write ordinary columns, as listed by SQLite’s PRAGMA table_info.
 fn writable_column<'a>(info: &'a [ColumnInfo], name: &str) -> Option<&'a ColumnInfo> {
     info.iter().find(|col| !col.generated && col.name == name)
 }
