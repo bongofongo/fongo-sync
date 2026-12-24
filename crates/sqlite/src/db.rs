@@ -99,8 +99,16 @@ impl Db {
         Ok(stmt)
     }
 
+    /// Binds `params` to `stmt`, and null to the parameters past them, which may hold a number of
+    /// the run before; see [`Db::unbind`].
     fn bind(&self, stmt: NonNull<ffi::sqlite3_stmt>, params: &[Value]) -> Result<()> {
         let s = stmt.as_ptr();
+        // SAFETY: the statement is prepared and is not running.
+        unsafe {
+            for at in params.len() as c_int + 1..=ffi::sqlite3_bind_parameter_count(s) {
+                ffi::sqlite3_bind_null(s, at);
+            }
+        }
         for (i, param) in params.iter().enumerate() {
             let at =
                 c_int::try_from(i + 1).map_err(|_| Error::Corrupt("too many parameters".into()))?;
@@ -140,6 +148,22 @@ impl Db {
             }
         }
         Ok(())
+    }
+
+    /// Frees the texts and blobs of `params`, bound to `stmt`, which is reset.
+    ///
+    /// Not `sqlite3_clear_bindings`: SQLite 3.54 has a statement that compares a column with a
+    /// parameter planned again where a small integer comes or goes there, and that call has it
+    /// planned again whatever was bound, which doubled the time of a collect and of an apply. A
+    /// number left bound holds no memory, and [`Db::bind`] replaces it.
+    fn unbind(&self, stmt: NonNull<ffi::sqlite3_stmt>, params: &[Value]) {
+        for (at, param) in (1..).zip(params) {
+            if matches!(param, Value::Text(_) | Value::Blob(_) | Value::Ref(_)) {
+                // SAFETY: the statement is prepared and reset. A parameter it does not have is
+                // refused, which changes nothing.
+                unsafe { ffi::sqlite3_bind_null(stmt.as_ptr(), at) };
+            }
+        }
     }
 
     fn column(&self, stmt: *mut ffi::sqlite3_stmt, i: c_int) -> Value {
@@ -205,8 +229,8 @@ impl Db {
         // SAFETY: resetting a statement that failed returns its error again, already read.
         unsafe {
             ffi::sqlite3_reset(s);
-            ffi::sqlite3_clear_bindings(s);
         }
+        self.unbind(stmt, params);
         outcome
     }
 
@@ -665,6 +689,53 @@ mod tests {
     fn count(db: &Db, table: &str) -> i64 {
         let rows = db.query(&format!("SELECT count(*) FROM {table}"), &[]);
         as_int(&rows.unwrap()[0][0]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_statement_run_again_with_other_values_is_not_prepared_again() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        for sql in [
+            "CREATE TABLE facts (gid BLOB, field TEXT, value ANY, is_ref INTEGER)",
+            "CREATE INDEX facts_value ON facts (field, value, is_ref, gid)",
+            "CREATE INDEX facts_gid ON facts (gid)",
+        ] {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        with_db(&mut conn, |db| {
+            let sql = "SELECT gid FROM facts INDEXED BY facts_value
+                        WHERE field = ?1 AND value IS ?2 AND is_ref = ?3
+                       UNION SELECT gid FROM facts WHERE gid = ?4";
+            for n in 0..20u8 {
+                let field = Value::Text(format!("field {n}"));
+                let value = Value::Text(format!("value {n}"));
+                let is_ref = Value::Int(i64::from(n % 2));
+                db.query(sql, &[field, value, is_ref, Value::Blob(vec![n; 16])])?;
+            }
+            let stmt = db.statement(sql)?.as_ptr();
+            // SAFETY: the statement is prepared; reading its counter changes nothing.
+            let again =
+                unsafe { ffi::sqlite3_stmt_status(stmt, ffi::SQLITE_STMTSTATUS_REPREPARE, 0) };
+            // Once at most, when the first values are bound.
+            assert!(again <= 1, "prepared again {again} times in 20 runs");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_run_given_fewer_values_than_the_last_reads_null_for_the_rest() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        with_db(&mut conn, |db| {
+            let sql = "SELECT ?1, ?2, ?3";
+            let all = [Value::Int(7), Value::Text("a".into()), Value::Int(9)];
+            assert_eq!(db.query(sql, &all)?, [all.to_vec()]);
+            let one = db.query(sql, &all[..1])?;
+            assert_eq!(one, [[Value::Int(7), Value::Null, Value::Null]]);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
