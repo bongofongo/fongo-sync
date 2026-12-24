@@ -1231,6 +1231,8 @@ appends the same bytes again.
 
 Not yet here: a server to run. `fongo-sync-http` carries the client's requests over HTTP, and
 `fongo-sync-testkit` serves the protocol, in memory or on a loopback port, for tests only.
+[docs/self-hosting.md](docs/self-hosting.md) says what a server has to do and store, for someone
+who wants to build one, and where the contract is still unclear.
 
 When several windows or a background service use the same database, give each opener the
 same `Config::state_dir`. Clones of a `Library` already share a turn. Independent opens use

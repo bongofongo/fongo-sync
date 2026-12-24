@@ -36,12 +36,47 @@
 //! [`REMOVE_DEVICE_PATH`] is, and [`Capabilities::notifications`] whether [`NOTIFICATIONS_PATH`]
 //! is. A route that is not served answers [`ErrorCode::NotFound`].
 //!
-//! The blob routes, [`SETTLED_PATH`], [`STATUS_PATH`], [`ENTITLEMENT_PATH`] and
+//! The batch routes, reading ([`BATCHES_PATH`] by `GET`) as well as appending, the blob routes,
+//! [`NOTIFICATIONS_PATH`], [`SETTLED_PATH`], [`STATUS_PATH`], [`ENTITLEMENT_PATH`] and
 //! [`REMOVE_DEVICE_PATH`] are for devices only: the recovery key is refused with
-//! [`ErrorCode::Forbidden`]. A removed device is refused on every authenticated route with
+//! [`ErrorCode::Forbidden`]. It may use [`DEVICES_PATH`] alone, to read the device list and to add
+//! a device. A removed device is refused on every authenticated route with
 //! [`ErrorCode::DeviceRemoved`], an append of an envelope the server already holds included. That
 //! answer comes only once the request's signature verifies, so a request that does not verify is
 //! refused for that, and only the holder of a key learns that it was removed.
+//!
+//! # Checking a request
+//!
+//! A server checks a request under a library's path in this order, and answers the first check that
+//! fails:
+//!
+//! 1. the library was not deleted ([`ErrorCode::LibraryDeleted`], see [Deleted
+//!    libraries](self#deleted-libraries));
+//! 2. the library exists ([`ErrorCode::LibraryNotFound`]);
+//! 3. the library lists the key of the device the request names ([`ErrorCode::UnknownDevice`]);
+//! 4. the timestamp is within [`Capabilities::skew_secs`] ([`ErrorCode::StaleRequest`]) and the
+//!    signature verifies ([`ErrorCode::BadSignature`]);
+//! 5. the device has not used the nonce ([`ErrorCode::ReplayedRequest`]);
+//! 6. the key was not removed ([`ErrorCode::DeviceRemoved`]);
+//! 7. on a route for devices only, the key is not the recovery key ([`ErrorCode::Forbidden`]).
+//!
+//! Only then does it act on the body or the query. A missing or malformed header is
+//! [`ErrorCode::Unauthenticated`], when the server comes to need it. A nonce is recorded only for
+//! a signature that verifies, or anyone could use up a device's nonces. It is kept until the
+//! request's timestamp is more than the skew behind the server's clock, which for a timestamp
+//! ahead of that clock is up to twice the skew after the request arrived. This version does not
+//! fix where a body that is too long is refused, which a server may do before it authenticates.
+//!
+//! A [`CreateLibrary`] names its own key, so its body is read first
+//! ([`ErrorCode::MalformedRequest`]). Then come the timestamp, signature and nonce, checked with
+//! its `device_key`; its `proof` and any wrap key's proof ([`ErrorCode::InvalidProof`]); and last
+//! whether the id is taken ([`ErrorCode::LibraryExists`]) and whether the server's policy takes the
+//! entitlement ([`ErrorCode::NotEntitled`]), in either order.
+//!
+//! A server should send a `Date` header, in the form `Sun, 06 Nov 1994 08:49:37 GMT`, with its
+//! answer to `GET` [`CAPABILITIES_PATH`], from the clock it checks timestamps against. A device
+//! whose clock is outside the skew has every signed request refused, and learns from that header
+//! by how much it is off. A client works without the header, but then cannot say.
 //!
 //! # Devices
 //!
