@@ -28,9 +28,13 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros"] }
 proptest = "1"
 
-# Debug assertions and overflow checks stay on in tests; only the optimisation level differs.
+# Debug assertions and overflow checks stay on in tests; the optimisation level differs, and the
+# debug information. Full debug information made test binaries of up to 363 MB. Line tables alone
+# keep the file and line of every frame in a backtrace, and give up looking at variables in a
+# debugger: set `CARGO_PROFILE_TEST_DEBUG=full` for that.
 [profile.test]
 opt-level = 1
+debug = "line-tables-only"
 
 # The reference model checks every step of the storage tests; unoptimised, it dominates them.
 [profile.dev.package.fongo-sync-core]
