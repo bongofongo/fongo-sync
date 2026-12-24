@@ -95,7 +95,7 @@ pub trait Hooks: Send + Sync + 'static {
     /// Called under the write lock before [`Self::before`], before each purge
     /// step, before an imported attachment's save callback and before
     /// the client's [`fongo_sync_client::Apply`] callbacks
-    /// for collection, apply and caught-up work. Attachment transfers, recovery,
+    /// for collection, apply, refused envelopes and caught-up work. Attachment transfers, recovery,
     /// removal checks and download cleanup check in a read transaction
     /// before starting. Create and join also
     /// check in a read transaction before registration, including before

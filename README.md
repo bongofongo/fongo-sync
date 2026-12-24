@@ -110,7 +110,7 @@ is too new, sync preparation, rescan, purge, attachment saves and offline collec
 `Problem::Hook` and leave pending edits for the newer app.
 
 The same check runs inside the client transactions for `Apply::collect`,
-`Apply::apply` and `Apply::caught_up`. If another process upgrades while
+`Apply::apply`, `Apply::refused` and `Apply::caught_up`. If another process upgrades while
 the app waits for a download, a failed check returns
 `SyncError::Client` with `Error::Application`. The rejected batch and its
 cursor update roll back together, so a compatible app can download the

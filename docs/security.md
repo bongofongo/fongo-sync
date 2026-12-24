@@ -45,10 +45,17 @@ envelope, and the server's ordered list of a library's envelopes is its log.
 
 **Detected**
 
-- An envelope that is damaged or forged is skipped and listed in `SyncReport::refused`. One whose
-  signer the server does not list stops the pull and is reported in `SyncReport::blocked`
-  ([sync.rs][sync]). Changes in an envelope that was damaged before a device read it do not reach
-  that device unless they are sent again.
+- An envelope that is damaged or forged is skipped. The device records it as it moves past it, and
+  the next sync that succeeds lists it in `SyncReport::refused`, however many failed before it, with
+  the device it names, which a failed signature leaves unverified ([sync.rs][sync], `Refused`). An
+  application built on the app crate has it as a notice, kept in the same transaction
+  ([notices.rs][notices], `Told::Refused`). One whose signer the server does not list stops the pull
+  and is reported in `SyncReport::blocked` ([sync.rs][sync]).
+- Changes in an envelope that was damaged before a device read it do not reach that device unless
+  they are sent again, and the device has no way to ask for that. They are sent again when the same
+  fields are edited on a device that has them, when such a device resolves a fault of the log it
+  found itself ([fault.rs][fault], `resend_all`, which runs only then), or when the devices move to a
+  new library ([moving.rs][client-moving], `move_to_library`).
 - A page of the log whose numbers skip, repeat or step back is refused as malformed
   ([sync.rs][sync], "What the server is relied on for").
 - These faults of the log stop every later sync on the device until the application resolves them
