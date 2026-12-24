@@ -13,7 +13,7 @@ use fongo_sync_client::protocol::{
     DeviceId, LibraryId, LibraryKeys, SigningKey, generate_signing_key, random_nonce, seal,
 };
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
-use fongo_sync_client::sqlite::{Applied, Conflict, Held, Replica};
+use fongo_sync_client::sqlite::{Applied, Conflict, Held, HeldReason, Replica};
 use fongo_sync_client::{
     Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Request, Response, Standing,
     SyncReport, Transport, TransportError, add_device, clock_offset, create_library, join_library,
@@ -1413,6 +1413,87 @@ async fn a_conflict_found_by_a_sync_whose_send_fails_is_reported() {
     assert!(report.applied.conflicts.is_empty(), "{report:#?}");
 }
 
+/// A failed send leaves two reports in one batch. A bad second row must
+/// fail the whole read, even after the first row has already decoded.
+#[tokio::test]
+async fn damaged_saved_conflicts_survive_until_the_batch_can_be_read() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'a'), (1, 'b')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    a.run("UPDATE notes SET body = body || ' remote'").await;
+    a.sync(&server).await.unwrap();
+    b.run("UPDATE notes SET body = body || ' local'").await;
+    server.fail_if(is_append);
+    assert!(matches!(b.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+
+    b.run("CREATE TEMP TABLE intact AS SELECT * FROM main.fongo_client_conflicts")
+        .await;
+    let last: i64 = sqlx::query_scalar("SELECT max(id) FROM intact")
+        .fetch_one(&mut b.conn)
+        .await
+        .unwrap();
+    for damage in [
+        "remote_won = 2",
+        "batch = id + 1",
+        "batch = 0",
+        "remote = x'FF'",
+    ] {
+        b.run(&format!(
+            "UPDATE main.fongo_client_conflicts SET {damage} WHERE id = {last}"
+        ))
+        .await;
+        let result = b.sync(&server).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Database(fongo_sync_client::sqlite::Error::Corrupt(
+                    _
+                )))
+            ),
+            "{damage}: {result:?}"
+        );
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM main.fongo_client_conflicts")
+            .fetch_one(&mut b.conn)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 2);
+        b.run(&format!(
+            "UPDATE main.fongo_client_conflicts SET (batch, remote_won, remote) =
+            (SELECT batch, remote_won, remote FROM intact WHERE id = {last}) WHERE id = {last}"
+        ))
+        .await;
+    }
+    let report = b.sync(&server).await.unwrap();
+    let mut edits: Vec<_> = report
+        .applied
+        .conflicts
+        .into_iter()
+        .map(|c| (c.local, c.remote))
+        .collect();
+    edits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(
+        edits,
+        [
+            (
+                Value::Text("a local".into()),
+                Value::Text("a remote".into())
+            ),
+            (
+                Value::Text("b local".into()),
+                Value::Text("b remote".into())
+            ),
+        ]
+    );
+    assert!(b.sync(&server).await.unwrap().applied.conflicts.is_empty());
+    assert_no_change_sent_twice(&server, b.credentials.library());
+}
+
 /// Keeps every conflict its applies report.
 #[derive(Default)]
 struct Keeping(Vec<Conflict>);
@@ -1859,7 +1940,9 @@ async fn a_row_this_database_refuses_is_reported_held_until_a_sync_can_write_it(
             collection: "books".into(),
             gid: book.unwrap(),
             key: None,
-            reason: None,
+            reason: Some(HeldReason::Sqlite {
+                code: libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER
+            }),
         }]
     );
     assert!(b.dump().await.is_empty());
@@ -1871,6 +1954,43 @@ async fn a_row_this_database_refuses_is_reported_held_until_a_sync_can_write_it(
     assert!(report.applied.held.is_empty());
     let mut peers = [a, b];
     assert_converged(&mut peers).await;
+}
+
+#[tokio::test]
+async fn a_trigger_failure_after_inserting_keeps_the_cursor_and_retries_once() {
+    for action in ["FAIL", "ROLLBACK"] {
+        let server = Server::new();
+        let [mut a, mut b] = pair(&server).await;
+        a.run("INSERT INTO books (title) VALUES ('draft')").await;
+        a.sync(&server).await.unwrap();
+        b.run(&format!(
+            "CREATE TRIGGER refuse_draft AFTER INSERT ON books
+             BEGIN SELECT RAISE({action}, 'no drafts'); END"
+        ))
+        .await;
+
+        let result = b.sync(&server).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Database(fongo_sync_client::sqlite::Error::Sqlite {
+                    code: libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER,
+                    ..
+                }))
+            ),
+            "{action}: {result:?}"
+        );
+        assert_eq!(b.cursor().await, 0);
+        assert!(b.dump().await.is_empty());
+        b.run("DROP TRIGGER refuse_draft").await;
+        let retry = b.sync(&server).await.unwrap();
+        assert_eq!((retry.received, retry.sent), (2, 0));
+        assert_eq!(b.cursor().await, 1);
+        assert_eq!(b.lines("SELECT title FROM books").await, ["draft"]);
+        let next = b.sync(&server).await.unwrap();
+        assert_eq!((next.received, next.sent), (0, 0));
+        assert_converged(&mut [a, b]).await;
+    }
 }
 
 #[tokio::test]
@@ -2089,6 +2209,45 @@ async fn a_row_with_a_change_too_large_to_send_is_not_shown_in_part() {
         "{:?}",
         b.dump().await
     );
+}
+
+#[tokio::test]
+async fn a_note_waits_until_the_server_accepts_its_reference() {
+    use fongo_sync_client::protocol::{encode_batch, sealed_len};
+
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let reference = Change {
+        collection: "notes".into(),
+        gid: Gid([0; 16]),
+        field: "book_id".into(),
+        value: Value::Ref(Gid([0; 16])),
+        clock: Hlc::zero(Gid([0; 16])),
+    };
+    let bytes = sealed_len(encode_batch(&[reference]).len());
+    server.with(|s| s.caps.max_batch_bytes = Some(bytes as u64 - 1));
+    a.run("INSERT INTO books (title) VALUES ('Emma')").await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'note')")
+        .await;
+    for _ in 0..2 {
+        let report = a.sync(&server).await.unwrap();
+        let held = &report.applied.too_large;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].field, "book_id");
+        assert_eq!(held[0].bytes, bytes);
+        b.sync(&server).await.unwrap();
+        assert_eq!(b.lines("SELECT title FROM books").await, ["Emma"]);
+        assert!(b.lines("SELECT body FROM notes").await.is_empty());
+    }
+    server.with(|s| s.caps.max_batch_bytes = Some(bytes as u64));
+    assert!(a.sync(&server).await.unwrap().applied.too_large.is_empty());
+    b.sync(&server).await.unwrap();
+    assert_eq!(
+        b.lines("SELECT title || ' ' || body FROM notes JOIN books ON books.id = book_id")
+            .await,
+        ["Emma note"]
+    );
+    assert_converged(&mut [a, b]).await;
 }
 
 /// A row that cannot be sent as written is named in the report of every sync until the
@@ -2451,12 +2610,10 @@ async fn a_first_install_given_the_limit_holds_a_long_row_back_through_a_reopen(
     assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
 }
 
-/// The application's next version declares `notes.body`, whose column already holds a value too
-/// long to send: the upgrade adopts the value found, as the oldest write, without regard to the
-/// limit, so every sync then stops with `ChangeTooLarge` naming the note, shortened or not, and
-/// loses nothing: this device keeps its rows and goes on applying, and the other goes on syncing.
+/// An upgrade discovers a long body in a previously local column. The device can
+/// continue syncing in both directions while that note waits for a shorter body.
 #[tokio::test]
-async fn an_upgrade_declaring_a_field_over_a_long_value_stops_the_sync_and_loses_nothing() {
+async fn an_upgrade_declaring_a_field_over_a_long_value_keeps_syncing() {
     use fongo_sync_client::sqlite::{Collection, Registry};
     let without_body = || {
         Registry::new(vec![
@@ -2489,41 +2646,31 @@ async fn an_upgrade_declaring_a_field_over_a_long_value_stops_the_sync_and_loses
     b.sync(&server).await.unwrap();
     a.replica = Replica::new(registry());
     let installed = a.replica.install_reported(&mut a.conn).await.unwrap();
-    assert!(installed.too_large.is_empty());
+    assert_eq!(installed.too_large.len(), 1);
+    assert_eq!(installed.too_large[0].field, "body");
     for _ in 0..2 {
-        match a.sync(&server).await {
-            Err(Error::ChangeTooLarge {
-                collection, key, ..
-            }) => assert_eq!(
-                (collection.as_str(), key.as_deref()),
-                ("notes", Some("[1]"))
-            ),
-            other => panic!("{other:?}"),
-        }
+        holds_the_note(&a.sync(&server).await.unwrap());
     }
     a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
     b.run("UPDATE books SET year = 1871").await;
     b.sync(&server).await.unwrap();
-    assert!(a.sync(&server).await.is_err());
+    holds_the_note(&a.sync(&server).await.unwrap());
     assert_eq!(
         a.lines("SELECT title || ' ' || year || ' ' || length(n.body) FROM books JOIN notes n")
             .await,
         ["Middlemarch 1871 500"]
     );
-    assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
-
-    // The change is already in the outbox: shortening the value does not clear it.
-    a.run("UPDATE notes SET body = 'short'").await;
-    assert!(matches!(
-        a.sync(&server).await,
-        Err(Error::ChangeTooLarge { .. })
-    ));
-    assert_eq!(a.lines("SELECT body FROM notes").await, ["short"]);
-    assert_eq!(a.settings().await, ["theme=dark"]);
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.settings().await, ["theme=dark"]);
     assert_eq!(
         b.lines("SELECT COALESCE(body, '-') FROM notes").await,
         ["-"]
     );
+    a.run("UPDATE notes SET body = 'short'").await;
+    assert!(a.sync(&server).await.unwrap().applied.too_large.is_empty());
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT body FROM notes").await, ["short"]);
+    assert_converged(&mut [a, b]).await;
 }
 
 /// A change stamped one millisecond short of the last the clock's text form holds, with its

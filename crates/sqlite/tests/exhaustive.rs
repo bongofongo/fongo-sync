@@ -11,7 +11,8 @@
 //! every database alone with its node, where no apply may report a shared one; each in which
 //! replica 1 writes runs again, collecting whole, with replicas 0 and 1 copies of one database,
 //! whose writes share clocks: every third of them, or every one with `EXHAUSTIVE_COPIED_EVERY=1`,
-//! as `make deep` sets.
+//! as `make deep` sets. Counts must be positive. Copied scripts require at least two replicas
+//! and two steps so replica 1 can write after replica 0.
 //!
 //! A write other than one making a shelf changes nothing on a replica that never held a row, and
 //! sends an empty batch, so scripts differing only in which such write it is run alike: each
@@ -31,6 +32,7 @@ use fongo_sync_sqlite::core::Change;
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use sqlx::SqliteConnection;
 use support::Counted;
+use support::settings;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -255,6 +257,19 @@ impl Peer {
         }
     }
 
+    async fn write(&mut self, replica: usize, write: Write) -> Result<(), String> {
+        for sql in write.sql(replica) {
+            sqlx::query(&sql)
+                .execute(&mut self.conn)
+                .await
+                .map_err(|e| format!("replica {replica} executing {sql}: {e}"))?;
+        }
+        if write == Write::Fold {
+            self.fold().await?;
+        }
+        Ok(())
+    }
+
     /// Declares the first and the last shelf one; a refusal must leave everything as it was.
     async fn fold(&mut self) -> Result<(), String> {
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM shelves ORDER BY id")
@@ -389,9 +404,7 @@ async fn run(
     }
     let mut batches: Vec<Vec<Change>> = Vec::new();
     if copied {
-        for sql in Write::MakeShelf.sql(0) {
-            let _ = sqlx::query(&sql).execute(&mut peers[0].conn).await;
-        }
+        peers[0].write(0, Write::MakeShelf).await?;
         peers[0].send(&mut batches).await?;
         peers[0].has = vec![true];
         world.hold(true);
@@ -409,18 +422,10 @@ async fn run(
     let first = batches.len();
     for (step, op) in script.iter().enumerate() {
         let done = match *op {
-            Op::Write(r, w) => {
-                for sql in w.sql(r) {
-                    let _ = sqlx::query(&sql).execute(&mut peers[r].conn).await;
-                }
-                if w == Write::Fold
-                    && let Err(e) = peers[r].fold().await
-                {
-                    Err(e)
-                } else {
-                    peers[r].send(&mut batches).await
-                }
-            }
+            Op::Write(r, w) => match peers[r].write(r, w).await {
+                Ok(()) => peers[r].send(&mut batches).await,
+                Err(e) => Err(e),
+            },
             Op::Take(r, n) => peers[r].take(&batches, first + n, !copied).await,
         };
         done.map_err(|e| format!("after step {step}, {op:?}: {e}"))?;
@@ -472,13 +477,6 @@ async fn run(
     Err("the replicas never stopped sending".into())
 }
 
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
 #[test]
 fn every_short_script_agrees_with_the_model_at_every_step() {
     every_short_script(false);
@@ -493,14 +491,20 @@ fn every_short_script_over_a_copied_database_agrees_with_the_model_at_every_step
 }
 
 fn every_short_script(copied: bool) {
-    let replicas = setting("EXHAUSTIVE_REPLICAS", 2);
-    let steps = setting("EXHAUSTIVE_STEPS", 3);
-    let seeds = setting("EXHAUSTIVE_SEEDS", 1) as u64;
+    let replicas = settings::count("EXHAUSTIVE_REPLICAS", 2);
+    let steps = settings::count("EXHAUSTIVE_STEPS", 3);
+    let seeds = settings::count("EXHAUSTIVE_SEEDS", 1) as u64;
+    if copied {
+        assert!(
+            replicas >= 2 && steps >= 2,
+            "copied scripts need EXHAUSTIVE_REPLICAS and EXHAUSTIVE_STEPS of at least 2"
+        );
+    }
     let mut all = scripts(replicas, steps);
     if copied {
         // Only a write of replica 1's can share a clock with one of replica 0's.
         all.retain(|s| s.iter().any(|op| matches!(op, Op::Write(1, _))));
-        let every = setting("EXHAUSTIVE_COPIED_EVERY", 3).max(1);
+        let every = settings::count("EXHAUSTIVE_COPIED_EVERY", 3);
         all = all.into_iter().step_by(every).collect();
     }
     let held: Vec<bool> = (0..replicas).map(|r| copied && r < 2).collect();
@@ -564,6 +568,29 @@ fn every_short_script(copied: bool) {
             runs.len()
         );
     }
+}
+
+#[tokio::test]
+async fn a_failed_statement_cannot_pass_as_an_empty_write() {
+    let world = World::new(0);
+    let mut peer = Peer::new(&world, 0, None).await;
+    // A valid edit on an empty shelf can affect no rows.
+    peer.write(0, Write::RenameShelf).await.unwrap();
+    sqlx::query(
+        "CREATE TEMP TRIGGER stop_book BEFORE INSERT ON books
+         BEGIN SELECT RAISE(ABORT, 'book interrupted'); END",
+    )
+    .execute(&mut peer.conn)
+    .await
+    .unwrap();
+    let error = peer.write(0, Write::MakeShelf).await.unwrap_err();
+    assert!(error.contains("book interrupted"), "{error}");
+    assert!(error.contains("INSERT INTO books"), "{error}");
+    let tags: i64 = sqlx::query_scalar("SELECT count(*) FROM tags")
+        .fetch_one(&mut peer.conn)
+        .await
+        .unwrap();
+    assert_eq!(tags, 0, "no statement after the failure should run");
 }
 
 /// What [`canonical`] rests on: a script whose first write, by a replica holding nothing, is any

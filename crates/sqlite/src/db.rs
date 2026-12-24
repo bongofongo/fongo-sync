@@ -14,6 +14,12 @@ use libsqlite3_sys as ffi;
 
 use crate::error::{Error, Result};
 
+/// An application statement that can safely be followed by more work.
+pub(crate) enum ApplicationWrite {
+    Changed(u64),
+    Refused(i32),
+}
+
 pub(crate) struct Db {
     raw: NonNull<ffi::sqlite3>,
     statements: RefCell<HashMap<String, NonNull<ffi::sqlite3_stmt>>>,
@@ -345,8 +351,7 @@ impl Db {
     /// [`Db::atomically`], taking the write lock first when no transaction is open, so that while
     /// another connection writes it waits in the busy handler rather than fail at its first write.
     pub(crate) fn atomically_writing<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
-        // SAFETY: the handle is open and used by this thread only.
-        if unsafe { ffi::sqlite3_get_autocommit(self.raw.as_ptr()) } == 0 {
+        if self.in_transaction() {
             return self.atomically(work);
         }
         self.exec("BEGIN IMMEDIATE", &[])?;
@@ -357,6 +362,48 @@ impl Db {
             let _ = self.exec_unchecked("ROLLBACK");
         }
         outcome
+    }
+
+    fn in_transaction(&self) -> bool {
+        // SAFETY: the handle is open and used by this thread only.
+        unsafe { ffi::sqlite3_get_autocommit(self.raw.as_ptr()) == 0 }
+    }
+
+    fn total_changes(&self) -> i64 {
+        // SAFETY: the handle is open and used by this thread only.
+        unsafe { ffi::sqlite3_total_changes64(self.raw.as_ptr()) }
+    }
+
+    /// Only a clean refusal can leave a row waiting. RAISE(FAIL), RAISE(ABORT)
+    /// and RAISE(ROLLBACK) share a result code. FAIL can keep earlier writes
+    /// of the statement, including a trigger's writes, and ROLLBACK ends the
+    /// transaction. Return the original error in either case. SQLite can count
+    /// trigger work even when ABORT undoes it, so err on the side of rollback.
+    pub(crate) fn write_application(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<ApplicationWrite> {
+        let before = self.total_changes();
+        match self.exec(sql, params) {
+            Ok(n) => Ok(ApplicationWrite::Changed(n)),
+            Err(Error::Sqlite { code, .. })
+                if matches!(
+                    code & 0xff,
+                    ffi::SQLITE_CONSTRAINT
+                        | ffi::SQLITE_ERROR
+                        | ffi::SQLITE_TOOBIG
+                        | ffi::SQLITE_MISMATCH
+                        | ffi::SQLITE_RANGE
+                ) && self.in_transaction()
+                    // A foreign-key violation always aborts the statement, even
+                    // when SQLite counted work it rolled back (e.g. a delete).
+                    && (code == ffi::SQLITE_CONSTRAINT_FOREIGNKEY || self.total_changes() == before) =>
+            {
+                Ok(ApplicationWrite::Refused(code))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn exec_unchecked(&self, sql: &str) -> Result<()> {
@@ -409,21 +456,6 @@ impl Drop for Db {
             }
         }
     }
-}
-
-/// Whether a write to an application's table failed because of what it wrote: a constraint, a
-/// trigger of the application's that raised an error, a value too large or of a kind the table
-/// or a function refuses. Such a write is refused and its entity held; any other failure (an
-/// interruption, I/O, a full disk, a lock) ends the operation.
-pub(crate) fn refused(error: &Error) -> bool {
-    matches!(error, Error::Sqlite { code, .. } if matches!(
-        code & 0xff,
-        ffi::SQLITE_CONSTRAINT
-            | ffi::SQLITE_ERROR
-            | ffi::SQLITE_TOOBIG
-            | ffi::SQLITE_MISMATCH
-            | ffi::SQLITE_RANGE
-    ))
 }
 
 /// A kernel value as stored: references as their 16 bytes, NaN as its bits (SQLite would store

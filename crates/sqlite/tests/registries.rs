@@ -232,6 +232,8 @@ async fn every_operation_refuses_a_registry_lacking_a_known_field_and_changes_no
     let older = Replica::new(older());
     let c = &mut a.conn;
     let before = dump(c).await;
+    assert!(a.replica.installed(c).await.unwrap());
+    newer_registry(older.installed(c).await);
     newer_registry(older.install(c).await);
     newer_registry(older.install_reported(c).await);
     newer_registry(older.install_step(c, 1).await);
@@ -252,6 +254,8 @@ async fn every_operation_refuses_a_registry_lacking_a_known_field_and_changes_no
     // Suspended, an install is refused as suspended, and suspending again changes nothing.
     a.replica.suspend(c).await.unwrap();
     let before = dump(c).await;
+    assert!(a.replica.installed(c).await.unwrap());
+    newer_registry(older.installed(c).await);
     assert!(matches!(older.install(c).await, Err(Error::Suspended)));
     newer_registry(older.resume(c, Resume::Send).await);
     newer_registry(older.resume_reported(c, Resume::Baseline).await);

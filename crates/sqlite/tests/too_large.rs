@@ -3,7 +3,7 @@
 
 mod support;
 
-use fongo_sync_sqlite::core::{Change, Value};
+use fongo_sync_sqlite::core::{Change, DELETED, Value};
 use fongo_sync_sqlite::{Collection, Error, FileRef, Refusal, Registry, Replica, TooLarge};
 use sqlx::SqliteConnection;
 use support::Counted;
@@ -56,6 +56,166 @@ fn names(too_large: &[TooLarge]) -> Vec<(&str, &str, &str)> {
         .iter()
         .map(|t| (t.collection.as_str(), t.key.as_str(), t.field.as_str()))
         .collect()
+}
+
+/// Use the actual outbox for the boundary, including the collection and field names.
+fn sealed(change: &Change) -> usize {
+    fongo_sync_protocol::sealed_len(
+        fongo_sync_protocol::encode_batch(std::slice::from_ref(change)).len(),
+    )
+}
+
+#[tokio::test]
+async fn fixed_width_values_and_removals_wait_until_the_whole_change_fits() {
+    let field = "measurement_in_millimetres";
+    let schema = ["CREATE TABLE t (id INTEGER PRIMARY KEY, measurement_in_millimetres)"];
+    let registry = || Registry::new(vec![Collection::minted("t", "t", "id").field(field)]).unwrap();
+    for (sql, name) in [
+        ("INSERT INTO t (id) VALUES (1)", DELETED),
+        ("UPDATE t SET measurement_in_millimetres = 1", field),
+        ("UPDATE t SET measurement_in_millimetres = 1.5", field),
+        ("UPDATE t SET measurement_in_millimetres = NULL", field),
+        ("DELETE FROM t", DELETED),
+    ] {
+        let mut peers = [
+            Peer::new(&schema, registry()).await,
+            Peer::new(&schema, registry()).await,
+        ];
+        for p in &mut peers {
+            if !sql.starts_with("INSERT") {
+                p.run("INSERT INTO t VALUES (1, 2)").await;
+                p.replica.collect(&mut p.conn).await.unwrap();
+                sent(&p.replica, &mut p.conn).await;
+            }
+            p.run(sql).await;
+        }
+        let [free, p] = &mut peers;
+        free.replica.collect(&mut free.conn).await.unwrap();
+        let original = sent(&free.replica, &mut free.conn).await;
+        assert_eq!(original.len(), 1);
+        let bytes = sealed(&original[0]);
+        p.replica
+            .record_max_envelope(&mut p.conn, Some(bytes as u64 - 1))
+            .await
+            .unwrap();
+        let held = p.replica.collect_reported(&mut p.conn).await.unwrap();
+        assert_eq!(names(&held.too_large), [("t", "[1]", name)], "{sql}");
+        assert_eq!(held.too_large[0].bytes, bytes);
+        assert!(sent(&p.replica, &mut p.conn).await.is_empty());
+        p.replica
+            .record_max_envelope(&mut p.conn, Some(bytes as u64))
+            .await
+            .unwrap();
+        let taken = p.replica.collect_reported(&mut p.conn).await.unwrap();
+        assert!(taken.too_large.is_empty(), "{sql}");
+        let out = sent(&p.replica, &mut p.conn).await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].value, original[0].value);
+        assert_eq!(sealed(&out[0]), bytes);
+    }
+}
+
+/// A local reference is an integer, but its change carries a larger gid. A child
+/// marked before its parent must not be sent with a gid the parent never takes.
+#[tokio::test]
+async fn a_reference_too_large_as_a_gid_holds_back_the_rows_naming_its_row() {
+    let schema = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES t(id))",
+        "CREATE TABLE child (id INTEGER PRIMARY KEY, r INTEGER REFERENCES t(id))",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("t", "t", "id").reference("parent_id", "t"),
+            Collection::minted("child", "child", "id").reference("r", "t"),
+        ])
+        .unwrap()
+    };
+    let mut free = Peer::new(&schema, registry()).await;
+    let mut p = Peer::new(&schema, registry()).await;
+    for peer in [&mut free, &mut p] {
+        peer.run("INSERT INTO t VALUES (1, NULL), (2, NULL)").await;
+        peer.run("INSERT INTO child VALUES (1, 2)").await;
+        peer.run("UPDATE t SET parent_id = 1 WHERE id = 2").await;
+    }
+    free.replica.collect(&mut free.conn).await.unwrap();
+    let original = sent(&free.replica, &mut free.conn).await;
+    let bytes = sealed(original.iter().find(|c| c.field == "parent_id").unwrap());
+    assert!(
+        original
+            .iter()
+            .filter(|c| c.field != "parent_id")
+            .all(|c| sealed(c) < bytes)
+    );
+    p.replica
+        .record_max_envelope(&mut p.conn, Some(bytes as u64 - 1))
+        .await
+        .unwrap();
+    let held = p.replica.collect_reported(&mut p.conn).await.unwrap();
+    assert_eq!(names(&held.too_large), [("t", "[2]", "parent_id")]);
+    assert_eq!(held.too_large[0].bytes, bytes);
+    let out = sent(&p.replica, &mut p.conn).await;
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(p.replica.uncollected_rows(&mut p.conn, 5).await.unwrap(), 2);
+    p.replica
+        .record_max_envelope(&mut p.conn, Some(bytes as u64))
+        .await
+        .unwrap();
+    p.replica.collect(&mut p.conn).await.unwrap();
+    let rest = sent(&p.replica, &mut p.conn).await;
+    let parent = rest.iter().find(|c| c.field == "parent_id").unwrap();
+    assert_eq!(parent.value, Value::Ref(out[0].gid));
+    assert_eq!(
+        rest.iter().find(|c| c.field == "r").unwrap().value,
+        Value::Ref(parent.gid)
+    );
+    assert_eq!(p.replica.uncollected_rows(&mut p.conn, 5).await.unwrap(), 0);
+}
+
+/// Reusing a natural key clears the old values, including a whole set whose
+/// fields are all NULL in the new row. No one field need exceed the limit.
+#[tokio::test]
+async fn recreating_a_row_waits_if_the_implicit_nulls_do_not_fit_together() {
+    let schema = ["CREATE TABLE t (k TEXT PRIMARY KEY NOT NULL, a TEXT, b TEXT, c TEXT)"];
+    let registry = Registry::new(vec![
+        Collection::natural("t", "t", &["k"])
+            .field("k")
+            .field("a")
+            .field("b")
+            .field("c")
+            .together(&["a", "b", "c"]),
+    ])
+    .unwrap();
+    let mut p = Peer::new(&schema, registry).await;
+    for sql in ["INSERT INTO t VALUES ('k', '1', '2', '3')", "DELETE FROM t"] {
+        p.run(sql).await;
+        p.replica.collect(&mut p.conn).await.unwrap();
+        sent(&p.replica, &mut p.conn).await;
+    }
+    p.replica
+        .record_max_envelope(&mut p.conn, Some(250))
+        .await
+        .unwrap();
+    p.run("INSERT INTO t (k) VALUES ('k')").await;
+    let held = p.replica.collect_reported(&mut p.conn).await.unwrap();
+    assert_eq!(names(&held.too_large), [("t", r#"["k"]"#, "a")]);
+    assert!(sent(&p.replica, &mut p.conn).await.is_empty());
+    let bytes = held.too_large[0].bytes;
+    p.replica
+        .record_max_envelope(&mut p.conn, Some(bytes as u64))
+        .await
+        .unwrap();
+    p.replica.collect(&mut p.conn).await.unwrap();
+    let resets: Vec<_> = sent(&p.replica, &mut p.conn)
+        .await
+        .into_iter()
+        .filter(|c| c.value == Value::Null)
+        .collect();
+    assert_eq!(resets.len(), 3);
+    assert!(resets.iter().all(|c| sealed(c) < 250));
+    assert_eq!(
+        fongo_sync_protocol::sealed_len(fongo_sync_protocol::encode_batch(&resets).len()),
+        bytes
+    );
 }
 
 #[tokio::test]

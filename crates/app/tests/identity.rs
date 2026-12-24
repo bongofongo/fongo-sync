@@ -1303,3 +1303,203 @@ async fn an_earlier_stores_list_is_not_taken_while_its_identities_are_there() {
         assert!(!keychain.names().contains(&item_of(&theirs)), "{kept}");
     }
 }
+
+#[tokio::test]
+async fn identity_cleanup_preserves_files_with_similar_names() {
+    let d = dir("keep-similar");
+    let store = IdentityFile::new(&d);
+    let backups = [".identity.notes", ".identity.1.2.old", ".identity.01.2"];
+    for name in backups {
+        std::fs::write(d.join(name), b"keep").unwrap();
+    }
+    store.store(&identity()).await.unwrap();
+    store.remove().await.unwrap();
+    for name in backups {
+        assert_eq!(std::fs::read(d.join(name)).unwrap(), b"keep");
+    }
+}
+
+/// Keep the identity and its keychain item together if we cannot even
+/// open the directory for the sync that must precede keychain cleanup.
+#[cfg(unix)]
+#[tokio::test]
+async fn identity_removal_requires_a_directory_handle_before_unlinking() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for next in [false, true] {
+        let d = dir("remove-directory-sync").join("state");
+        let keychain = keychain();
+        let store = IdentityFile::new(&d).with_keychain(keychain.clone());
+        store.remove().await.unwrap();
+        store.remove_next().await.unwrap();
+        assert!(!d.exists());
+        let saved = identity();
+        if next {
+            store.store_next(&saved).await.unwrap();
+        } else {
+            store.store(&saved).await.unwrap();
+        }
+        let original = std::fs::metadata(&d).unwrap().permissions();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = if next {
+            store.remove_next().await
+        } else {
+            store.remove().await
+        };
+        std::fs::set_permissions(&d, original).unwrap();
+        assert!(
+            matches!(result.unwrap_err().downcast_ref::<IdentityError>(),
+            Some(IdentityError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(keychain.names(), [item_of(&saved)]);
+        if next {
+            same(&store.load_next().await.unwrap().unwrap(), &saved);
+            store.remove_next().await.unwrap();
+            assert!(store.load_next().await.unwrap().is_none());
+        } else {
+            same(&store.load().await.unwrap().unwrap(), &saved);
+            store.remove().await.unwrap();
+            assert!(store.load().await.unwrap().is_none());
+        }
+        assert!(keychain.names().is_empty());
+    }
+}
+
+/// An app build without a keychain can save an identity previously stored
+/// by a build with one. The old item must stay tracked across that change.
+#[tokio::test]
+async fn file_only_rewrites_keep_the_previous_keychain_item_tracked() {
+    for next in [false, true] {
+        for replace in [false, true] {
+            let d = dir("file-only-rewrite");
+            let keychain = keychain();
+            let store = IdentityFile::new(&d).with_keychain(keychain.clone());
+            let mut saved = identity();
+            if next {
+                store.store_next(&saved).await.unwrap();
+            } else {
+                store.store(&saved).await.unwrap();
+            }
+            let old = item_of(&saved);
+            let plain = IdentityFile::new(&d);
+            saved.registration = Registration::Member;
+            if next {
+                plain.store_next(&saved).await.unwrap();
+                same(&plain.load_next().await.unwrap().unwrap(), &saved);
+            } else {
+                plain.store(&saved).await.unwrap();
+                same(&plain.load().await.unwrap().unwrap(), &saved);
+            }
+            assert!(!store.keychain_items_left().unwrap());
+            assert!(store.remove_keychain_items_left().await.unwrap());
+            assert_eq!(keychain.names(), std::slice::from_ref(&old));
+            match (next, replace) {
+                (true, true) => plain.store_next(&identity()).await.unwrap(),
+                (true, false) => plain.remove_next().await.unwrap(),
+                (false, true) => plain.store(&identity()).await.unwrap(),
+                (false, false) => plain.remove().await.unwrap(),
+            }
+            let reopened = IdentityFile::new(&d).with_keychain(keychain.clone());
+            assert_eq!(keychain.names(), [old]);
+            assert!(
+                reopened.keychain_items_left().unwrap(),
+                "next={next} replace={replace}"
+            );
+            assert!(reopened.remove_keychain_items_left().await.unwrap());
+            assert!(keychain.names().is_empty());
+            assert!(!reopened.keychain_items_left().unwrap());
+        }
+    }
+}
+
+/// Losing the last file naming an item without recording it would make
+/// retrying cleanup impossible. A failed save must leave the file usable.
+#[tokio::test]
+async fn an_unwritable_cleanup_list_preserves_the_last_reference_to_an_item() {
+    for operation in ["remove", "replace", "rewrite", "switch"] {
+        let d = dir("list-failure");
+        let keychain = keychain();
+        let store = IdentityFile::new(&d).with_keychain(keychain.clone());
+        let saved = identity();
+        store.store(&saved).await.unwrap();
+        let plain = IdentityFile::new(&d);
+        let other = identity();
+        if operation == "switch" {
+            plain.store_next(&other).await.unwrap();
+        }
+        let list = d.join(KEYCHAIN_LEFT_FILE);
+        std::fs::create_dir(&list).unwrap();
+        let result = match operation {
+            "remove" => plain.remove().await,
+            "replace" => plain.store(&other).await,
+            "rewrite" => plain.store(&saved).await,
+            _ => plain.switch_to_next().await,
+        };
+        std::fs::rename(&list, d.join("aside")).unwrap();
+        assert!(result.is_err(), "{operation}");
+        same(&store.load().await.unwrap().unwrap(), &saved);
+        assert!(!store.secrets_in_file().unwrap());
+        assert_eq!(keychain.names(), [item_of(&saved)]);
+        if operation == "switch" {
+            same(&plain.load_next().await.unwrap().unwrap(), &other);
+            plain.switch_to_next().await.unwrap();
+        } else {
+            plain.remove().await.unwrap();
+        }
+        assert!(store.keychain_items_left().unwrap());
+        assert!(store.remove_keychain_items_left().await.unwrap());
+        assert!(keychain.names().is_empty());
+    }
+}
+
+/// The directory permits unlink and rename even though the identity cannot
+/// currently be read. Keep its only reference to the keychain until retry.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_identity_read_error_preserves_both_files_for_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for operation in ["replace", "replace-next", "remove", "remove-next", "switch"] {
+        let d = dir("read-before-change");
+        let keychain = keychain();
+        let store = IdentityFile::new(&d).with_keychain(keychain.clone());
+        let (own, next, fresh) = (identity(), identity(), identity());
+        store.store(&own).await.unwrap();
+        store.store_next(&next).await.unwrap();
+        let items = keychain.names();
+        let path = d.join(if operation.ends_with("-next") {
+            NEXT_IDENTITY_FILE
+        } else {
+            IDENTITY_FILE
+        });
+        let change = async || match operation {
+            "replace" => store.store(&fresh).await,
+            "replace-next" => store.store_next(&fresh).await,
+            "remove" => store.remove().await,
+            "remove-next" => store.remove_next().await,
+            _ => store.switch_to_next().await,
+        };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let result = change().await;
+        if path.exists() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(
+            matches!(result.as_ref().err().map(kind),
+            Some(IdentityError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "{operation}"
+        );
+        same(&store.load().await.unwrap().unwrap(), &own);
+        same(&store.load_next().await.unwrap().unwrap(), &next);
+        assert_eq!(keychain.names(), items);
+        assert!(!store.keychain_items_left().unwrap());
+        change().await.unwrap();
+        let removed = if operation.ends_with("-next") {
+            &next
+        } else {
+            &own
+        };
+        assert!(!keychain.names().contains(&item_of(removed)));
+        assert!(!store.keychain_items_left().unwrap());
+    }
+}

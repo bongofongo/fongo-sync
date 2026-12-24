@@ -25,6 +25,26 @@ use sqlx::SqliteConnection;
 
 use super::{key_columns, quoted, rows, text};
 
+/// Generated application writes may collide with existing rows or refer to missing ones.
+/// A broken statement or trigger must fail the history even if both replicas reject it.
+pub async fn attempt(conn: &mut SqliteConnection, sql: &str) {
+    use sqlx::error::ErrorKind;
+
+    if let Err(error) = sqlx::query(sql).execute(conn).await {
+        assert!(
+            matches!(
+                error.as_database_error().map(|db| db.kind()),
+                Some(
+                    ErrorKind::UniqueViolation
+                        | ErrorKind::NotNullViolation
+                        | ErrorKind::ForeignKeyViolation
+                )
+            ),
+            "unexpected application write failure for {sql}: {error}"
+        );
+    }
+}
+
 /// Rows by collection and key, each field by name, so rows read under two registries compare.
 type Rows = BTreeMap<(String, String), BTreeMap<String, Value>>;
 /// Changes by collection, field and clock.
@@ -334,6 +354,24 @@ impl Writes {
                 };
                 if changed {
                     let cell = (at.0.clone(), at.1.clone(), f.name.clone());
+                    // With foreign keys off a write can name a row deleted before this
+                    // collect. The receiver must get NULL for an edit away from a live
+                    // target. On a new row or an already NULL field there is no edit.
+                    let value = match (&f.kind, &value) {
+                        (
+                            Kind::Ref {
+                                collection: t,
+                                owned: false,
+                            },
+                            Value::Int(local),
+                        ) if !current.contains_key(&(t.clone(), format!("[{local}]"))) => {
+                            if new_row || old.is_none_or(|row| held(row) == Value::Null) {
+                                continue;
+                            }
+                            Value::Null
+                        }
+                        _ => value,
+                    };
                     match (&f.kind, &value) {
                         (Kind::Ref { collection: t, .. }, Value::Int(local))
                             if !fresh.contains(&(t.clone(), format!("[{local}]"))) =>

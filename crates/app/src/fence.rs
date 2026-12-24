@@ -1,11 +1,10 @@
-//! What the open refuses the application's migrations while they run in its transaction:
-//! statements that would end it, settings that do nothing or harm inside it, and any write once
-//! it has ended.
+//! Guard library-owned transactions during migrations, bulk edits and attachment saves.
+//! Refuse transaction control, incompatible settings and writes after a rollback.
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use libsqlite3_sys as ffi;
 use sqlx::Connection;
@@ -57,21 +56,40 @@ const SETTINGS: &[&str] = &[
     "auto_vacuum",
 ];
 
-/// The first refusal of each fenced connection's, by the address of its handle: the authorizer
-/// SQLite calls has nowhere else to put it that outlives a dropped open.
-fn refusals() -> MutexGuard<'static, BTreeMap<usize, Refused>> {
-    static REFUSALS: Mutex<BTreeMap<usize, Refused>> = Mutex::new(BTreeMap::new());
+#[derive(Default)]
+struct State {
+    ended: AtomicBool,
+    first: OnceLock<Refused>,
+}
+
+/// SQLite's worker can outlive a cancelled callback. The authorizer gets
+/// only the SQLite handle and records refusals while a guard is listening.
+fn refusals() -> MutexGuard<'static, BTreeMap<usize, Arc<State>>> {
+    static REFUSALS: Mutex<BTreeMap<usize, Arc<State>>> = Mutex::new(BTreeMap::new());
     REFUSALS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A fence on one connection, from [`raise`] to [`Fence::lift`].
 pub(crate) struct Fence {
-    ended: Arc<AtomicBool>,
+    key: usize,
+    state: Arc<State>,
 }
 
-/// Fences `conn`, which must be in the open's transaction: SQLite asks the fence of every
-/// statement as it is prepared, and turns every commit into a rollback until it is lifted, so
-/// that a statement prepared before the transaction ended, and run after, keeps nothing either.
+impl Drop for Fence {
+    fn drop(&mut self) {
+        // A later connection may already have reused the handle address.
+        let mut active = refusals();
+        if active
+            .get(&self.key)
+            .is_some_and(|s| Arc::ptr_eq(s, &self.state))
+        {
+            active.remove(&self.key);
+        }
+    }
+}
+
+/// Guard a connection in a write transaction. SQLite checks each statement
+/// at preparation. The commit hook also prevents a cached statement from
+/// committing a write after an unexpected rollback.
 pub(crate) async fn raise(conn: &mut SqliteConnection) -> Result<Fence, sqlx::Error> {
     conn.clear_cached_statements().await?;
     // sqlx lends the handle by a command to the connection's worker: one before each lend keeps
@@ -79,25 +97,30 @@ pub(crate) async fn raise(conn: &mut SqliteConnection) -> Result<Fence, sqlx::Er
     conn.ping().await?;
     let mut handle = conn.lock_handle().await?;
     let raw = handle.as_raw_handle();
-    refusals().remove(&(raw.as_ptr() as usize));
-    let ended = Arc::new(AtomicBool::new(false));
-    let (committed, rolled_back) = (ended.clone(), ended.clone());
+    let key = raw.as_ptr() as usize;
+    let state = Arc::new(State::default());
+    let guard = Fence {
+        key,
+        state: state.clone(),
+    };
+    refusals().insert(key, state.clone());
+    let (committed, rolled_back) = (state.clone(), state);
     handle.set_commit_hook(move || {
-        committed.store(true, Ordering::SeqCst);
+        committed.ended.store(true, Ordering::SeqCst);
         false
     });
-    handle.set_rollback_hook(move || rolled_back.store(true, Ordering::SeqCst));
-    // SAFETY: the handle is locked, and `authorize` reads nothing but the handle SQLite passes
-    // back to it, which is that connection's and lives as long as SQLite can call it.
+    handle.set_rollback_hook(move || rolled_back.ended.store(true, Ordering::SeqCst));
+    // SAFETY: the handle is locked. The context is SQLite's own handle,
+    // which outlives every callback even if the Rust guard is dropped.
     unsafe {
         ffi::sqlite3_set_authorizer(raw.as_ptr(), Some(authorize), raw.as_ptr().cast());
     }
-    Ok(Fence { ended })
+    Ok(guard)
 }
 
 impl Fence {
-    /// Takes the fence down, before the open commits or rolls back, and answers what it refused,
-    /// the end of the transaction among it.
+    /// Remove the guard before commit or rollback. Report the first refusal
+    /// or an unexpected end of the transaction.
     pub(crate) async fn lift(
         self,
         conn: &mut SqliteConnection,
@@ -112,9 +135,13 @@ impl Fence {
         };
         handle.remove_commit_hook();
         handle.remove_rollback_hook();
-        let refused = refusals().remove(&(raw.as_ptr() as usize));
-        let ended = outside || self.ended.load(Ordering::SeqCst);
-        Ok(refused.or(ended.then_some(Refused::TransactionEnded)))
+        let ended = outside || self.state.ended.load(Ordering::SeqCst);
+        Ok(self
+            .state
+            .first
+            .get()
+            .cloned()
+            .or(ended.then_some(Refused::TransactionEnded)))
     }
 }
 
@@ -162,7 +189,9 @@ unsafe extern "C" fn authorize(
     };
     match refuse(outside, action, name, !second.is_null()) {
         Some(refused) => {
-            refusals().entry(raw as usize).or_insert(refused);
+            if let Some(state) = refusals().get(&(raw as usize)) {
+                let _ = state.first.set(refused);
+            }
             ffi::SQLITE_DENY
         }
         None => ffi::SQLITE_OK,
@@ -207,6 +236,47 @@ pub(crate) fn vacuum_or(error: crate::BoxError) -> crate::BoxError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_drops_refusals_even_if_the_worker_runs_later() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let key = conn.lock_handle().await.unwrap().as_raw_handle().as_ptr() as usize;
+        let mut tx = conn.begin().await.unwrap();
+        let guard = raise(&mut tx).await.unwrap();
+        assert!(sqlx::query("COMMIT").execute(&mut *tx).await.is_err());
+        drop(guard);
+        assert!(!refusals().contains_key(&key), "retained a cancelled edit");
+
+        // The worker can prepare a queued statement after cancellation,
+        // including the rollback requested by dropping the transaction.
+        assert!(sqlx::query("ROLLBACK").execute(&mut *tx).await.is_err());
+        assert!(
+            !refusals().contains_key(&key),
+            "late refusal recreated the entry"
+        );
+        drop(tx);
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_an_old_guard_preserves_the_new_guards_first_refusal() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        // Re-register on the same handle to model reuse of its address.
+        let old = raise(&mut tx).await.unwrap();
+        let current = raise(&mut tx).await.unwrap();
+        let key = current.key;
+        drop(old);
+        for sql in ["PRAGMA foreign_keys = OFF", "COMMIT"] {
+            assert!(sqlx::query(sql).execute(&mut *tx).await.is_err());
+        }
+        assert_eq!(
+            current.lift(&mut tx).await.unwrap(),
+            Some(Refused::ForeignKeys)
+        );
+        assert!(!refusals().contains_key(&key));
+        tx.rollback().await.unwrap();
+    }
 
     #[test]
     fn what_is_refused() {

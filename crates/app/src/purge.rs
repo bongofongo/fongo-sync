@@ -1,10 +1,10 @@
 //! [`Library::purge`]: the file fields of deleted rows cleared, so that their files can go.
 
 use fongo_sync_client::protocol::LibraryId;
+use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
-use sqlx::{ConnectOptions, Connection};
 
-use crate::library::{Hooks, Library, kernel_present};
+use crate::library::{Hooks, Library, Problem, kernel_present, maintenance_result, require_synced};
 use crate::round::SyncError;
 
 /// About how many deleted rows one step of a purge looks at.
@@ -32,7 +32,8 @@ impl<H: Hooks> Library<H> {
     /// device to retire ([`fongo_sync_client::note_files`]), for `library`, the library's id;
     /// `now` is the current Unix time in seconds. Each step stops the purge with
     /// [`SyncError::Off`] where the kernel holds nothing of `library`, as before its first sync,
-    /// and after a leave, though another library was made or joined since. A purge that fails
+    /// and after a leave, though another library was made or joined since. This also applies
+    /// during write contention if membership remains readable. A purge that fails
     /// keeps the steps before; running it again finishes it.
     pub async fn purge(
         &self,
@@ -40,12 +41,12 @@ impl<H: Hooks> Library<H> {
         before: u64,
         now: impl Fn() -> u64,
     ) -> Result<usize, SyncError> {
-        let options = self
-            .database_options()
-            .clone()
-            .busy_timeout(self.rounds_policy().busy_timeout);
-        let mut conn = options.connect().await.map_err(SyncError::Database)?;
+        let mut conn = self
+            .connect_for_round()
+            .await
+            .map_err(SyncError::Database)?;
         let purged = self.purge_on(&mut conn, library, before, &now).await;
+        let purged = maintenance_result(&mut conn, library, purged).await;
         let _ = conn.close().await;
         purged
     }
@@ -68,24 +69,18 @@ impl<H: Hooks> Library<H> {
         let mut from = None;
         let mut cleared = 0;
         loop {
-            let turn = loop {
-                self.pacer().ready().await;
-                let turn = self.turn.lock().await;
-                if self.pacer().is_ready() {
-                    break turn;
-                }
-            };
+            let turn = self.paced_turn().await;
             let mut tx = conn
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(SyncError::Database)?;
-            if !synced(&mut tx, library)
-                .await
-                .map_err(SyncError::Database)?
-            {
-                return Err(SyncError::Off);
-            }
+            require_synced(&mut tx, library).await?;
             let hold = self.pacer().begin();
+            self.hooks()
+                .check_schema(&mut tx)
+                .await
+                .map_err(Problem::Hook)
+                .map_err(SyncError::Prepare)?;
             let purged = self
                 .replica()
                 .purge_step(&mut tx, before, from.as_ref(), PURGE_ROWS)
@@ -103,22 +98,4 @@ impl<H: Hooks> Library<H> {
             }
         }
     }
-}
-
-/// Whether the client's state records `library`, as it does from that library's first sync until
-/// a leave drops the kernel's tables.
-async fn synced(conn: &mut SqliteConnection, library: LibraryId) -> Result<bool, sqlx::Error> {
-    let state: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
-         WHERE type = 'table' AND name = 'fongo_client_state')",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    if !state {
-        return Ok(false);
-    }
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM main.fongo_client_state WHERE library = ?)")
-        .bind(&library.0[..])
-        .fetch_one(conn)
-        .await
 }

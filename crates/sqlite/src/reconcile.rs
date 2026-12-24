@@ -10,11 +10,11 @@ use fongo_sync_core::plan::{self, Planned, RowAction};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
 use crate::collect::marked_at;
-use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted, refused};
-use crate::error::Result;
+use crate::db::{ApplicationWrite, Db, as_gid, as_text, loaded, main_table, quoted};
+use crate::error::{Error, Result};
 use crate::image;
 use crate::registry::{Key, LocalDefault};
-use crate::replica::{Ctx, Replica, mapping, rows_of, same};
+use crate::replica::{Ctx, HeldReason, Replica, mapping, rows_of, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, where_key};
 
@@ -30,6 +30,24 @@ struct Slot {
     report: Gid,
     /// A row to be removed while its entity, if shown, keeps another.
     doomed: bool,
+}
+
+impl Slot {
+    fn note_hold(&self, cx: &mut Ctx, reason: HeldReason) {
+        if let Some(owner) = self.owner {
+            cx.hold_reasons.insert((self.idx, owner), reason);
+        }
+    }
+
+    fn written(&self, cx: &mut Ctx, result: ApplicationWrite) -> bool {
+        let reason = match result {
+            ApplicationWrite::Changed(0) => HeldReason::NoRowsChanged,
+            ApplicationWrite::Changed(_) => return true,
+            ApplicationWrite::Refused(code) => HeldReason::Sqlite { code },
+        };
+        self.note_hold(cx, reason);
+        false
+    }
 }
 
 #[derive(Default)]
@@ -332,6 +350,11 @@ impl Replica {
                     &[Value::Text(c.name.clone()), Value::Text(key.clone())],
                 )? {
                     let field = as_text(&r[0])?.to_string();
+                    // The write a baseline is pinned against may still be
+                    // waiting for release. Compare once it has been merged.
+                    if image.as_ref().is_some_and(|im| image::deferred(im).any(|f| f == field)) {
+                        continue;
+                    }
                     let against = loaded(&r[1], &r[2])?;
                     let stands = row.get(&field).is_some_and(|now| same(now, &against));
                     match image_rids.as_ref().and_then(|im| im.get(&field)) {
@@ -345,6 +368,13 @@ impl Replica {
                             )?;
                         }
                     }
+                }
+            }
+            // The image of a deferred upgrade already holds its found
+            // values. Keep them until collecting can merge them by clock.
+            if let Some(im) = &image {
+                for field in image::deferred(im) {
+                    target.remove(field);
                 }
             }
             planned.push(Planned {
@@ -370,8 +400,11 @@ impl Replica {
         let plan = plan::order(&self.schema, &columns, &planned);
         let mut failed: BTreeSet<usize> = BTreeSet::new();
         let mut wrote = 0;
+        // Each retry replans all held rows. Only the last plan explains what still waits.
+        cx.hold_reasons.clear();
         for (_, g) in &plan.stuck {
             let Some(i) = slot_of(*g) else { continue };
+            rows.slots[i].note_hold(cx, HeldReason::ConstraintCycle);
             failed.insert(i);
             self.refused(db, &rows, i, &mut held)?;
         }
@@ -403,8 +436,9 @@ impl Replica {
         Ok(wrote)
     }
 
-    /// Notes, for a bounded step, the rows a row it writes or removes named: one collected later
-    /// may make one of them again and find the row naming it.
+    /// Notes, for a bounded step, the rows named before and after a write. A later mark may
+    /// give a local id to a different entity. In particular, a merge can restore a reference
+    /// the application just cleared, making that reference point at the new entity.
     fn named_by(&self, cx: &mut Ctx, rows: &Rows, i: usize) {
         let s = &rows.slots[i];
         let (Some(image), true) = (&s.image, cx.watch.is_some()) else {
@@ -495,38 +529,62 @@ impl Replica {
     }
 
     /// A planned row's values as the table takes them: each reference as the local id of the
-    /// row it names. `None` if one names a row that is not there, or is a NaN, which SQLite
-    /// would store as NULL.
-    fn to_local(&self, rows: &Rows, idx: usize, row: &Row) -> Option<Row> {
-        let c = self.collection(idx);
+    /// row it names. A minted row may name itself in the insert that gives it `new_id`.
+    /// Only that insert may use the id until the write succeeds. Return `None` for any
+    /// missing target or a NaN, which SQLite would store as NULL.
+    fn to_local(&self, rows: &Rows, i: usize, row: &Row, new_id: Option<i64>) -> Option<Row> {
+        let c = self.collection(rows.slots[i].idx);
         let mut out = row.clone();
         for (f, value) in row {
             if matches!(value, Value::Real(r) if r.is_nan()) {
                 return None;
             }
             if let (Some(_), Value::Ref(g)) = (self.target_of(c, f), value) {
-                let s = &rows.slots[slot_of(*g)?];
-                out.insert(f.clone(), Value::Int(local_of(s.key.as_ref()?)?));
+                let target = slot_of(*g)?;
+                let local = match new_id {
+                    Some(id) if target == i => id,
+                    _ => local_of(rows.slots[target].key.as_ref()?)?,
+                };
+                out.insert(f.clone(), Value::Int(local));
             }
         }
         Some(out)
     }
 
-    /// What a row holds after a write, as the table stores it: a value of another kind than its
-    /// column's may have been converted. The image records that, so a collect never takes the
-    /// conversion for an edit.
-    fn stored_row(&self, db: &Db, idx: usize, key: &str, image: Row, wrote: &Row) -> Result<Row> {
+    /// The local key and image after SQLite applied the columns' affinities. An edit
+    /// must find the mapping under the key the capture triggers will record, even if
+    /// another replica stores a key field as a different type.
+    fn stored_row(
+        &self,
+        db: &Db,
+        idx: usize,
+        mut key: String,
+        mut image: Row,
+        wrote: &Row,
+    ) -> Result<(String, Row)> {
         let c = self.collection(idx);
-        let Some(row) = tables::read_row(db, c, key)? else {
-            return Ok(image);
+        let Some(row) = tables::read_row(db, c, &key)? else {
+            return Ok((key, image));
         };
-        let mut image = image;
+        if let Key::Natural { fields } = &c.key
+            && fields.iter().any(|f| {
+                wrote
+                    .get(f)
+                    .zip(row.get(f))
+                    .is_some_and(|(v, stored)| !same(v, stored))
+            })
+        {
+            let parts: Vec<_> = fields.iter().map(|f| row[f].clone()).collect();
+            key = tables::natural_key(db, c, &parts)?.ok_or_else(|| {
+                Error::Registry(format!("the stored key of `{}` cannot be recorded", c.name))
+            })?;
+        }
         for f in wrote.keys() {
             if let Some(v) = row.get(f) {
                 image.insert(f.clone(), v.clone());
             }
         }
-        Ok(image)
+        Ok((key, image))
     }
 
     /// A local id for a row of minted collection `c` that no row holds and no mapping names:
@@ -609,13 +667,10 @@ impl Replica {
         let db = cx.db;
         let idx = rows.slots[i].idx;
         let c = self.collection(idx);
-        let Some(values) = self.to_local(rows, idx, row) else {
-            return Ok(false);
-        };
         let mut names = Vec::new();
         let mut marks = Vec::new();
         let mut params = Vec::new();
-        let (key, local) = match &c.key {
+        let (key, local, values) = match &c.key {
             Key::Minted { column } => {
                 // The id depends on the highest mapped one, which collecting a removal lowers:
                 // a step takes every removal above the table's highest id with it.
@@ -637,18 +692,24 @@ impl Replica {
                 let Some(local) = self.free_id(db, &mut cx.sequence, c, column)? else {
                     return Ok(false);
                 };
+                let Some(values) = self.to_local(rows, i, row, Some(local)) else {
+                    return Ok(false);
+                };
                 names.push(quoted(column));
                 marks.push(format!("?{}", params.len() + 1));
                 params.push(Value::Int(local));
-                (minted_key(local), Value::Int(local))
+                (minted_key(local), Value::Int(local), values)
             }
             Key::Natural { fields } => {
+                let Some(values) = self.to_local(rows, i, row, None) else {
+                    return Ok(false);
+                };
                 let key: Vec<Value> = fields
                     .iter()
                     .map(|f| values.get(f).cloned().unwrap_or(Value::Null))
                     .collect();
                 match tables::natural_key(db, c, &key)? {
-                    Some(key) => (key, Value::Null),
+                    Some(key) => (key, Value::Null, values),
                     None => return Ok(false),
                 }
             }
@@ -669,23 +730,26 @@ impl Replica {
                 LocalDefault::Sql(sql) => marks.push(format!("({sql})")),
             }
         }
+        let conflict = cx.conflict_clause(&c.table);
         let sql = if names.is_empty() {
-            format!("INSERT INTO {} DEFAULT VALUES", main_table(&c.table))
+            format!(
+                "INSERT{conflict} INTO {} DEFAULT VALUES",
+                main_table(&c.table)
+            )
         } else {
             format!(
-                "INSERT INTO {} ({}) VALUES ({})",
+                "INSERT{conflict} INTO {} ({}) VALUES ({})",
                 main_table(&c.table),
                 names.join(", "),
                 marks.join(", ")
             )
         };
-        match db.exec(&sql, &params) {
-            Ok(_) => {}
-            Err(e) if refused(&e) => return Ok(false),
-            Err(e) => return Err(e),
+        if !rows.slots[i].written(cx, db.write_application(&sql, &params)?) {
+            return Ok(false);
         }
         let report = rows.slots[i].report;
-        let values = self.stored_row(db, idx, &key, values.clone(), &values)?;
+        let (key, values) = self.stored_row(db, idx, key, values.clone(), &values)?;
+        cx.looked_at(&c.name, &key);
         db.exec(
             "INSERT OR REPLACE INTO main.fongo_ids (collection, key, gid, local, image, doomed)
              VALUES (?1, ?2, ?3, ?4, ?5, 0)",
@@ -706,6 +770,7 @@ impl Replica {
         s.image = Some(values);
         rows.existing.insert((idx, key.clone()), i);
         cx.touch(idx, &key, report, false);
+        self.named_by(cx, rows, i);
         Ok(true)
     }
 
@@ -714,9 +779,10 @@ impl Replica {
         let db = cx.db;
         let idx = rows.slots[i].idx;
         let c = self.collection(idx);
-        let (Some(values), Some(key)) =
-            (self.to_local(rows, idx, fields), rows.slots[i].key.clone())
-        else {
+        let (Some(values), Some(key)) = (
+            self.to_local(rows, i, fields, None),
+            rows.slots[i].key.clone(),
+        ) else {
             return Ok(false);
         };
         let mut image = rows.slots[i].image.clone().unwrap_or_default();
@@ -784,22 +850,18 @@ impl Replica {
             sets.push(format!("{} = ?{}", quoted(f), params.len()));
         }
         let sql = format!(
-            "UPDATE {} SET {} WHERE {}",
+            "UPDATE{} {} SET {} WHERE {}",
+            cx.conflict_clause(&c.table),
             main_table(&c.table),
             sets.join(", "),
             where_key(c)
         );
-        match if sets.is_empty() {
-            Ok(1)
-        } else {
-            db.exec(&sql, &params)
-        } {
-            Ok(0) => return Ok(false),
-            Ok(_) => {}
-            Err(e) if refused(&e) => return Ok(false),
-            Err(e) => return Err(e),
+        if !sets.is_empty() && !rows.slots[i].written(cx, db.write_application(&sql, &params)?) {
+            return Ok(false);
         }
+        let (now, image) = self.stored_row(db, idx, now, image, &values)?;
         if now != key {
+            cx.looked_at(&c.name, &now);
             for table in ["fongo_ids", "fongo_pins"] {
                 db.exec(
                     &format!("UPDATE main.{table} SET key = ?3 WHERE collection = ?1 AND key = ?2"),
@@ -812,7 +874,6 @@ impl Replica {
             }
             rows.existing.insert((idx, now.clone()), i);
         }
-        let image = self.stored_row(db, idx, &now, image, &values)?;
         self.write_image(db, &c.name, &now, &image)?;
         let s = &mut rows.slots[i];
         s.key = Some(now.clone());
@@ -822,6 +883,7 @@ impl Replica {
             cx.touch(idx, &key, report, true);
         }
         cx.touch(idx, &now, report, false);
+        self.named_by(cx, rows, i);
         Ok(true)
     }
 
@@ -842,7 +904,13 @@ impl Replica {
         // A row a merge or a delete gives up that holds a write back whole, or waits behind one
         // that does, waits, as one another table holds does, until the write can be sent and is
         // collected onto its entity.
-        if rows.slots[i].doomed && cx.keeps_write(&c.name, &key) {
+        if rows.slots[i].doomed
+            && (cx.keeps_write(&c.name, &key)
+                || rows.slots[i]
+                    .image
+                    .as_ref()
+                    .is_some_and(|im| image::deferred(im).next().is_some()))
+        {
             return Ok(false);
         }
         let kept = row_for
@@ -855,10 +923,24 @@ impl Replica {
             self.repoint(db, idx, gone, kept)?;
         }
         // A row still named by another waits with it: a table's ON DELETE action would otherwise
-        // remove or change, behind the kernel, a row whose own write was refused.
-        if let (Some(local), Key::Minted { .. }) = (local_of(&key), &c.key) {
+        // remove or change, behind the kernel, a row whose own write was refused. A reference
+        // from the row being deleted goes away with it.
+        if let (Some(local), Key::Minted { column }) = (local_of(&key), &c.key) {
             for (referrer, field) in self.referring(idx) {
-                if !tables::rows_naming(db, self.collection(referrer), &field, local)?.is_empty() {
+                // One other row is enough to block the delete. Exclude a
+                // self-reference before limiting the lookup.
+                let other = if referrer == idx {
+                    format!(" AND {} <> ?1", quoted(column))
+                } else {
+                    String::new()
+                };
+                let sql = format!(
+                    "SELECT 1 FROM {} WHERE {} = ?1{other} LIMIT 1",
+                    main_table(&self.collection(referrer).table),
+                    quoted(&field),
+                );
+                if !db.query(&sql, &[Value::Int(local)])?.is_empty() {
+                    rows.slots[i].note_hold(cx, HeldReason::StillReferenced);
                     return Ok(false);
                 }
             }
@@ -870,10 +952,13 @@ impl Replica {
         );
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
-            match db.exec(&sql, &tables::key_params(db, c, &key)?) {
-                Ok(_) => {}
-                Err(e) if refused(&e) => return Ok(false),
-                Err(e) => return Err(e),
+            let result = db.write_application(&sql, &tables::key_params(db, c, &key)?)?;
+            // A trigger can skip the delete. Release the mapping if the row
+            // was already gone, for example through a cascade.
+            let gone = matches!(result, ApplicationWrite::Changed(0))
+                && tables::read_row(db, c, &key)?.is_none();
+            if !gone && !rows.slots[i].written(cx, result) {
+                return Ok(false);
             }
         }
         let at = [Value::Text(c.name.clone()), Value::Text(key.clone())];
@@ -903,7 +988,7 @@ impl Replica {
     fn repoint(&self, db: &Db, idx: usize, gone: i64, kept: i64) -> Result<()> {
         for (referrer, field) in self.referring(idx) {
             let c = self.collection(referrer);
-            db.exec(
+            db.write_application(
                 &format!(
                     "UPDATE OR IGNORE {table} SET {col} = ?1 WHERE {col} = ?2 AND NOT EXISTS (
                         SELECT 1 FROM main.fongo_ids WHERE collection = ?3 AND key = {key})",
@@ -916,19 +1001,17 @@ impl Replica {
                     Value::Int(gone),
                     Value::Text(c.name.clone()),
                 ],
-            )
-            .or_else(|e| if refused(&e) { Ok(0) } else { Err(e) })?;
+            )?;
         }
         for (table, column) in &self.collection(idx).local_dependents {
-            db.exec(
+            db.write_application(
                 &format!(
                     "UPDATE OR IGNORE {} SET {col} = ?1 WHERE {col} = ?2",
                     main_table(table),
                     col = quoted(column)
                 ),
                 &[Value::Int(kept), Value::Int(gone)],
-            )
-            .or_else(|e| if refused(&e) { Ok(0) } else { Err(e) })?;
+            )?;
         }
         Ok(())
     }

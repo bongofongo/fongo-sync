@@ -225,6 +225,261 @@ fn things() -> Schema {
     ])
 }
 
+/// Only the new edit moves. In particular an unrelated old value on the
+/// dead member must not be replayed, even when it beats the survivor's.
+#[test]
+fn a_late_write_moves_once_only_from_a_member_dead_through_its_owner() {
+    let schema = Schema::new(vec![
+        Collection::minted("things").plain("name", Merge::Lww),
+        Collection::minted("bits")
+            .owner("thing", "things")
+            .plain("name", Merge::Lww)
+            .plain("score", Merge::Max)
+            .plain("x", Merge::Lww)
+            .plain("y", Merge::Lww)
+            .together(&["x", "y"]),
+    ]);
+    let ev = Evaluator::new(&schema).unwrap();
+    let lost = wide(1);
+    let kept = wide(2);
+    let owner = wide(3);
+    let mut before = store(
+        &schema,
+        &[
+            change("things", owner, DELETED, Value::Int(1), 5),
+            change("bits", lost, "thing", Value::Ref(owner), 1),
+            change("bits", lost, "name", Value::Int(99), 3),
+            change("bits", lost, ALIAS, Value::Ref(kept), 2),
+            change("bits", kept, "name", Value::Int(1), 1),
+            change("bits", kept, "score", Value::Int(10), 2),
+        ],
+    );
+    let edit = |gid| {
+        [
+            change("bits", gid, "score", Value::Int(20), 4),
+            change("bits", gid, "x", Value::Int(7), 6),
+            change("bits", gid, "y", Value::Int(8), 6),
+        ]
+    };
+    let incoming = edit(lost);
+    assert!(ev.affected(&before, &incoming).unwrap().is_empty());
+    assert_eq!(ev.rehomed(&before, &incoming).moved, edit(kept));
+    let lower = change("bits", lost, "score", Value::Int(9), 7);
+    assert!(ev.rehomed(&before, &[lower]).moved.is_empty());
+
+    let mut deleted = incoming.to_vec();
+    deleted.push(change("bits", lost, DELETED, Value::Int(1), 8));
+    assert!(ev.rehomed(&before, &deleted).moved.is_empty());
+    for c in &incoming {
+        before.merge(&schema, c);
+    }
+    assert!(ev.rehomed(&before, &incoming).moved.is_empty());
+}
+
+fn grouped_bits() -> Schema {
+    Schema::new(vec![
+        Collection::minted("things").plain("name", Merge::Lww),
+        Collection::minted("bits")
+            .owner("thing", "things")
+            .plain("x", Merge::Lww)
+            .plain("y", Merge::Lww)
+            .together(&["x", "y"]),
+    ])
+}
+
+#[test]
+fn a_split_edit_survives_every_batching_of_an_alias_and_two_owner_deletions() {
+    let schema = grouped_bits();
+    let ev = Evaluator::new(&schema).unwrap();
+    let (a, b, first, second, kept) = (wide(1), wide(2), wide(3), wide(4), wide(5));
+    let initial = [
+        change("things", a, DELETED, Value::Int(0), 1),
+        change("things", b, DELETED, Value::Int(0), 1),
+        change("bits", first, "thing", Value::Ref(a), 1),
+        change("bits", second, "thing", Value::Ref(b), 1),
+        change("bits", first, ALIAS, Value::Ref(second), 2),
+        change("bits", kept, "y", Value::Int(9), 2),
+    ];
+    let x = |gid| change("bits", gid, "x", Value::Null, 5);
+    let y = |gid| change("bits", gid, "y", Value::Int(7), 5);
+    for full in [first, second] {
+        let events = [
+            change("bits", second, ALIAS, Value::Ref(kept), 3),
+            x(first),
+            x(second),
+            y(full),
+            change("things", a, DELETED, Value::Int(1), 6),
+            change("things", b, DELETED, Value::Int(1), 7),
+        ];
+        // Assign each event to a round. Skip gaps so every ordered
+        // partition is checked once, including all singleton rounds.
+        let mut checked = 0;
+        let n = events.len();
+        for mut code in 0..n.pow(n as u32) {
+            let rounds = events.each_ref().map(|_| {
+                let round = code % n;
+                code /= n;
+                round
+            });
+            let last = *rounds.iter().max().unwrap();
+            if (0..last).any(|i| !rounds.contains(&i)) {
+                continue;
+            }
+            checked += 1;
+            let mut state = store(&schema, &initial);
+            for i in 0..=last {
+                let batch: Vec<_> = events
+                    .iter()
+                    .zip(rounds)
+                    .filter(|(_, r)| *r == i)
+                    .map(|(c, _)| c.clone())
+                    .collect();
+                let moved = ev.rehomed(&state, &batch).moved;
+                for c in &batch {
+                    state.merge(&schema, c);
+                }
+                for c in &moved {
+                    assert!(
+                        state.merge(&schema, c),
+                        "{full:?} {rounds:?} redundant {c:?}"
+                    );
+                }
+                assert!(
+                    ev.rehomed(&state, &batch).moved.is_empty(),
+                    "{full:?} {rounds:?} replayed round {i}"
+                );
+            }
+            let entries = state.entries("bits", kept);
+            for expected in [x(kept), y(kept)] {
+                assert!(
+                    entries.iter().any(|e| e.field == expected.field
+                        && e.value == expected.value
+                        && e.clock == expected.clock),
+                    "{full:?} {rounds:?} missing {expected:?}"
+                );
+            }
+            assert!(ev.rehomed(&state, &events).moved.is_empty());
+        }
+        assert_eq!(checked, 4683);
+    }
+}
+
+#[test]
+fn a_partial_twin_does_not_hide_a_complete_edit_when_both_lose_their_owner() {
+    let schema = grouped_bits();
+    let ev = Evaluator::new(&schema).unwrap();
+    let (owner, first, second, kept) = (wide(1), wide(2), wide(3), wide(4));
+    let initial = [
+        change("things", owner, DELETED, Value::Int(0), 1),
+        change("bits", first, "thing", Value::Ref(owner), 1),
+        change("bits", second, "thing", Value::Ref(owner), 1),
+        change("bits", first, ALIAS, Value::Ref(kept), 2),
+        change("bits", second, ALIAS, Value::Ref(kept), 2),
+        change("bits", kept, "y", Value::Int(9), 2),
+    ];
+    let death = change("things", owner, DELETED, Value::Int(1), 6);
+    let x = |gid| change("bits", gid, "x", Value::Null, 5);
+    let y = |gid| change("bits", gid, "y", Value::Int(7), 5);
+    for full in [first, second] {
+        let edit = [x(first), x(second), y(full)];
+        for cut in 0..=edit.len() {
+            let mut before = store(&schema, &initial);
+            for c in &edit[..cut] {
+                before.merge(&schema, c);
+            }
+            let mut batch = vec![death.clone()];
+            batch.extend_from_slice(&edit[cut..]);
+            let moves = ev.rehomed(&before, &batch).moved;
+            assert_eq!(moves.len(), 2, "{full:?} at {cut}: {moves:?}");
+            assert!(moves.contains(&x(kept)) && moves.contains(&y(kept)));
+        }
+    }
+    // A disjoint fragment or a different value for the explicit NULL
+    // cannot supply the missing y, even at the same clock.
+    for extra in [
+        vec![y(second)],
+        vec![change("bits", second, "x", Value::Int(1), 5), y(second)],
+    ] {
+        let mut before = store(&schema, &initial);
+        before.merge(&schema, &x(first));
+        for c in extra {
+            before.merge(&schema, &c);
+        }
+        assert_eq!(
+            ev.rehomed(&before, std::slice::from_ref(&death)).moved,
+            [x(kept)]
+        );
+    }
+}
+
+#[test]
+fn a_late_set_only_completes_matching_partial_copies() {
+    let schema = grouped_bits();
+    let ev = Evaluator::new(&schema).unwrap();
+    let (owner, lost, kept, other) = (wide(1), wide(2), wide(3), wide(4));
+    let batch = [
+        change("bits", lost, "x", Value::Null, 5),
+        change("bits", lost, "y", Value::Int(7), 5),
+    ];
+    let initial = [
+        change("things", owner, DELETED, Value::Int(1), 3),
+        change("bits", lost, "thing", Value::Ref(owner), 1),
+        change("bits", lost, ALIAS, Value::Ref(kept), 2),
+        change("bits", kept, "x", Value::Null, 5),
+        change("bits", kept, "y", Value::Int(9), 4),
+    ];
+    let missing = change("bits", kept, "y", Value::Int(7), 5);
+    for existing in [
+        change("bits", other, "x", Value::Int(1), 5),
+        change("bits", other, "y", Value::Null, 5),
+    ] {
+        let mut before = store(&schema, &initial);
+        before.merge(&schema, &change("bits", other, ALIAS, Value::Ref(kept), 2));
+        before.merge(&schema, &existing);
+        assert_eq!(
+            ev.rehomed(&before, &batch).moved,
+            std::slice::from_ref(&missing)
+        );
+    }
+    // When the first survivor has the full set, a matching partial
+    // copy on another survivor still needs its missing field.
+    for (full, partial) in [(kept, other), (other, kept)] {
+        let mut before = store(&schema, &initial);
+        for c in [
+            change("bits", other, ALIAS, Value::Ref(kept), 2),
+            change("bits", other, "x", Value::Null, 5),
+            change("bits", full, "y", Value::Int(7), 5),
+        ] {
+            before.merge(&schema, &c);
+        }
+        let repair = change("bits", partial, "y", Value::Int(7), 5);
+        assert_eq!(ev.rehomed(&before, &batch).moved, [repair]);
+    }
+    // The first dead member by gid holds a stale partial copy. The
+    // matching clock alone must not make it the source of the repair.
+    let first = wide(0);
+    let mut partial = store(&schema, &initial);
+    for c in [
+        change("bits", first, "thing", Value::Ref(owner), 1),
+        change("bits", first, ALIAS, Value::Ref(kept), 2),
+        change("bits", first, "x", Value::Null, 5),
+    ] {
+        partial.merge(&schema, &c);
+    }
+    assert_eq!(ev.rehomed(&partial, &batch).moved, [missing]);
+
+    // A newer write on any live member wins for the whole group.
+    let mut newer = store(&schema, &initial);
+    newer.merge(&schema, &change("bits", other, ALIAS, Value::Ref(kept), 2));
+    newer.merge(&schema, &change("bits", other, "x", Value::Null, 6));
+    assert!(ev.rehomed(&newer, &batch).moved.is_empty());
+
+    // An explicit NULL at the set's clock is not a missing field.
+    let mut complete = store(&schema, &initial);
+    complete.merge(&schema, &change("bits", kept, "y", Value::Null, 5));
+    assert!(ev.rehomed(&complete, &batch).moved.is_empty());
+}
+
 #[test]
 fn an_alias_chain_longer_than_the_region_limit_is_undetermined_from_every_end() {
     let schema = things();

@@ -5,13 +5,15 @@
 //! `added` is what it read, so a file queued again meanwhile stays. A download row exists only for
 //! a content fetched automatically or one the application asked for with [`crate::fetch`].
 
+use std::collections::HashMap;
+
 use fongo_sync_protocol::api::BlobInfo;
 use fongo_sync_protocol::{ContentHash, FileRef, LibraryId};
 use sqlx::{Row, SqliteConnection};
 
 use crate::begin::reading;
 use crate::error::Error;
-use crate::state::{self, corrupt};
+use crate::state::{self, FileQueues, corrupt};
 
 /// Why a file waits, as [`FileStatus`] gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +88,7 @@ pub enum FileStatus {
         refused: Option<FileRefusal>,
     },
     /// Another run is downloading the file now, `chunks_done` of `chunks` so far: only
-    /// [`crate::fetch`] says this, of a file it left to that run.
+    /// [`crate::fetch`] and [`crate::finish_download`] report this when leaving a file to that run.
     Downloading { chunks_done: u64, chunks: u64 },
 }
 
@@ -98,11 +100,52 @@ pub(crate) enum Queue {
 }
 
 impl Queue {
-    pub(crate) fn table(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
-            Queue::Uploads => "main.fongo_client_uploads",
-            Queue::Downloads => "main.fongo_client_downloads",
+            Queue::Uploads => "fongo_client_uploads",
+            Queue::Downloads => "fongo_client_downloads",
         }
+    }
+
+    fn order(self) -> &'static str {
+        match self {
+            Queue::Uploads => "queued_at, hash, size",
+            Queue::Downloads => "requested DESC, size, queued_at, hash",
+        }
+    }
+
+    pub(crate) async fn index_transfer_order(
+        self,
+        conn: &mut SqliteConnection,
+    ) -> Result<(), Error> {
+        // Existing layout-seven queues gain the recovery index on their
+        // next download. Offline listings must also work on read-only stores.
+        if self == Queue::Downloads {
+            sqlx::query(state::DOWNLOAD_PARTIALS)
+                .execute(&mut *conn)
+                .await?;
+        }
+        let table = self.name();
+        for (suffix, condition) in [
+            ("free_ready", "lease_owner IS NULL AND retry_at <= 0"),
+            ("free_retries", "lease_owner IS NULL AND retry_at > 0"),
+            ("held_order", "lease_owner IS NOT NULL"),
+        ] {
+            sqlx::query(&format!(
+                "CREATE INDEX IF NOT EXISTS main.{table}_{suffix}
+                    ON {table} (library, {}) WHERE {condition}",
+                self.order()
+            ))
+            .execute(&mut *conn)
+            .await?;
+        }
+        sqlx::query(&format!(
+            "CREATE INDEX IF NOT EXISTS main.{table}_leases
+                ON {table} (library, lease_until) WHERE lease_owner IS NOT NULL"
+        ))
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
     }
 }
 
@@ -125,9 +168,13 @@ pub(crate) async fn add(
     now: u64,
     requested: bool,
 ) -> Result<(), Error> {
+    // Start each upload at a fresh version. Deleting and recreating a row within
+    // one clock tick must not reuse the version seen by a pending server query.
+    // Keep the high bits clear for subsequent increments.
     let sql = match queue {
         Queue::Uploads => {
-            "INSERT INTO main.fongo_client_uploads (library, hash, size, queued_at) VALUES (?, ?, ?, ?)
+            "INSERT INTO main.fongo_client_uploads (library, hash, size, queued_at, added)
+             VALUES (?, ?, ?, ?, random() & 0x3fffffffffffffff)
              ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0,
                 heal = 0"
         }
@@ -163,8 +210,8 @@ pub(crate) async fn add_heals(
 ) -> Result<(), Error> {
     for file in files {
         sqlx::query(
-            "INSERT OR IGNORE INTO main.fongo_client_uploads (library, hash, size, queued_at, heal)
-             VALUES (?, ?, ?, ?, 1)",
+            "INSERT OR IGNORE INTO main.fongo_client_uploads (library, hash, size, queued_at, heal, added)
+             VALUES (?, ?, ?, ?, 1, random() & 0x3fffffffffffffff)",
         )
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
@@ -181,7 +228,6 @@ pub(crate) async fn add_heals(
 pub(crate) struct Queued {
     pub(crate) file: FileRef,
     pub(crate) queued_at: i64,
-    pub(crate) tries: i64,
     pub(crate) added: i64,
     pub(crate) refusal: Option<FileRefusal>,
     pub(crate) chunks_done: u64,
@@ -209,23 +255,22 @@ fn row_of(queue: Queue, r: &sqlx::sqlite::SqliteRow) -> Result<Queued, Error> {
     Ok(Queued {
         file: file_of(r.try_get(0)?, r.try_get(1)?)?,
         queued_at: r.try_get(2)?,
-        tries: r.try_get(3)?,
-        added: r.try_get(4)?,
-        refusal: FileRefusal::of_code(r.try_get(5)?)?,
+        added: r.try_get(3)?,
+        refusal: FileRefusal::of_code(r.try_get(4)?)?,
         chunks_done: if downloads {
-            count_of(r.try_get(6)?)?
+            count_of(r.try_get(5)?)?
         } else {
             0
         },
-        requested: downloads && r.try_get::<bool, _>(7)?,
-        heal: !downloads && r.try_get::<bool, _>(6)?,
+        requested: downloads && r.try_get::<bool, _>(6)?,
+        heal: !downloads && r.try_get::<bool, _>(5)?,
     })
 }
 
 fn columns(queue: Queue) -> &'static str {
     match queue {
-        Queue::Uploads => "hash, size, queued_at, tries, added, refusal, heal",
-        Queue::Downloads => "hash, size, queued_at, tries, added, refusal, chunks_done, requested",
+        Queue::Uploads => "hash, size, queued_at, added, refusal, heal",
+        Queue::Downloads => "hash, size, queued_at, added, refusal, chunks_done, requested",
     }
 }
 
@@ -239,42 +284,128 @@ pub(crate) async fn due(
     after: Option<&Queued>,
     max: usize,
 ) -> Result<Vec<Queued>, Error> {
-    let (order, past) = match queue {
-        Queue::Uploads => (
-            "queued_at, hash, size",
-            "(queued_at, hash, size) > (?, ?, ?)",
-        ),
-        Queue::Downloads => (
-            "requested DESC, size, queued_at, hash",
-            "(-requested, size, queued_at, hash) > (?, ?, ?, ?)",
-        ),
+    let table = queue.name();
+    let columns = columns(queue);
+    let order = queue.order();
+    let past = match (queue, after) {
+        (_, None) => "",
+        (Queue::Uploads, Some(_)) => "AND (queued_at, hash, size) > (?4, ?5, ?6)",
+        (Queue::Downloads, Some(_)) => {
+            "AND (-requested, size, queued_at, hash) > (-?4, ?5, ?6, ?7)"
+        }
     };
-    let after_sql = if after.is_some() {
-        format!("AND {past}")
-    } else {
-        String::new()
+    let ordered = |select: String| {
+        if queue == Queue::Downloads && after.is_some() {
+            // Requested sorts descending. Seek within that priority first,
+            // then start the lower priority at its first row.
+            let same = "AND requested = ?4 AND (size, queued_at, hash) > (?5, ?6, ?7)";
+            format!("{select} {same} UNION ALL {select} AND requested < ?4")
+        } else {
+            format!("{select} {past}")
+        }
     };
-    let sql = format!(
-        "SELECT {} FROM {} WHERE library = ? AND retry_at <= ? {after_sql} ORDER BY {order} LIMIT ?",
-        columns(queue),
-        queue.table()
+    let query = |sql, limit| -> Result<_, Error> {
+        let mut q = sqlx::query(sql)
+            .bind(&library.0[..])
+            .bind(at(now))
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX));
+        if let Some(row) = after {
+            q = match queue {
+                Queue::Uploads => q
+                    .bind(row.queued_at)
+                    .bind(&row.file.hash.0[..])
+                    .bind(size_of(&row.file)?),
+                Queue::Downloads => q
+                    .bind(i64::from(row.requested))
+                    .bind(size_of(&row.file)?)
+                    .bind(row.queued_at)
+                    .bind(&row.file.hash.0[..]),
+            };
+        }
+        Ok(q)
+    };
+
+    // The deadline index skips future retries, but has to sort those due.
+    // The transfer-order index avoids that sort, but may walk past many
+    // waiting files. Sample one full page after the cursor even for a small
+    // request. Prefer transfer order if the sample reaches the end or at
+    // least one in sixteen retries is due: walking a few extra rows costs
+    // less than repeatedly sorting a backlog. The probe only chooses an
+    // index. The page itself reads one snapshot.
+    let sample = ordered(format!(
+        "SELECT {columns}, retry_at FROM main.{table} INDEXED BY {table}_free_retries
+          WHERE library = ?1 AND lease_owner IS NULL AND retry_at > 0"
+    ));
+    let end = match (queue, after) {
+        (_, None) => 4,
+        (Queue::Uploads, Some(_)) => 7,
+        (Queue::Downloads, Some(_)) => 8,
+    };
+    // A crash can leave a backlog of expired leases. Sample in transfer order
+    // so a dense backlog needs no repeated sort, while live leases can still
+    // be skipped by deadline when only a few files are available.
+    let leased = ordered(format!(
+        "SELECT {columns}, retry_at, lease_until FROM main.{table} INDEXED BY {table}_held_order
+          WHERE library = ?1 AND lease_owner IS NOT NULL"
+    ));
+    let probe = format!(
+        "SELECT CASE
+            WHEN NOT EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_due
+                 WHERE library = ?1 AND retry_at > 0 AND retry_at <= ?2 LIMIT 1 OFFSET ?3) THEN 0
+            WHEN NOT EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_due
+                 WHERE library = ?1 AND retry_at > ?2) THEN 1
+            ELSE (SELECT count(*) < ?3 OR 16 * count(*) FILTER (WHERE retry_at <= ?2) >= ?3
+                    FROM ({sample} ORDER BY {order} LIMIT ?3))
+         END,
+         CASE
+            WHEN EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_leases
+                        WHERE library = ?1 AND lease_owner IS NOT NULL AND lease_until <= ?2)
+              OR EXISTS(SELECT 1 FROM main.{table} INDEXED BY {table}_leases
+                        WHERE library = ?1 AND lease_owner IS NOT NULL AND lease_until > ?{end})
+            THEN (SELECT 16 * count(*) FILTER (WHERE retry_at <= ?2
+                       AND (lease_until <= ?2 OR lease_until > ?{end})) >= ?3
+                    FROM ({leased} ORDER BY {order} LIMIT ?3))
+            ELSE 0
+         END"
     );
-    let mut q = sqlx::query(&sql).bind(&library.0[..]).bind(at(now));
-    if let Some(row) = after {
-        q = match queue {
-            Queue::Uploads => q
-                .bind(row.queued_at)
-                .bind(&row.file.hash.0[..])
-                .bind(size_of(&row.file)?),
-            Queue::Downloads => q
-                .bind(-i64::from(row.requested))
-                .bind(size_of(&row.file)?)
-                .bind(row.queued_at)
-                .bind(&row.file.hash.0[..]),
-        };
-    }
-    let rows = q
-        .bind(i64::try_from(max).unwrap_or(i64::MAX))
+    let plan = query(&probe, crate::transfer::READ_ON)?
+        .bind(lease_end(now))
+        .fetch_one(&mut *conn)
+        .await?;
+    let in_order: bool = plan.try_get(0)?;
+    let leases_in_order: bool = plan.try_get(1)?;
+    let ready = ordered(format!(
+        "SELECT {columns} FROM main.{table} INDEXED BY {table}_free_ready
+          WHERE library = ?1 AND lease_owner IS NULL AND retry_at <= 0"
+    ));
+    let index = if in_order { "free_retries" } else { "due" };
+    let retries = format!(
+        "SELECT {columns} FROM main.{table} INDEXED BY {table}_{index}
+          WHERE library = ?1 AND lease_owner IS NULL AND retry_at > 0 AND retry_at <= ?2"
+    );
+    let retries = if in_order {
+        ordered(retries)
+    } else {
+        format!("{retries} {past}")
+    };
+    // Seek both sides of the live interval separately. A clock correction
+    // can put a stale deadline more than one lease into the future.
+    let held = if leases_in_order {
+        ordered(format!(
+            "SELECT {columns} FROM main.{table} INDEXED BY {table}_held_order
+              WHERE library = ?1 AND lease_owner IS NOT NULL AND retry_at <= ?2
+                AND (lease_until <= ?2 OR lease_until > ?{end})"
+        ))
+    } else {
+        let held = format!(
+            "SELECT {columns} FROM main.{table} INDEXED BY {table}_leases
+              WHERE library = ?1 AND lease_owner IS NOT NULL AND retry_at <= ?2 {past}"
+        );
+        format!("{held} AND lease_until <= ?2 UNION ALL {held} AND lease_until > ?{end}")
+    };
+    let sql = format!("{ready} UNION ALL {retries} UNION ALL {held} ORDER BY {order} LIMIT ?3");
+    let rows = query(&sql, max)?
+        .bind(lease_end(now))
         .fetch_all(&mut *conn)
         .await?;
     rows.iter().map(|r| row_of(queue, r)).collect()
@@ -288,8 +419,8 @@ pub(crate) async fn count_due(
     now: u64,
 ) -> Result<usize, Error> {
     let n: i64 = sqlx::query_scalar(&format!(
-        "SELECT count(*) FROM {} WHERE library = ? AND retry_at <= ?",
-        queue.table()
+        "SELECT count(*) FROM main.{} WHERE library = ? AND retry_at <= ?",
+        queue.name()
     ))
     .bind(&library.0[..])
     .bind(at(now))
@@ -306,9 +437,9 @@ pub(crate) async fn row(
     file: &FileRef,
 ) -> Result<Option<Queued>, Error> {
     let found = sqlx::query(&format!(
-        "SELECT {} FROM {} WHERE library = ? AND hash = ? AND size = ?",
+        "SELECT {} FROM main.{} WHERE library = ? AND hash = ? AND size = ?",
         columns(queue),
-        queue.table()
+        queue.name()
     ))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
@@ -318,83 +449,80 @@ pub(crate) async fn row(
     found.as_ref().map(|r| row_of(queue, r)).transpose()
 }
 
-/// Deletes the upload of `row.file` while it was queued no more times than when it was read, and
-/// otherwise lets go of `token`'s hold on it.
-pub(crate) async fn done(
+pub(crate) enum UploadEnd {
+    Complete,
+    /// Only an upload queued by the periodic server check can be
+    /// forgotten when the local copy disappears.
+    Missing,
+}
+
+/// A stalled run can return after another run has claimed the same file,
+/// even without a change to `added`. Only remove or release our own row.
+pub(crate) async fn finish_upload(
     conn: &mut SqliteConnection,
     library: LibraryId,
     row: &Queued,
     token: &[u8; 16],
+    end: UploadEnd,
 ) -> Result<(), Error> {
-    for sql in [
+    let removed = sqlx::query(
         "DELETE FROM main.fongo_client_uploads
-          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND added = ?4",
-        "UPDATE main.fongo_client_uploads SET lease_owner = NULL
-          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND lease_owner IS ?5",
-    ] {
-        sqlx::query(sql)
-            .bind(&library.0[..])
-            .bind(&row.file.hash.0[..])
-            .bind(size_of(&row.file)?)
-            .bind(row.added)
-            .bind(&token[..])
-            .execute(&mut *conn)
-            .await?;
+          WHERE library = ? AND hash = ? AND size = ? AND added = ?
+            AND lease_owner IS ? AND (heal = 1 OR ?)",
+    )
+    .bind(&library.0[..])
+    .bind(&row.file.hash.0[..])
+    .bind(size_of(&row.file)?)
+    .bind(row.added)
+    .bind(&token[..])
+    .bind(matches!(end, UploadEnd::Complete))
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if removed == 0 {
+        release(conn, Queue::Uploads, library, &row.file, token).await?;
     }
     Ok(())
 }
 
-/// Deletes the upload of `file`, whose content the server holds complete, unless a run holds it.
+/// Deletes the upload of `file`, whose content the server holds complete, unless renewed or held.
 /// Returns whether it did.
 pub(crate) async fn complete(
     conn: &mut SqliteConnection,
     library: LibraryId,
     file: &FileRef,
+    added: i64,
     now: u64,
 ) -> Result<bool, Error> {
     let done = sqlx::query(
         "DELETE FROM main.fongo_client_uploads
-          WHERE library = ? AND hash = ? AND size = ? AND (lease_owner IS NULL OR lease_until <= ?)",
+          WHERE library = ? AND hash = ? AND size = ? AND added = ?
+            AND (lease_owner IS NULL OR lease_until <= ? OR lease_until > ?)",
     )
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
+    .bind(added)
     .bind(at(now))
+    .bind(lease_end(now))
     .execute(&mut *conn)
     .await?
     .rows_affected();
     Ok(done == 1)
 }
 
-/// Deletes the upload of `row.file`, which only the look at the contents the state refers to
-/// queued, while it is still so and was queued no more times than when it was read, and otherwise
-/// lets go of `token`'s hold on it.
-pub(crate) async fn forget(
-    conn: &mut SqliteConnection,
-    library: LibraryId,
-    row: &Queued,
-    token: &[u8; 16],
-) -> Result<(), Error> {
-    for sql in [
-        "DELETE FROM main.fongo_client_uploads
-          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND added = ?4 AND heal = 1",
-        "UPDATE main.fongo_client_uploads SET lease_owner = NULL
-          WHERE library = ?1 AND hash = ?2 AND size = ?3 AND lease_owner IS ?5",
-    ] {
-        sqlx::query(sql)
-            .bind(&library.0[..])
-            .bind(&row.file.hash.0[..])
-            .bind(size_of(&row.file)?)
-            .bind(row.added)
-            .bind(&token[..])
-            .execute(&mut *conn)
-            .await?;
-    }
-    Ok(())
+/// Seconds a run's hold on a file lasts unless renewed; a run that crashed holds it no longer.
+const LEASE_SECS: u64 = 600;
+
+/// Also the latest possible expiry of a live lease. A later deadline
+/// means the clock went back since that lease was taken or renewed.
+pub(crate) fn lease_end(now: u64) -> i64 {
+    at(now.saturating_add(LEASE_SECS))
 }
 
-/// Seconds a run's hold on a file lasts unless renewed; a run that crashed holds it no longer.
-pub(crate) const LEASE_SECS: u64 = 600;
+pub(crate) fn lease_live(until: i64, now: u64) -> bool {
+    until > at(now) && until <= lease_end(now)
+}
 
 /// What a run that asked for a row's hold found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,10 +549,10 @@ pub(crate) async fn lease(
         "UPDATE main.fongo_client_uploads SET lease_owner = ?1, lease_until = ?2
           WHERE library = ?3 AND hash = ?4 AND size = ?5
             AND (lease_owner IS ?1
-                 OR ((lease_owner IS NULL OR lease_until <= ?6) AND retry_at <= ?6))",
+                 OR ((lease_owner IS NULL OR lease_until <= ?6 OR lease_until > ?2) AND retry_at <= ?6))",
     )
     .bind(&token[..])
-    .bind(at(now.saturating_add(LEASE_SECS)))
+    .bind(lease_end(now))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -461,9 +589,9 @@ pub(crate) async fn release(
     token: &[u8; 16],
 ) -> Result<(), Error> {
     sqlx::query(&format!(
-        "UPDATE {} SET lease_owner = NULL
+        "UPDATE main.{} SET lease_owner = NULL
           WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
-        queue.table()
+        queue.name()
     ))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
@@ -474,14 +602,108 @@ pub(crate) async fn release(
     Ok(())
 }
 
-/// Seconds a file parked for the `tries`-th time in a row waits: an hour, doubling, at most
-/// `cap`.
-pub(crate) fn backoff(tries: i64, cap: u64) -> u64 {
-    let doublings = u32::try_from(tries.saturating_sub(1).clamp(0, 30)).unwrap_or(30);
-    3_600u64.saturating_mul(1 << doublings).min(cap)
+const FIRST_RETRY: u64 = 3_600;
+const MAX_DOUBLINGS: i64 = 30;
+const DAMAGED_WAIT: u64 = 7 * crate::transfer::DAY;
+
+/// An ordinary failure doubles the wait from one hour up to the cap for
+/// its refusal. Some outcomes specify a fixed delay instead.
+pub(crate) enum Retry {
+    Backoff,
+    After(u64),
 }
 
-/// Sets `row.file` aside in `queue` with `refusal` until `retry_at`, counting a try, and lets go
+/// Use the same calculation when parking a file and when reconstructing
+/// the start of a download wait after a clock correction.
+fn wait_sql(refusal: &str, previous: &str) -> String {
+    use crate::transfer::DAY;
+    format!(
+        "CASE WHEN {refusal} = {large} THEN {DAY}
+              ELSE min({FIRST_RETRY} << min({MAX_DOUBLINGS}, max(0, {previous})),
+                       CASE WHEN {refusal} = {damaged} THEN {DAMAGED_WAIT} ELSE {DAY} END) END",
+        large = FileRefusal::TooLarge.code().expect("stored refusal"),
+        damaged = FileRefusal::Damaged.code().expect("stored refusal"),
+    )
+}
+
+/// The recorded count includes the failure that started the wait.
+pub(crate) fn download_wait_sql() -> &'static str {
+    static WAIT: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| wait_sql("refusal", "tries - 1"));
+    &WAIT
+}
+
+async fn correct_download_retries(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    now: u64,
+) -> Result<(), Error> {
+    let wait = download_wait_sql();
+    sqlx::query(&format!(
+        "CREATE INDEX IF NOT EXISTS main.fongo_client_downloads_retry_start
+            ON fongo_client_downloads (library, retry_at - ({wait})) WHERE retry_at > 0"
+    ))
+    .execute(&mut *conn)
+    .await?;
+    // A cancelled offline check may still own the partial. Adjust its
+    // retry only after expiry, without taking its token or its lease.
+    sqlx::query(&format!(
+        "UPDATE main.fongo_client_downloads INDEXED BY fongo_client_downloads_retry_start
+            SET retry_at = ?2 + ({wait}),
+                lease_until = CASE WHEN lease_owner IS NULL THEN ?3 ELSE lease_until END
+          WHERE library = ?1 AND retry_at > 0 AND retry_at - ({wait}) > ?2
+            AND (lease_owner IS NULL OR (partial IS NOT NULL AND lease_until > ?3))"
+    ))
+    .bind(&library.0[..])
+    .bind(at(now))
+    .bind(lease_end(now))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// For uploads we keep the last lease deadline, without an
+/// owner, ten minutes after the start of the wait. If even the start is
+/// ahead of the clock, move both timestamps back together. This preserves
+/// the original wait (including server-specific incomplete blob lifetimes)
+/// and a second poll at the same time does nothing. Older clients left the
+/// last renewal instead, so their wait can include time spent transferring.
+pub(crate) async fn correct_retries(
+    conn: &mut SqliteConnection,
+    queue: Queue,
+    library: LibraryId,
+    now: u64,
+) -> Result<(), Error> {
+    if queue == Queue::Downloads {
+        return correct_download_retries(conn, library, now).await;
+    }
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS main.fongo_client_uploads_retry_lease
+            ON fongo_client_uploads (library, lease_until) WHERE retry_at > 0",
+    )
+    .execute(&mut *conn)
+    .await?;
+    // An interrupted retry can still name its owner. A deadline already
+    // reached when that lease began is spent. Clear only that deadline,
+    // leaving the expired lease for the normal takeover check.
+    sqlx::query(
+        "UPDATE main.fongo_client_uploads INDEXED BY fongo_client_uploads_retry_lease
+            SET retry_at = CASE WHEN lease_owner IS NULL
+                                THEN max(?2, retry_at - (lease_until - ?3)) ELSE 0 END,
+                lease_until = CASE WHEN lease_owner IS NULL THEN ?3 ELSE lease_until END
+          WHERE library = ?1 AND retry_at > 0 AND lease_until > ?3 AND retry_at > ?2
+            AND (lease_owner IS NULL OR retry_at <= lease_until - ?4)",
+    )
+    .bind(&library.0[..])
+    .bind(at(now))
+    .bind(lease_end(now))
+    .bind(at(LEASE_SECS))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Sets `row.file` aside in `queue` with `refusal` and `retry`, counting a try, and lets go
 /// of `token`'s hold on it. A row queued again since it was read stays due; a row another run
 /// holds is left alone.
 #[allow(clippy::too_many_arguments)]
@@ -491,18 +713,33 @@ pub(crate) async fn park(
     library: LibraryId,
     row: &Queued,
     refusal: Option<FileRefusal>,
-    retry_at: u64,
+    now: u64,
+    retry: Retry,
     token: &[u8; 16],
 ) -> Result<(), Error> {
+    // Another run may have failed between reading the page and claiming
+    // this file. SQLite evaluates the wait with the count before this
+    // increment, in the same update that checks ownership and requeueing.
+    let delay = match retry {
+        Retry::Backoff => None,
+        Retry::After(seconds) => Some(at(seconds)),
+    };
+    let wait = wait_sql("?1", "tries");
     sqlx::query(&format!(
-        "UPDATE {} SET refusal = ?, tries = tries + 1,
-            retry_at = CASE WHEN added = ? THEN ? ELSE retry_at END, lease_owner = NULL
-         WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
-        queue.table()
+        "UPDATE main.{} SET refusal = ?1, tries = tries + 1,
+            retry_at = CASE WHEN added != ?2 THEN retry_at
+                            WHEN ?3 = 0 THEN 0
+                            ELSE ?4 + min(?5, coalesce(?3, {wait})) END,
+            lease_owner = NULL, lease_until = ?6
+         WHERE library = ?7 AND hash = ?8 AND size = ?9 AND lease_owner IS ?10",
+        queue.name()
     ))
     .bind(refusal.and_then(FileRefusal::code))
     .bind(row.added)
-    .bind(at(retry_at))
+    .bind(delay)
+    .bind(at(now))
+    .bind(i64::MAX - at(now))
+    .bind(lease_end(now))
     .bind(&library.0[..])
     .bind(&row.file.hash.0[..])
     .bind(size_of(&row.file)?)
@@ -541,6 +778,57 @@ pub(crate) fn chunks_of(file: &FileRef) -> u64 {
         .map_or(0, |layout| BlobInfo::from(layout).chunks)
 }
 
+/// Lists candidates for [`crate::finish_download`] in hash and size order, even during backoff.
+/// Pass Unix seconds for `now`, and `None` for the first page. Continue with the last file of
+/// each page as the exclusive `after` cursor until a page is empty. A zero limit returns no files.
+///
+/// Each page reads a separate snapshot without claiming files or upgrading tables. A live lease
+/// skips the file. A lease ending more than ten minutes ahead of `now` counts
+/// as expired after a clock correction. A later scan can pick up newly expired leases and other changes behind the
+/// cursor. A candidate may have only some chunks or no longer be present in the store.
+pub async fn recoverable_downloads(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    now: u64,
+    after: Option<FileRef>,
+    limit: usize,
+) -> Result<Vec<FileRef>, Error> {
+    let mut tx = reading(conn).await?;
+    let read = async {
+        if !state::has_partials(&mut tx, library).await? {
+            return Ok(Vec::new());
+        }
+        // Even a released writer may have persisted the entire file
+        // before SQLite failed to record its first chunk.
+        let mut sql = String::from(
+            "SELECT hash, size FROM main.fongo_client_downloads
+             WHERE library = ? AND partial IS NOT NULL
+               AND (lease_owner IS NULL OR lease_until <= ? OR lease_until > ?)",
+        );
+        if after.is_some() {
+            sql.push_str(" AND (hash, size) > (?, ?)");
+        }
+        sql.push_str(" ORDER BY hash, size LIMIT ?");
+        let mut query = sqlx::query(&sql)
+            .bind(&library.0[..])
+            .bind(at(now))
+            .bind(lease_end(now));
+        if let Some(file) = &after {
+            query = query.bind(&file.hash.0[..]).bind(size_of(file)?);
+        }
+        let rows = query
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&mut *tx)
+            .await?;
+        rows.iter()
+            .map(|r| file_of(r.try_get(0)?, r.try_get(1)?))
+            .collect()
+    }
+    .await;
+    tx.rollback().await?;
+    read
+}
+
 /// The contents still to be uploaded to `library` from this device, queued or parked after a
 /// failure or a refusal, each once, in order: bytes the client has yet to send, which the
 /// application keeps for as long as they are listed. A read in one transaction; empty where the
@@ -550,18 +838,44 @@ pub async fn queued_uploads(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<Vec<ContentHash>, Error> {
+    queued_uploads_page(conn, library, None, usize::MAX).await
+}
+
+/// One page of [`queued_uploads`] in ascending hash order, including parked
+/// uploads. Start with `None`, then pass the last hash as the exclusive
+/// `after` cursor until a page is empty. A zero limit returns no hashes.
+///
+/// Each call reads its own snapshot unless the caller holds a transaction.
+/// New entries behind the cursor will appear on a fresh scan. Use
+/// [`crate::may_drop`] before removing local files.
+pub async fn queued_uploads_page(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    after: Option<ContentHash>,
+    limit: usize,
+) -> Result<Vec<ContentHash>, Error> {
     let mut tx = reading(conn).await?;
     let read = async {
         state::check(&mut tx).await?;
         if !state::exists(&mut tx, "fongo_client_uploads").await? {
             return Ok(Vec::new());
         }
-        let hashes: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT DISTINCT hash FROM main.fongo_client_uploads WHERE library = ? ORDER BY hash",
-        )
-        .bind(&library.0[..])
-        .fetch_all(&mut *tx)
-        .await?;
+        // Keep the cursor predicate directly on the primary key so later
+        // pages can seek past earlier uploads, including every size of a hash.
+        let mut sql =
+            String::from("SELECT DISTINCT hash FROM main.fongo_client_uploads WHERE library = ?");
+        if after.is_some() {
+            sql.push_str(" AND hash > ?");
+        }
+        sql.push_str(" ORDER BY hash LIMIT ?");
+        let mut query = sqlx::query_scalar(&sql).bind(&library.0[..]);
+        if let Some(hash) = &after {
+            query = query.bind(&hash.0[..]);
+        }
+        let hashes: Vec<Vec<u8>> = query
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&mut *tx)
+            .await?;
         hashes
             .into_iter()
             .map(|hash| {
@@ -576,10 +890,115 @@ pub async fn queued_uploads(
     read
 }
 
-/// What the client's queues say of each of `files`, in their order. A read in one transaction; it
-/// sends nothing, and answers [`FileStatus::Idle`] for every file where the client's tables do not
-/// exist yet. A refusal of [`FileRefusal::NotOffered`] is given while the server did not offer
-/// files when last asked, whatever the row says.
+async fn files_not_offered(conn: &mut SqliteConnection, library: LibraryId) -> Result<bool, Error> {
+    let seen: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT blobs_seen FROM main.fongo_client_state WHERE library = ?")
+            .bind(&library.0[..])
+            .fetch_optional(conn)
+            .await?;
+    Ok(seen.flatten() == Some(0))
+}
+
+fn download_status_columns(layout: FileQueues) -> String {
+    let mark = match layout {
+        FileQueues::WithPartials => "accepting",
+        FileQueues::Basic | FileQueues::Absent => "0 AS accepting",
+    };
+    format!("{}, {mark}", columns(Queue::Downloads))
+}
+
+// Before the final chunk count was recorded with the verification mark,
+// a fully verified file could still show no progress. Only normalize this
+// for display. Recovery must still inspect the actual bytes in the store.
+pub(crate) fn reported_progress(file: &FileRef, done: u64, accepting: bool) -> u64 {
+    if accepting { chunks_of(file) } else { done }
+}
+
+fn status_row(queue: Queue, row: &sqlx::sqlite::SqliteRow) -> Result<Queued, Error> {
+    let mut entry = row_of(queue, row)?;
+    if queue == Queue::Downloads {
+        entry.chunks_done =
+            reported_progress(&entry.file, entry.chunks_done, row.try_get("accepting")?);
+    }
+    Ok(entry)
+}
+
+impl Queued {
+    fn status(&self, queue: Queue, not_offered: bool) -> FileStatus {
+        let refused = if not_offered {
+            Some(FileRefusal::NotOffered)
+        } else {
+            self.refusal
+        };
+        match queue {
+            Queue::Uploads => FileStatus::ToUpload { refused },
+            Queue::Downloads => FileStatus::ToDownload {
+                chunks_done: self.chunks_done,
+                chunks: chunks_of(&self.file),
+                requested: self.requested,
+                refused,
+            },
+        }
+    }
+}
+
+/// Lists downloads in hash and size order, including unstarted files,
+/// leased files and retries. Each entry reports [`FileStatus::ToDownload`]
+/// even if an upload masks the download in [`file_status`]. Progress is
+/// what the queue recorded, without inspecting the store or claiming work.
+///
+/// Pass `None` first, then the last reference from each page until a page
+/// is empty. A zero limit returns no entries. Each call reads a separate
+/// snapshot unless the caller holds a transaction. The read never upgrades
+/// client tables. Use [`recoverable_downloads`] for offline recovery.
+pub async fn queued_downloads_page(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    after: Option<FileRef>,
+    limit: usize,
+) -> Result<Vec<(FileRef, FileStatus)>, Error> {
+    let mut tx = reading(conn).await?;
+    let read = async {
+        let layout = state::file_queues(&mut tx).await?;
+        if !state::exists(&mut tx, "fongo_client_downloads").await? {
+            return Ok(Vec::new());
+        }
+        let not_offered = files_not_offered(&mut tx, library).await?;
+        let mut sql = format!(
+            "SELECT {} FROM main.fongo_client_downloads WHERE library = ?",
+            download_status_columns(layout)
+        );
+        if after.is_some() {
+            sql.push_str(" AND (hash, size) > (?, ?)");
+        }
+        sql.push_str(" ORDER BY hash, size LIMIT ?");
+        let mut query = sqlx::query(&sql).bind(&library.0[..]);
+        if let Some(file) = &after {
+            query = query.bind(&file.hash.0[..]).bind(size_of(file)?);
+        }
+        let rows = query
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&mut *tx)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let download = status_row(Queue::Downloads, row)?;
+                Ok((
+                    download.file,
+                    download.status(Queue::Downloads, not_offered),
+                ))
+            })
+            .collect()
+    }
+    .await;
+    tx.rollback().await?;
+    read
+}
+
+/// Returns queue status in input order from one local snapshot. Reads layouts
+/// 5 and 6 without upgrading them. Before file queues exist, every file is
+/// [`FileStatus::Idle`]. If the server did not offer files when last asked,
+/// queued files report [`FileRefusal::NotOffered`] regardless of the saved refusal.
 pub async fn file_status(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -587,40 +1006,62 @@ pub async fn file_status(
 ) -> Result<Vec<FileStatus>, Error> {
     let mut tx = reading(conn).await?;
     let read = async {
-        if !state::current(&mut tx).await? {
+        let layout = state::file_queues(&mut tx).await?;
+        if matches!(layout, FileQueues::Absent) {
             return Ok(vec![FileStatus::Idle; files.len()]);
         }
-        let seen: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT blobs_seen FROM main.fongo_client_state WHERE library = ?")
+        let not_offered = files_not_offered(&mut tx, library).await?;
+        let download_fields = download_status_columns(layout);
+        let mut statuses = HashMap::new();
+        let distinct: Vec<_> = files
+            .iter()
+            .filter(|&file| statuses.insert(file, FileStatus::Idle).is_none())
+            .collect();
+        for page in distinct.chunks(128) {
+            // Keep binary hashes intact. Each size's array index locates its
+            // 32-byte hash. Drive both primary-key lookups from this short list.
+            let hashes: Vec<u8> = page.iter().flat_map(|file| file.hash.0).collect();
+            let sizes = page
+                .iter()
+                .map(|file| size_of(file))
+                .collect::<Result<Vec<_>, _>>()?;
+            let sizes = serde_json::to_string(&sizes).expect("integer arrays serialise");
+            for queue in [Queue::Uploads, Queue::Downloads] {
+                // Only the transfer worker uses heal. Project its default
+                // so the same row decoder works before layout 7 added it.
+                let fields = match queue {
+                    Queue::Uploads => "hash, size, queued_at, added, refusal, 0 AS heal",
+                    Queue::Downloads => download_fields.as_str(),
+                };
+                let rows = sqlx::query(&format!(
+                    "WITH RECURSIVE wanted(i) AS (
+                         VALUES(0) UNION ALL SELECT i + 1 FROM wanted WHERE i + 1 < ?4
+                     )
+                     SELECT {fields}, i AS position
+                     FROM wanted CROSS JOIN main.{} AS q
+                     WHERE q.library = ?2 AND q.hash = substr(?3, 1 + i * 32, 32)
+                       AND q.size = json_extract(?1, '$[' || i || ']')",
+                    queue.name()
+                ))
+                .bind(&sizes)
                 .bind(&library.0[..])
-                .fetch_optional(&mut *tx)
+                .bind(&hashes)
+                .bind(page.len() as i64)
+                .fetch_all(&mut *tx)
                 .await?;
-        let not_offered = seen.flatten() == Some(0);
-        let mut out = Vec::with_capacity(files.len());
-        for file in files {
-            let refused = |r: Option<FileRefusal>| {
-                if not_offered {
-                    Some(FileRefusal::NotOffered)
-                } else {
-                    r
+                for row in rows {
+                    let file = page[row.try_get::<i64, _>("position")? as usize];
+                    // As in a single-file lookup, an upload hides any download.
+                    if statuses[file] != FileStatus::Idle {
+                        continue;
+                    }
+                    let r = status_row(queue, &row)?;
+                    let status = r.status(queue, not_offered);
+                    statuses.insert(file, status);
                 }
-            };
-            if let Some(r) = row(&mut tx, Queue::Uploads, library, file).await? {
-                out.push(FileStatus::ToUpload {
-                    refused: refused(r.refusal),
-                });
-            } else if let Some(r) = row(&mut tx, Queue::Downloads, library, file).await? {
-                out.push(FileStatus::ToDownload {
-                    chunks_done: r.chunks_done,
-                    chunks: chunks_of(file),
-                    requested: r.requested,
-                    refused: refused(r.refusal),
-                });
-            } else {
-                out.push(FileStatus::Idle);
             }
         }
-        Ok::<_, Error>(out)
+        Ok::<_, Error>(files.iter().map(|file| statuses[file]).collect())
     }
     .await;
     tx.rollback().await?;

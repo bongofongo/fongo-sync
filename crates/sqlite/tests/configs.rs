@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use fongo_sync_sqlite::core::model;
 use fongo_sync_sqlite::core::{Change, DELETED, Strategy};
-use fongo_sync_sqlite::{Collection, Error, LocalDefault, Made, Registry, Replica, Resume};
+use fongo_sync_sqlite::{
+    Collection, Error, HeldReason, LocalDefault, Made, Registry, Replica, Resume,
+};
 use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -178,7 +180,6 @@ const REPLACING: [&str; 3] = [
 ];
 
 #[tokio::test]
-#[ignore = "a requirement, not met here: with recursive_triggers off, a row a REPLACE removes at another key is never marked, so its delete is never sent"]
 async fn a_replace_that_removes_a_row_at_another_key_sends_its_delete() {
     for statement in REPLACING {
         replace_at_another_key(statement, false).await;
@@ -189,6 +190,48 @@ async fn a_replace_that_removes_a_row_at_another_key_sends_its_delete() {
 async fn with_recursive_triggers_a_replace_that_removes_a_row_at_another_key_sends_its_delete() {
     for statement in REPLACING {
         replace_at_another_key(statement, true).await;
+    }
+}
+
+/// Recover a missed delete before any remote apply can write the old row back.
+#[tokio::test]
+async fn rescan_recovers_a_replace_without_changing_the_surviving_identity() {
+    for statement in REPLACING {
+        let world = World::new(1);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, ITEMS, items).await;
+        peers[0].run("PRAGMA recursive_triggers = OFF").await;
+        peers[0]
+            .run("INSERT INTO items (id, code, title) VALUES (1, 'X', 'a'), (2, 'Y', 'b')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        let p = &mut peers[0];
+        let removed = p.gid("items", 1).await;
+        let survivor = p.gid("items", 2).await;
+        p.run(statement).await;
+        let waiting = p.writes.installing(&mut p.conn, &p.replica, &p.taken).await;
+        let report = p.replica.rescan(&mut p.conn).await.unwrap();
+        assert!(!report.more);
+        assert!(report.produced > 0);
+        assert_eq!(p.replica.rescan(&mut p.conn).await.unwrap().produced, 0);
+        p.writes.installed(&mut p.conn, &p.replica, waiting).await;
+        assert_eq!(p.gid("items", 2).await, survivor);
+        let sent = p.push(&mut hub).await;
+        assert!(
+            sent.iter().any(|c| c.gid == removed && c.field == DELETED),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|c| c.gid == survivor && c.field == "title"),
+            "{sent:?}"
+        );
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ITEM_ROWS).await,
+            ["X b2"],
+            "{statement}"
+        );
     }
 }
 
@@ -322,6 +365,165 @@ async fn an_update_naming_the_key_that_keeps_it_is_an_edit() {
     }
 }
 
+/// GEN_SEED=424242 marked a row for an unrelated write after its target disappeared.
+/// Sending a NULL for the untouched reference would override another replica's edit.
+#[tokio::test]
+async fn editing_another_field_after_deleting_a_target_preserves_a_remote_reassignment() {
+    let schema = &["CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT,
+                     r INTEGER REFERENCES t(id) ON DELETE SET NULL)"];
+    let world = World::new(5);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, || {
+        Registry::new(vec![
+            Collection::minted("t", "t", "id")
+                .field("name")
+                .reference("r", "t"),
+        ])
+        .unwrap()
+    })
+    .await;
+    peers[0].run("PRAGMA foreign_keys = OFF").await;
+    peers[0]
+        .run("INSERT INTO t VALUES (1, 'gone', NULL), (2, 'kept', NULL), (3, 'old', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+
+    world.later(5);
+    peers[1]
+        .run("UPDATE t SET r = (SELECT id FROM t WHERE name = 'kept') WHERE name = 'old'")
+        .await;
+    peers[1].push(&mut hub).await;
+    world.later(5);
+    peers[0].run("DELETE FROM t WHERE id = 1").await;
+    peers[0].run("UPDATE t SET name = 'new' WHERE id = 3").await;
+    let sent = peers[0].push(&mut hub).await;
+    assert!(sent.iter().all(|ch| ch.field != "r"), "{sent:?}");
+    assert_eq!(
+        peers[0].int("SELECT r IS NULL FROM t WHERE id = 3").await,
+        1
+    );
+    settle(&mut peers, &mut hub).await;
+    let rows = same_everywhere(
+        &mut peers,
+        "SELECT a.name || ' on ' || b.name FROM t a JOIN t b ON b.id = a.r",
+    )
+    .await;
+    assert_eq!(rows, ["new on kept"]);
+}
+
+/// A BEFORE trigger may skip a write without returning an error. The mapping must still
+/// describe the row on disk, so a later apply can retry without another delivery.
+async fn ignored_write(operation: &str, statement: &str, before: &[&str], after: &[&str]) {
+    let world = World::new(5);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    if !before.is_empty() {
+        peers[0]
+            .run("INSERT INTO items VALUES (1, 'a', 'old')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+    }
+    peers[1]
+        .run(&format!(
+            "CREATE TRIGGER skip_write BEFORE {operation} ON items BEGIN SELECT RAISE(IGNORE); END"
+        ))
+        .await;
+    peers[0].run(statement).await;
+    let changes = peers[0].push(&mut hub).await;
+    let applied = peers[1].apply(&changes).await;
+    assert_eq!(applied.held.len(), 1, "{applied:?}");
+    assert_eq!(applied.held[0].reason, Some(HeldReason::NoRowsChanged));
+    assert!(applied.touched.is_empty(), "{applied:?}");
+    assert_eq!(peers[1].lines(ITEM_ROWS).await, before);
+    assert_eq!(
+        peers[1].int("SELECT count(*) FROM fongo_ids").await,
+        before.len() as i64
+    );
+    // Without another delivery the same row can be held for a new reason.
+    peers[1].run("DROP TRIGGER skip_write").await;
+    peers[1]
+        .run(&format!(
+            "CREATE TRIGGER refuse_write BEFORE {operation} ON items
+             BEGIN SELECT RAISE(ABORT, 'private details'); END"
+        ))
+        .await;
+    let refused = peers[1].apply(&[]).await;
+    assert_eq!(refused.held.len(), 1);
+    assert_eq!(refused.held[0].gid, applied.held[0].gid);
+    assert_eq!(
+        refused.held[0].reason,
+        Some(HeldReason::Sqlite {
+            code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+        })
+    );
+    assert!(refused.touched.is_empty());
+    assert_eq!(peers[1].lines(ITEM_ROWS).await, before);
+    peers[1].run("DROP TRIGGER refuse_write").await;
+    let retried = peers[1].apply(&[]).await;
+    assert!(retried.held.is_empty(), "{retried:?}");
+    assert_eq!(retried.touched.len(), 1);
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, after);
+}
+
+#[tokio::test]
+async fn an_ignored_insert_waits_without_taking_an_id() {
+    ignored_write(
+        "INSERT",
+        "INSERT INTO items VALUES (1, 'a', 'new')",
+        &[],
+        &["a new"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_ignored_update_waits_without_changing_the_image() {
+    ignored_write(
+        "UPDATE",
+        "UPDATE items SET title = 'new'",
+        &["a old"],
+        &["a new"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_ignored_delete_waits_without_giving_up_the_id() {
+    ignored_write("DELETE", "DELETE FROM items", &["a old"], &[]).await;
+}
+
+/// A local-only unique column can refuse an arriving row without raising a constraint error.
+#[tokio::test]
+async fn an_insert_skipped_by_a_unique_constraint_waits_for_the_value() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT,
+                     slot INTEGER DEFAULT 1 UNIQUE ON CONFLICT IGNORE /* ON CONFLICT REPLACE */)",
+    ];
+    let world = World::new(5);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'old', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (2, 'b', 'new', 2)")
+        .await;
+    let changes = peers[0].push(&mut hub).await;
+    let applied = peers[1].apply(&changes).await;
+    assert_eq!(applied.held.len(), 1, "{applied:?}");
+    assert_eq!(applied.held[0].reason, Some(HeldReason::NoRowsChanged));
+    assert!(applied.touched.is_empty());
+    assert_eq!(peers[1].lines(ITEM_ROWS).await, ["a old"]);
+    peers[1].run("UPDATE items SET slot = 2").await;
+    assert!(peers[1].apply(&[]).await.held.is_empty());
+    assert_eq!(
+        same_everywhere(&mut peers, ITEM_ROWS).await,
+        ["a old", "b new"]
+    );
+}
+
 // What the application's triggers write while the kernel writes is not captured. These two
 // state that limit: the write stays on the replica whose trigger made it and is never sent.
 
@@ -408,7 +610,6 @@ async fn a_field_an_application_trigger_sets_during_an_apply_stays_on_that_repli
 // A field a replica's registry lacks, declared later.
 
 #[tokio::test]
-#[ignore = "known fault: a replica whose registry lacks a field keeps only its latest write, so a later registry merging it by greatest value shows that one"]
 async fn a_field_unknown_when_its_changes_arrived_is_merged_by_its_later_strategy() {
     let schema = &["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER)"];
     let wide = || {
@@ -440,8 +641,53 @@ async fn a_field_unknown_when_its_changes_arrived_is_merged_by_its_later_strateg
     a.run("UPDATE books SET pages = 300").await;
     a.push(&mut hub).await;
     b.pull(&hub).await;
+    // A replica that knows neither the collection nor the field first learns only the
+    // collection. Deliver the same writes out of order, twice, across another install.
+    let mut c = Peer::in_world(&world, 2, schema, Registry::new(vec![]).unwrap()).await;
+    let reversed: Vec<_> = hub.iter().rev().cloned().collect();
+    c.apply(&reversed).await;
+    c.upgrade(narrow()).await;
+    c.apply(&reversed).await;
+    for peer in [&mut b, &mut c] {
+        peer.install().await;
+        assert_eq!(peer.int("SELECT count(*) FROM fongo_foreign").await, 1);
+    }
+    // A resend needs both winners, and nothing else for this field.
+    b.replica.resend(&mut b.conn).await.unwrap();
+    let outbox = b.replica.outbox(&mut b.conn, u32::MAX).await.unwrap();
+    b.replica
+        .acknowledge(&mut b.conn, outbox.through)
+        .await
+        .unwrap();
+    let resent = outbox.changes;
+    let mut pages: Vec<_> = resent.iter().filter(|c| c.field == "pages").collect();
+    pages.sort_by_key(|c| c.clock);
+    let original: Vec<_> = hub.iter().filter(|c| c.field == "pages").collect();
+    assert_eq!(pages, original[1..]);
+    let mut d = Peer::in_world(&world, 3, schema, wide()).await;
+    d.apply(&resent).await;
+    assert_eq!(d.int("SELECT pages FROM books").await, 700);
+    // The same facts with an ordinary field must still take the latest write.
+    let mut e = Peer::in_world(&world, 4, schema, narrow()).await;
+    e.apply(&resent).await;
+    e.upgrade(
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .field("pages"),
+        ])
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(e.int("SELECT pages FROM books").await, 300);
+    assert_eq!(e.int("SELECT count(*) FROM fongo_foreign").await, 0);
     b.upgrade(wide()).await;
-    let mut peers = vec![a, b];
+    c.upgrade_in_steps(wide(), 1).await;
+    for peer in [&mut b, &mut c] {
+        assert_eq!(peer.int("SELECT count(*) FROM fongo_foreign").await, 0);
+        assert_eq!(peer.int("SELECT pages FROM books").await, 700);
+    }
+    let mut peers = vec![a, b, c];
     settle(&mut peers, &mut hub).await;
     assert_eq!(
         same_everywhere(&mut peers, "SELECT title || ' ' || pages FROM books").await,
@@ -560,8 +806,14 @@ fn model_rows(peers: &[Peer], collection: &str) -> Vec<model::Row> {
 /// A key written as text where another replica's column holds integers. The model compares the
 /// key exactly, so the check is on what each table shows and what the model makes live.
 #[tokio::test]
-#[ignore = "known fault: where two replicas' schemas give a natural key column different types, the kernel records the key it binds and the triggers the one the column stores, so an edit makes a second entity"]
 async fn a_key_one_replica_holds_as_text_and_another_as_an_integer_is_one_entity() {
+    for from in [0, 1] {
+        converted_key(from, false).await;
+        converted_key(from, true).await;
+    }
+}
+
+async fn converted_key(from: usize, legacy: bool) {
     let world = World::new(13);
     let mut hub = Vec::new();
     let mut peers = vec![
@@ -583,12 +835,67 @@ async fn a_key_one_replica_holds_as_text_and_another_as_an_integer_is_one_entity
     for peer in &mut peers {
         peer.checking = false;
     }
-    peers[0]
+    let to = 1 - from;
+    peers[from]
         .run("INSERT INTO codes (code, label) VALUES ('42', 'a')")
         .await;
-    settle(&mut peers, &mut hub).await;
+    let sent = peers[from].push(&mut hub).await;
+    let gid = sent[0].gid;
+    let applied = peers[to].pull(&hub).await;
+    let local = [r#"["42"]"#, "[42]"][to];
+    assert!(applied.held.is_empty());
+    assert_eq!(applied.touched.len(), 1);
+    assert_eq!(applied.touched[0].key, local);
+    assert_eq!(applied.touched[0].gid, gid);
+    // A duplicate delivery leaves the mapping under the stored key.
+    let applied = peers[to].apply(&sent).await;
+    assert!(applied.touched.is_empty());
+    assert_eq!(peers[to].lines("SELECT key FROM fongo_ids").await, [local]);
+    // Earlier versions kept the key as bound alongside an image of the actual
+    // values. A new remote edit before any local edit repairs such a mapping.
+    if legacy {
+        let bound = [r#"["42"]"#, "[42]"][from];
+        sqlx::query("UPDATE fongo_ids SET key = ? WHERE collection = 'codes'")
+            .bind(bound)
+            .execute(&mut peers[to].conn)
+            .await
+            .unwrap();
+    }
     world.later(5);
-    peers[1].run("UPDATE codes SET label = 'b'").await;
+    peers[from].run("UPDATE codes SET label = 'remote'").await;
+    peers[from].push(&mut hub).await;
+    let peer = &mut peers[to];
+    let repaired = peer.pull(&hub).await;
+    assert!(repaired.held.is_empty());
+    assert_eq!(peer.lines("SELECT label FROM codes").await, ["remote"]);
+    assert!(
+        repaired
+            .touched
+            .iter()
+            .any(|t| t.key == local && !t.deleted)
+    );
+    assert_eq!(peer.int("SELECT count(*) FROM fongo_ids").await, 1);
+    assert_eq!(
+        peer.replica
+            .key_for_gid(&mut peer.conn, "codes", gid)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(local)
+    );
+    assert_eq!(
+        peer.replica
+            .gid_for_key(&mut peer.conn, "codes", local)
+            .await
+            .unwrap(),
+        Some(gid)
+    );
+    world.later(5);
+    peer.run("UPDATE codes SET label = 'b'").await;
+    let edit = peer.push_in_steps(&mut hub, 1).await;
+    assert_eq!(edit.len(), 1, "{edit:?}");
+    assert_eq!(edit[0].field, "label");
+    assert_eq!(edit[0].gid, gid);
     settle(&mut peers, &mut hub).await;
     for (i, peer) in peers.iter_mut().enumerate() {
         assert_eq!(
@@ -599,6 +906,77 @@ async fn a_key_one_replica_holds_as_text_and_another_as_an_integer_is_one_entity
     }
     let live = model_rows(&peers, "codes");
     assert_eq!(live.len(), 1, "the model shows {live:?}");
+    world.later(5);
+    peers[to].run("DELETE FROM codes").await;
+    let gone = peers[to].push(&mut hub).await;
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].field, DELETED);
+    assert_eq!(gone[0].gid, gid);
+    settle(&mut peers, &mut hub).await;
+    assert!(model_rows(&peers, "codes").is_empty());
+    for peer in &mut peers {
+        assert_eq!(peer.int("SELECT count(*) FROM codes").await, 0);
+    }
+}
+
+/// Two distinct text keys can have the same local representation. The second
+/// entity must wait for the first one's key, never take over its mapping.
+#[tokio::test]
+async fn two_text_keys_converted_to_one_integer_keep_their_own_entities() {
+    let world = World::new(13);
+    let mut a = Peer::in_world(
+        &world,
+        0,
+        &["CREATE TABLE codes (code TEXT NOT NULL UNIQUE, label TEXT)"],
+        codes(),
+    )
+    .await;
+    let mut b = Peer::in_world(
+        &world,
+        1,
+        &["CREATE TABLE codes (code INTEGER NOT NULL UNIQUE, label TEXT)"],
+        codes(),
+    )
+    .await;
+    b.checking = false; // The model holds text where this table shows an integer.
+    let mut hub = Vec::new();
+    a.run("INSERT INTO codes VALUES ('042', 'first')").await;
+    let first = a.push(&mut hub).await[0].gid;
+    assert!(b.pull(&hub).await.held.is_empty());
+    a.run("INSERT INTO codes VALUES ('42', 'second')").await;
+    let second = a.push(&mut hub).await[0].gid;
+    assert_ne!(first, second);
+    let applied = b.pull(&hub).await;
+    assert_eq!(applied.held.len(), 1);
+    assert_eq!(applied.held[0].gid, second);
+    assert_eq!(
+        b.replica
+            .gid_for_key(&mut b.conn, "codes", "[42]")
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    b.run("UPDATE codes SET label = 'edited'").await;
+    let edits = b.push(&mut hub).await;
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].gid, first);
+    a.pull(&hub).await;
+    assert_eq!(
+        a.lines("SELECT code || ' ' || label FROM codes ORDER BY code")
+            .await,
+        ["042 edited", "42 second"]
+    );
+    a.run("DELETE FROM codes WHERE code = '042'").await;
+    a.push(&mut hub).await;
+    assert!(b.pull(&hub).await.held.is_empty());
+    assert_eq!(b.lines("SELECT label FROM codes").await, ["second"]);
+    assert_eq!(
+        b.replica
+            .gid_for_key(&mut b.conn, "codes", "[42]")
+            .await
+            .unwrap(),
+        Some(second)
+    );
 }
 
 // The application's triggers during its own writes.
@@ -1156,11 +1534,11 @@ async fn a_field_an_earlier_build_declared_first_is_not_taken_for_one_that_chang
     }
 }
 
-/// The one number an `INTEGER` or `NUMERIC` column keeps both as an integer and as a real: a
-/// unique index holds the two equal and the kernel tells them apart, so each replica's row waits
-/// on the other's.
+/// SQLite 3.54.1 keeps the real of the least integer as a real here, while
+/// 3.55.0 stores it as an integer. The index considers the values equal either
+/// way. Only identical storage classes give them the same kernel identity.
 #[tokio::test]
-async fn the_least_integer_and_its_real_in_an_identity_column_hold_each_other() {
+async fn the_least_integer_and_its_real_in_an_identity_column_follow_storage_class() {
     for kind in ["INTEGER", "NUMERIC"] {
         let schema = format!("CREATE TABLE t (id INTEGER PRIMARY KEY, k {kind} UNIQUE, v TEXT)");
         fn keyed() -> Registry {
@@ -1189,18 +1567,33 @@ async fn the_least_integer_and_its_real_in_an_identity_column_hold_each_other() 
             conns.push(conn);
         }
         let mut sent = Vec::new();
+        let mut types = Vec::new();
         for conn in &mut conns {
+            let stored: String = sqlx::query_scalar("SELECT typeof(k) FROM t")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            types.push(stored);
             replica.collect(conn).await.unwrap();
             sent.push(replica.outbox(conn, u32::MAX).await.unwrap().changes);
+            world.later(5);
         }
+        assert_eq!(types[0], "integer");
+        assert!(matches!(types[1].as_str(), "integer" | "real"));
+        let distinct = types[0] != types[1];
         for (conn, from) in conns.iter_mut().zip([1, 0]) {
             let applied = replica.apply(conn, &sent[from]).await.unwrap();
-            assert_eq!(applied.held.len(), 1, "{kind}: {applied:?}");
+            assert_eq!(
+                applied.held.len(),
+                usize::from(distinct),
+                "{kind}: {applied:?}"
+            );
             let rows: Vec<String> = sqlx::query_scalar("SELECT typeof(k) || ' ' || v FROM t")
                 .fetch_all(conn)
                 .await
                 .unwrap();
-            assert_eq!(rows.len(), 1, "{kind}: {rows:?}");
+            let winner = if distinct { 1 - from } else { 1 };
+            assert_eq!(rows, [format!("{} p{winner}", types[winner])], "{kind}");
         }
     }
 }
@@ -2325,6 +2718,8 @@ async fn an_earlier_build_drops_the_trigger_for_moved_rows_and_captures_alone() 
             "fongo_items_ai",
             "fongo_items_au",
             "fongo_tags$moved_au",
+            "fongo_tags$replace_ai",
+            "fongo_tags$replace_au",
             "fongo_tags_ad",
             "fongo_tags_ai",
             "fongo_tags_au",
@@ -2841,6 +3236,12 @@ async fn an_identity_added_later_joins_rows_that_already_share_it() {
         .run("INSERT INTO books (title, isbn) VALUES ('C1', '9')")
         .await;
     settle(&mut peers, &mut hub).await;
+    // One connection also has a scratch view named after SQLite's
+    // table function for enumerating declared collections.
+    peers[0].run("CREATE TABLE json_each (value TEXT)").await;
+    peers[0]
+        .run("CREATE TEMP VIEW json_each AS SELECT 1 AS value")
+        .await;
     for peer in &mut peers {
         peer.checking = false;
         peer.upgrade(books(true)).await;
@@ -3178,4 +3579,1189 @@ async fn a_row_removed_as_one_with_another_keeps_what_named_it_from_the_trigger(
     for peer in &mut peers {
         assert_eq!(peer.lines(LOOSE).await, ["c0 -", "c1 -", "x -", "y -"]);
     }
+}
+
+/// RAISE(ROLLBACK) returns the same extended error code as RAISE(ABORT),
+/// but it removes the transaction that protects every subsequent write.
+#[tokio::test]
+async fn a_trigger_rollback_stops_apply_before_any_autocommit_writes() {
+    let world = World::new(5);
+    let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'one'), (2, 'b', 'two')")
+        .await;
+    let changes = peers[0].push(&mut Vec::new()).await;
+    let receiver = &mut peers[1];
+    receiver
+        .run(
+            "CREATE TRIGGER stop_apply BEFORE INSERT ON items
+        BEGIN SELECT RAISE(ROLLBACK, 'cancel import'); END",
+        )
+        .await;
+    let before = dump(&mut receiver.conn).await;
+    let error = receiver
+        .replica
+        .apply(&mut receiver.conn, &changes)
+        .await
+        .unwrap_err();
+    let after = dump(&mut receiver.conn).await;
+    let added: Vec<_> = after.iter().filter(|line| !before.contains(line)).collect();
+    assert!(
+        after == before,
+        "writes survived rollback: {added:?}, {error:?}"
+    );
+    assert!(
+        matches!(
+            error,
+            Error::Sqlite {
+                code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    receiver.run("DROP TRIGGER stop_apply").await;
+    let applied = receiver.apply(&changes).await;
+    assert!(applied.held.is_empty());
+    assert_eq!(
+        same_everywhere(&mut peers, ITEM_ROWS).await,
+        ["a one", "b two"]
+    );
+}
+
+/// A merge can encounter a rollback while repointing rows outside the registry,
+/// before the DELETE that would give up the second record.
+#[tokio::test]
+async fn a_trigger_rollback_while_repointing_stops_the_merge() {
+    let mut peer = Peer::new(
+        &[
+            ITEMS[0],
+            "CREATE TABLE pins (item_id INTEGER REFERENCES items(id))",
+        ],
+        Registry::new(vec![
+            Collection::minted("items", "items", "id")
+                .field("code")
+                .field("title")
+                .local_dependent("pins", "item_id"),
+        ])
+        .unwrap(),
+    )
+    .await;
+    peer.run("INSERT INTO items VALUES (1, 'a', 'one'), (2, 'b', 'two')")
+        .await;
+    peer.run("INSERT INTO pins VALUES (2)").await;
+    peer.push(&mut Vec::new()).await;
+    for (when, action) in [("BEFORE", "ROLLBACK"), ("AFTER", "FAIL")] {
+        peer.run(&format!(
+            "CREATE TRIGGER stop_move {when} UPDATE ON pins
+             BEGIN SELECT RAISE({action}, 'cancel move'); END"
+        ))
+        .await;
+        let before = dump(&mut peer.conn).await;
+        let error = peer
+            .replica
+            .declare_same(&mut peer.conn, "items", "[1]", "[2]")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Sqlite {
+                    code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(dump(&mut peer.conn).await, before);
+        peer.run("DROP TRIGGER stop_move").await;
+    }
+    let merged = peer
+        .replica
+        .declare_same(&mut peer.conn, "items", "[1]", "[2]")
+        .await
+        .unwrap();
+    assert!(merged.held.is_empty());
+    assert_eq!(peer.int("SELECT item_id FROM pins").await, 1);
+    assert_eq!(peer.int("SELECT count(*) FROM items").await, 1);
+}
+
+#[tokio::test]
+async fn a_unique_constraint_rollback_ends_the_callers_transaction() {
+    let world = World::new(5);
+    let mut peers = peers_in(&world, 2, &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE ON CONFLICT ROLLBACK, title TEXT)",
+    ], items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'theirs')")
+        .await;
+    let changes = peers[0].push(&mut Vec::new()).await;
+    let receiver = &mut peers[1];
+    let before = dump(&mut receiver.conn).await;
+    receiver.run("BEGIN IMMEDIATE").await;
+    receiver
+        .run("INSERT INTO items VALUES (1, 'a', 'ours')")
+        .await;
+    let error = receiver
+        .replica
+        .apply(&mut receiver.conn, &changes)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Sqlite {
+                code: ffi::SQLITE_CONSTRAINT_UNIQUE,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(dump(&mut receiver.conn).await, before);
+    receiver.run("BEGIN IMMEDIATE").await;
+    let applied = receiver.apply(&changes).await;
+    receiver.run("COMMIT").await;
+    assert!(applied.held.is_empty());
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a theirs"]);
+}
+
+/// FAIL keeps writes that SQLite made before the trigger raised the error.
+/// Those writes must never commit without the matching image and mapping.
+#[tokio::test]
+async fn an_after_trigger_failure_cannot_commit_a_partial_apply() {
+    for (operation, sql, expected) in [
+        (
+            "INSERT",
+            "INSERT INTO items VALUES (2, 'b', 'new')",
+            vec!["a old", "b new"],
+        ),
+        ("UPDATE", "UPDATE items SET title = 'new'", vec!["a new"]),
+        ("DELETE", "DELETE FROM items", vec![]),
+    ] {
+        let world = World::new(5);
+        let mut peers = peers_in(&world, 2, ITEMS, items).await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1, 'a', 'old')")
+            .await;
+        let mut hub = Vec::new();
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[0].run(sql).await;
+        let changes = peers[0].push(&mut hub).await;
+        let receiver = &mut peers[1];
+        receiver
+            .run(&format!(
+                "CREATE TRIGGER stop_write AFTER {operation} ON items
+            BEGIN SELECT RAISE(FAIL, 'partial write'); END"
+            ))
+            .await;
+        let before = dump(&mut receiver.conn).await;
+        let result = receiver.replica.apply(&mut receiver.conn, &changes).await;
+        assert_eq!(
+            receiver.lines(ITEM_ROWS).await,
+            ["a old"],
+            "{operation}: {result:?}"
+        );
+        assert!(
+            matches!(
+                result,
+                Err(Error::Sqlite {
+                    code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(dump(&mut receiver.conn).await, before);
+        receiver.run("DROP TRIGGER stop_write").await;
+        assert!(receiver.apply(&changes).await.held.is_empty());
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, expected);
+    }
+}
+
+/// A BEFORE trigger can change another table without changing the target.
+/// The caller's earlier work must survive the rollback to the replica's savepoint.
+#[tokio::test]
+async fn a_failing_trigger_cannot_leak_side_effects_into_the_callers_transaction() {
+    let world = World::new(5);
+    let mut peers = peers_in(&world, 2, ITEMS, items).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'one')")
+        .await;
+    let changes = peers[0].push(&mut Vec::new()).await;
+    let receiver = &mut peers[1];
+    receiver.run("CREATE TABLE audit (entry TEXT)").await;
+    receiver
+        .run(
+            "CREATE TRIGGER check_write BEFORE INSERT ON items BEGIN
+                      INSERT INTO audit VALUES ('attempt');
+                      SELECT RAISE(FAIL, 'stop');
+                  END",
+        )
+        .await;
+    receiver.run("BEGIN IMMEDIATE").await;
+    receiver.run("INSERT INTO audit VALUES ('caller')").await;
+    let before = dump(&mut receiver.conn).await;
+    let error = receiver
+        .replica
+        .apply(&mut receiver.conn, &changes)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Sqlite {
+                code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(dump(&mut receiver.conn).await, before);
+    receiver.run("COMMIT").await;
+    assert_eq!(receiver.lines("SELECT entry FROM audit").await, ["caller"]);
+    receiver.run("DROP TRIGGER check_write").await;
+    assert!(receiver.apply(&changes).await.held.is_empty());
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a one"]);
+}
+
+/// A table's default conflict policy must not delete a second entity and
+/// cascade to its children while applying the first entity's write.
+#[tokio::test]
+async fn a_replace_policy_cannot_evict_another_record_during_apply() {
+    for update in [false, true] {
+        let schema = &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE ON /*policy*/ CONFLICT RePlAcE, title TEXT)",
+            "CREATE TABLE pins (item_id INTEGER REFERENCES items(id) ON DELETE CASCADE)",
+        ];
+        let world = World::new(5);
+        let mut peers = peers_in(&world, 2, schema, items).await;
+        let mut hub = Vec::new();
+        if update {
+            peers[0]
+                .run("INSERT INTO items VALUES (1, 'b', 'theirs')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+        }
+        peers[1]
+            .run("INSERT INTO items VALUES (2, 'a', 'ours')")
+            .await;
+        peers[1].run("INSERT INTO pins VALUES (2)").await;
+        peers[1].push(&mut hub).await;
+        let ours = peers[1].gid("items", 2).await;
+        peers[0]
+            .run(if update {
+                "UPDATE items SET code = 'a'"
+            } else {
+                "INSERT INTO items VALUES (1, 'a', 'theirs')"
+            })
+            .await;
+        let changes = peers[0].push(&mut hub).await;
+        let applied = peers[1].apply(&changes).await;
+        assert_eq!(
+            peers[1].int("SELECT count(*) FROM pins").await,
+            1,
+            "{applied:?}"
+        );
+        assert_eq!(peers[1].gid("items", 2).await, ours);
+        assert_eq!(applied.held.len(), 1);
+        assert_eq!(
+            applied.held[0].reason,
+            Some(HeldReason::Sqlite {
+                code: ffi::SQLITE_CONSTRAINT_UNIQUE
+            })
+        );
+        assert!(applied.touched.is_empty());
+        peers[1]
+            .run("UPDATE items SET code = 'c' WHERE id = 2")
+            .await;
+        assert!(peers[1].apply(&[]).await.held.is_empty());
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ITEM_ROWS).await,
+            ["a theirs", "c ours"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn replace_marks_every_conflict_but_sends_only_actual_deletions() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT, title TEXT UNIQUE, scope TEXT DEFAULT 'local')",
+        "CREATE UNIQUE INDEX codes ON items (scope, code COLLATE NOCASE)",
+    ];
+    let world = World::new(6);
+    let mut peers = peers_in(&world, 2, schema, items).await;
+    let mut hub = Vec::new();
+    let p = &mut peers[0];
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run(
+        "INSERT INTO items(id, code, title) VALUES (1,'X','one'), (2,'Y','two'), (3,'Z','three')",
+    )
+    .await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    let p = &mut peers[0];
+    let survivor = p.gid("items", 3).await;
+    p.run("INSERT OR IGNORE INTO items(code, title) VALUES ('x','two')")
+        .await;
+    p.run("INSERT INTO items(code, title) VALUES ('x','two') ON CONFLICT DO NOTHING")
+        .await;
+    assert!(p.push(&mut hub).await.is_empty());
+    p.run("UPDATE OR REPLACE items SET code = 'x', title = 'two' WHERE id = 3")
+        .await;
+    let sent = p.push_in_steps(&mut hub, 1).await;
+    assert_eq!(
+        sent.iter()
+            .filter(|c| c.field == DELETED && c.gid != survivor)
+            .count(),
+        2
+    );
+    assert_eq!(p.gid("items", 3).await, survivor);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["x two"]);
+}
+
+/// A BEFORE trigger sees the supplied NULL. SQLite substitutes the default
+/// later and can evict the row already holding it without firing DELETE.
+#[tokio::test]
+async fn replace_with_null_can_displace_the_row_holding_a_default() {
+    for statement in [
+        "INSERT OR REPLACE INTO items VALUES (2, NULL, 'new')",
+        "UPDATE OR REPLACE items SET code = NULL, title = 'new' WHERE id = 2",
+    ] {
+        let schema = &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT (lower('X')) UNIQUE, title TEXT)",
+        ];
+        let world = World::new(7);
+        let mut peers = peers_in(&world, 2, schema, items).await;
+        let mut hub = Vec::new();
+        peers[0].run("PRAGMA recursive_triggers = OFF").await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1,'x','old'), (2,'y','kept'), (3,'z','other')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        let p = &mut peers[0];
+        let removed = p.gid("items", 1).await;
+        let survivor = p.gid("items", 2).await;
+        p.run(statement).await;
+        assert_eq!(p.lines(ITEM_ROWS).await, ["x new", "z other"]);
+        let sent = p.push_in_steps(&mut hub, 1).await;
+        assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+        assert!(sent.iter().all(|c| c.gid == removed || c.gid == survivor));
+        assert_eq!(p.gid("items", 2).await, survivor);
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ITEM_ROWS).await,
+            ["x new", "z other"]
+        );
+    }
+}
+
+/// Only a supplied NULL needs the conservative lookup. In a composite
+/// index, values known before the write still restrict the candidates.
+#[tokio::test]
+async fn required_defaults_keep_normal_writes_indexed_and_conflicts_scoped() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'x', title TEXT,
+                             UNIQUE(title, code COLLATE NOCASE))",
+    ];
+    let world = World::new(8);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+           INSERT INTO items SELECT i, 'X', 'group' || i FROM n",
+    )
+    .await;
+    p.push(&mut Vec::new()).await;
+    let work = p.count_work().await;
+    p.run("INSERT INTO items VALUES (2001, 'y', 'group1')")
+        .await;
+    p.run("UPDATE items SET code = 'z' WHERE id = 2001").await;
+    support::lock(&mut p.conn).await.remove_progress_handler();
+    assert!(
+        work.load(Ordering::Relaxed) < 5,
+        "ordinary writes scanned the table"
+    );
+    p.run("UPDATE OR REPLACE items SET code = NULL WHERE id = 2001")
+        .await;
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+    assert_eq!(p.int("SELECT count(*) FROM items WHERE id = 1").await, 0);
+}
+
+/// A partial index can contain just one of many rows with the same value.
+/// Capture must use its predicate and collation when finding that row.
+#[tokio::test]
+async fn replace_displaces_only_the_row_in_a_partial_unique_index() {
+    for statement in [
+        "INSERT OR REPLACE INTO items VALUES (3, 'x', 'new')",
+        "UPDATE OR REPLACE items SET code = 'x', title = 'new' WHERE id = 3",
+    ] {
+        let schema = &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT, title TEXT)",
+            r#"CREATE UNIQUE INDEX "where ""WHERE""" ON items (code COLLATE NOCASE)
+                /* WHERE 0 */ wHeRe items.title <> 'inactive' AND title <> 'WHERE' -- trailing"#,
+        ];
+        let world = World::new(9);
+        let mut peers = peers_in(&world, 2, schema, items).await;
+        let mut hub = Vec::new();
+        peers[0].run("PRAGMA recursive_triggers = OFF").await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1,'X','old'), (2,'x','inactive'), (3,'y','kept')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        let p = &mut peers[0];
+        let removed = p.gid("items", 1).await;
+        let survivor = p.gid("items", 3).await;
+        p.run(statement).await;
+        assert_eq!(p.lines(ITEM_ROWS).await, ["x inactive", "x new"]);
+        assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+        let sent = p.push_in_steps(&mut hub, 1).await;
+        assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+        assert!(sent.iter().all(|c| c.gid == removed || c.gid == survivor));
+        assert_eq!(p.gid("items", 3).await, survivor);
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ITEM_ROWS).await,
+            ["x inactive", "x new"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_replace_probes_stay_indexed_and_ignore_inactive_duplicates() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT, title TEXT)",
+        "CREATE UNIQUE INDEX active ON items(code) WHERE title <> 'inactive'",
+    ];
+    let world = World::new(10);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run("INSERT INTO items VALUES (2001,'x','active')").await;
+    let mut hub = Vec::new();
+    p.push(&mut hub).await;
+    let existing = p.gid("items", 2001).await;
+    // Exercise the lookup at scale without syncing the padding rows.
+    p.run("BEGIN").await;
+    p.run(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+           INSERT INTO items SELECT i, 'x', 'inactive' FROM n",
+    )
+    .await;
+    let insert = "REPLACE INTO items VALUES (2002,'x','inactive')";
+    let work = p.count_work().await;
+    p.run(insert).await;
+    support::lock(&mut p.conn).await.remove_progress_handler();
+    assert!(
+        work.load(Ordering::Relaxed) < 5,
+        "replacement scanned inactive duplicates"
+    );
+    p.run("ROLLBACK").await;
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 0);
+    p.run(insert).await;
+    let sent = p.push(&mut hub).await;
+    assert_eq!(p.gid("items", 2001).await, existing);
+    let inserted = p.gid("items", 2002).await;
+    assert!(!sent.is_empty() && sent.iter().all(|c| c.gid == inserted));
+}
+
+/// SQLite can replace a row by its storage id even when the application
+/// syncs an entirely different natural key.
+#[tokio::test]
+async fn replacing_an_unnamed_rowid_sends_the_displaced_natural_key() {
+    for (extra, alias) in [
+        ("", "oid"),
+        (", RoWiD INTEGER DEFAULT 10", "_rowid_"),
+        (
+            ", rowid INTEGER GENERATED ALWAYS AS (n+1), _rowid_ INTEGER DEFAULT 10",
+            "oid",
+        ),
+        (
+            ", oid INTEGER DEFAULT 10, _rowid_ INTEGER DEFAULT 10",
+            "rowid",
+        ),
+    ] {
+        for update in [false, true] {
+            let sql =
+                format!("CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, n INTEGER{extra})");
+            let world = World::new(11);
+            let mut peers = peers_in(&world, 2, &[&sql], tags).await;
+            let mut hub = Vec::new();
+            peers[0].run("PRAGMA recursive_triggers = OFF").await;
+            peers[0]
+                .run(&format!(
+                    "INSERT INTO tags({alias},tag,n) VALUES (42,'old',1),(43,'other',2)"
+                ))
+                .await;
+            settle(&mut peers, &mut hub).await;
+            world.later(5);
+            let write = if update {
+                format!("UPDATE OR REPLACE tags SET {alias}=42, n=3 WHERE tag='other'")
+            } else {
+                format!("INSERT OR REPLACE INTO tags({alias},tag,n) VALUES (42,'other',3)")
+            };
+            peers[0].run(&write).await;
+            peers[0].push_in_steps(&mut hub, 1).await;
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, "SELECT tag || ' ' || n FROM tags").await,
+                ["other 3"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn tables_without_an_accessible_rowid_need_no_storage_id_probe() {
+    for schema in [
+        "CREATE TABLE tags(tag TEXT NOT NULL PRIMARY KEY, n INTEGER) WITHOUT ROWID",
+        "CREATE TABLE tags(tag TEXT NOT NULL PRIMARY KEY, n INTEGER, ROWID INTEGER, oid INTEGER, _RowID_ INTEGER)",
+    ] {
+        let world = World::new(12);
+        let mut peers = peers_in(&world, 2, &[schema], tags).await;
+        let mut hub = Vec::new();
+        assert_eq!(peers[0].int("SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'fongo_tags$replace_*'").await, 0);
+        peers[0]
+            .run("INSERT INTO tags(tag,n) VALUES ('a',1), ('b',2)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        peers[0]
+            .run("REPLACE INTO tags(tag,n) VALUES ('a',3)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT tag || n FROM tags ORDER BY tag").await,
+            ["a3", "b2"]
+        );
+    }
+}
+
+/// SQLite can expose -1 as NEW.rowid before allocating an id. A row
+/// actually stored at -1 survives and must not contribute any changes.
+#[tokio::test]
+async fn allocating_an_unnamed_rowid_does_not_remove_a_negative_id() {
+    let world = World::new(13);
+    let mut peers = peers_in(
+        &world,
+        2,
+        &["CREATE TABLE tags(tag TEXT NOT NULL PRIMARY KEY, n INTEGER)"],
+        tags,
+    )
+    .await;
+    let mut hub = Vec::new();
+    peers[0]
+        .run("INSERT INTO tags(rowid,tag,n) VALUES (-1,'a',1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[0]
+        .run("REPLACE INTO tags(tag,n) VALUES ('b',2)")
+        .await;
+    let sent = peers[0].push(&mut hub).await;
+    assert!(!sent.is_empty() && sent.iter().all(|change| change.gid == sent[0].gid));
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT tag || n FROM tags ORDER BY tag").await,
+        ["a1", "b2"]
+    );
+}
+
+#[tokio::test]
+async fn reinstall_reuses_unchanged_capture_and_refreshes_it_for_new_indexes() {
+    // Peer::install adds its own witness triggers. Start with only the
+    // replica's triggers, then add an application trigger explicitly.
+    let mut p = Peer::bare(NOTED, noted()).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    let schema = "PRAGMA schema_version";
+    let before = p.int(schema).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    assert_eq!(p.int(schema).await, before);
+    p.run("CREATE UNIQUE INDEX tags_n ON tags(n)").await;
+    let indexed = p.int(schema).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    assert!(p.int(schema).await > indexed);
+    p.run("INSERT INTO tags(tag,n) VALUES ('a',1), ('b',2)")
+        .await;
+    p.replica.collect(&mut p.conn).await.unwrap();
+    p.run("UPDATE OR REPLACE tags SET n=1 WHERE tag='b'").await;
+    p.replica.collect(&mut p.conn).await.unwrap();
+    let sent = p.replica.outbox(&mut p.conn, 100).await.unwrap();
+    assert!(
+        sent.changes
+            .iter()
+            .any(|ch| ch.field == DELETED && ch.value == fongo_sync_sqlite::core::Value::Int(1))
+    );
+    p.run("DROP INDEX tags_n").await;
+    let dropped = p.int(schema).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    assert!(p.int(schema).await > dropped);
+    let current = p.int(schema).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    assert_eq!(p.int(schema).await, current);
+    p.run("CREATE TRIGGER app_write AFTER UPDATE ON tags BEGIN SELECT 1; END")
+        .await;
+    let with_app = p.int(schema).await;
+    p.replica.install(&mut p.conn).await.unwrap();
+    assert!(p.int(schema).await > with_app);
+    assert_eq!(
+        p.int("SELECT count(*) FROM sqlite_master WHERE name='app_write'")
+            .await,
+        1
+    );
+}
+
+/// The two codes compare differently as stored, but an expression in
+/// the unique index folds them to the same value.
+#[tokio::test]
+async fn replace_through_an_expression_index_sends_the_displaced_row() {
+    for index in [
+        "CREATE UNIQUE INDEX codes ON items(lower(code))",
+        r#"CREATE UNIQUE INDEX "codes(,)" ON items (title, LOWER( /* , */ "code" ) COLLATE NOCASE DESC) WHERE title IS NOT NULL"#,
+        "CREATE UNIQUE INDEX codes ON items (trim(lower([code])) ASC)",
+        "CREATE UNIQUE INDEX codes ON items(length(rtrim(ltrim(code))))",
+    ] {
+        for write in [
+            "REPLACE INTO items VALUES (2, 'x', 'live')",
+            "UPDATE OR REPLACE items SET code='x' WHERE id=2",
+        ] {
+            let schema = &[
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT, title TEXT)",
+                index,
+            ];
+            let world = World::new(15);
+            let mut peers = peers_in(&world, 2, schema, items).await;
+            let mut hub = Vec::new();
+            peers[0].run("PRAGMA recursive_triggers = OFF").await;
+            peers[0]
+                .run("INSERT INTO items VALUES (1,'X','live'), (2,'yy','live'), (3,NULL,'other')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            world.later(5);
+            let p = &mut peers[0];
+            let removed = p.gid("items", 1).await;
+            let survivor = p.gid("items", 2).await;
+            p.run(write).await;
+            let sent = p.push_in_steps(&mut hub, 1).await;
+            assert!(
+                sent.iter()
+                    .any(|ch| ch.gid == removed && ch.field == DELETED)
+            );
+            assert_eq!(p.gid("items", 2).await, survivor);
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, ITEM_ROWS).await,
+                ["- other", "x live"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn expression_replace_seeks_the_index_and_handles_default_substitution() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'X', title TEXT)",
+        "CREATE UNIQUE INDEX codes ON items(upper(trim(code))) WHERE title IS NOT NULL",
+    ];
+    let world = World::new(16);
+    let mut peers = peers_in(&world, 2, schema, items).await;
+    let mut hub = Vec::new();
+    peers[0].run("PRAGMA recursive_triggers = OFF").await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1,' x ','old'), (2,'y','kept'), (3,'x',NULL)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    let p = &mut peers[0];
+    p.run("BEGIN").await;
+    p.run(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+           INSERT INTO items(code,title) SELECT 'code' || i, 'live' FROM n",
+    )
+    .await;
+    let work = p.count_work().await;
+    p.run("UPDATE OR REPLACE items SET code='X' WHERE id=2")
+        .await;
+    support::lock(&mut p.conn).await.remove_progress_handler();
+    assert!(
+        work.load(Ordering::Relaxed) < 5,
+        "replacement scanned the table"
+    );
+    p.run("ROLLBACK").await;
+
+    p.run("UPDATE OR REPLACE items SET code=NULL WHERE id=2")
+        .await;
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, ITEM_ROWS).await,
+        ["X kept", "x -"]
+    );
+}
+
+/// Evaluating an index expression outside its predicate could make an
+/// otherwise valid application write fail with integer overflow.
+#[tokio::test]
+async fn unsupported_expression_indexes_leave_application_writes_alone() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code INTEGER, title TEXT)",
+        "CREATE UNIQUE INDEX risky ON items(abs(code)) WHERE title IS NOT NULL",
+        "CREATE UNIQUE INDEX complex ON items(substr(title, 1, 2), lower(title))",
+    ];
+    let world = World::new(17);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    p.run("INSERT INTO items VALUES (1,-9223372036854775808,NULL)")
+        .await;
+    let triggers = "SELECT count(*) FROM sqlite_master
+                    WHERE type='trigger' AND name GLOB 'fongo_items$replace_*'";
+    assert_eq!(p.int(triggers).await, 0);
+}
+
+/// SQLite can recompute a generated index key after a BEFORE trigger
+/// has seen a non-null placeholder in place of the final default.
+#[tokio::test]
+async fn replace_recomputes_generated_unique_columns_after_default_substitution() {
+    for mode in ["VIRTUAL", "STORED"] {
+        for write in [
+            "INSERT OR REPLACE INTO items VALUES (2, NULL, 'live')",
+            "UPDATE OR REPLACE items SET code=NULL WHERE id=2",
+        ] {
+            let table = format!(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'x',
+                 title TEXT, normalized TEXT AS (lower(coalesce(code, 'pending'))) {mode})"
+            );
+            let schema = &[
+                table.as_str(),
+                "CREATE UNIQUE INDEX codes ON items(title, normalized) WHERE title IS NOT NULL",
+            ];
+            let world = World::new(18);
+            let mut peers = peers_in(&world, 2, schema, items).await;
+            let mut hub = Vec::new();
+            peers[0].run("PRAGMA recursive_triggers = OFF").await;
+            peers[0]
+                .run("INSERT INTO items VALUES (1,'X','live'), (2,'y','live'), (3,'X','other')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            world.later(5);
+            let p = &mut peers[0];
+            let removed = p.gid("items", 1).await;
+            p.run(write).await;
+            assert_eq!(p.lines(ITEM_ROWS).await, ["X other", "x live"]);
+            assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+            let sent = p.push_in_steps(&mut hub, 1).await;
+            assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, ITEM_ROWS).await,
+                ["X other", "x live"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn generated_unique_key_keeps_writes_without_substitution_indexed() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'x', title TEXT,
+                            normalized TEXT AS (lower(code)) UNIQUE)",
+    ];
+    let world = World::new(19);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run("INSERT INTO items VALUES (1,'X','old'), (2,'y','live')")
+        .await;
+    p.push(&mut Vec::new()).await;
+    p.run("BEGIN").await;
+    p.run(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+           INSERT INTO items(code,title) SELECT 'code' || i, 'live' FROM n",
+    )
+    .await;
+    let work = p.count_work().await;
+    p.run("INSERT INTO items(code,title) VALUES ('ordinary','new')")
+        .await;
+    p.run("UPDATE OR REPLACE items SET code='x' WHERE id=2")
+        .await;
+    support::lock(&mut p.conn).await.remove_progress_handler();
+    assert!(
+        work.load(Ordering::Relaxed) < 5,
+        "ordinary writes scanned the table"
+    );
+    p.run("ROLLBACK").await;
+
+    p.run("UPDATE OR REPLACE items SET code=NULL WHERE id=2")
+        .await;
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+    assert_eq!(p.lines(ITEM_ROWS).await, ["x live"]);
+}
+
+/// A BEFORE INSERT trigger cannot predict the allocated id. Recursive
+/// triggers report the actual deletion after SQLite has chosen it.
+#[tokio::test]
+async fn recursive_triggers_capture_generated_keys_based_on_an_allocated_id() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT, title TEXT,
+                            slot INTEGER AS (id % 2) UNIQUE)",
+    ];
+    let world = World::new(20);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    let mut hub = Vec::new();
+    p.run("PRAGMA recursive_triggers = ON").await;
+    p.run("INSERT INTO items(code,title) VALUES ('x','old'), ('y','kept')")
+        .await;
+    p.push(&mut hub).await;
+    let removed = p.gid("items", 1).await;
+    world.later(5);
+    p.run("REPLACE INTO items(code,title) VALUES ('z','new')")
+        .await;
+    assert_eq!(p.lines(ITEM_ROWS).await, ["y kept", "z new"]);
+    let sent = p.push_in_steps(&mut hub, 1).await;
+    assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+}
+
+#[tokio::test]
+async fn allocated_ids_can_displace_rows_through_generated_keys() {
+    for mode in ["VIRTUAL", "STORED"] {
+        let table = format!(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, title TEXT,
+                bucket INTEGER AS /* id */ (([Id] % 2)),
+                slot INTEGER GENERATED ALWAYS AS (bucket + 1) {mode})"
+        );
+        let schema = &[
+            table.as_str(),
+            "CREATE UNIQUE INDEX slots ON items(title, slot) WHERE title IS NOT NULL",
+        ];
+        let world = World::new(21);
+        let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+        let mut hub = Vec::new();
+        p.run("PRAGMA recursive_triggers = OFF").await;
+        p.run("INSERT INTO items VALUES (1,'x','live'), (2,'y','other')")
+            .await;
+        p.push(&mut hub).await;
+        let removed = p.gid("items", 1).await;
+        world.later(5);
+        p.run("REPLACE INTO items(code,title) VALUES ('z','live')")
+            .await;
+        assert_eq!(p.lines(ITEM_ROWS).await, ["y other", "z live"]);
+        assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+        let sent = p.push_in_steps(&mut hub, 1).await;
+        assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+    }
+}
+
+#[tokio::test]
+async fn allocated_ids_can_displace_rows_through_expression_keys() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT, title TEXT)",
+        "CREATE UNIQUE INDEX digits ON items(length(id))",
+    ];
+    let world = World::new(22);
+    let mut peers = peers_in(&world, 2, schema, items).await;
+    let mut hub = Vec::new();
+    peers[0].run("PRAGMA recursive_triggers = OFF").await;
+    peers[0].run("INSERT INTO items VALUES (1,'x','old')").await;
+    settle(&mut peers, &mut hub).await;
+    let removed = peers[0].gid("items", 1).await;
+    world.later(5);
+    peers[0]
+        .run("REPLACE INTO items(code,title) VALUES ('z','new')")
+        .await;
+    let sent = peers[0].push_in_steps(&mut hub, 1).await;
+    assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["z new"]);
+}
+
+/// A generated display value depends on the allocated id and a default,
+/// but the unique search key depends only on code, through another column.
+#[tokio::test]
+async fn unrelated_generated_columns_do_not_turn_imports_into_table_scans() {
+    let schema = &[
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT, title TEXT NOT NULL DEFAULT 'live',
+            label TEXT AS (printf('%d,%s',id,title)),
+            normalized TEXT AS (lower([clean code])) UNIQUE,
+            [clean code] TEXT AS (trim(code)) STORED)",
+    ];
+    let world = World::new(23);
+    let mut p = peers_in(&world, 1, schema, items).await.remove(0);
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run("INSERT INTO items VALUES (1,' X ','old'), (2,'y','kept')")
+        .await;
+    let mut hub = Vec::new();
+    p.push(&mut hub).await;
+    let removed = p.gid("items", 1).await;
+    p.run("BEGIN").await;
+    let work = p.count_work().await;
+    p.run(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 500)
+           INSERT INTO items(code) SELECT 'code' || i FROM n",
+    )
+    .await;
+    support::lock(&mut p.conn).await.remove_progress_handler();
+    let thousands = work.load(Ordering::Relaxed);
+    assert!(
+        thousands < 500,
+        "500 inserts took {thousands} thousand VM instructions"
+    );
+    p.run("ROLLBACK").await;
+
+    world.later(5);
+    p.run("REPLACE INTO items(code,title) VALUES ('x',NULL)")
+        .await;
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+    let sent = p.push_in_steps(&mut hub, 1).await;
+    assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+}
+
+/// Forward references and quoted names must not hide a real dependency.
+/// The doubled quote exercises conservative capture for ambiguous tokens.
+#[tokio::test]
+async fn generated_keys_follow_defaults_through_quoted_columns() {
+    for intermediate in [r#""clean, code""#, r#""clean""code""#] {
+        let table = format!(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'x', title TEXT,
+                normalized TEXT AS (lower({intermediate})) UNIQUE,
+                {intermediate} TEXT AS (trim(/* ) , */ [CoDe])) STORED)"
+        );
+        let world = World::new(24);
+        let mut peers = peers_in(&world, 2, &[&table], items).await;
+        let mut hub = Vec::new();
+        peers[0].run("PRAGMA recursive_triggers = OFF").await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1,' X ','old'), (2,'y','new')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[0]
+            .run("UPDATE OR REPLACE items SET code=NULL WHERE id=2")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["x new"]);
+    }
+}
+
+/// The index folds a generated value again. Capture needs both the
+/// expression lookup and the fallback when a default changes its input.
+#[tokio::test]
+async fn unique_expressions_on_generated_columns_send_replacements() {
+    for mode in ["VIRTUAL", "STORED"] {
+        let table = format!(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'x', title TEXT,
+                [clean code] TEXT AS (trim(code)) {mode})"
+        );
+        let schema = &[
+            table.as_str(),
+            "CREATE UNIQUE INDEX codes ON items(title, lower([Clean Code])) WHERE title IS NOT NULL",
+        ];
+        for write in [
+            "INSERT OR REPLACE INTO items VALUES (2,'x','live')",
+            "UPDATE OR REPLACE items SET code=NULL WHERE id=2",
+        ] {
+            let world = World::new(25);
+            let mut peers = peers_in(&world, 2, schema, items).await;
+            let mut hub = Vec::new();
+            peers[0].run("PRAGMA recursive_triggers = OFF").await;
+            peers[0]
+                .run("INSERT INTO items VALUES (1,' X ','live'), (2,'y','live'), (3,'X','other')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            let removed = peers[0].gid("items", 1).await;
+            world.later(5);
+            let p = &mut peers[0];
+            p.run(write).await;
+            assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 2);
+            let sent = p.push_in_steps(&mut hub, 1).await;
+            assert!(sent.iter().any(|c| c.gid == removed && c.field == DELETED));
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, ITEM_ROWS).await,
+                ["X other", "x live"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn generated_columns_used_in_expressions_remain_unwritable_keys() {
+    let schema = &[
+        "CREATE TABLE tags(name TEXT, n TEXT GENERATED ALWAYS AS (trim(name)) UNIQUE)",
+        "CREATE UNIQUE INDEX folded ON tags(lower(n))",
+    ];
+    let registry = Registry::new(vec![
+        Collection::natural("tags", "tags", &["n"])
+            .field("n")
+            .field("name"),
+    ])
+    .unwrap();
+    refused(schema, registry).await;
+}
+
+/// Check the writing connection without installing, collecting pending
+/// edits or changing how the app handles same-key replacements.
+#[tokio::test]
+async fn replace_capture_reports_unsupported_indexes_and_stale_triggers() {
+    let mut p = Peer::bare(ITEMS, items()).await;
+    assert!(matches!(
+        p.replica.replace_capture(&mut p.conn).await,
+        Err(Error::NotInstalled)
+    ));
+    p.install().await;
+    p.run("PRAGMA recursive_triggers = OFF").await;
+    p.run("INSERT INTO items VALUES (1,'x','one')").await;
+    p.run("CREATE UNIQUE INDEX folded ON items(lower(title))")
+        .await;
+    p.run("CREATE UNIQUE INDEX z ON items(code, substr(title,1,2))")
+        .await;
+    p.run("CREATE UNIQUE INDEX [a b] ON items(abs(id)) WHERE title IS NOT NULL")
+        .await;
+    p.run("CREATE INDEX ordinary ON items(abs(id))").await;
+    p.run("CREATE TEMP TABLE other(id INTEGER)").await;
+    p.run("CREATE UNIQUE INDEX temp.ignored ON other(abs(id))")
+        .await;
+    let schema = p.int("PRAGMA schema_version").await;
+    p.run("PRAGMA query_only = ON").await;
+    let report = p.replica.replace_capture(&mut p.conn).await.unwrap();
+    assert!(!report.recursive_triggers);
+    assert_eq!(report.unsupported_indexes, ["a b", "z"]);
+    assert_eq!(report.stale_collections, ["items"]);
+    assert_eq!(p.int("PRAGMA recursive_triggers").await, 0);
+    assert_eq!(p.int("PRAGMA schema_version").await, schema);
+    assert_eq!(p.int("SELECT count(*) FROM fongo_dirty").await, 1);
+    p.run("PRAGMA query_only = OFF").await;
+    p.install().await;
+    p.run("PRAGMA recursive_triggers = ON").await;
+    let current = p.replica.replace_capture(&mut p.conn).await.unwrap();
+    assert!(current.recursive_triggers);
+    assert_eq!(current.unsupported_indexes, report.unsupported_indexes);
+    assert!(current.stale_collections.is_empty());
+    p.run("DROP INDEX z").await;
+    p.run("DROP INDEX [a b]").await;
+    let supported = p.replica.replace_capture(&mut p.conn).await.unwrap();
+    assert!(supported.unsupported_indexes.is_empty());
+    assert!(supported.stale_collections.is_empty());
+    p.suspend().await;
+    assert!(matches!(
+        p.replica.replace_capture(&mut p.conn).await,
+        Err(Error::Suspended)
+    ));
+}
+
+/// A child created offline needs a parent that the other device deleted.
+/// Its reference does not imply ownership, so deleting the parent must
+/// wait instead of letting SQLite cascade through the child.
+#[tokio::test]
+async fn a_required_reference_holds_the_delete_until_reassigned() {
+    let schema = &[
+        "CREATE TABLE parents(id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE children(id INTEGER PRIMARY KEY,
+            parent INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("parents", "parents", "id").field("name"),
+            Collection::minted("children", "children", "id").reference("parent", "parents"),
+        ])
+        .unwrap()
+    };
+    let world = World::new(26);
+    let mut peers = peers_in(&world, 2, schema, registry).await;
+    let mut hub = Vec::new();
+    peers[0].run("INSERT INTO parents VALUES (1,'old')").await;
+    settle(&mut peers, &mut hub).await;
+    let old = peers[0].gid("parents", 1).await;
+    world.later(5);
+    peers[0].run("INSERT INTO children VALUES (1,1)").await;
+    peers[0].push(&mut hub).await;
+    let child = peers[0].gid("children", 1).await;
+    peers[1].run("DELETE FROM parents").await;
+    peers[1].push(&mut hub).await;
+    let joined = "SELECT name FROM children JOIN parents ON parent=parents.id";
+    for _ in 0..2 {
+        let kept = peers[0].pull(&hub).await;
+        let absent = peers[1].pull(&hub).await;
+        assert_eq!(kept.waiting, 2, "{kept:?}");
+        assert_eq!(absent.waiting, 1, "{absent:?}");
+        assert!(
+            kept.held
+                .iter()
+                .any(|row| row.gid == old && row.reason == Some(HeldReason::StillReferenced)),
+            "{kept:?}"
+        );
+        for applied in [&kept, &absent] {
+            assert!(
+                applied.held.iter().any(|row| row.gid == child
+                    && row.reason
+                        == Some(HeldReason::Sqlite {
+                            code: libsqlite3_sys::SQLITE_CONSTRAINT_NOTNULL
+                        })),
+                "{applied:?}"
+            );
+        }
+        assert_eq!(peers[0].lines(joined).await, ["old"]);
+        assert!(peers[1].lines(joined).await.is_empty());
+    }
+    world.later(5);
+    peers[0].run("INSERT INTO parents VALUES (2,'new')").await;
+    peers[0].run("UPDATE children SET parent=2").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, joined).await, ["new"]);
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT name FROM parents").await,
+        ["new"]
+    );
+    for p in &mut peers {
+        assert!(p.apply(&[]).await.held.is_empty());
+        assert_eq!(p.gid("children", 1).await, child);
+    }
+}
+
+/// A self-reference vanishes with the deleted row. A second row in the
+/// same table must still block deletion until its own write succeeds.
+#[tokio::test]
+async fn a_self_reference_does_not_hide_another_row_blocking_a_delete() {
+    let schema = &[
+        "CREATE TABLE nodes(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES nodes(id) ON DELETE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("nodes", "nodes", "id").reference("parent", "nodes"),
+        ])
+        .unwrap()
+    };
+    let world = World::new(27);
+    let mut peers = peers_in(&world, 2, schema, registry).await;
+    let mut hub = Vec::new();
+    peers[0].run("INSERT INTO nodes VALUES (1,1)").await;
+    settle(&mut peers, &mut hub).await;
+    let root = peers[0].gid("nodes", 1).await;
+    peers[0].run("INSERT INTO nodes VALUES (2,1)").await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    peers[1]
+        .run(
+            "CREATE TRIGGER keep_parent BEFORE UPDATE OF parent ON nodes
+        WHEN NEW.parent IS NULL BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .await;
+    peers[0]
+        .run("UPDATE nodes SET parent=NULL WHERE id=2")
+        .await;
+    peers[0].run("DELETE FROM nodes WHERE id=1").await;
+    peers[0].push(&mut hub).await;
+    let held = peers[1].pull(&hub).await;
+    assert!(
+        held.held
+            .iter()
+            .any(|row| row.gid == root && row.reason == Some(HeldReason::StillReferenced)),
+        "{held:?}"
+    );
+    assert_eq!(peers[1].int("SELECT count(*) FROM nodes").await, 2);
+    peers[1].run("DROP TRIGGER keep_parent").await;
+    assert!(peers[1].apply(&[]).await.held.is_empty());
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT coalesce(parent,'none') FROM nodes").await,
+        ["none"]
+    );
 }

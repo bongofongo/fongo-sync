@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use fongo_sync_sqlite::core::{Change, Gid, Strategy as Merge, Value};
 use fongo_sync_sqlite::{
-    Applied, Collection, Conflict, Error, Held, LocalDefault, Registry, Replica, Resume,
+    Applied, Collection, Conflict, Error, Held, HeldReason, LocalDefault, Registry, Replica, Resume,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -1621,7 +1621,9 @@ async fn the_application_resolves_what_the_kernel_reports_waiting() {
             collection: "books".into(),
             gid: theirs,
             key: None,
-            reason: None,
+            reason: Some(HeldReason::Sqlite {
+                code: libsqlite3_sys::SQLITE_CONSTRAINT_UNIQUE
+            }),
         }]
     );
     let replica = peers[1].replica.clone();
@@ -2195,5 +2197,100 @@ async fn a_child_keyed_by_its_parents_rowid_follows_the_parent_through_a_merge()
     assert_eq!(books.len(), 3, "{books:#?}");
     for peer in peers.iter_mut() {
         assert_eq!(count(peer, "SELECT count(*) FROM blurbs").await, 1);
+    }
+}
+
+/// The new shelf needs the old one's name, the book needs the new shelf, and the old
+/// shelf cannot go until the book moves. Neither name nor reference can be parked at NULL.
+#[tokio::test]
+async fn a_required_owner_cycle_keeps_the_book_until_the_new_shelf_is_renamed() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT,
+            shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id")
+                .field("name")
+                .identity(&["name"]),
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .owner("shelf_id", "shelves"),
+        ])
+        .unwrap()
+    };
+    let mut peers = [
+        Peer::with(&schema, registry()).await,
+        Peer::with(&schema, registry()).await,
+    ];
+    let mut hub = Vec::new();
+    peers[0].run("INSERT INTO shelves VALUES (1, 'read')").await;
+    peers[0]
+        .run("INSERT INTO books VALUES (1, 'Middlemarch', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    let book = peers[1].gid("books", 1).await;
+    let old = peers[1].gid("shelves", 1).await;
+
+    for sql in [
+        "INSERT INTO shelves VALUES (2, 'temporary')",
+        "UPDATE books SET shelf_id = 2",
+        "DELETE FROM shelves WHERE id = 1",
+        "UPDATE shelves SET name = 'read'",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let new = peers[0].gid("shelves", 2).await;
+    assert_ne!(old, new);
+    let query =
+        "SELECT title || ' on ' || name FROM books JOIN shelves ON shelves.id = books.shelf_id";
+    for _ in 0..2 {
+        let applied = peers[1].pull(&hub).await;
+        assert_eq!(applied.waiting, 3, "{applied:?}");
+        assert_eq!(applied.held.len(), 3);
+        assert!(
+            applied
+                .held
+                .iter()
+                .all(|row| row.reason == Some(HeldReason::ConstraintCycle)),
+            "{applied:?}"
+        );
+        for (collection, gid, key) in [
+            ("books", book, Some("[1]")),
+            ("shelves", old, Some("[1]")),
+            ("shelves", new, None),
+        ] {
+            assert!(
+                applied.held.iter().any(|row| row.collection == collection
+                    && row.gid == gid
+                    && row.key.as_deref() == key),
+                "{applied:?}"
+            );
+        }
+        assert!(applied.touched.is_empty());
+        assert_eq!(peers[1].lines(query).await, ["Middlemarch on read"]);
+        assert_eq!(peers[1].gid("books", 1).await, book);
+        assert_eq!(peers[1].gid("shelves", 1).await, old);
+    }
+    let sent = hub.len();
+    peers[1].push(&mut hub).await;
+    assert_eq!(hub.len(), sent);
+
+    // Once the move has reached the other replica, the original name is free again.
+    for name in ["finished", "read"] {
+        peers[0]
+            .run(&format!("UPDATE shelves SET name = '{name}'"))
+            .await;
+        settle(&mut peers, &mut hub).await;
+        for peer in &mut peers {
+            peer.settled().await;
+            assert_eq!(peer.lines(query).await, [format!("Middlemarch on {name}")]);
+            assert_eq!(peer.gid("books", 1).await, book);
+            let shelves = peer.ids("shelves").await;
+            assert_eq!(shelves.len(), 1);
+            assert_eq!(peer.gid("shelves", shelves[0]).await, new);
+        }
     }
 }

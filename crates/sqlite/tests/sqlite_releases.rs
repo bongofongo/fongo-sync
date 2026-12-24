@@ -13,13 +13,15 @@
 //!    sends; the second takes it and edits rows of the pairs. Both show the same rows, the ones
 //!    the application kept, with its edits on the rows it made them to, and hold one record for
 //!    each row under its key.
-//! 4. Under fifteen digits both refuse again, changing nothing.
+//! 4. Under fifteen digits each device edits two rows that share a single dirty mark.
+//!    Both refuse sync and preserve those marks.
+//! 5. Back under 3.54.1, collect and apply recover both pairs without another install.
 
 mod support;
 
 use std::str::FromStr;
 
-use fongo_sync_sqlite::core::Change;
+use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
@@ -117,23 +119,21 @@ impl Device {
         .await
     }
 
-    /// Everything the kernel holds, as text, to tell whether a refused call changed any of it.
+    /// Snapshot the schema and every application and kernel row. Keep the
+    /// storage types and exact values, including blobs and adjacent reals.
     async fn held(&mut self) -> Vec<String> {
+        let mut tables = self
+            .lines("SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY name")
+            .await;
+        tables.push("sqlite_schema".into());
         let mut out = Vec::new();
-        for table in [
-            "fongo_ids",
-            "fongo_dirty",
-            "fongo_meta",
-            "fongo_shadow",
-            "fongo_outbox",
-        ] {
-            out.extend(
-                self.lines(&format!(
-                    "SELECT '{table} ' || quote(json_array(*)) FROM (SELECT * FROM {table}) ORDER BY 1"
-                ))
-                .await,
-            );
+        for table in tables {
+            let sql = format!("SELECT * FROM main.{}", support::quoted(&table));
+            for row in support::rows(&mut self.conn, &sql, &[]).await {
+                out.push(format!("{table} {row:?}"));
+            }
         }
+        out.sort_unstable();
         out
     }
 
@@ -151,8 +151,8 @@ impl Device {
         keys == rows
     }
 
-    /// An install refuses with [`Error::RealKeys`], and so does a collect where a row is marked;
-    /// neither changes anything.
+    /// Refusing install, collection of marked rows or an incoming change
+    /// must leave the database untouched after each call.
     async fn refuses(&mut self) {
         let before = self.held().await;
         let installed = self.replica.install(&mut self.conn).await;
@@ -160,6 +160,7 @@ impl Device {
             matches!(&installed, Err(Error::RealKeys { .. })),
             "install answered {installed:?}"
         );
+        assert_eq!(self.held().await, before, "install changed the database");
         let marked = !self.lines("SELECT key FROM fongo_dirty").await.is_empty();
         let collected = self.replica.collect(&mut self.conn).await;
         assert!(
@@ -170,12 +171,92 @@ impl Device {
             },
             "collect answered {collected:?}"
         );
-        assert_eq!(self.held().await, before);
+        assert_eq!(self.held().await, before, "collect changed the database");
+
+        let x = Value::Real(42.25);
+        let gid = Gid::derive("p", std::slice::from_ref(&x));
+        let changes = [
+            (DELETED, Value::Int(0)),
+            ("x", x),
+            ("label", Value::Text("remote".into())),
+        ]
+        .map(|(field, value)| Change {
+            collection: "p".into(),
+            gid,
+            field: field.into(),
+            value,
+            clock: Hlc {
+                wall_ms: 1_700_000_000_000,
+                counter: 0,
+                node: Gid::derive("remote", &[]),
+            },
+        });
+        let applied = self.replica.apply(&mut self.conn, &changes).await;
+        assert!(
+            matches!(applied, Err(Error::RealKeys { .. })),
+            "apply answered {applied:?}"
+        );
+        assert_eq!(self.held().await, before, "apply changed the database");
     }
 }
 
 async fn alike(d: &mut Device) -> bool {
     d.lines("SELECT json_array(0.1 + 0.2)").await == ["[0.30000000000000004]"]
+}
+
+#[tokio::test]
+async fn snapshot_detects_changes_even_when_row_counts_stay_the_same() {
+    let mut device = Device {
+        conn: SqliteConnectOptions::new()
+            .in_memory(true)
+            .connect()
+            .await
+            .unwrap(),
+        replica: Replica::new(registry()),
+    };
+    device
+        .run("CREATE TABLE fongo_meta (value); INSERT INTO fongo_meta VALUES (x'00')")
+        .await;
+    let before = device.held().await;
+    device.run("UPDATE fongo_meta SET value = x'01'").await;
+    assert_ne!(device.held().await, before);
+    device
+        .run("CREATE TABLE p (x REAL); INSERT INTO p VALUES (0.3)")
+        .await;
+    let before = device.held().await;
+    device.run("UPDATE p SET x = 0.1 + 0.2").await;
+    assert_ne!(device.held().await, before);
+}
+
+/// Two releases can print reals alike. Check the actual connection against
+/// the requested amalgamation even on a host with its own SQLite installed.
+async fn check_source(conn: &mut SqliteConnection) {
+    let Some(header) = std::env::var_os("FONGO_SQLITE_HEADER") else {
+        return;
+    };
+    let text = std::fs::read_to_string(header).expect("read the requested sqlite3.h");
+    let expected = text
+        .lines()
+        .find_map(|line| {
+            let definition = line.strip_prefix("#define SQLITE_SOURCE_ID ")?;
+            definition.split('"').nth(1)
+        })
+        .expect("SQLITE_SOURCE_ID in sqlite3.h");
+    let linked: String = sqlx::query_scalar("SELECT sqlite_source_id()")
+        .fetch_one(conn)
+        .await
+        .unwrap();
+    assert_eq!(linked, expected, "linked SQLite differs from SQLITE_SRC");
+}
+
+#[tokio::test]
+async fn the_linked_sqlite_matches_the_requested_source() {
+    let mut conn = SqliteConnectOptions::new()
+        .in_memory(true)
+        .connect()
+        .await
+        .unwrap();
+    check_source(&mut conn).await;
 }
 
 /// Two devices exchanging everything until neither sends more.
@@ -226,6 +307,7 @@ async fn stage() {
         .parse()
         .unwrap();
     let (mut u, mut v) = (Device::open("u").await, Device::open("v").await);
+    check_source(&mut u.conn).await;
     assert_eq!(
         alike(&mut u).await,
         stage % 2 == 1,
@@ -271,6 +353,31 @@ async fn stage() {
         4 => {
             u.refuses().await;
             v.refuses().await;
+            u.run(
+                "UPDATE p SET label = 'a3' WHERE label = 'a2!';
+                   UPDATE p SET label = 'b3' WHERE label = 'b2!'",
+            )
+            .await;
+            v.run(
+                "DELETE FROM m WHERE label = 'ma!';
+                   UPDATE m SET label = 'mb3' WHERE label = 'mb2!'",
+            )
+            .await;
+            let marks = "SELECT collection || key FROM fongo_dirty";
+            assert_eq!(u.lines(marks).await, ["p[0.3]"]);
+            assert_eq!(v.lines(marks).await, [r#"m["a",0.3,1]"#]);
+            u.refuses().await;
+            v.refuses().await;
+        }
+        5 => {
+            assert_ne!(u.rows().await, v.rows().await);
+            settle(&mut u, &mut v).await;
+            assert_eq!(u.rows().await, v.rows().await);
+            assert_eq!(
+                u.labels().await,
+                ["mb3", "md!", "b3", "a3", "g", "h", "f", "e2!", "d!"]
+            );
+            assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
         }
         _ => panic!("no stage {stage}"),
     }

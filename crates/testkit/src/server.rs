@@ -252,15 +252,18 @@ struct State {
     arrived: usize,
     requests: usize,
     endpoints: Vec<Endpoint>,
+    // Keep fault scheduling independent of the length of the request log.
+    counts: BTreeMap<Endpoint, usize>,
 
     horizon: Option<usize>,
     hang_at: Option<usize>,
     hold_at: Option<usize>,
-    hold_on: Option<Endpoint>,
+    hold_on: Option<(Endpoint, usize)>,
     lose_answer_at: Option<usize>,
     drop_at: Option<(Endpoint, usize)>,
     unreachable_at: Option<(Endpoint, usize)>,
     reset_after: Option<(Endpoint, usize)>,
+    cut_http_body: Option<(Endpoint, usize, usize)>,
     refuse_appends: Option<ErrorCode>,
     refuse_adds: Option<ErrorCode>,
     refuse_files: Option<(u16, String)>,
@@ -287,6 +290,7 @@ impl Default for State {
             arrived: 0,
             requests: 0,
             endpoints: Vec::new(),
+            counts: BTreeMap::new(),
             horizon: None,
             hang_at: None,
             hold_at: None,
@@ -295,6 +299,7 @@ impl Default for State {
             drop_at: None,
             unreachable_at: None,
             reset_after: None,
+            cut_http_body: None,
             refuse_appends: None,
             refuse_adds: None,
             refuse_files: None,
@@ -476,7 +481,7 @@ impl TestServer {
 
     /// Requests so far to `endpoint`.
     pub fn count(&self, endpoint: Endpoint) -> usize {
-        self.with(|s| s.endpoints.iter().filter(|e| **e == endpoint).count())
+        self.with(|s| s.count(endpoint))
     }
 
     /// The libraries created, in no order.
@@ -667,7 +672,7 @@ impl TestServer {
     /// the transport fails as on a connection reset.
     pub fn drop_at(&self, endpoint: Endpoint, n: usize) {
         self.with(|s| {
-            let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            let seen = s.count(endpoint);
             s.drop_at = Some((endpoint, seen + n));
         });
     }
@@ -677,7 +682,7 @@ impl TestServer {
     /// refused.
     pub fn unreachable_at(&self, endpoint: Endpoint, n: usize) {
         self.with(|s| {
-            let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            let seen = s.count(endpoint);
             s.unreachable_at = Some((endpoint, seen + n));
         });
     }
@@ -686,9 +691,23 @@ impl TestServer {
     /// transport fails as on a connection reset, so the device does not learn that it was.
     pub fn reset_after(&self, endpoint: Endpoint, n: usize) {
         self.with(|s| {
-            let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            let seen = s.count(endpoint);
             s.reset_after = Some((endpoint, seen + n));
         });
+    }
+
+    /// On the `n`-th HTTP response for `endpoint` from now, announce the full
+    /// content length but send at most `bytes` of the body before closing.
+    /// Counts responses as they become ready, across all [`Self::serve`]
+    /// listeners. Direct transport calls and lost replies do not count.
+    /// [`Self::behave`] cancels a pending cut.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is zero. Responses are counted from one.
+    pub fn cut_http_body(&self, endpoint: Endpoint, n: usize, bytes: usize) {
+        assert!(n > 0, "responses are counted from one");
+        self.with(|s| s.cut_http_body = Some((endpoint, n, bytes)));
     }
 
     /// The `n`-th request to arrive from now on, counted from 1, waits until
@@ -699,7 +718,19 @@ impl TestServer {
 
     /// The next request to `endpoint` waits until [`TestServer::release`].
     pub fn hold_on(&self, endpoint: Endpoint) {
-        self.with(|s| s.hold_on = Some(endpoint));
+        self.hold_nth_on(endpoint, 1);
+    }
+
+    /// Holds the `n`-th arrival at `endpoint` from now until [`TestServer::release`].
+    /// Other endpoints do not count. For example, hold the second chunk download
+    /// to stop a transfer after it has saved the first chunk.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is zero. Arrivals are counted from one.
+    pub fn hold_nth_on(&self, endpoint: Endpoint, n: usize) {
+        assert!(n > 0, "arrivals are counted from one");
+        self.with(|s| s.hold_on = Some((endpoint, n)));
     }
 
     /// Returns once the held request has arrived.
@@ -787,6 +818,7 @@ impl TestServer {
             s.drop_at = None;
             s.unreachable_at = None;
             s.reset_after = None;
+            s.cut_http_body = None;
             s.refuse_appends = None;
             s.refuse_adds = None;
             s.refuse_files = None;
@@ -801,14 +833,14 @@ impl TestServer {
     /// connection closed with no answer, so that its thread ends.
     pub fn serve(&self) -> std::io::Result<HttpServer> {
         let server = self.clone();
-        crate::http::serve(move |request| server.answer_http(request))
+        crate::http::serve_limited(move |request| server.answer_http(request))
     }
 
-    fn answer_http(&self, request: HttpRequest) -> Option<HttpResponse> {
+    fn answer_http(&self, request: HttpRequest) -> Option<(HttpResponse, usize)> {
         let method = match request.method.as_str() {
             "GET" => Method::Get,
             "POST" => Method::Post,
-            _ => return Some(to_http(refusal(ErrorCode::MethodNotAllowed))),
+            _ => return Some((to_http(refusal(ErrorCode::MethodNotAllowed)), usize::MAX)),
         };
         let known = [
             HEADER_DEVICE,
@@ -831,7 +863,22 @@ impl TestServer {
             headers,
             body: request.body,
         };
-        block_on_for(self.send(request), GIVE_UP)?.ok().map(to_http)
+        let endpoint = Endpoint::of(&request);
+        let response = block_on_for(self.send(request), GIVE_UP)?.ok()?;
+        let limit = self.with(|s| {
+            if let Some((wanted, remaining, bytes)) = &mut s.cut_http_body
+                && *wanted == endpoint
+            {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    let limit = *bytes;
+                    s.cut_http_body = None;
+                    return limit;
+                }
+            }
+            usize::MAX
+        });
+        Some((to_http(response), limit))
     }
 }
 
@@ -849,9 +896,14 @@ impl Transport for TestServer {
         let released = self.hold.released.notified();
         let hold = self.with(|s| {
             s.arrived += 1;
-            if s.hold_on == Some(endpoint) {
-                s.hold_on = None;
-                s.hold_at = Some(s.arrived);
+            if let Some((wanted, remaining)) = &mut s.hold_on
+                && *wanted == endpoint
+            {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    s.hold_on = None;
+                    s.hold_at = Some(s.arrived);
+                }
             }
             s.hold_at == Some(s.arrived)
         });
@@ -863,7 +915,9 @@ impl Transport for TestServer {
         let response = self.with(|s| {
             s.requests += 1;
             s.endpoints.push(endpoint);
-            let nth = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            let count = s.counts.entry(endpoint).or_default();
+            *count += 1;
+            let nth = *count;
             if s.drop_at == Some((endpoint, nth)) {
                 return Some(Err(TransportError::new("connection reset")));
             }
@@ -994,6 +1048,10 @@ fn record(
 }
 
 impl State {
+    fn count(&self, endpoint: Endpoint) -> usize {
+        self.counts.get(&endpoint).copied().unwrap_or(0)
+    }
+
     fn now(&self) -> u64 {
         self.clock.unwrap_or_else(|| {
             SystemTime::now()

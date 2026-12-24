@@ -10,7 +10,12 @@
 //!   application's [`CredentialStore`] and stored before the server is asked; [`Library::remake`]
 //!   and [`Library::follow`], which move a library to one made anew, as when the server deleted
 //!   the one it synced with, keeping every row's identity; and [`Library::purge`], which clears
-//!   the fields naming files of deleted rows in paced steps.
+//!   the fields naming files of deleted rows in paced steps. [`Library::rescan`] recovers local
+//!   writes that bypassed capture before the next sync.
+//! - [`Library::upload`], [`Library::download`] and [`Library::fetch`] transfer attachments on
+//!   their own database connections alongside sync. [`Library::file_status`] reads attachment
+//!   queues for a list of files. After a restart, [`Library::recover_downloads`] checks partial
+//!   files offline in pages.
 //! - [`IdentityFile`]: a [`CredentialStore`] in one file of the library's state directory, with
 //!   the secrets in a [`Keychain`] where one takes them; the system's own is
 //!   `SystemKeychain`, with the feature `system-keychain`.
@@ -27,6 +32,9 @@
 //!
 //! This crate uses tokio's timer.
 
+mod attachments;
+#[cfg(unix)]
+mod directory;
 mod fence;
 mod hosted;
 mod identity;
@@ -39,7 +47,11 @@ mod pacer;
 mod purge;
 mod round;
 mod schedule;
+mod temporary;
 
+pub use attachments::TRANSFER_LOCK_FILE;
+#[cfg(unix)]
+pub use directory::{DirectoryId, DirectoryPartial, DirectoryReader, DirectoryStore};
 pub use fence::Refused;
 pub use hosted::{
     Grant, HostedSite, Link, LinkAbandoned, LinkPolled, LinkSeen, LinkStage, LinkStarted,
@@ -53,8 +65,8 @@ pub use identity::{
 pub use keychain::SystemKeychain;
 pub use keychain::{Keychain, KeychainError, MemoryKeychain};
 pub use library::{
-    BoxError, Config, Hooks, Library, Migrations, OPEN_STEP_ROWS, OpenError, Opened, Problem,
-    Settled,
+    BoxError, Config, Hooks, Library, Migrations, NewerSchema, OPEN_STEP_ROWS, OpenError, Opened,
+    Problem, Settled,
 };
 pub use membership::{CredentialStore, Identity, MembershipError, Peeked, Purpose, Registration};
 pub use moving::Remake;

@@ -207,16 +207,21 @@ async fn mapping(
     Ok(out)
 }
 
-/// Triggers that log each row made at a key, by an insert or by an update moving it there.
+/// Log departures so an insert at an occupied key counts as an edit unless
+/// we saw the prior row leave. With recursive triggers off, same-key REPLACE
+/// fires an insert trigger alone. A separate DELETE and INSERT fires both.
 async fn witness(conn: &mut SqliteConnection, replica: &Replica) -> Result<(), String> {
     let mut sql = vec![
-        "CREATE TABLE IF NOT EXISTS ledger_made (collection TEXT, key TEXT)".to_string(),
+        "CREATE TABLE IF NOT EXISTS ledger_left (collection TEXT, key TEXT)".to_string(),
         "CREATE TABLE IF NOT EXISTS ledger_written \
          (collection TEXT, key TEXT, n INTEGER, lo INTEGER, hi INTEGER, \
           PRIMARY KEY (collection, key))"
             .to_string(),
         "CREATE TABLE IF NOT EXISTS ledger_clock (id INTEGER PRIMARY KEY, ms INTEGER)".to_string(),
-        "INSERT OR IGNORE INTO ledger_clock VALUES (0, NULL)".to_string(),
+        // Observe application writes only. Even a test trigger's clock
+        // update contributes to SQLite's total_changes after an ABORT,
+        // turning a clean refusal into a possible partial write.
+        "DELETE FROM ledger_clock".to_string(),
     ];
     // Statements in the triggers meet no conflict: a conflict clause of the application's
     // statement, such as OR IGNORE, would override theirs.
@@ -224,6 +229,7 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) -> Result<(), S
     // capture triggers, which were made later and so fire first: the capture's reading lies
     // between the two.
     let now = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+    let watching = "EXISTS (SELECT 1 FROM ledger_clock)";
     for c in replica.registry().collections() {
         let key = |row: &str| {
             let parts: Vec<String> = support::key_columns(c)
@@ -232,10 +238,10 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) -> Result<(), S
                 .collect();
             format!("json_array({})", parts.join(", "))
         };
-        let made = format!(
-            "INSERT INTO ledger_made VALUES ('{}', {});",
+        let left = format!(
+            "INSERT INTO ledger_left VALUES ('{}', {});",
             c.name,
-            key("NEW")
+            key("OLD")
         );
         let wrote = |row: &str| {
             format!(
@@ -258,7 +264,7 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) -> Result<(), S
         let of = format!("UPDATE OF {}", synced.join(", "));
         for event in ["INSERT", of.as_str(), "DELETE"] {
             sql.push(format!(
-                "CREATE TRIGGER IF NOT EXISTS ledger_{}_b{} BEFORE {event} ON {} BEGIN \
+                "CREATE TRIGGER IF NOT EXISTS ledger_{}_b{} BEFORE {event} ON {} WHEN {watching} BEGIN \
                  UPDATE ledger_clock SET ms = {now} WHERE id = 0; END",
                 c.name,
                 event[..1].to_lowercase(),
@@ -266,26 +272,26 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) -> Result<(), S
             ));
         }
         sql.push(format!(
-            "CREATE TRIGGER IF NOT EXISTS ledger_{}_ai AFTER INSERT ON {} BEGIN {made} {} END",
+            "CREATE TRIGGER IF NOT EXISTS ledger_{}_ai AFTER INSERT ON {} WHEN {watching} BEGIN {} END",
             c.name,
             q(&c.table),
             wrote("NEW")
         ));
         sql.push(format!(
-            "CREATE TRIGGER IF NOT EXISTS ledger_{}_aw AFTER {of} ON {} BEGIN {} {} END",
+            "CREATE TRIGGER IF NOT EXISTS ledger_{}_aw AFTER {of} ON {} WHEN {watching} BEGIN {} {} END",
             c.name,
             q(&c.table),
             wrote("OLD"),
             wrote("NEW")
         ));
         sql.push(format!(
-            "CREATE TRIGGER IF NOT EXISTS ledger_{}_ad AFTER DELETE ON {} BEGIN {} END",
+            "CREATE TRIGGER IF NOT EXISTS ledger_{}_ad AFTER DELETE ON {} WHEN {watching} BEGIN {left} {} END",
             c.name,
             q(&c.table),
             wrote("OLD")
         ));
         sql.push(format!(
-            "CREATE TRIGGER IF NOT EXISTS ledger_{}_au AFTER UPDATE ON {} WHEN {} <> {} BEGIN {made} END",
+            "CREATE TRIGGER IF NOT EXISTS ledger_{}_au AFTER UPDATE ON {} WHEN {watching} AND {} <> {} BEGIN {left} END",
             c.name,
             q(&c.table),
             key("OLD"),
@@ -365,12 +371,17 @@ impl Book {
                 })
                 .collect();
         let now = rows_now(conn, replica).await?;
-        let made: BTreeSet<(String, String)> =
-            read(conn, "SELECT collection, key FROM ledger_made")
+        let left: BTreeSet<(String, String)> =
+            read(conn, "SELECT collection, key FROM ledger_left")
                 .await?
                 .iter()
                 .map(|r| (support::text(&r[0]), support::text(&r[1])))
                 .collect();
+        let made: BTreeSet<_> = now
+            .keys()
+            .filter(|at| !self.rows.contains_key(*at) || left.contains(*at))
+            .cloned()
+            .collect();
         let minted = |c: &str| {
             replica
                 .registry()
@@ -577,6 +588,14 @@ impl Book {
             .filter(|p| p.act == Act::Made)
             .map(|p| (p.collection.clone(), p.key.clone()))
             .collect();
+        // An edit naming a row deleted before collection sends NULL, even
+        // if the ledger still has that key's mapping from the previous step.
+        let deleted: BTreeSet<_> = self
+            .pending
+            .iter()
+            .filter(|p| matches!(p.act, Act::Deleted(_)))
+            .map(|p| (p.collection.clone(), p.key.clone()))
+            .collect();
         // Rows the step removed name their entities first: each must find one this send makes,
         // where a row kept for an older entity may have none. Edits come last, in the order they
         // were written, so each takes its own bundle and not a later-written one's.
@@ -619,6 +638,8 @@ impl Book {
                         // entity the step sent for it.
                         let named = if fresh.contains(&at) {
                             now.or_else(|| made_at.get(&at).copied())
+                        } else if deleted.contains(&at) {
+                            None
                         } else {
                             held.or(now)
                         };
@@ -1075,7 +1096,14 @@ impl Book {
         }
         self.rows = now;
         self.gids = gids;
-        super::execute(conn, &["DELETE FROM ledger_made".to_string()]).await
+        super::execute(
+            conn,
+            &[
+                "DELETE FROM ledger_left".to_string(),
+                "INSERT OR IGNORE INTO ledger_clock VALUES (0, NULL)".to_string(),
+            ],
+        )
+        .await
     }
 
     /// Every alias this step made joins two gids an identity clash makes one: in the model of
@@ -1183,7 +1211,7 @@ fn same(merge: &Merge, cell: &Cell, value: &Value) -> bool {
         (Cell::Plain(a), b) => a.total_cmp(b) == Ordering::Equal,
         (Cell::Ref(a), Value::Ref(b)) => canonical(a) == canonical(b),
         (Cell::Ref(_), _) => false,
-        (Cell::Unknown, _) => false,
+        (Cell::Unknown, v) => *v == Value::Null,
     }
 }
 

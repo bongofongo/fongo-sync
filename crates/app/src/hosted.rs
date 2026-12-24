@@ -618,6 +618,7 @@ impl<H: Hooks> Library<H> {
                 }
                 identity.credentials.library_id()
             } else {
+                self.check_registration_schema(&mut conn).await?;
                 drop_next(store).await?;
                 let stored = store.load().await.map_err(MembershipError::Store)?;
                 if let Some(stored) = &stored {
@@ -906,8 +907,9 @@ impl<H: Hooks> Library<H> {
 
     /// The device's link to a hosted site, if it has one or one is under way: the site, and
     /// where the link stands. `None` when nothing is linked. Never waits for a poll in progress,
-    /// and reads the store only through [`CredentialStore::peek`], so that a keychain is not
-    /// asked.
+    /// and uses [`CredentialStore::peek`] and [`CredentialStore::peek_next`] so a store
+    /// can answer without asking a keychain. A failure to read either identity is
+    /// [`MembershipError::Store`], since a pending link can belong to either one.
     pub async fn link_status<S: CredentialStore>(
         &self,
         store: &S,
@@ -915,7 +917,7 @@ impl<H: Hooks> Library<H> {
         let Some(own) = store.peek().await.map_err(MembershipError::Store)? else {
             return Ok(None);
         };
-        let next = store.peek_next().await.ok().flatten();
+        let next = store.peek_next().await.map_err(MembershipError::Store)?;
         let shown = self
             .shown
             .lock()
@@ -1192,6 +1194,7 @@ impl<H: Hooks> Library<H> {
         if identity.purpose != Purpose::Create {
             return Err(MembershipError::NotLinked);
         }
+        self.check_registration_schema(&mut conn).await?;
         let token = self
             .token_for(site, store, &identity, &grant, false)
             .await?;
@@ -1227,9 +1230,7 @@ impl<H: Hooks> Library<H> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
-        if !self.installed(&mut conn).await? {
-            return Err(MembershipError::Off);
-        }
+        self.check_move(&mut conn).await?;
         let current = store
             .load()
             .await

@@ -3,7 +3,7 @@
 //! a stream.
 //!
 //! A sync is due at the first ask after the scheduler is made, as when the library opens; when
-//! something changed elsewhere ([`Scheduler::notified`]); once local writes settle
+//! the application requests prompt delivery ([`Scheduler::notified`]); once local writes settle
 //! ([`SchedulePolicy::settle`] after the last, or [`SchedulePolicy::max_wait`] after the first
 //! while writes go on); every [`SchedulePolicy::interval`] otherwise, to bring in what other
 //! devices sent; and, after a failure, once its back-off has passed. A refusal that stands
@@ -12,7 +12,8 @@
 //!
 //! What the scheduler knows is held in memory, and a copy of what must survive a restart, the
 //! per-device setting among it, in a file of the state directory the application gives, written
-//! whole: a temporary file, synced, then renamed. Every change is made under a short lock on a
+//! whole by syncing a temporary file and renaming it. On Unix the scheduler then syncs the
+//! directory. Every change is made under a short lock on a
 //! file beside it, after taking in what a scheduler in another process wrote there since this one
 //! last read or wrote it, and written past it, so that two processes of one library, such as a
 //! background service and the application's window, lose neither's changes. A copy that could
@@ -27,8 +28,8 @@
 
 use std::fs::TryLockError;
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +40,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx::SqliteConnection;
 use tokio::sync::watch;
+
+/// A stored job must use the library selected with its transport.
+pub(crate) struct StoredTurn<'a, E> {
+    mutex: &'a tokio::sync::Mutex<()>,
+    library: LibraryId,
+    changed: fn() -> E,
+}
+
+impl<E> StoredTurn<'_, E> {
+    fn stale(&self, state: &State) -> bool {
+        !state.still_on(self.library)
+    }
+}
 
 /// The name of the scheduler's file in the state directory.
 pub const SCHEDULE_FILE: &str = "schedule.json";
@@ -103,7 +117,8 @@ impl SchedulePolicy {
 pub enum Due {
     /// No sync has ended since the scheduler was made, or since automatic syncs started again.
     Open,
-    /// [`Scheduler::notified`] said something changed elsewhere.
+    /// [`Scheduler::notified`] signalled changes, or a scheduled stored sync
+    /// returned with another round needed.
     Notified,
     /// Something written here since the last sync began is yet to be collected. Changes a sync
     /// collected and left in the outbox go with the next sync, on its own schedule: a sync that
@@ -144,9 +159,10 @@ pub enum Stop {
     /// renewed, which another device may do.
     LibraryLapsed,
     /// This build cannot sync the library: the server serves only newer protocols, or a newer
-    /// build wrote the database's sync tables or a registry with fields this one lacks. It ends
-    /// once the application runs as another version than the one refused
-    /// ([`Scheduler::new`]).
+    /// build wrote the database's sync tables or a registry with fields this one lacks,
+    /// or the app reported [`crate::NewerSchema`]. Only the refused
+    /// application version is stopped ([`Scheduler::new`]). A success
+    /// on another version leaves that warning in place.
     NeedsUpdate,
     /// The server's log is not the one this device read or wrote
     /// ([`fongo_sync_client::LogFault`]), found at position `at`.
@@ -168,20 +184,43 @@ impl Stop {
             };
         }
         match error {
-            ClientError::NewerProtocol { .. }
-            | ClientError::NewerClientTables { .. }
-            | ClientError::Database(
-                sqlite::Error::NewerLayout { .. } | sqlite::Error::NewerRegistry { .. },
-            ) => Some(Stop::NeedsUpdate),
+            ClientError::NewerProtocol { .. } | ClientError::NewerClientTables { .. } => {
+                Some(Stop::NeedsUpdate)
+            }
+            ClientError::Database(error) => Self::of_kernel(error),
+            ClientError::Application(error) => Self::of_application(error.as_ref()),
             ClientError::LogFault(fault) => Some(Stop::LogFault { at: fault.seq() }),
             _ => None,
         }
     }
 
+    pub(crate) fn of_application(error: &(dyn std::error::Error + 'static)) -> Option<Stop> {
+        error
+            .is::<crate::NewerSchema>()
+            .then_some(Stop::NeedsUpdate)
+    }
+
+    pub(crate) fn of_kernel(error: &sqlite::Error) -> Option<Stop> {
+        match error {
+            sqlite::Error::NewerLayout { .. } | sqlite::Error::NewerRegistry { .. } => {
+                Some(Stop::NeedsUpdate)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether a sync checks again every [`SchedulePolicy::interval`] while it stands, since it
-    /// can be put right from another device.
+    /// can be put right from another device. If the check fails transiently, the
+    /// next check waits another interval from the end of that attempt.
     pub fn rechecks(self) -> bool {
         matches!(self, Stop::NotEntitled | Stop::LibraryLapsed)
+    }
+
+    /// A version change clears NeedsUpdate but cannot resolve a device
+    /// removal or another stop that requires explicit recovery.
+    fn takes_precedence_over(self, other: Stop) -> bool {
+        !self.rechecks()
+            && (other.rechecks() || (other == Stop::NeedsUpdate && self != Stop::NeedsUpdate))
     }
 }
 
@@ -265,7 +304,8 @@ pub enum Status {
     /// while another process holds the lock counts as running until its end is recorded, up to
     /// the lock's wait ([`Scheduler::with_lock_wait`]).
     Syncing,
-    /// The last sync succeeded, or none has ended.
+    /// The last sync succeeded, or none has ended. A success can leave
+    /// entities waiting. See [`crate::Found::waiting`] from [`crate::Library::found`].
     Idle,
     /// Syncs failed in a row, and automatic syncs back off.
     Failing(Backoff),
@@ -279,10 +319,13 @@ pub enum Status {
 pub enum FileState {
     /// What the scheduler knows, or nothing where it knows nothing worth keeping.
     Written,
-    /// Less than the scheduler knows: the last write failed. It is tried again at every ask.
+    /// The last write failed, possibly after the file became visible but before
+    /// its directory was synced. The scheduler retries at the next ask.
     NotWritten,
     /// Something the scheduler could not read whole: what it could not read was taken as
-    /// automatic sync off, the reading that syncs least. The next write replaces it.
+    /// automatic sync off, the reading that syncs least. The next write replaces
+    /// damaged content. An I/O error prevents replacement until the file
+    /// can be checked again.
     Unreadable,
     /// A layout a newer build wrote: it is left as it is, never written over, and automatic sync
     /// is off while it stands.
@@ -323,9 +366,10 @@ pub struct Scheduler {
 }
 
 /// What [`Scheduler::begin_if_due`] found under the lock.
-enum Begun {
-    Due(Run),
-    NotDue { next_at: Option<i64>, why: Due },
+enum NotStarted {
+    /// The last sync's mark changed while SQLite was being read.
+    Recheck,
+    NotDue(Next),
     Running,
     Off,
 }
@@ -337,11 +381,24 @@ struct Shared {
     health: watch::Sender<Health>,
 }
 
+#[derive(Clone)]
 struct State {
     library: LibraryId,
     /// What the scheduler knows that a restart keeps; the file is a copy of it.
     kept: Kept,
     file: FileState,
+    /// Keep an I/O failure separate from malformed bytes. Until a read
+    /// succeeds we cannot tell whether another writer owns the file.
+    read_error: Option<std::io::ErrorKind>,
+    /// Generation observed when the user opted out, until file replacement.
+    /// A restored backup can contain an earlier forget.
+    pending_opt_out: Option<u64>,
+    /// A refusal this process has not saved. Reading a partial schedule
+    /// can change both file status and generation without resolving it.
+    pending_stop: bool,
+    /// A manual result from before the first read, kept separately while
+    /// partial files supply provisional settings and retry counts.
+    pending_result: Option<Box<PendingResult>>,
     /// The highest generation the file was seen to hold: the next write goes past it.
     file_generation: u64,
     /// The file as this scheduler last wrote it, or read it at the open or to take it in: one
@@ -357,11 +414,21 @@ struct State {
     /// Whether the database holds the kernel's tables, once looked at.
     installed: Option<bool>,
     running: bool,
-    /// Moved on by [`Scheduler::anew`] and [`Scheduler::forget`]: a run begun before ends without
-    /// effect.
+    /// Destination confirmed by the running sync and the notification count
+    /// then. A stop or leave can need the new identity before the run ends.
+    switched: Option<(LibraryId, u64)>,
+    /// A run begun before a join, forget or successful resume ends without effect.
     epoch: u64,
-    /// Counts [`Scheduler::stop`]: a run that succeeds ends only a stop recorded before it began.
+    /// A run may clear or replace only a stop recorded before it began.
     stops: u64,
+}
+
+#[derive(Clone)]
+struct PendingResult {
+    local: Kept,
+    /// The first partial file's generation, when it named this library.
+    /// An intervening partial read must not move this boundary.
+    observed: Option<NonZeroU64>,
 }
 
 /// What the schedule knows only while the process lives.
@@ -369,16 +436,22 @@ struct State {
 struct Seen {
     /// A sync ended since the scheduler was made.
     attempted: bool,
-    /// The earliest write seen yet to be collected since the last sync began, and no later than
-    /// when it was seen. The kernel dates a row by its last write, so a row written again and
-    /// again would otherwise never look old.
-    first_unsent: Option<i64>,
-    /// The date of the latest write seen yet to be collected, and the time it is taken at: its
-    /// date, or where that was after the clock when it was first seen, that reading.
-    last_unsent: Option<(i64, i64)>,
+    waiting: Option<Waiting>,
     /// Notifications counted, and how many of them a sync took.
     notices: u64,
     notices_taken: u64,
+}
+
+/// Deadlines only carry over while the same database counts forward.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    mark: Mark,
+    /// The earliest observed edit, even if the same row is repeatedly rewritten.
+    first: i64,
+    /// The latest write's timestamp and when we first counted it, which can be
+    /// earlier if its timestamp is ahead of the scheduler's clock.
+    dated: i64,
+    last: i64,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -395,7 +468,7 @@ impl Scheduler {
     /// The schedule of `library` kept in `state_dir`, a directory of the application's that
     /// holds nothing else of this library's. A schedule found there for another library is not
     /// this one's, but for the per-device setting. `version` is the application's own: a refusal
-    /// for want of an update ([`Stop::NeedsUpdate`]) ends once it changes. With the default
+    /// for want of an update ([`Stop::NeedsUpdate`]) applies only to that version. With the default
     /// policy and the system clock.
     pub fn new(
         state_dir: impl Into<PathBuf>,
@@ -453,7 +526,9 @@ impl Scheduler {
     /// Runs `sync` on `conn` if a sync is due, and answers what it did. Never waits for a sync
     /// in progress: one begun through the library's scheduler answers [`IfDue::Running`]. A sync
     /// that ran and failed fails so, and the schedule counts it as [`SyncFailure::ended`] says;
-    /// one dropped part-way, as by a timeout around this call, counts as failed.
+    /// one dropped while the callback runs, as by a timeout, counts as failed.
+    /// Once the callback succeeds, cancellation during the collection check
+    /// still records success, using the starting mark if the check is incomplete.
     pub async fn sync_if_due<T, E>(
         &self,
         conn: &mut SqliteConnection,
@@ -463,52 +538,241 @@ impl Scheduler {
     where
         E: SyncFailure + From<sqlite::Error>,
     {
+        self.sync_if_due_with_run(conn, replica, async move |conn, _| sync(conn).await)
+            .await
+    }
+
+    /// Like [`Self::sync_if_due`], also giving the sync its run so it can
+    /// report an identity switch through [`Run::switched_to`].
+    pub async fn sync_if_due_with_run<T, E>(
+        &self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        sync: impl AsyncFnOnce(&mut SqliteConnection, &mut Run) -> Result<T, E>,
+    ) -> Result<IfDue<T>, E>
+    where
+        E: SyncFailure + From<sqlite::Error>,
+    {
+        self.sync_if_due_with_turn(conn, replica, None, || Ok(None), sync)
+            .await
+    }
+
+    /// Recheck after an asynchronous identity lookup. Preview the schedule
+    /// as in schedule() so a replacement on disk is visible without writing it.
+    pub(crate) fn still_on(&self, library: LibraryId) -> bool {
+        let mut preview = self.state().clone();
+        self.read_into(&mut preview);
+        preview.still_on(library)
+    }
+
+    /// Capture the library before even opening the round's database connection.
+    pub(crate) fn stored_turn<'a, E>(
+        &self,
+        mutex: &'a tokio::sync::Mutex<()>,
+        changed: fn() -> E,
+    ) -> StoredTurn<'a, E> {
+        StoredTurn {
+            mutex,
+            library: self.state().library,
+            changed,
+        }
+    }
+
+    /// A stored sync waits for the library turn before taking its starting
+    /// write mark and counting cancellation as a failed attempt.
+    pub(crate) async fn sync_if_due_with_turn<T, E>(
+        &self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        turn: Option<StoredTurn<'_, E>>,
+        lock: impl FnOnce() -> Result<Option<crate::SyncLock>, E>,
+        sync: impl AsyncFnOnce(&mut SqliteConnection, &mut Run) -> Result<T, E>,
+    ) -> Result<IfDue<T>, E>
+    where
+        E: SyncFailure + From<sqlite::Error>,
+    {
         self.locked(|s, lock| s.refresh(lock)).await;
-        if !self.installed(conn, replica).await? {
+        let installed = self.installed(conn, replica).await?;
+        if installed == Installed::Absent {
             return Ok(IfDue::Off);
         }
-        let since = {
-            let state = self.state();
-            if !automatic(&state) {
+        let (run, observed_node) = loop {
+            let (library, mark, waiting) = {
+                let state = self.state();
+                if let Some(job) = &turn
+                    && job.stale(&state)
+                {
+                    return Err((job.changed)());
+                }
+                if !automatic(&state) {
+                    return Ok(IfDue::Off);
+                }
+                if state.running {
+                    return Ok(IfDue::Running);
+                }
+                (state.library, since(&state.kept), state.seen.waiting)
+            };
+            // Keep the schedule lock free during the database read. If the
+            // mark moved meanwhile, read again from the new position.
+            let Some(found) = self
+                .pending(conn, replica, &installed, &mark, waiting)
+                .await?
+            else {
                 return Ok(IfDue::Off);
+            };
+            let node = found.node;
+            let observed_at = self.now();
+            match self
+                .locked(move |s, lock| s.begin_if_due(lock, library, mark, found, observed_at))
+                .await
+            {
+                Err(NotStarted::Recheck) => continue,
+                Ok(run) => break (run, node),
+                Err(NotStarted::NotDue(next)) => {
+                    return Ok(IfDue::NotDue {
+                        next_at: next.at,
+                        why: next.why,
+                    });
+                }
+                Err(NotStarted::Running) => return Ok(IfDue::Running),
+                Err(NotStarted::Off) => {
+                    if let Some(job) = &turn
+                        && job.stale(&self.state())
+                    {
+                        return Err((job.changed)());
+                    }
+                    return Ok(IfDue::Off);
+                }
             }
-            if state.running {
-                return Ok(IfDue::Running);
-            }
-            since(&state.kept)
         };
-        let found = unsent(conn, replica, &since).await?;
-        let now = self.now();
-        let run = match self
-            .locked(move |s, lock| s.begin_if_due(lock, found, now))
-            .await
+        // Until started(), dropping the run records NoAttempt. Keep the
+        // scheduler reserved while queued, without holding its file lock.
+        let guard = if let Some(job) = &turn {
+            let guard = job.mutex.lock().await;
+            let deferred = self.deferred_after_wait(run.epoch).await;
+            // A replacement library's stop or retry belongs to its own job.
+            let skipped = if job.stale(&self.state()) {
+                Some(Err((job.changed)()))
+            } else {
+                deferred.map(Ok)
+            };
+            if let Some(result) = skipped {
+                drop(guard);
+                run.finish(Some(Ended::NoAttempt), None).await;
+                return result;
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        // A leave can finish after admission, including while waiting
+        // for either lock. The starting mark checks for the kernel tables
+        // without another schema scan.
+        let sync_lock = match lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                drop(guard);
+                let result = Err(error);
+                run.end(&result).await;
+                return result;
+            }
+        };
+        let mark = replica.mark(conn).await;
+        if matches!(mark, Err(sqlite::Error::NotInstalled)) {
+            self.set_installed(false);
+            drop(sync_lock);
+            drop(guard);
+            run.finish(Some(Ended::NoAttempt), None).await;
+            return Ok(IfDue::Off);
+        }
+        // A leave followed by a rejoin can preserve the remote library ID.
+        // Local edits advance the write count but preserve the node.
+        if let Some(job) = &turn
+            && (job.stale(&self.state())
+                || matches!((observed_node, &mark), (Some(node), Ok(start)) if node != start.node))
         {
-            Begun::Due(run) => run,
-            Begun::NotDue { next_at, why } => return Ok(IfDue::NotDue { next_at, why }),
-            Begun::Running => return Ok(IfDue::Running),
-            Begun::Off => return Ok(IfDue::Off),
-        };
-        let run = run.started(conn, replica).await;
-        let result = sync(conn).await;
-        run.end(&result).await;
+            drop(sync_lock);
+            drop(guard);
+            run.finish(Some(Ended::NoAttempt), None).await;
+            return Err((job.changed)());
+        }
+        let mut run = run.started(mark);
+        let result = sync(conn, &mut run).await;
+        drop(sync_lock);
+        drop(guard);
+        run.end_with_collection(&result, conn, replica).await;
         result.map(IfDue::Ran)
     }
 
+    /// Refresh after acquiring the library turn. A stop or backoff can
+    /// supersede an already due job. Its original local write mark may
+    /// have changed, so do not reschedule it on the basis of idle time.
+    async fn deferred_after_wait<T>(&self, epoch: u64) -> Option<IfDue<T>> {
+        let Some((now, next)) = self
+            .locked(move |s, lock| {
+                s.refresh(lock);
+                let mut state = s.state();
+                if !automatic(&state) {
+                    return None;
+                }
+                let now = s.now();
+                // A future failure saved while we waited starts its delay now.
+                // Keep that origin so the next check won't restart the delay.
+                // A queued run must leave a replacement schedule untouched.
+                if state.epoch == epoch && normalize(&mut state.kept, now) {
+                    s.keep(&mut state, "could not record when to sync next");
+                }
+                Some((now, s.decide(&state.kept, &state.seen, now)))
+            })
+            .await
+        else {
+            return Some(IfDue::Off);
+        };
+        if matches!(next.why, Due::Stopped | Due::Retry) && next.at.is_none_or(|at| at > now) {
+            return Some(IfDue::NotDue {
+                next_at: next.at,
+                why: next.why,
+            });
+        }
+        None
+    }
+
     /// When this device syncs next on its own, and why; `None` when the database holds no
-    /// kernel tables. Never waits for a sync in progress, and changes nothing the scheduler
-    /// knows.
+    /// kernel tables. Includes changes saved by other processes without waiting
+    /// for the schedule lock. Apart from checking whether sync is installed,
+    /// this leaves the scheduler and its health stream unchanged.
     pub async fn schedule(
         &self,
         conn: &mut SqliteConnection,
         replica: &Replica,
     ) -> Result<Option<Schedule>, sqlite::Error> {
-        if !self.installed(conn, replica).await? {
+        let installed = self.installed(conn, replica).await?;
+        if installed == Installed::Absent {
             return Ok(None);
         }
-        let since = since(&self.state().kept);
-        let found = unsent(conn, replica, &since).await?;
-        let now = self.now();
-        let state = self.state();
+        let (mut mark, mut waiting) = {
+            let state = self.state();
+            (since(&state.kept), state.seen.waiting)
+        };
+        let (mut state, found, observed_at) = loop {
+            let Some(found) = self
+                .pending(conn, replica, &installed, &mark, waiting)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let observed_at = self.now();
+            let mut preview = self.state().clone();
+            self.read_into(&mut preview);
+            let latest = since(&preview.kept);
+            if latest == mark || preview.running || !automatic(&preview) {
+                break (preview, found, observed_at);
+            }
+            // A sync covered some of the writes we looked at. Use the
+            // same starting point as the next sync_if_due decision.
+            mark = latest;
+            waiting = preview.seen.waiting;
+        };
         let stopped_by = self.stop_of(&state.kept);
         if !automatic(&state) {
             return Ok(Some(Schedule {
@@ -520,13 +784,12 @@ impl Scheduler {
                 stopped_by,
             }));
         }
-        // What an ask would take in, on copies: what the asks took in stays as it was.
-        let (mut kept, mut seen) = (state.kept.clone(), state.seen.clone());
+        let now = self.now();
         if !state.running {
-            observe_writes(&mut seen, found, now);
+            observe_writes(&mut state.seen, &found, observed_at.min(now));
         }
-        normalize(&mut kept, now);
-        let next = self.decide(&kept, &seen, now);
+        normalize(&mut state.kept, now);
+        let next = self.decide(&state.kept, &state.seen, now);
         Ok(Some(Schedule {
             automatic: true,
             running: state.running,
@@ -538,8 +801,8 @@ impl Scheduler {
     }
 
     /// Begins a sync, automatic or asked for: `None` while one begun through the library's
-    /// scheduler runs. Give the run how the sync ended ([`Run::end`]); a run dropped without it,
-    /// as when its sync is dropped part-way, counts as failed.
+    /// scheduler runs. Pass the result to [`Run::end_with_collection`] or
+    /// [`Run::end`]. A run dropped before either future is polled counts as failed.
     pub async fn begin(&self, conn: &mut SqliteConnection, replica: &Replica) -> Option<Run> {
         self.locked(|s, lock| s.refresh(lock)).await;
         let run = {
@@ -547,16 +810,21 @@ impl Scheduler {
             if state.running {
                 return None;
             }
-            self.start(&mut state)
+            self.start(&mut state, self.now())
         };
-        Some(run.started(conn, replica).await)
+        Some(run.started(replica.mark(conn).await))
     }
 
     /// Turns automatic sync on or off for this device alone. Off, the device syncs only when
     /// asked. [`Scheduler::forget`] forgets the setting. The setting holds from now on even where
-    /// it could not be written, which the error says, and is written again at the next ask,
-    /// unless a scheduler in another process writes the file first, whose schedule is then taken
-    /// in instead. It cannot be changed while [`SCHEDULE_FILE`] is a newer build's
+    /// it could not be written, which the error says. Repeating the call or checking
+    /// for a due sync retries the write. Repeating the setting repairs a partial
+    /// schedule, and repeating "off" recreates a missing file so the setting
+    /// survives a restart. An opt-out that could not be saved is retried
+    /// even if another process recorded a sync for this library in the meantime.
+    /// If another process writes first, its schedule
+    /// is taken in before applying any new setting. It cannot be changed while
+    /// [`SCHEDULE_FILE`] is a newer build's
     /// ([`FileState::Newer`]) or another library's ([`FileState::LeftBehind`]).
     pub async fn set_automatic(&self, on: bool) -> std::io::Result<()> {
         self.locked(move |s, lock| s.set_automatic_under(on, lock))
@@ -575,24 +843,43 @@ impl Scheduler {
             self.publish(&state);
             return Err(std::io::Error::other(refused));
         }
-        if state.kept.only_when_asked != on {
+        // A partial schedule may disagree with the setting retained in
+        // memory. With no file a restart defaults to automatic sync on.
+        if state.kept.only_when_asked != on
+            && state.read_error.is_none()
+            && state.file == FileState::Written
+            && (on || self.shared.dir.join(SCHEDULE_FILE).is_file())
+        {
             self.publish(&state);
             return Ok(());
         }
+        // A restored schedule can be behind the highest generation seen.
+        // Failed writes advance the in-memory generation only, so retain
+        // the original observation across retries.
+        state.pending_opt_out = if on {
+            None
+        } else if state.file == FileState::Written {
+            Some(state.kept.generation)
+        } else {
+            state.pending_opt_out.or(Some(state.file_generation))
+        };
         state.kept.only_when_asked = !on;
         self.write_past(&mut state)
     }
 
-    /// Says that something changed elsewhere, as a notification channel does: a sync is due at
-    /// once, unless automatic syncs back off or are stopped. The next sync that begins after it
-    /// and ends as an attempt takes it.
+    /// Signals a remote change or edits collected by [`crate::Library::settle_and_notify`].
+    /// A sync is due on the next check if automatic sync is enabled and neither stopped
+    /// nor backing off. The next sync that begins after the signal and counts as an
+    /// attempt consumes it.
     pub fn notified(&self) {
         self.state().seen.notices += 1;
     }
 
     /// Records a refusal that stands, learned outside a sync; it ends the count of failures, as
     /// one a sync ends with does. It outlives a sync running as it is recorded, even one that
-    /// succeeds. A failure to record is logged.
+    /// succeeds. Each explicit call replaces the previous reason. For a refusal
+    /// from a sync, use [`Run::end`] so overlapping checks are reconciled.
+    /// A failure to record is logged.
     pub async fn stop(&self, stop: Stop) {
         self.locked(move |s, lock| s.stop_under(stop, lock)).await;
     }
@@ -600,15 +887,21 @@ impl Scheduler {
     fn stop_under(&self, stop: Stop, lock: &Lock) {
         let mut state = self.state();
         self.take_in(&mut state, lock);
+        if let Some((library, before)) = state.switched.take() {
+            self.start_destination(&mut state, lock, library, before);
+        }
         state.kept.failures = 0;
+        state.pending_stop = true;
         state.kept.stopped = Some(KeptStop::of(stop, &self.version));
         state.kept.stopped_at = Some(self.now());
+        state.kept.stop_generation = NonZeroU64::new(state.next_generation());
         state.stops += 1;
         self.keep(&mut state, "could not record that automatic sync stopped");
     }
 
     /// Starts automatic syncs again, with one due at once, where `solved` says that what stopped
-    /// them was put right, as after a renewal or a rejoin. A failure to record is logged.
+    /// them was put right, as after a renewal or a rejoin. A sync already running finishes
+    /// without changing the resumed schedule. A failure to record is logged.
     pub async fn resume(&self, solved: impl FnOnce(Stop) -> bool + Send + 'static) {
         self.locked(move |s, lock| s.resume_under(solved, lock))
             .await;
@@ -617,14 +910,20 @@ impl Scheduler {
     fn resume_under(&self, solved: impl FnOnce(Stop) -> bool, lock: &Lock) {
         let mut state = self.state();
         self.take_in(&mut state, lock);
-        if !self.stop_of(&state.kept).is_some_and(solved) {
+        // Until the switch is recorded, any stop here belongs to the
+        // library we left. A destination stop records the switch itself.
+        if state.switched.is_some() || !self.stop_of(&state.kept).is_some_and(solved) {
             self.publish(&state);
             return;
         }
+        state.pending_stop = false;
         state.kept.stopped = None;
         state.kept.stopped_at = None;
         state.kept.failures = 0;
         state.kept.ended_at = None;
+        state.kept.stop_generation = NonZeroU64::new(state.next_generation());
+        state.kept.reset_generation = state.kept.stop_generation;
+        state.epoch += 1;
         self.keep(
             &mut state,
             "could not record that automatic sync may start again",
@@ -670,10 +969,16 @@ impl Scheduler {
     fn forget_under(&self, lock: &Lock) -> std::io::Result<()> {
         let mut state = self.state();
         self.take_in(&mut state, lock);
+        if let Some((library, before)) = state.switched.take() {
+            self.start_destination(&mut state, lock, library, before);
+        }
         let mut forgotten = State::new(state.library);
         forgotten.kept.forgotten = true;
+        forgotten.kept.reset_generation = NonZeroU64::new(state.next_generation());
+        forgotten.kept.forget_generation = forgotten.kept.reset_generation;
         forgotten.kept.generation = state.kept.generation;
         forgotten.file_generation = state.file_generation;
+        forgotten.read_error = state.read_error;
         forgotten.last_seen = state.last_seen.take();
         forgotten.named = state.named;
         forgotten.unlocked = state.unlocked;
@@ -705,18 +1010,48 @@ impl Scheduler {
 
     fn start_anew(&self, state: &mut State, library: LibraryId) {
         state.kept = Kept {
-            library: Some(library.to_hex()),
+            library: Some(library),
             only_when_asked: state.kept.only_when_asked,
             generation: state.kept.generation,
+            reset_generation: NonZeroU64::new(state.next_generation()),
+            forget_generation: state.kept.forget_generation,
             ..Kept::default()
         };
+        state.pending_opt_out = None;
+        state.pending_stop = false;
+        state.pending_result = None;
         state.library = library;
         state.seen = Seen::default();
+        state.switched = None;
         state.epoch += 1;
         state.named = false;
         if state.file == FileState::LeftBehind {
             state.file = FileState::Written;
         }
+    }
+
+    /// Called under the schedule lock after reading the source schedule.
+    /// Only a fresh destination can take the running sync's outcome. Respect
+    /// an existing destination schedule and a later join to a third library.
+    fn start_destination(
+        &self,
+        state: &mut State,
+        lock: &Lock,
+        library: LibraryId,
+        before: u64,
+    ) -> bool {
+        let mut destination = state.clone();
+        self.start_anew(&mut destination, library);
+        if self.take_in(&mut destination, lock) {
+            *state = destination;
+            return false;
+        }
+        if matches!(state.file, FileState::LeftBehind | FileState::Newer) {
+            return false;
+        }
+        destination.seen.notices = state.seen.notices.saturating_sub(before);
+        *state = destination;
+        true
     }
 
     /// Another handle on this scheduler's schedule, for work that outlives a borrow of it.
@@ -761,7 +1096,7 @@ impl Scheduler {
     fn refresh(&self, lock: &Lock) {
         let mut state = self.state();
         self.take_in(&mut state, lock);
-        if state.file == FileState::NotWritten {
+        if state.file == FileState::NotWritten && state.read_error.is_none() {
             let _ = self.write_past(&mut state);
         }
         self.publish(&state);
@@ -789,10 +1124,26 @@ impl Scheduler {
                 state.unlocked = true;
             }
         }
+        self.read_into(state)
+    }
+
+    /// Writers hold the schedule lock. A preview can read into a private
+    /// copy without it because writers replace the file by atomic rename.
+    fn read_into(&self, state: &mut State) -> bool {
         if matches!(state.file, FileState::Newer | FileState::LeftBehind) {
             return false;
         }
-        let (kept, whole, bytes) = match read(&self.shared.dir) {
+        // On a cold open we have no earlier bytes to tell whether the
+        // file changed. Reconcile unsaved restrictions with the first
+        // intact schedule for this library.
+        let recovering = state.read_error.take().is_some()
+            && state.last_seen.is_none()
+            && state.file == FileState::NotWritten;
+        let (mut kept, whole, bytes) = match read(&self.shared.dir) {
+            Read::Failed(kind) => {
+                state.read_error = Some(kind);
+                return false;
+            }
             Read::Missing => return false,
             Read::Newer => {
                 state.file = FileState::Newer;
@@ -805,10 +1156,8 @@ impl Scheduler {
         if state.last_seen.as_ref() == Some(&bytes) {
             return false;
         }
-        if !whole {
-            state.file = FileState::Unreadable;
-            return false;
-        }
+        // Another library's schedule remains its own even when an
+        // unrelated field cannot be read.
         if !kept.names(state.library) {
             if state.named && !kept.forgotten {
                 tracing::warn!(
@@ -818,24 +1167,200 @@ impl Scheduler {
             }
             return false;
         }
-        if kept.stopped.is_some()
-            && (&kept.stopped, kept.stopped_at) != (&state.kept.stopped, state.kept.stopped_at)
+        if recovering && !whole && state.kept.ended_at.is_some() && state.kept.stopped.is_none() {
+            // Once a partial file is adopted its failure count may already
+            // include the saved streak. Only merge our own attempts on repair.
+            state.pending_result = Some(Box::new(PendingResult {
+                local: state.kept.clone(),
+                observed: kept.library.and(NonZeroU64::new(kept.generation)),
+            }));
+        }
+        // On joining a library explicitly named by the file, take in
+        // the readable fields just as at open, including any stop.
+        if !whole && (state.named || kept.library.is_none()) {
+            // A partial file can disable automatic sync but cannot enable it.
+            kept.only_when_asked |= state.kept.only_when_asked;
+            // A damaged write mark must not hide a newer refusal or retry.
+            // Require a known library and generation, and never replace a
+            // standing stop with a retry or resume polling a removed device.
+            let wait = match (self.stop_of(&state.kept), self.stop_of(&kept)) {
+                (Some(old), Some(new)) => !old.takes_precedence_over(new),
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (None, None) => kept.failures > 0 && kept.ended_at.is_some(),
+            };
+            if kept.library.is_none() || kept.generation <= state.kept.generation || !wait {
+                state.kept.only_when_asked = kept.only_when_asked;
+                // Recognize a repair even when it restores the original bytes.
+                state.last_seen = Some(bytes);
+                state.file = FileState::Unreadable;
+                return false;
+            }
+        }
+        // An older writer has no stop generation. Its reason and time still
+        // distinguish a new refusal, and a resume clears the last end time.
+        let changed =
+            kept.stop_generation.is_some() && kept.stop_generation != state.kept.stop_generation;
+        // Before the first sync a preference write also has no end time.
+        // A writer that never saw our unsaved stop cannot have cleared it
+        // by implication. An explicit reset below still takes precedence.
+        let resumed = !state.pending_stop
+            && kept.stopped.is_none()
+            && kept.ended_at.is_none()
+            && (changed || state.kept.stopped.is_some());
+        // A later setting change or completed sync may already have
+        // replaced the first file written after the reset.
+        let reset =
+            kept.reset_generation.is_some() && kept.reset_generation != state.kept.reset_generation;
+        let restarted = reset || kept.forgotten || resumed;
+        // A settings change does not start a new wait. Keep the first
+        // observation of a repeatedly edited row until a sync covers it.
+        if restarted || since(&kept) != since(&state.kept) {
+            state.seen.waiting = None;
+        }
+        if restarted {
+            state.switched = None;
+            state.epoch += 1;
+        } else if kept.stopped.is_some()
+            && (changed
+                || kept.stopped != state.kept.stopped
+                // A current writer can advance the recheck time without
+                // receiving a new refusal. Only older writers need this fallback.
+                || (kept.stop_generation.is_none() && kept.stopped_at != state.kept.stopped_at))
         {
             state.stops += 1;
         }
-        if kept.forgotten {
-            state.epoch += 1;
+        let mut retry = whole
+            && if recovering {
+                self.recover_pending(state, &mut kept)
+            } else {
+                state.pending_stop && !restarted && self.recover_stop(state, &mut kept)
+            };
+        if whole && let Some(pending) = state.pending_result.take() {
+            // Repair can reveal an old reset that the partial file hid.
+            // A reset written after that file supersedes the pending result,
+            // even if an intermediate read already adopted its generation.
+            let reset_since = match (pending.observed, kept.reset_generation) {
+                (Some(observed), Some(at)) => at > observed,
+                _ => reset,
+            };
+            if !reset_since && !resumed {
+                retry |= self.recover_result(&pending.local, state.file_generation, &mut kept);
+            }
         }
+        // A resume resets the run history but preserves the preference.
+        // A forget may already have been followed by a resume and a sync.
+        if whole && let Some(observed) = state.pending_opt_out {
+            // Older writers identify a forget only in its original file.
+            let forgot = kept
+                .forget_generation
+                .map(NonZeroU64::get)
+                .or_else(|| kept.forgotten.then_some(kept.generation));
+            if kept.only_when_asked || forgot.is_some_and(|at| at > observed) {
+                state.pending_opt_out = None;
+            } else {
+                kept.only_when_asked = true;
+                retry = true;
+            }
+        }
+        // Only a recovered local refusal has a generation beyond the file.
+        state.pending_stop = kept
+            .stop_generation
+            .is_some_and(|n| n.get() > state.file_generation);
         state.kept = Kept {
             forgotten: false,
             ..kept
         };
-        state.file = FileState::Written;
+        state.file = if !whole {
+            FileState::Unreadable
+        } else if retry {
+            FileState::NotWritten
+        } else {
+            FileState::Written
+        };
         state.last_seen = Some(bytes);
         state.named = true;
-        state.seen.first_unsent = None;
-        state.seen.last_unsent = None;
         true
+    }
+
+    /// Apply an unsaved refusal without replacing the other writer's sync result.
+    fn recover_stop(&self, state: &State, kept: &mut Kept) -> bool {
+        // Keep the recovered write mark. A refusal learned while
+        // the file was inaccessible belongs to the next write,
+        // after every generation on disk, not the in-memory count.
+        if let Some(stop) = self.stop_of(&state.kept)
+            && self
+                .stop_of(kept)
+                .is_none_or(|saved| stop.takes_precedence_over(saved))
+        {
+            // This version never saw the saved retry. Its update warning
+            // must leave the deadline intact for a compatible version.
+            if stop != Stop::NeedsUpdate {
+                kept.failures = 0;
+            }
+            kept.stopped = state.kept.stopped.clone();
+            kept.stopped_at = state.kept.stopped_at;
+            kept.stop_generation = NonZeroU64::new(state.file_generation + 1);
+            return true;
+        }
+        false
+    }
+
+    /// Merge settings and sync results from before the first successful
+    /// read. The recovered file supplies the generation history.
+    /// Return whether the combined schedule needs to be saved.
+    fn recover_pending(&self, state: &State, kept: &mut Kept) -> bool {
+        let mut retry = false;
+        // A pending opt-in cannot clear a saved opt-out.
+        if state.kept.only_when_asked && !kept.only_when_asked {
+            kept.only_when_asked = true;
+            retry = true;
+        }
+        self.recover_stop(state, kept)
+            || self.recover_result(&state.kept, state.file_generation, kept)
+            || retry
+    }
+
+    /// Reconcile only the result. An unreadable setting in a partial file
+    /// paused automatic sync but was never a request to turn it off.
+    fn recover_result(&self, local: &Kept, file_generation: u64, kept: &mut Kept) -> bool {
+        if local.failures == 0
+            && local.stopped.is_none()
+            && local.success_generation.is_some()
+            && let Some(finished) = local.ended_at
+            && !kept.forgotten
+            && self.stop_of(kept).is_none()
+            && kept.ended_at.is_some_and(|at| at < finished)
+        {
+            // Only a strictly later success can displace the saved
+            // result. Keep its mark and idle interval together.
+            kept.started = local.started.clone();
+            kept.ended_at = Some(finished);
+            kept.success_generation = NonZeroU64::new(file_generation + 1);
+            kept.failures = 0;
+            // No stop applies to this build. Preserve any update warning
+            // for a different build that still uses the same directory.
+            return true;
+        } else if local.failures > 0
+            && let Some(failed_at) = local.ended_at
+            && !kept.forgotten
+            && self.stop_of(kept).is_none()
+            && kept.ended_at.is_none_or(|at| at <= failed_at)
+        {
+            // The two counts cover distinct attempts. A successful
+            // manual sync or reset while the file was inaccessible
+            // broke the earlier streak.
+            let previous = if local.success_generation.is_some() || local.reset_generation.is_some()
+            {
+                0
+            } else {
+                kept.failures
+            };
+            kept.failures = previous.saturating_add(local.failures);
+            kept.ended_at = Some(failed_at);
+            return true;
+        }
+        false
     }
 
     /// Whether the database holds the kernel's tables, which health then says.
@@ -843,29 +1368,89 @@ impl Scheduler {
         &self,
         conn: &mut SqliteConnection,
         replica: &Replica,
-    ) -> Result<bool, sqlite::Error> {
-        let installed = replica.installed_state(conn).await? != Installed::Absent;
-        let mut state = self.state();
-        state.installed = Some(installed);
-        self.publish(&state);
+    ) -> Result<Installed, sqlite::Error> {
+        let installed = replica.installed_state(conn).await?;
+        self.set_installed(installed != Installed::Absent);
         Ok(installed)
     }
 
-    fn start(&self, state: &mut State) -> Run {
+    /// Reuse the layout just read for health. The write query checks
+    /// the kernel again in its own snapshot. A leave between those
+    /// reads means sync is off, distinct from an installed idle library.
+    async fn pending(
+        &self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        installed: &Installed,
+        since: &Start,
+        waiting: Option<Waiting>,
+    ) -> Result<Option<PendingWrites>, sqlite::Error> {
+        if !matches!(installed, Installed::Current | Installed::Suspended(_)) {
+            // The write times of other layouts are unknown.
+            return Ok(Some(PendingWrites::default()));
+        }
+        // Once collection covered the start, let the database exclude
+        // examined edits. Restoring a backup rolls that boundary back
+        // too, even if new edits have already reused the old count.
+        let mut after = since.mark;
+        if since.examined {
+            after.written = 0;
+        }
+        // A previously seen future date can still sort after every
+        // new edit, even when another row with a later date changed.
+        let observed = waiting
+            .filter(|old| old.last < old.dated)
+            .map_or(after, |old| old.mark);
+        let (current, times) = match replica.unsent_since_observed(conn, &after, &observed).await {
+            Err(sqlite::Error::NotInstalled) => {
+                self.set_installed(false);
+                return Ok(None);
+            }
+            result => result?,
+        };
+        Ok(Some(PendingWrites {
+            node: Some(current.node),
+            newer: times.and_then(|t| t.latest_new.map(|last| (observed, last))),
+            times: times.map(|t| (current, t.first, t.last)),
+            rewound: current < since.mark,
+        }))
+    }
+
+    fn set_installed(&self, installed: bool) {
+        let mut state = self.state();
+        state.installed = Some(installed);
+        self.publish(&state);
+    }
+
+    fn start(&self, state: &mut State, now: i64) -> Run {
         state.running = true;
         self.publish(state);
         Run {
             scheduler: self.handle(),
+            library: state.library,
             started: None,
-            began: false,
+            on_drop: Some(Ended::NoAttempt),
             ended: false,
+            generation: state.kept.generation,
+            initial_failures: state.kept.failures,
             epoch: state.epoch,
             stops: state.stops,
+            renewal: if self.stop_of(&state.kept).is_some_and(Stop::rechecks) {
+                match state.kept.stopped_at {
+                    Some(at) if now >= at.saturating_add(ms(self.policy.interval)) => {
+                        RenewalCheck::DueSince(at)
+                    }
+                    _ => RenewalCheck::Early,
+                }
+            } else {
+                RenewalCheck::None
+            },
             notices: state.seen.notices,
+            follow_up: false,
         }
     }
 
-    /// The stop that still stands: one for want of an update ends with the update.
+    /// The stop that applies to this version of the application.
     fn stop_of(&self, kept: &Kept) -> Option<Stop> {
         kept.stopped.as_ref().and_then(|s| s.stop(&self.version))
     }
@@ -874,29 +1459,47 @@ impl Scheduler {
     /// the next asks measure from the same times (writes waiting, and times recorded after `now`,
     /// as when the clock was set back, which count from `now`), and starts a run where a sync is
     /// due by what it then knows.
-    fn begin_if_due(&self, lock: &Lock, found: Option<(i64, i64)>, now: i64) -> Begun {
+    fn begin_if_due(
+        &self,
+        lock: &Lock,
+        library: LibraryId,
+        mark: Start,
+        found: PendingWrites,
+        observed_at: i64,
+    ) -> Result<Run, NotStarted> {
         let mut state = self.state();
         if state.running {
-            return Begun::Running;
+            return Err(NotStarted::Running);
         }
         self.take_in(&mut state, lock);
         if !automatic(&state) {
             self.publish(&state);
-            return Begun::Off;
+            return Err(NotStarted::Off);
         }
-        observe_writes(&mut state.seen, found, now);
-        if normalize(&mut state.kept, now) {
+        // Two fresh schedules can have identical starting marks. Discard
+        // the observation before applying it to a different library.
+        if state.library != library || since(&state.kept) != mark {
+            self.publish(&state);
+            return Err(NotStarted::Recheck);
+        }
+        // Waiting for the lock counts toward settling. Compare saved times
+        // with the clock now, since another writer can finish during the wait.
+        let now = self.now();
+        observe_writes(&mut state.seen, &found, observed_at.min(now));
+        // A restored database can reuse the saved count. Forget it while
+        // we still know it is stale, even if the restored copy is clean.
+        if found.rewound {
+            state.kept.started = None;
+        }
+        if normalize(&mut state.kept, now) || found.rewound {
             self.keep(&mut state, "could not record when to sync next");
         }
         let next = self.decide(&state.kept, &state.seen, now);
         match next.at {
-            Some(at) if at <= now => Begun::Due(self.start(&mut state)),
-            at => {
+            Some(at) if at <= now => Ok(self.start(&mut state, now)),
+            _ => {
                 self.publish(&state);
-                Begun::NotDue {
-                    next_at: at,
-                    why: next.why,
-                }
+                Err(NotStarted::NotDue(next))
             }
         }
     }
@@ -932,8 +1535,8 @@ impl Scheduler {
             return Next::now(now, Due::Notified);
         }
         let idle = ended.saturating_add(ms(policy.interval));
-        let (at, why) = match unsent_times(seen) {
-            Some((first, last)) => {
+        let (at, why) = match seen.waiting {
+            Some(Waiting { first, last, .. }) => {
                 let local = last
                     .saturating_add(ms(policy.settle))
                     .min(first.saturating_add(ms(policy.max_wait)));
@@ -958,11 +1561,7 @@ impl Scheduler {
     /// what was changed holds anyway, and is written again at the next ask. Nothing is written
     /// over a newer build's file or another library's ([`FileState::LeftBehind`]).
     fn write_past(&self, state: &mut State) -> std::io::Result<()> {
-        state.kept.generation = state
-            .kept
-            .generation
-            .max(state.file_generation)
-            .saturating_add(1);
+        state.kept.generation = state.next_generation();
         let written = if matches!(state.file, FileState::Newer | FileState::LeftBehind) {
             Ok(())
         } else {
@@ -981,23 +1580,28 @@ impl Scheduler {
 
     fn write(&self, state: &mut State) -> std::io::Result<()> {
         let kept = Kept {
-            library: Some(state.library.to_hex()),
+            library: Some(state.library),
             ..state.kept.clone()
         };
-        match write(&self.shared.dir, &kept) {
-            Ok(bytes) => {
-                state.file = FileState::Written;
-                state.file_generation = kept.generation;
-                state.last_seen = Some(bytes);
-                state.named = true;
-                state.kept.forgotten = false;
-                Ok(())
-            }
-            Err(error) => {
-                state.file = FileState::NotWritten;
-                Err(error)
-            }
+        state.file = FileState::NotWritten;
+        if let Some(kind) = state.read_error {
+            return Err(kind.into());
         }
+        let bytes = write(&self.shared.dir, &kept)?;
+        // The rename is visible even if syncing the directory fails. Remember
+        // these bytes so the next refresh retries instead of treating our own
+        // file as a successful write by another process.
+        state.file_generation = kept.generation;
+        state.last_seen = Some(bytes);
+        state.pending_opt_out = None;
+        state.pending_stop = false;
+        state.pending_result = None;
+        state.named = true;
+        #[cfg(unix)]
+        std::fs::File::open(&self.shared.dir)?.sync_all()?;
+        state.kept.forgotten = false;
+        state.file = FileState::Written;
+        Ok(())
     }
 
     fn publish(&self, state: &State) {
@@ -1020,6 +1624,7 @@ impl Scheduler {
             automatic: automatic(state),
             ended_at: kept.ended_at,
             file: match state.file {
+                _ if state.read_error.is_some() => FileState::Unreadable,
                 FileState::Written if state.unlocked => FileState::Unlocked,
                 file => file,
             },
@@ -1050,6 +1655,10 @@ impl Shared {
         remove_left_temporaries(&dir);
         let mut state = State::new(library);
         match read(&dir) {
+            Read::Failed(kind) => {
+                state.read_error = Some(kind);
+                state.named = true;
+            }
             Read::Missing => state.named = true,
             Read::Newer => {
                 state.kept.only_when_asked = true;
@@ -1057,8 +1666,10 @@ impl Shared {
             }
             Read::Kept { kept, whole, bytes } => {
                 state.file_generation = kept.generation;
-                state.last_seen = Some(bytes);
                 if kept.names(library) {
+                    // Only cache schedules we adopted. A later join can
+                    // select the very file we passed by on this open.
+                    state.last_seen = Some(bytes);
                     state.named = true;
                     state.kept = Kept {
                         forgotten: false,
@@ -1089,14 +1700,31 @@ impl Shared {
 }
 
 impl State {
+    fn still_on(&self, library: LibraryId) -> bool {
+        // A switch in this process updates the library. A different process
+        // leaves the old ID in memory and marks the schedule left behind.
+        self.library == library && self.file != FileState::LeftBehind
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.kept
+            .generation
+            .max(self.file_generation)
+            .saturating_add(1)
+    }
+
     fn new(library: LibraryId) -> State {
         State {
             library,
             kept: Kept {
-                library: Some(library.to_hex()),
+                library: Some(library),
                 ..Kept::default()
             },
             file: FileState::Written,
+            read_error: None,
+            pending_opt_out: None,
+            pending_stop: false,
+            pending_result: None,
             file_generation: 0,
             last_seen: None,
             named: false,
@@ -1104,59 +1732,64 @@ impl State {
             seen: Seen::default(),
             installed: None,
             running: false,
+            switched: None,
             epoch: 0,
             stops: 0,
         }
     }
 }
 
-/// The mark local writes are counted from: as the last sync began.
-fn since(kept: &Kept) -> Mark {
+/// The starting mark and whether collection examined all edits through it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Start {
+    mark: Mark,
+    examined: bool,
+}
+
+fn since(kept: &Kept) -> Start {
     kept.started
         .as_ref()
         .and_then(KeptMark::mark)
-        .unwrap_or(Mark {
-            node: [0; 16],
-            written: 0,
+        .unwrap_or(Start {
+            mark: Mark {
+                node: [0; 16],
+                written: 0,
+            },
+            examined: false,
         })
 }
 
-/// What was written here since `since` and is yet to be collected: the earliest and the latest
-/// date. Unknown, so `None`, over tables of another layout than this build's.
-async fn unsent(
-    conn: &mut SqliteConnection,
-    replica: &Replica,
-    since: &Mark,
-) -> Result<Option<(i64, i64)>, sqlite::Error> {
-    match replica.installed_state(conn).await? {
-        Installed::Current | Installed::Suspended(_) => replica.unsent_since(conn, since).await,
-        _ => Ok(None),
-    }
+#[derive(Default)]
+struct PendingWrites {
+    /// Available even when no edits are pending on a supported layout.
+    node: Option<[u8; 16]>,
+    times: Option<(Mark, i64, i64)>,
+    /// Last date among writes since a previously observed future date.
+    newer: Option<(Mark, i64)>,
+    rewound: bool,
 }
 
 /// Takes in the writes an ask found waiting, each taken at its date or, where that is after
 /// `now`, at the first `now` that saw it, for good.
-fn observe_writes(seen: &mut Seen, found: Option<(i64, i64)>, now: i64) {
-    let Some((first, last)) = found else {
-        seen.first_unsent = None;
-        seen.last_unsent = None;
-        return;
-    };
-    let first = first.min(now);
-    seen.first_unsent = Some(seen.first_unsent.map_or(first, |seen| seen.min(first)));
-    let taken = if last <= now {
-        last
-    } else {
-        seen.last_unsent
-            .filter(|(date, _)| *date == last)
-            .map_or(now, |(_, taken)| taken.min(now))
-    };
-    seen.last_unsent = Some((last, taken));
-}
-
-/// The earliest and latest waiting writes, at the times an ask took them in.
-fn unsent_times(seen: &Seen) -> Option<(i64, i64)> {
-    Some((seen.first_unsent?, seen.last_unsent?.1))
+fn observe_writes(seen: &mut Seen, found: &PendingWrites, now: i64) {
+    seen.waiting = found.times.map(|(mark, first, dated)| {
+        // A restore can roll back edits we timed even when the count is
+        // still ahead of the last sync. A new node is incomparable too.
+        let previous = seen.waiting.filter(|old| mark >= old.mark);
+        let first = previous.map_or(first, |old| old.first.min(first)).min(now);
+        let last = match (previous, found.newer) {
+            (Some(old), _) if mark == old.mark && dated == old.dated => old.last,
+            (Some(old), Some((since, last))) if old.mark == since => old.last.min(dated).max(last),
+            _ => dated,
+        }
+        .min(now);
+        Waiting {
+            mark,
+            first,
+            dated,
+            last,
+        }
+    });
 }
 
 /// Times recorded after `now` become `now`, and a stop recorded with no time is taken at `now`:
@@ -1174,51 +1807,182 @@ fn normalize(kept: &mut Kept, now: i64) -> bool {
     changed
 }
 
+/// Only the interval that was due at the start of a check stays due
+/// across a clock correction. Another process can start a new interval.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenewalCheck {
+    None,
+    Early,
+    DueSince(i64),
+}
+
 /// A sync that began through a [`Scheduler`]: while it lives the scheduler answers that one runs.
 #[must_use = "a run dropped without its end counts as failed"]
 pub struct Run {
     scheduler: Scheduler,
+    /// The library whose schedule admitted this run, even if a later
+    /// call to `anew` changes the shared scheduler before sync starts.
+    pub(crate) library: LibraryId,
     /// The mark of the local writes as the sync began.
-    started: Option<Mark>,
-    /// Whether the sync began: a run dropped before counts as none.
-    began: bool,
+    started: Option<Start>,
+    /// What to record on cancellation. As in record(), None means success.
+    on_drop: Option<Ended>,
     ended: bool,
+    /// Schedule generation seen before this attempt began.
+    generation: u64,
+    /// Distinguish a concurrent retry from a settings-only write.
+    initial_failures: u32,
     epoch: u64,
     stops: u64,
+    renewal: RenewalCheck,
     notices: u64,
+    /// Queue another turn only if this run's success still applies.
+    pub(crate) follow_up: bool,
 }
 
 impl Run {
-    async fn started(mut self, conn: &mut SqliteConnection, replica: &Replica) -> Self {
-        self.started = match replica.mark(conn).await {
-            Ok(mark) => Some(mark),
+    fn started(mut self, mark: Result<Mark, sqlite::Error>) -> Self {
+        self.started = match mark {
+            Ok(mark) => Some(Start {
+                mark,
+                examined: false,
+            }),
             Err(error) => {
                 tracing::warn!(%error, "could not read how far local writes are counted");
                 None
             }
         };
-        self.began = true;
+        self.on_drop = Some(Ended::Failed);
         self
+    }
+
+    /// Checks whether collection examined all edits up to this run's starting
+    /// mark. This check alone does not supply a sync result. Dropping the run
+    /// during it counts as failure. Prefer [`Self::end_with_collection`] after
+    /// a manual sync so cancellation preserves the result.
+    pub async fn confirm_collection(&mut self, conn: &mut SqliteConnection, replica: &Replica) {
+        if let Some(start) = &mut self.started
+            && start.mark.written > 0
+            && let Ok(examined) = replica.examined_mark(conn).await
+            && examined >= start.mark
+        {
+            start.examined = true;
+        }
+    }
+
+    /// Use as the callback of [`crate::Library::sync_stored_with_switch`].
+    /// At the end of this run, or sooner if the app calls [`Scheduler::stop`]
+    /// or [`Scheduler::forget`], start the destination schedule as [`Scheduler::anew`]
+    /// would and keep any refusal or retry delay there, including on cancellation.
+    /// A successful switch leaves an opening sync due since a destination on
+    /// another server may still need its first sync. Do not also call `anew`.
+    pub fn switched_to(&mut self, library: LibraryId) {
+        let mut state = self.scheduler.state();
+        if state.epoch == self.epoch {
+            state.switched = Some((library, state.seen.notices));
+        }
     }
 
     /// Records how the sync ended: a success resets the back-off and ends a stop recorded before
     /// it began; a refusal that stands stops automatic syncs; any other failure backs off; one
-    /// that was no attempt changes nothing. A failure to record is logged. Once the future is
+    /// that was no attempt changes nothing. A transient failure or cancellation
+    /// leaves a success saved by another process during the run intact.
+    /// If a later attempt already failed after that success, this run's
+    /// success also leaves the newer retry in place.
+    /// When two processes check an existing lapse, a late renewal refusal,
+    /// transient failure or cancellation after
+    /// the other check cleared it leaves the successful schedule intact.
+    /// If the two checks report different stops, one that prevents further
+    /// automatic checks takes precedence over one that schedules another check.
+    /// A stop that persists across versions also takes precedence over
+    /// [`Stop::NeedsUpdate`], including on a failed manual retry.
+    /// An update warning preserves a success or retry recorded during
+    /// this run so another app version can still use that schedule.
+    /// A failure to record is logged. Once the future is
     /// first polled the end is recorded, even if it is then dropped.
     pub fn end<T, E: SyncFailure>(
         self,
         result: &Result<T, E>,
     ) -> impl Future<Output = ()> + Send + use<T, E> {
-        let ended = ended(result);
-        async move {
-            let scheduler = self.scheduler.handle();
-            scheduler
-                .locked(move |_, lock| {
-                    let mut run = self;
-                    run.ended = true;
-                    run.record(ended, lock);
-                })
-                .await;
+        self.finish(ended(result), None)
+    }
+
+    /// Like [`Self::end`], checking collection progress on success so a
+    /// restored database can reuse write counts. Use the database and replica
+    /// passed to [`Scheduler::begin`]. Once polled, cancellation during the
+    /// check still records success. An interrupted or failed read leaves the
+    /// starting mark in effect without confirming collection.
+    pub fn end_with_collection<'a, T, E: SyncFailure>(
+        self,
+        result: &Result<T, E>,
+        conn: &'a mut SqliteConnection,
+        replica: &'a Replica,
+    ) -> impl Future<Output = ()> + Send + use<'a, T, E> {
+        self.finish(ended(result), Some((conn, replica)))
+    }
+
+    async fn finish(
+        mut self,
+        ended: Option<Ended>,
+        check: Option<(&mut SqliteConnection, &Replica)>,
+    ) {
+        // Record the caller's outcome even if cancelled at the first await.
+        self.on_drop = ended;
+        if ended.is_none()
+            && let Some((conn, replica)) = check
+        {
+            self.confirm_collection(conn, replica).await;
+        }
+        let scheduler = self.scheduler.handle();
+        scheduler
+            .locked(move |_, lock| {
+                self.ended = true;
+                self.record(ended, lock);
+            })
+            .await;
+    }
+
+    fn another_succeeded(&self, kept: &Kept) -> bool {
+        kept.success_generation
+            .is_some_and(|saved| saved.get() > self.generation)
+    }
+
+    /// Whether to keep the schedule another process recorded while this
+    /// run was in progress. A setting change alone advances only generation.
+    fn superseded(&self, state: &State, ended: Option<Ended>) -> bool {
+        let kept = &state.kept;
+        // A warning for another version can coexist with our success or
+        // retry. Still check for intervening successes and newer retries.
+        let other_version = kept.stopped.is_some() && self.scheduler.stop_of(kept).is_none();
+        if state.stops != self.stops
+            && !(other_version && matches!(ended, None | Some(Ended::Failed)))
+        {
+            // Preserve the whole newer schedule, including its write mark.
+            // A stronger refusal still wins, even if another process
+            // cleared a lapse after we observed it.
+            return match ended {
+                Some(Ended::Stopped(stop)) if !stop.rechecks() => self
+                    .scheduler
+                    .stop_of(kept)
+                    .is_some_and(|current| !stop.takes_precedence_over(current)),
+                _ => true,
+            };
+        }
+        let other_succeeded = self.another_succeeded(kept);
+        let renewed = self.renewal != RenewalCheck::None && kept.stopped.is_none();
+        match ended {
+            // A retry after an intervening success belongs to a subsequent
+            // attempt. Our earlier run cannot establish that it recovered.
+            None => other_succeeded && kept.failures > 0,
+            Some(Ended::Failed) => other_succeeded || renewed,
+            Some(Ended::Stopped(stop)) => {
+                (renewed && stop.rechecks())
+                    || self
+                        .scheduler
+                        .stop_of(kept)
+                        .is_some_and(|current| current.takes_precedence_over(stop))
+            }
+            Some(Ended::NoAttempt) => true,
         }
     }
 
@@ -1227,35 +1991,78 @@ impl Run {
         let mut state = scheduler.state();
         state.running = false;
         scheduler.take_in(&mut state, lock);
-        if state.epoch != self.epoch || ended == Some(Ended::NoAttempt) {
+        if state.epoch != self.epoch {
+            scheduler.publish(&state);
+            return;
+        }
+        let mut notices = self.notices;
+        if let Some((library, before)) = state.switched.take() {
+            if !scheduler.start_destination(&mut state, lock, library, before) {
+                scheduler.publish(&state);
+                return;
+            }
+            notices = 0;
+            if matches!(ended, None | Some(Ended::NoAttempt)) {
+                scheduler.keep(&mut state, "could not record the new library's schedule");
+                return;
+            }
+        } else if self.superseded(&state, ended) {
             scheduler.publish(&state);
             return;
         }
         let seen = &mut state.seen;
         seen.attempted = true;
-        seen.first_unsent = None;
-        seen.last_unsent = None;
-        seen.notices_taken = seen.notices_taken.max(self.notices);
-        let now = scheduler.now();
-        let kept = &mut state.kept;
-        if let Some(mark) = self.started {
-            kept.started = Some(KeptMark::of(mark));
+        seen.waiting = None;
+        seen.notices_taken = seen.notices_taken.max(notices);
+        if ended.is_none() && self.follow_up {
+            seen.notices += 1;
         }
-        kept.ended_at = Some(now);
-        match ended {
-            None => {
-                kept.failures = 0;
-                if state.stops == self.stops {
-                    state.kept.stopped = None;
-                    state.kept.stopped_at = None;
-                }
+        let now = scheduler.now();
+        let next = state.next_generation();
+        let kept = &mut state.kept;
+        // An update warning is version-specific. Keep the other run's
+        // mark, time and retry count together, even if both clocks agree.
+        let keep_result = matches!(ended, Some(Ended::Stopped(Stop::NeedsUpdate)))
+            && (self.another_succeeded(kept) || kept.failures > self.initial_failures);
+        if !keep_result {
+            if let Some(mark) = self.started {
+                kept.started = Some(KeptMark::of(mark));
             }
+            kept.ended_at = Some(now);
+        }
+        match ended {
             Some(Ended::Stopped(stop)) => {
-                kept.failures = 0;
+                if !keep_result {
+                    kept.failures = 0;
+                }
                 kept.stopped = Some(KeptStop::of(stop, &scheduler.version));
                 kept.stopped_at = Some(now);
+                kept.stop_generation = NonZeroU64::new(next);
+                state.pending_stop = true;
             }
-            Some(_) => kept.failures = kept.failures.saturating_add(1),
+            None => {
+                kept.success_generation = NonZeroU64::new(next);
+                kept.failures = 0;
+                if scheduler.stop_of(kept).is_some() {
+                    kept.stopped = None;
+                    kept.stopped_at = None;
+                    state.pending_stop = false;
+                }
+            }
+            Some(_) => {
+                kept.failures = kept.failures.saturating_add(1);
+                // A due check stays due if the clock moves back mid-run, unless
+                // another process has already moved the deadline. An early
+                // manual failure must leave the automatic deadline alone.
+                if scheduler.stop_of(kept).is_some_and(Stop::rechecks)
+                    && kept.stopped_at.is_none_or(|at| {
+                        self.renewal == RenewalCheck::DueSince(at)
+                            || now >= at.saturating_add(ms(scheduler.policy.interval))
+                    })
+                {
+                    kept.stopped_at = Some(now);
+                }
+            }
         }
         scheduler.keep(&mut state, "could not record when to sync next");
     }
@@ -1269,11 +2076,7 @@ impl Drop for Run {
             return;
         }
         self.ended = true;
-        let ended = Some(if self.began {
-            Ended::Failed
-        } else {
-            Ended::NoAttempt
-        });
+        let ended = self.on_drop;
         let file = match Lock::try_now(&self.scheduler.shared.dir) {
             Ok(lock) => return self.record(ended, &lock),
             Err(file) => file,
@@ -1283,12 +2086,17 @@ impl Drop for Run {
             Ok(runtime) => {
                 let run = Run {
                     scheduler: self.scheduler.handle(),
+                    library: self.library,
                     started: self.started,
-                    began: self.began,
+                    on_drop: ended,
                     ended: true,
+                    generation: self.generation,
+                    initial_failures: self.initial_failures,
                     epoch: self.epoch,
                     stops: self.stops,
+                    renewal: self.renewal,
                     notices: self.notices,
+                    follow_up: self.follow_up,
                 };
                 drop(runtime.spawn_blocking(move || run.record(ended, &Lock::wait(file, wait))));
             }
@@ -1307,7 +2115,7 @@ fn ended<T, E: SyncFailure>(result: &Result<T, E>) -> Option<Ended> {
 /// Whether the device syncs on its own: the setting, unless another process joined another
 /// library.
 fn automatic(state: &State) -> bool {
-    !state.kept.only_when_asked && state.file != FileState::LeftBehind
+    state.read_error.is_none() && !state.kept.only_when_asked && state.file != FileState::LeftBehind
 }
 
 struct Next {
@@ -1330,7 +2138,7 @@ impl Next {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Kept {
     /// The library the schedule is of, in hex.
-    library: Option<String>,
+    library: Option<LibraryId>,
     /// The library's schedule was forgotten, as when the device left it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     forgotten: bool,
@@ -1344,43 +2152,71 @@ struct Kept {
     ended_at: Option<i64>,
     failures: u32,
     stopped: Option<KeptStop>,
+    /// Start of the current wait, initially the time of the refusal.
     stopped_at: Option<i64>,
+    /// Last successful sync, even if a later write changed the settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    success_generation: Option<NonZeroU64>,
+    /// Generation of the last refusal or explicit resume. Two refusals can
+    /// share both reason and time, and a setting change advances only generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_generation: Option<NonZeroU64>,
+    /// Last resume, forget or fresh start. Runs begun before it cannot
+    /// change the schedule, even if they missed the reset itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset_generation: Option<NonZeroU64>,
+    /// Last explicit forget, the only reset that clears the preference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forget_generation: Option<NonZeroU64>,
 }
 
 impl Kept {
     /// Whether this is `library`'s schedule; one that names none is taken as the library's.
     fn names(&self, library: LibraryId) -> bool {
-        self.library
-            .as_deref()
-            .is_none_or(|named| LibraryId::from_hex(named) == Some(library))
+        self.library.is_none_or(|named| named == library)
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct KeptMark {
-    node: String,
+    node: Box<str>,
     written: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    examined: Option<i64>,
 }
 
 impl KeptMark {
-    fn of(mark: Mark) -> KeptMark {
+    fn of(Start { mark, examined }: Start) -> KeptMark {
         KeptMark {
-            node: mark.node.iter().map(|b| format!("{b:02x}")).collect(),
+            node: mark
+                .node
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .into_boxed_str(),
             written: mark.written,
+            examined: examined.then_some(mark.written),
         }
     }
 
-    fn mark(&self) -> Option<Mark> {
+    fn mark(&self) -> Option<Start> {
         let mut node = [0; 16];
-        if self.node.len() != 32 || !self.node.is_ascii() {
+        if self.written < 0
+            || self.examined.is_some_and(|n| n < 0 || n > self.written)
+            || self.node.len() != 32
+            || !self.node.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return None;
         }
         for (i, byte) in node.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&self.node[2 * i..2 * i + 2], 16).ok()?;
         }
-        Some(Mark {
-            node,
-            written: self.written,
+        Some(Start {
+            mark: Mark {
+                node,
+                written: self.written,
+            },
+            examined: self.examined == Some(self.written),
         })
     }
 }
@@ -1437,6 +2273,7 @@ impl KeptStop {
 /// What [`SCHEDULE_FILE`] held.
 enum Read {
     Missing,
+    Failed(std::io::ErrorKind),
     /// A layout this build does not know.
     Newer,
     /// What could be read, of the file `bytes`; `whole` where every field could. A field that
@@ -1452,19 +2289,44 @@ fn read(dir: &Path) -> Read {
     let bytes = match std::fs::read(dir.join(SCHEDULE_FILE)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
-        Err(_) => return unreadable(Vec::new()),
+        Err(e) => return Read::Failed(e.kind()),
     };
     let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&bytes) else {
-        return unreadable(bytes);
+        return unreadable(bytes, 0);
     };
     match fields.get("layout").and_then(Value::as_u64) {
         Some(LAYOUT) => {}
         Some(layout) if layout > LAYOUT => return Read::Newer,
-        _ => return unreadable(bytes),
+        _ => return unreadable(bytes, 0),
     }
     let mut whole = true;
+    let library = parse(&fields, "library", &mut whole);
+    let invalid_library = !whole;
+    let generation = match parse(&fields, "generation", &mut whole) {
+        Some(generation) if generation >= HIGHEST_GENERATION => {
+            whole = false;
+            0
+        }
+        generation => generation.unwrap_or(0),
+    };
+    // An absent name is valid in older schedules. A malformed name
+    // cannot establish which library a stop or write mark belongs to.
+    // Keep only the generation so a later repair can write past it.
+    if invalid_library {
+        return unreadable(bytes, generation);
+    }
+    // Each recorded event belongs to a write of this schedule, starting
+    // at one. A reference to a nonexistent write must not make a damaged
+    // file look like a valid reset of a standing stop or retry.
+    let event = |name: &str, whole: &mut bool| {
+        parse::<NonZeroU64>(&fields, name, whole).filter(|n| {
+            let valid = n.get() <= generation;
+            *whole &= valid;
+            valid
+        })
+    };
     let kept = Kept {
-        library: parse(&fields, "library", &mut whole),
+        library,
         forgotten: match fields.get("forgotten") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(forgotten)) => *forgotten,
@@ -1473,13 +2335,7 @@ fn read(dir: &Path) -> Read {
                 false
             }
         },
-        generation: match parse(&fields, "generation", &mut whole) {
-            Some(generation) if generation >= HIGHEST_GENERATION => {
-                whole = false;
-                0
-            }
-            generation => generation.unwrap_or(0),
-        },
+        generation,
         only_when_asked: match fields.get("only_when_asked") {
             None => false,
             Some(Value::Bool(off)) => *off,
@@ -1488,19 +2344,31 @@ fn read(dir: &Path) -> Read {
                 true
             }
         },
-        started: parse(&fields, "started", &mut whole),
+        // Validate the mark before deciding whether this file is whole.
+        // Falling back only in since() would let a malformed mark clear
+        // a stop or turn automatic sync back on in a running scheduler.
+        started: parse::<KeptMark>(&fields, "started", &mut whole).filter(|started| {
+            let valid = started.mark().is_some();
+            whole &= valid;
+            valid
+        }),
         ended_at: parse(&fields, "ended_at", &mut whole),
         failures: parse(&fields, "failures", &mut whole).unwrap_or(0),
         stopped: parse(&fields, "stopped", &mut whole),
         stopped_at: parse(&fields, "stopped_at", &mut whole),
+        success_generation: event("success_generation", &mut whole),
+        stop_generation: event("stop_generation", &mut whole),
+        reset_generation: event("reset_generation", &mut whole),
+        forget_generation: event("forget_generation", &mut whole),
     };
     Read::Kept { kept, whole, bytes }
 }
 
 /// The schedule when its file, `bytes`, could not be read: automatic sync off.
-fn unreadable(bytes: Vec<u8>) -> Read {
+fn unreadable(bytes: Vec<u8>, generation: u64) -> Read {
     Read::Kept {
         kept: Kept {
+            generation,
             only_when_asked: true,
             ..Kept::default()
         },
@@ -1526,7 +2394,6 @@ fn parse<T: serde::de::DeserializeOwned>(
 
 /// Writes `kept` whole, and answers the bytes written.
 fn write(dir: &Path, kept: &Kept) -> std::io::Result<Vec<u8>> {
-    static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
     let mut fields = match serde_json::to_value(kept)? {
         Value::Object(fields) => fields,
         _ => Map::new(),
@@ -1534,19 +2401,15 @@ fn write(dir: &Path, kept: &Kept) -> std::io::Result<Vec<u8>> {
     fields.insert("layout".to_owned(), Value::from(LAYOUT));
     let bytes = serde_json::to_vec(&Value::Object(fields))?;
     std::fs::create_dir_all(dir)?;
-    let temporary = dir.join(format!(
-        ".{SCHEDULE_FILE}.{}.{}",
-        std::process::id(),
-        TEMPORARIES.fetch_add(1, Ordering::Relaxed)
-    ));
+    let (temporary, mut file) = crate::temporary::create(
+        dir,
+        &format!(".{SCHEDULE_FILE}."),
+        &mut std::fs::OpenOptions::new(),
+    )?;
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, dir.join(SCHEDULE_FILE))
     })();
     if written.is_err() {
@@ -1616,13 +2479,16 @@ fn remove_left_temporaries(dir: &Path) {
     };
     let prefix = format!(".{SCHEDULE_FILE}.");
     for entry in entries.flatten() {
+        if !crate::temporary::matches(&entry.file_name(), &prefix) {
+            continue;
+        }
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > LEFT_TEMPORARY);
-        if old && entry.file_name().to_string_lossy().starts_with(&prefix) {
+        if old {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1636,4 +2502,35 @@ fn system_now() -> i64 {
 
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::ConnectOptions;
+
+    #[tokio::test]
+    async fn a_leave_between_the_layout_and_write_checks_updates_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let scheduler = Scheduler::new(dir.path(), LibraryId([1; 16]), "1");
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .in_memory(true)
+            .connect()
+            .await
+            .unwrap();
+        let replica = Replica::new(sqlite::Registry::new(vec![]).unwrap());
+        replica.install(&mut conn).await.unwrap();
+        let installed = scheduler.installed(&mut conn, &replica).await.unwrap();
+        assert_eq!(installed, Installed::Current);
+        let mark = since(&scheduler.state().kept);
+        replica.uninstall(&mut conn).await.unwrap();
+        assert!(
+            scheduler
+                .pending(&mut conn, &replica, &installed, &mark, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(scheduler.health().borrow().status, Status::Off);
+    }
 }

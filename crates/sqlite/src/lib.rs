@@ -31,13 +31,13 @@
 //!   ([`Error::NewerLayout`]).
 //! - Tables of layouts 3, 4, 5 and 6 are upgraded by `install`, `install_step`, `resume` and
 //!   `suspend`, removed by `uninstall`, and read by `suspended`; every other call refuses them
-//!   ([`Error::OlderLayout`]).
+//!   ([`Error::OlderLayout`]). [`Replica::installed`] reports an incompatible registry first.
 //! - Tables of any other layout, or that record none, are removed by `uninstall` and refused by
 //!   every other call ([`Error::UnknownLayout`]).
 //! - Kernel tables some of which are missing, `fongo_meta` among them, are removed by
 //!   `uninstall` and refused by every other call ([`Error::Corrupt`]).
 //! - With no kernel tables, `install`, `install_step` and `resume` install, `suspend` does
-//!   nothing, `uncollected_rows` answers 0 and [`installed`] false; every other call but
+//!   nothing, `uncollected_rows` answers 0 and both forms of [`installed`] answer false. Every other call but
 //!   `uninstall` refuses ([`Error::NotInstalled`]). An install that finds no kernel tables
 //!   first removes the client's own `fongo_client_` tables, which alone do not count as the
 //!   kernel's and describe a state that is gone; `uninstall` removes them with the kernel's.
@@ -131,7 +131,8 @@
 //!
 //! - a field marked as naming files is marked so in every version of the application that
 //!   writes it, merged by clock, never part of a key, and never unmarked. A replica that does
-//!   not know the field keeps only its winner by clock. Every operation that reads the registry
+//!   not know the field keeps its winner by clock and its greatest value, counting both
+//!   while the field is undeclared. Every operation that reads the registry
 //!   (an install, resume, suspend, collect, apply, resend, purge or declaration) refuses what it can tell breaks
 //!   this, a field that a registry the database was installed under declared otherwise
 //!   ([`Error::FileKind`]). An application installs its registry each time it opens the
@@ -152,11 +153,12 @@
 //! the shape of registry and schema tested most: foreign keys enforced, minted collections with
 //! owners, references, sets written together, `Max` and last-writer-wins fields and local
 //! dependents, natural collections owned by minted ones, and identities each enforced by a
-//! unique index. Outside it, ignored tests record what is known not to hold: with foreign keys
-//! off, a reference to an id taken again after its row was collected gone can be lost (as with
-//! ordinary collects), and natural rows naming a row that is gone make steps cost many times one
-//! collect; and many rows that cannot be collected yet, among others, make every step read them
-//! again.
+//! unique index. With foreign keys off, a nullable reference to a missing target can read as
+//! NULL even when the table still holds its local id. Collecting that write clears the id
+//! even if there is no change to send, so reusing the id cannot hide a later edit.
+//! A natural key naming a missing row can make a step take the rest of its collection.
+//! The tests in `steps.rs` measure SQLite's work for such keys and for rows waiting before,
+//! among and after rows ready to collect.
 
 mod adopt;
 mod collect;
@@ -177,10 +179,10 @@ pub use error::{Error, Refusal, Result};
 pub use files::{FileChanges, FilePage, FilesFrom, PurgeFrom, Purged, Referred, Settling};
 pub use fongo_sync_core as core;
 pub use fongo_sync_protocol::{ContentHash, FileRef};
-pub use marks::Mark;
+pub use marks::{Mark, WriteTimes};
 pub use registry::{Collection, Fetch, Field, Key, Kind, LocalDefault, Registry};
 pub use replica::{
     Applied, COLLECT_ROWS, Collected, Conflict, Declared, Held, HeldReason, Inspection, Installed,
-    Made, Outbox, Replica, Resume, SetConflict, SetField, SharedNode, Suspension, TooLarge,
-    Touched, Unsendable, Unsent, installed, installed_state,
+    Made, Outbox, ReplaceCapture, Replica, Resume, SetConflict, SetField, SharedNode, Suspension,
+    TooLarge, Touched, Unsendable, Unsent, installed, installed_state,
 };

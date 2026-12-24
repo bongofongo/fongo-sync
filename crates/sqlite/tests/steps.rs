@@ -390,7 +390,7 @@ struct Case {
 
 async fn run(conn: &mut SqliteConnection, statements: &[String]) {
     for sql in statements {
-        let _ = sqlx::query(sql).execute(&mut *conn).await;
+        support::writes::attempt(conn, sql).await;
     }
 }
 
@@ -2293,11 +2293,9 @@ async fn a_row_released_after_a_removal_marked_later_takes_the_id_one_collect_gi
     assert_eq!(ids[0], ids[1]);
 }
 
-/// Outside the supported shape's bound: rows that wait among many others are read again by every
-/// try of every step, so steps of 10 over 20,000 rows with 5,000 waiting among them cost far more
-/// than one collect.
+/// When waiting rows are interleaved with ready ones, looking only as far ahead as the
+/// shortfall can make a step reread thousands of waiting rows to collect just one more.
 #[tokio::test]
-#[ignore = "rows that wait among others cost each step a read of every one before it"]
 async fn steps_over_rows_that_wait_among_others_cost_at_most_twice_one_collect() {
     let (n, wait) = (20_000, 5_000);
     let whole = {
@@ -2313,6 +2311,13 @@ async fn steps_over_rows_that_wait_among_others_cost_at_most_twice_one_collect()
         let work = count_work(&mut a).await;
         support::collect_in_steps(&replica, &mut a, rows).await;
         let work = work.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            replica.uncollected_rows(&mut a, usize::MAX).await.unwrap(),
+            wait
+        );
+        eprintln!(
+            "{n} rows, {wait} waiting among them, steps of {rows}: work {work} against {whole}"
+        );
         assert!(
             work <= 2 * whole,
             "steps of {rows}: work {work} against {whole}"
@@ -2320,10 +2325,9 @@ async fn steps_over_rows_that_wait_among_others_cost_at_most_twice_one_collect()
     }
 }
 
-/// Outside the supported shape: with foreign keys off, tags naming a book that is gone, one a
-/// millisecond, each make the step read every marked tag, so steps cost many times one collect.
+/// With foreign keys off, tags naming a book that is gone used to make the step read every
+/// marked tag once per tag. Finding the last mark once for the collection suffices.
 #[tokio::test]
-#[ignore = "with foreign keys off, natural rows naming a gone row cost each step every mark of their collection"]
 async fn tags_naming_a_gone_book_cost_at_most_twice_one_collect() {
     async fn tags(world: &World) -> (SqliteConnection, Replica) {
         let mut a = world.connect(0).await;
@@ -2367,76 +2371,114 @@ async fn tags_naming_a_gone_book_cost_at_most_twice_one_collect() {
     let work = count_work(&mut a).await;
     support::collect_in_steps(&replica, &mut a, 1_000).await;
     let work = work.load(std::sync::atomic::Ordering::Relaxed);
+    println!("tags naming a gone book: work {work} against {whole}");
     assert!(work <= 2 * whole, "work {work} against {whole}");
 }
 
-/// Outside the supported shape, and so on main as well: with foreign keys off, a book pointed at
-/// an author that is then removed and collected, an author made again at that id and collected,
-/// and the book pointed at it again. The last write compares equal to the image read through the
-/// new mapping and is never sent: here the book names the new author, elsewhere none.
-#[tokio::test]
-#[ignore = "with foreign keys off, a reference to an id taken again after its row was collected gone is lost"]
-async fn a_reference_to_an_id_taken_again_is_sent() {
+async fn books_without_foreign_keys() -> (Replica, SqliteConnection, SqliteConnection) {
     let world = World::new(3);
     let mut a = world.connect(0).await;
     let mut b = world.connect(1).await;
-    let replica = Replica::new(
-        Registry::new(vec![
-            Collection::minted("authors", "authors", "id").field("name"),
-            Collection::minted("books", "books", "id")
-                .field("title")
-                .reference("author_id", "authors"),
-        ])
-        .unwrap(),
-    );
+    let replica = Replica::new(registry(false));
     for conn in [&mut a, &mut b] {
-        run(
-            conn,
-            &[
-                "PRAGMA foreign_keys = OFF".into(),
-                "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)".into(),
-                "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT,
-                    author_id INTEGER REFERENCES authors(id) ON DELETE SET NULL)"
-                    .into(),
-            ],
-        )
-        .await;
+        for sql in SCHEMA {
+            sqlx::query(sql).execute(&mut *conn).await.unwrap();
+        }
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         replica.install(conn).await.unwrap();
     }
-    run(
-        &mut a,
-        &[
-            "INSERT INTO authors (id, name) VALUES (1, 'Eliot'), (2, 'Lewes')".into(),
-            "INSERT INTO books (id, title, author_id) VALUES (1, 'Middlemarch', NULL)".into(),
-        ],
+    sqlx::raw_sql(
+        "INSERT INTO authors (id, name) VALUES (1, 'Eliot'), (2, 'Lewes');
+         INSERT INTO shelves (id, name) VALUES (1, 'old'), (2, 'other');
+         INSERT INTO books (id, shelf_id, title, seen) VALUES (1, 1, 'Middlemarch', 0);",
     )
-    .await;
+    .execute(&mut a)
+    .await
+    .unwrap();
     send(&replica, &mut a, &mut b).await;
-    run(
-        &mut a,
-        &[
-            "UPDATE books SET author_id = 2 WHERE id = 1".into(),
-            "DELETE FROM authors WHERE id = 2".into(),
-        ],
-    )
-    .await;
-    replica.collect(&mut a).await.unwrap();
-    run(
-        &mut a,
-        &["INSERT INTO authors (id, name) VALUES (2, 'Evans')".into()],
-    )
-    .await;
-    replica.collect(&mut a).await.unwrap();
-    run(
-        &mut a,
-        &["UPDATE books SET author_id = 2 WHERE id = 1".into()],
-    )
-    .await;
+    (replica, a, b)
+}
+
+/// With foreign keys off, an edit that names a deleted author can read as the same NULL
+/// the book held before. Leaving the local id in the image used to hide the later edit that
+/// named the new author at that id.
+#[tokio::test]
+async fn a_reference_to_an_id_taken_again_is_sent() {
+    for stepped in [false, true] {
+        reuse_author_id(stepped).await;
+    }
+}
+
+async fn reuse_author_id(stepped: bool) {
+    let (replica, mut a, mut b) = books_without_foreign_keys().await;
+    for (writes, expected) in [
+        (
+            "UPDATE books SET author_id = 2 WHERE id = 1;
+             DELETE FROM authors WHERE id = 2;",
+            Value::Null,
+        ),
+        (
+            "INSERT INTO authors (id, name) VALUES (2, 'Evans')",
+            Value::Null,
+        ),
+        ("UPDATE books SET author_id = 2 WHERE id = 1", Value::Int(2)),
+    ] {
+        sqlx::raw_sql(writes).execute(&mut a).await.unwrap();
+        if stepped {
+            support::collect_in_steps(&replica, &mut a, 1).await;
+        } else {
+            replica.collect(&mut a).await.unwrap();
+        }
+        assert_eq!(
+            support::rows(&mut a, "SELECT author_id FROM books", &[]).await,
+            [vec![expected]],
+            "after {writes}, stepped = {stepped}"
+        );
+    }
     send(&replica, &mut a, &mut b).await;
     send(&replica, &mut b, &mut a).await;
     let q = "SELECT b.id, a.name FROM books b LEFT JOIN authors a ON a.id = b.author_id";
-    assert_eq!(
-        support::rows(&mut a, q, &[]).await,
-        support::rows(&mut b, q, &[]).await
-    );
+    let expected = [vec![Value::Int(1), Value::Text("Evans".into())]];
+    assert_eq!(support::rows(&mut a, q, &[]).await, expected);
+    assert_eq!(support::rows(&mut b, q, &[]).await, expected);
+}
+
+/// With cascades disabled, moving a child after its owner is gone makes a new entity
+/// whose owner cannot be sent. Neither replica can write NULL into the required column.
+#[tokio::test]
+async fn a_child_moved_without_its_required_owner_waits_until_reassigned() {
+    let (replica, mut a, mut b) = books_without_foreign_keys().await;
+    sqlx::raw_sql("DELETE FROM shelves WHERE id = 1; UPDATE books SET id = 4 WHERE id = 1;")
+        .execute(&mut a)
+        .await
+        .unwrap();
+    send(&replica, &mut a, &mut b).await;
+    let here = replica.apply(&mut a, &[]).await.unwrap().held;
+    let there = replica.apply(&mut b, &[]).await.unwrap().held;
+    assert_eq!(here.len(), 1);
+    assert_eq!(there.len(), 1);
+    assert_eq!(here[0].collection, "books");
+    assert_eq!(here[0].gid, there[0].gid);
+    assert_eq!(here[0].key.as_deref(), Some("[4]"));
+    assert_eq!(there[0].key, None);
+
+    sqlx::query("UPDATE books SET shelf_id = 2 WHERE id = 4")
+        .execute(&mut a)
+        .await
+        .unwrap();
+    send(&replica, &mut a, &mut b).await;
+    for conn in [&mut a, &mut b] {
+        assert!(replica.apply(conn, &[]).await.unwrap().held.is_empty());
+        let q = "SELECT title, name FROM books JOIN shelves ON books.shelf_id = shelves.id";
+        assert_eq!(
+            support::rows(conn, q, &[]).await,
+            [vec![
+                Value::Text("Middlemarch".into()),
+                Value::Text("other".into())
+            ]]
+        );
+    }
 }

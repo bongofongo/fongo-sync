@@ -182,6 +182,13 @@ const UPLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS main.fongo_client_uploads_
 const DOWNLOADS_DUE: &str = "CREATE INDEX IF NOT EXISTS main.fongo_client_downloads_due
     ON fongo_client_downloads (library, retry_at, size)";
 
+/// Recovery and cleanup visit only downloads with saved tokens. Cover both
+/// reads so SQLite can skip the wider queue even before ANALYZE runs.
+pub(crate) const DOWNLOAD_PARTIALS: &str =
+    "CREATE INDEX IF NOT EXISTS main.fongo_client_downloads_partials
+    ON fongo_client_downloads (library, hash, size, partial, lease_owner, lease_until)
+    WHERE partial IS NOT NULL";
+
 /// Conflicts applies, and [`crate::Apply::caught_up`] where a sync keeps them, found that no sync
 /// has returned yet, in order; `batch` is the `id` of the first conflict of the apply, or the
 /// `caught_up`, that found it. Ids are never used twice, so a sync forgets only what it read.
@@ -360,7 +367,11 @@ pub(crate) async fn exists(conn: &mut SqliteConnection, table: &str) -> Result<b
     )
 }
 
-async fn has_column(conn: &mut SqliteConnection, table: &str, column: &str) -> Result<bool, Error> {
+pub(crate) async fn has_column(
+    conn: &mut SqliteConnection,
+    table: &str,
+    column: &str,
+) -> Result<bool, Error> {
     Ok(
         sqlx::query("SELECT 1 FROM main.pragma_table_info(?, 'main') WHERE name = ?")
             .bind(table)
@@ -397,13 +408,27 @@ async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
     }
 }
 
-/// Whether the client's tables are of this build's layout, refusing a later one, reading only.
-pub(crate) async fn current(conn: &mut SqliteConnection) -> Result<bool, Error> {
-    Ok(matches!(layout(conn).await?, Layout::Current))
+/// Columns available to read-only attachment status queries.
+#[derive(Clone, Copy)]
+pub(crate) enum FileQueues {
+    Absent,
+    Basic,
+    WithPartials,
 }
 
-/// Refuses client tables of a later layout, reading only.
-pub(crate) async fn check(conn: &mut SqliteConnection) -> Result<(), Error> {
+pub(crate) async fn file_queues(conn: &mut SqliteConnection) -> Result<FileQueues, Error> {
+    Ok(match layout(conn).await? {
+        Layout::Five => FileQueues::Basic,
+        Layout::Six | Layout::Current => FileQueues::WithPartials,
+        _ => FileQueues::Absent,
+    })
+}
+
+/// Checks the client table layout without creating or upgrading tables.
+/// Accepts absent tables and layouts this client can upgrade. A later layout
+/// returns [`Error::NewerClientTables`]. To guard local work before a sync,
+/// call this inside the same write transaction as that work.
+pub async fn check(conn: &mut SqliteConnection) -> Result<(), Error> {
     layout(conn).await.map(|_| ())
 }
 
@@ -422,6 +447,38 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
     .bind(&library.0[..])
     .execute(&mut *conn)
     .await?;
+    check_moved(conn, library).await
+}
+
+/// Layout six introduced partial files. Inspect them without migrating the database.
+pub(crate) async fn has_partials(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<bool, Error> {
+    match layout(conn).await? {
+        Layout::Current => check_moved(conn, library).await?,
+        Layout::Six => {}
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Opens an existing download queue without creating client state for a
+/// library. Older queues still need their normal layout upgrade.
+pub(crate) async fn existing_queue(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<bool, Error> {
+    match layout(conn).await? {
+        Layout::None => return Ok(false),
+        Layout::Current => {}
+        _ => prepare(conn).await?,
+    }
+    check_moved(conn, library).await?;
+    Ok(true)
+}
+
+async fn check_moved(conn: &mut SqliteConnection, library: LibraryId) -> Result<(), Error> {
     let moved: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT moved_to FROM main.fongo_client_moved WHERE library = ?")
             .bind(&library.0[..])
@@ -532,6 +589,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             DOWNLOADS,
             UPLOADS_DUE,
             DOWNLOADS_DUE,
+            DOWNLOAD_PARTIALS,
             NAMED,
             NAMED_DUE,
             CONFLICTS,

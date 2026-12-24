@@ -499,6 +499,7 @@ struct Store {
     file: IdentityFile,
     fail: AtomicBool,
     stop_switch: AtomicBool,
+    next_unavailable: AtomicBool,
 }
 
 impl Store {
@@ -557,6 +558,9 @@ impl CredentialStore for Store {
     }
 
     async fn peek_next(&self) -> Result<Option<Peeked>, BoxError> {
+        if self.next_unavailable.load(Ordering::SeqCst) {
+            return Err("destination is temporarily unavailable".into());
+        }
         self.file.peek_next().await
     }
 
@@ -588,6 +592,7 @@ fn store_in(dir: &Path, keys: Option<&Arc<Keys>>) -> Store {
         },
         fail: AtomicBool::new(false),
         stop_switch: AtomicBool::new(false),
+        next_unavailable: AtomicBool::new(false),
     }
 }
 
@@ -795,6 +800,63 @@ fn linked(polled: Result<LinkPolled, MembershipError>) -> Identity {
         Ok(LinkPolled::Linked(identity)) => *identity,
         other => panic!("not linked: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_newer_schema_blocks_hosted_creation_and_keeps_an_approved_grant_for_retry() {
+    struct Guard;
+    impl fongo_sync_app::Hooks for Guard {
+        async fn check_schema(&self, conn: &mut sqlx::SqliteConnection) -> Result<(), BoxError> {
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(conn)
+                .await?;
+            if version > 1 {
+                return Err("unsupported books schema".into());
+            }
+            Ok(())
+        }
+    }
+
+    let h = Hosting::new();
+    let d = device("schema-link").await;
+    let mut config = Config::new(options(&d.dir.join("library.db")), registry());
+    config.state_dir = Some(d.dir.clone());
+    let old = Library::open(config, Guard, &()).await.unwrap().library;
+    let mut conn = d.library.connect().await.unwrap();
+    sqlx::query("PRAGMA user_version = 2")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let start = || old.start_link(&h.hosted, SERVER, &d.store, "Study");
+    assert!(matches!(start().await, Err(MembershipError::Schema(_))));
+    assert!(d.store.load().await.unwrap().is_none());
+    assert!(h.site.started().is_empty());
+
+    sqlx::query("PRAGMA user_version = 1")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    start().await.unwrap();
+    let id = h.site.started()[0];
+    sqlx::query("PRAGMA user_version = 2")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    h.site.approve();
+    let result = old
+        .poll_link(&h.hosted, &*h.server, &d.store, || h.time())
+        .await;
+    assert!(
+        matches!(result, Err(MembershipError::Schema(_))),
+        "{result:?}"
+    );
+    assert_eq!(h.site.count(Step::Entitlement), 0);
+    assert!(h.server.libraries().is_empty());
+    assert_eq!(d.stage().await, Some(LinkStage::Confirmed));
+    let created = linked(d.poll(&h).await);
+    assert_eq!(created.credentials.library_id(), id);
+    assert_eq!(h.site.count(Step::Entitlement), 1);
+    assert_eq!(h.site.started(), [id]);
 }
 
 /// The whole flow: a code to show, pending until the user confirms, then the library created
@@ -1858,6 +1920,139 @@ async fn a_remake_through_the_site_finishes_only_from_the_library_it_was_started
     );
     assert_eq!(h.server.libraries().len(), 1);
     assert_eq!(d.on().await, elsewhere.credentials.library_id());
+}
+
+#[tokio::test]
+async fn an_unavailable_destination_cannot_hide_a_hosted_remake() {
+    let h = Hosting::new();
+    let d = device("retry-remake-status").await;
+    d.linked(&h).await;
+    let old = d.on().await;
+    h.server.delete(old);
+    d.remake_link(&h, old).await.unwrap();
+    let waiting = d.stage().await;
+    assert!(matches!(waiting, Some(LinkStage::Waiting { .. })));
+    d.store.next_unavailable.store(true, Ordering::SeqCst);
+    let status = d.library.link_status(&d.store).await;
+    assert!(
+        matches!(status, Err(MembershipError::Store(_))),
+        "{status:?}"
+    );
+    d.store.next_unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(d.stage().await, waiting);
+    h.site.approve();
+    linked(d.settle(&h).await);
+    assert_ne!(d.on().await, old);
+}
+
+#[tokio::test]
+async fn suspended_capture_during_a_hosted_remake_keeps_the_grant_for_retry() {
+    use fongo_sync_client::sqlite::Error;
+    let h = Hosting::new();
+    let d = device("paused-remake-link").await;
+    d.linked(&h).await;
+    let old = d.on().await;
+    h.server.delete(old);
+    d.remake_link(&h, old).await.unwrap();
+    let new = *h.site.started().last().unwrap();
+    let mut conn = d.library.connect().await.unwrap();
+    d.library.replica().suspend(&mut conn).await.unwrap();
+    let tokens = h.site.count(Step::Entitlement);
+    h.site.approve();
+    let got = d.settle(&h).await;
+    assert_eq!(h.site.count(Step::Entitlement), tokens);
+    assert!(matches!(
+        got,
+        Err(MembershipError::Kernel(Error::Suspended))
+    ));
+    assert_eq!(d.stage().await, Some(LinkStage::Confirmed));
+    assert_eq!(d.on().await, old);
+
+    d.library.settle().await.unwrap();
+    linked(d.poll(&h).await);
+    assert_eq!(d.on().await, new);
+    assert_eq!(h.site.count(Step::Entitlement), tokens + 1);
+    assert_eq!(h.server.libraries().len(), 2);
+}
+
+#[tokio::test]
+async fn newer_client_tables_after_approval_preserve_the_grant_without_requesting_entitlement() {
+    let h = Hosting::new();
+    let d = device("client-upgrade-remake-link").await;
+    d.linked(&h).await;
+    d.sync(&h).await;
+    let old = d.on().await;
+    h.server.delete(old);
+    d.remake_link(&h, old).await.unwrap();
+    let new = *h.site.started().last().unwrap();
+    let mut conn = d.library.connect().await.unwrap();
+    let layout: i64 = sqlx::query_scalar("SELECT layout FROM fongo_client_meta")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fongo_client_meta SET layout = 1000")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let tokens = h.site.count(Step::Entitlement);
+    h.site.approve();
+    let got = d.settle(&h).await;
+    assert_eq!(h.site.count(Step::Entitlement), tokens);
+    assert!(
+        matches!(
+            got,
+            Err(MembershipError::Move(
+                fongo_sync_client::Error::NewerClientTables { found: 1000, .. }
+            ))
+        ),
+        "{got:?}"
+    );
+    assert_eq!(d.stage().await, Some(LinkStage::Confirmed));
+    assert_eq!(d.on().await, old);
+    assert_eq!(h.server.libraries().len(), 1);
+
+    sqlx::query("UPDATE fongo_client_meta SET layout = ?")
+        .bind(layout)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    linked(d.poll(&h).await);
+    assert_eq!(d.on().await, new);
+    assert_eq!(h.site.count(Step::Entitlement), tokens + 1);
+    assert_eq!(h.server.libraries().len(), 2);
+}
+
+#[tokio::test]
+async fn a_newer_registry_during_a_remake_link_stops_before_requesting_entitlement() {
+    use fongo_sync_client::sqlite::{Error, Replica};
+    let h = Hosting::new();
+    let d = device("upgrade-remake-link").await;
+    d.linked(&h).await;
+    let old = d.on().await;
+    h.server.delete(old);
+    d.remake_link(&h, old).await.unwrap();
+    let mut conn = d.library.connect().await.unwrap();
+    sqlx::query("ALTER TABLE books ADD COLUMN review TEXT")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let newer = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field("review"),
+    ])
+    .unwrap();
+    Replica::new(newer).install(&mut conn).await.unwrap();
+    let tokens = h.site.count(Step::Entitlement);
+    h.site.approve();
+    let got = d.settle(&h).await;
+    assert!(
+        matches!(&got, Err(MembershipError::Kernel(Error::NewerRegistry { field, .. })) if field == "review"),
+        "{got:?}"
+    );
+    assert_eq!(h.site.count(Step::Entitlement), tokens);
+    assert_eq!(h.server.libraries().len(), 1);
+    assert_eq!(d.on().await, old);
 }
 
 /// A grant given after the library was made anew with a token, while its remake through the

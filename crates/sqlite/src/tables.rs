@@ -1,7 +1,7 @@
 //! The application's tables: reading a row by its key, the triggers that notice its writes, and
 //! what its definitions say about NULL.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fongo_sync_core::Value;
 use fongo_sync_core::model::Row;
@@ -24,10 +24,9 @@ pub(crate) const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
 const QUIET: &str = "WHEN COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
 
-/// The end of [`QUIET`] with a further condition joined to it, as an update trigger named
-/// `fongo_<collection>_au` has it only where it runs for rows that keep their key: by it a
-/// reader of the schema knows that trigger for one that leaves a row whose key changed to the
-/// trigger laid for those.
+/// An extra condition after [`QUIET`] on a base trigger signals that it
+/// relies on companion triggers. An update delegates key moves and an
+/// insert has a pair of triggers to capture replacements.
 pub(crate) const LEAVES: &str = "<> 1 AND ";
 
 /// Counts `$n` writes in [`crate::store::WRITTEN`]. A count that is missing or not an integer
@@ -158,14 +157,6 @@ pub(crate) fn no_blob_in_key(db: &Db, c: &Collection) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Whether the capture triggers on `c`'s table are those this build lays for it, given `texts`,
-/// the texts of the triggers in the database whose names start with `fongo`: a trigger whose text
-/// is one this build lays has its name.
-pub(crate) fn laid(texts: &BTreeSet<&str>, c: &Collection) -> bool {
-    // By its text, which names it: a name the text quotes is stored unquoted.
-    triggers(c).iter().all(|sql| texts.contains(sql.as_str()))
 }
 
 /// The condition that picks a row by its key, bound from `?1` on by [`key_params`].
@@ -418,7 +409,7 @@ pub(crate) fn natural_key(db: &Db, c: &Collection, values: &[Value]) -> Result<O
     Ok((key.len() <= db.length_limit()).then_some(key))
 }
 
-pub(crate) fn triggers(c: &Collection) -> Vec<String> {
+pub(crate) fn triggers(c: &Collection, conflicts: Option<&str>) -> Vec<String> {
     let name = &c.name;
     let table = quoted(&c.table);
     let old = key_json(c, "OLD.");
@@ -499,10 +490,13 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
                             ELSE excluded.gone END;"
         ),
     };
-    vec![
+    // LEAVES in the insert trigger tells a later open to expect the two
+    // BEFORE triggers too, even if one of them has been dropped.
+    let insert = if conflicts.is_some() { " AND 1" } else { "" };
+    let mut capture = vec![
         // A row inserted at a key another row left is a new row there.
         format!(
-            "CREATE TRIGGER fongo_{name}_ai AFTER INSERT ON {table} {QUIET} BEGIN {COUNT_WRITE};
+            "CREATE TRIGGER fongo_{name}_ai AFTER INSERT ON {table} {QUIET}{insert} BEGIN {COUNT_WRITE};
              INSERT INTO fongo_dirty (collection, key, at, seq) VALUES ('{name}', {new}, {NOW}, {THIS_WRITE})
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
                 gone = CASE WHEN gone > 0 THEN 2 ELSE 0 END; END"
@@ -530,9 +524,347 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
                 gone = 2; END"
         ),
-    ]
+    ];
+    if let Some(conflicts) = conflicts {
+        // REPLACE can remove several rows without firing any delete triggers.
+        // Mark candidates while the indexes still point to them. Do not say
+        // they are gone: IGNORE and upserts can leave them in place, and the
+        // same key may be written back. Keep any earlier mark intact.
+        for (event, suffix, filter) in [
+            ("INSERT", "ai", "1".to_string()),
+            ("UPDATE", "au", format!("displaced <> {old}")),
+        ] {
+            let from = format!("FROM ({conflicts}) WHERE {filter}");
+            capture.push(format!(
+                "CREATE TRIGGER {trigger} BEFORE {event} ON {table}
+                 {QUIET} AND EXISTS (SELECT 1 {from})
+                 BEGIN {COUNT_WRITE};
+                 INSERT INTO fongo_dirty (collection, key, at, seq)
+                 SELECT '{name}', displaced, {NOW}, {THIS_WRITE} {from}
+                 ON CONFLICT (collection, key) DO NOTHING; END",
+                trigger = quoted(&format!("fongo_{name}$replace_{suffix}")),
+            ));
+        }
+    }
+    capture
 }
 
+/// A natural key can live on a rowid table with no INTEGER PRIMARY KEY.
+/// Any unshadowed spelling names the same storage id. Include generated
+/// columns when checking which spellings the application has taken.
+fn unnamed_rowid(db: &Db, table: &str, columns: &[ColumnInfo]) -> Result<Option<&'static str>> {
+    let rows = db.query(
+        "SELECT 1 FROM main.pragma_table_list(?1) WHERE schema = 'main' AND wr = 0",
+        &[Value::Text(table.into())],
+    )?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut aliases = ["rowid", "oid", "_rowid_"].into_iter();
+    Ok(aliases.find(|alias| {
+        !columns
+            .iter()
+            .any(|col| col.name.eq_ignore_ascii_case(alias))
+    }))
+}
+
+/// The nth key term in a CREATE INDEX. Commas inside calls and quoted
+/// names do not separate terms. SQLite reports their positions in seqno.
+fn index_term(mut sql: &str, mut position: i64) -> Option<Vec<&str>> {
+    while sql_token(&mut sql)? != "(" {}
+    let mut depth = 0;
+    let mut term = Vec::new();
+    while let Some(token) = sql_token(&mut sql) {
+        match token {
+            "(" => depth += 1,
+            ")" if depth == 0 => return (position == 0).then_some(term),
+            ")" => depth -= 1,
+            "," if depth == 0 => {
+                if position == 0 {
+                    return Some(term);
+                }
+                position -= 1;
+                continue;
+            }
+            _ => {}
+        }
+        if position == 0 {
+            term.push(token);
+        }
+    }
+    None
+}
+
+/// Rebuild only unary functions that can be applied to the supplied value
+/// before SQLite checks the row. Arbitrary expressions can fail for rows
+/// outside a partial index or depend on column affinity that NEW lacks.
+/// The enclosing index supplies the collation independently through xinfo.
+fn unary_term<'a>(
+    mut tokens: &[&str],
+    info: &'a [ColumnInfo],
+) -> Option<(&'a str, String, String)> {
+    let mut calls = String::new();
+    let mut count = 0;
+    while let [function, "(", rest @ ..] = tokens {
+        let function = function.to_ascii_lowercase();
+        if !matches!(
+            function.as_str(),
+            "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "length"
+        ) {
+            return None;
+        }
+        calls.push_str(&function);
+        calls.push('(');
+        count += 1;
+        tokens = rest;
+    }
+    let (column, mut rest) = tokens.split_first()?;
+    if count == 0 || !rest.get(..count)?.iter().all(|token| *token == ")") {
+        return None;
+    }
+    rest = &rest[count..];
+    if let [keyword, _, tail @ ..] = rest
+        && keyword.eq_ignore_ascii_case("collate")
+    {
+        rest = tail;
+    }
+    if !rest.is_empty()
+        && !matches!(rest, [s] if s.eq_ignore_ascii_case("asc") || s.eq_ignore_ascii_case("desc"))
+    {
+        return None;
+    }
+    let name = match column.as_bytes().first()? {
+        b'"' | b'`' | b'[' => &column[1..column.len() - 1],
+        b'\'' => return None,
+        _ => column,
+    };
+    let column = info
+        .iter()
+        .find(|col| col.name.eq_ignore_ascii_case(name))?;
+    Some((&column.name, calls, ")".repeat(count)))
+}
+
+/// Collect possible dependencies from each column definition. Include
+/// every name inside parentheses, even in constraints or function calls.
+/// An extra match only widens capture. If a name is ambiguous, keep the
+/// fallback for all inputs instead of dropping a possible dependency.
+fn column_dependencies(mut sql: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    while sql_token(&mut sql)? != "(" {}
+    let mut columns = BTreeMap::new();
+    let mut depth = 0;
+    let mut column: Option<&mut BTreeSet<String>> = None;
+    while let Some(token) = sql_token(&mut sql) {
+        match token {
+            ")" if depth == 0 => return Some(columns),
+            "," if depth == 0 => column = None,
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {
+                let name = if token.starts_with(['"', '`', '[', '\'']) {
+                    // sql_token splits escaped quotes into adjacent spans.
+                    if sql.starts_with(['"', '`', '\'']) {
+                        return None;
+                    }
+                    &token[1..token.len() - 1]
+                } else {
+                    token
+                };
+                if let Some(inputs) = &mut column {
+                    if depth > 0 {
+                        inputs.insert(name.to_ascii_lowercase());
+                    }
+                } else {
+                    column = Some(columns.entry(name.to_ascii_lowercase()).or_default());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Follow generated columns through other generated columns, including
+/// forward references. Constraints can introduce cycles in this graph.
+fn generated_inputs(
+    columns: &BTreeMap<String, BTreeSet<String>>,
+    generated: &[&str],
+) -> Option<BTreeSet<String>> {
+    let mut pending = Vec::new();
+    for name in generated {
+        pending.extend(columns.get(&name.to_ascii_lowercase())?);
+    }
+    let mut inputs = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if inputs.insert(name.clone())
+            && let Some(more) = columns.get(name)
+        {
+            pending.extend(more);
+        }
+    }
+    Some(inputs)
+}
+
+/// Look up other keys a write can displace, using each unique column
+/// index's own collations and predicate. NULL never conflicts.
+fn conflicts(
+    db: &Db,
+    c: &Collection,
+    info: &[ColumnInfo],
+    indexes: &[Vec<Value>],
+    rowid: Option<&str>,
+    table_sql: &str,
+    unsupported: &mut BTreeSet<String>,
+) -> Result<String> {
+    // Indexes can name columns and collations outside the registry.
+    let quote = |s: &str| quoted(&s.replace('"', "\"\""));
+    let keys = c.key_columns();
+    let mut probes = Vec::new();
+    let mut lookups = Vec::new();
+    let select = |source: &str, predicate: &str| {
+        format!(
+            "SELECT {} AS displaced FROM {source} AS candidate WHERE {predicate}",
+            key_json(c, "candidate.")
+        )
+    };
+    let table = quoted(&c.table);
+    let mut dependencies = None;
+    if let Some(alias) = rowid
+        && !keys.contains(&alias)
+    {
+        probes.push(format!("candidate.{0} = NEW.{0}", quote(alias)));
+    }
+    'indexes: for index in indexes {
+        let parts = db.query(
+            "SELECT name, coll, seqno FROM main.pragma_index_xinfo(?1, 'main') WHERE key",
+            &index[..1],
+        )?;
+        if parts.is_empty() {
+            continue;
+        }
+        let partial = as_int(&index[2])? != 0;
+        let definition = if partial || parts.iter().any(|p| p[0] == Value::Null) {
+            let rows = db.query(
+                "SELECT sql FROM main.sqlite_master WHERE type = 'index' AND name = ?1",
+                &index[..1],
+            )?;
+            let row = rows
+                .first()
+                .ok_or_else(|| Error::Corrupt("missing index definition".into()))?;
+            as_text(&row[0])?.to_string()
+        } else {
+            String::new()
+        };
+        let mut binary = BTreeSet::new();
+        let mut terms = Vec::new();
+        let mut missing = Vec::new();
+        let mut possible = Vec::new();
+        let mut generated = Vec::new();
+        let mut needs_id = false;
+        for part in &parts {
+            let coll = as_text(&part[1])?;
+            let (name, calls, close) = if part[0] == Value::Null {
+                let Some(expression) = index_term(&definition, as_int(&part[2])?)
+                    .and_then(|tokens| unary_term(&tokens, info))
+                else {
+                    unsupported.insert(as_text(&index[0])?.to_owned());
+                    continue 'indexes;
+                };
+                expression
+            } else {
+                let name = as_text(&part[0])?;
+                if coll.eq_ignore_ascii_case("BINARY") {
+                    binary.insert(name);
+                }
+                (name, String::new(), String::new())
+            };
+            let term = format!(
+                "{calls}candidate.{0}{close} COLLATE {1} = {calls}NEW.{0}{close}",
+                quote(name),
+                quote(coll)
+            );
+            match writable_column(info, name) {
+                Some(_) if !calls.is_empty() && rowid == Some(name) => needs_id = true,
+                Some(col) if col.required_default => {
+                    let null = format!("NEW.{} IS NULL", quote(name));
+                    possible.push(format!("({null} OR {term})"));
+                    missing.push(null);
+                }
+                Some(_) => possible.push(term.clone()),
+                // Even a non-NULL generated value can change after default substitution.
+                None => generated.push(name),
+            }
+            terms.push(term);
+        }
+        if keys.iter().all(|k| binary.contains(k)) {
+            continue;
+        }
+        let terms = terms.join(" AND ");
+        let source = if partial {
+            let predicate = index_predicate(&definition)
+                .ok_or_else(|| Error::Corrupt("missing partial index predicate".into()))?;
+            // Keep the table's own name in scope for qualified columns.
+            // Check the existing row only. An incoming row outside the index
+            // can mark a candidate, but collection sees it is still there.
+            let subset = format!("(SELECT * FROM {table} WHERE {predicate})");
+            lookups.push(select(&subset, &terms));
+            subset
+        } else {
+            probes.push(terms);
+            table.clone()
+        };
+        // BEFORE sees an explicit NULL before REPLACE evaluates a required
+        // column's default. The default can be volatile. Look at all rows
+        // matching the other terms, without executing it ourselves. Keep the
+        // fallback separate so ordinary writes still use the unique indexes.
+        if !generated.is_empty() {
+            let inputs = dependencies
+                .get_or_insert_with(|| column_dependencies(table_sql))
+                .as_ref()
+                .and_then(|columns| generated_inputs(columns, &generated));
+            for col in info.iter().filter(|col| !col.generated) {
+                if inputs
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(&col.name.to_ascii_lowercase()))
+                {
+                    continue;
+                }
+                if col.required_default {
+                    missing.push(format!("NEW.{} IS NULL", quote(&col.name)));
+                }
+                needs_id |= rowid == Some(col.name.as_str());
+            }
+        }
+        if needs_id && let Some(id) = rowid {
+            // SQLite presents an unallocated rowid as -1 in BEFORE INSERT.
+            // An explicit -1 merely widens the lookup. Do not predict the
+            // next id from max(id), especially with AUTOINCREMENT.
+            missing.push(format!("NEW.{} IS -1", quote(id)));
+        }
+        if !missing.is_empty() {
+            possible.insert(0, format!("({})", missing.join(" OR ")));
+            let fallback = possible.join(" AND ");
+            lookups.push(select(&source, &fallback));
+        }
+    }
+    if !probes.is_empty() {
+        lookups.insert(0, select(&table, &probes.join(" OR ")));
+    }
+    Ok(lookups.join(" UNION ALL "))
+}
+
+/// Installation and diagnostics use the same index and trigger decisions.
+#[derive(Default)]
+pub(crate) struct CapturePlan {
+    probes: BTreeMap<String, String>,
+    pub(crate) unsupported: BTreeSet<String>,
+}
+
+impl CapturePlan {
+    pub(crate) fn triggers(&self, c: &Collection) -> Vec<String> {
+        triggers(c, self.probes.get(&c.name).map(String::as_str))
+    }
+}
+
+/// Returns the conflict lookup for each collection that needs one.
 /// Refuses a registry the tables cannot carry, before anything is laid down. Every table is one
 /// of the main database that no temporary table hides, and no two collections share one. A
 /// minted key is the table's `INTEGER PRIMARY KEY`. A natural key is held unique by the rowid,
@@ -542,7 +874,7 @@ pub(crate) fn triggers(c: &Collection) -> Vec<String> {
 /// affinity. A local dependent names a column that exists, and a local default given as SQL
 /// prepares. The connection binds to a statement as many variables as the kernel's own statements
 /// and a write of a row of each collection bind.
-pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
+pub(crate) fn check(db: &Db, registry: &Registry) -> Result<CapturePlan> {
     let bad = |message: String| Err(Error::Registry(message));
     let allowed = db.variable_limit();
     if allowed < KERNEL_VARIABLES {
@@ -552,13 +884,14 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
         ));
     }
     let mut tables = BTreeSet::new();
+    let mut plan = CapturePlan::default();
     for c in registry.collections() {
         let table = &c.table;
-        if !in_main(db, table)? {
+        let Some(table_sql) = table_definition(db, table)? else {
             return bad(format!(
                 "table `{table}` does not exist in the main database"
             ));
-        }
+        };
         // A trigger is laid on the table its name finds, which is the temporary one.
         if hidden(db, table)? {
             return bad(format!(
@@ -571,14 +904,19 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
             ));
         }
         let info = table_info(db, table)?;
-        let declared = |column: &str| info.iter().find(|i| i.name == column);
+        let declared = |column: &str| writable_column(&info, column);
         let primary: Vec<&ColumnInfo> = info.iter().filter(|i| i.primary).collect();
         let indexed = db.query(
-            "SELECT 1 FROM main.pragma_index_list(?1, 'main') WHERE origin = 'pk'",
+            r#"SELECT name, origin, partial FROM main.pragma_index_list(?1, 'main') WHERE "unique""#,
             &[Value::Text(table.clone())],
         )?;
         let rowid = match primary[..] {
-            [only] if only.declared.eq_ignore_ascii_case("INTEGER") && indexed.is_empty() => {
+            [only]
+                if only.declared.eq_ignore_ascii_case("INTEGER")
+                    && !indexed
+                        .iter()
+                        .any(|i| matches!(&i[1], Value::Text(origin) if origin == "pk")) =>
+            {
                 Some(only.name.as_str())
             }
             _ => None,
@@ -679,13 +1017,13 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
             }
         }
         for (dependent, column) in &c.local_dependents {
-            if !in_main(db, dependent)? {
+            if table_definition(db, dependent)?.is_none() {
                 return bad(format!(
                     "table `{dependent}`, a local dependent of `{}`, does not exist in the main database",
                     c.name
                 ));
             }
-            if !table_info(db, dependent)?.iter().any(|i| &i.name == column) {
+            if writable_column(&table_info(db, dependent)?, column).is_none() {
                 return bad(format!("`{dependent}` has no column `{column}`"));
             }
         }
@@ -705,8 +1043,26 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<()> {
                  at most {allowed} to a statement (SQLITE_LIMIT_VARIABLE_NUMBER)"
             ));
         }
+        // Only a declared alias can establish the registry key's uniqueness.
+        // An unnamed rowid can still displace a row during REPLACE.
+        let storage_id = match rowid {
+            Some(alias) => Some(alias),
+            None => unnamed_rowid(db, table, &info)?,
+        };
+        let probe = conflicts(
+            db,
+            c,
+            &info,
+            &indexed,
+            storage_id,
+            &table_sql,
+            &mut plan.unsupported,
+        )?;
+        if !probe.is_empty() {
+            plan.probes.insert(c.name.clone(), probe);
+        }
     }
-    Ok(())
+    Ok(plan)
 }
 
 /// The most variables a statement of the kernel's own binds, whatever the registry: recording the
@@ -744,9 +1100,7 @@ pub(crate) fn may_hold_real(db: &Db, c: &Collection) -> Result<bool> {
         )?
         .is_empty();
     Ok(fields.iter().any(|f| {
-        let kind = info
-            .iter()
-            .find(|i| i.name == *f)
+        let kind = writable_column(&info, f)
             .map(|i| i.declared.to_uppercase())
             .unwrap_or_default();
         if strict {
@@ -761,14 +1115,25 @@ struct ColumnInfo {
     name: String,
     declared: String,
     primary: bool,
+    required_default: bool,
+    generated: bool,
 }
 
-fn in_main(db: &Db, table: &str) -> Result<bool> {
+// Index expressions can read generated columns. The registry can only
+// write ordinary columns, as listed by SQLite’s PRAGMA table_info.
+fn writable_column<'a>(info: &'a [ColumnInfo], name: &str) -> Option<&'a ColumnInfo> {
+    info.iter().find(|col| !col.generated && col.name == name)
+}
+
+fn table_definition(db: &Db, table: &str) -> Result<Option<String>> {
     let found = db.query(
-        "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+        "SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
         &[Value::Text(table.into())],
     )?;
-    Ok(!found.is_empty())
+    found
+        .first()
+        .map(|row| as_text(&row[0]).map(str::to_owned))
+        .transpose()
 }
 
 fn hidden(db: &Db, table: &str) -> Result<bool> {
@@ -782,7 +1147,8 @@ fn hidden(db: &Db, table: &str) -> Result<bool> {
 
 fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
     db.query(
-        "SELECT name, type, pk FROM main.pragma_table_info(?1, 'main')",
+        r#"SELECT name, type, pk, "notnull" AND dflt_value IS NOT NULL, hidden
+           FROM main.pragma_table_xinfo(?1, 'main') WHERE hidden IN (0, 2, 3)"#,
         &[Value::Text(table.into())],
     )?
     .iter()
@@ -791,6 +1157,8 @@ fn table_info(db: &Db, table: &str) -> Result<Vec<ColumnInfo>> {
             name: as_text(&row[0])?.to_string(),
             declared: as_text(&row[1])?.to_string(),
             primary: as_int(&row[2])? > 0,
+            required_default: as_int(&row[3])? != 0,
+            generated: as_int(&row[4])? != 0,
         })
     })
     .collect()
@@ -897,4 +1265,104 @@ fn has_primary_key_index(db: &Db, table: &str) -> Result<bool> {
 /// A string literal for SQL; names are plain identifiers, as the registry requires.
 fn sql_text(name: &str) -> String {
     format!("'{name}'")
+}
+
+/// Read one SQL token, skipping comments and whitespace and leaving quoted
+/// names and literals intact. Only keywords outside quotes matter here.
+fn sql_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    loop {
+        let sql = *rest;
+        let bytes = sql.as_bytes();
+        let first = *bytes.first()?;
+        if first.is_ascii_whitespace() {
+            *rest = &sql[1..];
+        } else if let Some(after) = sql.strip_prefix('\u{feff}') {
+            *rest = after;
+        } else if let Some(comment) = sql.strip_prefix("--") {
+            *rest = comment.split_once('\n')?.1;
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            *rest = comment.split_once("*/")?.1;
+        } else {
+            let identifier = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 128..);
+            let len = match first {
+                b'\'' | b'"' | b'`' | b'[' => {
+                    // A doubled quote ends one span and starts the next.
+                    let close = if first == b'[' { b']' } else { first };
+                    bytes[1..].iter().position(|&b| b == close)? + 2
+                }
+                b if identifier(b) => bytes.iter().take_while(|&&b| identifier(b)).count(),
+                _ => 1,
+            };
+            let (token, after) = sql.split_at(len);
+            *rest = after;
+            return Some(token);
+        }
+    }
+}
+
+/// SQLite exposes a constraint's conflict policy in the CREATE TABLE text.
+pub(crate) fn replaces_on_conflict(mut sql: &str) -> bool {
+    let mut words = 0;
+    while let Some(token) = sql_token(&mut sql) {
+        words = match words {
+            2 if token.eq_ignore_ascii_case("REPLACE") => return true,
+            1 if token.eq_ignore_ascii_case("CONFLICT") => 2,
+            _ if token.eq_ignore_ascii_case("ON") => 1,
+            _ => 0,
+        };
+    }
+    false
+}
+
+/// Keep the predicate verbatim so SQLite can use the partial index. Leave
+/// trailing comments out so they cannot consume the surrounding trigger SQL.
+fn index_predicate(mut sql: &str) -> Option<&str> {
+    while let Some(token) = sql_token(&mut sql) {
+        if token.eq_ignore_ascii_case("WHERE") {
+            let predicate = sql;
+            let mut end = None;
+            while sql_token(&mut sql).is_some() {
+                end = Some(predicate.len() - sql.len());
+            }
+            return Some(predicate[..end?].trim_ascii());
+        }
+    }
+    None
+}
+
+#[test]
+fn only_the_index_predicate_is_copied_into_the_lookup() {
+    for sql in [
+        "CREATE UNIQUE INDEX idx$where ON t (x) WHERE y = 'where' -- comment",
+        "CREATE UNIQUE INDEX [where] ON t (x) /* WHERE */ WHERE y = 'where' /* end */",
+        "CREATE UNIQUE INDEX \"where\" ON t (x) -- WHERE\n wHeRe y = 'where'",
+    ] {
+        assert_eq!(index_predicate(sql), Some("y = 'where'"));
+    }
+    assert_eq!(
+        index_predicate("CREATE UNIQUE INDEX i ON t ([where])"),
+        None
+    );
+}
+
+#[test]
+fn only_unquoted_conflict_clauses_select_replace() {
+    for sql in [
+        "UNIQUE ON CONFLICT REPLACE",
+        "UNIQUE oN/**/coNflict -- choose\n REPLACE",
+        "UNIQUE ON \u{feff}CONFLICT /* comment */ REPLACE",
+    ] {
+        assert!(replaces_on_conflict(sql), "{sql}");
+    }
+    for sql in [
+        "UNIQUE ON CONFLICT IGNORE /* ON CONFLICT REPLACE */",
+        "DEFAULT 'it''s ON CONFLICT REPLACE'",
+        "DEFAULT (replace('on conflict', 'a', 'b'))",
+        "CONSTRAINT [on conflict replace] UNIQUE",
+        "CONSTRAINT `on conflict replace` UNIQUE",
+        "CONSTRAINT \"on conflict replace\" UNIQUE",
+        "-- ON CONFLICT REPLACE\n UNIQUE ON CONFLICT ROLLBACK",
+    ] {
+        assert!(!replaces_on_conflict(sql), "{sql}");
+    }
 }

@@ -1238,6 +1238,7 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
         indexes,
         [
             "fongo_client_downloads_due",
+            "fongo_client_downloads_partials",
             "fongo_client_named_due",
             "fongo_client_uploads_due"
         ]
@@ -1312,6 +1313,9 @@ async fn temporary_tables_named_as_the_kernels_hide_nothing_from_it() {
             shadows.iter().any(|n| n == "fongo_meta") && shadows.iter().any(|n| n == "fongo_dirty"),
             "{shadows:?}"
         );
+        // A scratch table can also hide SQLite's JSON table function.
+        peer.run("CREATE TABLE json_each (value TEXT)").await;
+        peer.run("CREATE TEMP TABLE json_each (value TEXT)").await;
         for name in &shadows {
             peer.run(&format!(
                 "CREATE TEMP TABLE {name} AS SELECT * FROM main.{name} WHERE 0"

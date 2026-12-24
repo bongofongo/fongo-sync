@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fongo_sync_sqlite::core::{Change, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume, Unsent};
 use sqlx::SqliteConnection;
+use support::settings;
 use support::world::World;
 
 const POINTS: &str = "CREATE TABLE p (x REAL NOT NULL PRIMARY KEY, label TEXT)";
@@ -216,7 +217,14 @@ async fn a_real_met_in_a_key_of_another_affinity_is_refused_under_a_sqlite_writi
 /// own key.
 #[tokio::test]
 async fn a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_as_the_kernel() {
-    use fongo_sync_sqlite::core::{DELETED, Gid, Hlc, Value};
+    arriving_real_key(Value::Real(0.1 + 0.2), "[0.30000000000000004]").await;
+    // NUMERIC affinity converts this text only when SQLite stores the row. The
+    // real-key check must cover that conversion before committing the apply.
+    arriving_real_key(Value::Text("0.5".into()), "[0.5]").await;
+}
+
+async fn arriving_real_key(x: Value, key: &str) {
+    use fongo_sync_sqlite::core::{DELETED, Hlc};
     let mut conn = World::new(5).connect(0).await;
     run(
         &mut conn,
@@ -232,8 +240,7 @@ async fn a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_a
         .unwrap(),
     );
     replica.install(&mut conn).await.unwrap();
-    let x = 0.1 + 0.2;
-    let gid = Gid::derive("q", &[Value::Real(x)]);
+    let gid = Gid::derive("q", std::slice::from_ref(&x));
     let clock = Hlc {
         wall_ms: 1_700_000_000_000,
         counter: 0,
@@ -241,7 +248,7 @@ async fn a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_a
     };
     let changes: Vec<Change> = [
         (DELETED, Value::Int(0)),
-        ("x", Value::Real(x)),
+        ("x", x),
         ("label", Value::Text("b".into())),
     ]
     .into_iter()
@@ -258,7 +265,15 @@ async fn a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_a
         applied.unwrap();
         assert_eq!(
             lines(&mut conn, "SELECT label || json_array(x) FROM q").await,
-            ["b[0.30000000000000004]"]
+            [format!("b{key}")]
+        );
+        assert_eq!(
+            replica
+                .key_for_gid(&mut conn, "q", gid)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(key)
         );
     } else {
         refused_for(applied, "q");
@@ -347,6 +362,8 @@ async fn rows_keyed_by_reals_are_sent_found_and_edited_as_themselves() {
         return;
     }
     let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
+    run(&mut u.conn, "CREATE TABLE json_each (value TEXT)").await;
+    run(&mut u.conn, "CREATE TEMP TABLE json_each (value TEXT)").await;
     run(
         &mut u.conn,
         "INSERT INTO p VALUES (0.1 + 0.2, 'a'), (0.3, 'b'), (1.0 / 3, 'c'), (1e15 + 0.5, 'd'),
@@ -1684,14 +1701,11 @@ fn under_fifteen() -> String {
 /// `FONGO_REAL_CASE` runs only that case.
 #[tokio::test]
 async fn devices_writing_rows_keyed_by_near_reals_agree_and_edit_only_those_rows() {
-    let seed: u64 = std::env::var("FONGO_REAL_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20_261_210);
-    let cases: u64 = std::env::var("FONGO_REAL_CASES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(24);
+    let seed = settings::number("FONGO_REAL_SEED").unwrap_or(20_261_210);
+    let (first, count) = match settings::number("FONGO_REAL_CASE") {
+        Some(case) => (case, 1),
+        None => (0, settings::count("FONGO_REAL_CASES", 24)),
+    };
     let world = World::new(seed);
     let mut probe = world.connect(99).await;
     if !alike(&mut probe).await {
@@ -1699,10 +1713,7 @@ async fn devices_writing_rows_keyed_by_near_reals_agree_and_edit_only_those_rows
         refused_for(Replica::new(points()).install(&mut probe).await, "p");
         return;
     }
-    let only: Option<u64> = std::env::var("FONGO_REAL_CASE")
-        .ok()
-        .and_then(|s| s.parse().ok());
-    for case in only.map_or(0..cases, |c| c..c + 1) {
+    for case in settings::seeds(first, count) {
         let mut state = seed ^ case.wrapping_mul(0x2545_f491_4f6c_dd1d);
         let world = World::new(state);
         let mut devices = Vec::new();

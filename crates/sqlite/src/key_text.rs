@@ -684,8 +684,10 @@ mod tests {
         }
     }
 
+    const SPLITMIX_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+
     fn splitmix(state: &mut u64) -> u64 {
-        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        *state = state.wrapping_add(SPLITMIX_STEP);
         let mut z = *state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -929,12 +931,49 @@ mod tests {
         }
     }
 
-    /// Every real of the edges, `FONGO_REAL_TEXT_CASES` drawn ones (400 million unless set) and
-    /// every single-precision real, written here and by the SQLite linked, which must write reals
-    /// as SQLite 3.54.1 does: `make test-sqlite SQLITE_SRC=<its amalgamation>`. About fifteen
-    /// minutes on three threads.
+    const THREADS: u64 = 3;
+    const PATTERNS: u64 = 1 << 32;
+
+    // Divide each worker's original stream into contiguous ranges. Keep the
+    // remainder even for a run with fewer draws than workers.
+    fn worker_range(total: u64, worker: u64, part: u64, parts: u64) -> std::ops::Range<u64> {
+        let count = total / THREADS + u64::from(worker < total % THREADS);
+        let boundary = |n: u64| count / parts * n + n.min(count % parts);
+        boundary(part - 1)..boundary(part)
+    }
+
+    fn draws(seed: u64, range: std::ops::Range<u64>) -> impl Iterator<Item = f64> {
+        // drawn advances SplitMix exactly once, even for a non-finite pattern.
+        let mut state = seed.wrapping_add(range.start.wrapping_mul(SPLITMIX_STEP));
+        range.filter_map(move |i| drawn(&mut state, i))
+    }
+
     #[test]
-    #[ignore = "long: run under SQLite 3.54.1 with make test-sqlite"]
+    fn real_text_shards_cover_each_stream_once() {
+        for total in [0, 1, 2, 3, 13, 10_001] {
+            let mut indices = Vec::new();
+            for t in 0..THREADS {
+                let ranges = (1..=7).map(|part| worker_range(total, t, part, 7));
+                let actual: Vec<_> = ranges.clone().flat_map(|range| draws(7, range)).collect();
+                let mut state = 7;
+                let expected: Vec<_> = (t..total)
+                    .step_by(THREADS as usize)
+                    .enumerate()
+                    .filter_map(|(i, _)| drawn(&mut state, i as u64))
+                    .collect();
+                assert_eq!(actual, expected);
+                indices.extend(ranges.flatten().map(|i| i * THREADS + t));
+            }
+            indices.sort_unstable();
+            assert!(indices.into_iter().eq(0..total));
+        }
+        let last = worker_range(PATTERNS, 0, 7, 7).last().unwrap();
+        assert_eq!(last * THREADS, u64::from(u32::MAX));
+    }
+
+    /// Boundary values, random draws and every finite single-precision real.
+    #[test]
+    #[ignore = "long: run under SQLite 3.54.1 with make test-sqlite-reals"]
     fn every_real_is_written_as_the_sqlite_linked_writes_it() {
         assert!(
             Linked::new().alike(),
@@ -942,6 +981,18 @@ mod tests {
         );
         let cases: u64 =
             std::env::var("FONGO_REAL_TEXT_CASES").map_or(400_000_000, |v| v.parse().unwrap());
+        let shard = std::env::var("FONGO_REAL_TEXT_SHARD").unwrap_or_else(|_| "1/1".into());
+        let (part, parts) = shard
+            .split_once('/')
+            .expect("FONGO_REAL_TEXT_SHARD must be i/n");
+        let (part, parts) = (part.parse::<u64>().unwrap(), parts.parse::<u64>().unwrap());
+        assert!(
+            (1..=parts).contains(&part) && parts <= PATTERNS / THREADS,
+            "invalid FONGO_REAL_TEXT_SHARD {shard}"
+        );
+        eprintln!(
+            "Checking SQLite real text, shard {shard} of {cases} draws and {PATTERNS} f32 patterns"
+        );
         let same = |linked: &mut Linked, r: f64| {
             let ours = format!("[{}]", real(r));
             let theirs = linked.json(&[Value::Real(r)]);
@@ -951,26 +1002,19 @@ mod tests {
         for r in edges() {
             same(&mut linked, r);
         }
-        let threads = 3u64;
         std::thread::scope(|s| {
-            for t in 0..threads {
+            for t in 0..THREADS {
                 s.spawn(move || {
                     let mut linked = Linked::new();
-                    let mut state = 20261210 ^ t.wrapping_mul(0xD1B5_4A32_D192_ED03);
-                    for i in 0..cases / threads {
-                        if let Some(r) = drawn(&mut state, i) {
-                            same(&mut linked, r);
-                        }
+                    let seed = 20261210 ^ t.wrapping_mul(0xD1B5_4A32_D192_ED03);
+                    for r in draws(seed, worker_range(cases, t, part, parts)) {
+                        same(&mut linked, r);
                     }
-                    let mut bits = t as u32;
-                    loop {
+                    for i in worker_range(PATTERNS, t, part, parts) {
+                        let bits = (i * THREADS + t) as u32;
                         let r = f64::from(f32::from_bits(bits));
                         if r.is_finite() {
                             same(&mut linked, r);
-                        }
-                        match bits.checked_add(threads as u32) {
-                            Some(b) => bits = b,
-                            None => break,
                         }
                     }
                 });

@@ -85,7 +85,11 @@
 //! Transfers run on a connection of their own beside [`sync`]; dropping the future cancels one
 //! safely at any point, at the cost of the chunk in flight. A run that ends with an error lets
 //! go of its file and the next run resumes it; a dropped or crashed run holds it for ten minutes,
-//! after which the next run takes it up, a download afresh.
+//! after which an online transfer starts an unmarked download afresh. A lease
+//! ending more than ten minutes ahead of the clock counts as expired, so
+//! correcting a fast clock cannot leave a file held for days. To recover
+//! complete chunks from an expired writer, call [`finish_download`] first. Use
+//! [`recoverable_downloads`] to find candidates after a restart.
 //!
 //! # A log that is not the one read before
 //!
@@ -203,7 +207,9 @@ pub use credentials::{
     CREDENTIALS_FORMAT, CREDENTIALS_FORMAT_WITHOUT_WRAP, Credentials, CredentialsError,
 };
 pub use devices::{DeviceInfo, DeviceList, Removal, list_devices, remove_device};
-pub use download::{download, fetch, may_drop};
+pub use download::{
+    download, fetch, finish_download, may_drop, queue_missing_downloads, queued_partials,
+};
 pub use error::Error;
 pub use fault::{Fingerprint, LogFault, fingerprint, log_fault, resend_all};
 pub use files::{FilesReport, note_files};
@@ -215,9 +221,12 @@ pub use library::{
 };
 pub use moving::move_to_library;
 pub use notify::{ChannelClosed, channel_closed, message_worth_syncing, worth_syncing};
-pub use queue::{FileRefusal, FileStatus, file_status, queued_uploads};
+pub use queue::{
+    FileRefusal, FileStatus, file_status, queued_downloads_page, queued_uploads,
+    queued_uploads_page, recoverable_downloads,
+};
 pub use standing::{Feature, Standing};
-pub use state::{cursor, step_past};
+pub use state::{check as check_client_layout, cursor, step_past};
 pub use status::{library_status, present_entitlement};
 pub use store::{FileReader, FileStore, PartialFile, PartialToken, StoreError};
 pub use sync::{

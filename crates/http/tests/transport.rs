@@ -361,6 +361,25 @@ async fn by_default_a_whole_file_chunk_is_read_and_json_stays_small() {
     );
 }
 
+/// A sealed chunk includes a small overhead beyond four MiB. Growing a
+/// response buffer to the next power of two can almost double its footprint.
+#[tokio::test]
+async fn full_chunks_do_not_grow_the_response_buffer_past_the_limit() {
+    let server = Server::start(|seen| {
+        Answer::Bytes(if seen.target.ends_with("/chunks/0") {
+            http(200, &[], &vec![b'x'; SEALED_CHUNK_LEN])
+        } else {
+            chunked(SEALED_CHUNK_LEN)
+        })
+    });
+    let t = HttpTransport::new(server.origin.clone()).unwrap();
+    for n in [0, 1] {
+        let body = t.send(chunk(n)).await.unwrap().body;
+        assert_eq!(body.len(), SEALED_CHUNK_LEN);
+        assert_eq!(body.capacity(), SEALED_CHUNK_LEN, "chunk {n}");
+    }
+}
+
 #[tokio::test]
 async fn an_answer_with_no_length_is_refused_once_it_passes_its_limit() {
     let server = Server::start(|seen| {
@@ -377,6 +396,27 @@ async fn an_answer_with_no_length_is_refused_once_it_passes_its_limit() {
         Some(Failure::TooLarge)
     );
     assert_eq!(t.send(read(1)).await.unwrap().body.len(), PAGE);
+}
+
+/// A response can end after all payload bytes but before the terminal
+/// HTTP chunk, or while a fixed-length body still has bytes outstanding.
+#[tokio::test]
+async fn truncated_bodies_are_transport_failures_after_send() {
+    let server = Server::start(|seen| {
+        let mut bytes = if seen.target.ends_with("/chunks/0") {
+            http(200, &[], &vec![7; CHUNK])
+        } else {
+            chunked(CHUNK)
+        };
+        bytes.pop();
+        Answer::Bytes(bytes)
+    });
+    let t = transport(&server.origin);
+    for n in [0, 1] {
+        let err = t.send(chunk(n)).await.unwrap_err();
+        assert!(!err.is_unsent());
+        assert_eq!(failure(Err(err)), Some(Failure::Body));
+    }
 }
 
 #[tokio::test]

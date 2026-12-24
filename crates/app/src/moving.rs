@@ -2,7 +2,7 @@
 //! with: one device makes it ([`Library::remake`]), the others follow it ([`Library::follow`]).
 
 use fongo_sync_client::protocol::LibraryId;
-use fongo_sync_client::sqlite::{Installed, Replica};
+use fongo_sync_client::sqlite::{Error as KernelError, Replica};
 use fongo_sync_client::{Apply, Credentials, Error as ClientError, Standing, Transport};
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
@@ -15,6 +15,7 @@ use crate::membership::{
 };
 use crate::notices::Told;
 use crate::round::{SyncError, Synced};
+use crate::schedule::{IfDue, Scheduler};
 
 /// A remake as its caller asked for it.
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +53,12 @@ impl<H: Hooks> Library<H> {
     /// know it. Where it answers, it still serves the library, and making it anew would move
     /// this device away from the devices that sync with it, as a second remake would from those
     /// that followed the first ([`MembershipError::StillServed`]).
+    ///
+    /// Capture must be running so that the move can resend the replica. If
+    /// capture was interrupted, [`Library::settle`] can resume it before retrying.
+    /// [`Hooks::check_schema`] runs before registration and again before
+    /// moving the database. A rejection returns [`MembershipError::Move`]
+    /// with [`ClientError::Application`] and preserves any registered destination.
     ///
     /// The new credentials are stored beside the device's own ([`CredentialStore::store_next`])
     /// before the server is asked, and the database is moved ([`fongo_sync_client::move_to_library`])
@@ -157,8 +164,18 @@ impl<H: Hooks> Library<H> {
     ) -> Result<Identity, MembershipError> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
+        self.finish_move_held(store, to).await
+    }
+
+    /// Finish the switch under the caller's turn and sync lock.
+    async fn finish_move_held<S: CredentialStore>(
+        &self,
+        store: &S,
+        to: LibraryId,
+    ) -> Result<Identity, MembershipError> {
+        let _transfers = self.exclude_transfers()?;
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
-        self.syncs(&mut conn).await?;
+        self.check_move(&mut conn).await?;
         let current = store
             .load()
             .await
@@ -197,8 +214,12 @@ impl<H: Hooks> Library<H> {
     /// ([`Library::finish_move`]) and the library moved to synced: [`Synced::moved_to`] names it.
     /// Where those credentials are for another server, the move is finished and nothing more is
     /// synced; where the sync of the library moved to fails, its error is returned, the move
-    /// finished all the same. Otherwise the refusal is the sync's. Reads `store` before and after
-    /// the sync, and finishes under the turn and the sync lock, which each step takes anew.
+    /// finished all the same. Use [`Self::sync_stored_with_switch`] to learn of the switch
+    /// even in that case. A failure to check for a destination returns [`SyncError::Identity`]
+    /// so the scheduler retries. Without a matching registered destination the refusal is
+    /// the sync's. Holds the turn and the sync
+    /// lock from before reading `store` through any move and the last round, so a leave or a
+    /// change of library cannot intervene between choosing the identity and using it.
     pub async fn sync_stored<T: Transport, S: CredentialStore, A: Apply>(
         &self,
         transport: &T,
@@ -206,20 +227,130 @@ impl<H: Hooks> Library<H> {
         now: impl Fn() -> u64 + Sync,
         apply: &mut A,
     ) -> Result<Synced, SyncError> {
-        let identity = |e| SyncError::Identity(Box::new(e));
-        let current = store
-            .load()
+        self.sync_stored_with_switch(transport, store, now, apply, |_| {})
             .await
+    }
+
+    /// Runs [`Self::sync_stored`] when the scheduler for this library says
+    /// it is due. Pass the scheduler for the active identity and its server.
+    /// If automatic sync is turned off while waiting for the library turn,
+    /// or a leave has uninstalled sync by then, returns [`IfDue::Off`]
+    /// without starting the sync. A stop or retry
+    /// delay that now prevents the attempt returns [`IfDue::NotDue`].
+    /// Cancelling while queued counts as no attempt. Once the stored
+    /// sync starts, cancellation counts as a failure.
+    /// An interrupted move updates the scheduler as soon as the identity
+    /// switches, even if syncing the destination then fails. The job selects
+    /// the scheduler's library before opening the database. If the schedule
+    /// switches libraries during admission or identity loading (even if
+    /// loading fails), the stored identity names a different library at
+    /// sync time, or the local replica was reinstalled
+    /// after the pending write check, the job
+    /// returns [`SyncError::Identity`] with [`MembershipError::LibraryChanged`]
+    /// without contacting the server or counting an attempt. Reload the
+    /// active identity and use its scheduler and transport before retrying.
+    ///
+    /// When [`Synced::needs_another_round`] is true, the next automatic
+    /// check is due without waiting for the idle interval. This lets a
+    /// background job use [`Self::with_round_limit`] and yield between calls.
+    /// The caller controls when to check again. Allow another sender time
+    /// to finish if the last round reported `sending_elsewhere`.
+    pub async fn sync_stored_if_due<T: Transport, S: CredentialStore, A: Apply>(
+        &self,
+        scheduler: &Scheduler,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        apply: &mut A,
+    ) -> Result<IfDue<Synced>, SyncError> {
+        let job = scheduler.stored_turn(&self.turn, || {
+            SyncError::Identity(Box::new(MembershipError::LibraryChanged))
+        });
+        let mut conn = self
+            .connect_for_round()
+            .await
+            .map_err(SyncError::Database)?;
+        let result = scheduler
+            .sync_if_due_with_turn(
+                &mut conn,
+                self.replica(),
+                Some(job),
+                || self.sync_lock(),
+                async |_, run| {
+                    let synced = self
+                        .sync_stored_held(
+                            transport,
+                            store,
+                            now,
+                            apply,
+                            Some((scheduler, run.library)),
+                            |id| run.switched_to(id),
+                        )
+                        .await?;
+                    run.follow_up = synced.needs_another_round();
+                    Ok(synced)
+                },
+            )
+            .await;
+        let _ = conn.close().await;
+        result
+    }
+
+    /// Like [`Self::sync_stored`], calling `switched` once if this call successfully
+    /// finishes an interrupted identity switch. It receives the new library ID
+    /// before any attempt to sync the destination, including when that attempt
+    /// fails or is cancelled. A normal sync of an already switched library does
+    /// not call it.
+    ///
+    /// The callback runs under the library's turn and sync lock. Keep it brief.
+    /// With [`crate::Scheduler::sync_if_due_with_run`] or [`crate::Scheduler::begin`],
+    /// pass `|id| run.switched_to(id)` so the destination keeps its retry delay
+    /// or stop. If the switch itself is interrupted, check the store on reopen.
+    pub async fn sync_stored_with_switch<T: Transport, S: CredentialStore, A: Apply>(
+        &self,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        apply: &mut A,
+        switched: impl FnOnce(LibraryId),
+    ) -> Result<Synced, SyncError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.sync_lock()?;
+        self.sync_stored_held(transport, store, now, apply, None, switched)
+            .await
+    }
+
+    /// The caller holds the library turn and sync lock.
+    async fn sync_stored_held<T: Transport, S: CredentialStore, A: Apply>(
+        &self,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+        apply: &mut A,
+        expected: Option<(&Scheduler, LibraryId)>,
+        switched: impl FnOnce(LibraryId),
+    ) -> Result<Synced, SyncError> {
+        let identity = |e| SyncError::Identity(Box::new(e));
+        let loaded = store.load().await;
+        // Even a failed lookup belongs to the job that started it. After a
+        // switch the caller needs to select the active library again.
+        if expected.is_some_and(|(scheduler, library)| !scheduler.still_on(library)) {
+            return Err(identity(MembershipError::LibraryChanged));
+        }
+        let current = loaded
             .map_err(|e| identity(MembershipError::Store(e)))?
             .ok_or(identity(MembershipError::NoIdentity))?;
+        let from = current.credentials.library_id();
+        if expected.is_some_and(|(_, library)| library != from) {
+            return Err(identity(MembershipError::LibraryChanged));
+        }
         let refused = match self
-            .sync(transport, &current.credentials, &now, apply)
+            .rounds_held(transport, &current.credentials, &now, apply)
             .await
         {
             Err(SyncError::Client(refused)) => refused,
             synced => return synced,
         };
-        let from = current.credentials.library_id();
         let moved_to = match &refused {
             ClientError::MovedAway { to } => Some(*to),
             refused
@@ -230,20 +361,28 @@ impl<H: Hooks> Library<H> {
             }
             _ => return Err(SyncError::Client(refused)),
         };
-        let next = store.peek_next().await.ok().flatten().filter(|next| {
-            next.library != from
-                && next.registration != Registration::Pending
-                && moved_to.is_none_or(|to| to == next.library)
-        });
+        let next = store
+            .peek_next()
+            .await
+            .map_err(|e| identity(MembershipError::Store(e)))?
+            .filter(|next| {
+                next.library != from
+                    && next.registration != Registration::Pending
+                    && moved_to.is_none_or(|to| to == next.library)
+            });
         let Some(next) = next else {
             return Err(SyncError::Client(refused));
         };
-        let moved = self
-            .finish_move(store, next.library)
-            .await
-            .map_err(identity)?;
+        let moved =
+            self.finish_move_held(store, next.library)
+                .await
+                .map_err(|error| match error {
+                    MembershipError::Busy => SyncError::Busy,
+                    error => identity(error),
+                })?;
+        switched(next.library);
         let mut synced = if moved.server == current.server {
-            self.sync(transport, &moved.credentials, &now, apply)
+            self.rounds_held(transport, &moved.credentials, &now, apply)
                 .await?
         } else {
             Synced::default()
@@ -259,7 +398,7 @@ impl<H: Hooks> Library<H> {
         store: &S,
         seen: LibraryId,
     ) -> Result<Identity, MembershipError> {
-        self.syncs(conn).await?;
+        self.check_move(conn).await?;
         let current = store
             .load()
             .await
@@ -271,17 +410,47 @@ impl<H: Hooks> Library<H> {
         Ok(current)
     }
 
-    async fn syncs(&self, conn: &mut SqliteConnection) -> Result<(), MembershipError> {
-        match self
+    /// Read one snapshot before registration. Release it before calling
+    /// the credential store or waiting for the server.
+    pub(crate) async fn check_move(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<(), MembershipError> {
+        let mut read = conn.begin().await.map_err(MembershipError::Database)?;
+        let result = self.check_move_in(&mut read).await;
+        read.rollback().await.map_err(MembershipError::Database)?;
+        result
+    }
+
+    /// Check before registering a destination and again under the write lock.
+    /// A move with no client state, or one already committed, skips resend,
+    /// so the client may never have to read the registry itself. Check the
+    /// registry first so a newer version is reported even with capture off.
+    async fn check_move_in(&self, conn: &mut SqliteConnection) -> Result<(), MembershipError> {
+        match self.replica().installed(conn).await {
+            Ok(true) => {}
+            Ok(false) => return Err(MembershipError::Off),
+            Err(KernelError::NewerLayout { found, .. }) => {
+                return Err(MembershipError::NewerKernel { found });
+            }
+            Err(error) => return Err(MembershipError::Kernel(error)),
+        }
+        if self
             .replica()
-            .installed_state(conn)
+            .suspended(conn)
             .await
             .map_err(MembershipError::Kernel)?
         {
-            Installed::Absent => Err(MembershipError::Off),
-            Installed::Newer(found) => Err(MembershipError::NewerKernel { found }),
-            _ => Ok(()),
+            return Err(MembershipError::Kernel(KernelError::Suspended));
         }
+        fongo_sync_client::check_client_layout(conn)
+            .await
+            .map_err(MembershipError::Move)?;
+        self.hooks()
+            .check_schema(conn)
+            .await
+            .map_err(ClientError::Application)
+            .map_err(MembershipError::Move)
     }
 
     /// The move from `current`'s library, under the turn and the sync lock.
@@ -296,6 +465,7 @@ impl<H: Hooks> Library<H> {
         going: Going<'_>,
         now: &(impl Fn() -> u64 + Sync),
     ) -> Result<Identity, MembershipError> {
+        let _transfers = self.exclude_transfers()?;
         let from = current.credentials.library_id();
         let mut stored = store.load_next().await.map_err(MembershipError::Store)?;
         if stored
@@ -399,6 +569,7 @@ impl<H: Hooks> Library<H> {
             .await
             .map_err(MembershipError::Database)?;
         let hold = self.pacer().begin();
+        self.check_move_in(&mut tx).await?;
         let moved = match fongo_sync_client::move_to_library(&mut tx, replica, from, to).await {
             Ok(_) => tx
                 .commit()

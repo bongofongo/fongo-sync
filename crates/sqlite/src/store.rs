@@ -118,7 +118,8 @@ pub(crate) const TABLES: &[&str] = &[
         b BLOB NOT NULL,
         PRIMARY KEY (a, b, collection)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS main.fongo_alias_b ON fongo_alias (b)",
-    // Changes to collections this registry does not have, kept for a registry that does.
+    // Changes to collections this registry does not have, and the greatest value of an
+    // undeclared field where it differs from the latest, kept for a registry that declares it.
     "CREATE TABLE IF NOT EXISTS main.fongo_foreign (
         collection TEXT NOT NULL,
         gid BLOB NOT NULL,
@@ -300,11 +301,13 @@ pub(crate) struct Kernel {
     pub state: State,
     /// Whether a suspension is recorded, whatever the layout.
     pub flagged: bool,
+    /// Application tables whose constraints can silently replace another row.
+    pub replacing: BTreeSet<String>,
     /// The collections ever adopted.
     adopted: BTreeSet<String>,
     /// The kernel's triggers, by name, with the table each is on.
     triggers: BTreeMap<String, String>,
-    /// The update triggers that leave a row whose key changed to a trigger of its own.
+    /// Triggers that rely on companion triggers for key moves or replacements.
     leaving: BTreeSet<String>,
 }
 
@@ -321,8 +324,15 @@ impl Kernel {
                 .triggers
                 .get(&format!("fongo_{collection}{MOVED}"))
                 .is_some_and(|on| on.eq_ignore_ascii_case(table));
+        let replacing = self.leaving.contains(&format!("fongo_{collection}_ai"))
+            && ["ai", "au"].iter().any(|suffix| {
+                !self
+                    .triggers
+                    .get(&format!("fongo_{collection}$replace_{suffix}"))
+                    .is_some_and(|on| on.eq_ignore_ascii_case(table))
+            });
         self.adopted.contains(collection)
-            && (moved || self.on(collection, table, false).len() < CAPTURE.len())
+            && (moved || replacing || self.on(collection, table, false).len() < CAPTURE.len())
     }
 
     /// The collections ever adopted that lack any capture trigger, judged without a registry, on
@@ -366,6 +376,22 @@ impl Kernel {
 /// Reads [`Kernel`] in one statement: indexed reads of `fongo_meta` and one pass over the
 /// schema for the kernel's tables and triggers.
 pub(crate) fn read(db: &Db) -> Result<Kernel> {
+    let schema = format!(
+        "SELECT type, name, tbl_name,
+                CASE WHEN type = 'table' THEN
+                    CASE WHEN name NOT LIKE 'fongo!_%' ESCAPE '!' THEN sql END
+                ELSE instr(sql, '{LEAVES}') > 0 END
+           FROM main.sqlite_master
+          WHERE type = 'table' OR (type = 'trigger' AND name LIKE 'fongo!_%' ESCAPE '!')"
+    );
+    let mut replacing = BTreeSet::new();
+    let mut table = |name: &str, definition: &Value| {
+        if let Value::Text(sql) = definition
+            && crate::tables::replaces_on_conflict(sql)
+        {
+            replacing.insert(name.to_ascii_lowercase());
+        }
+    };
     let rows = match db.query(
         &format!(
             "SELECT 'meta', key, value, 0 FROM main.fongo_meta WHERE key IN ('layout', 'suspended')
@@ -373,22 +399,19 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
              SELECT 'meta', key, value, 0 FROM main.fongo_meta
               WHERE key > 'adopted:' AND key < 'adopted;'
              UNION ALL
-             SELECT type, name, tbl_name,
-                    type = 'trigger' AND name LIKE '%!_au' ESCAPE '!' AND instr(sql, '{LEAVES}') > 0
-               FROM sqlite_master
-              WHERE type IN ('table', 'trigger') AND name LIKE 'fongo!_%' ESCAPE '!'"
+             {schema}"
         ),
         &[],
     ) {
         Ok(rows) => rows,
         Err(e) => {
-            let tables = db.query(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'fongo!_%' ESCAPE '!'",
-                &[],
-            )?;
             let mut there = BTreeSet::new();
-            for r in &tables {
-                there.insert(as_text(&r[0])?.to_string());
+            for r in db.query(&schema, &[])? {
+                if as_text(&r[0])? == "table" {
+                    let name = as_text(&r[1])?;
+                    table(name, &r[3]);
+                    there.insert(name.to_string());
+                }
             }
             if there.contains("fongo_meta") {
                 return Err(e);
@@ -401,6 +424,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
             return Ok(Kernel {
                 state,
                 flagged: false,
+                replacing,
                 adopted: BTreeSet::new(),
                 triggers: BTreeMap::new(),
                 leaving: BTreeSet::new(),
@@ -423,6 +447,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
                 }
             }
             "table" => {
+                table(name, &r[3]);
                 tables.insert(name.to_string());
             }
             _ => {
@@ -436,6 +461,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
     Ok(Kernel {
         state: laid_out(layout, flagged, &tables),
         flagged,
+        replacing,
         adopted,
         triggers,
         leaving,
@@ -791,13 +817,20 @@ impl Source for Facts<'_> {
     ) -> (usize, Vec<Gid>) {
         // The holders of a value, kept in the collection as their claims in the declared
         // collections, bound as one value however many there are, say, and not deleted there.
+        // CASE keeps SQLite from expanding the list of declared names on every lookup.
+        // Only a competing claim that precedes this one needs a membership check.
         const HOLDERS: &str = "SELECT DISTINCT s.gid FROM main.fongo_shadow s INDEXED BY fongo_shadow_value
               JOIN main.fongo_claims h ON h.gid = s.gid AND h.collection = ?1
              WHERE s.collection = ?1 AND s.field = ?2 AND s.value IS ?3 AND s.is_ref = ?4
                AND NOT EXISTS (SELECT 1 FROM main.fongo_claims o
                                 WHERE o.gid = s.gid
-                                  AND (o.first < h.first OR (o.first = h.first AND o.collection < h.collection))
-                                  AND o.collection IN (SELECT value FROM json_each(?5)))
+                                  AND CASE WHEN o.first < h.first OR (o.first = h.first AND o.collection < h.collection)
+                                  THEN o.collection IN (
+                                      WITH RECURSIVE names(i) AS (
+                                          SELECT 0 UNION ALL SELECT i + 1 FROM names
+                                           WHERE i + 1 < json_array_length(?5)
+                                      )
+                                      SELECT json_extract(?5, '$[' || i || ']') FROM names) END)
                AND NOT EXISTS (SELECT 1 FROM main.fongo_shadow d INDEXED BY fongo_shadow_entity
                                 WHERE d.collection = ?1 AND d.gid = s.gid AND d.field = '$deleted'
                                   AND d.value = 1 AND d.is_ref = 0)";
@@ -1273,6 +1306,23 @@ mod tests {
             };
             facts.keep(&admit(&schema, &c).unwrap()).unwrap();
             assert_eq!(facts.holders(&schema, name, &[("p", &one)]), (0, vec![g]));
+
+            // Force the membership check even for the escaped name at the end of the list.
+            let mut later = c;
+            later.collection = names[0].clone();
+            later.clock.wall_ms += 1;
+            facts.keep(&admit(&schema, &later).unwrap()).unwrap();
+            assert_eq!(
+                facts.holders(&schema, &names[0], &[("p", &one)]),
+                (0, vec![])
+            );
+            let mut fewer = schema.clone();
+            fewer.collections.retain(|c| c.name == names[0]);
+            let expected = (0..=k).map(|i| Gid([10 + i as u8; 16])).collect();
+            assert_eq!(
+                facts.holders(&fewer, &names[0], &[("p", &one)]),
+                (0, expected)
+            );
         }
         db.check().unwrap();
     }

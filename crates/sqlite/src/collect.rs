@@ -368,7 +368,8 @@ impl Replica {
         // A row that cannot be sent as written, or with a change too large to send, waits
         // whole, as a new row's referrers learn before they record a reference to it.
         let max = self.envelope_limit(db)?;
-        for item in items.iter_mut() {
+        for i in 0..items.len() {
+            let item = &items[i];
             if let Some(why) = item.unsendable {
                 cx.unsendable.push(Unsendable {
                     collection: self.collection(item.idx).name.clone(),
@@ -376,14 +377,17 @@ impl Replica {
                     key_bytes: item.key.clone().into_bytes(),
                     why,
                 });
-                item.waits = true;
-            }
-            if item.waits {
+                items[i].waits = true;
                 continue;
             }
-            if let Some(too) = self.too_large(item, max) {
+            if !item.waits
+                && let Some(max) = max
+                && let Some(too) = self.too_large(item, max, |t, k| {
+                    self.will(db, &items, &index, &mut names, t, k)
+                })?
+            {
                 cx.too_large.push(too);
-                item.waits = true;
+                items[i].waits = true;
             }
         }
         // An entity whose target cannot be determined waits, and so does every row naming a row
@@ -430,6 +434,7 @@ impl Replica {
         }
 
         // Natural rows: the gid their key derives, read through the mapping as it will be.
+        let mut checked_last = BTreeSet::new();
         for i in 0..items.len() {
             let c = self.collection(items[i].idx);
             let Key::Natural { fields } = &c.key else {
@@ -473,13 +478,15 @@ impl Replica {
                 .map(|f| now.get(f).cloned().unwrap_or(Value::Null))
                 .collect();
             // A key naming a row that is gone derives what other rows' keys may derive too, so
-            // whether its entity is known depends on which of them is collected first.
+            // whether its entity is known depends on which of them is collected first. The
+            // marks do not change in this pass. Find the last one just once per collection.
             if let Some(edge) = through
                 && fields.iter().any(|f| {
                     self.target_of(c, f).is_some()
                         && matches!(row.get(f), Some(Value::Int(_)))
                         && now.get(f) == Some(&Value::Null)
                 })
+                && checked_last.insert(items[i].idx)
                 && let Some(last) = last_of(db, &c.name)?
                 && last > *edge
             {
@@ -535,7 +542,7 @@ impl Replica {
             written.extend(grouped(&mut session, &cx.recorded, changes.len()));
             changes.extend(cx.recorded.iter().cloned());
         }
-        for i in order {
+        'rows: for i in order {
             let item = &items[i];
             let placed = if cx.installing
                 && item.seq == 0
@@ -547,21 +554,33 @@ impl Replica {
             } else {
                 None
             };
-            if items[i].waits {
+            if item.waits {
                 continue;
             }
-            let c = self.collection(items[i].idx);
+            let c = self.collection(item.idx);
             let name = c.name.clone();
-            let after = match &items[i].row {
+            let (after, dangling) = match &item.row {
                 Some(row) => {
-                    Some(self.row_gids(db, &items, &index, &mut names, items[i].idx, row)?)
+                    let (row, dangling) =
+                        self.row_gids(db, &items, &index, &mut names, item.idx, row)?;
+                    (Some(row), dangling)
                 }
-                None => None,
+                None => (None, Vec::new()),
             };
-            let item = &items[i];
             let found = match (item.keeps, item.mapped.as_ref()) {
                 (Some(_), Some(m)) => {
-                    let before = self.image_gids(db, c, &m.image)?;
+                    let mut before = self.image_gids(db, c, &m.image)?;
+                    // An unchanged local id can read as NULL solely because the target
+                    // disappeared. Its deletion already hides the reference. Sending a
+                    // write here would compete with a remote edit the application never
+                    // made locally. A change to a different missing id still clears it.
+                    if let Some(row) = &item.row {
+                        for &field in &dangling {
+                            if row.get(field) == m.image.get(field) {
+                                before.remove(field);
+                            }
+                        }
+                    }
                     plan::edits(&self.schema, &name, Some(&before), after.as_ref())
                 }
                 _ => {
@@ -580,6 +599,45 @@ impl Replica {
                 items[i].waits = true;
                 continue;
             }
+            // An upgrade may have found these values before the application
+            // edited the row. Keep the original clocks for untouched fields.
+            // The planner expands an edit to a set to all its fields, so one
+            // edit replaces that set's pending write whole.
+            if let (Some(gid), Some(m)) = (item.keeps, &item.mapped)
+                && image::deferred(&m.image).next().is_some()
+            {
+                let mut pending: BTreeMap<Hlc, Vec<FieldEdit>> = BTreeMap::new();
+                for f in &c.fields {
+                    if !found
+                        .iter()
+                        .any(|e| matches!(e, FieldEdit::Set(field, _) if *field == f.name))
+                        && let Some((value, clock)) = image::pending(&m.image, &f.name)?
+                    {
+                        pending
+                            .entry(clock)
+                            .or_default()
+                            .push(FieldEdit::Set(f.name.clone(), value));
+                    }
+                }
+                for edits in pending.values() {
+                    if let Some(too) = self.too_large_of(&name, &item.key, edits, max) {
+                        cx.too_large.push(too);
+                        items[i].waits = true;
+                        continue 'rows;
+                    }
+                }
+                let Ok(target) = session.target(&name, gid) else {
+                    items[i].waits = true;
+                    continue;
+                };
+                for (clock, edits) in pending {
+                    let recorded =
+                        plan::record(&self.schema, &name, &edits, Some(&target), None, clock);
+                    written.extend(grouped(&mut session, &recorded, changes.len()));
+                    changes.extend(recorded);
+                }
+                touched.insert((name.clone(), gid));
+            }
             if !found.is_empty() {
                 let entity = item.keeps.or(item.old);
                 let old = match entity {
@@ -592,6 +650,33 @@ impl Replica {
                     },
                     None => None,
                 };
+                let new = match item.new {
+                    Some(gid) => Some(NewEntity {
+                        gid,
+                        known: facts
+                            .facts
+                            .claims_of(gid)?
+                            .iter()
+                            .any(|k| k.collection == name),
+                    }),
+                    None => None,
+                };
+                // Recreating a known entity also clears fields omitted from the
+                // edits. A whole set of these NULLs may be too large on its own.
+                // Ask the planner for them before advancing the clock.
+                if max.is_some() && new.is_some_and(|n| n.known) {
+                    let resets: Vec<_> =
+                        plan::record(&self.schema, &name, &found, None, new, Hlc::zero(cx.node))
+                            .into_iter()
+                            .filter(|ch| ch.value == Value::Null)
+                            .map(|ch| FieldEdit::Set(ch.field, Value::Null))
+                            .collect();
+                    if let Some(too) = self.too_large_of(&name, &item.key, &resets, max) {
+                        cx.too_large.push(too);
+                        items[i].waits = true;
+                        continue;
+                    }
+                }
                 let clock = if let Some(seq) = item.recorded {
                     Hlc {
                         wall_ms: 0,
@@ -604,17 +689,6 @@ impl Replica {
                     cx.adoption_clock()?
                 } else {
                     cx.clock.tick(u64::try_from(item.at).unwrap_or(0))
-                };
-                let new = match item.new {
-                    Some(gid) => Some(NewEntity {
-                        gid,
-                        known: facts
-                            .facts
-                            .claims_of(gid)?
-                            .iter()
-                            .any(|k| k.collection == name),
-                    }),
-                    None => None,
                 };
                 let mut recorded =
                     plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
@@ -661,6 +735,13 @@ impl Replica {
                 if let Some(g) = item.new {
                     touched.insert((name.clone(), g));
                 }
+            } else if !dangling.is_empty()
+                && let Some(g) = item.keeps
+            {
+                // A local id naming no row reads as NULL, so there may be no edit to send.
+                // Reconcile it anyway: leaving that id in the row and its image would make
+                // both name a new entity if the id were taken again.
+                touched.insert((name, g));
             }
             done.push(i);
         }
@@ -675,7 +756,7 @@ impl Replica {
             through.is_some(),
             earlier,
         );
-        let (moved, read) = self.rehomed(&facts, &changes);
+        let (moved, read) = self.rehomed(&facts, &changes, false);
         drop(facts);
         if through.is_some() && !moved.is_empty() {
             decided.extend(read);
@@ -1005,19 +1086,60 @@ impl Replica {
             })
     }
 
+    /// A plain incoming edit may reach a member after its owner died.
+    /// A minted member needs an alias touching its gid to have a surviving
+    /// twin. Probe both indexes once for the range of candidate gids. For
+    /// natural keys the alias can be on a parent anywhere in the database.
+    /// New aliases in this batch already trigger `may_move`.
+    pub(crate) fn may_lend_late(&self, db: &Db, changes: &[Change]) -> Result<bool> {
+        let (mut first, mut last) = (Gid([u8::MAX; 16]), Gid([0; 16]));
+        for change in changes {
+            let Some(c) = self.schema.collection(&change.collection) else {
+                continue;
+            };
+            if c.stays(&change.field)
+                || !c
+                    .fields
+                    .iter()
+                    .any(|f| matches!(f.kind, FieldKind::Owner(_)))
+            {
+                continue;
+            }
+            if matches!(c.identity, Identity::Natural(_)) {
+                first = Gid([0; 16]);
+                last = Gid([u8::MAX; 16]);
+                break;
+            }
+            first = first.min(change.gid);
+            last = last.max(change.gid);
+        }
+        if first > last {
+            return Ok(false);
+        }
+        let aliases = db.query(
+            "SELECT 1 FROM main.fongo_alias WHERE a BETWEEN ?1 AND ?2
+             UNION ALL SELECT 1 FROM main.fongo_alias WHERE b BETWEEN ?1 AND ?2 LIMIT 1",
+            &[Value::Ref(first), Value::Ref(last)],
+        )?;
+        Ok(!aliases.is_empty())
+    }
+
     /// The writes that keep each group showing what its members killed by their owners held,
     /// each sent with its clock to every member live after `changes`, and the entities whose facts
-    /// decided where; see [`fongo_sync_core::Rehomed`]. Nothing where no change can kill a member,
-    /// make one live or move one into another group ([`Replica::may_move`]).
+    /// decided where. Incoming edits may reach a member after it lost its owner
+    /// (`late`). Otherwise only changes to membership or liveness need checking
+    /// ([`Replica::may_move`]).
     pub(crate) fn rehomed(
         &self,
         facts: &impl Source,
         changes: &[Change],
+        late: bool,
     ) -> (Vec<Change>, Vec<(String, Gid)>) {
         let mut unheard = BTreeMap::new();
-        if !changes
-            .iter()
-            .any(|ch| self.may_move(facts, ch, &mut unheard))
+        if !late
+            && !changes
+                .iter()
+                .any(|ch| self.may_move(facts, ch, &mut unheard))
         {
             return (Vec::new(), Vec::new());
         }
@@ -1204,25 +1326,50 @@ impl Replica {
         }
     }
 
-    /// The first change of `item`'s pending write, in the registry's field order, too large to
-    /// send, read from the row and its image as stored, before references are read as gids.
-    fn too_large(&self, item: &Item, max: Option<u64>) -> Option<TooLarge> {
-        max?;
-        let row = item.row.as_ref()?;
+    /// Check the pending write before another row can take this row's new gid.
+    /// A reference takes sixteen bytes on the wire, even if the local id fits in
+    /// eight. Resolve it now only if the limit could distinguish the two.
+    fn too_large(
+        &self,
+        item: &Item,
+        max: u64,
+        mut will: impl FnMut(usize, i64) -> Result<Named>,
+    ) -> Result<Option<TooLarge>> {
         let c = self.collection(item.idx);
+        let Some(row) = item.row.as_ref() else {
+            return Ok(item.old.and_then(|_| {
+                self.too_large_of(&c.name, &item.key, &[FieldEdit::Deleted], Some(max))
+            }));
+        };
         let image = match &item.mapped {
             Some(m) if item.recorded.is_none() && item.new.is_none() && !item.removed => {
                 Some(&m.image)
             }
             _ => None,
         };
-        let found = plan::edits(&self.schema, &c.name, image, Some(row));
-        self.too_large_of(&c.name, &item.key, &found, max)
+        let mut found = plan::edits(&self.schema, &c.name, image, Some(row));
+        for i in (0..found.len()).rev() {
+            if let FieldEdit::Set(field, value) = &mut found[i]
+                && let Value::Int(k) = *value
+                && (c.name.len() + field.len() + 300) as u64 > max
+                && let Some(t) = self.target_of(c, field)
+            {
+                match will(t, k)? {
+                    Named::Gid(gid) => *value = Value::Ref(gid),
+                    // A missing target can mean no edit at all. Check the actual
+                    // edits once all the rows have decided what they name.
+                    Named::Nothing | Named::Waits => {
+                        found.remove(i);
+                    }
+                }
+            }
+        }
+        Ok(self.too_large_of(&c.name, &item.key, &found, Some(max)))
     }
 
     /// The first of `found` that seals, alone, to an envelope longer than `max`, or failing
     /// that the first set write in it that does.
-    fn too_large_of(
+    pub(crate) fn too_large_of(
         &self,
         collection: &str,
         key: &str,
@@ -1231,22 +1378,23 @@ impl Replica {
     ) -> Option<TooLarge> {
         let max = max?;
         let alone = found.iter().find_map(|edit| {
-            let FieldEdit::Set(field, value) = edit else {
-                return None;
+            let (field, value) = match edit {
+                FieldEdit::Set(field, value) => (field.as_str(), value),
+                FieldEdit::Created | FieldEdit::Deleted => (DELETED, &Value::Int(0)),
             };
             let long = match value {
                 Value::Text(t) => t.len(),
                 Value::Blob(b) => b.len(),
-                _ => return None,
+                _ => 0,
             };
-            // Header, signature, tag, clock, gid and lengths take less than 300 bytes.
+            // The envelope, lengths and any fixed-width value take less than 300 bytes.
             if (long + collection.len() + field.len() + 300) as u64 <= max {
                 return None;
             }
             let change = Change {
                 collection: collection.into(),
                 gid: Gid([0; 16]),
-                field: field.clone(),
+                field: field.into(),
                 value: value.clone(),
                 clock: Hlc::zero(Gid([0; 16])),
             };
@@ -1256,7 +1404,7 @@ impl Replica {
             (bytes as u64 > max).then(|| TooLarge {
                 collection: collection.into(),
                 key: key.into(),
-                field: field.clone(),
+                field: field.into(),
                 bytes,
                 max,
             })
@@ -1507,29 +1655,35 @@ impl Replica {
         Ok(Gid::derive(&c.name, &values))
     }
 
-    /// A row in gid terms, through the mapping as it will be.
-    fn row_gids(
-        &self,
+    /// A row in gid terms, through the mapping as it will be, and the references
+    /// that read as NULL because their targets were missing.
+    fn row_gids<'a>(
+        &'a self,
         db: &Db,
         items: &[Item],
         index: &BTreeMap<(usize, String), usize>,
         names: &mut Names,
         idx: usize,
         row: &Row,
-    ) -> Result<Row> {
+    ) -> Result<(Row, Vec<&'a str>)> {
         let c = self.collection(idx);
         let mut out = row.clone();
+        let mut dangling = Vec::new();
         for f in &c.fields {
             if let (Some(t), Some(Value::Int(k))) = (self.target_of(c, &f.name), row.get(&f.name)) {
                 let value = match self.will(db, items, index, names, t, *k)? {
                     Named::Gid(g) => Value::Ref(g),
-                    _ => Value::Null,
+                    Named::Nothing => {
+                        dangling.push(f.name.as_str());
+                        Value::Null
+                    }
+                    Named::Waits => Value::Null,
                 };
                 out.insert(f.name.clone(), value);
             }
         }
         let _ = key_fields(c);
-        Ok(out)
+        Ok((out, dangling))
     }
 }
 

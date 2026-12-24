@@ -14,10 +14,14 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time", "sync"] }
+tokio = { workspace = true, features = ["time", "sync", "fs", "io-util"] }
 tracing = "0.1"
 zeroize.workspace = true
 keyring-core = { version = "1", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+getrandom.workspace = true
+rustix = { version = "1", features = ["fs"] }
 
 [features]
 # `SystemKeychain`, the system's keychain through keyring-core: the Security framework's store
@@ -36,6 +40,12 @@ apple-native-keyring-store = { version = "1", features = ["keychain"], optional 
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"], optional = true }
 
 [dev-dependencies]
+tempfile = "3"
+fongo-sync-http = { path = "../http" }
 fongo-sync-sqlite = { path = "../sqlite", features = ["testing"] }
 fongo-sync-testkit = { path = "../testkit" }
 tokio = { workspace = true, features = ["time", "test-util", "sync", "rt-multi-thread"] }
+
+[[example]]
+name = "two_devices"
+test = true

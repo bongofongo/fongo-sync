@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use fongo_sync_app::{
     BoxError, Config, CredentialStore, Hooks, Identity, IdentityFile, KeychainError, Library,
@@ -10,8 +11,10 @@ use fongo_sync_app::{
     Told,
 };
 use fongo_sync_client::protocol::api::{ErrorBody, ErrorCode};
-use fongo_sync_client::sqlite::{Collected, Collection, Installed, Registry};
+use fongo_sync_client::sqlite::core::Change;
+use fongo_sync_client::sqlite::{Applied, Collected, Collection, Installed, Registry, Replica};
 use fongo_sync_client::{Credentials, Request, Response, Transport, TransportError};
+use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
@@ -26,7 +29,7 @@ const SERVER: &str = "https://sync.example.org";
 
 fn registry() -> Registry {
     Registry::new(vec![
-        Collection::minted("books", "books", "id").field("title"),
+        Collection::minted("books", "books", "id").field_reporting_conflicts("title"),
         Collection::minted("notes", "notes", "id")
             .owner("book_id", "books")
             .field("body"),
@@ -58,10 +61,16 @@ struct Store {
     kept: Mutex<Option<Identity>>,
     next: Mutex<Option<Identity>>,
     forgetful: AtomicBool,
+    pause_load: AtomicBool,
+    loading: tokio::sync::Notify,
+    resume_load: tokio::sync::Notify,
     keeps_on_remove: AtomicBool,
-    /// A database whose kernel tables the next remove marks as of a newer layout, as a newer
-    /// build opening the library in another program meanwhile would.
-    newer_on_remove: Mutex<Option<PathBuf>>,
+    fail_empty_load: AtomicBool,
+    fail_remove: AtomicBool,
+    writes: AtomicUsize,
+    removed: tokio::sync::Notify,
+    /// A database and statement that the next remove uses to simulate an upgrade.
+    newer_on_remove: Mutex<Option<(PathBuf, &'static str)>>,
 }
 
 impl Store {
@@ -72,28 +81,39 @@ impl Store {
 
 impl CredentialStore for Store {
     async fn load(&self) -> Result<Option<Identity>, BoxError> {
+        if self.pause_load.swap(false, Ordering::SeqCst) {
+            self.loading.notify_one();
+            self.resume_load.notified().await;
+        }
         if self.forgetful.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        Ok(self.kept())
+        let kept = self.kept();
+        if kept.is_none() && self.fail_empty_load.swap(false, Ordering::SeqCst) {
+            return Err("could not confirm removal".into());
+        }
+        Ok(kept)
     }
 
     async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         *self.kept.lock().unwrap() = Some(identity.clone());
         Ok(())
     }
 
     async fn remove(&self) -> Result<(), BoxError> {
         let newer = self.newer_on_remove.lock().unwrap().take();
-        if let Some(database) = newer {
+        if let Some((database, upgrade)) = newer {
             let mut conn = options(&database).connect().await?;
-            sqlx::query("UPDATE fongo_meta SET value = 1000 WHERE key = 'layout'")
-                .execute(&mut conn)
-                .await?;
+            sqlx::query(upgrade).execute(&mut conn).await?;
             conn.close().await?;
         }
         if !self.keeps_on_remove.load(Ordering::SeqCst) {
             *self.kept.lock().unwrap() = None;
+            self.removed.notify_one();
+        }
+        if self.fail_remove.swap(false, Ordering::SeqCst) {
+            return Err("removal failed".into());
         }
         Ok(())
     }
@@ -284,6 +304,953 @@ async fn a_create_stores_the_credentials_first_and_a_lost_answer_is_repeated() {
     assert!(server.log_len() > 0, "Middlemarch was sent");
 }
 
+/// Each app opens its own database and reads its identity from disk. The first
+/// loses the reply to its write and exits before the second comes back online.
+#[tokio::test]
+async fn two_apps_recover_a_lost_append_over_http_after_reopening() {
+    recover_lost_append(OfflineEdit::None).await;
+}
+
+#[tokio::test]
+async fn two_apps_recover_edits_made_before_retrying_a_lost_append() {
+    recover_lost_append(OfflineEdit::Rename).await;
+    recover_lost_append(OfflineEdit::Replace).await;
+}
+
+enum OfflineEdit {
+    None,
+    Rename,
+    Replace,
+}
+
+async fn recover_lost_append(edit: OfflineEdit) {
+    use fongo_sync_client::sqlite::core::Value;
+
+    let server = TestServer::new();
+    let listener = server.serve().unwrap();
+    let url = listener.url();
+    let transport = || HttpTransport::new(Origin::parse(&url).unwrap()).unwrap();
+    let now = || server.time();
+    let mut first = shelf("http-first", &[]).await;
+    let second = shelf("http-second", &[]).await;
+    let a = IdentityFile::new(&first.dir);
+    let b = IdentityFile::new(&second.dir);
+    let created = first
+        .library
+        .create(&transport(), &url, &a, None, now)
+        .await
+        .unwrap();
+    let code = created.credentials.recovery_code();
+    second
+        .library
+        .join(&transport(), &url, &b, &code, now)
+        .await
+        .unwrap();
+
+    // Both apps insert while disconnected, using the same local primary key.
+    for (device, title) in [(&first, "Romola"), (&second, "Middlemarch")] {
+        sqlx::query("INSERT INTO books (id, title) VALUES (1, ?)")
+            .bind(title)
+            .execute(&mut device.conn().await)
+            .await
+            .unwrap();
+    }
+    let before = server.log_len();
+    server.reset_after(Endpoint::Append, 1);
+    let lost = first
+        .library
+        .sync_stored(&transport(), &a, now, &mut ())
+        .await;
+    assert!(
+        matches!(
+            lost,
+            Err(SyncError::Client(fongo_sync_client::Error::Transport(_)))
+        ),
+        "{lost:?}"
+    );
+    assert!(server.log_len() > before);
+    drop(first.library);
+    drop(a);
+
+    second
+        .library
+        .sync_stored(&transport(), &b, now, &mut ())
+        .await
+        .unwrap();
+    let expected = ["Middlemarch", "Romola"];
+    assert_eq!(second.titles().await, expected);
+    // While the first app is closed, the second adds a note to the
+    // accepted book. Its local book ID differs from the first app's.
+    if !matches!(edit, OfflineEdit::None) {
+        let inserted = sqlx::query(
+            "INSERT INTO notes (id, book_id, body) SELECT 1, id, 'remote' FROM books WHERE title = 'Romola'",
+        )
+        .execute(&mut second.conn().await)
+        .await
+        .unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+        second
+            .library
+            .sync_stored(&transport(), &b, now, &mut ())
+            .await
+            .unwrap();
+    }
+    let accepted = server.log_len();
+    let appends = server.count(Endpoint::Append);
+    let keys = created.credentials.library();
+    let prior = server.changes(keys);
+    let original = prior
+        .iter()
+        .find(|c| c.field == "title" && c.value == Value::Text("Romola".into()))
+        .unwrap();
+
+    let mut config = Config::new(options(&first.dir.join("library.db")), registry());
+    config.state_dir = Some(first.dir.clone());
+    first.library = Library::open(config, (), &()).await.unwrap().library;
+    let a = IdentityFile::new(&first.dir);
+    // Edit while still offline. Reading our accepted envelope back
+    // must acknowledge only the earlier write, even if its row ID
+    // has since been reused for a different book.
+    let mut db = first.conn().await;
+    let requests = server.requests();
+    let expected = match edit {
+        OfflineEdit::None => expected,
+        OfflineEdit::Rename => {
+            sqlx::query("UPDATE books SET title = 'Silas Marner' WHERE id = 1")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            ["Middlemarch", "Silas Marner"]
+        }
+        OfflineEdit::Replace => {
+            sqlx::query("DELETE FROM books WHERE id = 1")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO books (id, title) VALUES (1, 'Silas Marner')")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            ["Middlemarch", "Silas Marner"]
+        }
+    };
+    if !matches!(edit, OfflineEdit::None) {
+        // Same note ID on both devices. Only a rename should bring
+        // both notes together under the same parent.
+        sqlx::query("INSERT INTO notes (id, book_id, body) VALUES (1, 1, 'local')")
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+    db.close().await.unwrap();
+    assert_eq!(server.requests(), requests);
+    for (device, store) in [(&first, &a), (&second, &b), (&first, &a)] {
+        device
+            .library
+            .sync_stored(&transport(), store, now, &mut ())
+            .await
+            .unwrap();
+        assert_eq!(device.titles().await, expected);
+        let notes: Vec<(String, String)> = sqlx::query_as(
+            "SELECT body, title FROM notes LEFT JOIN books ON books.id = notes.book_id ORDER BY body",
+        )
+        .fetch_all(&mut device.conn().await)
+        .await
+        .unwrap();
+        let bodies: &[&str] = match edit {
+            OfflineEdit::None => &[],
+            OfflineEdit::Rename => &["local", "remote"],
+            OfflineEdit::Replace => &["local"],
+        };
+        assert_eq!(
+            notes,
+            bodies
+                .iter()
+                .map(|body| (body.to_string(), "Silas Marner".to_owned()))
+                .collect::<Vec<_>>()
+        );
+    }
+    let extra = usize::from(!matches!(edit, OfflineEdit::None));
+    assert_eq!(server.log_len(), accepted + extra);
+    assert_eq!(server.count(Endpoint::Append), appends + extra);
+    assert!(server.sealed_twice(keys).is_empty());
+    let log = server.changes(keys);
+    let revisions: Vec<_> = log[prior.len()..]
+        .iter()
+        .filter(|c| c.field == "title")
+        .collect();
+    assert_eq!(revisions.len(), extra);
+    if let Some(revision) = revisions.first() {
+        let owners = |changes: &[Change]| {
+            changes
+                .iter()
+                .filter(|c| c.collection == "notes" && c.field == "book_id")
+                .map(|c| c.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(owners(&prior), [Value::Ref(original.gid)]);
+        assert_eq!(owners(&log[prior.len()..]), [Value::Ref(revision.gid)]);
+        assert_eq!(revision.value, Value::Text("Silas Marner".into()));
+        assert_eq!(
+            revision.gid == original.gid,
+            matches!(edit, OfflineEdit::Rename)
+        );
+    }
+    assert!(
+        first
+            .library
+            .replica()
+            .undelivered(&mut first.conn().await)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(server.devices(), 2);
+}
+
+/// A partial second page must leave the first page committed and the
+/// receiver's disconnected edit available for the next sync.
+#[tokio::test]
+async fn two_apps_recover_a_truncated_second_page_over_http() {
+    let server = TestServer::new();
+    server.page_batches(1);
+    let listener = server.serve().unwrap();
+    let url = listener.url();
+    let http = || HttpTransport::new(Origin::parse(&url).unwrap()).unwrap();
+    let now = || server.time();
+    let first = shelf("page-source", &[]).await;
+    let mut second = shelf("page-target", &[]).await;
+    let a = IdentityFile::new(&first.dir);
+    let b = IdentityFile::new(&second.dir);
+    let created = first
+        .library
+        .create(&http(), &url, &a, None, now)
+        .await
+        .unwrap();
+    let library = library_of(&created);
+    second
+        .library
+        .join(&http(), &url, &b, &created.credentials.recovery_code(), now)
+        .await
+        .unwrap();
+    for title in ["Middlemarch", "Romola"] {
+        sqlx::query("INSERT INTO books (title) VALUES (?)")
+            .bind(title)
+            .execute(&mut first.conn().await)
+            .await
+            .unwrap();
+        first
+            .library
+            .sync_stored(&http(), &a, now, &mut ())
+            .await
+            .unwrap();
+    }
+    assert_eq!(server.log_len(), 2);
+    sqlx::query("INSERT INTO books (title) VALUES ('Silas Marner')")
+        .execute(&mut second.conn().await)
+        .await
+        .unwrap();
+    server.cut_http_body(Endpoint::Read, 2, 17);
+    let result = second.library.sync_stored(&http(), &b, now, &mut ()).await;
+    let Err(SyncError::Client(fongo_sync_client::Error::Transport(error))) = result else {
+        panic!("expected a truncated page: {result:?}");
+    };
+    assert_eq!(
+        error
+            .into_inner()
+            .downcast_ref::<fongo_sync_http::Failure>(),
+        Some(&fongo_sync_http::Failure::Body)
+    );
+    assert_eq!(second.titles().await, ["Middlemarch", "Silas Marner"]);
+    assert_eq!(
+        fongo_sync_client::cursor(&mut second.conn().await, library)
+            .await
+            .unwrap(),
+        1
+    );
+    drop(second.library);
+    drop(b);
+    let mut config = Config::new(options(&second.dir.join("library.db")), registry());
+    config.state_dir = Some(second.dir.clone());
+    second.library = Library::open(config, (), &()).await.unwrap().library;
+    let b = IdentityFile::new(&second.dir);
+    for (device, store) in [(&second, &b), (&first, &a), (&second, &b)] {
+        device
+            .library
+            .sync_stored(&http(), store, now, &mut ())
+            .await
+            .unwrap();
+        assert_eq!(
+            device.titles().await,
+            ["Middlemarch", "Romola", "Silas Marner"]
+        );
+    }
+    assert_eq!(server.log_len(), 3);
+    assert_eq!(
+        fongo_sync_client::cursor(&mut second.conn().await, library)
+            .await
+            .unwrap(),
+        3
+    );
+}
+
+/// Stop the child without dropping its scheduler, database or sync lock.
+/// The second exit is after acceptance but before the client sees the reply.
+struct ExitAtAppend {
+    http: HttpTransport,
+    phase: String,
+}
+
+impl Transport for ExitAtAppend {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let append = Endpoint::of(&request) == Endpoint::Append;
+        if append && self.phase == "before" {
+            std::process::exit(71);
+        }
+        let response = self.http.send(request).await?;
+        if append && self.phase == "after" {
+            assert!((200..300).contains(&response.status));
+            std::process::exit(72);
+        }
+        Ok(response)
+    }
+}
+
+/// Record each remote note the app saw written. This table belongs to the
+/// app and shares the transaction that applies a batch and advances its cursor.
+struct ExitAtApply<'a>(&'a str);
+
+impl fongo_sync_client::Apply for ExitAtApply<'_> {
+    fn pace(&self) -> fongo_sync_client::Pace {
+        fongo_sync_client::Pace {
+            apply: 1,
+            ..Default::default()
+        }
+    }
+
+    async fn apply(
+        &mut self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        changes: &[Change],
+    ) -> Result<Applied, fongo_sync_client::Error> {
+        let applied = replica.apply(conn, changes).await?;
+        if self.0 == "writing-conflict" && !applied.conflicts.is_empty() {
+            // The app saves notices after this callback, in the pull transaction.
+            // Exit inside SQLite's write for both insert and conflict retelling.
+            conn.lock_handle().await.unwrap().set_update_hook(|change| {
+                if change.table == "fongo_app_notices" {
+                    std::process::exit(76);
+                }
+            });
+        }
+        for row in &applied.touched {
+            if row.collection == "notes" && !row.deleted {
+                sqlx::query("INSERT INTO received (note_key) VALUES (?)")
+                    .bind(&row.key)
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                if self.0 == "applying" {
+                    std::process::exit(73);
+                }
+                if self.0 == "second-apply" {
+                    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM received")
+                        .fetch_one(&mut *conn)
+                        .await
+                        .unwrap();
+                    if count == 2 {
+                        std::process::exit(75);
+                    }
+                }
+            }
+        }
+        Ok(applied)
+    }
+
+    async fn caught_up(
+        &mut self,
+        conn: &mut SqliteConnection,
+        _: &Replica,
+    ) -> Result<Option<Applied>, fongo_sync_client::Error> {
+        if self.0 == "committed" {
+            // This next transaction must roll back independently.
+            sqlx::query("INSERT INTO received (note_key) VALUES ('unfinished')")
+                .execute(conn)
+                .await
+                .unwrap();
+            std::process::exit(74);
+        }
+        Ok(None)
+    }
+}
+
+/// Stop immediately before SQLite commits the transaction that drained the
+/// outbox, whether the acknowledgement came from a reply or a later pull.
+struct ExitAtAck(bool);
+
+impl Hooks for ExitAtAck {
+    async fn before(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        if self.0 {
+            let deleted = Arc::new(AtomicBool::new(false));
+            let flag = deleted.clone();
+            let mut handle = conn.lock_handle().await?;
+            handle.set_update_hook(move |change| {
+                if change.table == "fongo_outbox"
+                    && matches!(change.operation, sqlx::sqlite::SqliteOperation::Delete)
+                {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            });
+            handle.set_commit_hook(move || {
+                if deleted.load(Ordering::Relaxed) {
+                    std::process::exit(77);
+                }
+                true
+            });
+        }
+        Ok(())
+    }
+}
+
+async fn pending_upload(dir: &Path, identity: &Identity) -> (u64, Vec<Change>, Vec<u8>) {
+    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+    let cursor = fongo_sync_client::cursor(&mut conn, library_of(identity))
+        .await
+        .unwrap();
+    let outbox = Replica::new(registry())
+        .outbox(&mut conn, u32::MAX)
+        .await
+        .unwrap();
+    assert!(!outbox.changes.is_empty());
+    let (through, envelope): (i64, Vec<u8>) =
+        sqlx::query_as("SELECT sending_through, sending_envelope FROM fongo_client_state")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(through, outbox.through);
+    assert!(!envelope.is_empty());
+    conn.close().await.unwrap();
+    (cursor, outbox.changes, envelope)
+}
+
+/// One cold start of one device. Only the directory, loopback address,
+/// clock and fault point cross processes. The app loads its identity from disk.
+async fn sync_child(dir: PathBuf) {
+    use fongo_sync_app::{Due, IfDue, SchedulePolicy, Scheduler};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let addr: std::net::SocketAddr = std::env::var("FONGO_HTTP_ADDR").unwrap().parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    let url = format!("http://{addr}");
+    let store = IdentityFile::new(&dir);
+    let own = store.peek().await.unwrap().unwrap();
+    assert_eq!(own.server, url);
+    let phase = std::env::var("FONGO_HTTP_PHASE").unwrap();
+    let start: i64 = std::env::var("FONGO_HTTP_START").unwrap().parse().unwrap();
+    let retry = start + i64::try_from(SchedulePolicy::default().first_backoff.as_millis()).unwrap();
+    let at = match phase.as_str() {
+        "early" => retry - 1,
+        "retry" => retry,
+        _ => start,
+    };
+    let scheduler = Scheduler::new(&dir, own.library, "1.0").with_clock(move || at);
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir);
+    let opened = Library::open(config, ExitAtAck(phase == "ack"), &())
+        .await
+        .unwrap();
+    assert!(opened.problem.is_none(), "{:?}", opened.problem);
+    let library = opened.library;
+    let mut conn = library.connect().await.unwrap();
+    if phase == "early" {
+        // Even a fresh notification must respect the persisted backoff.
+        scheduler.notified();
+    }
+    let schedule = scheduler
+        .schedule(&mut conn, library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    if matches!(phase.as_str(), "early" | "retry") {
+        assert_eq!(schedule.why, Some(Due::Retry));
+        assert_eq!(schedule.next_at, Some(retry));
+    } else {
+        assert_eq!(schedule.why, Some(Due::Open));
+    }
+    let transport = ExitAtAppend {
+        http: HttpTransport::new(Origin::parse(&url).unwrap()).unwrap(),
+        phase,
+    };
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let result = library
+        .sync_stored_if_due(
+            &scheduler,
+            &transport,
+            &store,
+            now,
+            &mut ExitAtApply(&transport.phase),
+        )
+        .await;
+    match transport.phase.as_str() {
+        "lost" => {
+            assert!(
+                matches!(
+                    result,
+                    Err(SyncError::Client(fongo_sync_client::Error::Transport(_)))
+                ),
+                "{result:?}"
+            );
+            return;
+        }
+        "early" => {
+            assert!(
+                matches!(result.unwrap(), IfDue::NotDue { next_at: Some(t), why: Due::Retry } if t == retry)
+            );
+            return;
+        }
+        _ => assert!(matches!(result.unwrap(), IfDue::Ran(_))),
+    }
+    assert!(
+        library
+            .replica()
+            .undelivered(&mut conn)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn two_apps_recover_across_process_exits_over_http() {
+    if let Some(dir) = std::env::var_os("FONGO_HTTP_CHILD_DIR") {
+        return sync_child(dir.into()).await;
+    }
+
+    for journal in ["delete", "wal"] {
+        recover_across_exits(journal).await;
+    }
+}
+
+async fn recover_across_exits(journal: &str) {
+    let server = TestServer::new();
+    server.page_batches(1);
+    let listener = server.serve().unwrap();
+    let url = listener.url();
+    let http = HttpTransport::new(Origin::parse(&url).unwrap()).unwrap();
+    let now = || server.time();
+    let first = shelf("http-exit-a", &["Middlemarch"]).await;
+    let second = shelf("http-exit-b", &[]).await;
+    for device in [&first, &second] {
+        let mut conn = device.conn().await;
+        let mode: String = sqlx::query_scalar(&format!("PRAGMA journal_mode = {journal}"))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(mode, journal);
+        conn.close().await.unwrap();
+    }
+    let a = IdentityFile::new(&first.dir);
+    let b = IdentityFile::new(&second.dir);
+    let created = first
+        .library
+        .create(&http, &url, &a, None, now)
+        .await
+        .unwrap();
+    let code = created.credentials.recovery_code();
+    second
+        .library
+        .join(&http, &url, &b, &code, now)
+        .await
+        .unwrap();
+    for (device, store) in [(&first, &a), (&second, &b)] {
+        device
+            .library
+            .sync_stored(&http, store, now, &mut ())
+            .await
+            .unwrap();
+        assert_eq!(device.titles().await, ["Middlemarch"]);
+    }
+
+    // Leave a separate page for the receiver to commit before the repeated entry.
+    let baseline = server.log_len();
+    sqlx::query("INSERT INTO notes (id, body, book_id) SELECT 2, 'chapter zero', id FROM books")
+        .execute(&mut first.conn().await)
+        .await
+        .unwrap();
+    first
+        .library
+        .sync_stored(&http, &a, now, &mut ())
+        .await
+        .unwrap();
+    let initial = server.log_len();
+    assert!(initial > baseline);
+
+    // Offline inserts collide on the local key and refer to the same synced owner.
+    let offline = server.requests();
+    for (device, body) in [(&first, "chapter one"), (&second, "chapter two")] {
+        sqlx::query("CREATE TABLE received (note_key TEXT NOT NULL)")
+            .execute(&mut device.conn().await)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO notes (id, body, book_id) SELECT 1, ?, id FROM books")
+            .bind(body)
+            .execute(&mut device.conn().await)
+            .await
+            .unwrap();
+        device.library.settle().await.unwrap();
+    }
+    assert_eq!(server.requests(), offline);
+    let dirs = [first.dir, second.dir];
+    drop((first.library, second.library, a, b, http));
+    // Only the scheduler uses this clock. Keep HTTP and SQLite on real time.
+    let start = (server.time() * 1_000).to_string();
+    let run = |dir: &Path, phase: &str, expected: i32| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "two_apps_recover_across_process_exits_over_http",
+                "--nocapture",
+            ])
+            .env("FONGO_HTTP_CHILD_DIR", dir)
+            .env("FONGO_HTTP_ADDR", listener.addr().to_string())
+            .env("FONGO_HTTP_PHASE", phase)
+            .env("FONGO_HTTP_START", &start)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{phase}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&dirs[0], "before", 71);
+    assert_eq!(server.log_len(), initial);
+    let pending = pending_upload(&dirs[0], &created).await;
+    run(&dirs[0], "after", 72);
+    assert!(server.log_len() > initial);
+    let landed = server.log_len();
+    let appends = server.count(Endpoint::Append);
+    run(&dirs[0], "ack", 77);
+    assert_eq!(pending_upload(&dirs[0], &created).await, pending);
+    assert_eq!(server.count(Endpoint::Append), appends);
+    assert_eq!(server.log_len(), landed);
+    // The protocol permits the server to keep a repeated envelope.
+    server.repeat_last(1);
+    let accepted = server.log_len();
+    // Crash on both sides of the receive commit. The local edit must
+    // stay queued until the next start, even once both remote edits are durable.
+    for (phase, code, cursor, rows, receipts) in [
+        ("applying", 73, baseline, 1, 0),
+        ("second-apply", 75, initial, 2, 1),
+        ("committed", 74, accepted, 3, 2),
+    ] {
+        run(&dirs[1], phase, code);
+        let mut conn = options(&dirs[1].join("library.db"))
+            .connect()
+            .await
+            .unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(mode, journal, "{phase}");
+        let saved = fongo_sync_client::cursor(&mut conn, library_of(&created))
+            .await
+            .unwrap();
+        assert_eq!(saved, cursor as u64, "{phase}");
+        let counts: (i64, i64) =
+            sqlx::query_as("SELECT (SELECT count(*) FROM notes), (SELECT count(*) FROM received)")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(counts, (rows, receipts), "{phase}");
+        assert!(
+            Replica::new(registry())
+                .undelivered(&mut conn)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(server.log_len(), accepted);
+        conn.close().await.unwrap();
+    }
+    run(&dirs[1], "before", 71);
+    let pending = pending_upload(&dirs[1], &created).await;
+    assert_eq!(pending.0, accepted as u64);
+    run(&dirs[1], "ack", 77);
+    let both = server.log_len();
+    assert!(both > accepted);
+    assert_eq!(pending_upload(&dirs[1], &created).await, pending);
+    let appends = server.count(Endpoint::Append);
+    run(&dirs[1], "sync", 0);
+    assert_eq!(server.count(Endpoint::Append), appends);
+    for (dir, remote) in dirs
+        .iter()
+        .zip([&["chapter two"][..], &["chapter one", "chapter zero"]])
+    {
+        run(dir, "sync", 0);
+        let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT title, body FROM notes LEFT JOIN books ON books.id = notes.book_id ORDER BY body"
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("Middlemarch".to_owned(), "chapter one".to_owned()),
+                ("Middlemarch".to_owned(), "chapter two".to_owned()),
+                ("Middlemarch".to_owned(), "chapter zero".to_owned()),
+            ]
+        );
+        let receipts: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM received LEFT JOIN notes ON note_key = json_array(notes.id) ORDER BY body",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(receipts, remote);
+        let books: i64 = sqlx::query_scalar("SELECT count(*) FROM books")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(books, 1);
+    }
+    assert_eq!(server.count(Endpoint::Append), appends);
+    assert_eq!(server.log_len(), both);
+    assert_eq!(server.devices(), 2);
+    recover_later_edit(&dirs, &server, &created, run).await;
+    recover_title_conflicts(&dirs, &server, run).await;
+}
+
+async fn reopen_books(dir: &Path) -> Library<()> {
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir.to_owned());
+    let opened = Library::open(config, (), &()).await.unwrap();
+    assert!(opened.problem.is_none(), "{:?}", opened.problem);
+    opened.library
+}
+
+async fn title_conflict(library: &Library<()>) -> Notice {
+    let mut notices = library.notices().await.unwrap();
+    notices.retain(|n| matches!(n.told, Told::Conflict { .. }));
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let notice = notices.pop().unwrap();
+    assert!(
+        matches!(&notice.told, Told::Conflict { collection, field, key: Some(_), .. }
+        if collection == "books" && field == "title")
+    );
+    notice
+}
+
+/// Inspect the receiving app before it can retry its pending upload.
+async fn interrupted_title(dir: &Path, cursor: usize) -> (String, Vec<Notice>) {
+    let library = reopen_books(dir).await;
+    let id = IdentityFile::new(dir)
+        .peek()
+        .await
+        .unwrap()
+        .unwrap()
+        .library;
+    let mut conn = library.connect().await.unwrap();
+    assert_eq!(
+        fongo_sync_client::cursor(&mut conn, id).await.unwrap(),
+        cursor as u64
+    );
+    assert!(
+        library
+            .replica()
+            .undelivered(&mut conn)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let title = sqlx::query_scalar("SELECT title FROM books")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let mut notices = library.notices().await.unwrap();
+    notices.retain(|n| matches!(n.told, Told::Conflict { .. }));
+    (title, notices)
+}
+
+/// Exit during notice storage, after the pull commits and after the upload
+/// lands. Each pair of edits must leave exactly one durable telling.
+async fn recover_title_conflicts(
+    dirs: &[PathBuf; 2],
+    server: &TestServer,
+    run: impl Fn(&Path, &str, i32),
+) {
+    let mut previous: Option<fongo_sync_app::Shown> = None;
+    for titles in [["Romola", "Silas Marner"], ["Adam Bede", "Felix Holt"]] {
+        let baseline = server.log_len();
+        // Reverse the edit order on the second round, keeping upload order fixed.
+        let order = if previous.is_none() { [0, 1] } else { [1, 0] };
+        for index in order {
+            let (dir, title) = (&dirs[index], titles[index]);
+            let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+            sqlx::query("UPDATE books SET title = ?")
+                .bind(title)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            conn.close().await.unwrap();
+        }
+        run(&dirs[0], "sync", 0);
+        let before = server.log_len();
+        assert!(before > baseline);
+        let original = interrupted_title(&dirs[1], baseline).await;
+        assert_eq!(original.0, titles[1]);
+        run(&dirs[1], "writing-conflict", 76);
+        assert_eq!(interrupted_title(&dirs[1], baseline).await, original);
+        assert_eq!(server.log_len(), before);
+
+        run(&dirs[1], "committed", 74);
+        let (committed_title, committed_notices) = interrupted_title(&dirs[1], before).await;
+        assert_eq!(server.log_len(), before);
+        run(&dirs[1], "after", 72);
+        let accepted = server.log_len();
+        assert!(accepted > before);
+        let appends = server.count(Endpoint::Append);
+        let requests = server.requests();
+        let library = reopen_books(&dirs[1]).await;
+        let mut notice = title_conflict(&library).await;
+        assert_eq!(committed_notices.as_slice(), std::slice::from_ref(&notice));
+        assert!(!notice.seen);
+        if let Some(old) = previous {
+            // The user responds to the first dialog after the next conflict.
+            assert_eq!(notice.id, old.id);
+            assert!(notice.rev > old.rev);
+            library.mark_seen(&[old]).await.unwrap();
+            assert_eq!(title_conflict(&library).await, notice);
+            library.mark_seen(&[notice.shown()]).await.unwrap();
+            notice.seen = true;
+        }
+        previous = Some(notice.shown());
+        drop(library);
+        assert_eq!(server.requests(), requests);
+
+        run(&dirs[1], "sync", 0);
+        run(&dirs[0], "sync", 0);
+        assert_eq!(server.log_len(), accepted);
+        assert_eq!(server.count(Endpoint::Append), appends);
+        let winner = if matches!(
+            notice.told,
+            Told::Conflict {
+                remote_won: true,
+                ..
+            }
+        ) {
+            titles[0]
+        } else {
+            titles[1]
+        };
+        assert_eq!(committed_title, winner);
+        for dir in dirs {
+            let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+            let books: Vec<String> = sqlx::query_scalar("SELECT title FROM books")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(books, [winner]);
+        }
+        assert_eq!(title_conflict(&reopen_books(&dirs[1]).await).await, notice);
+    }
+}
+
+/// A user edits the same field offline after the server accepts the first
+/// title. Reading back that upload must acknowledge only the older change.
+async fn recover_later_edit(
+    dirs: &[PathBuf; 2],
+    server: &TestServer,
+    identity: &Identity,
+    run: impl Fn(&Path, &str, i32),
+) {
+    use fongo_sync_client::sqlite::core::Value;
+
+    let [writer, reader] = dirs;
+    let start = server.log_len();
+    let appends = server.count(Endpoint::Append);
+    let library = reopen_books(writer).await;
+    let mut conn = library.connect().await.unwrap();
+    sqlx::query("UPDATE books SET title = 'The Mill'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    run(writer, "after", 72);
+    let (cursor, first, _) = pending_upload(writer, identity).await;
+    assert_eq!(cursor, start as u64);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].value, Value::Text("The Mill".into()));
+    assert_eq!(server.log_len(), start + 1);
+    run(reader, "sync", 0);
+
+    let requests = server.requests();
+    let mut conn = library.connect().await.unwrap();
+    sqlx::query("UPDATE books SET title = 'The Mill on the Floss'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    library.settle().await.unwrap();
+    let queued = library.replica().outbox(&mut conn, u32::MAX).await.unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(server.requests(), requests);
+    assert_eq!(queued.changes.len(), 2);
+    assert_eq!(queued.changes[0], first[0]);
+    let later = &queued.changes[1];
+    assert_eq!(later.gid, first[0].gid);
+    assert_eq!(later.field, "title");
+    assert_eq!(later.value, Value::Text("The Mill on the Floss".into()));
+
+    // Stop after committing the old acknowledgement but before the new request.
+    run(writer, "before", 71);
+    let (cursor, remaining, _) = pending_upload(writer, identity).await;
+    assert_eq!(cursor, (start + 1) as u64);
+    assert_eq!(remaining, queued.changes[1..]);
+    assert_eq!(server.count(Endpoint::Append), appends + 1);
+    // The second upload lands but the connection closes before the reply.
+    // Each retry check starts a new process with only the saved state.
+    server.reset_after(Endpoint::Append, 1);
+    run(writer, "lost", 0);
+    assert_eq!(server.log_len(), start + 2);
+    let pending = pending_upload(writer, identity).await;
+    assert_eq!(pending.1, remaining);
+    let requests = server.requests();
+    run(writer, "early", 0);
+    assert_eq!(server.requests(), requests);
+    assert_eq!(pending_upload(writer, identity).await, pending);
+    run(writer, "retry", 0);
+    run(reader, "sync", 0);
+    assert_eq!(server.log_len(), start + 2);
+    assert_eq!(server.count(Endpoint::Append), appends + 2);
+    for dir in dirs {
+        let library = reopen_books(dir).await;
+        let mut conn = library.connect().await.unwrap();
+        let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(titles, ["The Mill on the Floss"]);
+        assert!(
+            library
+                .notices()
+                .await
+                .unwrap()
+                .iter()
+                .all(|n| !matches!(n.told, Told::Conflict { .. }))
+        );
+    }
+}
+
 /// A join keeps the rows here and sends them, brings in the library's, and is repeated with the
 /// same credentials when its answer was lost.
 #[tokio::test]
@@ -396,6 +1363,84 @@ async fn only_an_unfinished_attempt_of_the_same_kind_is_repeated() {
         library_of(&a_join),
         "a join is not repeated by a create"
     );
+}
+
+struct BooksSchema;
+
+impl Hooks for BooksSchema {
+    async fn check_schema(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(conn)
+            .await?;
+        if version > 1 {
+            return Err("unsupported books schema".into());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_newer_app_schema_blocks_create_and_join_before_storage_or_registration() {
+    let server = TestServer::new();
+    let owner = shelf("schema-owner", &[]).await;
+    let code = owner
+        .create(&server)
+        .await
+        .unwrap()
+        .credentials
+        .recovery_code();
+    let d = shelf_with("schema-before-register", &["Romola"], BooksSchema).await;
+    sqlx::query("PRAGMA user_version = 2")
+        .execute(&mut d.conn().await)
+        .await
+        .unwrap();
+    let requests = server.requests();
+    for result in [d.create(&server).await, d.join(&server, &code).await] {
+        assert!(matches!(result, Err(MembershipError::Schema(_))));
+    }
+    assert_eq!(server.requests(), requests);
+    assert_eq!(d.store.writes.load(Ordering::SeqCst), 0);
+    assert!(d.store.kept().is_none());
+    assert_eq!(d.installed().await, Installed::Absent);
+}
+
+#[tokio::test]
+async fn a_schema_change_during_create_preserves_the_attempt_for_a_compatible_app() {
+    let server = TestServer::new();
+    let d = shelf_with("schema-during-register", &["Romola"], BooksSchema).await;
+    server.hold_on(Endpoint::Create);
+    let upgrade = async {
+        server.held().await;
+        sqlx::query("PRAGMA user_version = 2")
+            .execute(&mut d.conn().await)
+            .await
+            .unwrap();
+        server.release();
+    };
+    let (result, ()) = tokio::join!(d.create(&server), upgrade);
+    assert!(matches!(
+        result,
+        Err(MembershipError::Install(Problem::Hook(_)))
+    ));
+    let saved = d.store.kept().unwrap();
+    assert_eq!(saved.registration, Registration::Pending);
+    assert_eq!(d.installed().await, Installed::Absent);
+    let requests = server.requests();
+    assert!(matches!(
+        d.create(&server).await,
+        Err(MembershipError::Schema(_))
+    ));
+    assert_eq!(server.requests(), requests);
+    let mut config = Config::new(options(&d.dir.join("library.db")), registry());
+    config.state_dir = Some(d.dir.clone());
+    let updated = Library::open(config, (), &()).await.unwrap().library;
+    let created = updated
+        .create(&server, SERVER, &d.store, None, || server.time())
+        .await
+        .unwrap();
+    assert_eq!(library_of(&created), library_of(&saved));
+    assert_eq!((server.libraries().len(), server.devices()), (1, 1));
+    assert_ne!(d.installed().await, Installed::Absent);
 }
 
 /// Fails the first install step once.
@@ -514,6 +1559,218 @@ async fn a_create_or_leave_while_another_program_syncs_is_busy() {
     shelf.library.leave(&shelf.store).await.unwrap();
 }
 
+/// Leave must exclude app transfers before it reads the identity, including
+/// transfers through a different open of the same database.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_leave_allows_transfers_to_start_again() {
+    use fongo_sync_app::DirectoryStore;
+    use fongo_sync_client::protocol::FileRef;
+
+    let server = TestServer::new();
+    server.offer_files(true);
+    let shelf = shelf("leave-transfer", &["Middlemarch"]).await;
+    let credentials = shelf.create(&server).await.unwrap().credentials;
+    shelf.sync(&server).await.unwrap();
+    let mut config = Config::new(options(&shelf.dir.join("library.db")), registry());
+    config.state_dir = Some(shelf.dir.clone());
+    let other = Library::open(config, (), &()).await.unwrap().library;
+    let dir = tempfile::tempdir().unwrap();
+    let files = DirectoryStore::new(dir.path()).await.unwrap();
+    let requests = server.requests();
+    let clock = || server.time();
+    shelf.store.pause_load.store(true, Ordering::SeqCst);
+    let mut leave = Box::pin(shelf.library.leave(&shelf.store));
+    tokio::select! {
+        result = &mut leave => panic!("leave ended before reading the identity: {result:?}"),
+        () = shelf.store.loading.notified() => {}
+    }
+    for library in [&shelf.library, &other] {
+        assert!(matches!(
+            library
+                .upload(&server, &credentials, &files, clock, 1)
+                .await,
+            Err(SyncError::Busy)
+        ));
+        assert!(matches!(
+            library
+                .download(&server, &credentials, &files, clock, 1)
+                .await,
+            Err(SyncError::Busy)
+        ));
+        assert!(matches!(
+            library
+                .fetch(&server, &credentials, &files, clock, FileRef::of(b"cover"))
+                .await,
+            Err(SyncError::Busy)
+        ));
+        assert!(
+            matches!(library.recover_downloads(credentials.library_id(), &files, clock, None, 1).await,
+            Err(fongo_sync_client::Error::Application(e)) if matches!(e.downcast_ref::<SyncError>(), Some(SyncError::Busy)))
+        );
+    }
+    assert_eq!(server.requests(), requests);
+    drop(leave);
+    other
+        .download(&server, &credentials, &files, clock, 1)
+        .await
+        .unwrap();
+    assert!(server.requests() > requests);
+}
+
+/// A keychain read can take a while. No other opener can change the
+/// membership during that read, and cancelling the sync releases both locks.
+#[tokio::test]
+async fn a_stored_sync_holds_the_sync_lock_while_reading_the_identity() {
+    let server = TestServer::new();
+    let shelf = shelf("stored-reading", &["Middlemarch"]).await;
+    shelf.create(&server).await.unwrap();
+    let requests = server.requests();
+    shelf.store.pause_load.store(true, Ordering::SeqCst);
+    let mut apply = ();
+    let mut syncing = Box::pin(shelf.library.sync_stored(
+        &server,
+        &shelf.store,
+        || server.time(),
+        &mut apply,
+    ));
+    tokio::select! {
+        result = &mut syncing => panic!("sync ended during the read: {result:?}"),
+        () = shelf.store.loading.notified() => {}
+    }
+    assert!(matches!(SyncLock::take(&shelf.dir), Err(SyncError::Busy)));
+    drop(syncing);
+    assert_eq!(server.requests(), requests);
+    shelf.library.leave(&shelf.store).await.unwrap();
+}
+
+enum Lookup {
+    Saved,
+    Missing,
+    Failed,
+}
+
+/// Once the schedule switches, the original lookup no longer tells us
+/// whether the new library has a usable identity.
+#[tokio::test]
+async fn a_schedule_switch_during_identity_loading_cancels_the_old_job() {
+    for lookup in [Lookup::Saved, Lookup::Missing, Lookup::Failed] {
+        switch_during_load(lookup).await;
+    }
+}
+
+async fn switch_during_load(lookup: Lookup) {
+    use fongo_sync_app::{Ended, SCHEDULE_FILE, Scheduler, Stop, SyncFailure};
+
+    for elsewhere in [false, true] {
+        let server = TestServer::new();
+        let a = shelf("switch-during-load", &["Middlemarch"]).await;
+        let id = library_of(&a.create(&server).await.unwrap());
+        let scheduler = Scheduler::new(&a.dir, id, "1");
+        let requests = server.requests();
+        let mut destination = id;
+        destination.0[0] ^= 1;
+        a.store.pause_load.store(true, Ordering::SeqCst);
+        let mut apply = ();
+        let sync = a.library.sync_stored_if_due(
+            &scheduler,
+            &server,
+            &a.store,
+            || server.time(),
+            &mut apply,
+        );
+        tokio::pin!(sync);
+        tokio::select! {
+            result = &mut sync => panic!("sync ended before the read: {result:?}"),
+            () = a.store.loading.notified() => {}
+        }
+        let file = a.dir.join(SCHEDULE_FILE);
+        if elsewhere {
+            let other = scratch("switch-during-load-other");
+            Scheduler::new(&other, destination, "1")
+                .stop(Stop::NeedsUpdate)
+                .await;
+            std::fs::copy(other.join(SCHEDULE_FILE), &file).unwrap();
+        } else {
+            scheduler.anew(destination).await;
+            scheduler.stop(Stop::NeedsUpdate).await;
+        }
+        let saved = std::fs::read(&file).unwrap();
+        if !matches!(lookup, Lookup::Saved) {
+            a.store.remove().await.unwrap();
+            a.store
+                .fail_empty_load
+                .store(matches!(lookup, Lookup::Failed), Ordering::SeqCst);
+        }
+        let before = a.store.kept().as_ref().map(library_of);
+        a.store.resume_load.notify_one();
+        let outcome = sync.await;
+        assert_eq!(server.requests(), requests);
+        let error = outcome.unwrap_err();
+        assert!(
+            matches!(&error, SyncError::Identity(e) if matches!(**e, MembershipError::LibraryChanged)),
+            "{error:?}"
+        );
+        assert_eq!(error.ended(), Ended::NoAttempt);
+        assert_eq!(std::fs::read(file).unwrap(), saved);
+        assert_eq!(a.store.kept().as_ref().map(library_of), before);
+    }
+}
+
+#[tokio::test]
+async fn an_identity_lookup_failure_on_the_current_schedule_still_backs_off() {
+    use fongo_sync_app::{Due, Ended, Scheduler, SyncFailure};
+
+    for failed in [false, true] {
+        let server = TestServer::new();
+        let a = shelf("current-lookup", &["Middlemarch"]).await;
+        let id = library_of(&a.create(&server).await.unwrap());
+        let scheduler = Scheduler::new(&a.dir, id, "1");
+        let requests = server.requests();
+        a.store.remove().await.unwrap();
+        a.store.fail_empty_load.store(failed, Ordering::SeqCst);
+        let error = a
+            .library
+            .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+            .await
+            .unwrap_err();
+        assert_eq!(server.requests(), requests);
+        assert_eq!(error.ended(), Ended::Failed);
+        let SyncError::Identity(reason) = error else {
+            panic!("{error:?}")
+        };
+        assert!(
+            matches!(
+                (failed, reason.as_ref()),
+                (false, MembershipError::NoIdentity) | (true, MembershipError::Store(_))
+            ),
+            "{reason:?}"
+        );
+        let next = scheduler
+            .schedule(&mut a.conn().await, a.library.replica())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.why, Some(Due::Retry));
+        assert_eq!(next.backoff.unwrap().failures, 1);
+    }
+}
+
+/// A leave can temporarily remove the identity before putting it back.
+/// The other opener must report a busy sync to the scheduler.
+#[tokio::test]
+async fn a_stored_sync_checks_the_lock_before_reporting_a_missing_identity() {
+    let server = TestServer::new();
+    let shelf = shelf("stored-busy", &[]).await;
+    let _lock = SyncLock::take(&shelf.dir).unwrap();
+    let result = shelf
+        .library
+        .sync_stored(&server, &shelf.store, || server.time(), &mut ())
+        .await;
+    assert!(matches!(result, Err(SyncError::Busy)), "{result:?}");
+    assert_eq!(server.requests(), 0);
+}
+
 /// The install keeps to the limit on envelopes the server states, and records it.
 #[tokio::test]
 async fn the_install_records_the_servers_limit_on_envelopes() {
@@ -552,6 +1809,66 @@ async fn a_leave_refuses_tables_of_a_newer_layout_changing_nothing() {
     );
     assert!(shelf.store.kept().is_some());
     assert_eq!(shelf.installed().await, Installed::Newer(1000));
+}
+
+async fn leave_with_newer_client(during_removal: bool) {
+    let server = TestServer::new();
+    let shelf = shelf("leave-newer-client", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    shelf.sync(&server).await.unwrap();
+    let mut conn = shelf.conn().await;
+    let installed = shelf.installed().await;
+    let writes = shelf.store.writes.load(Ordering::SeqCst);
+    let upgrade = "UPDATE fongo_client_meta SET layout = 1000";
+    if during_removal {
+        *shelf.store.newer_on_remove.lock().unwrap() =
+            Some((shelf.dir.join("library.db"), upgrade));
+    } else {
+        assert_eq!(
+            sqlx::query(upgrade)
+                .execute(&mut conn)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+    }
+
+    let refused = shelf.library.leave(&shelf.store).await;
+    assert!(
+        matches!(
+            refused,
+            Err(MembershipError::Client(
+                fongo_sync_client::Error::NewerClientTables { found: 1000, .. }
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        shelf.store.writes.load(Ordering::SeqCst),
+        writes + usize::from(during_removal)
+    );
+    let kept = shelf.store.kept().unwrap();
+    assert_eq!(library_of(&kept), library_of(&created));
+    assert_eq!(kept.registration, Registration::Member);
+    assert_eq!(shelf.installed().await, installed);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT layout FROM fongo_client_meta")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap(),
+        1000
+    );
+}
+
+#[tokio::test]
+async fn leave_preserves_newer_client_tables_and_identity() {
+    leave_with_newer_client(false).await;
+}
+
+#[tokio::test]
+async fn leave_restores_identity_if_newer_client_tables_appear_during_removal() {
+    leave_with_newer_client(true).await;
 }
 
 fn refusal(code: ErrorCode) -> Response {
@@ -694,6 +2011,118 @@ async fn a_registration_refused_for_good_forgets_its_attempt() {
     );
 }
 
+/// A writer on the same runtime must be able to commit while leave waits for
+/// its turn to remove the kernel tables.
+#[tokio::test(flavor = "current_thread")]
+async fn leaving_lets_a_writer_on_the_same_thread_finish() {
+    let server = TestServer::new();
+    let shelf = shelf("writer-during-leave", &["Middlemarch"]).await;
+    shelf.create(&server).await.unwrap();
+    let mut conn = shelf.conn().await;
+    let mut writer = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("INSERT INTO books (title) VALUES ('Romola')")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let (left, ()) = tokio::join!(shelf.library.leave(&shelf.store), async {
+        tokio::time::timeout(Duration::from_secs(5), shelf.store.removed.notified())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        writer.commit().await.unwrap();
+    });
+    left.unwrap();
+    assert!(shelf.store.kept().is_none());
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert_eq!(shelf.titles().await, ["Middlemarch", "Romola"]);
+}
+
+/// If the writer outlasts the busy timeout, the device can still sync.
+#[tokio::test]
+async fn leaving_restores_the_identity_when_the_write_lock_is_busy() {
+    let server = TestServer::new();
+    let shelf = shelf("busy-leave", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    let database = options(&shelf.dir.join("library.db")).busy_timeout(Duration::ZERO);
+    let mut config = Config::new(database, registry());
+    config.state_dir = Some(shelf.dir.clone());
+    let library = Library::open(config, (), &()).await.unwrap().library;
+    let mut conn = shelf.conn().await;
+    let writer = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let refused = library.leave(&shelf.store).await;
+    assert!(
+        matches!(refused, Err(MembershipError::Kernel(_))),
+        "{refused:?}"
+    );
+    writer.rollback().await.unwrap();
+    assert_eq!(
+        library_of(&shelf.store.kept().unwrap()),
+        library_of(&created)
+    );
+    assert_ne!(shelf.installed().await, Installed::Absent);
+    shelf.sync(&server).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_removal_error_restores_only_a_missing_device() {
+    let server = TestServer::new();
+    let shelf = shelf("partial-removal", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    for retained in [true, false] {
+        let writes = shelf.store.writes.load(Ordering::SeqCst);
+        shelf
+            .store
+            .keeps_on_remove
+            .store(retained, Ordering::SeqCst);
+        shelf.store.fail_remove.store(true, Ordering::SeqCst);
+        let refused = shelf.library.leave(&shelf.store).await;
+        assert!(
+            matches!(refused, Err(MembershipError::Store(ref e)) if e.to_string() == "removal failed"),
+            "{refused:?}"
+        );
+        assert_ne!(shelf.installed().await, Installed::Absent);
+        let saved = shelf
+            .store
+            .kept()
+            .expect("lost device after partial removal");
+        assert_eq!(
+            saved.credentials.device_id(),
+            created.credentials.device_id()
+        );
+        assert_eq!(
+            shelf.store.writes.load(Ordering::SeqCst),
+            writes + usize::from(!retained)
+        );
+        shelf.sync(&server).await.unwrap();
+    }
+    shelf.library.leave(&shelf.store).await.unwrap();
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert!(shelf.store.kept().is_none());
+}
+
+#[tokio::test]
+async fn a_failed_removal_check_restores_the_device_before_returning() {
+    let server = TestServer::new();
+    let shelf = shelf("failed-removal-check", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    shelf.store.fail_empty_load.store(true, Ordering::SeqCst);
+    let refused = shelf.library.leave(&shelf.store).await;
+    assert!(
+        matches!(refused, Err(MembershipError::Store(ref e)) if e.to_string() == "could not confirm removal"),
+        "{refused:?}"
+    );
+    assert_ne!(shelf.installed().await, Installed::Absent);
+    let saved = shelf.store.kept().expect("lost device after store error");
+    assert_eq!(
+        saved.credentials.device_id(),
+        created.credentials.device_id()
+    );
+    shelf.sync(&server).await.unwrap();
+    shelf.library.leave(&shelf.store).await.unwrap();
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert!(shelf.store.kept().is_none());
+}
+
 /// A leave whose store keeps the identity it was told to remove stops before the kernel's
 /// tables, and the library syncs as before.
 #[tokio::test]
@@ -748,7 +2177,10 @@ async fn a_leave_that_finds_a_newer_layout_late_stores_the_identity_again() {
     let server = TestServer::new();
     let shelf = shelf("leave-newer-late", &["Middlemarch"]).await;
     let created = shelf.create(&server).await.unwrap();
-    *shelf.store.newer_on_remove.lock().unwrap() = Some(shelf.dir.join("library.db"));
+    *shelf.store.newer_on_remove.lock().unwrap() = Some((
+        shelf.dir.join("library.db"),
+        "UPDATE fongo_meta SET value = 1000 WHERE key = 'layout'",
+    ));
     let refused = shelf.library.leave(&shelf.store).await;
     assert!(
         matches!(refused, Err(MembershipError::NewerKernel { found: 1000 })),
@@ -866,4 +2298,162 @@ async fn a_create_that_keeps_the_secrets_in_the_file_tells_it() {
     shelf.library.leave(&store).await.unwrap();
     assert!(shelf.library.notices().await.unwrap().is_empty());
     assert_eq!(shelf.count_tables("fongo_app_notices").await, 0);
+}
+
+/// A locked keychain leaves no identity in memory to restore. If the
+/// database is already busy, leave must keep the stored identity intact.
+#[tokio::test]
+async fn a_busy_leave_with_a_locked_keychain_preserves_the_device() {
+    let server = TestServer::new();
+    for writer in [true, false] {
+        let shelf = shelf("locked-keychain-busy-leave", &["Middlemarch"]).await;
+        let keychain = Arc::new(MemoryKeychain::new());
+        let store = IdentityFile::new(&shelf.dir).with_keychain(keychain.clone());
+        let created = shelf
+            .library
+            .create(&server, SERVER, &store, None, || server.time())
+            .await
+            .unwrap();
+        let database = options(&shelf.dir.join("library.db")).busy_timeout(Duration::ZERO);
+        let mut config = Config::new(database, registry());
+        config.state_dir = Some(shelf.dir.clone());
+        let library = Library::open(config, (), &()).await.unwrap().library;
+        let mut conn = shelf.conn().await;
+        sqlx::query("PRAGMA journal_mode = DELETE")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let mut blocker = conn
+            .begin_with(if writer { "BEGIN IMMEDIATE" } else { "BEGIN" })
+            .await
+            .unwrap();
+        sqlx::query("SELECT * FROM books")
+            .fetch_all(&mut *blocker)
+            .await
+            .unwrap();
+        keychain.fail(Some(KeychainError::Unavailable));
+        let result = library.leave(&store).await;
+        blocker.rollback().await.unwrap();
+        keychain.fail(None);
+        assert!(
+            matches!(result, Err(MembershipError::Kernel(_))),
+            "{result:?}"
+        );
+        assert!(
+            store.path().exists(),
+            "identity removed with writer={writer}"
+        );
+        assert!(!store.keychain_items_left().unwrap());
+        let saved = store.load().await.unwrap().unwrap();
+        assert_eq!(library_of(&saved), library_of(&created));
+        assert_eq!(
+            saved.credentials.device_id(),
+            created.credentials.device_id()
+        );
+        library
+            .sync(&server, &saved.credentials, || server.time(), &mut ())
+            .await
+            .unwrap();
+        keychain.fail(Some(KeychainError::Unavailable));
+        library.leave(&store).await.unwrap();
+        assert_eq!(shelf.installed().await, Installed::Absent);
+        assert!(!store.path().exists());
+        keychain.fail(None);
+        assert!(store.remove_keychain_items_left().await.unwrap());
+        assert!(keychain.names().is_empty());
+    }
+}
+
+/// A leave removes the identity before uninstalling capture. Hold a writer
+/// so an automatic job sees the old tables and queues behind that leave.
+#[tokio::test]
+async fn a_stored_sync_queued_behind_leave_returns_off_without_a_retry() {
+    use fongo_sync_app::{IfDue, Scheduler, Status};
+
+    let server = TestServer::new();
+    let shelf = shelf("queued-behind-leave", &["Middlemarch"]).await;
+    let id = shelf
+        .create(&server)
+        .await
+        .unwrap()
+        .credentials
+        .library_id();
+    let scheduler = Scheduler::new(&shelf.dir, id, "1");
+    let mut health = scheduler.health();
+    let requests = server.requests();
+    let mut conn = shelf.conn().await;
+    let writer = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let queued = async {
+        shelf.store.removed.notified().await;
+        let mut apply = ();
+        let sync = shelf.library.sync_stored_if_due(
+            &scheduler,
+            &server,
+            &shelf.store,
+            || server.time(),
+            &mut apply,
+        );
+        tokio::pin!(sync);
+        tokio::select! {
+            result = &mut sync => panic!("sync did not wait for leave: {result:?}"),
+            result = health.wait_for(|h| h.status == Status::Syncing) => { drop(result.unwrap()); }
+        }
+        writer.commit().await.unwrap();
+        sync.await
+    };
+    let (left, outcome) = tokio::join!(shelf.library.leave(&shelf.store), queued);
+    left.unwrap();
+    assert!(matches!(outcome, Ok(IfDue::Off)), "{outcome:?}");
+    assert_eq!(server.requests(), requests);
+    assert_eq!(health.borrow().status, Status::Off);
+    assert_eq!(health.borrow().ended_at, None);
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert_eq!(shelf.titles().await, ["Middlemarch"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_sync_rejects_a_rejoin_of_the_same_library() {
+    use fongo_sync_app::{IfDue, Scheduler};
+
+    let server = TestServer::new();
+    let a = Arc::new(shelf("scheduled-rejoin", &[]).await);
+    let first = a.create(&server).await.unwrap();
+    let id = library_of(&first);
+    let code = first.credentials.recovery_code();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let scheduler = Scheduler::new(&a.dir, id, "1.0").with_clock({
+        let a = Arc::clone(&a);
+        let server = server.clone();
+        let requests = Arc::clone(&requests);
+        let swapped = AtomicBool::new(false);
+        move || {
+            // The first clock read follows the pending write check, before admission.
+            if !swapped.swap(true, Ordering::SeqCst) {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        a.library.leave(&a.store).await.unwrap();
+                        let joined = a.join(&server, &code).await.unwrap();
+                        assert_eq!(library_of(&joined), id);
+                        requests.store(server.requests(), Ordering::SeqCst);
+                    })
+                });
+            }
+            1_000
+        }
+    });
+    let outcome = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await;
+    assert_eq!(server.requests(), requests.load(Ordering::SeqCst));
+    assert!(
+        matches!(outcome, Err(SyncError::Identity(ref e)) if matches!(**e, MembershipError::LibraryChanged)),
+        "{outcome:?}"
+    );
+    let retry = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(matches!(retry, IfDue::Ran(_)));
 }

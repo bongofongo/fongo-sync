@@ -29,8 +29,6 @@ pub struct Node {
     pub cursor: usize,
     pub left: ops::Left,
     pub book: Book,
-    /// Collects and installs whole only; see [`GREATEST_VALUE_REFERENCES_IN_STEPS`].
-    whole_only: bool,
     /// Whether `support::writes::Writes` judges what is sent; off for the focused shape, whose
     /// identity no index enforces is on a collection other rows refer to, and where a collection
     /// has an identity on a greatest-value field, both of which it misjudges.
@@ -38,11 +36,6 @@ pub struct Node {
     /// Moves this replica's clock on, between two writes whose order is to show.
     pub later: Option<Box<dyn Fn() + Send>>,
 }
-
-/// Collected in steps, a greatest-value reference to a row deleted and made again at its id is
-/// written back to that id (`a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps`):
-/// a replica whose registry holds one collects and installs whole.
-pub const GREATEST_VALUE_REFERENCES_IN_STEPS: bool = false;
 
 fn kernel<T>(what: &str, result: fongo_sync_sqlite::Result<T>) -> Result<T, String> {
     result.map_err(|e| format!("{what}: {e}"))
@@ -63,11 +56,6 @@ impl Node {
             book: Book::new(0),
             writes_check: !spec.focused,
             later: None,
-            whole_only: !GREATEST_VALUE_REFERENCES_IN_STEPS
-                && spec
-                    .collections
-                    .iter()
-                    .any(|c| c.fields.iter().any(|f| f.reference.is_some() && f.max)),
         })
     }
 
@@ -100,9 +88,6 @@ impl Node {
     /// Installs in steps of `rows`: an install that collects one step, then steps of collecting,
     /// checking the model after each.
     pub async fn install_in_steps(&mut self, rows: usize, tally: &mut Tally) -> Result<(), String> {
-        if self.whole_only {
-            return self.install().await;
-        }
         self.book
             .before(&mut self.conn, &self.replica, &self.taken)
             .await?;
@@ -281,7 +266,6 @@ impl Node {
         self.writes
             .before(&mut self.conn, &self.replica, &self.taken)
             .await;
-        let step = if self.whole_only { None } else { step };
         let before = ledger::rows_now(&mut self.conn, &self.replica).await?;
         match step {
             None => {

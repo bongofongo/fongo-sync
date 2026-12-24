@@ -454,14 +454,13 @@ impl FileSealer {
 
     fn with_chunk(keys: &LibraryKeys, file: FileRef, chunk: u64) -> Result<FileSealer, FileError> {
         let stream = Stream::new(keys, &file, chunk)?;
-        let buf = chunk_buffer(stream.layout.plain_len(0));
         Ok(FileSealer {
             stream,
             file,
             hasher: Sha256::new(),
             fed: 0,
             index: 0,
-            buf,
+            buf: Vec::new(),
             verified: false,
             failed: None,
         })
@@ -486,10 +485,14 @@ impl FileSealer {
         if data.len() as u64 > self.file.size - self.fed {
             return Err(self.fail(FileError::SizeMismatch));
         }
-        if self.index == self.stream.layout.chunks {
+        if self.index == self.stream.layout.chunks || data.is_empty() {
             return Ok(0);
         }
-        let room = self.stream.layout.plain_len(self.index) + NONCE_LEN - self.buf.len();
+        let want = self.stream.layout.plain_len(self.index);
+        if self.buf.is_empty() {
+            self.buf = chunk_buffer(want);
+        }
+        let room = want + NONCE_LEN - self.buf.len();
         let take = room.min(data.len());
         self.buf.extend_from_slice(&data[..take]);
         self.hasher.update(&data[..take]);
@@ -516,6 +519,10 @@ impl FileSealer {
                 }
                 self.verified = true;
             }
+            // Empty files and chunks made entirely of padding have no feed.
+            if self.buf.is_empty() {
+                self.buf = chunk_buffer(want);
+            }
             self.buf.resize(NONCE_LEN + want, 0);
         }
         if self.buf.len() < NONCE_LEN + want {
@@ -523,12 +530,8 @@ impl FileSealer {
         }
         let index = self.index;
         self.index += 1;
-        let next = if self.index < layout.chunks {
-            chunk_buffer(layout.plain_len(self.index))
-        } else {
-            Vec::new()
-        };
-        let mut bytes = std::mem::replace(&mut self.buf, next);
+        // The caller can finish sending this chunk before feeding the next.
+        let mut bytes = std::mem::take(&mut self.buf);
         self.stream.seal(index, &mut bytes);
         Ok(Some(SealedChunk { index, bytes }))
     }
@@ -588,6 +591,40 @@ impl FileOpener {
     /// The file's bytes in stored chunk `index`, without padding. A chunk of the wrong length is
     /// refused before any decryption.
     pub fn open(&self, index: u64, stored: &[u8]) -> Result<Vec<u8>, FileError> {
+        self.check_length(index, stored.len())?;
+        let (nonce, rest) = stored.split_at(NONCE_LEN);
+        let (ciphertext, tag) = rest.split_at(rest.len() - TAG_LEN);
+        let mut buf = ciphertext.to_vec();
+        let data = self.open_payload(index, nonce, &mut buf, tag)?;
+        buf.truncate(data);
+        Ok(buf)
+    }
+
+    /// Opens a chunk in its existing buffer. The returned slice contains only
+    /// file bytes, excluding the nonce, padding and tag. Use [`Self::open`]
+    /// instead if the stored form must be retained.
+    ///
+    /// An invalid index or length leaves the buffer untouched. If verification
+    /// fails after that check, the payload is cleared before returning the error.
+    /// As with [`Self::open`], verify the assembled file with [`FileHasher`].
+    pub fn open_in_place<'a>(
+        &self,
+        index: u64,
+        stored: &'a mut [u8],
+    ) -> Result<&'a [u8], FileError> {
+        self.check_length(index, stored.len())?;
+        let (nonce, rest) = stored.split_at_mut(NONCE_LEN);
+        let (buf, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
+        match self.open_payload(index, nonce, buf, tag) {
+            Ok(data) => Ok(&buf[..data]),
+            Err(error) => {
+                buf.zeroize();
+                Err(error)
+            }
+        }
+    }
+
+    fn check_length(&self, index: u64, len: usize) -> Result<(), FileError> {
         let layout = self.stream.layout;
         let expected = layout
             .stored_chunk_len(index)
@@ -595,36 +632,37 @@ impl FileOpener {
                 index,
                 count: layout.chunks,
             })?;
-        if stored.len() as u64 != expected {
+        if len as u64 != expected {
             return Err(FileError::WrongLength {
                 index,
                 expected,
-                actual: stored.len() as u64,
+                actual: len as u64,
             });
         }
-        let (nonce, rest) = stored.split_at(NONCE_LEN);
-        let (ciphertext, tag) = rest.split_at(rest.len() - TAG_LEN);
+        Ok(())
+    }
+
+    fn open_payload(
+        &self,
+        index: u64,
+        nonce: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<usize, FileError> {
         let ad = self.stream.associated_data(index);
-        let mut buf = ciphertext.to_vec();
         self.stream
             .cipher
-            .decrypt_in_place_detached(
-                XNonce::from_slice(nonce),
-                &ad,
-                &mut buf,
-                Tag::from_slice(tag),
-            )
+            .decrypt_in_place_detached(XNonce::from_slice(nonce), &ad, buf, Tag::from_slice(tag))
             .map_err(|_| FileError::DoesNotOpen { index })?;
         self.stream
-            .nonce_mac(&ad, &buf)
+            .nonce_mac(&ad, buf)
             .verify_truncated_left(nonce)
             .map_err(|_| FileError::DoesNotOpen { index })?;
-        let data = layout.data_len(index);
+        let data = self.stream.layout.data_len(index);
         if buf[data..].iter().any(|&b| b != 0) {
             return Err(FileError::BadPadding { index });
         }
-        buf.truncate(data);
-        Ok(buf)
+        Ok(data)
     }
 }
 
@@ -792,6 +830,21 @@ mod tests {
     }
 
     #[test]
+    fn handing_off_a_chunk_does_not_reserve_the_next_one() {
+        let bytes = content(128, 2);
+        let mut sealer = FileSealer::with_chunk(&keys(), FileRef::of(&bytes), 64).unwrap();
+        for part in bytes.chunks(64) {
+            assert_eq!(sealer.feed(part).unwrap(), part.len());
+            let chunk = sealer.next_chunk().unwrap().unwrap();
+            assert_eq!(chunk.bytes.len(), 64 + CHUNK_OVERHEAD);
+            assert_eq!(sealer.buf.capacity(), 0);
+            assert!(sealer.next_chunk().unwrap().is_none());
+            assert_eq!(sealer.buf.capacity(), 0);
+        }
+        sealer.finish().unwrap();
+    }
+
+    #[test]
     fn padding_can_fill_whole_chunks() {
         let chunk = 16;
         let bytes = content(528, 0);
@@ -832,6 +885,11 @@ mod tests {
             let mut assembled = vec![0u8; len];
             for i in (0..chunks.len()).rev() {
                 let plain = opener.open(i as u64, &chunks[i]).unwrap();
+                let mut stored = chunks[i].clone();
+                let start = stored[NONCE_LEN..].as_ptr();
+                let borrowed = opener.open_in_place(i as u64, &mut stored).unwrap();
+                prop_assert_eq!(borrowed.as_ptr(), start);
+                prop_assert_eq!(borrowed, plain.as_slice());
                 let at = i * chunk as usize;
                 if !plain.is_empty() {
                     assembled[at..at + plain.len()].copy_from_slice(&plain);
@@ -901,6 +959,29 @@ mod tests {
         let bytes = content(150, 9);
         let chunks = seal_with(&keys(), &bytes, 64, &[usize::MAX]);
         (bytes.clone(), FileRef::of(&bytes), chunks)
+    }
+
+    #[test]
+    fn in_place_open_checks_shape_before_writing_and_clears_rejected_payloads() {
+        let (_, file, mut chunks) = small();
+        let opener = FileOpener::with_chunk(&keys(), file, 64).unwrap();
+        let stored = &mut chunks[0];
+        let original = stored.clone();
+        assert!(matches!(
+            opener.open_in_place(3, stored),
+            Err(FileError::IndexOutOfRange { .. })
+        ));
+        assert!(matches!(
+            opener.open_in_place(0, &mut stored[..10]),
+            Err(FileError::WrongLength { .. })
+        ));
+        assert_eq!(*stored, original);
+        *stored.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            opener.open_in_place(0, stored),
+            Err(FileError::DoesNotOpen { index: 0 })
+        );
+        assert_eq!(&stored[NONCE_LEN..stored.len() - TAG_LEN], &[0; 64]);
     }
 
     #[test]
@@ -1014,6 +1095,15 @@ mod tests {
         assert_eq!(
             opener.open(2, &tail),
             Err(FileError::BadPadding { index: 2 })
+        );
+        assert_eq!(
+            opener.open_in_place(2, &mut tail),
+            Err(FileError::BadPadding { index: 2 })
+        );
+        assert!(
+            tail[NONCE_LEN..tail.len() - TAG_LEN]
+                .iter()
+                .all(|&b| b == 0)
         );
     }
 

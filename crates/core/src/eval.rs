@@ -312,6 +312,17 @@ impl<'a, S: Source> Session<'a, S> {
     /// members, or for a `together` set the latest write to the set, whose fields it did not
     /// write show NULL. A field no live member has written has neither.
     pub(crate) fn shown(&mut self, home: usize, live: &[Gid]) -> Answer<Vec<Shown<'a>>> {
+        self.shown_where(home, live, |_, _, _| true)
+    }
+
+    /// As `shown`, considering only eligible writes. For a set, decide
+    /// eligibility at its winning clock and keep that write together.
+    pub(crate) fn shown_where(
+        &mut self,
+        home: usize,
+        live: &[Gid],
+        mut eligible: impl FnMut(Gid, &str, &(Value, Hlc)) -> bool,
+    ) -> Answer<Vec<Shown<'a>>> {
         let schema = self.schema;
         let coll = &schema.collections[home];
         let infos: Vec<Rc<Info>> = live.iter().map(|&m| self.info(m)).collect::<Answer<_>>()?;
@@ -319,8 +330,9 @@ impl<'a, S: Source> Session<'a, S> {
         let mut out = Vec::with_capacity(coll.fields.len());
         for f in coll.fields.iter().filter(|f| !in_together(&f.name)) {
             let mut best: Option<&(Value, Hlc)> = None;
-            for info in &infos {
+            for (&gid, info) in live.iter().zip(&infos) {
                 if let Some(entry) = info.registers.get(&f.name)
+                    && eligible(gid, &f.name, entry)
                     && wins(f.strategy, best.map(|(v, k)| (v, k)), &entry.0, &entry.1)
                 {
                     best = Some(entry);
@@ -337,6 +349,11 @@ impl<'a, S: Source> Session<'a, S> {
                     .max();
                 if let Some(at) = latest
                     && best.is_none_or(|(held, _)| at > held)
+                    && set.iter().any(|name| {
+                        info.registers
+                            .get(name)
+                            .is_some_and(|entry| entry.1 == at && eligible(live[i], name, entry))
+                    })
                 {
                     best = Some((at, i));
                 }

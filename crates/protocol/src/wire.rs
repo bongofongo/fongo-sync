@@ -148,6 +148,35 @@ mod tests {
     }
 
     #[test]
+    fn varints_use_one_more_byte_at_each_seven_bit_boundary() {
+        for width in 1..=9 {
+            let boundary = 1u64 << (7 * width);
+            let mut bytes = Vec::new();
+            put_varint(&mut bytes, boundary - 1);
+            put_varint(&mut bytes, boundary);
+
+            let mut expected = vec![0xff; width - 1];
+            expected.push(0x7f);
+            expected.extend(vec![0x80; width]);
+            expected.push(1);
+            assert_eq!(bytes, expected);
+
+            let mut r = Reader::new(&bytes);
+            assert_eq!(r.varint(), Ok(boundary - 1));
+            assert_eq!(r.varint(), Ok(boundary));
+            assert_eq!(r.finish(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_tenth_continuation_byte_is_invalid_even_if_more_input_follows() {
+        let mut bytes = vec![0x80; 10];
+        assert_eq!(Reader::new(&bytes).varint(), Err(DecodeError::BadLength));
+        bytes.push(1);
+        assert_eq!(Reader::new(&bytes).varint(), Err(DecodeError::BadLength));
+    }
+
+    #[test]
     fn a_length_longer_than_the_input_is_refused_before_allocating() {
         let mut out = Vec::new();
         put_varint(&mut out, u64::MAX);

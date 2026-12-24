@@ -19,6 +19,23 @@ use support::Counted;
 use support::library::{self, existing, registry, write};
 use support::world::World;
 
+#[tokio::test]
+#[should_panic(
+    expected = "unexpected application write failure for INSERT INTO books (id) VALUES (2)"
+)]
+async fn generated_writes_must_report_trigger_failures() {
+    let world = World::new(8);
+    let mut conn = database(&world, 0).await;
+    library::run(&mut conn, "INSERT INTO books (id) VALUES (1)").await;
+    support::writes::attempt(&mut conn, "INSERT INTO books (id) VALUES (1)").await;
+    library::run(
+        &mut conn,
+        "CREATE TRIGGER refuse BEFORE INSERT ON books BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .await;
+    support::writes::attempt(&mut conn, "INSERT INTO books (id) VALUES (2)").await;
+}
+
 #[derive(Debug, Clone)]
 struct Case {
     seed: u64,
@@ -165,7 +182,7 @@ async fn both(case: &Case) -> (Outcome, Outcome, usize) {
                 _ => {}
             }
             for sql in write(kind, x, y) {
-                library::run(conn, &sql).await;
+                support::writes::attempt(conn, &sql).await;
             }
         }
         if case.remote == Some(i) {

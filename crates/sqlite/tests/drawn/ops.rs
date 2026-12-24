@@ -13,14 +13,6 @@ use std::collections::BTreeSet;
 use super::render::q;
 use super::spec::{CollSpec, KeySpec, Spec};
 
-/// `INSERT OR REPLACE` removes conflicting rows without firing delete triggers, so the kernel never
-/// learns of the removal (`a_row_insert_or_replace_removes_is_collected_as_removed`).
-pub const INSERT_OR_REPLACE: bool = false;
-
-/// A row whose reference names the row itself never arrives on another replica
-/// (`a_row_referring_to_itself_arrives_on_another_replica`): a write never points a row at itself.
-pub const ROWS_REFERRING_TO_THEMSELVES: bool = false;
-
 /// A natural row moved by an update into a key another row left since the last collect is
 /// collected as an edit of the entity there, not as that entity made again, so a concurrent
 /// removal elsewhere wins over it (`a_natural_row_moved_into_a_key_another_left_is_made_again`).
@@ -188,7 +180,6 @@ pub fn allows(spec: &Spec, ci: usize, kind: WriteKind) -> bool {
         WriteKind::Swap => !unique_fields(c).is_empty(),
         WriteKind::SelfRef => !self_refs(spec, ci).is_empty(),
         WriteKind::Dependent => !c.dependents.is_empty(),
-        WriteKind::Replace => INSERT_OR_REPLACE,
         // Beside a unique constraint outside the identity, the values a join merges can clash
         // with another row's, which only an application's resolver settles.
         WriteKind::Join => {
@@ -308,16 +299,7 @@ async fn pick_id(
     })
 }
 
-/// NULL in place of a reference to the row being written, unless such rows are drawn.
-fn not_itself(same_collection: bool, id: String, own: Option<&str>) -> String {
-    if !ROWS_REFERRING_TO_THEMSELVES && same_collection && own == Some(id.as_str()) {
-        "NULL".into()
-    } else {
-        id
-    }
-}
-
-/// A value for field `j` of collection `ci`, chosen by `p`; `own` is the id of the row written.
+/// A value for field `j` of collection `ci`, chosen by `p`.
 async fn value(
     conn: &mut SqliteConnection,
     spec: &Spec,
@@ -325,7 +307,6 @@ async fn value(
     j: usize,
     p: usize,
     null: bool,
-    own: Option<&str>,
 ) -> Result<String, String> {
     let f = &spec.collections[ci].fields[j];
     let nullable = null && !f.not_null;
@@ -333,8 +314,7 @@ async fn value(
         if nullable && p % 4 == 3 {
             return Ok("NULL".into());
         }
-        let id = pick_id(conn, spec, t, p / 4).await?;
-        return Ok(not_itself(t == ci, id, own));
+        return pick_id(conn, spec, t, p / 4).await;
     }
     let len = f.domain.len();
     let i = p % (len + usize::from(nullable));
@@ -352,7 +332,6 @@ async fn row_values(
     ci: usize,
     v: &[usize; 6],
     turn: usize,
-    own: Option<&str>,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let c = &spec.collections[ci];
     let mut columns = Vec::new();
@@ -360,7 +339,7 @@ async fn row_values(
     for j in 0..c.fields.len() {
         columns.push(q(&c.fields[j].name));
         let p = v[(j + turn) % 6].wrapping_add(turn * 7);
-        values.push(value(conn, spec, ci, j, p, true, own).await?);
+        values.push(value(conn, spec, ci, j, p, true).await?);
     }
     for l in &c.local_defaults {
         columns.push(q(&l.column));
@@ -389,7 +368,7 @@ pub async fn plan(
     let one = |s: String| Ok(Plan::Statements(vec![s]));
     match w.kind {
         WriteKind::Insert => {
-            let (columns, values) = row_values(conn, spec, ci, &w.v, 0, None).await?;
+            let (columns, values) = row_values(conn, spec, ci, &w.v, 0).await?;
             one(format!(
                 "INSERT{or} INTO {table} ({}) VALUES ({})",
                 columns.join(", "),
@@ -400,7 +379,7 @@ pub async fn plan(
             let mut rows = Vec::new();
             let mut names = Vec::new();
             for turn in 0..3 {
-                let (columns, values) = row_values(conn, spec, ci, &w.v, turn, None).await?;
+                let (columns, values) = row_values(conn, spec, ci, &w.v, turn).await?;
                 names = columns;
                 rows.push(format!("({})", values.join(", ")));
             }
@@ -433,7 +412,7 @@ pub async fn plan(
                 .iter()
                 .copied()
                 .collect();
-            let (columns, mut values) = row_values(conn, spec, ci, &w.v, 0, None).await?;
+            let (columns, mut values) = row_values(conn, spec, ci, &w.v, 0).await?;
             for &j in &identity {
                 values[j] = format!(
                     "(SELECT {} FROM {table} WHERE {})",
@@ -444,17 +423,16 @@ pub async fn plan(
             // The two write one field with neighbouring values of its domain, which differ.
             let fields = joined(c);
             let f = fields[w.v[4] % fields.len()];
-            values[f] = value(conn, spec, ci, f, w.v[5], false, None).await?;
+            values[f] = value(conn, spec, ci, f, w.v[5], false).await?;
             let made = format!(
                 "INSERT{or} INTO {table} ({}) VALUES ({})",
                 columns.join(", "),
                 values.join(", ")
             );
-            let own = lit(&key[0]);
             let edit = format!(
                 "UPDATE{or} {table} SET {} = {} WHERE {}",
                 q(&c.fields[f].name),
-                value(conn, spec, ci, f, w.v[5] + 1, false, Some(&own)).await?,
+                value(conn, spec, ci, f, w.v[5] + 1, false).await?,
                 where_key(c, &key)
             );
             Ok(Plan::Statements(if w.v[3].is_multiple_of(4) {
@@ -467,21 +445,19 @@ pub async fn plan(
             let Some(key) = pick(conn, c, w.a).await? else {
                 return Ok(Plan::Skipped);
             };
-            let own = c.minted().then(|| lit(&key[0]));
-            let own = own.as_deref();
             let fields = non_key(c);
             let f = fields[w.v[0] % fields.len()];
             let mut sets = vec![format!(
                 "{} = {}",
                 q(&c.fields[f].name),
-                value(conn, spec, ci, f, w.v[1], true, own).await?
+                value(conn, spec, ci, f, w.v[1], true).await?
             )];
             let g = fields[w.v[2] % fields.len()];
             if w.b % 2 == 1 && g != f {
                 sets.push(format!(
                     "{} = {}",
                     q(&c.fields[g].name),
-                    value(conn, spec, ci, g, w.v[3], true, own).await?
+                    value(conn, spec, ci, g, w.v[3], true).await?
                 ));
             }
             one(format!(
@@ -501,16 +477,12 @@ pub async fn plan(
             if c.in_key(f) && !NATURAL_MOVES_INTO_KEYS_LEFT {
                 return Ok(Plan::Skipped);
             }
-            let set = value(conn, spec, ci, f, w.v[1], !c.in_key(f), None).await?;
-            let mut filter = format!(
+            let set = value(conn, spec, ci, f, w.v[1], !c.in_key(f)).await?;
+            let filter = format!(
                 "{} = {}",
                 q(&c.fields[g].name),
-                value(conn, spec, ci, g, w.v[3], false, None).await?
+                value(conn, spec, ci, g, w.v[3], false).await?
             );
-            let to_self = c.fields[f].reference.is_some_and(|(t, _)| t == ci);
-            if !ROWS_REFERRING_TO_THEMSELVES && to_self {
-                filter.push_str(&format!(" AND {} IS NOT {set}", key_names(c)[0]));
-            }
             one(format!(
                 "UPDATE{or} {table} SET {} = {set} WHERE {filter}",
                 q(&c.fields[f].name),
@@ -532,7 +504,7 @@ pub async fn plan(
                 }
                 KeySpec::Natural(fields) => {
                     let k = fields[w.v[0] % fields.len()];
-                    let to = value(conn, spec, ci, k, w.v[1], false, None).await?;
+                    let to = value(conn, spec, ci, k, w.v[1], false).await?;
                     let from: Vec<String> = key.iter().map(lit).collect();
                     let mut moved = from.clone();
                     moved[w.v[0] % fields.len()] = to.clone();
@@ -553,8 +525,7 @@ pub async fn plan(
                 (KeySpec::Minted { .. }, Some(key)) => lit(&key[0]),
                 _ => "NULL".into(),
             };
-            let (mut columns, mut values) =
-                row_values(conn, spec, ci, &w.v, 0, Some(id.as_str())).await?;
+            let (mut columns, mut values) = row_values(conn, spec, ci, &w.v, 0).await?;
             if let KeySpec::Minted { column } = &c.key {
                 columns.insert(0, q(column));
                 values.insert(0, id);
@@ -584,9 +555,7 @@ pub async fn plan(
             let Some(key) = pick(conn, c, w.a).await? else {
                 return Ok(Plan::Skipped);
             };
-            let own = lit(&key[0]);
-            let (mut columns, mut values) =
-                row_values(conn, spec, ci, &w.v, 1, Some(own.as_str())).await?;
+            let (mut columns, mut values) = row_values(conn, spec, ci, &w.v, 1).await?;
             columns.insert(0, key_names(c)[0].clone());
             values.insert(0, lit(&key[0]));
             Ok(Plan::Statements(vec![
@@ -609,11 +578,7 @@ pub async fn plan(
                 |key: &[Value]| format!("SELECT {name} FROM {table} WHERE {}", where_key(c, key));
             let vx = read(conn, &of(&x)).await?.remove(0).remove(0);
             let vy = read(conn, &of(&y)).await?.remove(0).remove(0);
-            let to_self = c.fields[f].reference.is_some_and(|(t, _)| t == ci);
-            let (vx, vy) = (
-                not_itself(to_self, lit(&vx), Some(&lit(&y[0]))),
-                not_itself(to_self, lit(&vy), Some(&lit(&x[0]))),
-            );
+            let (vx, vy) = (lit(&vx), lit(&vy));
             Ok(Plan::Statements(vec![
                 format!(
                     "UPDATE {table} SET {name} = NULL WHERE {}",
@@ -640,7 +605,7 @@ pub async fn plan(
             one(format!(
                 "DELETE FROM {table} WHERE {} = {}",
                 q(&c.fields[f].name),
-                value(conn, spec, ci, f, w.v[1], false, None).await?
+                value(conn, spec, ci, f, w.v[1], false).await?
             ))
         }
         WriteKind::SelfRef => {
@@ -653,7 +618,7 @@ pub async fn plan(
             one(format!(
                 "UPDATE{or} {table} SET {} = {} WHERE {}",
                 q(&c.fields[r].name),
-                not_itself(true, id, Some(&lit(&key[0]))),
+                id,
                 where_key(c, &key)
             ))
         }

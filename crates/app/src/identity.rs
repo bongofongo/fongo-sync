@@ -38,6 +38,8 @@
 //! on the list while the file holds the secrets itself, since the keychain may have taken them
 //! after the store stopped waiting for it, and such an item goes once its identity is removed or
 //! replaced, never while another process may be moving those secrets into the keychain.
+//! This includes a rewrite by a store without a keychain. If the cleanup list cannot
+//! record a known item, the operation fails before removing its file reference.
 //! [`IdentityFile::keychain_items_left`] says whether any is left. While a file is there that
 //! cannot be read, nothing is deleted, since the item it names cannot be told from those left.
 //! The keychain calls of one store run one at a time on a thread of their own, in the order they
@@ -62,7 +64,6 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -397,7 +398,7 @@ impl IdentityFile {
             return Ok(false);
         };
         let identity = decoded.identity(*held);
-        let (stored, writing) = self.to_keychain(&identity, false).await;
+        let (stored, writing) = self.to_keychain(&identity).await;
         let written = if stored == Stored::Yes {
             self.encode(&identity, Place::Keychain).and_then(|bytes| {
                 write_file(&self.dir, IDENTITY_FILE, &bytes).map_err(IdentityError::Io)
@@ -452,21 +453,25 @@ impl IdentityFile {
         Ok(read_file(&self.dir, file, &self.magic)?.map(|decoded| decoded.peeked()))
     }
 
+    /// Explicit replacement or removal can discard an unrecognized format.
+    /// An I/O error, however, can hide a readable keychain reference until
+    /// the next attempt. Preserve the file in that case.
+    fn before_change(&self, file: &str) -> Result<Option<Decoded>, IdentityError> {
+        match read_file(&self.dir, file, &self.magic) {
+            Err(IdentityError::Unreadable | IdentityError::Newer) => Ok(None),
+            result => result,
+        }
+    }
+
     async fn write_identity(&self, file: &str, identity: &Identity) -> Result<(), IdentityError> {
         u16::try_from(identity.server.len()).map_err(|_| IdentityError::ServerTooLong)?;
-        let before = named_item(&self.dir, file, &self.magic).ok().flatten();
-        let now = item_name(
-            identity.credentials.library_id(),
-            identity.credentials.device_id(),
-        );
-        if let Some(before) = &before
-            && *before != now
-        {
-            self.list(before);
+        // A store without a keychain can rewrite the very same identity
+        // with its secrets in the file. Track the old item before losing
+        // that reference, even when the two device ids are identical.
+        if let Some(before) = self.before_change(file)?.and_then(named) {
+            self.list(&before)?;
         }
-        let (stored, writing) = self
-            .to_keychain(identity, before.as_ref() == Some(&now))
-            .await;
+        let (stored, writing) = self.to_keychain(identity).await;
         let place = match stored {
             Stored::Yes => Place::Keychain,
             Stored::Refused | Stored::Unsure => Place::File,
@@ -479,13 +484,21 @@ impl IdentityFile {
         written
     }
 
-    async fn remove_identity(&self, file: &str) -> Result<(), IdentityError> {
-        let decoded = read_file(&self.dir, file, &self.magic).ok().flatten();
+    fn unlink_identity(&self, file: &str) -> Result<Option<String>, IdentityError> {
+        // Obtain the directory handle before changing either the identity or
+        // the cleanup list. A missing state directory has nothing to remove.
+        #[cfg(unix)]
+        let directory = match File::open(self.dir.join(".")) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(IdentityError::Io(e)),
+        };
+        let decoded = self.before_change(file)?;
         let mut also = None;
         if let Some(decoded) = decoded {
             let name = item_name(decoded.library, decoded.device);
             match decoded.secrets {
-                Secrets::InKeychain => self.list(&name),
+                Secrets::InKeychain => self.list(&name)?,
                 Secrets::Here(_) => also = Some(name),
             }
         }
@@ -496,6 +509,15 @@ impl IdentityFile {
             _ => {}
         }
         remove_temporaries(&self.dir, Duration::ZERO);
+        // A crash must not restore a file after its keychain item is gone.
+        // Retry this step even when an earlier attempt already unlinked it.
+        #[cfg(unix)]
+        directory.sync_all().map_err(IdentityError::Io)?;
+        Ok(also)
+    }
+
+    async fn remove_identity(&self, file: &str) -> Result<(), IdentityError> {
+        let also = self.unlink_identity(file)?;
         if !self.tidy(also).await {
             tracing::warn!(
                 "the keychain could not be asked to remove this device's secret; a later write removes it"
@@ -514,12 +536,10 @@ impl IdentityFile {
             ))
         })?;
         let now = named(next);
-        if let Some(before) = named_item(&self.dir, IDENTITY_FILE, &self.magic)
-            .ok()
-            .flatten()
+        if let Some(before) = self.before_change(IDENTITY_FILE)?.and_then(named)
             && Some(&before) != now.as_ref()
         {
-            self.list(&before);
+            self.list(&before)?;
         }
         // A deletion reads the two files one after the other, and must not see the rename
         // between its reads.
@@ -614,22 +634,19 @@ impl IdentityFile {
         decode_secrets(rest)
     }
 
-    /// Puts `name` on the list of items to delete.
-    fn list(&self, name: &str) {
-        if let Err(error) = self.left.change(|names| names.push(name.to_owned())) {
-            tracing::warn!(%error, "the list of keychain items to delete could not be written");
-        }
+    /// Record an existing item before replacing or removing the file
+    /// that names it. If this fails, leave the identity available for retry.
+    fn list(&self, name: &str) -> Result<(), IdentityError> {
+        self.left
+            .change(|names| names.push(name.to_owned()))
+            .map_err(IdentityError::Io)?;
+        Ok(())
     }
 
-    /// Writes `credentials` to the keychain and reads them back, under the lock on
-    /// [`KEYCHAIN_LOCK_FILE`], which is returned to be held until the file is written. The item's
-    /// name goes on the list first, and comes off where the keychain refused, unless it was on
-    /// the list already or the file names the item as holding the secrets (`named`).
-    async fn to_keychain(
-        &self,
-        identity: &Identity,
-        named: bool,
-    ) -> (Stored, Option<KeychainLock>) {
+    /// Writes credentials to the keychain and reads them back under the
+    /// lock on [`KEYCHAIN_LOCK_FILE`], returned until the file is written.
+    /// On refusal, remove only a listing added by this attempt.
+    async fn to_keychain(&self, identity: &Identity) -> (Stored, Option<KeychainLock>) {
         if self.keychain.is_none() {
             return (Stored::Refused, None);
         }
@@ -681,7 +698,6 @@ impl IdentityFile {
         };
         if stored == Stored::Refused
             && !listed
-            && !named
             && let Err(error) = self.left.change(|names| names.retain(|n| *n != name))
         {
             tracing::warn!(%error, "the list of keychain items to delete could not be written");
@@ -837,11 +853,40 @@ impl CredentialStore for IdentityFile {
     }
 
     /// Removes the file and any temporary file a write that stopped part-way left beside it,
-    /// then the keychain item. A keychain that cannot be asked keeps its item, which holds the
+    /// then the keychain item. On Unix the directory is synced before deleting
+    /// the item. A keychain that cannot be asked keeps its item, which holds the
     /// device's secrets, and the removal goes on without it: the item stays on the list, and
     /// [`IdentityFile::keychain_items_left`] tells of it until a later write deletes it.
     async fn remove(&self) -> Result<(), BoxError> {
         Ok(self.remove_identity(IDENTITY_FILE).await?)
+    }
+
+    async fn remove_unloaded(
+        &self,
+    ) -> Result<impl FnOnce() -> Result<(), BoxError> + Send, BoxError> {
+        // Leave holds the sync lock. Keep only the public reference, deferring
+        // keychain cleanup to remove_next once the uninstall has committed.
+        let reference = if self.before_change(IDENTITY_FILE)?.and_then(named).is_some() {
+            let bytes = Zeroizing::new(std::fs::read(self.path()).map_err(IdentityError::Io)?);
+            if let Err(error) = self.unlink_identity(IDENTITY_FILE) {
+                // Directory sync can fail after unlink, before we can return
+                // the rollback function to the library.
+                if matches!(self.path().try_exists(), Ok(false)) {
+                    write_file(&self.dir, IDENTITY_FILE, &bytes).map_err(IdentityError::Io)?;
+                }
+                return Err(error.into());
+            }
+            Some(bytes)
+        } else {
+            self.remove().await?;
+            None
+        };
+        Ok(move || {
+            if let Some(bytes) = reference {
+                write_file(&self.dir, IDENTITY_FILE, &bytes).map_err(IdentityError::Io)?;
+            }
+            Ok(())
+        })
     }
 
     /// The identity in [`NEXT_IDENTITY_FILE`]. One that is not one this build reads, or names a
@@ -967,12 +1012,6 @@ fn read_file(dir: &Path, file: &str, magic: &[u8; 4]) -> Result<Option<Decoded>,
         Err(e) => return Err(IdentityError::Io(e)),
     };
     decode(magic, &bytes).map(Some)
-}
-
-/// The keychain item `file` names as holding the secrets, if any; an error where the file is
-/// there and cannot be read.
-fn named_item(dir: &Path, file: &str, magic: &[u8; 4]) -> Result<Option<String>, IdentityError> {
-    Ok(read_file(dir, file, magic)?.and_then(named))
 }
 
 fn named(decoded: Decoded) -> Option<String> {
@@ -1155,24 +1194,18 @@ fn text(bytes: &[u8]) -> Option<(String, &[u8])> {
 
 /// Replaces the file `name` in `dir` with `bytes`, all or nothing.
 fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
     remove_temporaries(dir, LEFT_TEMPORARY);
-    let temporary = dir.join(format!(
-        "{TEMPORARY}{}.{}",
-        std::process::id(),
-        TEMPORARIES.fetch_add(1, Ordering::Relaxed)
-    ));
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let (temporary, mut file) = crate::temporary::create(dir, TEMPORARY, &mut options)?;
     let written = (|| {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&temporary)?;
         #[cfg(unix)]
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, dir.join(name))
     })();
     if written.is_err() {
@@ -1191,7 +1224,7 @@ fn remove_temporaries(dir: &Path, age: Duration) {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(TEMPORARY) {
+        if !crate::temporary::matches(&entry.file_name(), TEMPORARY) {
             continue;
         }
         let old = entry

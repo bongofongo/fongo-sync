@@ -263,6 +263,8 @@ enum Steps {
     Install,
     /// A first install over rows found in the tables, then steps of collecting.
     First,
+    /// A full comparison while capture remains enabled.
+    Rescan,
     /// A resume, which collects whole.
     Resume,
     /// A resume that takes what changed while capture was off as this replica's baseline.
@@ -289,7 +291,7 @@ enum Steps {
 async fn begin(op: Steps) -> (SqliteConnection, Replica) {
     let world = World::new(7);
     match op {
-        Steps::Collect | Steps::Install => {
+        Steps::Collect | Steps::Install | Steps::Rescan => {
             let (conn, replica, _) = setting(&world).await;
             (conn, replica)
         }
@@ -358,6 +360,7 @@ async fn away(world: &World) -> (SqliteConnection, Replica) {
 async fn call(op: Steps, i: usize, replica: &Replica, conn: &mut SqliteConnection) -> Option<bool> {
     let done = match (op, i) {
         (Steps::Install | Steps::First | Steps::Upgrade, 0) => replica.install_step(conn, 1).await,
+        (Steps::Rescan, _) => replica.rescan(conn).await,
         (Steps::ResumeBaseline | Steps::UpgradeBaseline, _) => {
             return replica
                 .resume(conn, fongo_sync_sqlite::Resume::Baseline)
@@ -507,7 +510,8 @@ async fn every_statement_of_every_step(op: Steps) -> u64 {
         calls > 1
             || matches!(
                 op,
-                Steps::Resume
+                Steps::Rescan
+                    | Steps::Resume
                     | Steps::ResumeBaseline
                     | Steps::UpgradeBaseline
                     | Steps::UpgradeSend
@@ -531,6 +535,11 @@ async fn a_step_of_collecting_stopped_at_any_statement_changes_nothing_and_the_s
 async fn a_step_of_installing_stopped_at_any_statement_changes_nothing_and_the_steps_finish() {
     every_statement_of_every_step(Steps::Install).await;
     every_statement_of_every_step(Steps::First).await;
+}
+
+#[tokio::test]
+async fn a_rescan_stopped_at_any_statement_changes_nothing_and_completes_when_run_again() {
+    every_statement_of_every_step(Steps::Rescan).await;
 }
 
 #[tokio::test]
@@ -627,6 +636,7 @@ async fn a_step_dropped_where_it_waits_is_whole_or_not_done_and_the_steps_finish
         Steps::Install,
         Steps::First,
         Steps::Resume,
+        Steps::Rescan,
         Steps::Suspend,
         Steps::SuspendAway,
         Steps::ResumeAway,
@@ -753,4 +763,87 @@ async fn a_step_kept_from_the_lock_leaves_the_connection_sound() {
         );
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An upgrade that has to defer a whole row, or the next collect after
+/// the application shortens the value. Both start with an empty outbox.
+async fn oversized_upgrade(releasing: bool) -> (SqliteConnection, Replica) {
+    let mut conn = World::new(71).connect(0).await;
+    run(
+        &mut conn,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, a TEXT, b TEXT)",
+    )
+    .await;
+    let table = Collection::minted("t", "t", "id").field("title");
+    let old =
+        Replica::new(Registry::new(vec![table.clone()]).unwrap()).with_max_envelope(Some(400));
+    old.install(&mut conn).await.unwrap();
+    run(&mut conn, "INSERT INTO t VALUES (1, 'book', NULL, NULL)").await;
+    old.collect(&mut conn).await.unwrap();
+    let outbox = old.outbox(&mut conn, u32::MAX).await.unwrap();
+    old.acknowledge(&mut conn, outbox.through).await.unwrap();
+    run(
+        &mut conn,
+        &format!(
+            "UPDATE t SET title = 'edited', a = '{}', b = 'found'",
+            "x".repeat(500)
+        ),
+    )
+    .await;
+    let replica = Replica::new(Registry::new(vec![table.field("a").field("b")]).unwrap());
+    if releasing {
+        assert_eq!(
+            replica
+                .install_reported(&mut conn)
+                .await
+                .unwrap()
+                .too_large
+                .len(),
+            1
+        );
+        run(&mut conn, "UPDATE t SET a = 'short'").await;
+    }
+    (conn, replica)
+}
+
+#[tokio::test]
+async fn interrupted_upgrade_and_release_retry_without_partial_writes() {
+    for releasing in [false, true] {
+        let operation = async |r: &Replica, conn: &mut SqliteConnection| {
+            if releasing {
+                r.collect_reported(conn).await
+            } else {
+                r.install_reported(conn).await
+            }
+        };
+        let (mut conn, replica) = oversized_upgrade(releasing).await;
+        let watch = Statements::watch(&mut conn).await;
+        let ok = operation(&replica, &mut conn).await.unwrap();
+        let count = watch.count();
+        assert_eq!(ok.too_large.len(), usize::from(!releasing));
+        assert_eq!(ok.produced, if releasing { 3 } else { 0 });
+        let expected = dump(&mut conn).await;
+        for n in 1..=count {
+            let (mut conn, replica) = oversized_upgrade(releasing).await;
+            let before = dump(&mut conn).await;
+            let watch = Statements::watch(&mut conn).await;
+            watch.stop_at(n);
+            let result = operation(&replica, &mut conn).await;
+            watch.stop_at(0);
+            if result.is_err() {
+                assert_eq!(
+                    dump(&mut conn).await,
+                    before,
+                    "partial result at statement {n}, releasing {releasing}"
+                );
+                operation(&replica, &mut conn).await.unwrap();
+            }
+            assert_eq!(
+                dump(&mut conn).await,
+                expected,
+                "different result at statement {n}, releasing {releasing}"
+            );
+        }
+        assert!(count > 0);
+    }
 }

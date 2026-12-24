@@ -5,7 +5,7 @@
 mod support;
 
 use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value};
-use fongo_sync_sqlite::{Collection, Registry, Resume};
+use fongo_sync_sqlite::{Collection, HeldReason, Registry, Resume};
 use support::peer::{Peer, later, make, same_everywhere, settle};
 
 const SHELVES: &[&str] = &[
@@ -633,4 +633,54 @@ async fn a_tombstone_alone_deletes_and_restores() {
         same_everywhere(&mut peers, LIBRARY_ROWS).await,
         ["author Eliot", "book Middlemarch by Eliot", "note slow"]
     );
+}
+
+/// The ids of the rows a merge cannot remove can be in the opposite order
+/// from the ids of the groups reported to the application.
+#[tokio::test]
+async fn held_rows_are_ordered_by_their_groups_after_two_merges() {
+    let mut peers = make(3, PINNED, pinned).await;
+    let mut hub = Vec::new();
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('a'), ('b'), ('c'), ('d')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    let mut books = Vec::new();
+    for (id, title) in (1..).zip(['a', 'b', 'c', 'd']) {
+        books.push((peers[0].gid("books", id).await, title));
+    }
+    books.sort();
+    peers[1].run("INSERT INTO pins SELECT id FROM books").await;
+    later();
+    // Pair the smallest id with the largest, then the two middle ids.
+    for (peer, order) in [(0, [0, 1]), (2, [3, 2])] {
+        for (isbn, i) in ["x", "y"].into_iter().zip(order) {
+            peers[peer]
+                .run(&format!(
+                    "UPDATE books SET isbn = '{isbn}' WHERE title = '{}'",
+                    books[i].1
+                ))
+                .await;
+        }
+        peers[peer].push(&mut hub).await;
+    }
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(
+        applied.held.iter().map(|row| row.gid).collect::<Vec<_>>(),
+        [books[0].0, books[1].0],
+        "{:?}",
+        applied.held
+    );
+    // The pinned members have different ids from the reported groups.
+    for row in &applied.held {
+        assert_eq!(
+            row.reason,
+            Some(HeldReason::Sqlite {
+                code: libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY,
+            })
+        );
+    }
+    peers[1].run("DELETE FROM pins").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, PINNED_ROWS).await.len(), 2);
 }

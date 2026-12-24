@@ -237,7 +237,7 @@ fn one_replica_over_drawn_schemas_matches_the_model() {
         prop::collection::vec(ops::arb_op(1), 0..150),
     );
     let outcome =
-        drawn::runner(drawn::cases(24)).run(&draws, |(spec, seed, found, steps, script)| {
+        drawn::runner(drawn::cases(40)).run(&draws, |(spec, seed, found, steps, script)| {
             let mut tally = Tally::default();
             let result =
                 runtime.block_on(one_replica(&spec, seed, &found, steps, &script, &mut tally));
@@ -428,7 +428,7 @@ fn two_replicas_on_clocks_of_their_own_match_the_model() {
         prop::collection::vec((0..2usize, ops::arb_op(2)), 0..120),
     );
     let outcome =
-        drawn::runner(drawn::cases(24)).run(&draws, |(spec, seed, setups, starts, script)| {
+        drawn::runner(drawn::cases(40)).run(&draws, |(spec, seed, setups, starts, script)| {
             let mut tally = Tally::default();
             let result = runtime.block_on(two_replicas(
                 &spec, seed, &setups, &starts, &script, &mut tally,
@@ -705,10 +705,9 @@ async fn steady_one(schema: &[&str], registry: fongo_sync_sqlite::Registry) -> s
 
 /// Found by `one_replica_over_drawn_schemas_matches_the_model` at the default seed once
 /// `INSERT_OR_REPLACE` was drawn. `INSERT OR REPLACE` removes the rows it conflicts with without
-/// firing delete triggers, unless `recursive_triggers` is on, so the kernel never learns that the
-/// row which held `u = 'a'` is gone: the replica still maps its id, and sends nothing for it.
+/// firing delete triggers, unless `recursive_triggers` is on, so capture must notice the row
+/// which held `u = 'a'` before SQLite removes it.
 #[tokio::test]
-#[ignore = "a requirement, not met here: with recursive_triggers off, a row INSERT OR REPLACE removes for another's sake is never collected as removed"]
 async fn a_row_insert_or_replace_removes_is_collected_as_removed() {
     let (schema, registry) = replacing();
     let mut peer = steady_one(&schema, registry).await;
@@ -741,57 +740,139 @@ fn replacing_both() -> [(&'static str, Vec<&'static str>, fongo_sync_sqlite::Reg
     ]
 }
 
-/// What each way of replacing a row at its own key sends, with `PRAGMA recursive_triggers` as
-/// given.
-async fn replaced_at_own_key(recursive: &str) -> Vec<String> {
-    let mut sent_by = Vec::new();
+/// With recursive triggers off only the changed field is sent. With them
+/// on, SQLite fires DELETE and INSERT. A minted id changes, but a natural
+/// key derives the same id, so that row is restored without a tombstone.
+async fn replaced_at_own_key(recursive: bool) {
+    use fongo_sync_sqlite::core::{DELETED, Value};
+    use support::peer::{same_everywhere, settle};
+
     for (kind, schema, registry) in replacing_both() {
-        let mut peer = steady_one(&schema, registry).await;
-        peer.run(&format!("PRAGMA recursive_triggers = {recursive}"))
+        let mut peers = steady(2, &schema, || registry.clone()).await;
+        peers[0]
+            .run(if recursive {
+                "PRAGMA recursive_triggers = ON"
+            } else {
+                "PRAGMA recursive_triggers = OFF"
+            })
             .await;
-        peer.run("INSERT INTO t (id, u, v) VALUES (1, 'a', 'x')")
+        peers[0]
+            .run("INSERT INTO t (id, u, v) VALUES (1, 'a', 'x')")
             .await;
         let mut log = Vec::new();
-        peer.push(&mut log).await;
-        for replace in [
-            "INSERT OR REPLACE INTO t (id, u, v) VALUES (1, 'a', 'z')",
-            "REPLACE INTO t (id, u, v) VALUES (1, 'a', 'w')",
+        settle(&mut peers, &mut log).await;
+        let key = if kind == "minted" { "[1]" } else { r#"["a"]"# };
+        let mut old = log[0].gid;
+        for (sql, value, recreated) in [
+            (
+                "INSERT OR REPLACE INTO t VALUES (1, 'a', 'z')",
+                Some("z"),
+                recursive,
+            ),
+            ("REPLACE INTO t VALUES (1, 'a', 'w')", Some("w"), recursive),
+            ("REPLACE INTO t (id,u) VALUES (1,'a')", None, recursive),
+            (
+                "DELETE FROM t WHERE id=1; INSERT INTO t VALUES (1, 'a', 'y')",
+                Some("y"),
+                true,
+            ),
         ] {
-            peer.run(replace).await;
-            let sent = peer.push(&mut log).await;
-            let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
-            sent_by.push(format!("{kind}, {replace}: {fields:?}"));
+            let writer = &mut peers[0];
+            writer.run(sql).await;
+            let sent = writer.push_in_steps(&mut log, 1).await;
+            let new = writer
+                .replica
+                .gid_for_key(&mut writer.conn, "t", key)
+                .await
+                .unwrap()
+                .unwrap();
+            let minted = recreated && kind == "minted";
+            assert_eq!(old != new, minted, "{kind}, {sql}");
+            let mut expected = Vec::new();
+            if minted {
+                expected.push((old, DELETED, Value::Int(1)));
+            }
+            if recreated {
+                expected.push((new, DELETED, Value::Int(0)));
+                expected.push((new, "u", Value::Text("a".into())));
+            }
+            // A fresh minted record can omit a NULL. A known natural
+            // record needs an explicit reset to clear the previous value.
+            if let Some(v) = value {
+                expected.push((new, "v", Value::Text(v.into())));
+            } else if !minted {
+                expected.push((new, "v", Value::Null));
+            }
+            let changes: Vec<_> = sent
+                .iter()
+                .map(|c| (c.gid, c.field.as_str(), c.value.clone()))
+                .collect();
+            assert_eq!(changes, expected, "{kind}, {sql}");
+
+            // Let the new fields arrive before the old row gives up the
+            // unique value. Then replay the whole batch through settle.
+            for change in sent.iter().rev() {
+                peers[1].apply(std::slice::from_ref(change)).await;
+            }
+            settle(&mut peers, &mut log).await;
+            assert_eq!(
+                same_everywhere(&mut peers, "SELECT u || coalesce(v,'-') FROM t").await,
+                [format!("a{}", value.unwrap_or("-"))]
+            );
+            old = new;
         }
     }
-    sent_by
 }
 
-/// A row `REPLACE` writes at its own key, where SQLite runs no delete trigger for the row it
-/// replaces, is an edit of that row: only its changed fields are sent, as for an update, in a
-/// minted collection and a natural one. A permanent rule.
 #[tokio::test]
 async fn a_row_replace_makes_at_its_own_key_is_an_edit_of_the_old_one() {
-    for sent in replaced_at_own_key("OFF").await {
-        assert!(sent.ends_with(r#": ["v"]"#), "{sent}");
-    }
+    replaced_at_own_key(false).await;
 }
 
-/// The same rule where SQLite runs the delete trigger for the row a replace removes, as an
-/// application that replaces rows of a table with a unique index must have it do: the kernel
-/// then collects a removal and a new record, as for a DELETE and an INSERT.
 #[tokio::test]
-#[ignore = "known gap: with recursive_triggers on, a REPLACE at a row's own key is collected as a removal and a new record"]
-async fn a_row_replace_makes_at_its_own_key_with_recursive_triggers_is_an_edit() {
-    for sent in replaced_at_own_key("ON").await {
-        assert!(sent.ends_with(r#": ["v"]"#), "{sent}");
-    }
+async fn a_same_key_replace_with_recursive_triggers_matches_delete_then_insert() {
+    replaced_at_own_key(true).await;
+}
+
+/// At GEN_SEED=424242 a row was made naming another deleted before the next
+/// collect. Its missing target reads as NULL, as does an edit to name the same target.
+#[tokio::test]
+async fn a_reference_whose_target_is_deleted_before_collect_arrives_as_null() {
+    let schema = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, r INTEGER REFERENCES t(id) ON DELETE SET NULL)",
+    ];
+    let mut peers = steady(2, &schema, || {
+        fongo_sync_sqlite::Registry::new(vec![
+            fongo_sync_sqlite::Collection::minted("t", "t", "id")
+                .field("name")
+                .reference("r", "t"),
+        ])
+        .unwrap()
+    })
+    .await;
+    let mut hub = Vec::new();
+    peers[0].run("PRAGMA foreign_keys = OFF").await;
+    peers[0]
+        .run("INSERT INTO t VALUES (5, 'kept', NULL), (6, 'gone', NULL), (7, 'edited', 5)")
+        .await;
+    support::peer::settle(&mut peers, &mut hub).await;
+    peers[0].run("INSERT INTO t VALUES (15, 'new', 6)").await;
+    peers[0].run("UPDATE t SET r = 6 WHERE id = 7").await;
+    peers[0].run("DELETE FROM t WHERE id = 6").await;
+    peers[0].push_in_steps(&mut hub, 1).await;
+    support::peer::settle(&mut peers, &mut hub).await;
+    let rows = support::peer::same_everywhere(
+        &mut peers,
+        "SELECT name || ' ' || ifnull(r, 'null') FROM t ORDER BY name",
+    )
+    .await;
+    assert_eq!(rows, ["edited null", "kept null", "new null"]);
 }
 
 /// Found by `two_replicas_on_clocks_of_their_own_match_the_model` at the default seed: a row
-/// whose reference names the row itself. The replica that takes it holds it back for good, and
-/// with it every row that refers to it, while the model shows both.
+/// whose reference names the row itself. The receiving replica used to hold it back for good,
+/// along with every row that referred to it. Give the sender ids the receiver will not use.
 #[tokio::test]
-#[ignore = "known fault: a row whose reference names itself never arrives on another replica"]
 async fn a_row_referring_to_itself_arrives_on_another_replica() {
     let schema =
         ["CREATE TABLE t (id INTEGER PRIMARY KEY, r INTEGER REFERENCES t(id) ON DELETE SET NULL)"];
@@ -802,11 +883,67 @@ async fn a_row_referring_to_itself_arrives_on_another_replica() {
         .unwrap()
     };
     let mut peers = steady(2, &schema, registry).await;
-    peers[0].run("INSERT INTO t (id, r) VALUES (1, NULL)").await;
-    peers[0].run("UPDATE t SET r = 1 WHERE id = 1").await;
+    peers[0]
+        .run("INSERT INTO t (id, r) VALUES (41, NULL)")
+        .await;
+    peers[0].run("UPDATE t SET r = 41 WHERE id = 41").await;
+    peers[0].run("INSERT INTO t (id, r) VALUES (42, 41)").await;
     let mut hub = Vec::new();
     support::peer::settle(&mut peers, &mut hub).await;
-    support::peer::same_everywhere(&mut peers, "SELECT id = r FROM t").await;
+    let rows = support::peer::same_everywhere(
+        &mut peers,
+        "SELECT CASE WHEN a.id = b.id THEN 'self' ELSE 'child' END
+           FROM t a JOIN t b ON a.r = b.id WHERE b.r = b.id ORDER BY 1",
+    )
+    .await;
+    assert_eq!(rows, ["child", "self"]);
+
+    peers[0].run("DELETE FROM t WHERE id = 41").await;
+    support::peer::settle(&mut peers, &mut hub).await;
+    let rows = support::peer::same_everywhere(&mut peers, "SELECT ifnull(r, 'null') FROM t").await;
+    assert_eq!(rows, ["null"]);
+}
+
+/// A failed insert must not give the row an id that another insert can use. In particular,
+/// the child could take that very id and end up pointing to itself.
+#[tokio::test]
+async fn a_refused_self_reference_keeps_its_child_waiting_until_retry() {
+    let schema = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, r INTEGER REFERENCES t(id) ON DELETE SET NULL)",
+    ];
+    let mut peers = steady(2, &schema, || {
+        fongo_sync_sqlite::Registry::new(vec![
+            fongo_sync_sqlite::Collection::minted("t", "t", "id")
+                .field("name")
+                .reference("r", "t"),
+        ])
+        .unwrap()
+    })
+    .await;
+    peers[0]
+        .run("INSERT INTO t VALUES (41, 'parent', 41), (42, 'child', 41)")
+        .await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER refuse BEFORE INSERT ON t WHEN NEW.name = 'parent'
+              BEGIN SELECT RAISE(ABORT, 'wait'); END",
+        )
+        .await;
+    let mut hub = Vec::new();
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(applied.held.len(), 2);
+    assert_eq!(peers[1].int("SELECT count(*) FROM t").await, 0);
+
+    peers[1].run("DROP TRIGGER refuse").await;
+    assert!(peers[1].apply(&[]).await.held.is_empty());
+    support::peer::settle(&mut peers, &mut hub).await;
+    let rows = support::peer::same_everywhere(
+        &mut peers,
+        "SELECT a.name || ':' || b.name FROM t a JOIN t b ON a.r = b.id ORDER BY a.name",
+    )
+    .await;
+    assert_eq!(rows, ["child:parent", "parent:parent"]);
 }
 
 /// Found by `one_replica_over_drawn_schemas_matches_the_model` at `GEN_SEED=424242`,
@@ -847,10 +984,8 @@ async fn a_natural_row_moved_into_a_key_another_left_is_made_again() {
 
 /// Found by `two_replicas_on_clocks_of_their_own_match_the_model` at `GEN_SEED=424242`,
 /// `GEN_CASES=2000`: a row refers to another, and the two are found to be one entity by their
-/// identity, so the reference comes to name its own group. As with a row naming itself, the
-/// replica that takes it holds it back for good.
+/// identity, so the reference comes to name its own group.
 #[tokio::test]
-#[ignore = "known fault: a reference that comes to name its own group by an identity merge never arrives on another replica"]
 async fn a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_replica() {
     let schema = [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, r INTEGER REFERENCES t(id) ON DELETE SET NULL)",
@@ -870,16 +1005,16 @@ async fn a_row_whose_reference_comes_to_name_its_own_group_arrives_on_another_re
         .await;
     let mut hub = Vec::new();
     support::peer::settle(&mut peers, &mut hub).await;
-    support::peer::same_everywhere(&mut peers, "SELECT count(*) FROM t").await;
+    let rows =
+        support::peer::same_everywhere(&mut peers, "SELECT CAST(id = r AS TEXT) FROM t").await;
+    assert_eq!(rows, ["1"]);
 }
 
 /// Found by the intent ledger. A greatest-value reference
 /// names a row that is then deleted, which sets the reference to NULL, and made again at the
-/// same id. Collected in steps, the first step writes the old target's local id back into the
-/// referring row, which now names the row made again, and a later step sends that reference,
-/// which the application never made. A whole collect, or a last-writer-wins reference, is right.
+/// same id. A step used to write the old target's local id back into the referring row,
+/// making a later step send a reference to the new row that the application never made.
 #[tokio::test]
-#[ignore = "known fault: a collect in steps writes a greatest-value reference back to a deleted row's id, now another row"]
 async fn a_greatest_value_reference_to_a_row_made_again_stays_null_in_steps() {
     let mut c = fongo_sync_sqlite::Collection::minted("t", "t", "id");
     let mut r = fongo_sync_sqlite::Field::new(
@@ -1248,12 +1383,10 @@ async fn a_reference_refusing_null_to_a_row_deleted_elsewhere_arrives() {
     assert!(inspected.held.is_empty(), "{:?}", inspected.held);
 }
 
-/// A greatest-value column under a unique constraint: a row moves aside by writing NULL so that
-/// another can take its value, but NULL is the least value and the row's greatest value is
-/// written back, which clashes, and the row waits (`spec::UNIQUE_ON_MAX`).
+/// NULL cannot lower a synced maximum. The peers can hold opposite
+/// rows until a greater, unused value releases the contested value.
 #[tokio::test]
-#[ignore = "known fault: a row moving aside by NULL under a unique greatest-value column gets its value back and waits"]
-async fn a_row_moving_aside_under_a_unique_greatest_value_column_stays_aside() {
+async fn a_unique_maximum_is_released_by_a_greater_value() {
     let schema = ["CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)"];
     let registry = || {
         fongo_sync_sqlite::Registry::new(vec![
@@ -1262,16 +1395,35 @@ async fn a_row_moving_aside_under_a_unique_greatest_value_column_stays_aside() {
         ])
         .unwrap()
     };
-    let mut peer = steady(1, &schema, registry).await.remove(0);
-    peer.checking = false;
+    let mut peers = steady(2, &schema, registry).await;
     let mut hub = Vec::new();
-    peer.run("INSERT INTO t VALUES (1, 1), (2, NULL)").await;
-    peer.push(&mut hub).await;
-    peer.run("UPDATE t SET u = NULL WHERE id = 1; UPDATE t SET u = 1 WHERE id = 2")
-        .await;
-    peer.push(&mut hub).await;
-    let inspected = peer.replica.inspect(&mut peer.conn).await.unwrap();
-    assert!(inspected.held.is_empty(), "{:?}", inspected.held);
+    peers[0].run("INSERT INTO t VALUES (1, 1), (2, NULL)").await;
+    support::peer::settle(&mut peers, &mut hub).await;
+    let first = peers[0].gid("t", 1).await;
+    let second = peers[0].gid("t", 2).await;
+    peers[0].run("UPDATE t SET u = NULL WHERE id = 1").await;
+    peers[0].run("UPDATE t SET u = 1 WHERE id = 2").await;
+    for (p, blocked) in peers.iter_mut().zip([first, second]) {
+        let applied = p.sync(&mut hub).await;
+        assert_eq!(applied.held.len(), 1, "{applied:?}");
+        assert_eq!(applied.held[0].gid, blocked);
+        assert_eq!(
+            applied.held[0].reason,
+            Some(fongo_sync_sqlite::HeldReason::Sqlite {
+                code: libsqlite3_sys::SQLITE_CONSTRAINT_UNIQUE,
+            })
+        );
+        assert_eq!(p.int("SELECT count(*) FROM t WHERE u = 1").await, 1);
+    }
+    peers[0].run("UPDATE t SET u = 2 WHERE id = 1").await;
+    support::peer::settle(&mut peers, &mut hub).await;
+    for p in &mut peers {
+        p.settled().await;
+        for (value, expected) in [(2, first), (1, second)] {
+            let id = p.int(&format!("SELECT id FROM t WHERE u = {value}")).await;
+            assert_eq!(p.gid("t", id).await, expected);
+        }
+    }
 }
 
 /// A replica whose wall clock reads the epoch edits a row. The capture triggers mark the edit at

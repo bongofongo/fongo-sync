@@ -37,8 +37,8 @@ pub enum Error {
     /// ([`Replica::record_max_envelope`](fongo_sync_sqlite::Replica::record_max_envelope)), so
     /// this comes only from a change put in the outbox without regard to the server's limit:
     /// collected before the first sync recorded it, as by a first install over rows already in
-    /// the tables made without the limit [`max_envelope`](crate::max_envelope) reads; adopted by
-    /// a registry upgrade from a column it newly declares, which holds no row back; collected
+    /// the tables made without the limit [`max_envelope`](crate::max_envelope) reads; adopted
+    /// during a registry upgrade by an earlier version of the adapter; collected
     /// before the server lowered it; or put there again by [`crate::resend_all`] after the
     /// server lowered it, which resends every value the device holds, those it received
     /// included, as they were sent while the limit was higher. Such a
@@ -130,14 +130,15 @@ pub enum Error {
     /// made before it. Nothing in that transaction was kept and the cursor did not move.
     #[error("the transaction a sync opened ended inside the application's step")]
     TransactionEnded,
-    /// The connection cannot be trusted: SQLite has a transaction open on it, or sqlx counts one
-    /// that SQLite does not have. Either a sync found it so before reading or writing anything, or
-    /// a sync that failed left it so, and `source` is that failure; or [`crate::move_to_library`]
-    /// found sqlx counting a transaction SQLite does not have, and changed nothing. Finish a
-    /// transaction the
-    /// application opened; otherwise close the connection, awaiting the close, before writing
-    /// anything more, and open a fresh one. A pooled connection is detached and closed rather
-    /// than given back.
+    /// SQLite has an open transaction or sqlx counts one that SQLite has ended.
+    /// A sync, file transfer or [`crate::may_drop`] can detect this before it
+    /// starts. A failed sync can also leave the connection in this state, in
+    /// which case `source` holds the failure. [`crate::move_to_library`] refuses
+    /// a transaction counted only by sqlx and changes nothing.
+    ///
+    /// Finish a transaction the application opened. Otherwise close the connection,
+    /// await the close and open a fresh one before writing again. Detach a pooled
+    /// connection before closing it.
     #[error(
         "the connection cannot be trusted: a transaction is open on it, or sqlx counts one SQLite \
          does not have; finish a transaction you opened, or else close this connection, awaiting \

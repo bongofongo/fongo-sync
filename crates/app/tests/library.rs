@@ -108,7 +108,7 @@ async fn sent(
     field: &str,
 ) -> Vec<Value> {
     replica
-        .outbox(conn, 10_000)
+        .outbox(conn, u32::MAX)
         .await
         .unwrap()
         .changes
@@ -408,7 +408,7 @@ async fn titles(conn: &mut SqliteConnection) -> Vec<String> {
         .unwrap()
 }
 
-/// Rewrites every title, commits, then fails.
+/// Rewrites every title, then fails before the migration commits.
 struct UpperThenFail;
 
 impl Migrations for UpperThenFail {
@@ -463,6 +463,88 @@ async fn migrations_that_fail_part_way_keep_nothing() {
             sent(&mut conn, &replica, "books", "publisher").await,
             [text("Blackwood")],
             "still pending: {still_pending}"
+        );
+    }
+}
+
+/// Stop after the migration has changed both schema and data. Preparation
+/// already committed two separate steps, each with an application hook.
+#[tokio::test]
+async fn failed_and_cancelled_migrations_keep_only_committed_preparation_steps() {
+    struct Interrupted {
+        cancel: bool,
+        reached: tokio::sync::Notify,
+    }
+
+    impl Migrations for Interrupted {
+        async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+            Upper::default().pending(conn).await
+        }
+
+        async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            Upper::default().run(conn).await?;
+            if self.cancel {
+                self.reached.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Err("migration interrupted".into())
+        }
+    }
+
+    for cancel in [false, true] {
+        let (path, mut conn) = database("interrupted", Some(registry(vec![books()]))).await;
+        exec(
+            &mut conn,
+            "INSERT INTO books (title) VALUES ('Romola'), ('Middlemarch')",
+        )
+        .await;
+        let mut config = Config::new(options(&path), registry(vec![books()]));
+        config.collect_rows = 1;
+        config.state_dir = Some(path.parent().unwrap().to_owned());
+        let migration = Interrupted {
+            cancel,
+            reached: tokio::sync::Notify::new(),
+        };
+        let mut opening = Box::pin(Library::open(
+            config.clone(),
+            Record { fail: false },
+            &migration,
+        ));
+        if cancel {
+            tokio::select! {
+                result = &mut opening => panic!("expected migration to pause: {result:?}"),
+                () = migration.reached.notified() => {}
+            }
+            drop(opening);
+            // Wait for the dropped connection to release the write lock.
+            exec(&mut conn, "BEGIN IMMEDIATE").await;
+            exec(&mut conn, "ROLLBACK").await;
+        } else {
+            assert!(
+                matches!(opening.await, Err(OpenError::Migrations(e)) if e.to_string() == "migration interrupted")
+            );
+        }
+
+        let replica = Replica::new(registry(vec![books()]));
+        assert!(!exists(&mut conn, "table", "shelves").await);
+        assert_eq!(titles(&mut conn).await, ["Romola", "Middlemarch"]);
+        assert!(!replica.suspended(&mut conn).await.unwrap());
+        // The final collection inside the failed transaction also ran the
+        // hook, but only the two earlier one-row steps can have survived.
+        let seen: Vec<i64> = sqlx::query_scalar("SELECT rows FROM seen ORDER BY rowid")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(seen, [1, 1]);
+        let queued = replica.outbox(&mut conn, u32::MAX).await.unwrap().changes;
+        assert_eq!(queued.iter().filter(|c| c.field == "title").count(), 2);
+        let opened = Library::open(config, (), &Upper::default()).await.unwrap();
+        assert!(opened.migrated);
+        opened.library.settle().await.unwrap();
+        assert_eq!(titles(&mut conn).await, ["ROMOLA", "MIDDLEMARCH"]);
+        assert_eq!(
+            replica.outbox(&mut conn, u32::MAX).await.unwrap().changes,
+            queued
         );
     }
 }
@@ -566,6 +648,40 @@ async fn capture_an_older_registry_lost_resumes_at_open() {
     );
 }
 
+/// Another app version can upgrade the database between open and settle. Once the
+/// count sees the newer registry, a hook using the old schema must not mask that error.
+#[tokio::test]
+async fn settle_reports_a_newer_registry_before_running_old_hooks() {
+    struct CheckNotes;
+    impl Hooks for CheckNotes {
+        async fn before(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            sqlx::query("SELECT body FROM notes LIMIT 1")
+                .execute(conn)
+                .await?;
+            Ok(())
+        }
+    }
+
+    let (path, mut conn) = database("upgrade-between", Some(registry(vec![books()]))).await;
+    let opened = open(&path, registry(vec![books()]), CheckNotes, &())
+        .await
+        .unwrap();
+    assert!(opened.problem.is_none());
+    exec(&mut conn, "ALTER TABLE notes RENAME COLUMN body TO content").await;
+    exec(&mut conn, "ALTER TABLE books ADD COLUMN review TEXT").await;
+    let newer = Replica::new(registry(vec![books().field("review")]));
+    newer.install(&mut conn).await.unwrap();
+    exec(&mut conn, "INSERT INTO books (review) VALUES ('waiting')").await;
+
+    let result = opened.library.settle().await;
+    assert!(
+        matches!(&result, Err(Problem::NewerApplication {collection, field})
+        if collection == "books" && field == "review"),
+        "{result:?}"
+    );
+    assert_eq!(newer.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+}
+
 #[tokio::test]
 async fn a_newer_kernel_stops_sync_and_the_migrations_but_not_the_open() {
     let (path, mut conn) = database("newer", Some(registry(vec![books()]))).await;
@@ -598,7 +714,178 @@ async fn a_newer_kernel_stops_sync_and_the_migrations_but_not_the_open() {
     assert_eq!(migrations.ran.load(Ordering::Relaxed), 0);
 }
 
+/// A client upgrade can leave the kernel and app schema unchanged.
+async fn future_client(conn: &mut SqliteConnection) {
+    exec(
+        conn,
+        "CREATE TABLE fongo_client_meta (layout INTEGER NOT NULL)",
+    )
+    .await;
+    exec(conn, "INSERT INTO fongo_client_meta VALUES (9999)").await;
+}
+
+#[tokio::test]
+async fn newer_client_layout_keeps_plain_edits_pending_before_open_and_settle_hooks() {
+    use fongo_sync_client::Error::NewerClientTables;
+
+    struct Count(Arc<AtomicUsize>);
+    impl Hooks for Count {
+        async fn before(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let (path, mut conn) = database("client-open", Some(registry(vec![books()]))).await;
+    exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+    future_client(&mut conn).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let opened = open(&path, registry(vec![books()]), Count(calls.clone()), &())
+        .await
+        .unwrap();
+    let settled = opened.library.settle().await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(opened.synced);
+    assert!(matches!(
+        opened.problem,
+        Some(Problem::Files(NewerClientTables { found: 9999, .. }))
+    ));
+    assert!(matches!(
+        settled,
+        Err(Problem::Files(NewerClientTables { found: 9999, .. }))
+    ));
+    let replica = opened.library.replica();
+    assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+    exec(&mut conn, "DROP TABLE fongo_client_meta").await;
+    opened.library.settle().await.unwrap();
+    assert_eq!(
+        sent(&mut conn, replica, "books", "title").await,
+        [text("Romola")]
+    );
+}
+
+#[tokio::test]
+async fn newer_client_layout_stops_migrations_even_before_a_kernel_upgrade() {
+    use fongo_sync_client::Error::NewerClientTables;
+
+    for older in [false, true] {
+        let (path, mut conn) = database("client-migrate", Some(registry(vec![books()]))).await;
+        if older {
+            support::layout_5(&mut conn).await;
+        }
+        exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+        future_client(&mut conn).await;
+        let migrations = Upper::default();
+        let result = open(&path, registry(vec![books()]), (), &migrations).await;
+        assert_eq!(migrations.ran.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            result,
+            Err(OpenError::CannotPause(Problem::Files(NewerClientTables {
+                found: 9999,
+                ..
+            })))
+        ));
+        assert!(!exists(&mut conn, "table", "shelves").await);
+        assert!(capture_installed(&mut conn).await);
+
+        exec(&mut conn, "DROP TABLE fongo_client_meta").await;
+        let opened = open(&path, registry(vec![books()]), (), &migrations)
+            .await
+            .unwrap();
+        assert!(opened.migrated);
+        assert_eq!(migrations.ran.load(Ordering::Relaxed), 1);
+        let expected = if older { "ROMOLA" } else { "Romola" };
+        assert_eq!(
+            sent(&mut conn, opened.library.replica(), "books", "title").await,
+            [text(expected)]
+        );
+    }
+}
+
+/// Even if the migration itself would clear a schema refusal, it must
+/// leave the original rows and capture intact for a compatible build.
+#[tokio::test]
+async fn schema_refusal_stops_migration_before_suspending_or_upgrading_capture() {
+    struct RefuseBeforeMigration;
+    impl Hooks for RefuseBeforeMigration {
+        async fn check_schema(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            if !exists(conn, "table", "shelves").await {
+                return Err("unsupported source schema".into());
+            }
+            Ok(())
+        }
+    }
+
+    for older in [false, true] {
+        let (path, mut conn) = database("schema-refused", Some(registry(vec![books()]))).await;
+        if older {
+            support::layout_5(&mut conn).await;
+        }
+        exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+        let migrations = Upper::default();
+        let result = open(
+            &path,
+            registry(vec![books()]),
+            RefuseBeforeMigration,
+            &migrations,
+        )
+        .await;
+        assert_eq!(migrations.ran.load(Ordering::Relaxed), 0);
+        assert!(
+            matches!(result, Err(OpenError::CannotPause(Problem::Hook(e))) if e.to_string() == "unsupported source schema")
+        );
+        assert!(!exists(&mut conn, "table", "shelves").await);
+        assert_eq!(titles(&mut conn).await, ["Romola"]);
+        assert!(capture_installed(&mut conn).await);
+
+        let opened = open(&path, registry(vec![books()]), (), &migrations)
+            .await
+            .unwrap();
+        assert!(opened.migrated);
+        assert_eq!(migrations.ran.load(Ordering::Relaxed), 1);
+        let expected = if older { "ROMOLA" } else { "Romola" };
+        assert_eq!(
+            sent(&mut conn, opened.library.replica(), "books", "title").await,
+            [text(expected)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn schema_refusal_after_migration_rolls_back_the_rewrite_and_restores_capture() {
+    struct RefuseAfterMigration;
+    impl Hooks for RefuseAfterMigration {
+        async fn check_schema(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            if exists(conn, "table", "shelves").await {
+                return Err("invalid migrated schema".into());
+            }
+            Ok(())
+        }
+    }
+
+    let (path, mut conn, replica) = collected_middlemarch("schema-after").await;
+    let migrations = Upper::default();
+    let result = open(
+        &path,
+        registry(vec![books()]),
+        RefuseAfterMigration,
+        &migrations,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(OpenError::CannotResume(Problem::Hook(e)))
+        if e.to_string() == "invalid migrated schema")
+    );
+    assert_eq!(migrations.ran.load(Ordering::Relaxed), 1);
+    assert!(!exists(&mut conn, "table", "shelves").await);
+    assert_eq!(titles(&mut conn).await, ["Middlemarch"]);
+    assert!(!replica.suspended(&mut conn).await.unwrap());
+    exec(&mut conn, "UPDATE books SET title = 'Romola'").await;
+    assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+}
+
 /// Records each step it sees in a table of the application's, then fails if told to.
+#[derive(Debug)]
 struct Record {
     fail: bool,
 }
@@ -687,7 +974,8 @@ async fn migrations_another_process_ran_while_this_one_waited_are_not_run_again(
         .unwrap();
     assert!(!opened.migrated);
     assert!(opened.problem.is_none(), "{:?}", opened.problem);
-    assert_eq!(migrations.asked.load(Ordering::Relaxed), 2);
+    // Initial check, migration transaction and ordinary opening transaction.
+    assert_eq!(migrations.asked.load(Ordering::Relaxed), 3);
     assert_eq!(migrations.ran.load(Ordering::Relaxed), 0);
     assert!(capture_installed(&mut conn).await);
 }
@@ -768,6 +1056,77 @@ async fn a_registry_that_does_not_fit_keeps_sync_off_but_the_library_open() {
         sent(&mut conn, &replica, "books", "title").await,
         [text("Daniel Deronda")]
     );
+}
+
+/// Once another connection leaves sync, the last committed step still
+/// counts but its remaining queue no longer exists.
+#[tokio::test]
+async fn leaving_sync_between_settle_steps_clears_more() {
+    struct Pause {
+        pacer: Arc<Pacer>,
+        collecting: Arc<tokio::sync::Notify>,
+    }
+
+    impl Hooks for Pause {
+        async fn after(&self, _: &mut SqliteConnection, step: &Collected) -> Result<(), BoxError> {
+            if step.more {
+                self.pacer.after_another_writer();
+                self.collecting.notify_one();
+            }
+            Ok(())
+        }
+    }
+
+    let (path, mut conn) = database("leave-between-steps", Some(registry(vec![books()]))).await;
+    let mut config = Config::new(options(&path), registry(vec![books()]));
+    config.collect_rows = 1;
+    config.pacer = Arc::new(Pacer::new(Duration::MAX, Duration::from_secs(60)));
+    let collecting = Arc::new(tokio::sync::Notify::new());
+    let hooks = Pause {
+        pacer: config.pacer.clone(),
+        collecting: collecting.clone(),
+    };
+    let library = Library::open(config, hooks, &()).await.unwrap().library;
+    exec(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('one'), ('two'), ('three')",
+    )
+    .await;
+    let settle = library.settle();
+    tokio::pin!(settle);
+    tokio::select! {
+        result = &mut settle => panic!("collection finished before uninstall: {result:?}"),
+        () = async {
+            collecting.notified().await;
+            library.replica().uninstall(&mut conn).await.unwrap();
+        } => {}
+    }
+    // Advance the pacer's pause only after uninstall has committed.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let settled = settle.await.unwrap();
+    assert_eq!((settled.steps, settled.rows), (1, 1));
+    assert!(!settled.more);
+    assert!(!exists(&mut conn, "table", "fongo_meta").await);
+    assert_eq!(titles(&mut conn).await.len(), 3);
+}
+
+/// After leaving sync, an ordinary local writer may hold the write
+/// lock. A settle with no kernel tables needs only a read.
+#[tokio::test]
+async fn settling_after_leaving_sync_needs_no_write_lock() {
+    let (path, mut conn) = database("left-busy", Some(registry(vec![books()]))).await;
+    let config = Config::new(
+        options(&path).busy_timeout(Duration::ZERO),
+        registry(vec![books()]),
+    );
+    let opened = Library::open(config, (), &()).await.unwrap();
+    assert!(opened.synced);
+    opened.library.replica().uninstall(&mut conn).await.unwrap();
+    exec(&mut conn, "BEGIN IMMEDIATE").await;
+    let settled = opened.library.settle().await.unwrap();
+    assert_eq!((settled.steps, settled.rows, settled.more), (0, 0, false));
+    exec(&mut conn, "ROLLBACK").await;
 }
 
 /// A library with no kernel tables, as after another connection left sync, gets none from an
@@ -928,6 +1287,170 @@ async fn sync_turned_on_or_left_while_the_open_looked() {
     assert!(!exists(&mut conn, "table", "fongo_meta").await);
 }
 
+/// A concurrent upgrade or restore leaves the registry unchanged but
+/// invalidates the schema read that selected an ordinary open or migration.
+#[tokio::test]
+async fn open_rechecks_the_app_version_before_collecting_or_resuming() {
+    struct Changed {
+        path: PathBuf,
+        version: i64,
+    }
+
+    impl Migrations for Changed {
+        async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+            let found: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut *conn)
+                .await?;
+            if !conn.is_in_transaction() {
+                let mut other = options(&self.path).connect().await?;
+                exec(
+                    &mut other,
+                    &format!("PRAGMA user_version = {}", self.version),
+                )
+                .await;
+                exec(&mut other, "INSERT INTO books (title) VALUES ('Romola')").await;
+                other.close().await?;
+            }
+            if found > 1 {
+                return Err(fongo_sync_app::NewerSchema { found, known: 1 }.into());
+            }
+            Ok(found < 1)
+        }
+
+        async fn run(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+            panic!("the open must retry before preparing a migration");
+        }
+    }
+
+    for (initial, version, suspended) in [(1, 2, false), (1, 0, false), (0, 2, false), (0, 2, true)]
+    {
+        let (path, mut conn) = database("open-version", Some(registry(vec![books()]))).await;
+        let replica = Replica::new(registry(vec![books()]));
+        if suspended {
+            replica.suspend(&mut conn).await.unwrap();
+        }
+        exec(&mut conn, &format!("PRAGMA user_version = {initial}")).await;
+        let change = Changed {
+            path: path.clone(),
+            version,
+        };
+        let result = open(&path, registry(vec![books()]), (), &change).await;
+        if version == 2 {
+            assert!(
+                matches!(&result, Err(OpenError::Migrations(e)) if e.is::<fongo_sync_app::NewerSchema>()),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(OpenError::Busy)), "{result:?}");
+        }
+        assert_eq!(replica.suspended(&mut conn).await.unwrap(), suspended);
+        if !suspended {
+            assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+            assert!(sent(&mut conn, &replica, "books", "title").await.is_empty());
+        }
+        let opened = open(&path, registry(vec![books()]), (), &()).await.unwrap();
+        opened.library.settle().await.unwrap();
+        assert_eq!(
+            sent(&mut conn, &replica, "books", "title").await,
+            [text("Romola")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_schema_change_between_collection_steps_preserves_the_remaining_edit() {
+    struct UpgradeAfterFirst;
+
+    impl Hooks for UpgradeAfterFirst {
+        async fn after(&self, conn: &mut SqliteConnection, _: &Collected) -> Result<(), BoxError> {
+            // Make the new version visible at the first commit, with no
+            // timing dependency on a competing writer.
+            sqlx::query("PRAGMA user_version = 2").execute(conn).await?;
+            Ok(())
+        }
+    }
+
+    impl Migrations for UpgradeAfterFirst {
+        async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+            let found: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(conn)
+                .await?;
+            if found > 1 {
+                return Err(fongo_sync_app::NewerSchema { found, known: 1 }.into());
+            }
+            Ok(found < 1)
+        }
+
+        async fn run(&self, _: &mut SqliteConnection) -> Result<(), BoxError> {
+            panic!("a newer version is already installed");
+        }
+    }
+
+    let (path, mut conn) = database("between-steps", Some(registry(vec![books()]))).await;
+    exec(
+        &mut conn,
+        "INSERT INTO books (title) VALUES ('Romola'), ('Middlemarch')",
+    )
+    .await;
+    let mut config = Config::new(options(&path), registry(vec![books()]));
+    config.collect_rows = 1;
+    let result = Library::open(config, UpgradeAfterFirst, &UpgradeAfterFirst).await;
+    assert!(
+        matches!(result, Err(OpenError::Migrations(e)) if e.is::<fongo_sync_app::NewerSchema>())
+    );
+    let replica = Replica::new(registry(vec![books()]));
+    assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 1);
+    assert_eq!(sent(&mut conn, &replica, "books", "title").await.len(), 1);
+    let opened = open(&path, registry(vec![books()]), (), &()).await.unwrap();
+    opened.library.settle().await.unwrap();
+    let titles = sent(&mut conn, &replica, "books", "title").await;
+    assert_eq!(titles.len(), 2);
+    assert!(titles.contains(&text("Romola")) && titles.contains(&text("Middlemarch")));
+}
+
+/// Even when no migration is pending, open must install the new registry
+/// on a newly synced database and leave an uninstalled one alone.
+#[tokio::test]
+async fn a_sync_change_during_a_no_migration_open_is_observed() {
+    for turn_on in [true, false] {
+        let initial = (!turn_on).then(|| registry(vec![books()]));
+        let (path, mut conn) = database("current-schema", initial).await;
+        exec(
+            &mut conn,
+            "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        )
+        .await;
+        exec(&mut conn, "INSERT INTO notes (body) VALUES ('first')").await;
+        let migrations = SyncChangedMeanwhile {
+            path: path.clone(),
+            turn_on,
+            asked: AtomicUsize::new(0),
+        };
+        let opened = open(&path, registry(vec![books(), notes()]), (), &migrations)
+            .await
+            .unwrap();
+        assert!(!opened.migrated);
+        assert!(opened.problem.is_none(), "{:?}", opened.problem);
+        assert_eq!(opened.synced, turn_on);
+        assert_eq!(capture_installed(&mut conn).await, turn_on);
+        if turn_on {
+            let replica = opened.library.replica();
+            assert_eq!(
+                sent(&mut conn, replica, "notes", "body").await,
+                [text("first")]
+            );
+            exec(&mut conn, "INSERT INTO notes (body) VALUES ('second')").await;
+            opened.library.settle().await.unwrap();
+            assert_eq!(
+                sent(&mut conn, replica, "notes", "body").await,
+                [text("first"), text("second")]
+            );
+        } else {
+            assert!(!exists(&mut conn, "table", "fongo_meta").await);
+        }
+    }
+}
+
 /// Over kernel tables of an earlier layout nothing is collected before the migrations: the
 /// suspend upgrades them whole, and the rows written before are sent once capture resumes, with
 /// what the migrations made of them.
@@ -955,6 +1478,10 @@ async fn nothing_is_collected_from_an_earlier_layout_before_the_migrations() {
     );
 }
 
+const WRITE_TWENTY: &str = "INSERT INTO books (title)
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+    SELECT 'Felix Holt' FROM n";
+
 /// Writes rows from another connection, twenty to a transaction, until told to stop.
 fn writer(path: PathBuf, stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -964,14 +1491,7 @@ fn writer(path: PathBuf, stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
             .await
             .unwrap();
         while !stop.load(Ordering::SeqCst) {
-            sqlx::query(
-                "INSERT INTO books (title)
-                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
-                 SELECT 'Felix Holt' FROM n",
-            )
-            .execute(&mut other)
-            .await
-            .unwrap();
+            exec(&mut other, WRITE_TWENTY).await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -982,6 +1502,19 @@ fn writer(path: PathBuf, stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
 /// resumes, and over kernel tables of an earlier layout, which its first steps upgrade.
 #[tokio::test]
 async fn settle_stops_at_what_waited_while_a_writer_keeps_writing() {
+    // Keep the competing connection, but don't depend on SQLite granting
+    // it the lock during a short pause. Also write twice a step's worth in
+    // each after-hook, starting at open, so the queue cannot drain.
+    struct More(tokio::sync::mpsc::Sender<()>);
+
+    impl Hooks for More {
+        async fn after(&self, conn: &mut SqliteConnection, _: &Collected) -> Result<(), BoxError> {
+            sqlx::query(WRITE_TWENTY).execute(conn).await?;
+            let _ = self.0.try_send(());
+            Ok(())
+        }
+    }
+
     for case in ["running", "suspended", "layout 5"] {
         let (path, mut conn) = database("steady", Some(registry(vec![books()]))).await;
         if case == "layout 5" {
@@ -997,30 +1530,38 @@ async fn settle_stops_at_what_waited_while_a_writer_keeps_writing() {
         let mut config = Config::new(options(&path), registry(vec![books()]));
         config.collect_rows = 10;
         config.pacer = Arc::new(Pacer::new(Duration::ZERO, Duration::from_millis(5)));
-        let opened = Library::open(config, (), &()).await.unwrap();
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        let opened = Library::open(config, More(send), &()).await.unwrap();
         assert!(opened.problem.is_none(), "{case}: {:?}", opened.problem);
         if case == "suspended" {
             opened.library.replica().suspend(&mut conn).await.unwrap();
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let writes = writer(path.clone(), stop.clone());
-        let stopped_first = {
-            let stop = stop.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                stop.swap(true, Ordering::SeqCst)
-            })
-        };
-        let settled = opened.library.settle().await.unwrap();
-        let stopped_by_settle = !stop.swap(true, Ordering::SeqCst);
-        stopped_first.abort();
+        let mut other = options(&path).connect().await.unwrap();
+        let writes = tokio::spawn(async move {
+            while receive.recv().await.is_some() {
+                exec(&mut other, WRITE_TWENTY).await;
+            }
+        });
+        let settled = tokio::time::timeout(Duration::from_secs(60), opened.library.settle())
+            .await
+            .expect("settle ran until the writer stopped")
+            .unwrap();
+        drop(opened);
         writes.await.unwrap();
-        assert!(
-            stopped_by_settle,
-            "{case}: settle ran until the writer stopped"
-        );
         assert!(settled.rows >= 199, "{case}: {settled:?}");
+        // A resume takes the whole table at once. Otherwise open left
+        // 199 rows plus 20 from its hook. Only the writer's first batch
+        // can also commit before settle takes its initial count.
+        if case != "suspended" {
+            assert!(matches!(settled.steps, 22 | 24), "{case}: {settled:?}");
+            assert!(settled.more, "{case}: {settled:?}");
+            let pending = Replica::new(registry(vec![books()]))
+                .uncollected_rows(&mut conn, usize::MAX)
+                .await
+                .unwrap();
+            assert!(pending >= 219, "{case}: {pending} pending");
+        }
     }
 }
 
@@ -1098,9 +1639,8 @@ async fn poll_then_drop(call: impl std::future::Future, polls: usize) -> bool {
     false
 }
 
-/// An open dropped wherever it waits, as by a timeout around it, leaves the library as it was
-/// before the open or as the open leaves it, never with capture suspended: what another
-/// connection writes after it is sent as written, and what the migrations rewrote never is.
+/// Dropping the open at any wait leaves the migration wholly committed
+/// or rolled back. Capture stays active and only application edits are sent.
 #[tokio::test]
 async fn an_open_dropped_part_way_leaves_the_library_as_before_or_opened() {
     for journal in ["wal", "delete"] {
@@ -1356,22 +1896,34 @@ async fn an_open_beside_a_writer_that_never_stops_sends_nothing_the_migrations_r
     let mut conn = options(&path).connect().await.unwrap();
     let replica = opened.library.replica();
     replica.collect(&mut conn).await.unwrap();
-    let sent = sent(&mut conn, replica, "books", "title").await;
+    // The writer may produce more than one page of changes. Check
+    // distinct books as well as the count, since every title is alike.
+    let outbox = replica.outbox(&mut conn, u32::MAX).await.unwrap();
+    let titles: Vec<_> = outbox
+        .changes
+        .iter()
+        .filter(|c| c.collection == "books" && c.field == "title")
+        .collect();
     let (written, rewritten): (i64, i64) =
         sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE title = 'FELIX HOLT') FROM books")
             .fetch_one(&mut conn)
             .await
             .unwrap();
     assert!(rewritten > 0);
-    assert_eq!(sent.len() as i64, written, "every row written is sent once");
-    assert!(
-        sent.iter().all(|title| *title == text("Felix Holt")),
-        "{:?}",
-        sent.iter()
-            .filter(|t| **t != text("Felix Holt"))
-            .take(3)
-            .collect::<Vec<_>>()
+    assert_eq!(
+        titles.len() as i64,
+        written,
+        "every row written is sent once"
     );
+    let distinct: std::collections::BTreeSet<_> = titles.iter().map(|c| c.gid).collect();
+    assert_eq!(
+        distinct.len(),
+        titles.len(),
+        "every book has one title write"
+    );
+    for change in titles {
+        assert_eq!(change.value, text("Felix Holt"), "{:?}", change.gid);
+    }
 }
 
 /// Sets every publisher, rewrites every title, runs `statements`, then makes the table that ends
@@ -1750,12 +2302,12 @@ async fn a_temporary_view_named_as_the_foreign_key_check_hides_no_broken_key() {
 
 /// Writes rows to `books` in the transactions of the first steps that collect before the
 /// migrations, as a writer busy while they run would, and counts the rows collected inside the
-/// migrations' transaction, once their pending is asked there.
+/// migrations' transaction, the last collection before run.
 #[derive(Clone, Default)]
 struct BusyMeanwhile {
-    asked: Arc<AtomicUsize>,
     steps: Arc<AtomicUsize>,
-    in_lock: Arc<std::sync::Mutex<Vec<usize>>>,
+    last_rows: Arc<AtomicUsize>,
+    in_lock: Arc<AtomicUsize>,
 }
 
 impl Hooks for BusyMeanwhile {
@@ -1764,9 +2316,8 @@ impl Hooks for BusyMeanwhile {
         conn: &mut SqliteConnection,
         collected: &Collected,
     ) -> Result<(), BoxError> {
-        if self.asked.load(Ordering::SeqCst) >= 2 {
-            self.in_lock.lock().unwrap().push(collected.rows);
-        } else if self.steps.fetch_add(1, Ordering::SeqCst) < 10 {
+        self.last_rows.store(collected.rows, Ordering::SeqCst);
+        if self.steps.fetch_add(1, Ordering::SeqCst) < 10 {
             sqlx::query(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5)
                  INSERT INTO books (title) SELECT 'Felix Holt' FROM n",
@@ -1780,11 +2331,12 @@ impl Hooks for BusyMeanwhile {
 
 impl Migrations for BusyMeanwhile {
     async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
         Ok(!exists(conn, "table", "shelves").await)
     }
 
     async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        self.in_lock
+            .store(self.last_rows.load(Ordering::SeqCst), Ordering::SeqCst);
         Upper::default().run(conn).await
     }
 }
@@ -1812,11 +2364,8 @@ async fn rows_written_during_the_steps_are_collected_before_the_lock_while_they_
         opened.collect_before
     );
     assert!(busy.steps.load(Ordering::SeqCst) > 10);
-    let in_lock = busy.in_lock.lock().unwrap().clone();
-    assert!(
-        in_lock.first().is_some_and(|rows| *rows <= 10),
-        "{in_lock:?}"
-    );
+    let in_lock = busy.in_lock.load(Ordering::SeqCst);
+    assert!(in_lock <= 10, "{in_lock}");
     let replica = opened.library.replica();
     replica.collect(&mut conn).await.unwrap();
     let sent = sent(&mut conn, replica, "books", "title").await;

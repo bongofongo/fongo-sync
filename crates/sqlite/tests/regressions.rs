@@ -1365,6 +1365,25 @@ async fn a_tag_grouped_by_its_key_moved_to_a_dead_shelf_lends_its_note() {
     );
     peers[2].apply(&moved).await;
     assert_eq!(peers[2].lines("SELECT note FROM tags").await, ["new"]);
+
+    peers[2].push(&mut hub).await;
+
+    // This writer still sees the shelf. The receiver must carry its late
+    // edit to the live tag even though neither tag has an alias of its own.
+    later();
+    peers[0].run("UPDATE tags SET note = 'late'").await;
+    let edit = peers[0].push(&mut hub).await;
+    assert_eq!(edit.len(), 1);
+    assert_eq!(edit[0].field, "note");
+    peers[2].apply(&edit).await;
+    assert_eq!(peers[2].lines("SELECT note FROM tags").await, ["late"]);
+    let forwarded = peers[2].push(&mut hub).await;
+    let notes: Vec<_> = forwarded.iter().filter(|c| c.field == "note").collect();
+    assert_eq!(notes.len(), 1);
+    assert_ne!(notes[0].gid, edit[0].gid);
+    assert_eq!(notes[0].clock, edit[0].clock);
+    peers[2].apply(&edit).await;
+    assert!(peers[2].push(&mut hub).await.is_empty());
 }
 
 const COVERED: &[&str] = &[
@@ -1446,6 +1465,145 @@ async fn a_cover_keyed_by_its_owner_alone_lives_by_its_owner_s_group() {
     assert!(sent.iter().all(|c| c.field != "url"), "{sent:#?}");
 }
 
+fn grouped_books() -> Registry {
+    Registry::new(vec![
+        Collection::minted("shelves", "shelves", "id").field("name"),
+        Collection::minted("books", "books", "id")
+            .owner("shelf_id", "shelves")
+            .field("title")
+            .field("isbn")
+            .together(&["title", "isbn"]),
+    ])
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_complete_grouped_edit_survives_two_books_losing_their_shelf() {
+    let (gone, here, first, second, kept) = (
+        Gid([1; 16]),
+        Gid([2; 16]),
+        Gid([3; 16]),
+        Gid([4; 16]),
+        Gid([5; 16]),
+    );
+    let initial = [
+        change("shelves", gone, DELETED, Value::Int(0), 1),
+        change("shelves", here, DELETED, Value::Int(0), 1),
+        change("books", first, "shelf_id", Value::Ref(gone), 2),
+        change("books", second, "shelf_id", Value::Ref(gone), 2),
+        change("books", kept, "shelf_id", Value::Ref(here), 2),
+        change("books", first, ALIAS, Value::Ref(kept), 3),
+        change("books", second, ALIAS, Value::Ref(kept), 3),
+    ];
+    let title = |gid| change("books", gid, "title", Value::Text("new".into()), 4);
+    let isbn = |gid| change("books", gid, "isbn", Value::Text("second".into()), 4);
+    let edit = [title(first), title(second), isbn(second)];
+    let deletion = change("shelves", gone, DELETED, Value::Int(1), 5);
+    let mut peers = make(3, SHELVED, grouped_books).await;
+    for (i, peer) in peers.iter_mut().enumerate() {
+        peer.apply(&initial).await;
+        let mut sent = Vec::new();
+        peer.push(&mut sent).await;
+        sent.clear();
+        let death = std::slice::from_ref(&deletion);
+        match i {
+            0 => {
+                peer.apply(&edit).await;
+                peer.apply(death).await;
+            }
+            1 => {
+                peer.apply(&[death, &edit].concat()).await;
+            }
+            _ => {
+                peer.apply(death).await;
+                peer.apply(&edit).await;
+            }
+        }
+        peer.push(&mut sent).await;
+        assert_eq!(sent.len(), 2, "receiver {i}: {sent:?}");
+        assert!(sent.contains(&title(kept)) && sent.contains(&isbn(kept)));
+        peer.apply(&edit).await;
+        assert!(peer.push(&mut sent).await.is_empty());
+    }
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title || ' ' || isbn FROM books").await,
+        ["new second"]
+    );
+}
+
+/// An older sender can cut a set across envelopes. One receiver gets
+/// both parts together, two get them separately after the owner
+/// deletion, and one gets forwarded copies first. A replay must not keep producing copies.
+#[tokio::test]
+async fn a_split_late_edit_reaches_the_surviving_twin_in_either_order() {
+    let (gone, here, lost, kept) = (Gid([1; 16]), Gid([2; 16]), Gid([3; 16]), Gid([4; 16]));
+    let initial = [
+        change("shelves", gone, DELETED, Value::Int(1), 4),
+        change("shelves", here, DELETED, Value::Int(0), 1),
+        change("books", lost, "shelf_id", Value::Ref(gone), 2),
+        change("books", kept, "shelf_id", Value::Ref(here), 2),
+        change("books", kept, "title", Value::Text("old".into()), 2),
+        change("books", kept, "isbn", Value::Text("first".into()), 2),
+        change("books", lost, ALIAS, Value::Ref(kept), 3),
+    ];
+    let write = [
+        change("books", lost, "title", Value::Text("new".into()), 5),
+        change("books", lost, "isbn", Value::Text("second".into()), 5),
+    ];
+    let mut peers = make(4, SHELVED, grouped_books).await;
+    for (index, peer) in peers[..3].iter_mut().enumerate() {
+        let mut sent = Vec::new();
+        peer.apply(&initial).await;
+        peer.push(&mut sent).await;
+        sent.clear();
+        if index == 0 {
+            peer.apply(&write).await;
+        } else {
+            let first = index - 1;
+            peer.apply(std::slice::from_ref(&write[first])).await;
+            peer.push(&mut sent).await;
+            peer.apply(std::slice::from_ref(&write[1 - first])).await;
+        }
+        peer.push(&mut sent).await;
+        assert_eq!(sent.len(), 2, "receiver {index}: {sent:?}");
+        for original in &write {
+            assert!(sent.contains(&Change {
+                gid: kept,
+                ..original.clone()
+            }));
+        }
+        peer.apply(&write).await;
+        assert!(peer.push(&mut sent).await.is_empty());
+    }
+    // A fourth receiver got a complete copy on the first survivor
+    // and only its title on another before it got the original edit.
+    let peer = &mut peers[3];
+    let other = Gid([5; 16]);
+    let on = |index: usize, gid| Change {
+        gid,
+        ..write[index].clone()
+    };
+    peer.apply(&initial).await;
+    peer.apply(&[
+        change("books", other, "shelf_id", Value::Ref(here), 2),
+        change("books", other, ALIAS, Value::Ref(kept), 3),
+        on(0, kept),
+        on(1, kept),
+        on(0, other),
+    ])
+    .await;
+    let mut sent = Vec::new();
+    peer.push(&mut sent).await;
+    peer.apply(&write).await;
+    assert_eq!(peer.push(&mut sent).await, [on(1, other)]);
+    peer.apply(&write).await;
+    assert!(peer.push(&mut sent).await.is_empty());
+    assert_eq!(
+        same_everywhere(&mut peers, "SELECT title || ' ' || isbn FROM books").await,
+        ["new second"]
+    );
+}
+
 /// A replica retitles its book while it knows of no twin, and is never heard from again. Two
 /// replicas take the book and a twin made elsewhere and make them one; a replica that took the
 /// book's shelf alone deletes it, so the book dies with its owner, and then takes both books.
@@ -1453,7 +1611,6 @@ async fn a_cover_keyed_by_its_owner_alone_lives_by_its_owner_s_group() {
 /// news. It is the latest write to the group, which shows it only if a write reaching a member
 /// already dead moves on.
 #[tokio::test]
-#[ignore = "reproduction: a write reaching a member already dead stays there; not built"]
 async fn a_title_reaching_its_book_once_dead_is_shown_by_the_twin() {
     for apart in [true, false] {
         let mut hub = Vec::new();
@@ -3632,8 +3789,9 @@ async fn a_value_a_table_or_its_triggers_refuse_is_held_and_everything_else_appl
     let schema = [
         "CREATE TABLE books (id INTEGER PRIMARY KEY,
                              title TEXT CHECK (title IS NULL OR typeof(title) = 'text'))",
+        "CREATE TABLE attempted (title TEXT)",
         "CREATE TRIGGER boom AFTER UPDATE OF title ON books WHEN NEW.title = 'boom'
-         BEGIN SELECT json('{'); END",
+         BEGIN INSERT INTO attempted VALUES (NEW.title); SELECT json('{'); END",
         "CREATE TABLE tags (
             book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
             tag TEXT NOT NULL,
@@ -3670,6 +3828,41 @@ async fn a_value_a_table_or_its_triggers_refuse_is_held_and_everything_else_appl
         change("tags", tag, "tag", Value::Blob(vec![1, 2, 3]), SOON),
         change("books", three, "title", Value::Text("fine".into()), SOON),
     ];
+    // A failed trigger that already wrote must roll back the entire apply.
+    // Make the counted write independent of capture trigger ordering.
+    let receiver = &mut peers[1];
+    let before = receiver.replica.inspect(&mut receiver.conn).await.unwrap();
+    let result = receiver.replica.apply(&mut receiver.conn, &batch).await;
+    assert!(
+        matches!(
+            result,
+            Err(fongo_sync_sqlite::Error::Sqlite {
+                code: libsqlite3_sys::SQLITE_ERROR,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        receiver.replica.inspect(&mut receiver.conn).await.unwrap(),
+        before
+    );
+    assert_eq!(receiver.int("SELECT count(*) FROM attempted").await, 0);
+    assert_eq!(
+        receiver
+            .lines("SELECT title FROM books ORDER BY title")
+            .await,
+        ["one", "three", "two"]
+    );
+
+    // With the same error before any writes, only the refused rows wait.
+    receiver.run("DROP TRIGGER boom").await;
+    receiver
+        .run(
+            "CREATE TRIGGER boom BEFORE UPDATE OF title ON books WHEN NEW.title = 'boom'
+         BEGIN SELECT json('{'); END",
+        )
+        .await;
     let applied = peers[1].apply(&batch).await;
     assert_eq!(applied.waiting, 3, "{:#?}", applied.held);
     assert_eq!(

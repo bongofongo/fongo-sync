@@ -53,6 +53,22 @@ pub trait FileStore: Send + Sync {
         token: &PartialToken,
     ) -> impl Future<Output = Result<Self::Partial, StoreError>> + Send;
 
+    /// Opens a partial file only to read it during recovery. Return `None` if
+    /// it has gone away, including when another run already accepted it.
+    /// Filesystem stores should open without creating and map only a missing
+    /// file to `None`. The client never writes through this handle.
+    ///
+    /// The default calls [`Self::partial`] for compatibility. If that creates
+    /// an empty file for an already accepted token, a concurrent repeat of
+    /// [`Self::accept`] must still leave the stored file intact.
+    fn reopen_partial(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> impl Future<Output = Result<Option<Self::Partial>, StoreError>> + Send {
+        async move { self.partial(file, token).await.map(Some) }
+    }
+
     /// Makes the partial file `token` names the stored `file`. Atomic and durable on return, such
     /// as a rename after a sync: afterwards [`FileStore::open`] gives these bytes. The run that
     /// calls this holds no handle to the partial file, and nothing writes it any more; another
@@ -80,7 +96,7 @@ pub trait FileStore: Send + Sync {
 /// A file's bytes, read in order.
 pub trait FileReader {
     /// Reads into `buf` from where the last read stopped, returning how many bytes it read; 0 at
-    /// the end.
+    /// the end. Short reads are allowed. A count above `buf.len()` is a store error.
     fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = Result<usize, StoreError>> + Send;
 }
 
@@ -90,6 +106,7 @@ pub trait PartialFile {
     fn length(&mut self) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Reads into `buf` from `at`, returning how many bytes it read; 0 at the end.
+    /// Short reads are allowed. A count above `buf.len()` is a store error.
     fn read_at(
         &mut self,
         at: u64,

@@ -9,6 +9,7 @@
 //! candidate to retire, which the settle phase judges again from one read of the state.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 use fongo_sync_protocol::api::{
     BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities, CompleteBlob, CompleteBlobs, ErrorCode,
@@ -25,7 +26,7 @@ use crate::begin::writing;
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::files::{self, id_limit};
-use crate::queue::{self, FileRefusal, Leased, Queue, Queued};
+use crate::queue::{self, FileRefusal, Leased, Queue, Queued, Retry, UploadEnd};
 use crate::rpc::{Body, Rpc, json};
 use crate::state;
 use crate::store::{FileReader, FileStore};
@@ -35,12 +36,10 @@ use crate::transport::{Method, Transport};
 pub(crate) const DAY: u64 = 86_400;
 /// Bytes read from the store at a time.
 pub(crate) const READ_LEN: usize = 1 << 16;
-/// Lists of contents the state refers to that one upload run looks at, each as long as the server
-/// takes in one query.
+/// Lists of contents the state refers to that one upload run looks at.
 const NAMED_LISTS: usize = 4;
-/// Rows a run reads from its queue at a time, at least, once files the store cannot serve now
-/// took the place of others: however few are left to take, such files are passed over in
-/// batches.
+/// Maximum queue rows buffered at a time, even when the app requests
+/// every file. After skipping unavailable files, keep reading in batches.
 pub(crate) const READ_ON: usize = 100;
 
 /// What one [`upload`] or [`crate::download`] run did.
@@ -70,8 +69,8 @@ pub struct TransferReport {
 /// What became of one file.
 pub(crate) enum Outcome {
     Done,
-    /// Set aside until the given time, with the refusal to show, if any.
-    Park(Option<FileRefusal>, u64),
+    /// Set aside for retry, with the refusal to show, if any.
+    Park(Option<FileRefusal>, Retry),
     /// A refusal for the whole library.
     Stop(FileRefusal),
     /// Another run holds the file now: left to it, nothing written.
@@ -141,6 +140,17 @@ pub(crate) fn store_error(error: crate::store::StoreError) -> Error {
     Error::Store(error)
 }
 
+/// Reject an impossible count before indexing the buffer or treating the
+/// contents as damaged. A store read error preserves a durable partial.
+pub(crate) fn read_count(n: usize, limit: usize) -> Result<usize, Error> {
+    if n > limit {
+        return Err(Error::Store(crate::store::StoreError::new(
+            "file store reported more bytes than the read buffer holds",
+        )));
+    }
+    Ok(n)
+}
+
 /// Runs `f` in a transaction of its own, which takes the write lock first ([`writing`]).
 pub(crate) async fn write<F, R>(conn: &mut SqliteConnection, f: F) -> Result<R, Error>
 where
@@ -204,7 +214,11 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Run<'_, T, N> {
     /// The ids of `ids` the server holds complete, asked in lists it takes.
     pub(crate) async fn complete(&self, ids: &[BlobId]) -> Result<HashSet<BlobId>, Error> {
         let mut out = HashSet::new();
-        for list in ids.chunks(id_limit(&self.caps)) {
+        // Ask once per content even if several references name it.
+        let mut seen = HashSet::new();
+        let unique: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        drop(seen);
+        for list in unique.chunks(id_limit(&self.caps)) {
             let body = serde_json::to_vec(&BlobIds { ids: list.to_vec() })
                 .map_err(|_| Error::MalformedResponse("unserialisable"))?;
             let body = match self
@@ -216,15 +230,16 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Run<'_, T, N> {
             };
             let complete: CompleteBlobs =
                 json(&body, "a query's answer is not the documented JSON")?;
-            out.extend(complete.complete);
+            // An unsolicited id must never authorize deleting a local copy.
+            let requested: HashSet<_> = list.iter().copied().collect();
+            out.extend(
+                complete
+                    .complete
+                    .into_iter()
+                    .filter(|id| requested.contains(id)),
+            );
         }
         Ok(out)
-    }
-
-    /// When a file parked with `tries` tries before this one may be tried again, waiting at most
-    /// `cap` seconds.
-    pub(crate) fn backoff(&self, tries: i64, cap: u64) -> u64 {
-        self.now() + queue::backoff(tries + 1, cap)
     }
 
     /// How long a blob begun with another shape may keep its record.
@@ -248,6 +263,16 @@ pub(crate) async fn begin<'a, T: Transport, N: Fn() -> u64 + Sync>(
         state::ensure(tx, library).await
     })
     .await?;
+    contact(replica, transport, credentials, now).await
+}
+
+async fn contact<'a, T: Transport, N: Fn() -> u64 + Sync>(
+    replica: &'a Replica,
+    transport: &'a T,
+    credentials: &'a Credentials,
+    now: &'a N,
+) -> Result<Run<'a, T, N>, Error> {
+    let library = credentials.library_id();
     let rpc = Rpc { transport, now };
     let caps = rpc.capabilities().await?;
     let token = random_request_nonce().map_err(|_| Error::Randomness)?;
@@ -272,6 +297,73 @@ fn fetch_digest(replica: &Replica) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
+/// The fetch modes a transfer observed in this library. Check them with
+/// the write lock held before applying a page or taking a queued download.
+pub(crate) struct FetchModes {
+    digest: Vec<u8>,
+    resets: i64,
+}
+
+impl FetchModes {
+    /// None if another transfer changed modes or the library was reset.
+    pub(crate) async fn pending(
+        &self,
+        tx: &mut SqliteConnection,
+        library: LibraryId,
+    ) -> Result<Option<i64>, Error> {
+        Ok(sqlx::query_scalar(
+            "SELECT rescan FROM main.fongo_client_state
+              WHERE library = ? AND fetch_digest = ? AND resets = ?",
+        )
+        .bind(&library.0[..])
+        .bind(&self.digest[..])
+        .bind(self.resets)
+        .fetch_optional(tx)
+        .await?)
+    }
+}
+
+/// Uploads and downloads set the device's fetch modes in their first write.
+/// A slow capabilities response must not put an older registry back in force.
+/// A failed request leaves the walk pending for a later transfer.
+pub(crate) async fn begin_transfer<'a, T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+    conn: &mut SqliteConnection,
+    replica: &'a Replica,
+    transport: &'a T,
+    credentials: &'a Credentials,
+    store: &S,
+    now: &'a N,
+    queue: Queue,
+) -> Result<(Run<'a, T, N>, FetchModes), Error> {
+    let (library, digest) = (credentials.library_id(), fetch_digest(replica));
+    let (walk, resets) = write(conn, async |tx: &mut SqliteConnection| {
+        state::ensure(tx, library).await?;
+        queue.index_transfer_order(tx).await?;
+        queue::correct_retries(tx, queue, library, now()).await?;
+        sqlx::query(
+            "UPDATE main.fongo_client_state SET rescan = 1, fetch_digest = ?1
+              WHERE library = ?2 AND fetch_digest IS NOT ?1",
+        )
+        .bind(&digest[..])
+        .bind(&library.0[..])
+        .execute(&mut *tx)
+        .await?;
+        let pending: (i64, i64) =
+            sqlx::query_as("SELECT rescan, resets FROM main.fongo_client_state WHERE library = ?")
+                .bind(&library.0[..])
+                .fetch_one(&mut *tx)
+                .await?;
+        Ok(pending)
+    })
+    .await?;
+    let observed = FetchModes { digest, resets };
+    let run = contact(replica, transport, credentials, now).await?;
+    if run.caps.blobs && walk != 0 {
+        rescan(&run, conn, store, &observed).await?;
+    }
+    Ok((run, observed))
+}
+
 /// Walks the state's references into the contents the state refers to and the download queue
 /// while the tables say to: after an upgrade from a layout that kept no queues, and whenever the
 /// registry's fetch modes differ from those of the last walk. A file fetched automatically that
@@ -282,29 +374,16 @@ fn fetch_digest(replica: &Replica) -> Vec<u8> {
 /// walked into the contents alone, without opening a file. A walk cut short begins again. The
 /// listing is not a snapshot, so a file referred to throughout can be missed in a narrow race; it
 /// is then moved only once an operation reports it or a claim finds it missing.
-pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
+    observed: &FetchModes,
 ) -> Result<(), Error> {
-    let (library, digest) = (run.library, fetch_digest(run.replica));
-    let walk = write(conn, async |tx: &mut SqliteConnection| {
-        sqlx::query(
-            "UPDATE main.fongo_client_state SET rescan = 1, fetch_digest = ?1
-              WHERE library = ?2 AND fetch_digest IS NOT ?1",
-        )
-        .bind(&digest[..])
-        .bind(&library.0[..])
-        .execute(&mut *tx)
-        .await?;
-        let rescan: i64 =
-            sqlx::query_scalar("SELECT rescan FROM main.fongo_client_state WHERE library = ?")
-                .bind(&library.0[..])
-                .fetch_one(&mut *tx)
-                .await?;
-        Ok(rescan)
-    })
-    .await?;
+    let library = run.library;
+    let Some(walk) = observed.pending(conn, library).await? else {
+        return Ok(());
+    };
     if walk == 0 {
         return Ok(());
     }
@@ -331,24 +410,29 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             }
         }
         let now = run.now();
-        write(conn, async |tx: &mut SqliteConnection| {
+        let last = page.next.is_none();
+        let applied = write(conn, async |tx: &mut SqliteConnection| {
+            // A newer walk may already have removed unwanted files while we
+            // waited on the store. Never restore them from a stale page.
+            if observed.pending(tx, library).await? != Some(walk) {
+                return Ok(false);
+            }
             files::add_named(tx, library, &files, false, now).await?;
-            queue::add(tx, Queue::Downloads, library, &down, now, false).await
+            queue::add(tx, Queue::Downloads, library, &down, now, false).await?;
+            if last {
+                sqlx::query("UPDATE main.fongo_client_state SET rescan = 0 WHERE library = ?")
+                    .bind(&library.0[..])
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Ok(true)
         })
         .await?;
-        match page.next {
-            Some(next) => from = Some(next),
-            None => break,
+        if last || !applied {
+            return Ok(());
         }
+        from = page.next;
     }
-    write(conn, async |tx: &mut SqliteConnection| {
-        sqlx::query("UPDATE main.fongo_client_state SET rescan = 0 WHERE library = ?")
-            .bind(&library.0[..])
-            .execute(&mut *tx)
-            .await?;
-        Ok(())
-    })
-    .await
 }
 
 /// Uploads, from `store`, up to `max_files` of the files due in the upload queue, oldest first:
@@ -370,26 +454,30 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// upload, such as one it named without its bytes or one of a device removed before it uploaded,
 /// is not lost while this device holds it. It asks the server about each content the state refers
 /// to in the next run after it is named anew and again a day after it last asked, in lists of at
-/// most [`Capabilities::max_query_ids`], whatever the store holds and whatever is queued, and
-/// queues those the server lacks that the store holds; a file queued already keeps its wait and
+/// most 1,000 ids or the smaller [`Capabilities::max_query_ids`]. The lists are independent of
+/// what the store holds and what is queued. It queues those the server lacks that the store
+/// holds. A file queued already keeps its wait and
 /// its refusal, and one the server holds is done. An upload queued only so is forgotten once the
 /// store no longer holds its file or the state no longer refers to it, as it was not this device
 /// that named it.
 ///
 /// Those lists are all it asks the server about which contents it holds, so that what it asks never
-/// depends on what the store holds or what waits in the queue. A file due whose content the look
-/// asked about goes by that answer. One only the look queued whose content is due to be asked about
+/// depends on what the store holds or what waits in the queue. A positive reply clears only the upload
+/// seen when asking. A new or renewed upload for that content waits for the next run.
+/// One only the look queued whose content is due to be asked about
 /// again waits for the run whose look asks about it, as the lists take contents in the order they
-/// came due. Any other is tried without asking, as the look drops the upload of each content it
-/// finds the server holds, its store lookup and its size checked first, so that a file it does not
+/// came due. Any other is tried without asking, its store lookup and its size checked first, so that a file it does not
 /// hold, or holds and cannot send, sends nothing. The server learns that this device holds a file
 /// only when it starts to send it, which it does for a file the server lacked when the look last
 /// asked about it, and, without asking, for one the server may hold complete already: one the look
 /// asked about less than a day before, one this device queued as it sealed it or as a claim found
 /// it missing, whose claim already named it to the server, or one queued under an earlier layout.
 ///
-/// One run at a time works on a file, across connections and processes: a run that finds another
-/// holding it leaves it alone. A store failure, or an answer this build does not expect, about
+/// A run leaves a file alone while another run holds its lease, across connections
+/// and processes. If a stalled upload finishes after a takeover, it leaves the
+/// replacement's queue entry intact.
+///
+/// A store failure, or an answer this build does not expect, about
 /// one file sets that file aside with the same backoff, and the run goes on with the next; a
 /// file the store cannot serve now ([`crate::StoreError::not_now`]) is left due as it was, and
 /// the run takes the next in its place. It
@@ -404,6 +492,8 @@ pub(crate) async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
 /// request that failed never left this device: an earlier request of the same call may have reached
 /// the server and been acted on. Treat it as any other transport failure.
+///
+/// Requires a connection with no open transaction. See [`crate::check_connection`].
 #[allow(clippy::too_many_arguments)]
 pub async fn upload<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
@@ -414,7 +504,17 @@ pub async fn upload<T: Transport, S: FileStore>(
     now: impl Fn() -> u64 + Sync,
     max_files: usize,
 ) -> Result<TransferReport, Error> {
-    let run = begin(conn, replica, transport, credentials, &now).await?;
+    crate::check_connection(conn).await?;
+    let (run, _) = begin_transfer(
+        conn,
+        replica,
+        transport,
+        credentials,
+        store,
+        &now,
+        Queue::Uploads,
+    )
+    .await?;
     let mut report = TransferReport {
         offered: run.caps.blobs,
         ..TransferReport::default()
@@ -422,11 +522,10 @@ pub async fn upload<T: Transport, S: FileStore>(
     if !run.caps.blobs {
         return Ok(report);
     }
-    rescan(&run, conn, store).await?;
     let (asked, done) = heal(&run, conn, store).await?;
     report.done += done;
     let (library, token) = (run.library, &run.token);
-    let (mut taken, mut after, mut read) = (0, None, max_files);
+    let (mut taken, mut after, mut read) = (0, None, max_files.min(READ_ON));
     'run: while taken < max_files {
         let rows = queue::due(
             conn,
@@ -447,6 +546,11 @@ pub async fn upload<T: Transport, S: FileStore>(
             // queued it and its content is due to be asked about again, as one beyond this run's
             // lists is: it waits for the run whose look asks about it.
             let answer = asked.get(&run.id(&row.file)).copied();
+            // The look already cleared matching uploads. A positive reply cannot
+            // discharge a newer upload or one that another run held.
+            if answer == Some(true) {
+                continue;
+            }
             if answer.is_none() && row.heal && due_to_look(&run, conn, &row.file).await? {
                 continue;
             }
@@ -458,22 +562,15 @@ pub async fn upload<T: Transport, S: FileStore>(
                 }
                 Leased::Gone => continue,
             }
-            let outcome = if answer == Some(true) {
-                Outcome::Done
-            } else {
-                match upload_one(&run, conn, store, row, &mut report).await {
-                    Ok(outcome) => outcome,
-                    Err(error) if not_now(&error) => Outcome::Away,
-                    Err(error) if file_failure(&error) => {
-                        Outcome::Park(None, run.backoff(row.tries, DAY))
-                    }
-                    Err(error) => {
-                        // A run that ends lets the file go at once; one dropped holds it until
-                        // its lease runs out.
-                        let _ =
-                            queue::release(conn, Queue::Uploads, library, &row.file, token).await;
-                        return Err(error);
-                    }
+            let outcome = match upload_one(&run, conn, store, row, &mut report).await {
+                Ok(outcome) => outcome,
+                Err(error) if not_now(&error) => Outcome::Away,
+                Err(error) if file_failure(&error) => Outcome::Park(None, Retry::Backoff),
+                Err(error) => {
+                    // A run that ends lets the file go at once; one dropped holds it until
+                    // its lease runs out.
+                    let _ = queue::release(conn, Queue::Uploads, library, &row.file, token).await;
+                    return Err(error);
                 }
             };
             match outcome {
@@ -491,14 +588,24 @@ pub async fn upload<T: Transport, S: FileStore>(
                 // again where it holds it then.
                 Outcome::Park(Some(FileRefusal::NotHeld), _) if row.heal => {
                     write(conn, async |tx: &mut SqliteConnection| {
-                        queue::forget(tx, library, row, token).await
+                        queue::finish_upload(tx, library, row, token, UploadEnd::Missing).await
                     })
                     .await?;
                 }
-                Outcome::Park(refusal, until) => {
+                Outcome::Park(refusal, retry) => {
                     report.parked += 1;
                     write(conn, async |tx: &mut SqliteConnection| {
-                        queue::park(tx, Queue::Uploads, library, row, refusal, until, token).await
+                        queue::park(
+                            tx,
+                            Queue::Uploads,
+                            library,
+                            row,
+                            refusal,
+                            run.now(),
+                            retry,
+                            token,
+                        )
+                        .await
                     })
                     .await?;
                 }
@@ -515,7 +622,7 @@ pub async fn upload<T: Transport, S: FileStore>(
         if rows.len() < read {
             break;
         }
-        read = (max_files - taken).max(id_limit(&run.caps).min(READ_ON));
+        read = (max_files - taken).clamp(id_limit(&run.caps).min(READ_ON), READ_ON);
     }
     report.waiting = queue::count_due(conn, Queue::Uploads, library, run.now()).await?;
     Ok(report)
@@ -531,8 +638,8 @@ pub async fn upload<T: Transport, S: FileStore>(
 /// longer refers to; asks the server about the
 /// rest; queues for upload, as only this look does, those it lacks that no upload covers and that
 /// the store holds or cannot answer for now or at all, unless the state stopped referring to them
-/// meanwhile; and drops each upload, no other run holding it, of a content the server holds, as an
-/// upload done is dropped.
+/// meanwhile; and drops uploads the server holds complete if still queued at the same version
+/// and free of another run's lease.
 ///
 /// What it asks the server follows the state alone, never what the store holds nor what is queued,
 /// so the server learns nothing of what this device holds or lets go of from it. So the server is
@@ -549,9 +656,9 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let clock = run.now();
     let limit = id_limit(&run.caps).saturating_mul(NAMED_LISTS);
     // Two bounded reads of the index, so the look never reads every content due.
-    let rows: Vec<(Vec<u8>, i64, i64, bool)> = sqlx::query_as(
+    let rows: Vec<(Vec<u8>, i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT hash, size, checked_at,
-                EXISTS (SELECT 1 FROM main.fongo_client_uploads u
+                (SELECT u.added FROM main.fongo_client_uploads u
                          WHERE u.library = ?1 AND u.hash = n.hash AND u.size = n.size)
            FROM (SELECT * FROM (SELECT hash, size, checked_at FROM main.fongo_client_named
                                  WHERE library = ?1 AND checked_at <= ?2
@@ -597,13 +704,13 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let (mut missing, mut held) = (Vec::new(), Vec::new());
     for (&(file, _, queued), id) in looked.iter().zip(&ids) {
         if complete.contains(id) {
-            if queued {
-                held.push(file);
+            if let Some(added) = queued {
+                held.push((file, added));
             }
             continue;
         }
         // One the store cannot answer for is left to the upload, which tries it again.
-        if !queued && !matches!(store.open(&file).await, Ok(None)) {
+        if queued.is_none() && !matches!(store.open(&file).await, Ok(None)) {
             missing.push(file);
         }
     }
@@ -631,8 +738,8 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             .collect();
         queue::add_heals(tx, library, &missing, now).await?;
         let mut done = Vec::new();
-        for file in &held {
-            if queue::complete(tx, library, file, now).await? {
+        for &(file, added) in &held {
+            if queue::complete(tx, library, &file, added, now).await? {
                 done.push(file.hash);
             }
         }
@@ -713,7 +820,7 @@ async fn uploaded<T: Transport, N: Fn() -> u64 + Sync>(
 ) -> Result<(), Error> {
     let (library, replica, now, token) = (run.library, run.replica, run.now(), &run.token);
     write(conn, async |tx: &mut SqliteConnection| {
-        queue::done(tx, library, row, token).await?;
+        queue::finish_upload(tx, library, row, token, UploadEnd::Complete).await?;
         if replica.refers(tx, &[row.file.hash]).await? == [false] {
             files::add_candidates(tx, library, &[row.file.hash], now).await?;
         }
@@ -731,33 +838,35 @@ fn refusal_of_begin<T: Transport, N: Fn() -> u64 + Sync>(
         return Ok(Outcome::Stop(refusal));
     }
     match code {
-        ErrorCode::BlobTooLarge => Ok(Outcome::Park(Some(FileRefusal::TooLarge), run.now() + DAY)),
+        ErrorCode::BlobTooLarge => Ok(Outcome::Park(
+            Some(FileRefusal::TooLarge),
+            Retry::After(DAY),
+        )),
         // Another shape was begun, by a device holding other bytes under this reference: its
         // record is dropped once idle.
-        ErrorCode::BlobMismatch => Ok(Outcome::Park(None, run.now() + run.incomplete_wait())),
+        ErrorCode::BlobMismatch => Ok(Outcome::Park(None, Retry::After(run.incomplete_wait()))),
         code => Err(refused(code)),
     }
 }
 
-/// Reads the next piece of the file into the sealer, taking every chunk it gives out. Returns
-/// false once the reader is at its end.
+/// Feed directly from the read buffer. A short read can straddle a chunk
+/// boundary, so retain its unread tail until the caller takes the full chunk.
 async fn feed<R: FileReader>(
     reader: &mut R,
     sealer: &mut FileSealer,
     buf: &mut [u8],
-    pending: &mut Vec<u8>,
+    pending: &mut Range<usize>,
 ) -> Result<bool, Error> {
-    if pending.is_empty() {
-        let n = reader.read(buf).await.map_err(store_error)?;
+    if Range::is_empty(pending) {
+        let n = read_count(reader.read(buf).await.map_err(store_error)?, buf.len())?;
         if n == 0 {
             return Ok(false);
         }
-        pending.extend_from_slice(&buf[..n]);
+        *pending = 0..n;
     }
-    if let Ok(took) = sealer.feed(pending) {
-        pending.drain(..took);
-    } else {
-        pending.clear();
+    // A failed sealer reports the same error when the caller asks for a chunk.
+    if let Ok(took) = sealer.feed(&buf[pending.clone()]) {
+        pending.start += took;
     }
     Ok(true)
 }
@@ -770,13 +879,13 @@ async fn upload_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     report: &mut TransferReport,
 ) -> Result<Outcome, Error> {
     let file = row.file;
-    let not_held = Outcome::Park(Some(FileRefusal::NotHeld), run.backoff(row.tries, DAY));
+    let not_held = Outcome::Park(Some(FileRefusal::NotHeld), Retry::Backoff);
     // Kept while the store lacks the bytes, whatever this device's state names now: a reference
     // it sent may be named elsewhere, and the bytes may still arrive.
-    if store.open(&file).await.map_err(store_error)?.is_none() {
+    let Some(reader) = store.open(&file).await.map_err(store_error)? else {
         return Ok(not_held);
-    }
-    let too_large = Outcome::Park(Some(FileRefusal::TooLarge), run.now() + DAY);
+    };
+    let too_large = Outcome::Park(Some(FileRefusal::TooLarge), Retry::After(DAY));
     let Ok(layout) = file.layout() else {
         return Ok(too_large);
     };
@@ -785,40 +894,38 @@ async fn upload_one<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         return Ok(too_large);
     }
     if info.chunks == 1 {
-        return upload_whole(run, store, row, info, report).await;
+        return upload_whole(run, reader, row, info, report).await;
     }
     // A begin that finds no upload, or a `complete` short of chunks, begins again once; a
     // `complete` that finds other chunks than this device sealed begins again once, sending every
     // chunk.
+    let mut first = Some(reader);
     let (mut restarts, mut trust) = (0, true);
     loop {
-        match upload_chunks(run, conn, store, row, info, trust, report).await? {
+        match upload_chunks(run, conn, store, first.take(), row, info, trust, report).await? {
             Chunked::Outcome(outcome) => return Ok(outcome),
             Chunked::Again if restarts < 1 => restarts += 1,
             Chunked::Distrust if trust => trust = false,
             Chunked::Again | Chunked::Distrust => {
-                return Ok(Outcome::Park(None, run.backoff(row.tries, DAY)));
+                return Ok(Outcome::Park(None, Retry::Backoff));
             }
         }
     }
 }
 
 /// Uploads a one-chunk file in one request.
-async fn upload_whole<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
+async fn upload_whole<T: Transport, N: Fn() -> u64 + Sync, R: FileReader>(
     run: &Run<'_, T, N>,
-    store: &S,
+    mut reader: R,
     row: &Queued,
     info: BlobInfo,
     report: &mut TransferReport,
 ) -> Result<Outcome, Error> {
     let file = row.file;
-    let not_held = Outcome::Park(Some(FileRefusal::NotHeld), run.backoff(row.tries, DAY));
-    let Some(mut reader) = store.open(&file).await.map_err(store_error)? else {
-        return Ok(not_held);
-    };
+    let not_held = Outcome::Park(Some(FileRefusal::NotHeld), Retry::Backoff);
     let mut sealer = FileSealer::new(run.credentials.library(), file)
         .map_err(|_| refused(ErrorCode::Internal))?;
-    let (mut buf, mut pending) = (vec![0; READ_LEN], Vec::new());
+    let (mut buf, mut pending) = (vec![0; READ_LEN], 0..0);
     let mut chunk = None;
     loop {
         match sealer.next_chunk() {
@@ -830,6 +937,7 @@ async fn upload_whole<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             break;
         }
     }
+    drop(reader);
     match sealer.next_chunk() {
         Ok(Some(c)) => chunk = Some(c),
         Ok(None) => {}
@@ -873,6 +981,7 @@ async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
+    first: Option<S::Reader>,
     row: &Queued,
     info: BlobInfo,
     trust: bool,
@@ -880,10 +989,7 @@ async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 ) -> Result<Chunked, Error> {
     let file = row.file;
     let id = run.id(&file);
-    let not_held = Chunked::Outcome(Outcome::Park(
-        Some(FileRefusal::NotHeld),
-        run.backoff(row.tries, DAY),
-    ));
+    let not_held = Chunked::Outcome(Outcome::Park(Some(FileRefusal::NotHeld), Retry::Backoff));
     let body = serde_json::to_vec(&info).map_err(|_| Error::MalformedResponse("unserialisable"))?;
     let state = match run
         .post(Route::Blob(run.library, id), Body::Json(body))
@@ -900,13 +1006,19 @@ async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     } else {
         BTreeMap::new()
     };
-    let Some(mut reader) = store.open(&file).await.map_err(store_error)? else {
-        return Ok(not_held);
+    // The first attempt already opened the file to check availability.
+    // Restart from byte zero only if the server still needs the upload.
+    let mut reader = match first {
+        Some(reader) => reader,
+        None => match store.open(&file).await.map_err(store_error)? {
+            Some(reader) => reader,
+            None => return Ok(not_held),
+        },
     };
     let mut sealer = FileSealer::new(run.credentials.library(), file)
         .map_err(|_| refused(ErrorCode::Internal))?;
     let mut digest = BlobDigest::new(info.chunks);
-    let (mut buf, mut pending) = (vec![0; READ_LEN], Vec::new());
+    let (mut buf, mut pending) = (vec![0; READ_LEN], 0..0);
     let mut more = true;
     loop {
         let chunk = match sealer.next_chunk() {
@@ -944,6 +1056,7 @@ async fn upload_chunks<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             },
         }
     }
+    drop(reader);
     if sealer.finish().is_err() {
         return Ok(not_held);
     }

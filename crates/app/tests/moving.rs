@@ -199,6 +199,7 @@ enum Stop {
 /// An [`IdentityFile`] that can be made to fail where a move is to stop.
 struct Stopping {
     file: IdentityFile,
+    next_unavailable: AtomicBool,
     stop: Mutex<Option<Stop>>,
 }
 
@@ -206,6 +207,7 @@ impl Stopping {
     fn new(dir: &Path, keys: &Arc<Keys>) -> Stopping {
         Stopping {
             file: IdentityFile::new(dir).with_keychain(keys.clone()),
+            next_unavailable: AtomicBool::new(false),
             stop: Mutex::new(None),
         }
     }
@@ -229,6 +231,9 @@ impl CredentialStore for Stopping {
     }
 
     async fn load_next(&self) -> Result<Option<Identity>, BoxError> {
+        if self.next_unavailable.load(Ordering::SeqCst) {
+            return Err("destination is temporarily unavailable".into());
+        }
         self.file.load_next().await
     }
 
@@ -683,6 +688,270 @@ async fn a_move_stopped_before_it_commits_syncs_nothing_with_the_new_library() {
             assert_eq!(d.notes().await, ["Dorothea reads Casaubon"], "{stop:?}");
         }
     }
+}
+
+/// A transient error reading the destination must not turn the old server's
+/// refusal into a permanent stop. The next automatic attempt finishes the move.
+#[tokio::test]
+async fn an_unavailable_destination_retries_after_the_old_library_is_deleted() {
+    use fongo_sync_app::{Due, IfDue, Scheduler};
+    use std::sync::atomic::AtomicI64;
+
+    for stop in [Stop::Registered, Stop::Moved] {
+        let server = Server::default();
+        let (a, _b) = pair(&server, "retry-destination").await;
+        let from = a.on().await;
+        delete(&server, &a).await;
+        a.stopped_at(&server, stop).await;
+        let to = a.next().await.credentials.library_id();
+        let clock = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let scheduler = Scheduler::new(&a.dir, from, "1.0").with_clock({
+            let clock = clock.clone();
+            move || clock.load(Ordering::Relaxed)
+        });
+        let mut conn = a.conn().await;
+        let replica = a.library.replica();
+        a.store.next_unavailable.store(true, Ordering::SeqCst);
+        let failed = scheduler
+            .sync_if_due(&mut conn, replica, async |_| {
+                a.library
+                    .sync_stored(&server, &a.store, || server.time(), &mut ())
+                    .await
+            })
+            .await;
+        let due = scheduler
+            .schedule(&mut conn, replica)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(due.why, Some(Due::Retry), "{stop:?}");
+        assert!(
+            matches!(&failed, Err(SyncError::Identity(e)) if matches!(e.as_ref(), MembershipError::Store(_))),
+            "{failed:?}"
+        );
+        assert_eq!(a.on().await, from);
+        a.store.next_unavailable.store(false, Ordering::SeqCst);
+        assert_eq!(a.next().await.credentials.library_id(), to);
+        clock.store(due.next_at.unwrap(), Ordering::Relaxed);
+        let result = scheduler
+            .sync_if_due(&mut conn, replica, async |_| {
+                a.library
+                    .sync_stored(&server, &a.store, || server.time(), &mut ())
+                    .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(result, IfDue::Ran(synced) if synced.moved_to == Some(to)));
+        scheduler.anew(to).await;
+        assert_eq!(a.on().await, to);
+        assert!(!a.next_file().exists());
+        assert_eq!(server.libraries().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_limited_stored_sync_is_due_again_and_resumes_after_restart() {
+    use fongo_sync_app::{Due, IfDue, Scheduler};
+
+    let server = Server::default();
+    let a = shelf("scheduled-source", &["Middlemarch"]).await;
+    let b = shelf("scheduled-reader", &[]).await;
+    let first = a.create(&server).await;
+    let id = first.credentials.library_id();
+    b.join(&server, &first.credentials.recovery_code()).await;
+    a.sync(&server).await.unwrap();
+    for _ in server.log_len()..1_001 {
+        server.append_raw(&[0; 8]);
+    }
+    server.page_batches(1);
+    let scheduler = Scheduler::new(&b.dir, id, "1");
+    let limited = b.library.with_round_limit(1);
+    let outcome = limited
+        .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, IfDue::Ran(ref synced) if synced.needs_another_round()),
+        "{outcome:?}"
+    );
+    let mut conn = b.conn().await;
+    let next = scheduler
+        .schedule(&mut conn, b.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Notified));
+    drop(scheduler);
+
+    // The in-memory notification is gone. An opening sync still resumes
+    // from the saved cursor, including the one-page verification read.
+    let reopened = Scheduler::new(&b.dir, id, "1");
+    let next = reopened
+        .schedule(&mut conn, b.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Open));
+    let reads = server.count(Endpoint::Read);
+    let outcome = limited
+        .sync_stored_if_due(&reopened, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, IfDue::Ran(ref synced) if !synced.needs_another_round()),
+        "{outcome:?}"
+    );
+    assert_eq!(server.count(Endpoint::Read) - reads, 2);
+    let requests = server.requests();
+    let outcome = limited
+        .sync_stored_if_due(&reopened, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, IfDue::NotDue { why: Due::Idle, .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(server.requests(), requests);
+}
+
+#[tokio::test]
+async fn a_destination_stop_survives_the_automatic_switch_and_restart() {
+    use fongo_sync_app::{Due, Scheduler};
+
+    let server = Server::default();
+    let (a, _b) = pair(&server, "scheduled-move").await;
+    let from = a.on().await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let to = a.next().await.credentials.library_id();
+    server.refuse(to, ErrorCode::DeviceRemoved);
+    let scheduler = Scheduler::new(&a.dir, from, "1.0");
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    let result = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await;
+    assert!(matches!(result, Err(SyncError::Client(_))));
+    assert_eq!(a.on().await, to);
+    drop(scheduler);
+    let reopened = Scheduler::new(&a.dir, to, "1.0");
+    let schedule = reopened
+        .schedule(&mut conn, replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(schedule.why, Some(Due::Stopped));
+    assert_eq!(
+        schedule.stopped_by,
+        Some(fongo_sync_app::Stop::DeviceRemoved)
+    );
+}
+
+/// The switch is durable before the first sync with the destination. An app
+/// needs the new library ID even if that sync cannot return a report.
+#[tokio::test]
+async fn a_stored_switch_is_reported_when_the_destination_refuses_sync() {
+    use fongo_sync_app::{Ended, SyncFailure};
+
+    let server = Server::default();
+    let (a, _b) = pair(&server, "destination-refused").await;
+    let from = a.on().await;
+    let original = a.library.found_for(from).await.unwrap().unwrap();
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let to = a.next().await.credentials.library_id();
+    *a.store.stop.lock().unwrap() = Some(Stop::Moved);
+    let failed = a
+        .library
+        .sync_stored_with_switch(
+            &server,
+            &a.store,
+            || server.time(),
+            &mut (),
+            |_| panic!("the store refused the switch"),
+        )
+        .await;
+    assert!(matches!(failed, Err(SyncError::Identity(_))));
+    *a.store.stop.lock().unwrap() = None;
+    server.refuse(to, ErrorCode::DeviceRemoved);
+    let mut switched = None;
+    let result = a
+        .library
+        .sync_stored_with_switch(
+            &server,
+            &a.store,
+            || server.time(),
+            &mut (),
+            |id| switched = Some(id),
+        )
+        .await;
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.ended(),
+        Ended::Stopped(fongo_sync_app::Stop::DeviceRemoved)
+    );
+    assert_eq!(a.on().await, to);
+    assert_eq!(switched, Some(to));
+    assert!(!a.next_file().exists());
+    // The store has switched, but the last successful sync still describes the source.
+    assert_eq!(a.library.found().await.unwrap(), Some(original));
+    assert_eq!(a.library.found_for(to).await.unwrap(), None);
+    server.serve(to);
+    let again = a
+        .library
+        .sync_stored_with_switch(
+            &server,
+            &a.store,
+            || server.time(),
+            &mut (),
+            |_| panic!("already switched"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.moved_to, None);
+    assert_eq!(a.library.found_for(from).await.unwrap(), None);
+    assert_eq!(
+        a.library.found_for(to).await.unwrap().unwrap().library,
+        Some(to)
+    );
+    assert!(again.sent() > 0);
+}
+
+#[tokio::test]
+async fn a_stored_switch_is_reported_before_a_cancelled_destination_sync() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "destination-cancelled").await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let to = a.next().await.credentials.library_id();
+    let mut switched = None;
+    a.add("Romola").await;
+    server.hold_on(Endpoint::Append);
+    {
+        let mut apply = ();
+        let sync = a.library.sync_stored_with_switch(
+            &server,
+            &a.store,
+            || server.time(),
+            &mut apply,
+            |id| switched = Some(id),
+        );
+        tokio::select! {
+            result = sync => panic!("expected an append, got {result:?}"),
+            () = server.held() => {}
+        }
+    }
+    server.release();
+    assert_eq!(switched, Some(to));
+    let a = a.reopen().await;
+    assert_eq!(a.on().await, to);
+    let code = a.identity().await.credentials.recovery_code();
+    b.follow(&server, &code).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(a.titles().await, ["Middlemarch", "Romola"]);
+    assert_eq!(b.titles().await, a.titles().await);
+    assert_eq!(server.libraries().len(), 2);
 }
 
 /// A move that committed and stopped before the switch leaves the old library refused by the
@@ -1371,6 +1640,364 @@ async fn credentials_whose_first_create_wanted_an_entitlement_give_way_to_a_foll
     }
 }
 
+#[tokio::test]
+async fn suspended_capture_stops_registration_until_edits_can_move() {
+    use fongo_sync_client::sqlite::Error;
+
+    for lost_trigger in [false, true] {
+        let server = Server::default();
+        let (a, b) = pair(&server, "pause-before-move").await;
+        let from = a.on().await;
+        let forced = Remake {
+            force: true,
+            ..asked(from)
+        };
+        if lost_trigger {
+            a.exec("DROP TRIGGER fongo_books_ai").await;
+        } else {
+            a.library
+                .replica()
+                .suspend(&mut a.conn().await)
+                .await
+                .unwrap();
+        }
+        a.add("Romola").await;
+        let requests = server.requests();
+        let result = a.remake_as(&server, forced).await;
+        assert_eq!(server.requests(), requests);
+        assert!(
+            matches!(result, Err(MembershipError::Kernel(Error::Suspended))),
+            "{result:?}"
+        );
+        assert_eq!(a.on().await, from);
+        assert!(!a.next_file().exists());
+
+        a.library.settle().await.unwrap();
+        let code = a
+            .remake_as(&server, forced)
+            .await
+            .unwrap()
+            .credentials
+            .recovery_code();
+        b.follow(&server, &code).await;
+        converge(&[&a, &b], &server).await;
+        assert_eq!(b.titles().await, ["Middlemarch", "Romola"]);
+        assert_eq!(server.libraries().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn suspended_capture_during_registration_keeps_the_new_library_for_retry() {
+    use fongo_sync_client::sqlite::Error;
+    let server = Server::default();
+    let a = shelf("pause-during-create", &["Middlemarch"]).await;
+    let from = a.create(&server).await.credentials.library_id();
+    let forced = Remake {
+        force: true,
+        ..asked(from)
+    };
+    server.hold_on(Endpoint::Create);
+    let pause = async {
+        server.held().await;
+        a.library
+            .replica()
+            .suspend(&mut a.conn().await)
+            .await
+            .unwrap();
+        server.release();
+    };
+    let (result, ()) = tokio::join!(a.remake_as(&server, forced), pause);
+    assert!(matches!(
+        result,
+        Err(MembershipError::Kernel(Error::Suspended))
+    ));
+    assert_eq!(a.on().await, from);
+    let to = a.next().await.credentials.library_id();
+    a.library.settle().await.unwrap();
+    a.finish(to).await.unwrap();
+    assert_eq!(a.on().await, to);
+    assert_eq!(server.libraries().len(), 2);
+}
+
+async fn upgrade_registry(a: &Shelf) -> Registry {
+    use fongo_sync_client::sqlite::Replica;
+    a.exec("ALTER TABLE books ADD COLUMN review TEXT").await;
+    let mut collections = registry().collections().to_vec();
+    let books = collections.iter_mut().find(|c| c.name == "books").unwrap();
+    *books = books.clone().field("review");
+    let registry = Registry::new(collections).unwrap();
+    Replica::new(registry.clone())
+        .install(&mut a.conn().await)
+        .await
+        .unwrap();
+    registry
+}
+
+#[tokio::test]
+async fn newer_client_tables_prevent_destination_registration_and_preserve_a_pending_switch() {
+    use fongo_sync_app::{Ended, Stop as SyncStop, SyncFailure};
+
+    let server = Server::default();
+    let (a, b) = pair(&server, "client-upgrade-move").await;
+    let from = a.on().await;
+    delete(&server, &a).await;
+    a.stopped_at(&server, Stop::Moved).await;
+    let to = a.next().await.credentials.library_id();
+    let code = a.next().await.credentials.recovery_code();
+    b.exec("UPDATE fongo_client_meta SET layout = 1000").await;
+    let mut conn = a.conn().await;
+    let layout: i64 = sqlx::query_scalar("SELECT layout FROM fongo_client_meta")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    a.exec("UPDATE fongo_client_meta SET layout = 1000").await;
+    let requests = server.requests();
+    let refused = |result: Result<Identity, MembershipError>| {
+        assert!(
+            matches!(
+                &result,
+                Err(MembershipError::Move(ClientError::NewerClientTables {
+                    found: 1000,
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+    };
+    refused(b.followed(&server, &code).await);
+    assert!(b.store.load_next().await.unwrap().is_none());
+    assert_eq!(b.on().await, from);
+    refused(a.followed(&server, &code).await);
+    refused(
+        a.remake_as(
+            &server,
+            Remake {
+                force: true,
+                ..asked(from)
+            },
+        )
+        .await,
+    );
+    refused(a.finish(to).await);
+    let error = a
+        .library
+        .sync_stored(&server, &a.store, || server.time(), &mut ())
+        .await
+        .unwrap_err();
+    assert_eq!(error.ended(), Ended::Stopped(SyncStop::NeedsUpdate));
+    assert_eq!(server.requests(), requests);
+    assert_eq!(a.on().await, from);
+    assert_eq!(a.next().await.credentials.library_id(), to);
+
+    sqlx::query("UPDATE fongo_client_meta SET layout = ?")
+        .bind(layout)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    a.finish(to).await.unwrap();
+    assert_eq!(a.on().await, to);
+    assert_eq!(server.requests(), requests);
+    sqlx::query("UPDATE fongo_client_meta SET layout = ?")
+        .bind(layout)
+        .execute(&mut b.conn().await)
+        .await
+        .unwrap();
+    b.follow(&server, &code).await;
+    assert_eq!(b.on().await, to);
+    converge(&[&a, &b], &server).await;
+}
+
+#[tokio::test]
+async fn an_app_schema_change_blocks_a_move_before_or_during_registration() {
+    struct Guard;
+    impl fongo_sync_app::Hooks for Guard {
+        async fn check_schema(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(conn)
+                .await?;
+            if version > 1 {
+                return Err("newer app schema".into());
+            }
+            Ok(())
+        }
+    }
+    for during in [false, true] {
+        let server = Server::default();
+        let a = shelf("schema-change-move", &["Middlemarch"]).await;
+        let from = a.create(&server).await.credentials.library_id();
+        a.sync(&server).await.unwrap();
+        a.sync(&server).await.unwrap();
+        let cursor = fongo_sync_client::cursor(&mut a.conn().await, from)
+            .await
+            .unwrap();
+        assert!(cursor > 0);
+        let mut config = Config::new(options(&a.dir.join("library.db")), registry());
+        config.state_dir = Some(a.dir.clone());
+        let old = Library::open(config, Guard, &()).await.unwrap().library;
+        let upgrade = "PRAGMA user_version = 2";
+        if during {
+            server.hold_on(Endpoint::Create);
+        } else {
+            a.exec(upgrade).await;
+        }
+        let requests = server.requests();
+        let remake = old.remake(
+            &server,
+            &server,
+            SERVER,
+            &a.store,
+            Remake {
+                force: true,
+                ..asked(from)
+            },
+            || server.time(),
+        );
+        let result = if during {
+            tokio::pin!(remake);
+            tokio::select! {
+                result = &mut remake => panic!("remake ended before registration: {result:?}"),
+                _ = server.held() => {}
+            }
+            a.exec(upgrade).await;
+            server.release();
+            remake.await
+        } else {
+            remake.await
+        };
+        let refused = |result: Result<Identity, MembershipError>| {
+            assert!(
+                matches!(&result, Err(MembershipError::Move(ClientError::Application(e))) if e.to_string() == "newer app schema"),
+                "{result:?}"
+            );
+        };
+        refused(result);
+        assert_eq!(a.on().await, from);
+        assert_eq!(
+            fongo_sync_client::cursor(&mut a.conn().await, from)
+                .await
+                .unwrap(),
+            cursor
+        );
+        if !during {
+            assert_eq!(server.requests(), requests);
+            assert!(a.store.load_next().await.unwrap().is_none());
+            continue;
+        }
+
+        // Registration succeeded, but the database still belongs to the
+        // source. Only a compatible app may complete the move and switch.
+        let to = a.next().await.credentials.library_id();
+        let requests = server.requests();
+        refused(old.finish_move(&a.store, to).await);
+        assert_eq!(a.on().await, from);
+        assert_eq!(a.next().await.credentials.library_id(), to);
+        a.finish(to).await.unwrap();
+        assert_eq!(a.on().await, to);
+        assert_eq!(server.requests(), requests);
+        assert_eq!(server.libraries().len(), 2);
+        a.sync(&server).await.unwrap();
+        let b = shelf("schema-change-follower", &[]).await;
+        b.join(&server, &a.identity().await.credentials.recovery_code())
+            .await;
+        b.sync(&server).await.unwrap();
+        assert_eq!(b.titles().await, ["Middlemarch"]);
+    }
+}
+
+#[tokio::test]
+async fn a_newer_registry_during_registration_preserves_the_destination_for_retry() {
+    use fongo_sync_client::sqlite::Error;
+
+    let server = Server::default();
+    let a = shelf("upgrade-during-create", &["Middlemarch"]).await;
+    let from = a.create(&server).await.credentials.library_id();
+    let forced = Remake {
+        force: true,
+        ..asked(from)
+    };
+    server.hold_on(Endpoint::Create);
+    let upgrade = async {
+        server.held().await;
+        let registry = upgrade_registry(&a).await;
+        server.release();
+        registry
+    };
+    let (result, registry) = tokio::join!(a.remake_as(&server, forced), upgrade);
+    assert!(
+        matches!(&result, Err(MembershipError::Kernel(Error::NewerRegistry { field, .. })) if field == "review"),
+        "{result:?}"
+    );
+    assert_eq!(a.on().await, from);
+    let to = a.next().await.credentials.library_id();
+    assert_ne!(from, to);
+    assert_eq!(server.libraries().len(), 2);
+    let mut config = Config::new(options(&a.dir.join("library.db")), registry);
+    config.state_dir = Some(a.dir.clone());
+    let updated = Library::open(config, (), &()).await.unwrap().library;
+    updated.finish_move(&a.store, to).await.unwrap();
+    assert_eq!(a.on().await, to);
+    assert_eq!(server.libraries().len(), 2);
+}
+
+/// An older app must leave both identities and the server alone, including
+/// when a previous move committed but its identity switch was interrupted.
+#[tokio::test]
+async fn a_newer_registry_prevents_a_move_and_preserves_an_unfinished_switch() {
+    use fongo_sync_client::sqlite::Error;
+    for interrupted in [false, true] {
+        let server = Server::default();
+        let (a, b) = pair(&server, "upgrade-move").await;
+        let from = a.on().await;
+        delete(&server, &a).await;
+        let target = if interrupted {
+            a.stopped_at(&server, Stop::Moved).await;
+            Some(a.next().await.credentials.library_id())
+        } else {
+            None
+        };
+        let code = b.remake(&server).await;
+        let registry = upgrade_registry(&a).await;
+        let requests = server.requests();
+        let refused = |result: Result<Identity, MembershipError>| {
+            assert!(
+                matches!(&result, Err(MembershipError::Kernel(Error::NewerRegistry { field, .. })) if field == "review"),
+                "{result:?}"
+            );
+        };
+        if let Some(to) = target {
+            refused(a.finish(to).await);
+        }
+        refused(
+            a.remake_as(
+                &server,
+                Remake {
+                    force: true,
+                    ..asked(from)
+                },
+            )
+            .await,
+        );
+        refused(a.followed(&server, &code).await);
+        assert_eq!(server.requests(), requests);
+        assert_eq!(a.on().await, from);
+        assert_eq!(
+            a.store
+                .load_next()
+                .await
+                .unwrap()
+                .map(|i| i.credentials.library_id()),
+            target
+        );
+        if let Some(to) = target {
+            let mut config = Config::new(options(&a.dir.join("library.db")), registry);
+            config.state_dir = Some(a.dir.clone());
+            let updated = Library::open(config, (), &()).await.unwrap().library;
+            updated.finish_move(&a.store, to).await.unwrap();
+            assert_eq!(a.on().await, to);
+        }
+    }
+}
+
 /// A remake is refused while the server still serves the library this device syncs with, or
 /// cannot be asked, unless forced; it asks only once it knows the library it asks of is the one
 /// the caller saw.
@@ -1461,4 +2088,438 @@ async fn a_default_switch_that_stops_part_way_is_finished() {
         assert!(a.store.load_next().await.unwrap().is_none());
         a.sync(&server).await.unwrap();
     }
+}
+
+/// The scheduler decides to run while a move holds the library turn.
+/// Once admitted, the old job must not sync the destination on the
+/// source's schedule, even if the new identity is already usable.
+#[tokio::test]
+async fn a_scheduled_sync_queued_behind_a_move_leaves_the_destination_alone() {
+    use fongo_sync_app::{Due, Ended, IfDue, Scheduler, Status, SyncFailure};
+
+    let server = Server::default();
+    let a = shelf("queued-behind-move", &["Middlemarch"]).await;
+    let from = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, from, "1");
+    let mut health = scheduler.health();
+    let reads = server.count(Endpoint::Read);
+    let appends = server.count(Endpoint::Append);
+    server.hold_on(Endpoint::Create);
+    let moving = a.remake_as(
+        &server,
+        Remake {
+            force: true,
+            ..asked(from)
+        },
+    );
+    let queued = async {
+        server.held().await;
+        let mut apply = ();
+        let sync = a.library.sync_stored_if_due(
+            &scheduler,
+            &server,
+            &a.store,
+            || server.time(),
+            &mut apply,
+        );
+        tokio::pin!(sync);
+        tokio::select! {
+            result = &mut sync => panic!("sync did not wait for the move: {result:?}"),
+            result = health.wait_for(|h| h.status == Status::Syncing) => { drop(result.unwrap()); }
+        }
+        server.release();
+        sync.await
+    };
+    let (moved, result) = tokio::join!(moving, queued);
+    let to = moved.unwrap().credentials.library_id();
+    assert_ne!(from, to);
+    assert_eq!(server.count(Endpoint::Read), reads);
+    assert_eq!(server.count(Endpoint::Append), appends);
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::Identity(e) if matches!(**e, MembershipError::LibraryChanged))
+    );
+    assert_eq!(error.ended(), Ended::NoAttempt);
+    let next = scheduler
+        .schedule(&mut a.conn().await, a.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Open));
+    assert!(next.backoff.is_none());
+    scheduler.anew(to).await;
+    let retry = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(matches!(retry, IfDue::Ran(synced) if synced.sent() > 0));
+}
+
+/// Change the schedule after a job is admitted but before it gets the
+/// library turn. Only the manual upload should contact the server.
+async fn queued_after_upload(
+    a: &Shelf,
+    server: &Server,
+    scheduler: &fongo_sync_app::Scheduler,
+    change: impl AsyncFnOnce(),
+) -> Result<fongo_sync_app::IfDue<fongo_sync_app::Synced>, SyncError> {
+    use fongo_sync_app::Status;
+
+    let mut health = scheduler.health();
+    server.hold_on(Endpoint::Append);
+    let queued = async {
+        server.held().await;
+        let mut apply = ();
+        let sync =
+            a.library
+                .sync_stored_if_due(scheduler, server, &a.store, || server.time(), &mut apply);
+        tokio::pin!(sync);
+        tokio::select! {
+            result = &mut sync => panic!("sync did not wait for the upload: {result:?}"),
+            result = health.wait_for(|h| h.status == Status::Syncing) => { drop(result.unwrap()); }
+        }
+        change().await;
+        server.release();
+        sync.await
+    };
+    let manual = async {
+        a.sync(server).await.unwrap();
+        server.requests()
+    };
+    let (after_upload, outcome) = tokio::join!(manual, queued);
+    assert_eq!(server.requests(), after_upload);
+    outcome
+}
+
+/// Turning off automatic sync during a manual upload should leave that
+/// upload alone and stop an automatic job still queued behind it.
+#[tokio::test]
+async fn opting_out_while_a_stored_sync_waits_skips_the_queued_job() {
+    use fongo_sync_app::{IfDue, Scheduler};
+
+    let server = Server::default();
+    let a = shelf("queued-opt-out", &["Middlemarch"]).await;
+    let id = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1");
+    let health = scheduler.health();
+    let outcome = queued_after_upload(&a, &server, &scheduler, async || {
+        scheduler.set_automatic(false).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(matches!(outcome, IfDue::Off), "{outcome:?}");
+    assert_eq!(health.borrow().ended_at, None);
+    assert!(!health.borrow().automatic);
+    scheduler.set_automatic(true).await.unwrap();
+    let resumed = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(matches!(resumed, IfDue::Ran(_)), "{resumed:?}");
+}
+
+#[tokio::test]
+async fn a_queued_job_respects_a_new_stop_until_resumed() {
+    use fongo_sync_app::{Due, IfDue, Scheduler, Stop};
+
+    let server = Server::default();
+    let a = shelf("queued-stop", &["Middlemarch"]).await;
+    let id = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1");
+    let outcome = queued_after_upload(&a, &server, &scheduler, async || {
+        scheduler.stop(Stop::NeedsUpdate).await;
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            IfDue::NotDue {
+                why: Due::Stopped,
+                next_at: None
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(scheduler.health().borrow().ended_at, None);
+    scheduler.resume(|stop| stop == Stop::NeedsUpdate).await;
+    let resumed = a
+        .library
+        .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(matches!(resumed, IfDue::Ran(_)));
+}
+
+#[tokio::test]
+async fn a_queued_job_respects_a_retry_saved_while_it_waited() {
+    use fongo_sync_app::{Due, IfDue, SCHEDULE_FILE, Scheduler};
+
+    let server = Server::default();
+    let a = shelf("queued-retry", &["Middlemarch"]).await;
+    let id = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1").with_clock(|| 1000);
+    // Produce a real schedule file with a separate scheduler, then install
+    // it while this process is waiting, as another process would.
+    let other = scratch("queued-retry-other");
+    let writer = Scheduler::new(&other, id, "1").with_clock(|| 1000);
+    let run = writer
+        .begin(&mut a.conn().await, a.library.replica())
+        .await
+        .unwrap();
+    run.end(&Err::<(), _>(SyncError::Off)).await;
+    let outcome = queued_after_upload(&a, &server, &scheduler, async || {
+        std::fs::copy(other.join(SCHEDULE_FILE), a.dir.join(SCHEDULE_FILE)).unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            IfDue::NotDue {
+                why: Due::Retry,
+                next_at: Some(31_000)
+            }
+        ),
+        "{outcome:?}"
+    );
+    let next = scheduler
+        .schedule(&mut a.conn().await, a.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.backoff.unwrap().failures, 1);
+    assert_eq!(next.next_at, Some(31_000));
+}
+
+/// A different process saves a failure while this job waits for the library.
+/// Its clock was a day ahead. The returned deadline must survive a restart.
+#[tokio::test]
+async fn a_queued_job_keeps_the_corrected_deadline_after_a_clock_change() {
+    use fongo_sync_app::{Due, IfDue, SCHEDULE_FILE, Scheduler, Stop};
+
+    for (why, delay) in [(Due::Retry, 30_000), (Due::Stopped, 900_000)] {
+        let server = Server::default();
+        let a = shelf("queued-clock", &["Middlemarch"]).await;
+        let id = a.create(&server).await.credentials.library_id();
+        let scheduler = Scheduler::new(&a.dir, id, "1").with_clock(|| 1000);
+        let other = scratch("queued-clock-other");
+        let writer = Scheduler::new(&other, id, "1").with_clock(|| 86_401_000);
+        if why == Due::Stopped {
+            writer.stop(Stop::LibraryLapsed).await;
+        } else {
+            let run = writer
+                .begin(&mut a.conn().await, a.library.replica())
+                .await
+                .unwrap();
+            run.end(&Err::<(), _>(SyncError::Off)).await;
+        }
+        let outcome = queued_after_upload(&a, &server, &scheduler, async || {
+            std::fs::copy(other.join(SCHEDULE_FILE), a.dir.join(SCHEDULE_FILE)).unwrap();
+        })
+        .await
+        .unwrap();
+        let due = 1000 + delay;
+        assert!(
+            matches!(outcome, IfDue::NotDue { why: reason, next_at: Some(at) } if reason == why && at == due),
+            "{outcome:?}"
+        );
+        drop(scheduler);
+
+        let reopened = Scheduler::new(&a.dir, id, "1").with_clock(move || due);
+        let result = a
+            .library
+            .sync_stored_if_due(&reopened, &server, &a.store, || server.time(), &mut ())
+            .await
+            .unwrap();
+        assert!(matches!(result, IfDue::Ran(_)), "{why:?}: {result:?}");
+    }
+}
+
+/// The scheduler can switch while the stored identity is still the old
+/// one. Neither the old transport nor the new library's stop applies.
+#[tokio::test]
+async fn a_queued_job_rejects_a_replaced_schedule_before_using_the_old_identity() {
+    use fongo_sync_app::{Ended, SCHEDULE_FILE, Scheduler, Stop, SyncFailure};
+
+    for (stopped, elsewhere) in [(true, false), (false, false), (true, true)] {
+        let server = Server::default();
+        let a = shelf("queued-replaced", &["Middlemarch"]).await;
+        let id = a.create(&server).await.credentials.library_id();
+        let scheduler = Scheduler::new(&a.dir, id, "1");
+        let mut destination = id;
+        destination.0[0] ^= 1;
+        let file = a.dir.join(SCHEDULE_FILE);
+        let mut saved = Vec::new();
+        let outcome = queued_after_upload(&a, &server, &scheduler, async || {
+            if elsewhere {
+                let other = scratch("queued-replaced-other");
+                let writer = Scheduler::new(&other, destination, "1");
+                writer.stop(Stop::NeedsUpdate).await;
+                std::fs::copy(other.join(SCHEDULE_FILE), &file).unwrap();
+            } else {
+                scheduler.anew(destination).await;
+                if stopped {
+                    scheduler.stop(Stop::NeedsUpdate).await;
+                }
+            }
+            saved = std::fs::read(&file).unwrap();
+        })
+        .await;
+        let error = outcome.unwrap_err();
+        assert!(
+            matches!(&error, SyncError::Identity(e) if matches!(**e, MembershipError::LibraryChanged)),
+            "{error:?}"
+        );
+        assert_eq!(error.ended(), Ended::NoAttempt);
+        assert_eq!(std::fs::read(file).unwrap(), saved);
+        assert_eq!(a.on().await, id);
+    }
+}
+
+/// The same cancellation should count differently on either side of
+/// starting the stored sync. A queued job has made no attempt yet.
+#[tokio::test]
+async fn cancelling_a_queued_stored_sync_only_backs_off_after_it_starts() {
+    use fongo_sync_app::{Due, Scheduler, Status};
+    use std::time::Duration;
+
+    let server = Server::default();
+    let a = shelf("cancel-queued", &["Middlemarch"]).await;
+    let id = a.create(&server).await.credentials.library_id();
+    let scheduler = Scheduler::new(&a.dir, id, "1");
+    let mut health = scheduler.health();
+    server.hold_on(Endpoint::Append);
+    let queued = async {
+        server.held().await;
+        let requests = server.requests();
+        {
+            let mut apply = ();
+            let sync = a.library.sync_stored_if_due(
+                &scheduler,
+                &server,
+                &a.store,
+                || server.time(),
+                &mut apply,
+            );
+            tokio::pin!(sync);
+            tokio::select! {
+                result = &mut sync => panic!("sync did not wait for the upload: {result:?}"),
+                result = health.wait_for(|h| h.status == Status::Syncing) => { drop(result.unwrap()); }
+            }
+            // Keep the manual upload suspended through the job's timeout.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut sync)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(server.requests(), requests);
+        server.release();
+    };
+    let (manual, ()) = tokio::join!(a.sync(&server), queued);
+    manual.unwrap();
+    let mut conn = a.conn().await;
+    let next = scheduler
+        .schedule(&mut conn, a.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Open));
+    assert!(next.backoff.is_none());
+    assert_eq!(health.borrow().ended_at, None);
+
+    server.hold_on(Endpoint::Read);
+    {
+        let mut apply = ();
+        let sync = a.library.sync_stored_if_due(
+            &scheduler,
+            &server,
+            &a.store,
+            || server.time(),
+            &mut apply,
+        );
+        tokio::select! {
+            result = sync => panic!("expected a server read: {result:?}"),
+            () = server.held() => {}
+        }
+    }
+    server.release();
+    let next = scheduler
+        .schedule(&mut conn, a.library.replica())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.why, Some(Due::Retry));
+    assert_eq!(next.backoff.unwrap().failures, 1);
+}
+
+/// A move can finish before admission, while the scheduler is reading
+/// pending writes. The caller still supplied the source transport.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_before_admission_cannot_retarget_a_stored_job() {
+    use fongo_sync_app::{IfDue, Scheduler};
+
+    let server = Arc::new(Server::default());
+    let a = Arc::new(shelf("move-before-admission", &["Middlemarch"]).await);
+    let from = a.create(&server).await.credentials.library_id();
+    let other = Scheduler::new(&a.dir, from, "1");
+    let scheduler = Scheduler::new(&a.dir, from, "1").with_clock({
+        let a = Arc::clone(&a);
+        let server = Arc::clone(&server);
+        let moved = AtomicBool::new(false);
+        move || {
+            if !moved.swap(true, Ordering::SeqCst) {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let destination = a
+                            .remake_as(
+                                &server,
+                                Remake {
+                                    force: true,
+                                    ..asked(from)
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        other.anew(destination.credentials.library_id()).await;
+                    })
+                });
+            }
+            1_000
+        }
+    });
+    let reads = server.count(Endpoint::Read);
+    let appends = server.count(Endpoint::Append);
+    let outcome = a
+        .library
+        .sync_stored_if_due(
+            &scheduler,
+            server.as_ref(),
+            &a.store,
+            || server.time(),
+            &mut (),
+        )
+        .await;
+    assert_ne!(a.on().await, from);
+    assert_eq!(server.count(Endpoint::Read), reads);
+    assert_eq!(server.count(Endpoint::Append), appends);
+    assert!(
+        matches!(&outcome, Err(SyncError::Identity(e)) if matches!(**e, MembershipError::LibraryChanged)),
+        "{outcome:?}"
+    );
+    let retry = a
+        .library
+        .sync_stored_if_due(
+            &scheduler,
+            server.as_ref(),
+            &a.store,
+            || server.time(),
+            &mut (),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(retry, IfDue::Ran(synced) if synced.sent() > 0));
 }

@@ -1158,6 +1158,21 @@ async fn a_caller_that_syncs_again_at_once_carries_the_held_time_into_the_next_s
     assert!(report.held > Duration::ZERO);
 }
 
+#[tokio::test]
+async fn a_sync_without_pauses_can_carry_the_largest_held_time() {
+    let server = Server::new();
+    let [mut a, _b] = three_envelopes(&server).await;
+    let mut hook = Marking {
+        pace: Pace {
+            held: Duration::MAX,
+            ..one_envelope()
+        },
+        ..Marking::default()
+    };
+    let report = sync_hooked(&mut a, &server, &mut hook).await.unwrap();
+    assert_eq!(report.held, Duration::MAX);
+}
+
 const TAGS: &str = "CREATE TABLE tags (id INTEGER PRIMARY KEY, isbn TEXT UNIQUE, note TEXT)";
 
 /// A replica of tags, one entity per isbn, over a file of its own.

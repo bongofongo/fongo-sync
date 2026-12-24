@@ -46,6 +46,12 @@ pub enum Resume {
     Baseline,
 }
 
+enum Install {
+    Normal(Option<usize>),
+    Resume(Resume),
+    Rescan,
+}
+
 /// About how many rows written since the last collect one bounded step collects. On a fast laptop
 /// a step of 1,000 rows that depend on no later ones took 65 to 230 ms in a library of tens of
 /// thousands of changes, and up to 340 ms in rollback-journal mode and 0.6 s in WAL mode in one of
@@ -90,30 +96,32 @@ pub struct Collected {
 /// row's pending write seals, alone, to an envelope longer than the most
 /// [`Replica::with_max_envelope`] allows, so it could never be sent. None of the row's pending
 /// changes is put in the outbox: the row stays marked as written, other devices see none of
-/// that write, and every later collect looks at it again. Once the application shortens the
-/// value, the next collect takes the row whole. Rows that name a new row held so wait with it,
-/// as rows naming a row that cannot be collected yet do, and an apply keeps what the application
-/// wrote to them as it keeps the held row's write; a row naming one that was sent before is
-/// collected as usual. A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
+/// that write, and every later collect looks at it again. Once the write fits, for example
+/// after the server raises its limit, the next collect takes the row whole. Rows that name
+/// a new row held so wait with it. An apply keeps what the application wrote to them as it
+/// keeps the held row's write. A row naming one that was sent before is collected as usual.
+/// A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
 /// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
-/// reported in [`Applied::held`], until the write fits; a delete then removes the row. A field a
-/// registry upgrade declares over a column already holding such a value does not hold the row
-/// back: the upgrade adopts the value into the outbox, where it stops the device's sync (see
-/// `fongo-sync-client`'s `ChangeTooLarge`). A natural row moved to another key is two rows here: the removal at the old key is
+/// reported in [`Applied::held`], until the write fits. A delete then removes the row.
+/// An upgrade that declares new fields or regroups a set holds a row back by the same
+/// limit. The values it found retain their original clocks until sent or edited.
+/// A natural row moved to another key is two rows here. The removal at the old key is
 /// collected, and only the row at the new key is held.
 ///
 /// While a row is held the database has a write not yet sent, so the device never settles: no
 /// file retired anywhere in the library is deleted, and `fongo-sync-client`'s `may_drop`
-/// answers no on this device, until the value is shortened.
+/// answers no on this device, until the write fits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TooLarge {
     pub collection: String,
     /// The row's key, as [`Touched::key`] writes keys.
     pub key: String,
-    /// The first field, in the registry's order, whose change is too large.
+    /// The first field whose change is too large, including `$deleted` for a
+    /// creation or removal. For a set too large together, the field with the
+    /// longest text or blob, breaking ties in registry order.
     pub field: String,
-    /// The length of the envelope that change seals to alone.
+    /// The length of the envelope that change or set seals to alone.
     pub bytes: usize,
     /// The longest envelope allowed.
     pub max: u64,
@@ -257,8 +265,9 @@ pub struct Applied {
 /// the database that made the write may by then hold it nowhere, or not yet know that the two
 /// are one record. Such a move never gives a tie: a database writes one field of two entities at
 /// one clock only in an edit of a group, which writes one value to every member, or in completing
-/// a set written together, which moves only to a member holding nothing of the set at or past
-/// that clock. Which fields stay reads alike under every registry, so what one replica moves no
+/// a set written together. No set moves past a newer write. At the same
+/// clock only missing fields of a matching partial write move. Which fields
+/// stay reads alike under every registry, so what one replica moves no
 /// other counts: a field never changes its kind, nor a collection its key, from one registry to
 /// the next (an install refuses either where the database recorded the earlier registry, with
 /// [`Error::Registry`]), and a replica moves no field its registry does not declare and counts
@@ -318,6 +327,23 @@ pub enum HeldReason {
     /// install, which refuses a connection that binds too few. An apply on a connection that binds
     /// enough writes the row.
     VariableLimit { needed: usize, allowed: usize },
+    /// This entity has a row in, or waiting on, a cycle of writes that cannot be
+    /// ordered even by temporarily setting nullable fields to NULL. For example,
+    /// two rows may need to exchange unique values in a required column. Give one
+    /// a distinct value and sync it to the other replicas before restoring the
+    /// desired value.
+    ConstraintCycle,
+    /// Another row in a registered table still refers to this local row.
+    /// Deletion waits so a cascade cannot discard that row. Check for a
+    /// held reference that needs a live target, then sync its reassignment.
+    StillReferenced,
+    /// SQLite refused the insert, update or delete. The extended result code
+    /// distinguishes, for example, a unique constraint from a trigger abort.
+    /// The database's error message may contain application data and is omitted.
+    Sqlite { code: i32 },
+    /// The statement succeeded but changed no row, for example because of
+    /// `RAISE(IGNORE)` in a trigger or `ON CONFLICT IGNORE` on a constraint.
+    NoRowsChanged,
 }
 
 /// A local edit not yet sent and a remote edit to the same field, neither made after seeing the
@@ -868,28 +894,39 @@ fn files_set(
 }
 
 /// Refuses where a trigger of the application's has the name of a capture trigger `registry`
-/// needs, which creating the kernel's would fail on.
-fn capture_names_free(db: &Db, registry: &Registry) -> Result<()> {
+/// needs, which creating the kernel's would fail on. Returns whether
+/// every main trigger belongs to the kernel.
+fn capture_names_free(db: &Db, registry: &Registry) -> Result<bool> {
     let needed: BTreeSet<String> = registry
         .collections()
         .iter()
         .flat_map(|c| {
-            ["_ai", "_au", "_ad", "$moved_au"]
-                .map(|s| format!("fongo_{}{s}", c.name).to_lowercase())
+            [
+                "_ai",
+                "_au",
+                "_ad",
+                "$moved_au",
+                "$replace_ai",
+                "$replace_au",
+            ]
+            .map(|s| format!("fongo_{}{s}", c.name).to_lowercase())
         })
         .collect();
+    let mut only_capture = true;
     for row in db.query(
-        "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'fongo%'",
+        "SELECT name, CASE WHEN name LIKE 'fongo%' THEN COALESCE(sql, '') ELSE '' END
+           FROM main.sqlite_master WHERE type = 'trigger'",
         &[],
     )? {
         let name = as_text(&row[0])?;
-        if needed.contains(&name.to_lowercase())
-            && !made_here("trigger", name, as_text(&row[1])?, false)
-        {
-            return Err(Error::Reserved { name: name.into() });
+        if !made_here("trigger", name, as_text(&row[1])?, false) {
+            if needed.contains(&name.to_lowercase()) {
+                return Err(Error::Reserved { name: name.into() });
+            }
+            only_capture = false;
         }
     }
-    Ok(())
+    Ok(only_capture)
 }
 
 /// Drops every object of a type the kernel made, its capture triggers or its tables and the
@@ -1005,7 +1042,87 @@ pub enum Suspension {
     CaptureLost(Vec<String>),
 }
 
+/// How SQLite replacements are captured on one writing connection.
+/// See [`Replica::replace_capture`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReplaceCapture {
+    /// This connection's current PRAGMA recursive_triggers setting.
+    pub recursive_triggers: bool,
+    /// Unique indexes on registered tables whose expressions capture cannot
+    /// probe, sorted by index name. Listed even with recursive triggers on.
+    pub unsupported_indexes: Vec<String>,
+    /// Collections missing an expected trigger definition for the current
+    /// registry and indexes, sorted by name. Install again before writing.
+    pub stale_collections: Vec<String>,
+}
+
 impl Replica {
+    /// Checks an installed database before a REPLACE or UPDATE OR REPLACE.
+    /// Run this read on the connection that will write, after schema changes
+    /// and before the edit. It neither installs triggers nor changes pragmas.
+    /// Like [`Self::collect`], it requires running capture.
+    ///
+    /// With recursive triggers off, a conflict on an unsupported index may
+    /// silently delete another row. Enable recursive triggers before writing
+    /// or [`Self::rescan`] before syncing. Turning them on also changes
+    /// same-key replacements from edits to deletes and creates.
+    ///
+    /// This compares expected trigger definitions, not past writes or the
+    /// effects of application triggers. It cannot detect a missed deletion.
+    pub async fn replace_capture(&self, conn: &mut SqliteConnection) -> Result<ReplaceCapture> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                self.ready(db)?.state.current()?;
+                let plan = tables::check(db, &self.registry)?;
+                let triggers = named_fongo(db, "trigger")?;
+                let texts: BTreeSet<_> = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
+                let mut stale_collections = Vec::new();
+                for c in self.registry.collections() {
+                    if plan
+                        .triggers(c)
+                        .iter()
+                        .any(|sql| !texts.contains(sql.as_str()))
+                    {
+                        stale_collections.push(c.name.clone());
+                    }
+                }
+                stale_collections.sort();
+                let rows = db.query("PRAGMA recursive_triggers", &[])?;
+                let setting = rows
+                    .first()
+                    .ok_or_else(|| Error::Corrupt("missing recursive_triggers setting".into()))?;
+                Ok(ReplaceCapture {
+                    recursive_triggers: as_int(&setting[0])? != 0,
+                    unsupported_indexes: plan.unsupported.into_iter().collect(),
+                    stale_collections,
+                })
+            })
+        })
+        .await
+    }
+
+    /// Like [`crate::installed`], also checking this registry against recorded
+    /// declarations before an application runs its own hooks. A read only, even
+    /// when capture is suspended. Returns false on an uninstalled database.
+    /// On a current or upgradeable layout an incompatible declaration (such as
+    /// [`Error::NewerRegistry`]) takes precedence over an upgrade. This does
+    /// not check the application's tables or whether capture is running.
+    pub async fn installed(&self, conn: &mut SqliteConnection) -> Result<bool> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                let layout = state(db)?;
+                match layout {
+                    State::Absent => return Ok(false),
+                    State::Current { .. } | State::Older(_) => self.kinds_kept(db)?,
+                    _ => {}
+                }
+                layout.current().map(|_| true)
+            })
+        })
+        .await
+    }
+
     /// What the kernel's tables are, refusing no layout, and whether capture is suspended as
     /// [`Replica::suspended`] finds it: [`installed`] for an application that needs a plain
     /// answer before it installs, upgrades or resumes. A read that writes nothing.
@@ -1096,8 +1213,15 @@ pub(crate) fn rows_of(db: &Db, collection: &str, gid: Gid) -> Result<Vec<(String
     Ok(rows)
 }
 
-/// Changes recorded, and the entities whose rows they may change.
-type Recorded = (Vec<Change>, BTreeSet<(String, Gid)>);
+/// An upgrade plans plain fields first and then sets. Keep each write's
+/// local key until we know whether all the writes to that row can travel.
+#[derive(Default)]
+struct Upgrade {
+    max: Option<u64>,
+    writes: Vec<(String, Vec<Change>)>,
+    affected: BTreeSet<(String, Gid)>,
+    waiting: BTreeSet<String>,
+}
 
 /// Each kept entry of each field of each entity, as an inspection reads them.
 type Kept = BTreeMap<(String, Gid), BTreeMap<String, Vec<(Value, Hlc)>>>;
@@ -1105,6 +1229,7 @@ type Kept = BTreeMap<(String, Gid), BTreeMap<String, Vec<(Value, Hlc)>>>;
 /// State of one operation.
 pub(crate) struct Ctx<'d> {
     pub db: &'d Db,
+    replacing: &'d BTreeSet<String>,
     pub clock: Clock,
     pub node: Gid,
     pub wall: u64,
@@ -1113,6 +1238,8 @@ pub(crate) struct Ctx<'d> {
     /// Rows written or removed, by collection, key and entity: when first reported, and whether
     /// last removed.
     pub touched: BTreeMap<(usize, String, Gid), (usize, bool)>,
+    /// Known reasons from the last plan, by collection index and member id as in fongo_held.
+    pub hold_reasons: BTreeMap<(usize, Gid), HeldReason>,
     /// What local edits to fields that report conflicts replaced.
     pub bases: Vec<Base>,
     /// Marked rows collected.
@@ -1183,7 +1310,17 @@ pub(crate) struct Base {
 }
 
 impl<'d> Ctx<'d> {
-    pub(crate) fn begin(db: &'d Db) -> Result<Ctx<'d>> {
+    /// A merge may give up a row only through a planned delete. Override
+    /// REPLACE on these tables so a conflicting insert or update waits.
+    pub(crate) fn conflict_clause(&self, table: &str) -> &'static str {
+        if !self.replacing.is_empty() && self.replacing.contains(&table.to_ascii_lowercase()) {
+            " OR ABORT"
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn begin(db: &'d Db, kernel: &'d Kernel) -> Result<Ctx<'d>> {
         let node = node_of(db)?;
         let clock = match meta_get(db, "clock")? {
             Some(clock) => Clock::resume(as_clock(&clock)?),
@@ -1192,6 +1329,7 @@ impl<'d> Ctx<'d> {
         meta_set(db, "applying", Value::Int(1))?;
         Ok(Ctx {
             db,
+            replacing: &kernel.replacing,
             issued: clock.last(),
             shared: BTreeMap::new(),
             clock,
@@ -1200,6 +1338,7 @@ impl<'d> Ctx<'d> {
             produced: 0,
             accepted: 0,
             touched: BTreeMap::new(),
+            hold_reasons: BTreeMap::new(),
             bases: Vec::new(),
             collected: 0,
             abandoned: 0,
@@ -1409,8 +1548,8 @@ impl Replica {
 
     /// This replica, with every collect it makes holding back whole each row whose pending
     /// write includes a change that seals, alone, to an envelope longer than `max` bytes, as
-    /// [`fongo_sync_protocol::sealed_len`] counts it, though not a value a registry upgrade
-    /// adopts from a column it newly declares. Every collect, by any replica, also holds
+    /// [`fongo_sync_protocol::sealed_len`] counts it. This includes values an upgrade
+    /// adopts from columns it newly declares. Every collect, by any replica, also holds
     /// rows back by the limit recorded in the database ([`Replica::record_max_envelope`]), and
     /// takes the smaller of the two. With `None`, the default, this replica sets no limit of its
     /// own. An application that knows its server's limit before it first syncs, as at a first
@@ -1435,8 +1574,7 @@ impl Replica {
     /// already in the tables, a resume, a suspend, a collect or a step of one, an apply, a
     /// declaration), holds back whole each row whose pending write includes a change that seals,
     /// alone, to a longer envelope ([`TooLarge`]), taking the smaller of this and the replica's
-    /// own [`Replica::with_max_envelope`]. A registry upgrade declaring a field over a column
-    /// already holding such a value holds no row back: it adopts the value into the outbox. Kept in the kernel's tables, it lasts across opens
+    /// own [`Replica::with_max_envelope`]. The record in the kernel's tables lasts across opens
     /// until recorded again; uninstalling forgets it. `fongo-sync-client`'s sync records the
     /// server's limit as it begins, before it collects anything. Returns whether the record
     /// changed; a record already right is only read, taking no write lock. Refused, changing
@@ -1778,6 +1916,13 @@ impl Replica {
                 continue;
             };
             self.saw_brought(cx, change)?;
+            let saved = change.field != ALIAS
+                && change.field != fongo_sync_core::DELETED
+                && self
+                    .schema
+                    .collection(&change.collection)
+                    .is_some_and(|c| !c.fields.iter().any(|f| f.name == change.field))
+                && self.keep_undeclared(cx, change)?;
             let kept = facts.keep(&fact)?;
             if let Some(replaced) = &kept.replaced {
                 self.saw_replaced(cx, change, replaced);
@@ -1785,7 +1930,7 @@ impl Replica {
             if local {
                 continue;
             }
-            if kept.changed {
+            if kept.changed || saved {
                 cx.accepted += 1;
             }
             if (kept.tied || (kept.new && change.clock.node == cx.node && self.stays(change)))
@@ -1857,11 +2002,76 @@ impl Replica {
                 cx.clock.observe(&change.clock);
             }
         }
-        let (moved, _) = self.rehomed(&Facts { db: cx.db }, incoming);
+        let late = self.may_lend_late(cx.db, incoming)?;
+        let (moved, _) = self.rehomed(&Facts { db: cx.db }, incoming, late);
         set.extend(self.merge(cx, incoming, false)?);
         set.extend(self.merge(cx, &moved, true)?);
         self.settle(cx, set)?;
         Ok(false)
+    }
+
+    /// The facts keep an undeclared field by clock. Until a registry declares how it
+    /// merges, keep its greatest value too if the two differ. An install replays it with
+    /// the other foreign changes, and a resend carries both with their original clocks.
+    fn keep_undeclared(&self, cx: &mut Ctx, change: &Change) -> Result<bool> {
+        let at = [
+            Value::Text(change.collection.clone()),
+            Value::Ref(change.gid),
+            Value::Text(change.field.clone()),
+        ];
+        let mut latest = (&change.value, &change.clock);
+        let mut greatest = latest;
+        let rows = cx.db.query(
+            "SELECT value, is_ref, clock, 0 FROM main.fongo_shadow
+              WHERE collection = ?1 AND gid = ?2 AND field = ?3
+             UNION ALL
+             SELECT value, is_ref, clock, 1 FROM main.fongo_foreign
+              WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+            &at,
+        )?;
+        let entries = rows
+            .iter()
+            .map(|r| Ok((loaded(&r[0], &r[1])?, as_clock(&r[2])?, as_int(&r[3])? != 0)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut saved = None;
+        for (v, k, foreign) in &entries {
+            if wins(Strategy::Lww, Some(latest), v, k) {
+                latest = (v, k);
+            }
+            if wins(Strategy::Max, Some(greatest), v, k) {
+                greatest = (v, k);
+            }
+            if *foreign {
+                saved = Some((v, k));
+            }
+        }
+        // At one clock both strategies choose the same value. Compare values with
+        // the kernel's order, which distinguishes the two real zeros.
+        let extra = (greatest.1 != latest.1).then_some(greatest);
+        if saved.is_none() && extra.is_none()
+            || saved
+                .zip(extra)
+                .is_some_and(|((a, k), (b, l))| k == l && same(a, b))
+        {
+            return Ok(false);
+        }
+        if saved.is_some() {
+            cx.db.exec(
+                "DELETE FROM main.fongo_foreign WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                &at,
+            )?;
+        }
+        if let Some((value, clock)) = extra {
+            self.keep_foreign(
+                cx,
+                &Change {
+                    value: value.clone(),
+                    clock: *clock,
+                    ..change.clone()
+                },
+            )?;
+        }
+        Ok(true)
     }
 
     /// Keeps a change to a collection this registry lacks, for a registry that has it: one value
@@ -2005,7 +2215,10 @@ impl Replica {
                 if taken >= enough || !past {
                     return Ok(past);
                 }
-                through = self.closed(db, Some(place), waiting.saturating_add(enough - taken))?;
+                // The next pass reads the waiting rows again. Take at least as many marks
+                // beyond them, even if only one more row is needed: that row may wait too.
+                let more = waiting.max(enough - taken);
+                through = self.closed(db, Some(place), waiting.saturating_add(more))?;
                 continue;
             };
             db.exec("ROLLBACK TO fongo_step", &[])?;
@@ -2087,7 +2300,7 @@ impl Replica {
     /// [`Collected::more`] false.
     pub async fn install_reported(&self, conn: &mut SqliteConnection) -> Result<Collected> {
         with_db(conn, |db| {
-            db.atomically_writing(|db| self.install_in(db, None, None))
+            db.atomically_writing(|db| self.install_in(db, Install::Normal(None)))
         })
         .await
     }
@@ -2115,29 +2328,50 @@ impl Replica {
         rows: usize,
     ) -> Result<Collected> {
         with_db(conn, |db| {
-            db.atomically_writing(|db| self.install_in(db, None, Some(rows)))
+            db.atomically_writing(|db| self.install_in(db, Install::Normal(Some(rows))))
         })
         .await
     }
 
-    /// With `resuming`, marks the rows written while suspended before the step that brings rows
-    /// to their targets, which would otherwise overwrite those writes unrecorded. With `take`,
-    /// the step is bounded.
-    fn install_in(
-        &self,
-        db: &Db,
-        resuming: Option<Resume>,
-        take: Option<usize>,
-    ) -> Result<Collected> {
-        // Only a resume compares the tables whose capture was off with the images; an install
-        // would put the triggers back over rows written meanwhile, unrecorded.
+    /// Compares every registered table with its stored images and collects
+    /// local differences as edits in one write transaction. Use this before
+    /// the next sync if a write bypassed capture, for example when SQLite
+    /// silently removed another row during a `REPLACE` on a unique
+    /// index over `abs(year)` with recursive triggers off. A missing row is a
+    /// deletion, and a reused key is an edit unless capture recorded the
+    /// deletion. Intermediate writes cannot be reconstructed.
+    ///
+    /// Use the installed registry. As with [`Replica::resume`] and
+    /// [`Resume::Send`], this reinstalls triggers, finishes pending adoptions
+    /// and collects all pending edits. The scan holds the write lock for
+    /// the entire operation. Check [`Collected::files`] as for a collect.
+    /// Capture must be running. If suspended, call [`Replica::resume`] instead.
+    pub async fn rescan(&self, conn: &mut SqliteConnection) -> Result<Collected> {
+        with_db(conn, |db| {
+            db.atomically_writing(|db| self.install_in(db, Install::Rescan))
+        })
+        .await
+    }
+
+    /// Compare tables before bringing rows to their targets, which would
+    /// otherwise overwrite writes the triggers missed.
+    fn install_in(&self, db: &Db, mode: Install) -> Result<Collected> {
         let kernel = read(db)?;
         let lost = self.lost(&kernel);
         let untrusted = self.untrusted(&kernel);
+        let (take, how) = match mode {
+            Install::Normal(take) => (take, None),
+            Install::Resume(how) => (None, Some(how)),
+            Install::Rescan => (None, None),
+        };
         let resuming = match kernel.state {
-            State::Current { suspended: true } => Some((resuming.ok_or(Error::Suspended)?, None)),
+            State::Current { suspended: true } => Some((how.ok_or(Error::Suspended)?, None)),
             State::Current { suspended: false } | State::Older(_) if !lost.is_empty() => {
-                Some((resuming.ok_or(Error::Suspended)?, Some(lost)))
+                Some((how.ok_or(Error::Suspended)?, Some(lost)))
+            }
+            state if matches!(mode, Install::Rescan) => {
+                state.current()?;
+                Some((Resume::Send, None))
             }
             State::Current { suspended: false } | State::Absent | State::Older(_) => None,
             other => {
@@ -2145,8 +2379,8 @@ impl Replica {
                 None
             }
         };
-        capture_names_free(db, &self.registry)?;
-        tables::check(db, &self.registry)?;
+        let only_capture = capture_names_free(db, &self.registry)?;
+        let plan = tables::check(db, &self.registry)?;
         if kernel.state != State::Absent {
             self.kinds_kept(db)?;
         }
@@ -2167,7 +2401,9 @@ impl Replica {
         // The triggers are read once, for this and to drop them: each read is a pass over the
         // whole schema.
         let triggers = named_fongo(db, "trigger")?;
-        let texts = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
+        let texts: BTreeSet<_> = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
+        let mut desired = Vec::new();
+        let mut unchanged = only_capture;
         let mut unguarded = BTreeSet::new();
         for (idx, c) in self.registry.collections().iter().enumerate() {
             let compared = match &resuming {
@@ -2175,19 +2411,27 @@ impl Replica {
                 Some((_, Some(only))) => only.contains(&idx),
                 None => false,
             };
-            if matches!(c.key, Key::Natural { .. }) && !compared && !tables::laid(&texts, c) {
+            let capture = plan.triggers(c);
+            // Each definition includes its trigger name and target table.
+            let laid = capture.iter().all(|sql| texts.contains(sql.as_str()));
+            if matches!(c.key, Key::Natural { .. }) && !compared && !laid {
                 unguarded.insert(idx);
             }
+            unchanged &= laid;
+            desired.extend(capture);
         }
-        drop_listed(db, "trigger", &triggers, |name, sql| {
-            made_here("trigger", name, sql, true)
-        })?;
-        for c in self.registry.collections() {
-            for sql in tables::triggers(c) {
+        // Dropping each trigger scans the schema and invalidates prepared
+        // statements. Keep an exact set. With application triggers present,
+        // continue laying capture last to preserve the existing firing order.
+        if !unchanged || triggers.len() != desired.len() {
+            drop_listed(db, "trigger", &triggers, |name, sql| {
+                made_here("trigger", name, sql, true)
+            })?;
+            for sql in desired {
                 db.exec(&sql, &[])?;
             }
         }
-        let mut cx = Ctx::begin(db)?;
+        let mut cx = Ctx::begin(db, &kernel)?;
         self.watch_files(&mut cx)?;
         let mut set = BTreeSet::new();
         let mut adopted = Vec::new();
@@ -2284,11 +2528,6 @@ impl Replica {
                     added.push(f.name.clone());
                 }
             }
-            if !added.is_empty() {
-                let (changes, more) = self.adopt_fields(&mut cx, idx, &added)?;
-                adopted.extend(changes);
-                set.extend(more);
-            }
             let old: Option<Vec<BTreeSet<&str>>> = match &was_together {
                 Some(Value::Text(was)) => Some(
                     was.split(',')
@@ -2309,10 +2548,19 @@ impl Replica {
                     .collect(),
                 None => (0..c.together.len()).collect(),
             };
-            if !drawn.is_empty() {
-                let (changes, more) = self.complete_sets(&mut cx, idx, &drawn, &added)?;
-                adopted.extend(changes);
-                set.extend(more);
+            if !added.is_empty() || !drawn.is_empty() {
+                let mut upgrade = Upgrade {
+                    max: self.envelope_limit(db)?,
+                    ..Upgrade::default()
+                };
+                if !added.is_empty() {
+                    self.adopt_fields(&mut cx, idx, &added, &mut upgrade)?;
+                }
+                if !drawn.is_empty() {
+                    self.complete_sets(&mut cx, idx, &drawn, &added, &mut upgrade)?;
+                }
+                self.check_upgrade(db, c, &mut upgrade, &mut adopted)?;
+                set.extend(upgrade.affected);
             }
             // A field that leaves a set shows its own latest write that the merge still holds,
             // where the wider set showed it NULL: the rows are written again from the merge.
@@ -2536,13 +2784,17 @@ impl Replica {
     /// Records the values rows hold for fields new to an adopted collection, as the oldest
     /// possible writes, so they fill gaps but never overwrite what any replica wrote. Entities
     /// that hold values for those fields from elsewhere are brought up to date too.
-    fn adopt_fields(&self, cx: &mut Ctx, idx: usize, added: &[String]) -> Result<Recorded> {
+    fn adopt_fields(
+        &self,
+        cx: &mut Ctx,
+        idx: usize,
+        added: &[String],
+        upgrade: &mut Upgrade,
+    ) -> Result<()> {
         let c = self.collection(idx);
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
-        let mut changes = Vec::new();
-        let mut set = BTreeSet::new();
         let mapped = db.query(
             "SELECT key, gid FROM main.fongo_ids WHERE collection = ?1",
             &[Value::Text(c.name.clone())],
@@ -2574,9 +2826,20 @@ impl Replica {
                     found.push(FieldEdit::Set(f.clone(), self.shared(db, c, f, &value)?));
                 }
             }
+            // The fields we found must wait with any pre-existing write on
+            // the same row, even if every new field fits by itself.
+            if image::deferred(&m.image).next().is_some()
+                || upgrade.max.is_some_and(|max| {
+                    let edits = plan::edits(&self.schema, &c.name, Some(&m.image), Some(&row));
+                    self.too_large_of(&c.name, &key, &edits, Some(max))
+                        .is_some()
+                })
+            {
+                upgrade.waiting.insert(key.clone());
+            }
             self.write_image(db, &c.name, &key, &m.image)?;
             if grouped {
-                set.insert((c.name.clone(), gid));
+                upgrade.affected.insert((c.name.clone(), gid));
             }
             if found.is_empty() {
                 continue;
@@ -2588,19 +2851,18 @@ impl Replica {
             let mut recorded =
                 plan::record(&self.schema, &c.name, &found, Some(&target), None, clock);
             self.date_by_stamps(cx, c, &row, 0, &mut recorded)?;
-            changes.extend(recorded);
-            set.insert((c.name.clone(), gid));
+            upgrade.writes.push((key, recorded));
+            upgrade.affected.insert((c.name.clone(), gid));
         }
         for f in added {
             for r in db.query(
                 "SELECT DISTINCT gid FROM main.fongo_shadow WHERE collection = ?1 AND field = ?2",
                 &[Value::Text(c.name.clone()), Value::Text(f.clone())],
             )? {
-                set.insert((c.name.clone(), as_gid(&r[0])?));
+                upgrade.affected.insert((c.name.clone(), as_gid(&r[0])?));
             }
         }
-        db.check()?;
-        Ok((changes, set))
+        db.check()
     }
 
     /// After the sets `drawn` of fields that change together are drawn anew, writes made before
@@ -2617,13 +2879,12 @@ impl Replica {
         idx: usize,
         drawn: &[usize],
         added: &[String],
-    ) -> Result<Recorded> {
+        upgrade: &mut Upgrade,
+    ) -> Result<()> {
         let c = self.collection(idx);
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
-        let mut changes = Vec::new();
-        let mut set = BTreeSet::new();
         let mut done = BTreeSet::new();
         let mapped = db.query(
             "SELECT key, gid FROM main.fongo_ids WHERE collection = ?1 ORDER BY key",
@@ -2647,6 +2908,20 @@ impl Replica {
             if !done.insert(target.canonical) {
                 continue;
             }
+            // A previous upgrade may still be waiting to publish a field in
+            // the new set. Its value is in the image, not yet in the facts.
+            // When fields were added, adopt_fields already found such rows.
+            let marked = added.is_empty() && marked_at(db, &c.name, &key)?.is_some();
+            let pending = if upgrade.waiting.contains(&key) || marked {
+                mapping(db, &c.name, &key)?
+                    .map(|m| m.image)
+                    .filter(|im| image::deferred(im).next().is_some())
+            } else {
+                None
+            };
+            if pending.is_some() || (marked && upgrade.max.is_some()) {
+                upgrade.waiting.insert(key.clone());
+            }
             let members = if target.live.is_empty() {
                 target.members.clone()
             } else {
@@ -2659,7 +2934,25 @@ impl Replica {
                 let mut whole = true;
                 let mut fills = false;
                 for f in fields {
-                    let held = facts.register(&self.schema, &c.name, &members, f)?;
+                    let mut held = facts.register(&self.schema, &c.name, &members, f)?;
+                    if let Some(im) = &pending
+                        && let Some((value, clock)) = image::pending(im, f)?
+                        && wins(
+                            Strategy::Lww,
+                            held.as_ref().map(|(v, k)| (v, k)),
+                            &value,
+                            &clock,
+                        )
+                    {
+                        // A value found with no earlier edits stays an
+                        // adoption even after a second upgrade.
+                        if clock.wall_ms == 0 {
+                            fills = true;
+                            found.push(FieldEdit::Set(f.clone(), value));
+                            continue;
+                        }
+                        held = Some((value, clock));
+                    }
                     let unheld = held.is_none();
                     let value = match held {
                         Some((value, clock)) => {
@@ -2689,27 +2982,69 @@ impl Replica {
                         None => continue,
                     },
                 };
-                changes.extend(plan::record(
-                    &self.schema,
-                    &c.name,
-                    &found,
-                    Some(&target),
-                    None,
-                    clock,
+                upgrade.writes.push((
+                    key.clone(),
+                    plan::record(&self.schema, &c.name, &found, Some(&target), None, clock),
                 ));
-                set.insert((c.name.clone(), gid));
+                upgrade.affected.insert((c.name.clone(), gid));
             }
         }
-        db.check()?;
-        Ok((changes, set))
+        db.check()
     }
 
-    /// Marks a row that holds text read altered, whose values no change may carry, for a
+    /// Defer every field and set of a row if even one would put an unsendable
+    /// change in the outbox. A later collect retries them with their clocks.
+    fn check_upgrade(
+        &self,
+        db: &Db,
+        c: &Collection,
+        upgrade: &mut Upgrade,
+        adopted: &mut Vec<Change>,
+    ) -> Result<()> {
+        if let Some(max) = upgrade.max {
+            for (key, changes) in &upgrade.writes {
+                // The same field can be written to several group members.
+                // An owner field can even have more recipients than the rest.
+                let mut seen = BTreeSet::new();
+                let edits: Vec<_> = changes
+                    .iter()
+                    .filter(|ch| seen.insert(&ch.field))
+                    .map(|ch| FieldEdit::Set(ch.field.clone(), ch.value.clone()))
+                    .collect();
+                if self.too_large_of(&c.name, key, &edits, Some(max)).is_some() {
+                    upgrade.waiting.insert(key.clone());
+                }
+            }
+        }
+        let mut pending = BTreeMap::new();
+        for (key, changes) in upgrade.writes.drain(..) {
+            if upgrade.waiting.contains(&key) {
+                pending.entry(key).or_insert_with(Vec::new).extend(changes);
+            } else {
+                adopted.extend(changes);
+            }
+        }
+        for (key, changes) in pending {
+            let Some(mut m) = mapping(db, &c.name, &key)? else {
+                return Err(Error::Corrupt("an upgrade lost its row".into()));
+            };
+            image::defer(&mut m.image, &changes);
+            if let Some(seq) = self.leave_marked(db, &c.name, &key)? {
+                m.image.insert(image::RETRY.into(), Value::Int(seq));
+            }
+            self.write_image(db, &c.name, &key, &m.image)?;
+        }
+        Ok(())
+    }
+
+    /// Marks a row held at upgrade without disturbing any earlier mark. A row
+    /// that holds text read altered, whose values no change may carry, is left for a
     /// collect to hold ([`Unsendable`]); what a field new to the registry holds in it is then
     /// sent as an edit once the application has rewritten the text.
-    fn leave_marked(&self, db: &Db, collection: &str, key: &str) -> Result<()> {
+    /// Returns the number of the mark only when it made one.
+    fn leave_marked(&self, db: &Db, collection: &str, key: &str) -> Result<Option<i64>> {
         if marked_at(db, collection, key)?.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let written = tables::next_write(db)?;
         db.exec(
@@ -2722,7 +3057,7 @@ impl Replica {
                 Value::Int(written),
             ],
         )?;
-        Ok(())
+        Ok(Some(written))
     }
 
     pub(crate) fn write_image(
@@ -2805,7 +3140,7 @@ impl Replica {
                 self.kinds_kept(db)?;
                 let mut files = FileChanges::default();
                 if adopt::recorded(db)? {
-                    let mut cx = Ctx::begin(db)?;
+                    let mut cx = Ctx::begin(db, &kernel)?;
                     self.watch_files(&mut cx)?;
                     cx.collected += self.adopt_as_recorded(&mut cx)?;
                     cx.collected += self.adopt(&mut cx, None)?;
@@ -2868,16 +3203,16 @@ impl Replica {
     /// Fails unless the kernel's tables are of this build's layout with capture running: not
     /// suspended, and every collection ever adopted with its triggers in place; or there are
     /// none, which it returns for the caller to decide.
-    pub(crate) fn ready(&self, db: &Db) -> Result<State> {
+    pub(crate) fn ready(&self, db: &Db) -> Result<Kernel> {
         let kernel = read(db)?;
         if kernel.state == State::Absent {
-            return Ok(kernel.state);
+            return Ok(kernel);
         }
         if kernel.state.current()? || !self.lost(&kernel).is_empty() {
             return Err(Error::Suspended);
         }
         self.kinds_kept(db)?;
-        Ok(kernel.state)
+        Ok(kernel)
     }
 
     /// Puts the triggers back after [`Replica::suspend`], installing again so that collections
@@ -2937,7 +3272,7 @@ impl Replica {
         how: Resume,
     ) -> Result<Collected> {
         with_db(conn, |db| {
-            db.atomically_writing(|db| self.install_in(db, Some(how), None))
+            db.atomically_writing(|db| self.install_in(db, Install::Resume(how)))
         })
         .await
     }
@@ -3030,6 +3365,15 @@ impl Replica {
                     Value::Blob(bytes) => image::decode(bytes)?,
                     _ => return Err(Error::Corrupt("an image is not a blob".into())),
                 };
+                // A rebuild can invalidate every trigger's mark. The image
+                // still establishes that the kernel owes an adoption.
+                if image::deferred(&image).next().is_some()
+                    && marked_at(db, &c.name, &key)?.is_none()
+                {
+                    mark(&c.name, &key, false)?;
+                    image.insert(image::RETRY.into(), written.clone());
+                    self.write_image(db, &c.name, &key, &image)?;
+                }
                 let changed: Vec<&str> = c
                     .fields
                     .iter()
@@ -3039,11 +3383,17 @@ impl Replica {
                 if changed.is_empty() {
                     continue;
                 }
-                // A marked row holds an edit the triggers captured, which no baseline takes.
-                let captured = marked_at(db, &c.name, &key)?.is_some();
+                // A mark made only to retry an upgrade is no evidence of an
+                // application edit. A later trigger gives it another number.
+                let captured = marked_at(db, &c.name, &key)?.is_some_and(|(seq, gone)| {
+                    gone || image.get(image::RETRY) != Some(&Value::Int(seq))
+                });
                 match how {
                     Resume::Send => {
                         mark(&c.name, &key, false)?;
+                        if image.remove(image::RETRY).is_some() {
+                            self.write_image(db, &c.name, &key, &image)?;
+                        }
                     }
                     Resume::Baseline if captured => {
                         mark(&c.name, &key, false)?;
@@ -3051,11 +3401,8 @@ impl Replica {
                     Resume::Baseline => {
                         let target = session.target(&c.name, as_gid(&r[1])?).ok();
                         for f in changed {
-                            let against = target
-                                .as_ref()
-                                .and_then(|t| t.row.as_ref())
-                                .and_then(|row| row.get(f))
-                                .cloned()
+                            let against = image::baseline(&mut image, f, row[f].clone())?
+                                .or_else(|| target.as_ref()?.row.as_ref()?.get(f).cloned())
                                 .unwrap_or(Value::Null);
                             let (against, kind) = stored(&against);
                             db.exec(
@@ -3070,7 +3417,6 @@ impl Replica {
                                     stored(&row[f]).0,
                                 ],
                             )?;
-                            image.insert(f.to_string(), row[f].clone());
                         }
                         self.write_image(db, &c.name, &key, &image)?;
                     }
@@ -3147,8 +3493,9 @@ impl Replica {
     pub async fn collect_reported(&self, conn: &mut SqliteConnection) -> Result<Collected> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
-                let mut cx = Ctx::begin(db)?;
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                let mut cx = Ctx::begin(db, &kernel)?;
                 self.watch_files(&mut cx)?;
                 self.step(&mut cx, &[], BTreeSet::new(), None)?;
                 let files = self.file_changes(&mut cx)?;
@@ -3211,18 +3558,16 @@ impl Replica {
     /// held back because it cannot be sent, also where the row its recorded key finds is sent,
     /// stays marked, as it does after a collect, and every later step reads it again. So a step
     /// goes on past such rows until it has collected `rows` rows and at least as many as wait
-    /// ahead of them; a step that finds only rows that wait says none are left. The rows marked
-    /// are indexed in the order they are collected, so a step reads only the rows it takes. In the
-    /// supported shape (see the crate's documentation), in SQLite's work, steps of 100 or 1,000
-    /// rows over 100,000 rows written one at a time cost 1.12 times one collect of them, and over
-    /// 5,000 rows behind 999 that wait at most 1.7 times, and each step costs at most about twice
-    /// what collecting its rows at once does. Two cases cost more. Every try of a step reads the
-    /// rows that wait ahead of it again, so rows that wait among many others cost each step more,
-    /// by how they are spread: 20,000 rows with 5,000 waiting among them cost from 2.3 to 20 times
-    /// one collect in steps of 10 and 1.8 times in steps of 1,000, and 5,000 followed by 20,000
-    /// waiting 15 times in steps of 1,000.
-    /// And with foreign keys off, a row of a natural collection naming a row that is gone makes
-    /// the step read every marked row of its collection, which can cost 12 times one collect.
+    /// ahead of them. A step that finds only rows that wait says none are left. The marks are
+    /// indexed by write number, collection and key. When the step needs another pass, it reads
+    /// the waiting rows again and looks at least that many marks farther ahead, or to the end.
+    /// This can take more than `rows` even if just one more ready row would have sufficed.
+    /// The tests in `steps.rs` bound SQLite's work in steps to twice that of one collect
+    /// for the backlogs they try, including 20,000 rows interleaved with 5,000 that wait.
+    ///
+    /// With foreign keys off, a natural key naming a row that is gone can make the step take
+    /// every marked row of that collection. Each try finds the last mark once per such
+    /// collection, even when many keys name the missing row.
     ///
     /// Each step is a transaction of its own, committed whole or not at all: after a crash or a
     /// failure between steps, the rows not yet collected are still marked, and the next step or
@@ -3237,8 +3582,9 @@ impl Replica {
     ) -> Result<Collected> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
-                let mut cx = Ctx::begin(db)?;
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                let mut cx = Ctx::begin(db, &kernel)?;
                 self.watch_files(&mut cx)?;
                 let more = self.step(&mut cx, &[], BTreeSet::new(), Some(rows))?;
                 let files = self.file_changes(&mut cx)?;
@@ -3270,7 +3616,7 @@ impl Replica {
     ) -> Result<usize> {
         with_db(conn, |db| {
             db.reading(|db| {
-                if self.ready(db)? == State::Absent {
+                if self.ready(db)?.state == State::Absent {
                     return Ok(0);
                 }
                 let limit = i64::try_from(at_most).unwrap_or(i64::MAX);
@@ -3366,7 +3712,8 @@ impl Replica {
     }
 
     /// Puts in the outbox again every change this replica keeps: the winning entry of every
-    /// field, each kept entry of a natural key's field, every change to a collection its registry
+    /// field, both possible winners of an undeclared field where they differ, each kept
+    /// entry of a natural key's field, every change to a collection its registry
     /// lacks, each with its own clock, and every alias, that two entities are one. Returns how
     /// many changes it put there. For a server that lost changes; `fongo-sync-client` calls it
     /// through its `resend_all`, which also reads the log again from its start.
@@ -3402,7 +3749,8 @@ impl Replica {
     pub async fn resend(&self, conn: &mut SqliteConnection) -> Result<usize> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
                 let mut sent = 0;
                 for table in ["fongo_shadow", "fongo_foreign"] {
                     let n = db.exec(
@@ -3464,21 +3812,22 @@ impl Replica {
     pub async fn apply(&self, conn: &mut SqliteConnection, changes: &[Change]) -> Result<Applied> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
-                self.apply_in(db, changes)
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                self.apply_in(db, changes, &kernel)
             })
         })
         .await
     }
 
-    fn apply_in(&self, db: &Db, changes: &[Change]) -> Result<Applied> {
-        let mut cx = Ctx::begin(db)?;
+    fn apply_in(&self, db: &Db, changes: &[Change], kernel: &Kernel) -> Result<Applied> {
+        let mut cx = Ctx::begin(db, kernel)?;
         self.watch_files(&mut cx)?;
         self.step(&mut cx, changes, BTreeSet::new(), None)?;
         let (conflicts, set_conflicts) = self.conflicts(&mut cx, changes)?;
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
-        let held = self.held(db)?;
+        let held = self.held(db, &cx.hold_reasons)?;
         let shared = cx
             .shared
             .iter()
@@ -3503,7 +3852,11 @@ impl Replica {
     }
 
     /// Every entity whose rows wait, by its group's id.
-    fn held(&self, db: &Db) -> Result<Vec<Held>> {
+    fn held(
+        &self,
+        db: &Db,
+        hold_reasons: &BTreeMap<(usize, Gid), HeldReason>,
+    ) -> Result<Vec<Held>> {
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
@@ -3528,25 +3881,28 @@ impl Replica {
                     .next()
                     .map(|(k, _)| k);
             }
-            let needed = self
-                .registry
-                .collections()
-                .iter()
-                .find(|c| c.name == collection)
-                .map_or(0, tables::row_variables);
-            let reason =
-                (needed > allowed).then_some(HeldReason::VariableLimit { needed, allowed });
-            let entry = Held {
+            let reason = self.registry.index(&collection).and_then(|idx| {
+                let needed = tables::row_variables(self.collection(idx));
+                if needed > allowed {
+                    Some(HeldReason::VariableLimit { needed, allowed })
+                } else {
+                    hold_reasons.get(&(idx, gid)).copied()
+                }
+            });
+            held.push(Held {
                 collection,
                 gid: canonical,
                 key,
                 reason,
-            };
-            if !held.contains(&entry) {
-                held.push(entry);
-            }
+            });
         }
         db.check()?;
+        // The stored member ids can be in a different order from the reported
+        // group ids. A group can still have several distinct local rows.
+        held.sort_unstable_by(|a, b| {
+            (&a.collection, a.gid, &a.key).cmp(&(&b.collection, b.gid, &b.key))
+        });
+        held.dedup();
         Ok(held)
     }
 
@@ -3597,14 +3953,22 @@ impl Replica {
     ) -> Result<Declared> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
-                self.ready(db)?.current()?;
-                self.declare_in(db, collection, keep, fold)
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                self.declare_in(db, collection, keep, fold, &kernel)
             })
         })
         .await
     }
 
-    fn declare_in(&self, db: &Db, collection: &str, keep: &str, fold: &str) -> Result<Declared> {
+    fn declare_in(
+        &self,
+        db: &Db,
+        collection: &str,
+        keep: &str,
+        fold: &str,
+        kernel: &Kernel,
+    ) -> Result<Declared> {
         let Some(idx) = self.registry.index(collection) else {
             return Err(Error::Registry(format!(
                 "no collection is named {collection}"
@@ -3617,7 +3981,7 @@ impl Replica {
             }
             .into());
         }
-        let mut cx = Ctx::begin(db)?;
+        let mut cx = Ctx::begin(db, kernel)?;
         self.watch_files(&mut cx)?;
         self.step(&mut cx, &[], BTreeSet::new(), None)?;
         for key in [keep, fold] {
@@ -3671,7 +4035,7 @@ impl Replica {
                         kept: stays.clone(),
                         removed: Some(went.clone()),
                         touched: self.touched_rows(cx.touched),
-                        held: self.held(db)?,
+                        held: self.held(db, &cx.hold_reasons)?,
                         files,
                     });
                 }
@@ -3708,7 +4072,7 @@ impl Replica {
                 kept,
                 removed: None,
                 touched: self.touched_rows(cx.touched),
-                held: self.held(db)?,
+                held: self.held(db, &cx.hold_reasons)?,
                 files,
             });
         }
@@ -3755,7 +4119,7 @@ impl Replica {
             kept,
             removed,
             touched: self.touched_rows(cx.touched),
-            held: self.held(db)?,
+            held: self.held(db, &cx.hold_reasons)?,
             files,
         })
     }

@@ -40,6 +40,8 @@ pub enum Step {
     Discard,
     /// After a read of a partial file that reached its end: the whole file was read.
     ReadToEnd,
+    /// Before looking up a partial file by token.
+    Partial,
     /// Before a write to a partial file.
     Write,
     /// Before the open numbered [`Inner::stop_at_open`].
@@ -66,8 +68,12 @@ pub struct Inner {
     pub accept_calls: Vec<(FileRef, PartialToken)>,
     /// Handles open on each partial file now.
     pub open: HashMap<(FileRef, PartialToken), usize>,
-    /// Times a partial file was written while another handle was open on it.
+    /// Tokens written since their first still-overlapping handle opened.
+    written: HashSet<(FileRef, PartialToken)>,
+    /// Additional handles that wrote the same token during that time.
     pub shared_writes: usize,
+    /// Successful calls to PartialFile::sync.
+    pub syncs: usize,
     /// Store operations so far.
     pub ops: usize,
     /// The operation with this number fails.
@@ -84,6 +90,12 @@ pub struct Inner {
     pub opened: Vec<FileRef>,
     /// The open with this number, counted from 1 in `opened`, stops at [`Step::Open`].
     pub stop_at_open: Option<usize>,
+    /// The store becomes unavailable while verifying a partial file.
+    pub away_on_read: bool,
+    /// Cap successful reads to simulate a store returning short pieces.
+    pub read_limit: Option<usize>,
+    /// Return a count exceeding the supplied buffer for this file.
+    pub overreport: Option<FileRef>,
     /// Flips the first byte of every write.
     pub write_wrong: bool,
     /// Bytes read through readers, for counting.
@@ -230,7 +242,16 @@ pub struct Reader {
 impl FileReader for Reader {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, StoreError> {
         self.store.op(&self.file)?;
-        let n = buf.len().min(self.bytes.len() - self.at);
+        let (limit, invalid) = self
+            .store
+            .with(|s| (s.read_limit, s.overreport == Some(self.file)));
+        if invalid {
+            return Ok(buf.len() + 1);
+        }
+        let n = buf
+            .len()
+            .min(self.bytes.len() - self.at)
+            .min(limit.unwrap_or(usize::MAX));
         buf[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
         self.at += n;
         self.store.with(|s| s.read += n as u64);
@@ -241,9 +262,23 @@ impl FileReader for Reader {
 pub struct Partial {
     store: MemStore,
     key: (FileRef, PartialToken),
+    wrote: bool,
 }
 
 impl Partial {
+    // A recovery reader may overlap the original writer. A second writer
+    // on the same token is a failure, even if the first has since closed.
+    fn note_write(&mut self) {
+        if !self.wrote {
+            self.wrote = true;
+            self.store.with(|s| {
+                if !s.written.insert(self.key) {
+                    s.shared_writes += 1;
+                }
+            });
+        }
+    }
+
     fn live<R>(&self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
         self.store.with(|s| {
             let (_, live) = s.partials.entry(self.key).or_default();
@@ -259,6 +294,7 @@ impl Drop for Partial {
                 *n -= 1;
                 if *n == 0 {
                     s.open.remove(&self.key);
+                    s.written.remove(&self.key);
                 }
             }
         });
@@ -273,9 +309,18 @@ impl PartialFile for Partial {
 
     async fn read_at(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
         self.store.op(&self.key.0)?;
+        if self.store.with(|s| s.away_on_read) {
+            return Err(not_now());
+        }
+        let (limit, invalid) = self
+            .store
+            .with(|s| (s.read_limit, s.overreport == Some(self.key.0)));
+        if invalid {
+            return Ok(buf.len() + 1);
+        }
         let (n, end) = self.live(|l| {
             let at = (at as usize).min(l.len());
-            let n = buf.len().min(l.len() - at);
+            let n = buf.len().min(l.len() - at).min(limit.unwrap_or(usize::MAX));
             buf[..n].copy_from_slice(&l[at..at + n]);
             (n, n > 0 && at + n == l.len())
         });
@@ -288,12 +333,8 @@ impl PartialFile for Partial {
     async fn write_at(&mut self, at: u64, bytes: &[u8]) -> Result<(), StoreError> {
         self.store.stop_at(Step::Write).await;
         self.store.op(&self.key.0)?;
-        let wrong = self.store.with(|s| {
-            if s.open.get(&self.key).copied().unwrap_or(0) > 1 {
-                s.shared_writes += 1;
-            }
-            s.write_wrong
-        });
+        self.note_write();
+        let wrong = self.store.with(|s| s.write_wrong);
         self.live(|l| {
             let at = at as usize;
             if l.len() < at + bytes.len() {
@@ -309,11 +350,7 @@ impl PartialFile for Partial {
 
     async fn truncate(&mut self, len: u64) -> Result<(), StoreError> {
         self.store.op(&self.key.0)?;
-        self.store.with(|s| {
-            if s.open.get(&self.key).copied().unwrap_or(0) > 1 {
-                s.shared_writes += 1;
-            }
-        });
+        self.note_write();
         self.live(|l| l.truncate(len as usize));
         Ok(())
     }
@@ -323,6 +360,7 @@ impl PartialFile for Partial {
         self.store.with(|s| {
             let (durable, live) = s.partials.entry(self.key).or_default();
             *durable = live.clone();
+            s.syncs += 1;
         });
         Ok(())
     }
@@ -353,6 +391,7 @@ impl FileStore for MemStore {
     }
 
     async fn partial(&self, file: &FileRef, token: &PartialToken) -> Result<Partial, StoreError> {
+        self.stop_at(Step::Partial).await;
         self.op(file)?;
         let key = (*file, *token);
         self.with(|s| {
@@ -362,6 +401,7 @@ impl FileStore for MemStore {
         Ok(Partial {
             store: self.clone(),
             key,
+            wrote: false,
         })
     }
 

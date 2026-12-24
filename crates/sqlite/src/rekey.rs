@@ -406,7 +406,12 @@ fn fifteen(parts: &[Value]) -> bool {
 fn holds_real(table: &str) -> String {
     format!(
         "({table}.key GLOB '*[.eE]*'
-          AND EXISTS (SELECT 1 FROM json_each({table}.key) WHERE type = 'real'))"
+          AND EXISTS (
+              WITH RECURSIVE parts(i) AS (
+                  SELECT 0 UNION ALL SELECT i + 1 FROM parts
+                   WHERE i + 1 < json_array_length({table}.key)
+              )
+              SELECT 1 FROM parts WHERE json_type({table}.key, '$[' || i || ']') = 'real'))"
     )
 }
 

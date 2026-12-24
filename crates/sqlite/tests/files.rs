@@ -388,8 +388,8 @@ async fn an_older_registry_counts_what_it_cannot_interpret() {
     with_file(&mut a, "UPDATE notes SET scan = ?1", file(8)).await;
     newer.collect(&mut a).await.unwrap();
     let second = sent(&newer, &mut a).await;
-    // An undeclared field of a declared collection keeps its winner by clock; a collection the
-    // registry lacks keeps every change.
+    // The latest value here is also the greatest. A replica missing the whole collection
+    // keeps every change.
     one.apply(&mut b, &second).await.unwrap();
     assert_eq!(
         one.refers(&mut b, &[hash(7), hash(8)]).await.unwrap(),
@@ -421,6 +421,34 @@ async fn an_older_registry_counts_what_it_cannot_interpret() {
         );
         assert_eq!(every_file(&newer, conn, 10).await, [(file(8), true)]);
     }
+}
+
+/// Before the field is declared, either of its two winners could matter. Once declared
+/// as a file it merges by clock, and the older reference can be released.
+#[tokio::test]
+async fn an_undeclared_field_counts_both_winners_until_it_is_declared() {
+    let world = World::new(4);
+    let narrow = Replica::new(registry(1));
+    let wide = Replica::new(registry(2));
+    let mut conn = database(&world, 0, &narrow).await;
+    let mut files = [file(7), file(8)];
+    files.sort_by_key(FileRef::encode);
+    let [latest, greatest] = files;
+    let batch = [
+        change("notes", 4, "scan", Value::Blob(greatest.encode()), 1),
+        change("notes", 4, "scan", Value::Blob(latest.encode()), 2),
+    ];
+    narrow.apply(&mut conn, &batch).await.unwrap();
+    assert_eq!(
+        every_file(&narrow, &mut conn, 1).await,
+        [(latest, false), (greatest, false)]
+    );
+    narrow.resend(&mut conn).await.unwrap();
+    assert_eq!(sent_claiming(&narrow, &mut conn).await.1, files);
+    let installed = wide.install_step(&mut conn, 1).await.unwrap();
+    assert_eq!(installed.files.dropped, [greatest.hash]);
+    assert_eq!(every_file(&wide, &mut conn, 1).await, [(latest, true)]);
+    assert!(!refers(&wide, &mut conn, greatest).await);
 }
 
 /// A row held back shows the file it held: it refers to it, `files_to_claim` names it, and once
@@ -751,6 +779,7 @@ async fn a_field_kept_as_this_replicas_own_refers_to_its_file() {
         .resume(&mut a, fongo_sync_sqlite::Resume::Baseline)
         .await
         .unwrap();
+    assert_eq!(replica.rescan(&mut a).await.unwrap().produced, 0);
     assert!(sent(&replica, &mut a).await.is_empty());
     assert_eq!(
         replica.refers(&mut a, &[hash(1), hash(2)]).await.unwrap(),
@@ -1186,6 +1215,10 @@ async fn whole_collects_installs_and_resumes_report_their_files() {
         .await
         .unwrap();
     assert_eq!(resumed.files, changes(&[file(3)], &[file(2)]));
+    with_file(&mut a, "UPDATE books SET cover = ?1", file(4)).await;
+    let rescanned = replica.rescan(&mut a).await.unwrap();
+    assert_eq!(rescanned.files, changes(&[file(4)], &[file(3)]));
+    assert!(!rescanned.more);
 }
 
 /// A device retires only while its state is exactly what it has merged: one call says so.

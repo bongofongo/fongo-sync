@@ -74,6 +74,14 @@ pub fn serve<F>(answer: F) -> std::io::Result<HttpServer>
 where
     F: Fn(HttpRequest) -> Option<HttpResponse> + Send + Sync + 'static,
 {
+    serve_limited(move |request| answer(request).map(|response| (response, usize::MAX)))
+}
+
+/// Write at most the given number of body bytes while announcing the full length.
+pub(crate) fn serve_limited<F>(answer: F) -> std::io::Result<HttpServer>
+where
+    F: Fn(HttpRequest) -> Option<(HttpResponse, usize)> + Send + Sync + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -131,24 +139,27 @@ impl Drop for HttpServer {
 const HEAD_LIMIT: usize = 64 << 10;
 const IDLE: Duration = Duration::from_secs(30);
 
-fn answer_on(mut stream: TcpStream, answer: &dyn Fn(HttpRequest) -> Option<HttpResponse>) {
+fn answer_on(mut stream: TcpStream, answer: &dyn Fn(HttpRequest) -> Option<(HttpResponse, usize)>) {
     let _ = stream.set_read_timeout(Some(IDLE));
     let _ = stream.set_write_timeout(Some(IDLE));
-    let response = match read_request(&mut stream) {
+    let (response, limit) = match read_request(&mut stream) {
         Ok(request) => {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(request))) {
                 Ok(Some(response)) => response,
                 Ok(None) => return,
-                Err(_) => HttpResponse::new(500, "the test's answer panicked"),
+                Err(_) => (
+                    HttpResponse::new(500, "the test's answer panicked"),
+                    usize::MAX,
+                ),
             }
         }
         Err(Unread::Closed) => return,
-        Err(Unread::Refused(response)) => response,
+        Err(Unread::Refused(response)) => (response, usize::MAX),
     };
-    write_response(&mut stream, &response);
+    write_response(&mut stream, &response, limit);
 }
 
-fn write_response(stream: &mut TcpStream, response: &HttpResponse) {
+fn write_response(stream: &mut TcpStream, response: &HttpResponse, limit: usize) {
     let mut head = format!(
         "HTTP/1.1 {} -\r\ncontent-length: {}\r\nconnection: close\r\n",
         response.status,
@@ -162,7 +173,7 @@ fn write_response(stream: &mut TcpStream, response: &HttpResponse) {
     }
     head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(&response.body);
+    let _ = stream.write_all(&response.body[..limit.min(response.body.len())]);
 }
 
 /// Why no request was read: the connection ended or went quiet, or what to answer instead.

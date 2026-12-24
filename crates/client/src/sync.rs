@@ -11,9 +11,9 @@ use fongo_sync_protocol::{
     BATCH_FORMAT, DecodeError, DeviceId, ENVELOPE_FORMAT, Envelope, EnvelopeError, VerifyingKey,
     encode_batch, open, random_nonce, seal,
 };
-use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Value};
+use fongo_sync_sqlite::core::{ALIAS, Change, DELETED};
 use fongo_sync_sqlite::{
-    Applied, COLLECT_ROWS, Collected, Conflict, Outbox, Replica, SetConflict, SetField, Touched,
+    Applied, COLLECT_ROWS, Collected, Conflict, Outbox, Replica, SetConflict, Touched,
 };
 use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 
@@ -941,7 +941,7 @@ async fn run<T: Transport, A: Apply>(
         held,
         conflicts: Vec::new(),
         keeps_conflicts,
-        of_sets: HashSet::new(),
+        kept_batches: conflicts::Batches::new(),
         now: started,
     };
     // Every collect on this database, this sync's and the application's, holds back whole a row
@@ -1015,7 +1015,7 @@ async fn run<T: Transport, A: Apply>(
 
     if settles && report.blocked.is_none() && report.newer.is_none() && !report.more {
         let (mut tx, began) = steps.begin(conn).await?;
-        let mut of_sets = Vec::new();
+        let mut batch = None;
         let settled = async {
             begin_watch(&mut tx).await?;
             let settled = steps.apply.caught_up(&mut tx, replica).await?;
@@ -1025,7 +1025,7 @@ async fn run<T: Transport, A: Apply>(
                 if steps.keeps_conflicts {
                     let (found, sets) = (&settled.conflicts, &settled.set_conflicts);
                     let registry = replica.registry();
-                    of_sets = conflicts::keep(&mut tx, library, found, sets, registry).await?;
+                    batch = conflicts::keep(&mut tx, library, found, sets, registry).await?;
                 }
             }
             Ok(settled)
@@ -1037,12 +1037,8 @@ async fn run<T: Transport, A: Apply>(
         };
         tx.commit().await?;
         steps.committed(began);
-        steps.of_sets.extend(of_sets);
         if let Some(settled) = settled {
-            if !steps.keeps_conflicts {
-                steps.conflicts.push(settled.conflicts.clone());
-            }
-            merge_applied(&mut report.applied, settled);
+            steps.record_apply(&mut report.applied, batch, settled);
         }
     }
 
@@ -1174,39 +1170,29 @@ async fn run<T: Transport, A: Apply>(
             report.files.failed = Some(error.to_string());
         }
     }
-    // Those an earlier sync kept and did not return come first; then, where this sync keeps none,
-    // its own.
-    let (kept, through) = conflicts::pending(conn, library, &steps.of_sets).await?;
-    let mut conflicts = Vec::new();
-    for mut applied in kept.into_iter().chain(std::mem::take(&mut steps.conflicts)) {
-        for conflict in &mut applied {
-            if let Ok((gid, key)) = replica
-                .group_of(conn, &conflict.collection, conflict.gid)
-                .await
-            {
-                conflict.gid = gid;
-                conflict.key = key;
+    // An identity merge can change the gid between applies. Resolve the
+    // final groups first, then merge in apply order so a whole set replaces
+    // only earlier field reports, never later partial writes.
+    let (kept, through) =
+        conflicts::pending(conn, library, std::mem::take(&mut steps.kept_batches)).await?;
+    for (mut fields, mut sets) in kept
+        .into_values()
+        .chain(std::mem::take(&mut steps.conflicts))
+    {
+        for (collection, gid, key) in fields
+            .iter_mut()
+            .map(|c| (&c.collection, &mut c.gid, &mut c.key))
+            .chain(
+                sets.iter_mut()
+                    .map(|c| (&c.collection, &mut c.gid, &mut c.key)),
+            )
+        {
+            if let Ok(group) = replica.group_of(conn, collection, *gid).await {
+                (*gid, *key) = group;
             }
         }
-        merge_conflicts(&mut conflicts, applied);
+        merge_reports(&mut report.applied, fields, sets);
     }
-    // An identity merge between two applies can move an earlier report of a local write onto the
-    // gid a later one names, so they are merged again once both name the group.
-    let mut set_conflicts = Vec::new();
-    for mut conflict in std::mem::take(&mut report.applied.set_conflicts) {
-        if let Ok((gid, key)) = replica
-            .group_of(conn, &conflict.collection, conflict.gid)
-            .await
-        {
-            conflict.gid = gid;
-            conflict.key = key;
-        }
-        merge_set_conflicts(&mut set_conflicts, std::slice::from_ref(&conflict));
-        set_conflicts.push(conflict);
-    }
-    drop_reported_in_sets(&mut conflicts, &set_conflicts);
-    report.applied.conflicts = conflicts;
-    report.applied.set_conflicts = set_conflicts;
     if let Some(through) = through {
         // Should this fail, the conflicts stay kept, and the next sync reports them again.
         let (mut tx, began) = match steps.begin(conn).await {
@@ -1379,19 +1365,33 @@ pub(crate) struct Steps<'a, A> {
     failed: bool,
     /// How long this sync held the write lock since it last paused.
     held: Duration,
-    /// The conflicts each apply reported, in order, where this sync does not keep them.
-    conflicts: Vec<Vec<Conflict>>,
+    /// Applies without a persisted batch, in apply order.
+    conflicts: Vec<conflicts::Batch>,
     /// Each apply's conflicts are kept in its transaction until a sync returns them: [`sync`]
     /// keeps them, and [`sync_with`] does when [`Apply::keeps_conflicts`] says so.
     keeps_conflicts: bool,
-    /// The ids of the kept conflicts that stand for fields of this sync's own set conflicts,
-    /// which it reports whole, from memory, rather than as they were kept.
-    of_sets: HashSet<i64>,
+    /// This sync reports its own batches from memory, with sets intact.
+    kept_batches: conflicts::Batches,
     /// The unix time in seconds when the sync began.
     now: u64,
 }
 
 impl<A: Apply> Steps<'_, A> {
+    fn record_apply(&mut self, into: &mut Applied, batch: Option<i64>, mut applied: Applied) {
+        if !applied.conflicts.is_empty() || !applied.set_conflicts.is_empty() {
+            let reports = (
+                std::mem::take(&mut applied.conflicts),
+                std::mem::take(&mut applied.set_conflicts),
+            );
+            if let Some(id) = batch {
+                self.kept_batches.insert(id, reports);
+            } else {
+                self.conflicts.push(reports);
+            }
+        }
+        merge_applied(into, applied);
+    }
+
     /// Before a write: once a transaction of this sync has committed, pauses when the pace calls
     /// for it, and then calls [`Apply::between`].
     async fn turn(&mut self, conn: &mut SqliteConnection) -> Result<(), Error> {
@@ -1430,7 +1430,7 @@ impl<A: Apply> Steps<'_, A> {
     /// A write that began at `began` has committed.
     pub(crate) fn committed(&mut self, began: Instant) {
         self.committed = true;
-        self.held += began.elapsed();
+        self.held = self.held.saturating_add(began.elapsed());
     }
 
     /// Collects local writes in steps of [`Pace::collect`] rows, each a transaction of its own,
@@ -1645,7 +1645,7 @@ impl Pull {
             }
             Err(error) => return Err(abandon(tx, error).await),
         }
-        let mut of_sets = Vec::new();
+        let mut batch = None;
         let written = async {
             let applied = if collect || !self.held.is_empty() {
                 begin_watch(&mut tx).await?;
@@ -1663,7 +1663,7 @@ impl Pull {
                 if steps.keeps_conflicts {
                     let (found, sets) = (&applied.conflicts, &applied.set_conflicts);
                     let registry = replica.registry();
-                    of_sets = conflicts::keep(&mut tx, library, found, sets, registry).await?;
+                    batch = conflicts::keep(&mut tx, library, found, sets, registry).await?;
                 }
             }
             state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
@@ -1692,7 +1692,6 @@ impl Pull {
         };
         tx.commit().await?;
         steps.committed(began);
-        steps.of_sets.extend(of_sets);
         self.landed = None;
         self.moved.clear();
         if self.skipped.is_some_and(|seq| seq <= self.read) {
@@ -1705,10 +1704,7 @@ impl Pull {
         if let Some(applied) = applied {
             self.applied = true;
             report.received += self.held.len();
-            if !steps.keeps_conflicts {
-                steps.conflicts.push(applied.conflicts.clone());
-            }
-            merge_applied(&mut report.applied, applied);
+            steps.record_apply(&mut report.applied, batch, applied);
         }
         self.held.clear();
         Ok(())
@@ -2476,10 +2472,7 @@ pub fn merge_applied(into: &mut Applied, from: Applied) {
     into.held = from.held;
     into.too_large = from.too_large;
     into.unsendable = from.unsendable;
-    merge_set_conflicts(&mut into.set_conflicts, &from.set_conflicts);
-    drop_reported_in_sets(&mut into.conflicts, &from.set_conflicts);
-    into.set_conflicts.extend(from.set_conflicts);
-    merge_conflicts(&mut into.conflicts, from.conflicts);
+    merge_reports(into, from.conflicts, from.set_conflicts);
     for shared in from.shared {
         match into.shared.iter_mut().find(|s| s.node == shared.node) {
             Some(s) => s.clock = s.clock.min(shared.clock),
@@ -2506,88 +2499,86 @@ pub fn merge_applied(into: &mut Applied, from: Applied) {
     }
 }
 
-/// Appends `from` to `into` as [`merge_applied`] merges conflicts.
-/// Drops each set conflict of `into` that `from` reports again: the same local write to the
-/// set, that is the same collection, entity, and base and local value of every field.
-fn merge_set_conflicts(into: &mut Vec<SetConflict>, from: &[SetConflict]) {
-    let mut again: Vec<&SetConflict> = from.iter().collect();
-    into.retain(|c| {
-        let same = |s: &&SetConflict| {
-            s.collection == c.collection
-                && s.gid == c.gid
-                && s.fields.len() == c.fields.len()
-                && s.fields
-                    .iter()
-                    .zip(&c.fields)
-                    .all(|(a, b)| a.field == b.field && a.base == b.base && a.local == b.local)
-        };
-        match again.iter().position(same) {
-            Some(at) => {
-                again.swap_remove(at);
-                false
-            }
-            None => true,
+fn merge_reports(into: &mut Applied, fields: Vec<Conflict>, sets: Vec<SetConflict>) {
+    if !sets.is_empty() && !into.set_conflicts.is_empty() {
+        let mut groups = HashMap::new();
+        for s in &sets {
+            groups.entry(s.gid).or_insert_with(Vec::new).push(s);
         }
-    });
-}
-
-/// Drops each conflict of `conflicts` whose local edit a set conflict of `sets` reports again,
-/// with the rest of its set: the same collection, entity and field, base and local value. Each
-/// field of a set conflict replaces at most one conflict.
-fn drop_reported_in_sets(conflicts: &mut Vec<Conflict>, sets: &[SetConflict]) {
-    let mut again: Vec<(&SetConflict, &SetField)> = sets
-        .iter()
-        .flat_map(|s| s.fields.iter().map(move |f| (s, f)))
-        .collect();
-    conflicts.retain(|c| {
-        let same = |&(s, f): &(&SetConflict, &SetField)| {
-            s.collection == c.collection
-                && s.gid == c.gid
-                && f.field == c.field
-                && f.base == c.base
-                && f.local == c.local
-        };
-        match again.iter().position(same) {
-            Some(at) => {
-                again.swap_remove(at);
-                false
-            }
-            None => true,
-        }
-    });
-}
-
-fn merge_conflicts(into: &mut Vec<Conflict>, from: Vec<Conflict>) {
-    type Edits<'a> = Vec<(&'a Option<Value>, &'a Value)>;
-    let mut again: HashMap<(String, Gid, String), Edits> = HashMap::new();
-    for c in &from {
-        again
-            .entry((c.collection.clone(), c.gid, c.field.clone()))
-            .or_default()
-            .push((&c.base, &c.local));
+        into.set_conflicts.retain(|c| {
+            let candidates = groups.get_mut(&c.gid);
+            !take_match(candidates, |s| {
+                s.collection == c.collection
+                    && s.fields.len() == c.fields.len()
+                    && s.fields
+                        .iter()
+                        .zip(&c.fields)
+                        .all(|(a, b)| a.field == b.field && a.base == b.base && a.local == b.local)
+            })
+        });
     }
-    into.retain(|c| {
-        let Some(edits) = again.get_mut(&(c.collection.clone(), c.gid, c.field.clone())) else {
-            return true;
-        };
-        match edits
-            .iter()
-            .position(|&(base, local)| *base == c.base && *local == c.local)
-        {
-            Some(at) => {
-                edits.swap_remove(at);
-                false
-            }
-            None => true,
+    if !into.conflicts.is_empty() && (!sets.is_empty() || !fields.is_empty()) {
+        // Each later field, standalone or in a set, can replace one
+        // earlier standalone report. Only compare values within its key.
+        let mut edits = HashMap::new();
+        let grouped = sets.iter().flat_map(|s| {
+            s.fields.iter().map(move |f| {
+                (
+                    s.collection.as_str(),
+                    s.gid,
+                    f.field.as_str(),
+                    &f.base,
+                    &f.local,
+                )
+            })
+        });
+        let single = fields.iter().map(|c| {
+            (
+                c.collection.as_str(),
+                c.gid,
+                c.field.as_str(),
+                &c.base,
+                &c.local,
+            )
+        });
+        for (collection, gid, field, base, local) in grouped.chain(single) {
+            edits
+                .entry(field)
+                .or_insert_with(HashMap::new)
+                .entry(gid)
+                .or_insert_with(Vec::new)
+                .push((collection, base, local));
         }
-    });
-    into.extend(from);
+        into.conflicts.retain(|c| {
+            let candidates = edits
+                .get_mut(c.field.as_str())
+                .and_then(|by_id| by_id.get_mut(&c.gid));
+            !take_match(candidates, |&(collection, base, local)| {
+                collection == c.collection && *base == c.base && *local == c.local
+            })
+        });
+    }
+    into.set_conflicts.extend(sets);
+    into.conflicts.extend(fields);
+}
+
+/// Consume a later report only once, even when two members of a
+/// merged group made identical edits. Candidate order does not affect output order.
+fn take_match<T>(candidates: Option<&mut Vec<T>>, same: impl Fn(&T) -> bool) -> bool {
+    let Some(candidates) = candidates else {
+        return false;
+    };
+    let Some(index) = candidates.iter().position(same) else {
+        return false;
+    };
+    candidates.swap_remove(index);
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use fongo_sync_protocol::{LibraryId, LibraryKeys, SigningKey};
-    use fongo_sync_sqlite::core::Hlc;
+    use fongo_sync_sqlite::core::{Gid, Hlc, Value};
 
     use super::*;
 

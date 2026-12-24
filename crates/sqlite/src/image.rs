@@ -1,15 +1,80 @@
 //! A row's image, as stored: each field's name and value, exactly as the row held them.
 
-use fongo_sync_core::Value;
 use fongo_sync_core::model::Row;
+use fongo_sync_core::{Change, Hlc, Value};
 
 use crate::error::{Error, Result};
+use crate::replica::same;
+
+// A registry field is a plain identifier. These names cannot be application
+// fields. A held upgrade keeps the field's clock alongside the local image,
+// and its shared value only where that differs (for example a reference).
+const CLOCK: &str = "$clock:";
+const LOCAL: &str = "$local:";
+const SHARED: &str = "$shared:";
+const PINNED: &str = "$pinned:";
+// A trigger replaces the sequence number when the application edits the row.
+// Until then this mark only asks the kernel to retry an upgrade.
+pub(crate) const RETRY: &str = "$retry";
+
+pub(crate) fn deferred(row: &Row) -> impl Iterator<Item = &str> {
+    row.keys().map_while(|k| k.strip_prefix(CLOCK))
+}
+
+pub(crate) fn defer(row: &mut Row, changes: &[Change]) {
+    for ch in changes {
+        row.insert(
+            format!("{CLOCK}{}", ch.field),
+            Value::Text(ch.clock.encode()),
+        );
+        let shared = format!("{SHARED}{}", ch.field);
+        if row.get(&ch.field).is_some_and(|v| same(v, &ch.value)) {
+            row.remove(&shared);
+        } else {
+            row.insert(shared, ch.value.clone());
+        }
+    }
+}
+
+pub(crate) fn pending(row: &Row, field: &str) -> Result<Option<(Value, Hlc)>> {
+    let Some(clock) = row.get(&format!("{CLOCK}{field}")) else {
+        return Ok(None);
+    };
+    let clock = crate::store::as_clock(clock)?;
+    let value = row
+        .get(&format!("{SHARED}{field}"))
+        .or_else(|| row.get(field))
+        .ok_or_else(|| Error::Corrupt("a deferred field has no value".into()))?;
+    Ok(Some((value.clone(), clock)))
+}
+
+/// A new local baseline can replace the image's only copy of a value that
+/// still has to be sent. Keep that value apart from what the row shows.
+pub(crate) fn baseline(row: &mut Row, field: &str, shown: Value) -> Result<Option<Value>> {
+    let pending = pending(row, field)?.map(|(value, _)| value);
+    if let Some(value) = &pending {
+        row.insert(format!("{SHARED}{field}"), value.clone());
+        row.insert(format!("{PINNED}{field}"), Value::Null);
+    }
+    row.insert(field.into(), shown);
+    Ok(pending)
+}
 
 pub(crate) fn encode(row: &Row) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(row.len() as u32).to_be_bytes());
+    let holding = deferred(row).next().is_some();
     for (field, value) in row {
-        put(&mut out, field.as_bytes());
+        // Older readers see a found value as uncollected. A local baseline
+        // must keep its ordinary name so they never send it as an edit.
+        if holding
+            && row.contains_key(&format!("{CLOCK}{field}"))
+            && !row.contains_key(&format!("{PINNED}{field}"))
+        {
+            put(&mut out, format!("{LOCAL}{field}").as_bytes());
+        } else {
+            put(&mut out, field.as_bytes());
+        }
         let (tag, bytes): (u8, Vec<u8>) = match value {
             Value::Null => (0, Vec::new()),
             Value::Int(v) => (1, v.to_be_bytes().to_vec()),
@@ -71,6 +136,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Row> {
             5 => Value::Ref(fongo_sync_core::Gid::from_slice(bytes).ok_or_else(bad)?),
             _ => return Err(bad()),
         };
+        let field = field
+            .strip_prefix(LOCAL)
+            .map(str::to_string)
+            .unwrap_or(field);
         row.insert(field, value);
     }
     Ok(row)
@@ -79,6 +148,46 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fongo_sync_core::Gid;
+
+    #[test]
+    fn a_deferred_reference_keeps_the_local_id_and_the_original_shared_value() {
+        let mut row = Row::from([("owner".to_string(), Value::Int(3))]);
+        let change = Change {
+            collection: "items".into(),
+            field: "owner".into(),
+            value: Value::Ref(Gid([1; 16])),
+            gid: Gid([2; 16]),
+            clock: Hlc::zero(Gid([3; 16])),
+        };
+        defer(&mut row, std::slice::from_ref(&change));
+        let back = decode(&encode(&row)).unwrap();
+        assert_eq!(back, row);
+        assert_eq!(back["owner"], Value::Int(3));
+        assert_eq!(
+            pending(&back, "owner").unwrap(),
+            Some((change.value, change.clock))
+        );
+        assert_eq!(pending(&back, "title").unwrap(), None);
+    }
+
+    #[test]
+    fn a_baseline_keeps_its_field_name_for_readers_before_deferred_upgrades() {
+        let mut row = Row::from([("title".to_string(), Value::Text("found".into()))]);
+        let clock = Hlc::zero(Gid([1; 16]));
+        row.insert(format!("{CLOCK}title"), Value::Text(clock.encode()));
+        let hidden = b"$local:title";
+        assert!(encode(&row).windows(hidden.len()).any(|w| w == hidden));
+        baseline(&mut row, "title", Value::Text("local".into())).unwrap();
+        let bytes = encode(&row);
+        assert!(!bytes.windows(hidden.len()).any(|w| w == hidden));
+        let back = decode(&bytes).unwrap();
+        assert_eq!(back["title"], Value::Text("local".into()));
+        assert_eq!(
+            pending(&back, "title").unwrap(),
+            Some((Value::Text("found".into()), clock))
+        );
+    }
 
     #[test]
     fn an_image_round_trips() {

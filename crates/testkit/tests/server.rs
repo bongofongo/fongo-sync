@@ -291,6 +291,36 @@ async fn a_held_request_waits_for_release() {
 }
 
 #[tokio::test]
+async fn holding_an_endpoint_counts_only_future_matching_arrivals() {
+    let server = TestServer::new();
+    let mut devices = devices(&server, 1).await;
+    let device = &mut devices[0];
+    for title in ["before", "first", "second", "after"] {
+        device
+            .execute(&format!("INSERT INTO books (title) VALUES ('{title}')"))
+            .await
+            .unwrap();
+        if title == "first" {
+            server.hold_nth_on(Endpoint::Append, 2);
+        }
+        let mut sync = Box::pin(device.sync(&server));
+        tokio::select! {
+            result = &mut sync => {
+                assert_ne!(title, "second");
+                assert!(result.unwrap().sent > 0);
+            }
+            () = server.held() => {
+                assert_eq!(title, "second");
+                assert_eq!(server.log_len(), 2);
+                server.release();
+                assert!(sync.await.unwrap().sent > 0);
+            }
+        }
+    }
+    assert_eq!(server.log_len(), 4);
+}
+
+#[tokio::test]
 async fn a_hung_request_is_never_answered() {
     let server = TestServer::new();
     let mut devices = devices(&server, 1).await;
@@ -349,6 +379,39 @@ fn exchange(addr: std::net::SocketAddr, raw: &[u8]) -> String {
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
     answer
+}
+
+#[tokio::test]
+async fn a_cut_http_body_keeps_its_length_and_counts_only_matching_responses() {
+    let server = TestServer::new();
+    let http = server.serve().unwrap();
+    let get = || {
+        exchange(
+            http.addr(),
+            b"GET /v1/capabilities HTTP/1.1\r\nhost: x\r\n\r\n",
+        )
+    };
+    let full = get();
+    let (head, body) = full.split_once("\r\n\r\n").unwrap();
+    assert!(body.len() > 7);
+    server.cut_http_body(Endpoint::Capabilities, 2, 7);
+    let direct = server
+        .send(Request {
+            method: Method::Get,
+            target: fongo_sync_client::protocol::api::CAPABILITIES_PATH.to_owned(),
+            headers: vec![],
+            body: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(direct.body, body.as_bytes());
+    exchange(http.addr(), b"GET /other HTTP/1.1\r\nhost: x\r\n\r\n");
+    assert_eq!(get(), full);
+    assert_eq!(get(), format!("{head}\r\n\r\n{}", &body[..7]));
+    assert_eq!(get(), full);
+    server.cut_http_body(Endpoint::Capabilities, 1, 0);
+    server.behave();
+    assert_eq!(get(), full);
 }
 
 #[test]
@@ -782,4 +845,109 @@ async fn a_fresh_id_still_creates_once_another_library_is_deleted() {
     assert_eq!(listed, expected);
     let answer = server.send(signed(&server, &kept, [3; 16])).await.unwrap();
     assert_eq!(answer.status, 200);
+}
+
+#[tokio::test]
+async fn convergence_allows_unmapped_in_a_title_but_requires_actual_ids() {
+    let server = TestServer::new();
+    let mut pair = devices(&server, 2).await;
+    pair[0]
+        .execute("INSERT INTO books (title) VALUES ('UNMAPPED roads')")
+        .await
+        .unwrap();
+    settle(&mut pair, &server).await.unwrap();
+    assert_converged(&mut pair).await;
+    for device in &mut pair {
+        device
+            .execute("INSERT INTO books (title) VALUES ('new')")
+            .await
+            .unwrap();
+    }
+    assert!(!converged(pair).await);
+}
+
+#[tokio::test]
+async fn convergence_reads_the_synced_table_even_with_a_temporary_namesake() {
+    let server = TestServer::new();
+    let mut pair = devices(&server, 2).await;
+    pair[0]
+        .execute("INSERT INTO books (title) VALUES ('Emma')")
+        .await
+        .unwrap();
+    settle(&mut pair, &server).await.unwrap();
+    for device in &mut pair {
+        device
+            .execute("CREATE TEMP TABLE books AS SELECT * FROM main.books")
+            .await
+            .unwrap();
+    }
+    pair[0]
+        .execute("UPDATE main.books SET title = 'Persuasion'")
+        .await
+        .unwrap();
+    assert!(!converged(pair).await);
+}
+
+#[tokio::test]
+async fn convergence_distinguishes_adjacent_real_values() {
+    let server = TestServer::new();
+    let mut pair = devices(&server, 2).await;
+    pair[0]
+        .execute("INSERT INTO books (year) VALUES (0.1)")
+        .await
+        .unwrap();
+    settle(&mut pair, &server).await.unwrap();
+    assert_converged(&mut pair).await;
+    sqlx::query("UPDATE books SET year = ?")
+        .bind(0.1_f64.next_up())
+        .execute(&mut pair[0].conn)
+        .await
+        .unwrap();
+    let left = pair[0].exact_rows().await.unwrap();
+    let right = pair[1].exact_rows().await.unwrap();
+    assert_ne!(left, right);
+    assert!(!converged(pair).await);
+}
+
+/// Cancelled holds count as arrivals only. Failed sends count toward
+/// later faults, and clearing faults preserves the request history.
+#[tokio::test]
+async fn endpoint_counts_follow_the_log_through_cancellation_and_failures() {
+    let server = TestServer::new();
+    let send = |path: &str| {
+        server.send(Request {
+            method: Method::Get,
+            target: path.to_owned(),
+            headers: vec![],
+            body: vec![],
+        })
+    };
+    let path = fongo_sync_client::protocol::api::CAPABILITIES_PATH;
+    let endpoint = Endpoint::Capabilities;
+    assert_eq!(server.count(endpoint), 0);
+    send(path).await.unwrap();
+    server.hold_on(endpoint);
+    server.unreachable_at(endpoint, 2);
+    tokio::select! {
+        result = send(path) => panic!("hold missed: {result:?}"),
+        () = server.held() => {}
+    }
+    server.release();
+    send("/unknown").await.unwrap();
+    send(path).await.unwrap();
+    assert!(send(path).await.unwrap_err().is_unsent());
+    server.behave();
+    server.drop_at(endpoint, 1);
+    server.reset_after(endpoint, 2);
+    for _ in 0..2 {
+        assert!(!send(path).await.unwrap_err().is_unsent());
+    }
+    send(path).await.unwrap();
+    assert_eq!(server.arrived(), 8);
+    assert_eq!(server.requests(), 7);
+    assert_eq!(server.count(endpoint), 6);
+    assert_eq!(server.count(Endpoint::Other), 1);
+    let mut expected = vec![endpoint; 7];
+    expected[1] = Endpoint::Other;
+    assert_eq!(server.endpoints(), expected);
 }

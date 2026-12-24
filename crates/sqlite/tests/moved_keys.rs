@@ -13,6 +13,7 @@ use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collection, Registry, Resume};
 use support::Counted;
 use support::peer::{Peer, same_everywhere, settle};
+use support::settings;
 use support::world::World;
 
 struct Rng(u64);
@@ -404,12 +405,13 @@ async fn one(seed: u64, schema: usize, suspend: bool, checking: bool) -> Result<
 }
 
 async fn sweep(schema: usize, suspend: bool, checking: bool, base: u64) {
-    let number = |name: &str| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
-    let cases = number("MOVED_KEYS_CASES").unwrap_or(60);
-    let first = number("MOVED_KEYS_SEED").unwrap_or(0).wrapping_add(base);
+    let cases = settings::count("MOVED_KEYS_CASES", 60);
+    let first = settings::number::<u64>("MOVED_KEYS_SEED")
+        .unwrap_or(0)
+        .wrapping_add(base);
     let mut failures = Vec::new();
-    for case in 0..cases {
-        if let Err(e) = one(first.wrapping_add(case), schema, suspend, checking).await {
+    for seed in settings::seeds(first, cases) {
+        if let Err(e) = one(seed, schema, suspend, checking).await {
             failures.push(e);
             if failures.len() >= 4 {
                 break;
