@@ -62,8 +62,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// tells when the last byte of it has left: a body of a megabyte or more is bounded by
 /// [`REQUEST_TIMEOUT`] alone.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// A whole request, answer included: long enough for a page at [`PAGE_LIMIT`] over a slow link,
-/// short enough that a server trickling bytes cannot hold a sync for ever. It bounds sending too:
+/// A whole request, answer included: short enough that a server trickling bytes cannot hold a sync
+/// for ever. A page at [`PAGE_LIMIT`] takes a link of some 3.6 Mbit/s to arrive within it; over a
+/// slower one the sync asks for smaller pages ([`TransportError::too_slow`]). It bounds sending too:
 /// a file chunk of 4 MiB takes a link that carries some 115 kbit/s of it, and below that no chunk
 /// is ever sent; an application for slower links sets a longer one in [`Settings`].
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -345,7 +346,10 @@ impl Transport for HttpTransport {
             .await
             .map_err(|failure| {
                 tracing::debug!(endpoint, status, %failure, "sync server's answer was not read");
-                TransportError::new(failure)
+                match failure {
+                    Failure::Timeout => TransportError::too_slow(failure),
+                    _ => TransportError::new(failure),
+                }
             })?;
         if !(200..300).contains(&status) {
             tracing::debug!(endpoint, status, "sync server refused a request");

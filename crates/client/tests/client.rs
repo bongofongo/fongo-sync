@@ -618,6 +618,67 @@ async fn a_page_longer_than_asked_for_is_an_error() {
     assert_eq!(a.cursor().await, 1);
 }
 
+/// A link that carries no page of more than `at_most` envelopes in the time a request has, noting
+/// the size of each page asked for.
+struct SlowLink<'a> {
+    server: &'a Server,
+    at_most: usize,
+    asked: Mutex<Vec<u32>>,
+}
+
+impl Transport for SlowLink<'_> {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if let (Method::Get, Some((Route::Batches(_), Some(query)))) =
+            (request.method, Route::parse(&request.target))
+        {
+            let read = ReadBatches::parse_query(query).unwrap();
+            self.asked.lock().unwrap().push(read.limit.unwrap());
+            let response = self.server.send(request).await?;
+            let page = BatchPage::decode(&response.body).unwrap();
+            if page.batches.len() > self.at_most {
+                return Err(TransportError::too_slow("timed out"));
+            }
+            return Ok(response);
+        }
+        self.server.send(request).await
+    }
+}
+
+/// A page too large for the link is asked for again at half the size, down to a single envelope,
+/// and the rest of the sync keeps to the size that arrived.
+#[tokio::test]
+async fn a_page_too_slow_to_arrive_is_asked_for_again_smaller() {
+    let server = Server::new();
+    server.with(|s| s.caps.max_page_batches = None);
+    let [mut a, mut b] = pair(&server).await;
+    for n in 0..20 {
+        a.run(&format!("INSERT INTO settings VALUES ('k{n}', 'x')"))
+            .await;
+        a.sync(&server).await.unwrap();
+    }
+    let link = |at_most| SlowLink {
+        server: &server,
+        at_most,
+        asked: Mutex::default(),
+    };
+
+    // Not even one envelope arrives: the sync fails once it has asked for one.
+    let none = link(0);
+    let error = sync(&mut b.conn, &b.replica, &none, &b.credentials, now).await;
+    assert!(matches!(error, Err(Error::Transport(_))), "{error:?}");
+    let asked = none.asked.into_inner().unwrap();
+    assert_eq!(asked, [256, 128, 64, 32, 16, 8, 4, 2, 1]);
+
+    let slow = link(9);
+    let report = sync(&mut b.conn, &b.replica, &slow, &b.credentials, now)
+        .await
+        .unwrap();
+    assert_eq!((report.head, report.more), (20, false));
+    let asked = slow.asked.into_inner().unwrap();
+    assert_eq!(asked, [256, 128, 64, 32, 16, 8, 8, 8]);
+    assert_converged(&mut [a, b]).await;
+}
+
 /// Answers every page read with one envelope that is not an envelope, and says more follow.
 struct EndlessJunk<'a> {
     server: &'a Server,

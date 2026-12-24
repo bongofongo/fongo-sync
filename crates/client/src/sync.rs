@@ -897,7 +897,7 @@ async fn run<T: Transport, A: Apply>(
     let (caps, clock_offset) = rpc.capabilities_and_offset().await?;
     let started = now();
     let cursor = saved.cursor;
-    let limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
+    let mut limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
     let mut keys = Keys::new(credentials);
     let mut report = SyncReport::default();
     report.files.offered = caps.blobs;
@@ -984,7 +984,7 @@ async fn run<T: Transport, A: Apply>(
         conn,
         &mut steps,
         &mut keys,
-        limit,
+        &mut limit,
         &mut pull,
         &mut report,
     )
@@ -1713,13 +1713,14 @@ impl Pull {
 
 /// Reads pages after `pull.read` until the log ends, an unlisted signer blocks, an envelope a later
 /// version may have written stops it, or the page limit.
-/// Stores the cursor after each page unless changes are held to be applied together.
+/// Stores the cursor after each page unless changes are held to be applied together. Lowers
+/// `limit` as [`read_fitting`] does.
 async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     rpc: &Rpc<'_, T, N>,
     conn: &mut SqliteConnection,
     steps: &mut Steps<'_, A>,
     keys: &mut Keys<'_>,
-    limit: u32,
+    limit: &mut u32,
     pull: &mut Pull,
     report: &mut SyncReport,
 ) -> Result<(), Error> {
@@ -1770,13 +1771,14 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         let stopped_next = std::mem::take(&mut first) && pull.stopped_at == Some(pull.read + 1);
         // The first page begins with the envelope at the cursor, to see that it is still there.
         let probing = std::mem::take(&mut probe);
-        let limit = match (stopped_next, probing) {
-            (true, false) => 1,
-            (true, true) => 2,
-            (false, _) => limit,
+        let mut least = if probing { 2 } else { 1 };
+        let limit = if stopped_next {
+            &mut least
+        } else {
+            &mut *limit
         };
         let after = if probing { pull.read - 1 } else { pull.read };
-        let page = read_page(rpc, keys.credentials, after, limit).await?;
+        let page = read_fitting(rpc, keys.credentials, after, limit).await?;
         let mut batches = &page.batches[..];
         if probing {
             let Some((at_cursor, rest)) = batches.split_first() else {
@@ -1930,7 +1932,7 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     conn: &mut SqliteConnection,
     steps: &mut Steps<'_, A>,
     credentials: &Credentials,
-    limit: u32,
+    limit: &mut u32,
     pull: &mut Pull,
     from: u64,
     mut chain: Digest32,
@@ -1940,7 +1942,7 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     let mut last = None;
     while at < pull.read && *pages < MAX_PAGES {
         *pages += 1;
-        let page = read_page(rpc, credentials, at, limit).await?;
+        let page = read_fitting(rpc, credentials, at, limit).await?;
         let before = at;
         for batch in page.batches.iter().take_while(|b| b.seq <= pull.read) {
             let digest = state::digest(&batch.envelope);
@@ -1995,6 +1997,23 @@ async fn read_page<T: Transport, N: Fn() -> u64 + Sync>(
         .map_err(|_| Error::MalformedResponse("a batch page does not decode"))?;
     check_page(&page, after, limit)?;
     Ok(page)
+}
+
+/// [`read_page`], asked for again at half the `limit`, down to one envelope, while the transport
+/// runs out of time for the answer. The lower limit stays for the pages after it, so a link too
+/// slow for a server's pages pays for finding their size once a sync.
+async fn read_fitting<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    after: u64,
+    limit: &mut u32,
+) -> Result<BatchPage, Error> {
+    loop {
+        match read_page(rpc, credentials, after, *limit).await {
+            Err(Error::Transport(e)) if e.is_too_slow() && *limit > 1 => *limit /= 2,
+            page => return page,
+        }
+    }
 }
 
 /// Where `envelope` is among the next few envelopes in the log after `after`, comparing bytes

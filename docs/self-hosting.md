@@ -332,7 +332,9 @@ bytes ([api][api], `BatchPage`).
   follow ([sync.rs][sync], `check_page`).
 - The client asks for `max_page_batches`, or 256 where that is absent ([sync.rs][sync],
   `DEFAULT_PAGE`). 256 envelopes of 1 MiB are more than `fongo-sync-http` reads, so bound pages in
-  bytes too, and state `max_page_bytes` (*derived*).
+  bytes too, and state `max_page_bytes` (*derived*). Where a page takes longer to arrive than the
+  transport allows, the client asks again for half as many envelopes ([sync.rs][sync],
+  `read_fitting`), having received much of the larger page for nothing.
 - A sync begins by reading the last envelope the device already has again ([sync.rs][sync], "What
   the server is relied on for"). An idle sync is therefore at least one
   unsigned and one signed request.

@@ -627,7 +627,8 @@ async fn a_request_sent_slower_than_the_read_timeout_is_answered() {
     assert_eq!(server.seen()[0].body.len(), SEALED_CHUNK_LEN);
 }
 
-/// Before its answer, to a request with no body or a short one, and in the middle of it.
+/// Before its answer, to a request with no body or a short one, and in the middle of it, where
+/// alone a smaller answer may be worth asking for.
 #[tokio::test]
 async fn a_server_gone_silent_is_given_up_on_long_before_the_request_timeout() {
     let server = Server::start(|seen| {
@@ -638,9 +639,11 @@ async fn a_server_gone_silent_is_given_up_on_long_before_the_request_timeout() {
         })
     });
     let t = impatient(&server.origin);
-    for request in [capabilities(), create(), chunk(1)] {
+    for (request, began) in [(capabilities(), false), (create(), false), (chunk(1), true)] {
         let started = Instant::now();
-        assert_eq!(failure(t.send(request).await), Some(Failure::Timeout));
+        let error = t.send(request).await.unwrap_err();
+        assert_eq!(error.is_too_slow(), began);
+        assert_eq!(failure(Err(error)), Some(Failure::Timeout));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
     assert_eq!(server.seen().len(), 3);
