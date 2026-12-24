@@ -170,6 +170,29 @@ file-based identity. The example passes the recovery code in memory and
 uses `TestServer` directly. It needs no server setup or network connection
 to run once built. The directories are removed when the example returns.
 
+## Requirements
+
+Every crate but `fongo-sync-core` and `fongo-sync-protocol` needs Rust 1.94, sqlx 0.9.1 and
+`libsqlite3-sys` 0.39.1, which bundles SQLite 3.54.1. Earlier revisions used sqlx 0.8.6 and SQLite
+3.46.0, in which a database file opened with a crafted `-wal` file beside it can return stale bytes
+of the process's memory (RUSTSEC-2026-0459, CVE-2026-119375). An application moves with them:
+
+- Only one `libsqlite3-sys` can be linked into a program, and the kernel works on the application's
+  own sqlx connections, so the application's sqlx must be 0.9 too. One that uses `libsqlite3-sys`
+  itself asks for `=0.39.1`.
+- An application that patched `libsqlite3-sys` with a vendored build for the advisory removes the
+  patch: a patch of 0.30.1 no longer applies, and one of 0.39.1 would replace the release tested
+  here.
+- sqlx 0.9 takes SQL built at run time only inside `sqlx::AssertSqlSafe`, which says it holds no
+  data from outside. Bind such data; a literal needs nothing.
+- A database written under SQLite 3.46.0 needs no conversion.
+- An application that links a system's SQLite instead of the bundled one takes the fix from there:
+  it is in SQLite 3.54.0 and later.
+- In sqlx 0.9.1, a `begin` inside a transaction that fails, or is dropped before it answers, rolls
+  back the outer transaction, and the outer `commit` still returns `Ok`. The kernel does not begin
+  that way inside an application's transaction. Do not put a timeout around a nested `begin`, in
+  a hook of a sync either, and give up on the outer transaction when one fails.
+
 ## Workspace crates
 
 | crate | holds |
