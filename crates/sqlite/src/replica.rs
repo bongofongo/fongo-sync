@@ -4685,6 +4685,7 @@ impl Replica {
     }
 
     /// The global id of a row in a minted collection, once it has been collected or applied.
+    /// Like [`Replica::gid_for_key`], the group's own when the entity has been merged with others.
     pub async fn gid_of(
         &self,
         conn: &mut SqliteConnection,
@@ -4700,6 +4701,14 @@ impl Replica {
 
     /// [`Replica::gid_of`] of each of `local_ids`, in their order, read in one savepoint, so
     /// from one state of the database.
+    ///
+    /// These are the ids to keep in tables of the application's own that name many synced rows,
+    /// read inside the transaction that keeps them, in place of a query of the kernel's tables:
+    /// [`Replica::key_for_gid`] finds the row again by an id kept, also once the row's entity is
+    /// merged with another and its own row given up. `None` for an id no row has, for a row not
+    /// yet collected, for one whose removal is collected, and for every id where the registry
+    /// lacks the collection. An id kept before a merge can differ from the one answered after it,
+    /// so compare rows, not ids.
     pub async fn gids_of(
         &self,
         conn: &mut SqliteConnection,
