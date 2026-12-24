@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use fongo_sync_sqlite::core::model;
 use fongo_sync_sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
 use fongo_sync_sqlite::{Replica, Touched};
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 
 use super::ledger::{self, Book};
 use super::ops::{self, Op, Plan, Write};
@@ -397,7 +397,9 @@ impl Node {
             {
                 later();
             }
-            let result = sqlx::query(sql).execute(&mut self.conn).await;
+            let result = sqlx::query(AssertSqlSafe(sql.as_str()))
+                .execute(&mut self.conn)
+                .await;
             let outcome = tally::classify(result, sql)?;
             any |= outcome == Outcome::Done;
             tally.statement(kind, outcome);
@@ -407,7 +409,10 @@ impl Node {
 
     /// Runs statements of a directed case, failing on any error.
     pub async fn run(&mut self, sql: &str) {
-        sqlx::raw_sql(sql).execute(&mut self.conn).await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
     }
 
     pub async fn write(&mut self, spec: &Spec, w: &Write, tally: &mut Tally) -> Result<(), String> {

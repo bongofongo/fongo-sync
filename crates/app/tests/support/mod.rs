@@ -1,14 +1,18 @@
 //! The kernel's tables as an earlier layout laid them down, as fongo-sync-sqlite's own tests make
 //! them.
 
+use sqlx::AssertSqlSafe;
 use sqlx::sqlite::SqliteConnection;
 
 async fn named(conn: &mut SqliteConnection, sql: &str) -> Vec<(String, String)> {
-    sqlx::query_as(sql).fetch_all(conn).await.unwrap()
+    sqlx::query_as(AssertSqlSafe(sql))
+        .fetch_all(conn)
+        .await
+        .unwrap()
 }
 
 async fn exec(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 /// Takes the kernel's tables back to layout 5: marks without the number of their write, indexed

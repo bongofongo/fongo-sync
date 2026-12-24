@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fongo_sync_sqlite::core::{Change, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume, Unsent};
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 use support::settings;
 use support::world::World;
 
@@ -40,14 +40,17 @@ async fn alike(conn: &mut SqliteConnection) -> bool {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql)
+    sqlx::query(AssertSqlSafe(sql))
         .execute(conn)
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
 async fn lines(conn: &mut SqliteConnection, sql: &str) -> Vec<String> {
-    sqlx::query_scalar(sql).fetch_all(conn).await.unwrap()
+    sqlx::query_scalar(AssertSqlSafe(sql))
+        .fetch_all(conn)
+        .await
+        .unwrap()
 }
 
 async fn kernel_objects(conn: &mut SqliteConnection) -> Vec<String> {

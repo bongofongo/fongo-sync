@@ -6,7 +6,7 @@ use fongo_sync_client::sqlite::{Applied, Collected, Held, Registry, TooLarge, Un
 use fongo_sync_client::{Refusal, Refused, SyncReport};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqliteConnection;
-use sqlx::{Connection, Row};
+use sqlx::{AssertSqlSafe, Connection, Row};
 
 use crate::library::{Hooks, Library};
 
@@ -165,10 +165,10 @@ impl Notice {
             if readable(conn).await?.is_none() {
                 return Ok(None);
             }
-            let row: Option<(String, String)> = sqlx::query_as(&format!(
-                "SELECT key, data FROM main.{NOTICES}
-                 WHERE id = ?1 AND rev = ?2 AND at = ?3 AND kind = 'conflict'"
-            ))
+            let row: Option<(String, String)> = sqlx::query_as(
+                "SELECT key, data FROM main.fongo_app_notices
+                 WHERE id = ?1 AND rev = ?2 AND at = ?3 AND kind = 'conflict'",
+            )
             .bind(self.id)
             .bind(self.rev)
             .bind(self.at)
@@ -807,23 +807,20 @@ pub(crate) fn found_of(report: &SyncReport, at: i64, library: LibraryId) -> Foun
 
 /// Lays down the notices' tables where they are not.
 pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
-        "CREATE TABLE IF NOT EXISTS main.{META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
-    ))
+    sqlx::query("CREATE TABLE IF NOT EXISTS main.fongo_app_meta (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID")
     .execute(&mut *conn)
     .await?;
     // A later layout may have retired the notice table or either key.
-    let layout: Option<i64> = sqlx::query_scalar(&format!(
-        "SELECT (SELECT value FROM main.{META} WHERE key = ?)"
-    ))
-    .bind(LAYOUT_KEY)
-    .fetch_one(&mut *conn)
-    .await?;
+    let layout: Option<i64> =
+        sqlx::query_scalar("SELECT (SELECT value FROM main.fongo_app_meta WHERE key = ?)")
+            .bind(LAYOUT_KEY)
+            .fetch_one(&mut *conn)
+            .await?;
     if layout.is_some_and(|found| found > LAYOUT) {
         return Ok(());
     }
-    sqlx::query(&format!(
-        "CREATE TABLE IF NOT EXISTS main.{NOTICES} (
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS main.fongo_app_notices (
            id INTEGER PRIMARY KEY,
            kind TEXT NOT NULL,
            key TEXT NOT NULL,
@@ -832,46 +829,38 @@ pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
            at INTEGER NOT NULL,
            data TEXT NOT NULL,
            UNIQUE (kind, key)
-         )"
-    ))
+         )",
+    )
     .execute(&mut *conn)
     .await?;
     // SQLite includes the rowid (the notice ID) after the revision.
-    sqlx::query(&format!(
-        "CREATE INDEX IF NOT EXISTS main.fongo_app_notices_rev ON {NOTICES} (rev)"
-    ))
-    .execute(&mut *conn)
-    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS main.fongo_app_notices_rev ON fongo_app_notices (rev)")
+        .execute(&mut *conn)
+        .await?;
     // Acknowledged conflicts can remain until the next conflict arrives.
     // Count and page unread candidates without scanning that history.
-    sqlx::query(&format!(
-        "CREATE INDEX IF NOT EXISTS main.fongo_app_unread ON {NOTICES} (id) WHERE seen < rev"
-    ))
+    sqlx::query("CREATE INDEX IF NOT EXISTS main.fongo_app_unread ON fongo_app_notices (id) WHERE seen < rev")
     .execute(&mut *conn)
     .await?;
     // A page in display order must also skip acknowledged entries
     // within one large revision. SQLite uses the notice ID as the tie-breaker.
-    sqlx::query(&format!(
-        "CREATE INDEX IF NOT EXISTS main.fongo_app_unread_rev ON {NOTICES} (rev) WHERE seen < rev"
-    ))
+    sqlx::query("CREATE INDEX IF NOT EXISTS main.fongo_app_unread_rev ON fongo_app_notices (rev) WHERE seen < rev")
     .execute(&mut *conn)
     .await?;
     // Only acknowledged conflicts can be evicted. The unread backlog
     // is unbounded and need not occupy this index.
-    sqlx::query(&format!(
-        "CREATE INDEX IF NOT EXISTS main.fongo_app_seen_conflicts ON {NOTICES} (kind, rev)
-         WHERE kind = 'conflict' AND seen >= rev"
-    ))
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS main.fongo_app_seen_conflicts ON fongo_app_notices (kind, rev)
+         WHERE kind = 'conflict' AND seen >= rev",
+    )
     .execute(&mut *conn)
     .await?;
-    sqlx::query(&format!(
-        "INSERT OR IGNORE INTO main.{META} (key, value) VALUES (?1, ?2), (?3, 0)"
-    ))
-    .bind(LAYOUT_KEY)
-    .bind(LAYOUT)
-    .bind(VERSION_KEY)
-    .execute(&mut *conn)
-    .await?;
+    sqlx::query("INSERT OR IGNORE INTO main.fongo_app_meta (key, value) VALUES (?1, ?2), (?3, 0)")
+        .bind(LAYOUT_KEY)
+        .bind(LAYOUT)
+        .bind(VERSION_KEY)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -888,9 +877,7 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
             .await?;
     let version: Option<i64> = if meta > 0 {
         Some(
-            sqlx::query_scalar(&format!(
-                "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM main.{META} WHERE key = ?), 0)"
-            ))
+            sqlx::query_scalar("SELECT coalesce((SELECT CAST(value AS INTEGER) FROM main.fongo_app_meta WHERE key = ?), 0)")
             .bind(VERSION_KEY)
             .fetch_one(&mut *tx)
             .await?,
@@ -898,26 +885,25 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     } else {
         None
     };
-    for table in [NOTICES, META] {
-        sqlx::query(&format!("DROP TABLE IF EXISTS main.{table}"))
-            .execute(&mut *tx)
-            .await?;
+    for sql in [
+        "DROP TABLE IF EXISTS main.fongo_app_notices",
+        "DROP TABLE IF EXISTS main.fongo_app_meta",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await?;
     }
     if let Some(version) = version {
-        sqlx::query(&format!(
-            "CREATE TABLE main.{META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
-        ))
+        sqlx::query(
+            "CREATE TABLE main.fongo_app_meta (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID",
+        )
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
-            "INSERT INTO main.{META} (key, value) VALUES (?1, ?2), (?3, ?4)"
-        ))
-        .bind(LAYOUT_KEY)
-        .bind(LAYOUT)
-        .bind(VERSION_KEY)
-        .bind(version)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("INSERT INTO main.fongo_app_meta (key, value) VALUES (?1, ?2), (?3, ?4)")
+            .bind(LAYOUT_KEY)
+            .bind(LAYOUT)
+            .bind(VERSION_KEY)
+            .bind(version)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await
 }
@@ -943,9 +929,7 @@ async fn standing(conn: &mut SqliteConnection) -> Result<Standing, NoticesError>
     if !meta {
         return Ok(Standing::default());
     }
-    let row = sqlx::query(&format!(
-        "SELECT (SELECT value FROM main.{META} WHERE key = ?1), (SELECT value FROM main.{META} WHERE key = ?2)"
-    ))
+    let row = sqlx::query("SELECT (SELECT value FROM main.fongo_app_meta WHERE key = ?1), (SELECT value FROM main.fongo_app_meta WHERE key = ?2)")
     .bind(LAYOUT_KEY)
     .bind(VERSION_KEY)
     .fetch_one(conn)
@@ -988,7 +972,7 @@ fn next_revision(version: i64) -> Result<i64, NoticesError> {
 }
 
 async fn set_version(conn: &mut SqliteConnection, version: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!("UPDATE main.{META} SET value = ?2 WHERE key = ?1"))
+    sqlx::query("UPDATE main.fongo_app_meta SET value = ?2 WHERE key = ?1")
         .bind(VERSION_KEY)
         .bind(version)
         .execute(conn)
@@ -1019,9 +1003,9 @@ pub(crate) async fn keep(
     for t in tellings {
         if let Some((key, expected)) = &t.covered_by {
             // Compare the notice itself across serialization versions.
-            let saved: Option<String> = sqlx::query_scalar(&format!(
-                "SELECT data FROM main.{NOTICES} WHERE kind = 'conflict' AND key = ?1"
-            ))
+            let saved: Option<String> = sqlx::query_scalar(
+                "SELECT data FROM main.fongo_app_notices WHERE kind = 'conflict' AND key = ?1",
+            )
             .bind(key)
             .fetch_optional(&mut *conn)
             .await
@@ -1034,10 +1018,10 @@ pub(crate) async fn keep(
             // A previous build may have kept this conflict before a failed
             // send. Adopt an exact replay once, preserving id, rev and seen.
             // Fresh applies cannot safely infer an old notice's entity.
-            sqlx::query(&format!(
-                "UPDATE OR IGNORE main.{NOTICES} SET key = ?1
-                 WHERE kind = 'conflict' AND key = ?2 AND data = ?3"
-            ))
+            sqlx::query(
+                "UPDATE OR IGNORE main.fongo_app_notices SET key = ?1
+                 WHERE kind = 'conflict' AND key = ?2 AND data = ?3",
+            )
             .bind(&t.key)
             .bind(legacy)
             .bind(&t.data)
@@ -1049,11 +1033,9 @@ pub(crate) async fn keep(
             Again::Retell => "",
             Again::Keep => "WHERE data IS NOT excluded.data",
         };
-        changed += sqlx::query(&format!(
-            "INSERT INTO main.{NOTICES} (kind, key, rev, seen, at, data) VALUES (?1, ?2, ?3, 0, ?4, ?5)
+        changed += sqlx::query(AssertSqlSafe(format!("INSERT INTO main.{NOTICES} (kind, key, rev, seen, at, data) VALUES (?1, ?2, ?3, 0, ?4, ?5)
              ON CONFLICT (kind, key) DO UPDATE
-             SET rev = excluded.rev, at = excluded.at, data = excluded.data {only_changed}"
-        ))
+             SET rev = excluded.rev, at = excluded.at, data = excluded.data {only_changed}")))
         .bind(&t.kind)
         .bind(&t.key)
         .bind(rev)
@@ -1078,26 +1060,24 @@ pub(crate) async fn keep(
         if kind == "conflict" {
             // Count unread entries only until they fill the allowance.
             // Keep the newest seen entries that fit in the remaining places.
-            sqlx::query(&format!(
-                "DELETE FROM main.{NOTICES} WHERE id IN (
-                   SELECT id FROM main.{NOTICES}
+            sqlx::query(
+                "DELETE FROM main.fongo_app_notices WHERE id IN (
+                   SELECT id FROM main.fongo_app_notices
                     WHERE kind = 'conflict' AND seen >= rev
                     ORDER BY rev DESC, id DESC LIMIT -1 OFFSET (
                       SELECT ?1 - count(*) FROM (
-                        SELECT 1 FROM main.{NOTICES}
-                         WHERE kind = 'conflict' AND seen < rev LIMIT ?1)))"
-            ))
+                        SELECT 1 FROM main.fongo_app_notices
+                         WHERE kind = 'conflict' AND seen < rev LIMIT ?1)))",
+            )
             .bind(bound)
             .execute(&mut *conn)
             .await
             .map_err(NoticesError::Database)?;
         } else {
-            sqlx::query(&format!(
-                "DELETE FROM main.{NOTICES} WHERE id IN (
-                   SELECT id FROM main.{NOTICES} WHERE kind = ?1
+            sqlx::query("DELETE FROM main.fongo_app_notices WHERE id IN (
+                   SELECT id FROM main.fongo_app_notices WHERE kind = ?1
                     ORDER BY seen >= rev DESC, rev, id
-                    LIMIT max(0, (SELECT count(*) FROM main.{NOTICES} WHERE kind = ?1) - ?2))"
-            ))
+                    LIMIT max(0, (SELECT count(*) FROM main.fongo_app_notices WHERE kind = ?1) - ?2))")
             .bind(kind)
             .bind(bound)
             .execute(&mut *conn)
@@ -1118,10 +1098,10 @@ pub(crate) async fn keep_found(
         Err(NoticesError::Newer { .. }) => return Ok(()),
         Err(error) => return Err(error),
     }
-    sqlx::query(&format!(
-        "INSERT INTO main.{META} (key, value) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value"
-    ))
+    sqlx::query(
+        "INSERT INTO main.fongo_app_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )
     .bind(FOUND_KEY)
     .bind(serde_json::to_string(found).unwrap_or_default())
     .execute(conn)
@@ -1132,11 +1112,16 @@ pub(crate) async fn keep_found(
 
 /// A leave can drop the tables after the layout check, and a telling
 /// can change the count after the revision has been read. Even independent
-/// openers must see the entire result from one database snapshot.
+/// openers must see the entire result from one database snapshot. A caller's
+/// transaction is one already. Beginning a savepoint in it would let a call
+/// dropped there roll the caller's transaction back (sqlx 0.9).
 async fn snapshot<T>(
     conn: &mut SqliteConnection,
     read: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, NoticesError>,
 ) -> Result<T, NoticesError> {
+    if conn.is_in_transaction() {
+        return read(conn).await;
+    }
     let mut tx = conn.begin().await.map_err(NoticesError::Database)?;
     let value = read(&mut tx).await?;
     tx.commit().await.map_err(NoticesError::Database)?;
@@ -1162,12 +1147,10 @@ async fn unseen(
         && last.version == version
     {
         if last.count == 0
-            || sqlx::query_scalar::<_, bool>(&format!(
-                "SELECT EXISTS(SELECT 1 FROM main.{NOTICES})"
-            ))
-            .fetch_one(conn)
-            .await
-            .map_err(NoticesError::Database)?
+            || sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM main.fongo_app_notices)")
+                .fetch_one(conn)
+                .await
+                .map_err(NoticesError::Database)?
         {
             return Ok(last);
         }
@@ -1187,7 +1170,7 @@ async fn count_unread(
     // takes constant space even with an unbounded unread conflict history.
     let filter = if kind.is_some() { " AND kind = ?2" } else { "" };
     let sql = format!("SELECT data FROM main.{NOTICES} WHERE seen < rev AND rev <= ?1{filter}");
-    let mut query = sqlx::query(&sql).bind(version);
+    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(version);
     if let Some(kind) = kind {
         query = query.bind(kind);
     }
@@ -1472,13 +1455,13 @@ async fn scan_page(
     });
     let mut last = None;
     // A tuple comparison can scan every preceding ID in a large telling.
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(AssertSqlSafe(format!(
         "SELECT id, rev, seen, at, data FROM main.{NOTICES}
          WHERE rev = ?1 AND id {comparison} ?2 {filter}
          UNION ALL
          SELECT id, rev, seen, at, data FROM main.{NOTICES} WHERE rev < ?1 {filter}
          ORDER BY rev DESC, id DESC LIMIT ?3"
-    ))
+    )))
     .bind(position.rev)
     .bind(position.id)
     .bind(i64::try_from(take).unwrap_or(i64::MAX))
@@ -1575,14 +1558,13 @@ async fn tell_with_badge(
         (_, None) => previous,
         _ => None,
     };
-    let shown: (i64, i64) = sqlx::query_as(&format!(
-        "SELECT id, rev FROM main.{NOTICES} WHERE kind = ?1 AND key = ?2"
-    ))
-    .bind(&telling.kind)
-    .bind(&telling.key)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(NoticesError::Database)?;
+    let shown: (i64, i64) =
+        sqlx::query_as("SELECT id, rev FROM main.fongo_app_notices WHERE kind = ?1 AND key = ?2")
+            .bind(&telling.kind)
+            .bind(&telling.key)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(NoticesError::Database)?;
     tx.commit().await.map_err(NoticesError::Database)?;
     Ok((
         Shown {
@@ -1615,7 +1597,7 @@ async fn mark_batch(conn: &mut SqliteConnection, shown: &[[i64; 2]]) -> Result<u
     if shown.is_empty() {
         return Ok(0);
     }
-    Ok(sqlx::query(&mark_sql())
+    Ok(sqlx::query(AssertSqlSafe(mark_sql()))
         .bind(serde_json::json!(shown).to_string())
         .bind(shown.len() as i64)
         .execute(conn)
@@ -1632,7 +1614,7 @@ async fn mark_selected(
     conn: &mut SqliteConnection,
     pairs: &[[i64; 2]],
 ) -> Result<(u64, u64), NoticesError> {
-    let ids: Vec<i64> = sqlx::query_scalar(&format!("{} RETURNING id", mark_sql()))
+    let ids: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!("{} RETURNING id", mark_sql())))
         .bind(serde_json::json!(pairs).to_string())
         .bind(pairs.len() as i64)
         .fetch_all(&mut *conn)
@@ -1642,11 +1624,11 @@ async fn mark_selected(
         return Ok((0, 0));
     }
     let mut visible = 0;
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "{POSITIONS}
          SELECT n.data FROM shown CROSS JOIN main.{NOTICES} AS n
          WHERE n.id = json_extract(?1, '$[' || i || ']')"
-    ))
+    )))
     .bind(serde_json::json!(ids).to_string())
     .bind(ids.len() as i64)
     .try_map(|row: sqlx::sqlite::SqliteRow| {
@@ -1669,12 +1651,12 @@ async fn unchanged(
 ) -> Result<Vec<[i64; 2]>, NoticesError> {
     let ids: Vec<_> = notices.iter().map(|n| n.id).collect();
     let mut matches = Vec::new();
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "{POSITIONS}
          SELECT i, n.rev, n.at, n.data
          FROM shown CROSS JOIN main.{NOTICES} AS n
          WHERE n.id = json_extract(?1, '$[' || i || ']') AND n.seen < n.rev"
-    ))
+    )))
     .bind(serde_json::json!(ids).to_string())
     .bind(ids.len() as i64)
     .try_map(|row: sqlx::sqlite::SqliteRow| {
@@ -1776,7 +1758,7 @@ async fn found_on(conn: &mut SqliteConnection) -> Result<Option<Found>, NoticesE
         return Ok(None);
     }
     let value: Option<String> =
-        sqlx::query_scalar(&format!("SELECT value FROM main.{META} WHERE key = ?1"))
+        sqlx::query_scalar("SELECT value FROM main.fongo_app_meta WHERE key = ?1")
             .bind(FOUND_KEY)
             .fetch_optional(conn)
             .await

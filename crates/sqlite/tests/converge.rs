@@ -10,7 +10,7 @@ use fongo_sync_sqlite::{
     Applied, Collection, Conflict, Error, Held, HeldReason, LocalDefault, Registry, Replica, Resume,
 };
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE authors (
@@ -178,7 +178,10 @@ impl Peer {
             .await
             .unwrap();
         for sql in schema {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(*sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         }
         Peer {
             conn,
@@ -239,14 +242,19 @@ impl Peer {
     }
 
     async fn run(&mut self, sql: &str) {
-        sqlx::query(sql).execute(&mut self.conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
     }
 
     async fn ids(&mut self, table: &str) -> Vec<i64> {
-        sqlx::query_scalar(&format!("SELECT rowid FROM {table} ORDER BY rowid"))
-            .fetch_all(&mut self.conn)
-            .await
-            .unwrap()
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT rowid FROM {table} ORDER BY rowid"
+        )))
+        .fetch_all(&mut self.conn)
+        .await
+        .unwrap()
     }
 
     /// Sends local changes to the hub, then takes everything the hub has that this peer has not
@@ -286,7 +294,7 @@ impl Peer {
     }
 
     async fn lines(&mut self, sql: &str) -> Vec<String> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap()
@@ -594,7 +602,7 @@ async fn applying_remote_changes_queues_nothing_to_send_back() {
 }
 
 async fn count(peer: &mut Peer, sql: &str) -> i64 {
-    sqlx::query_scalar(sql)
+    sqlx::query_scalar(AssertSqlSafe(sql))
         .fetch_one(&mut peer.conn)
         .await
         .unwrap()

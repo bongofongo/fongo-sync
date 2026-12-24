@@ -103,10 +103,7 @@ impl Device {
         })
     }
 
-    async fn edit<'q>(
-        &self,
-        query: Query<'q, Sqlite, SqliteArguments<'q>>,
-    ) -> Result<(), BoxError> {
+    async fn edit(&self, query: Query<'_, Sqlite, SqliteArguments>) -> Result<(), BoxError> {
         // Direct app writes bypass sync hooks. Hold the write lock from
         // the schema check through the edit so a migration cannot intervene.
         let mut db = self.library.connect().await?;

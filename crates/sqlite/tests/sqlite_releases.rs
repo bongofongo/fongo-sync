@@ -24,7 +24,7 @@ use std::str::FromStr;
 use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS p (x REAL NOT NULL PRIMARY KEY, label TEXT)",
@@ -62,7 +62,7 @@ impl Device {
             .await
             .unwrap();
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
         }
         Device {
             conn,
@@ -71,14 +71,14 @@ impl Device {
     }
 
     async fn run(&mut self, sql: &str) {
-        sqlx::query(sql)
+        sqlx::query(AssertSqlSafe(sql))
             .execute(&mut self.conn)
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
     async fn lines(&mut self, sql: &str) -> Vec<String> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap()

@@ -53,7 +53,7 @@
 
 use fongo_sync_protocol::{BlobId, LibraryId};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 
 use crate::begin::{reading, writing};
 use crate::error::Error;
@@ -516,17 +516,18 @@ fn moved_away(to: Vec<u8>) -> Result<Error, Error> {
     Ok(Error::MovedAway { to: LibraryId(to) })
 }
 
-/// Adds each of `columns` that `table` lacks.
+/// Adds each of `columns` that `table` lacks. The names and types go into the statement as they
+/// are, so they are this file's own constants.
 async fn add_columns(
     conn: &mut SqliteConnection,
-    table: &str,
-    columns: &[(&str, &str)],
+    table: &'static str,
+    columns: &[(&'static str, &'static str)],
 ) -> Result<(), Error> {
     for (name, kind) in columns {
         if !has_column(conn, table, name).await? {
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "ALTER TABLE main.{table} ADD COLUMN {name} {kind}"
-            ))
+            )))
             .execute(&mut *conn)
             .await?;
         }
@@ -1446,12 +1447,12 @@ pub(crate) async fn resend_all(
         tx.rollback().await?;
         return Err(Error::NoLogFault);
     }
-    for table in [
-        "fongo_client_appended",
-        "fongo_client_passed",
-        "fongo_client_retiring",
+    for sql in [
+        "DELETE FROM main.fongo_client_appended WHERE library = ?",
+        "DELETE FROM main.fongo_client_passed WHERE library = ?",
+        "DELETE FROM main.fongo_client_retiring WHERE library = ?",
     ] {
-        sqlx::query(&format!("DELETE FROM main.{table} WHERE library = ?"))
+        sqlx::query(sql)
             .bind(&library.0[..])
             .execute(&mut *tx)
             .await?;
@@ -1502,14 +1503,15 @@ pub(crate) async fn move_library(
         return Ok(0);
     }
     // Reported by the next sync of `to`; the refusals with their places in `from`'s log.
-    for table in ["fongo_client_conflicts", "fongo_client_refused"] {
-        sqlx::query(&format!(
-            "UPDATE main.{table} SET library = ?1 WHERE library = ?2"
-        ))
-        .bind(to)
-        .bind(from)
-        .execute(&mut *tx)
-        .await?;
+    for sql in [
+        "UPDATE main.fongo_client_conflicts SET library = ?1 WHERE library = ?2",
+        "UPDATE main.fongo_client_refused SET library = ?1 WHERE library = ?2",
+    ] {
+        sqlx::query(sql)
+            .bind(to)
+            .bind(from)
+            .execute(&mut *tx)
+            .await?;
     }
     // Blobs are named by the library's key, so each download starts over under `to`.
     sqlx::query(
@@ -1522,20 +1524,17 @@ pub(crate) async fn move_library(
     .bind(from)
     .execute(&mut *tx)
     .await?;
-    for table in [
-        "fongo_client_state",
-        "fongo_client_appended",
-        "fongo_client_passed",
-        "fongo_client_unclaimed",
-        "fongo_client_retiring",
-        "fongo_client_uploads",
-        "fongo_client_downloads",
-        "fongo_client_named",
+    for sql in [
+        "DELETE FROM main.fongo_client_state WHERE library = ?",
+        "DELETE FROM main.fongo_client_appended WHERE library = ?",
+        "DELETE FROM main.fongo_client_passed WHERE library = ?",
+        "DELETE FROM main.fongo_client_unclaimed WHERE library = ?",
+        "DELETE FROM main.fongo_client_retiring WHERE library = ?",
+        "DELETE FROM main.fongo_client_uploads WHERE library = ?",
+        "DELETE FROM main.fongo_client_downloads WHERE library = ?",
+        "DELETE FROM main.fongo_client_named WHERE library = ?",
     ] {
-        sqlx::query(&format!("DELETE FROM main.{table} WHERE library = ?"))
-            .bind(from)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(sql).bind(from).execute(&mut *tx).await?;
     }
     // The state now holds changes from outside `to`'s log, so it is never judged by that log.
     sqlx::query("DELETE FROM main.fongo_client_retiring WHERE library = ?")

@@ -2,7 +2,7 @@ use fongo_sync_client::sqlite::core::Value;
 use fongo_sync_client::sqlite::{Collection, LocalDefault, Registry, Replica};
 use fongo_sync_testkit::schema::{LeftOut, left_out};
 use fongo_sync_testkit::{Device, TestServer, join, new_library, settle};
-use sqlx::{Connection, SqliteConnection};
+use sqlx::{AssertSqlSafe, Connection, SqliteConnection};
 
 const SCHEMA: [&str; 4] = [
     "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
@@ -47,7 +47,10 @@ fn undeclared(column: &str, collection: &str) -> LeftOut {
 
 async fn run(conn: &mut SqliteConnection, statements: &[&str]) {
     for statement in statements {
-        sqlx::query(statement).execute(&mut *conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(*statement))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
     }
 }
 

@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fongo_sync_sqlite::core::model;
 use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 use fongo_sync_sqlite::{Key, Kind, Replica};
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 
 use super::{key_columns, quoted, rows, text};
 
@@ -30,7 +30,7 @@ use super::{key_columns, quoted, rows, text};
 pub async fn attempt(conn: &mut SqliteConnection, sql: &str) {
     use sqlx::error::ErrorKind;
 
-    if let Err(error) = sqlx::query(sql).execute(conn).await {
+    if let Err(error) = sqlx::query(AssertSqlSafe(sql)).execute(conn).await {
         assert!(
             matches!(
                 error.as_database_error().map(|db| db.kind()),
@@ -269,7 +269,10 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
                 quoted(&c.table)
             ),
         ] {
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(sql.as_str()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
         }
     }
 }
@@ -549,14 +552,16 @@ impl Writes {
             .await
             {
                 if !kept.contains(&(text(&row[1]), text(&row[2]))) {
-                    sqlx::query(&format!("DELETE FROM {table} WHERE rowid = ?1"))
-                        .bind(match row[0] {
-                            Value::Int(id) => id,
-                            _ => unreachable!(),
-                        })
-                        .execute(&mut *conn)
-                        .await
-                        .unwrap();
+                    sqlx::query(AssertSqlSafe(format!(
+                        "DELETE FROM {table} WHERE rowid = ?1"
+                    )))
+                    .bind(match row[0] {
+                        Value::Int(id) => id,
+                        _ => unreachable!(),
+                    })
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
                 }
             }
         }

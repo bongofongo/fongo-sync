@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use fongo_sync_sqlite::core::Change;
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 use support::Counted;
 use support::settings;
 use support::world::World;
@@ -243,7 +243,7 @@ impl Peer {
     async fn new(world: &World, n: u64, step: Option<usize>) -> Peer {
         let mut conn = world.connect(n).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
         }
         let replica = Replica::new(registry());
         replica.install(&mut conn).await.unwrap();
@@ -259,7 +259,7 @@ impl Peer {
 
     async fn write(&mut self, replica: usize, write: Write) -> Result<(), String> {
         for sql in write.sql(replica) {
-            sqlx::query(&sql)
+            sqlx::query(AssertSqlSafe(sql.as_str()))
                 .execute(&mut self.conn)
                 .await
                 .map_err(|e| format!("replica {replica} executing {sql}: {e}"))?;

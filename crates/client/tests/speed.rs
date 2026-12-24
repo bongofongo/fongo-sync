@@ -31,7 +31,7 @@ use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{COLLECT_ROWS, Collection, Registry, Replica};
 use fongo_sync_client::{Credentials, Pace, create_library, join_library, sync};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, Connection, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 use support::{Peer, SCHEMA, Server, now, registry, scratch};
 use visits::{Cost, Tally, Visits};
 
@@ -70,11 +70,14 @@ impl Table {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 async fn count(conn: &mut SqliteConnection, sql: &str) -> i64 {
-    sqlx::query_scalar(sql).fetch_one(conn).await.unwrap()
+    sqlx::query_scalar(AssertSqlSafe(sql))
+        .fetch_one(conn)
+        .await
+        .unwrap()
 }
 
 /// A database in memory with the tables of the test library, and the replica's capture on them

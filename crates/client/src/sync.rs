@@ -869,9 +869,8 @@ async fn store_fault(
 }
 
 /// Returns a sync's result, unless it is an error that left the connection unsound: a step that
-/// left a savepoint of its own behind, or ended the transaction inside one, or a commit that ended
-/// its own transaction. Then the connection cannot be trusted, and the error says so, carrying the
-/// original as its source.
+/// left a savepoint of its own behind, or ended the transaction inside one. Then the connection
+/// cannot be trusted, and the error says so, carrying the original as its source.
 async fn finish(
     conn: &mut SqliteConnection,
     result: Result<SyncReport, Error>,
@@ -1595,10 +1594,10 @@ async fn end_watch(conn: &mut SqliteConnection) -> Result<(), Error> {
 }
 
 /// Returns `error` once `tx`, which failed, is dropped with a transaction for its rollback to end.
-/// A statement that ended SQLite's transaction would leave the rollback sqlx makes on drop with
-/// none, and sqlx would then go on counting the transaction open, so that every later one on the
-/// connection was a savepoint that never reached the file. `BEGIN` opens one when SQLite has none,
-/// and fails, changing nothing, when it has.
+/// A statement may have ended SQLite's transaction. Before 0.9.1, sqlx went on counting it open
+/// after a rollback that found none, so that every later one on the connection was a savepoint that
+/// never reached the file; 0.9.1 sets its count right, and this keeps that from resting on sqlx
+/// alone. `BEGIN` opens one when SQLite has none, and fails, changing nothing, when it has.
 pub(crate) async fn abandon(mut tx: Transaction<'_, Sqlite>, error: Error) -> Error {
     let _ = sqlx::query("BEGIN").execute(&mut *tx).await;
     drop(tx);
@@ -2663,6 +2662,7 @@ fn take_match<T>(candidates: Option<&mut Vec<T>>, same: impl Fn(&T) -> bool) -> 
 mod tests {
     use fongo_sync_protocol::{LibraryId, LibraryKeys, SigningKey};
     use fongo_sync_sqlite::core::{Gid, Hlc, Value};
+    use sqlx::AssertSqlSafe;
 
     use super::*;
 
@@ -2696,7 +2696,10 @@ mod tests {
         sqlx::query(table).execute(&mut conn).await.unwrap();
         replica.install(&mut conn).await.unwrap();
         for (n, write) in writes.iter().enumerate() {
-            sqlx::query(write).execute(&mut conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(*write))
+                .execute(&mut conn)
+                .await
+                .unwrap();
             replica.collect(&mut conn).await.unwrap();
             if n + 1 == sent {
                 let outbox = replica.outbox(&mut conn, u32::MAX).await.unwrap();

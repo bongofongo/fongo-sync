@@ -21,7 +21,7 @@ use fongo_sync_client::{
     sync_with,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{ConnectOptions, Connection, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 use support::{Library, Peer, Server, assert_converged, assert_no_change_sent_twice, now, scratch};
 
 async fn credentials(server: &Server) -> [Credentials; 2] {
@@ -170,10 +170,11 @@ async fn everything(conn: &mut SqliteConnection) -> Vec<String> {
             })
             .collect::<Vec<_>>()
             .join(" || ',' || ");
-        let mut rows: Vec<String> = sqlx::query_scalar(&format!("SELECT {row} FROM \"{table}\""))
-            .fetch_all(&mut *conn)
-            .await
-            .unwrap();
+        let mut rows: Vec<String> =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT {row} FROM \"{table}\"")))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
         rows.sort();
         out.push(format!("{table}: {}", rows.join(" | ")));
     }
@@ -403,7 +404,9 @@ impl Apply for Marking {
             return Err(failed("after applying"));
         }
         if let Some(sql) = &self.after {
-            sqlx::query(sql).execute(&mut *conn).await?;
+            sqlx::query(AssertSqlSafe(sql.as_str()))
+                .execute(&mut *conn)
+                .await?;
         }
         Ok(applied)
     }
@@ -2430,8 +2433,10 @@ async fn on_or_after_reconnecting(peers: &mut [Peer; 2], server: &Server, at: &s
     assert_converged(peers).await;
 }
 
+/// sqlx 0.9.1 finds that SQLite has no transaction left when it comes to roll one back, so the
+/// connection carries the next sync and what it writes reaches the file.
 #[tokio::test]
-async fn a_step_that_ends_the_transaction_and_panics_leaves_a_connection_the_next_sync_refuses() {
+async fn a_step_that_ends_the_transaction_and_panics_leaves_a_connection_the_next_sync_uses() {
     let server = Server::new();
     let mut peers = crash_scene(&server).await;
     let panicked = CatchUnwind(Box::pin(sync_hooked(
@@ -2441,11 +2446,11 @@ async fn a_step_that_ends_the_transaction_and_panics_leaves_a_connection_the_nex
     )))
     .await;
     assert!(panicked.is_err());
-    let result = peers[0].sync(&server).await;
-    assert!(
-        matches!(result, Err(Error::ConnectionUnsound { .. })),
-        "{result:?}"
-    );
+    fongo_sync_client::check_connection(&mut peers[0].conn)
+        .await
+        .unwrap();
+    peers[0].sync(&server).await.unwrap();
+    assert_durable(&mut peers[0], "panicked").await;
     on_or_after_reconnecting(&mut peers, &server, "panicked").await;
 
     // The same for a sync dropped right there, as a timeout drops one.
@@ -2465,15 +2470,11 @@ async fn a_step_that_ends_the_transaction_and_panics_leaves_a_connection_the_nex
         result = sync_hooked(&mut peers[0], &server, &mut hook) => panic!("{result:?}"),
         () = ended.raised() => {}
     }
-    let result = peers[0].sync(&server).await;
-    assert!(
-        matches!(result, Err(Error::ConnectionUnsound { .. })),
-        "{result:?}"
-    );
+    peers[0].sync(&server).await.unwrap();
+    assert_durable(&mut peers[0], "dropped").await;
     on_or_after_reconnecting(&mut peers, &server, "dropped").await;
 
-    // The same in memory, where a sync is refused just as well but nothing outlives the
-    // connection.
+    // The same in memory.
     let server = Server::new();
     let [made, joined] = credentials(&server).await;
     let (mut a, mut b) = (Peer::new(made).await, Peer::new(joined).await);
@@ -2485,11 +2486,8 @@ async fn a_step_that_ends_the_transaction_and_panics_leaves_a_connection_the_nex
     b.sync(&server).await.unwrap();
     let panicked = CatchUnwind(Box::pin(sync_hooked(&mut a, &server, &mut Then::Panics))).await;
     assert!(panicked.is_err());
-    let result = a.sync(&server).await;
-    assert!(
-        matches!(result, Err(Error::ConnectionUnsound { .. })),
-        "{result:?}"
-    );
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.settings().await, ["theme=dark"]);
 }
 
 /// A copy of the server's log and of both databases, so each drop point starts from the same
@@ -2626,11 +2624,10 @@ async fn a_sync_inside_a_transaction_is_refused_and_leaves_it_whole() {
     }
 }
 
-/// After a panicked sync, the application begins a transaction of its own and drops it: SQLite is
-/// left inside a transaction nothing will end, so its later writes, even outside any transaction,
-/// never reach the file. The next sync refuses the connection, and a fresh one is the remedy.
+/// After a panicked sync, the application begins a transaction of its own and drops it: nothing is
+/// left open, so what it writes next reaches the file, and the next sync goes through.
 #[tokio::test]
-async fn using_a_connection_a_panicked_sync_left_loses_writes_until_it_is_replaced() {
+async fn what_is_written_on_a_connection_a_panicked_sync_left_reaches_the_file() {
     let server = Server::new();
     let mut peers = crash_scene(&server).await;
     let a = &mut peers[0];
@@ -2650,15 +2647,12 @@ async fn using_a_connection_a_panicked_sync_left_loses_writes_until_it_is_replac
         .fetch_one(&mut other)
         .await
         .unwrap();
-    assert_eq!(on_file, 0);
+    assert_eq!(on_file, 1);
     drop(other);
-    let result = a.sync(&server).await;
-    assert!(
-        matches!(result, Err(Error::ConnectionUnsound { .. })),
-        "{result:?}"
-    );
+    a.sync(&server).await.unwrap();
+    assert_durable(a, "used after a panic").await;
     reconnect(a).await;
-    assert_eq!(marked(a, "meanwhile").await, 0);
+    assert_eq!(marked(a, "meanwhile").await, 1);
     on_or_after_reconnecting(&mut peers, &server, "used after a panic").await;
 }
 
@@ -2687,7 +2681,7 @@ async fn checking_a_sound_connection_writes_nothing() {
 }
 
 #[tokio::test]
-async fn a_pooled_connection_a_panicked_sync_left_is_refused_and_detached() {
+async fn a_pooled_connection_a_sync_left_unsound_is_refused_and_detached() {
     let server = Server::new();
     let [a, mut b] = crash_scene(&server).await;
     let Peer {
@@ -2708,16 +2702,24 @@ async fn a_pooled_connection_a_panicked_sync_left_is_refused_and_detached() {
         .unwrap();
     {
         let mut conn = pool.acquire().await.unwrap();
-        let panicked = CatchUnwind(Box::pin(sync_with(
+        let mut leaving = Leaving {
+            what: Leaves::ItsSavepoint,
+            in_caught_up: false,
+            armed: Arc::default(),
+        };
+        let result = sync_with(
             &mut conn,
             &replica,
             &server,
             &credentials,
             now,
-            &mut Then::Panics,
-        )))
+            &mut leaving,
+        )
         .await;
-        assert!(panicked.is_err());
+        assert!(
+            matches!(result, Err(Error::ConnectionUnsound { source: Some(_) })),
+            "{result:?}"
+        );
     }
     let mut conn = pool.acquire().await.unwrap();
     let result = sync(&mut conn, &replica, &server, &credentials, now).await;
@@ -2751,7 +2753,7 @@ async fn fail_commits(conn: &mut SqliteConnection, armed: Arc<AtomicBool>) {
         .set_commit_hook(move || !armed.swap(false, Ordering::SeqCst));
 }
 
-/// Ways a step can leave its sync's connection unsound and still return.
+/// Ways a step can upset the transaction of its sync and still return.
 #[derive(Clone, Copy, Debug)]
 enum Leaves {
     /// Ends the transaction inside a savepoint of its own, and returns the error its commit gives.
@@ -2825,6 +2827,9 @@ impl Transport for ArmsOnAppend<'_> {
     }
 }
 
+/// A step's savepoint left behind, or a transaction ended inside one, leaves the connection
+/// unsound. A commit that became a rollback does not, as sqlx 0.9.1 counts no transaction after
+/// it: the sync fails with the cause itself and the connection carries the next.
 #[tokio::test]
 async fn a_sync_whose_failure_left_the_connection_unsound_says_so_and_keeps_the_cause() {
     let mut cases: Vec<(String, Option<Leaving>)> = Vec::new();
@@ -2855,6 +2860,9 @@ async fn a_sync_whose_failure_left_the_connection_unsound_says_so_and_keeps_the_
             None => Arc::new(AtomicBool::new(false)),
         };
         fail_commits(&mut peers[0].conn, armed.clone()).await;
+        let rolled_back = step
+            .as_ref()
+            .is_none_or(|step| matches!(step.what, Leaves::AFailingCommit));
         let a = &mut peers[0];
         let result = match step {
             Some(mut leaving) => sync_hooked(a, &server, &mut leaving).await,
@@ -2866,19 +2874,31 @@ async fn a_sync_whose_failure_left_the_connection_unsound_says_so_and_keeps_the_
                 sync(&mut a.conn, &a.replica, &arming, &a.credentials, now).await
             }
         };
-        match &result {
-            Err(Error::ConnectionUnsound {
-                source: Some(cause),
-            }) => {
-                assert!(matches!(**cause, Error::Database(_)), "{at}: {cause:?}");
+        if rolled_back {
+            assert!(
+                matches!(result, Err(Error::Database(_))),
+                "{at}: {result:?}"
+            );
+            fongo_sync_client::check_connection(&mut a.conn)
+                .await
+                .unwrap();
+            a.sync(&server).await.unwrap();
+            assert_durable(a, &at).await;
+        } else {
+            match &result {
+                Err(Error::ConnectionUnsound {
+                    source: Some(cause),
+                }) => {
+                    assert!(matches!(**cause, Error::Database(_)), "{at}: {cause:?}");
+                }
+                other => panic!("{at}: {other:?}"),
             }
-            other => panic!("{at}: {other:?}"),
+            let next = a.sync(&server).await;
+            assert!(
+                matches!(next, Err(Error::ConnectionUnsound { source: None })),
+                "{at}: {next:?}"
+            );
         }
-        let next = a.sync(&server).await;
-        assert!(
-            matches!(next, Err(Error::ConnectionUnsound { source: None })),
-            "{at}: {next:?}"
-        );
         on_or_after_reconnecting(&mut peers, &server, &at).await;
         assert_no_change_sent_twice(&server, &keys);
     }

@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fongo_sync_sqlite::{Collection, Mark, Registry, Replica};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, Connection, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 
 const SCHEMA: &str = "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, year INTEGER)";
 
@@ -29,7 +29,7 @@ fn wall() -> i64 {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 async fn memory() -> SqliteConnection {
