@@ -98,14 +98,18 @@ pub(crate) fn file_failure(error: &Error) -> bool {
     }
 }
 
-/// Whether the server, or a gateway before it, failed rather than answered about the file: most
-/// likely it would fail at the next one too.
+/// Whether the server, or a gateway before it, failed rather than answered what it was asked: most
+/// likely it would fail at the next request too. A gateway also says so with a status of 408, where
+/// its time for the request ran out, or 425, where it would not pass the request on yet.
 pub(crate) fn server_failure(error: &Error) -> bool {
     matches!(
         error,
         Error::Server {
             status: 500..,
             code: ErrorCode::Internal | ErrorCode::Unknown,
+        } | Error::Server {
+            status: 408 | 425,
+            code: ErrorCode::Unknown,
         }
     )
 }
@@ -506,8 +510,8 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 ///
 /// It fails too, with every file still due, where the server fails: a status of 500 or more with
 /// [`ErrorCode::Internal`] or no code this build knows, as a gateway answers for a server that is
-/// down. The third run in which that meets the same file sets it aside with the backoff and goes
-/// on with the next.
+/// down, or a status of 408 or 425 with no code this build knows. The third run in which that meets
+/// the same file sets it aside with the backoff and goes on with the next.
 ///
 /// Run it on a connection of its own, beside [`crate::sync`]; a run dropped at any point is
 /// taken up again by a later one, once its hold on the file it was sending has run out.

@@ -1166,8 +1166,9 @@ async fn a_rate_limited_download_stops_and_the_next_run_finishes() {
     assert_eq!(b.store.get(&files[1]), Some(large));
 }
 
-/// A gateway's answer where the server behind it is down, and a server's own failure.
-fn outages() -> [Response; 2] {
+/// A gateway's answers where the server behind it is down or too slow for it, and a server's own
+/// failure.
+fn outages() -> [Response; 4] {
     let answer = |status, kind: &str, body: Vec<u8>| Response {
         status,
         headers: vec![("content-type".into(), kind.into())],
@@ -1176,6 +1177,8 @@ fn outages() -> [Response; 2] {
     let internal = serde_json::to_vec(&ErrorBody::new(ErrorCode::Internal)).unwrap();
     [
         answer(502, "text/html", b"<h1>Bad gateway</h1>".to_vec()),
+        answer(408, "text/html", b"<h1>Request timeout</h1>".to_vec()),
+        answer(425, "text/html", b"<h1>Too early</h1>".to_vec()),
         answer(500, "application/json", internal),
     ]
 }
@@ -1315,6 +1318,23 @@ async fn a_refusal_of_no_known_code_parks_only_the_affected_upload() {
     assert_eq!(uploaded(&report), (1, 1, None), "{report:?}");
 }
 
+/// A code the server states is acted on whatever the status: here a request timeout's.
+#[tokio::test]
+async fn a_known_code_sent_with_a_request_timeout_is_the_one_acted_on() {
+    let (server, [mut a, _b]) = blob_server().await;
+    a.write("Middlemarch", "cover", &bytes(46, 300)).await;
+    a.sync(&server).await.unwrap();
+    server.respond(|r| {
+        moves_a_file(r).then(|| Response {
+            status: 408,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&ErrorBody::new(ErrorCode::QuotaExceeded)).unwrap(),
+        })
+    });
+    let report = a.upload(&server).await.unwrap();
+    assert_eq!(report.stopped, Some(FileRefusal::OverAllowance));
+}
+
 /// One file the server fails at every time is set aside by the third run that comes to it, which
 /// goes on to the files behind it.
 #[tokio::test]
@@ -1328,7 +1348,7 @@ async fn a_file_the_server_always_fails_at_holds_the_others_up_for_two_runs() {
         server.with(|s| s.now += 1);
     }
     let fails_at = |file: &FileRef| {
-        let [_, internal] = outages();
+        let [.., internal] = outages();
         let id = id_of(&a, file).to_hex();
         move |r: &Request| (moves_a_file(r) && r.target.contains(&id)).then(|| internal.clone())
     };
