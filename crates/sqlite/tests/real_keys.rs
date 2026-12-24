@@ -1,8 +1,10 @@
 //! Reals in natural keys. The kernel keys a row by the text SQLite 3.54.1 writes for its key's
 //! values, made and read without the SQLite linked; the capture triggers write it with the SQLite
-//! linked. Where that writes a real otherwise, as the SQLite this workspace bundles does (15
-//! significant digits), a store keyed by reals is refused, and these tests check the refusal;
-//! under a SQLite that writes reals as 3.54.1 does (`make test-sqlite`), they check the rest.
+//! linked. The SQLite this workspace bundles, 3.54.1, writes that text, and these tests run whole
+//! under it. Where the SQLite linked writes a real otherwise, as SQLite 3.46 does (15 significant
+//! digits), a store keyed by reals is refused: `the_refusals_hold_under_fifteen_digits` checks
+//! that with connections made to write reals so, and `make test-sqlite` with such a release, under
+//! which every test here checks only the refusal.
 
 mod support;
 
@@ -13,7 +15,7 @@ use fongo_sync_sqlite::core::{Change, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume, Unsent};
 use sqlx::{AssertSqlSafe, SqliteConnection};
 use support::settings;
-use support::world::World;
+use support::world::{World, pass_under_fifteen_digits};
 
 const POINTS: &str = "CREATE TABLE p (x REAL NOT NULL PRIMARY KEY, label TEXT)";
 
@@ -172,6 +174,41 @@ async fn a_key_column_of_real_affinity_installs_only_under_a_sqlite_writing_real
             refused_for(result, "p");
             assert_eq!(kernel_objects(&mut conn).await, Vec::<String>::new());
         }
+    }
+}
+
+/// Under a SQLite that writes a real with fifteen digits, an install, a collect, an apply and
+/// their steps refuse where they meet one in a key, and change nothing.
+#[test]
+fn the_refusals_hold_under_fifteen_digits() {
+    pass_under_fifteen_digits(&[
+        "connections_made_to_write_fifteen_digits_do",
+        "a_key_column_of_real_affinity_installs_only_under_a_sqlite_writing_reals_as_the_kernel",
+        "a_real_met_in_a_key_of_another_affinity_is_refused_under_a_sqlite_writing_reals_otherwise",
+        "a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_as_the_kernel",
+        "steps_meeting_a_real_in_a_key_are_refused_under_a_sqlite_writing_reals_otherwise",
+    ]);
+}
+
+/// The tests above take the way of a refusal only where a connection writes fifteen digits.
+#[tokio::test]
+async fn connections_made_to_write_fifteen_digits_do() {
+    let mut conn = World::new(3).connect(0).await;
+    let asked = std::env::var_os("FONGO_FIFTEEN_DIGITS").is_some();
+    let written = lines(
+        &mut conn,
+        "SELECT json_array(0.1 + 0.2, 1, 'a\"', NULL, 2.0)",
+    )
+    .await;
+    if asked {
+        assert_eq!(written, [r#"[0.3,1,"a\"",null,2.0]"#]);
+    } else {
+        let whole = if alike(&mut conn).await {
+            "0.30000000000000004"
+        } else {
+            "0.3"
+        };
+        assert_eq!(written, [format!(r#"[{whole},1,"a\"",null,2.0]"#)]);
     }
 }
 

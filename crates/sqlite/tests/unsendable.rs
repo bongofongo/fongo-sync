@@ -11,7 +11,7 @@ use fongo_sync_sqlite::{Collected, Collection, Error, Refusal, Registry, Replica
 use sqlx::{AssertSqlSafe, SqliteConnection};
 use support::Counted;
 use support::peer::{Peer, later, same_everywhere, settle};
-use support::world::World;
+use support::world::{World, pass_under_fifteen_digits};
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
@@ -425,6 +425,16 @@ async fn a_real_in_a_key_is_sent_as_written_or_refused() {
             }
         }
     }
+}
+
+/// Under a SQLite that writes a real with fifteen digits, the collect, the step or the apply that
+/// meets one in a key refuses.
+#[test]
+fn a_real_in_a_key_is_refused_under_fifteen_digits() {
+    pass_under_fifteen_digits(&[
+        "a_real_in_a_key_is_sent_as_written_or_refused",
+        "a_row_moved_from_the_largest_real_to_infinity_is_sent_moved",
+    ]);
 }
 
 /// A row moved from the largest real to infinity, which SQLite writing fifteen digits writes
