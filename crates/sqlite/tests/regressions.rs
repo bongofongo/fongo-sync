@@ -4674,3 +4674,46 @@ async fn things_naming_a_box_made_at_the_id_of_a_deleted_one_are_sent_as_in_the_
     settle(&mut peers, &mut hub).await;
     assert_eq!(same_everywhere(&mut peers, PLACES).await, ["cup in next"]);
 }
+
+/// Two boxes made apart under one name are one, and deleting it deletes only what the device that
+/// did it knew of. The other's box stands for both, so what was in the deleted one is in it, on the
+/// device that deleted it too.
+#[tokio::test]
+async fn things_in_a_deleted_box_are_in_the_one_made_elsewhere_under_its_name() {
+    let named = || {
+        Registry::new(vec![
+            Collection::minted("boxes", "boxes", "id")
+                .field("name")
+                .identity(&["name"]),
+            Collection::minted("things", "things", "id")
+                .field("name")
+                .reference("box_id", "boxes"),
+        ])
+        .unwrap()
+    };
+    let schema = [
+        "CREATE TABLE boxes (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+        BOXED_THINGS[1],
+    ];
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, named).await;
+    peers[0].run("INSERT INTO boxes VALUES (1, 'old')").await;
+    peers[0]
+        .run("INSERT INTO things VALUES (1, 'cup', 1)")
+        .await;
+    peers[0].push(&mut hub).await;
+    later();
+    peers[1].run("INSERT INTO boxes VALUES (5, 'old')").await;
+    peers[1].pull(&hub).await;
+    peers[1].push(&mut hub).await;
+    later();
+    peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+    let sent = peers[0].push(&mut hub).await;
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert_eq!(sent[0].field, DELETED);
+    assert_eq!(peers[0].lines(PLACES).await, ["cup in none"]);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, PLACES).await, ["cup in old"]);
+    let boxes = "SELECT name FROM boxes";
+    assert_eq!(same_everywhere(&mut peers, boxes).await, ["old"]);
+}

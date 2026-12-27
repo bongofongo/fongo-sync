@@ -339,7 +339,9 @@ so a reassignment on another replica still takes effect.
 Older builds could leave the id in the row and its stored image. If the id has already been
 reused, the kernel cannot tell whether the application meant to name the new row.
 
-A `reference` whose target is deleted reads as NULL on every device: the deletion says so, and the
+A `reference` whose target is deleted reads as NULL on every device, unless another device made a
+row of the same identity that is not deleted: the two are one, so the reference then names that row,
+on the device that deleted the target too. The deletion alone says so, and the
 NULL that `ON DELETE SET NULL`, or a trigger that does the same, leaves in the rows that named the
 target is not sent. So a row that another device moved to a new target around the same time keeps
 the move, whichever was made first. Clearing a reference while its target is still there is an edit
