@@ -310,6 +310,8 @@ pub(crate) struct Kernel {
     pub flagged: bool,
     /// Application tables whose constraints can silently replace another row.
     pub replacing: BTreeSet<String>,
+    /// The text of each application table's definition, by its name in lower case.
+    pub definitions: BTreeMap<String, String>,
     /// The collections ever adopted.
     adopted: BTreeSet<String>,
     /// The kernel's triggers, by name, with the table each is on.
@@ -381,7 +383,7 @@ impl Kernel {
 }
 
 /// Reads [`Kernel`] in one statement: indexed reads of `fongo_meta` and one pass over the
-/// schema for the kernel's tables and triggers.
+/// schema for the kernel's tables and triggers and the text of the application's tables.
 pub(crate) fn read(db: &Db) -> Result<Kernel> {
     let schema = format!(
         "SELECT type, name, tbl_name,
@@ -392,11 +394,14 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
           WHERE type = 'table' OR (type = 'trigger' AND name LIKE 'fongo!_%' ESCAPE '!')"
     );
     let mut replacing = BTreeSet::new();
+    let mut definitions = BTreeMap::new();
     let mut table = |name: &str, definition: &Value| {
-        if let Value::Text(sql) = definition
-            && crate::tables::replaces_on_conflict(sql)
-        {
-            replacing.insert(name.to_ascii_lowercase());
+        if let Value::Text(sql) = definition {
+            let name = name.to_ascii_lowercase();
+            if crate::tables::replaces_on_conflict(sql) {
+                replacing.insert(name.clone());
+            }
+            definitions.insert(name, sql.clone());
         }
     };
     let rows = match db.query(
@@ -432,6 +437,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
                 state,
                 flagged: false,
                 replacing,
+                definitions,
                 adopted: BTreeSet::new(),
                 triggers: BTreeMap::new(),
                 leaving: BTreeSet::new(),
@@ -469,6 +475,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
         state: laid_out(layout, flagged, &tables),
         flagged,
         replacing,
+        definitions,
         adopted,
         triggers,
         leaving,

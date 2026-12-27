@@ -1074,8 +1074,9 @@ impl Replica {
     pub async fn replace_capture(&self, conn: &mut SqliteConnection) -> Result<ReplaceCapture> {
         with_db(conn, |db| {
             db.reading(|db| {
-                self.ready(db)?.state.current()?;
-                let plan = tables::check(db, &self.registry)?;
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                let plan = tables::check(db, &self.registry, &kernel.definitions)?;
                 let triggers = named_fongo(db, "trigger")?;
                 let texts: BTreeSet<_> = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
                 let mut stale_collections = Vec::new();
@@ -2384,7 +2385,7 @@ impl Replica {
             }
         };
         let only_capture = capture_names_free(db, &self.registry)?;
-        let plan = tables::check(db, &self.registry)?;
+        let plan = tables::check(db, &self.registry, &kernel.definitions)?;
         if kernel.state != State::Absent {
             self.kinds_kept(db)?;
         }

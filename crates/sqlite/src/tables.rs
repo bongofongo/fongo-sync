@@ -930,7 +930,14 @@ impl CapturePlan {
 /// affinity. A local dependent names a column that exists, and a local default given as SQL
 /// prepares. The database stores text as UTF-8. The connection binds to a statement as many
 /// variables as the kernel's own statements and a write of a row of each collection bind.
-pub(crate) fn check(db: &Db, registry: &Registry) -> Result<CapturePlan> {
+///
+/// `definitions` are the tables of the main database as [`crate::store::read`] found them, so that
+/// no table's costs a pass over the schema of its own.
+pub(crate) fn check(
+    db: &Db,
+    registry: &Registry,
+    definitions: &BTreeMap<String, String>,
+) -> Result<CapturePlan> {
     let bad = |message: String| Err(Error::Registry(message));
     let allowed = db.variable_limit();
     if allowed < KERNEL_VARIABLES {
@@ -953,7 +960,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<CapturePlan> {
     let mut plan = CapturePlan::default();
     for c in registry.collections() {
         let table = &c.table;
-        let Some(table_sql) = table_definition(db, table)? else {
+        let Some(table_sql) = definitions.get(&table.to_ascii_lowercase()) else {
             return bad(format!(
                 "table `{table}` does not exist in the main database"
             ));
@@ -1083,7 +1090,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<CapturePlan> {
             }
         }
         for (dependent, column) in &c.local_dependents {
-            if table_definition(db, dependent)?.is_none() {
+            if !definitions.contains_key(&dependent.to_ascii_lowercase()) {
                 return bad(format!(
                     "table `{dependent}`, a local dependent of `{}`, does not exist in the main database",
                     c.name
@@ -1121,7 +1128,7 @@ pub(crate) fn check(db: &Db, registry: &Registry) -> Result<CapturePlan> {
             &info,
             &indexed,
             storage_id,
-            &table_sql,
+            table_sql,
             &mut plan.unsupported,
         )?;
         if !probe.is_empty() {
@@ -1189,17 +1196,6 @@ struct ColumnInfo {
 // write ordinary columns, as listed by SQLite’s PRAGMA table_info.
 fn writable_column<'a>(info: &'a [ColumnInfo], name: &str) -> Option<&'a ColumnInfo> {
     info.iter().find(|col| !col.generated && col.name == name)
-}
-
-fn table_definition(db: &Db, table: &str) -> Result<Option<String>> {
-    let found = db.query(
-        "SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
-        &[Value::Text(table.into())],
-    )?;
-    found
-        .first()
-        .map(|row| as_text(&row[0]).map(str::to_owned))
-        .transpose()
 }
 
 fn hidden(db: &Db, table: &str) -> Result<bool> {
