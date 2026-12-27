@@ -20,7 +20,7 @@ deployed.** [What has been checked](#what-has-been-checked) says what that leave
 | `wrangler.r2.jsonc`, `wrangler.do.jsonc` | two deployments, one for each place |
 | `local/` | stand-ins for the platform, and the server on a loopback port |
 | `test/` | tests that need Node alone |
-| `harness/` | the testkit's conformance suite, run against a real address |
+| `harness/` | the testkit's conformance suite, and devices that sync with each other, run against a real address |
 
 ## How it works
 
@@ -100,6 +100,26 @@ Then, in another terminal, from `harness/`:
 ```bash
 FONGO_STAGING_URL=http://127.0.0.1:8787 FONGO_STAGING_CREATE_KEY=0707070707070707070707070707070707070707070707070707070707070707 cargo run --locked
 ```
+
+### Devices that sync with each other
+
+The suite sends single requests. `sync` runs whole devices instead, each with a database, a file
+store and a connection of its own, through `fongo-sync-app` as an application would. It takes the
+same two variables, here and against a deployment:
+
+```bash
+FONGO_STAGING_URL=http://127.0.0.1:8787 FONGO_STAGING_CREATE_KEY=0707070707070707070707070707070707070707070707070707070707070707 cargo run --locked -- sync
+```
+
+Device A creates a library and sends 200 rows; B joins; both edit the same rows at once; a file of
+two chunks goes from A to B; B deletes rows; both sync with nothing to do; C joins late; A removes C.
+After each phase it compares what the devices hold and prints the requests by route, with their
+statuses, the bytes of their bodies (headers are not counted) and the time spent waiting for them.
+At the end it prints one table, as [below](#what-has-been-checked). It stops at the first thing that
+is not as it should be, prints the last twelve exchanges, with the answer's headers and body where it
+was a refusal, and exits with 1. The content is the same in every run, so the counts of two runs can
+be compared; the databases are in a temporary directory that is removed. Each run leaves one library
+of some 6.4 MB on the server until it expires.
 
 ## Testing on Cloudflare's runtime locally
 
@@ -195,7 +215,8 @@ seconds. A server that sends no `Date` leaves it this computer's clock. A token 
 goes by that clock too, so with a clock an hour slow it has expired when it is made.
 
 It has passed when the harness exits with 0 and the first line of the report says `0 failed`. The
-skipped checks are listed with the reason for each; there should be 15.
+skipped checks are listed with the reason for each; there should be 15. Then run it again with
+`-- sync` at the end of the command, which has passed when it exits with 0.
 
 To point an application's test build at the server, get a token for the library it is about to
 create, good for an hour, and pass it as the entitlement:

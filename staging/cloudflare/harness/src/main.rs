@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! fongo-sync-staging-check                  run the suite
+//! fongo-sync-staging-check sync             sync real devices with each other, and count it
 //! fongo-sync-staging-check token <library>  a token for that library id, good for an hour
 //! ```
 //!
@@ -10,6 +11,9 @@
 //! except for a token, `FONGO_STAGING_URL`. It never prints the key, and runs only against a server
 //! that says it is the test server. Requests are stamped with the server's time, as far as its
 //! `Date` header tells it, so that this computer's clock decides no check.
+
+mod count;
+mod sync;
 
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -159,13 +163,18 @@ async fn run() -> Result<bool, Failure> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => suite().await,
+        ["sync"] => {
+            let key = create_key()?;
+            let (server, clock) = test_server().await?;
+            sync::run(server.origin(), &key, clock).await
+        }
         ["token", library] => {
             let library = LibraryId::from_hex(library).ok_or("a library id is 32 hex digits")?;
             let expires = local_now() + TOKEN_SECS;
             println!("{}", token(&create_key()?, library, expires));
             Ok(true)
         }
-        _ => Err("usage: fongo-sync-staging-check [token <library id>]".into()),
+        _ => Err("usage: fongo-sync-staging-check [sync | token <library id>]".into()),
     }
 }
 

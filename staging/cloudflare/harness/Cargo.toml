@@ -1,19 +1,23 @@
-# Runs the testkit's conformance suite against a deployed staging server. It is a workspace of its
-# own, so that nothing of it reaches the product's manifests, lock file or checks.
+# Runs the testkit's conformance suite, and devices that sync with each other, against a deployed
+# staging server. It is a workspace of its own, so that nothing of it reaches the product's
+# manifests, lock file or checks.
 [package]
 name = "fongo-sync-staging-check"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 license = "MIT OR Apache-2.0"
 
 [workspace]
 
 [dependencies]
+fongo-sync-app = { path = "../../../crates/app" }
 fongo-sync-client = { path = "../../../crates/client" }
 fongo-sync-http = { path = "../../../crates/http" }
 fongo-sync-testkit = { path = "../../../crates/testkit" }
 hmac = "0.12"
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt", "macros"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "time"] }
