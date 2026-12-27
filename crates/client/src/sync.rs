@@ -1262,13 +1262,13 @@ async fn run<T: Transport, A: Apply>(
             Ok(())
         }
         .await;
+        let forgotten = match forgotten {
+            Ok(()) => tx.commit().await.map_err(Error::from),
+            Err(error) => Err(abandon(tx, error).await),
+        };
         match forgotten {
-            Ok(()) => {
-                tx.commit().await?;
-                steps.committed(began);
-            }
+            Ok(()) => steps.committed(began),
             Err(error) => {
-                let error = abandon(tx, error).await;
                 if matches!(error, Error::ConnectionUnsound { .. })
                     || check_connection(conn).await.is_err()
                 {
