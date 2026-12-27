@@ -1441,6 +1441,50 @@ async fn devices_that_cannot_be_listed_ask_no_server() {
     assert_eq!(server.requests(), requests);
 }
 
+/// A server that answers for the devices only once it is told to.
+struct SlowToList<'a> {
+    server: &'a TestServer,
+    asked: tokio::sync::Notify,
+    answer: tokio::sync::Notify,
+}
+
+impl Transport for SlowToList<'_> {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if Endpoint::of(&request) == Endpoint::Devices {
+            self.asked.notify_one();
+            self.answer.notified().await;
+        }
+        self.server.send(request).await
+    }
+}
+
+/// A settings page that waits for a server slow to list the devices holds up neither this
+/// process's syncs nor another's: only the identity it asks as is read under their locks.
+#[tokio::test]
+async fn a_library_syncs_while_its_devices_are_being_listed() {
+    let server = TestServer::new();
+    let (a, _b) = two_devices(&server, "list-slow").await;
+    let slow = SlowToList {
+        server: &server,
+        asked: Default::default(),
+        answer: Default::default(),
+    };
+    let listing = a.library.list_devices(&slow, &a.store, || server.time());
+    let meanwhile = async {
+        slow.asked.notified().await;
+        let elsewhere = SyncLock::take(&a.dir).map(drop);
+        let synced = tokio::time::timeout(Duration::from_secs(10), a.sync(&server)).await;
+        slow.answer.notify_one();
+        (elsewhere, synced)
+    };
+    let (listed, (elsewhere, synced)) = tokio::join!(listing, meanwhile);
+    assert!(
+        elsewhere.is_ok() && matches!(synced, Ok(Ok(_))),
+        "another process's lock: {elsewhere:?}, this one's sync: {synced:?}"
+    );
+    assert_eq!(listed.unwrap().devices.len(), 2);
+}
+
 /// The removed device's next sync is refused, and its application is told by the refusal and by
 /// its schedule, which stops; the device that removed it syncs on.
 #[tokio::test]

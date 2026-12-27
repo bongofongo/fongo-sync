@@ -568,9 +568,9 @@ impl<H: Hooks> Library<H> {
     /// [`fongo_sync_client::list_devices`]. [`MembershipError::Off`] where the library does not
     /// sync, and [`ClientError::MovedAway`] where a move stopped before its switch, as a sync
     /// fails then, until [`Library::sync_stored`] or [`Library::finish_move`] finishes it. Takes
-    /// the turn and the sync lock as [`Library::sync`] does, so the credentials it
-    /// asks with are of the library the device is on: [`MembershipError::Busy`] while another
-    /// process syncs.
+    /// the turn and the sync lock as [`Library::sync`] does while it reads the credentials, so that
+    /// they are of the library the device is on, and gives both back before it asks the server:
+    /// [`MembershipError::Busy`] where another process syncs as it starts.
     ///
     /// [`DeviceInfo::id`]: fongo_sync_client::DeviceInfo::id
     /// [`DeviceInfo::member`]: fongo_sync_client::DeviceInfo::member
@@ -580,9 +580,13 @@ impl<H: Hooks> Library<H> {
         store: &S,
         now: impl Fn() -> u64 + Sync,
     ) -> Result<DeviceList, MembershipError> {
-        let _turn = self.turn.lock().await;
-        let _lock = self.membership_lock()?;
-        let identity = self.syncing_as(store).await?;
+        // The turn and the lock keep the store and the database to one library while both are
+        // read. The list itself touches neither, so a server slow to answer holds up no sync.
+        let identity = {
+            let _turn = self.turn.lock().await;
+            let _lock = self.membership_lock()?;
+            self.syncing_as(store).await?
+        };
         fongo_sync_client::list_devices(transport, &identity.credentials, now)
             .await
             .map_err(MembershipError::Client)
