@@ -479,7 +479,8 @@ until a device that does not have it asks for it.
 ### What the other scenarios showed
 
 On 27 December 2026, each with both stores, on the stand-ins and then on Cloudflare against `982f74e`
-with the harness and client of this branch. All passed at the first run on Cloudflare. `pages`, `cut`,
+with the harness and client of this branch; `lost` with `r2` alone, and on workerd rather than the
+stand-ins. All passed at the first run on Cloudflare. `pages`, `cut`,
 `lost` and `expiry` asked for the same requests and bytes everywhere. No request was refused that was
 not meant to be, and none failed that was not cut. Seconds are of one run. Each run makes two requests more as it begins, for the capabilities.
 
