@@ -6,16 +6,17 @@
 //! fongo-sync-staging-check token <library>  a token for that library id, good for an hour
 //! ```
 //!
-//! It reads `FONGO_STAGING_CREATE_KEY` (64 hex digits, the server's `STAGING_CREATE_KEY`) and, for
-//! the suite, `FONGO_STAGING_URL`. It never prints the key, and runs the suite only against a
-//! server that says it is the test server.
+//! It reads `FONGO_STAGING_CREATE_KEY` (64 hex digits, the server's `STAGING_CREATE_KEY`) and,
+//! except for a token, `FONGO_STAGING_URL`. It never prints the key, and runs only against a server
+//! that says it is the test server. Requests are stamped with the server's time, as far as its
+//! `Date` header tells it, so that this computer's clock decides no check.
 
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::protocol::api::CAPABILITIES_PATH;
-use fongo_sync_client::{Method, Request, Transport};
+use fongo_sync_client::{Method, Request, Transport, clock_offset};
 use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::conformance::{Options, check};
 use hmac::{Hmac, Mac};
@@ -30,12 +31,53 @@ const ENVIRONMENT: &str = "staging-test";
 /// Names where the server keeps bodies, so that a report says which deployment it is of.
 const BODY_STORE_HEADER: &str = "x-fongo-body-store";
 
-type Failure = Box<dyn std::error::Error>;
+/// Seconds this computer's clock may be off before the harness says that it should be set. The
+/// offset is read to within a second or two.
+const CLOCK_WARNING_SECS: u64 = 5;
 
-fn now() -> u64 {
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+fn local_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// The server's time, as this computer's clock and its offset from the server's give it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Clock {
+    /// This computer's clock less the server's, in seconds.
+    offset: i64,
+}
+
+impl Clock {
+    /// Asks the server for the time once, and prints what it found. Without a `Date` header in the
+    /// answer this computer's clock has to do.
+    async fn read(
+        server: &impl Transport,
+        local: impl Fn() -> u64 + Sync,
+    ) -> Result<Self, Failure> {
+        let Some(offset) = clock_offset(server, local).await? else {
+            println!("clock: the server sent no Date header, so this computer's clock is used");
+            return Ok(Clock { offset: 0 });
+        };
+        println!("clock: this computer's less the server's is {offset} s");
+        if offset.unsigned_abs() > CLOCK_WARNING_SECS {
+            eprintln!(
+                "warning: this computer's clock is off by {offset} s; requests are stamped with the \
+                 server's time instead"
+            );
+        }
+        Ok(Clock { offset })
+    }
+
+    fn at(self, local: u64) -> u64 {
+        local.saturating_add_signed(self.offset.saturating_neg())
+    }
+
+    fn now(self) -> u64 {
+        self.at(local_now())
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -91,14 +133,21 @@ async fn require_test_server(server: &impl Transport) -> Result<String, Failure>
     .into())
 }
 
-async fn suite() -> Result<bool, Failure> {
-    let key = create_key()?;
+/// The server `FONGO_STAGING_URL` names, once it has said that it is the test server, and its time.
+async fn test_server() -> Result<(HttpTransport, Clock), Failure> {
     let url = std::env::var("FONGO_STAGING_URL").map_err(|_| "FONGO_STAGING_URL has to be set")?;
     let server = HttpTransport::new(Origin::parse(&url)?)?;
     println!("bodies kept in: {}", require_test_server(&server).await?);
-    let entitlement = |library| token(&key, library, now() + TOKEN_SECS);
+    let clock = Clock::read(&server, local_now).await?;
+    Ok((server, clock))
+}
+
+async fn suite() -> Result<bool, Failure> {
+    let key = create_key()?;
+    let (server, clock) = test_server().await?;
+    let entitlement = |library| token(&key, library, clock.now() + TOKEN_SECS);
     let options = Options {
-        now: &now,
+        now: &|| clock.now(),
         entitlement: Some(&entitlement),
     };
     let report = check(&server, options).await;
@@ -112,7 +161,8 @@ async fn run() -> Result<bool, Failure> {
         [] => suite().await,
         ["token", library] => {
             let library = LibraryId::from_hex(library).ok_or("a library id is 32 hex digits")?;
-            println!("{}", token(&create_key()?, library, now() + TOKEN_SECS));
+            let expires = local_now() + TOKEN_SECS;
+            println!("{}", token(&create_key()?, library, expires));
             Ok(true)
         }
         _ => Err("usage: fongo-sync-staging-check [token <library id>]".into()),
@@ -133,7 +183,41 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use fongo_sync_client::{Response, TransportError};
+
     use super::*;
+
+    /// Answers every request with capabilities, dated as given.
+    struct Dated(Option<&'static str>);
+
+    impl Transport for Dated {
+        async fn send(&self, _: Request) -> Result<Response, TransportError> {
+            let date = self.0.map(|date| ("Date".to_owned(), date.to_owned()));
+            Ok(Response {
+                status: 200,
+                headers: date.into_iter().collect(),
+                body:
+                    br#"{"protocol_version":1,"blobs":true,"notifications":false,"skew_secs":300}"#
+                        .to_vec(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_are_stamped_with_the_servers_time() {
+        let server = Dated(Some("Sun, 06 Nov 1994 08:49:37 GMT"));
+        for local in [784_111_777 + 152, 784_111_777, 784_111_777 - 400] {
+            let clock = Clock::read(&server, || local).await.unwrap();
+            assert_eq!(clock.at(local), 784_111_777);
+            assert_eq!(clock.at(local + 60), 784_111_777 + 60);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_sends_no_date_leaves_this_computers_clock() {
+        let clock = Clock::read(&Dated(None), || 1_700_000_000).await.unwrap();
+        assert_eq!(clock.at(1_700_000_000), 1_700_000_000);
+    }
 
     /// The same vector is in `test/wire.test.js`, so the two ends cannot drift apart unnoticed.
     #[test]

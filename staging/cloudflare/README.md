@@ -189,9 +189,10 @@ What it takes:
    FONGO_STAGING_URL=https://fongo-sync-staging-test-do.<subdomain>.workers.dev FONGO_STAGING_CREATE_KEY="$(sed -n 's/^STAGING_CREATE_KEY="\(.*\)"$/\1/p' ../.dev.vars)" cargo run --locked
    ```
 
-The harness signs its requests by this computer's clock. If that is off by more than 150 seconds,
-half the skew the server allows, the check "a timestamp inside the skew is accepted on either side of
-the clock" fails against a correct server. It did with a clock 152 seconds fast.
+The harness stamps its requests with the server's time, which it reads once at the start from the
+`Date` header of the capabilities. It prints how far this computer's clock is off, and warns past five
+seconds. A server that sends no `Date` leaves it this computer's clock. A token made with `token`
+goes by that clock too, so with a clock an hour slow it has expired when it is made.
 
 It has passed when the harness exits with 0 and the first line of the report says `0 failed`. The
 skipped checks are listed with the reason for each; there should be 15.
