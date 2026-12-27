@@ -147,7 +147,7 @@ impl Device {
             .await
     }
 
-    async fn edit(&self, sql: &str, values: &[&str]) -> Result<(), Failure> {
+    async fn edit(&self, sql: &'static str, values: &[&str]) -> Result<(), Failure> {
         let mut db = self.library.connect().await?;
         let mut query = sqlx::query(sql);
         for value in values {
