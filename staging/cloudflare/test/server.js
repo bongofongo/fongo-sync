@@ -790,6 +790,18 @@ export function testServer(store) {
     assert.equal(member.storage.alarmAt, null);
   });
 
+  test("a library made before a table was added to the schema ends as any other", async (t) => {
+    const time = clock(t);
+    const member = await Member.create(await serverWith({ LIBRARY_TTL_DAYS: "1" }));
+    await member.append();
+    member.rows("DROP TABLE retirements");
+    time.set(START + 86_400);
+    await member.server.env.LIBRARIES.runAlarms();
+    assert.equal(member.storage.alarmAt, null);
+    assert.equal(member.rows("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'log'")[0].n, 0);
+    assert.equal(stored(member.server), 0);
+  });
+
   test("an alarm that fails at any step is set again", async (t) => {
     const time = clock(t);
     const server = await serverWith({ LIBRARY_TTL_DAYS: "1" });

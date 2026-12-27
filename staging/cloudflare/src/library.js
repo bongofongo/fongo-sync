@@ -407,7 +407,8 @@ export class Library extends DurableObject {
     try {
       if (!state.deleted) {
         this.ctx.storage.transactionSync(() => {
-          for (const table of TABLES) this.#rows(`DROP TABLE ${table}`);
+          // A library made before a table was added to the schema has to end too.
+          for (const table of TABLES) this.#rows(`DROP TABLE IF EXISTS ${table}`);
           this.ctx.storage.kv.put("library", { id: state.id, store: state.store, deleted: true });
         });
       }
