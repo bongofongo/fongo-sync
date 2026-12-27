@@ -12,6 +12,10 @@ const KEPT: usize = 12;
 /// Bytes of a refusal's body kept with it.
 const BODY_KEPT: usize = 500;
 
+pub const READ_LOG: &str = "GET /v1/libraries/{library}/batches";
+pub const SEND_CHUNK: &str = "POST /v1/libraries/{library}/blobs/{blob}/chunks/{n}";
+pub const READ_CHUNK: &str = "GET /v1/libraries/{library}/blobs/{blob}/chunks/{n}";
+
 /// What was asked of one route, or of all of them.
 #[derive(Debug, Clone, Default)]
 pub struct Tally {
@@ -58,6 +62,11 @@ impl Log {
     /// What was counted since the last call.
     pub fn take(&mut self) -> BTreeMap<String, Tally> {
         std::mem::take(&mut self.routes)
+    }
+
+    /// What was asked of `route` since the last [`Log::take`].
+    pub fn of(&self, route: &str) -> Tally {
+        self.routes.get(route).cloned().unwrap_or_default()
     }
 
     pub fn last(&self) -> impl Iterator<Item = &str> {

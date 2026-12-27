@@ -13,8 +13,11 @@
 //! `Date` header tells it, so that this computer's clock decides no check.
 
 mod count;
+mod cut;
 mod device;
+mod pages;
 mod phases;
+mod relay;
 mod sync;
 
 use std::process::ExitCode;
@@ -27,6 +30,10 @@ use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::conformance::{Options, check};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+
+use device::Place;
+use phases::Phases;
+use relay::Relay;
 
 /// Has to match `TOKEN_LABEL` in `src/auth.js`.
 const TOKEN_LABEL: &[u8] = b"fongo-sync/staging-test/v1/create\0";
@@ -141,8 +148,15 @@ async fn require_test_server(server: &impl Transport) -> Result<String, Failure>
 
 /// The server `FONGO_STAGING_URL` names, once it has said that it is the test server, and its time.
 async fn test_server() -> Result<(HttpTransport, Clock), Failure> {
-    let url = std::env::var("FONGO_STAGING_URL").map_err(|_| "FONGO_STAGING_URL has to be set")?;
-    let server = HttpTransport::new(Origin::parse(&url)?)?;
+    test_server_at(&server_url()?).await
+}
+
+fn server_url() -> Result<String, Failure> {
+    Ok(std::env::var("FONGO_STAGING_URL").map_err(|_| "FONGO_STAGING_URL has to be set")?)
+}
+
+async fn test_server_at(url: &str) -> Result<(HttpTransport, Clock), Failure> {
+    let server = HttpTransport::new(Origin::parse(url)?)?;
     println!("bodies kept in: {}", require_test_server(&server).await?);
     let clock = Clock::read(&server, local_now).await?;
     Ok((server, clock))
@@ -161,15 +175,30 @@ async fn suite() -> Result<bool, Failure> {
     Ok(report.passed())
 }
 
+/// Runs a scenario of whole devices against the server `FONGO_STAGING_URL` names.
+async fn scenario(
+    scenario: impl AsyncFnOnce(&mut Phases, &Place) -> Result<(), Failure>,
+) -> Result<bool, Failure> {
+    let key = create_key()?;
+    let (server, clock) = test_server().await?;
+    phases::run(server.origin(), &key, clock, scenario).await
+}
+
 async fn run() -> Result<bool, Failure> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => suite().await,
-        ["sync"] => {
+        ["sync"] => scenario(sync::scenario).await,
+        ["cut"] => {
+            let relay = Relay::start(&server_url()?).await?;
             let key = create_key()?;
-            let (server, clock) = test_server().await?;
-            phases::run(server.origin(), &key, clock, sync::scenario).await
+            let (server, clock) = test_server_at(&relay.url).await?;
+            let cut = async |phases: &mut Phases, place: &Place| {
+                cut::scenario(phases, place, &relay).await
+            };
+            phases::run(server.origin(), &key, clock, cut).await
         }
+        ["pages"] => scenario(pages::scenario).await,
         ["token", library] => {
             let library = LibraryId::from_hex(library).ok_or("a library id is 32 hex digits")?;
             let expires = local_now() + TOKEN_SECS;
