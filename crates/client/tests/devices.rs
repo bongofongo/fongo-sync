@@ -5,7 +5,7 @@
 mod support;
 
 use fongo_sync_client::protocol::api::{
-    CAPABILITIES_PATH, DeviceRecord, Devices, ErrorBody, ErrorCode, RetireBlobs, Route,
+    CAPABILITIES_PATH, DeviceRecord, Devices, ErrorBody, ErrorCode, RetireBlobs, Route, Settled,
     devices_path,
 };
 use fongo_sync_client::protocol::{
@@ -584,12 +584,23 @@ async fn a_backup_twin_is_removed_and_restored_with_its_original() {
 
 /// Retires `blob` through `through`, signed by `credentials`' device at the server's time.
 async fn retire(server: &Server, credentials: &Credentials, blob: BlobId, through: u64) {
-    let target = Route::BlobsRetire(credentials.library_id()).path();
-    let body = serde_json::to_vec(&RetireBlobs {
+    let retire = RetireBlobs {
         through,
         ids: vec![blob],
-    })
-    .unwrap();
+    };
+    let route = Route::BlobsRetire(credentials.library_id());
+    post(server, credentials, route, &retire).await;
+}
+
+/// Posts `body` to `route`, signed by `credentials`' device at the server's time.
+async fn post<B: serde::Serialize>(
+    server: &Server,
+    credentials: &Credentials,
+    route: Route,
+    body: &B,
+) {
+    let target = route.path();
+    let body = serde_json::to_vec(body).unwrap();
     let nonce = random_request_nonce().unwrap();
     let auth = sign_request(
         credentials.device(),
@@ -625,7 +636,9 @@ async fn a_removed_device_no_longer_holds_back_deleting_files() {
         .await;
     a.sync(&server).await.unwrap();
     let head = server.log(id).len() as u64;
-    assert_eq!(server.files(id).settled.get(&made.device_id()), Some(&head));
+    // The rows name no file, so the sync did not report, as it would had they named these.
+    let settled = Settled { seq: head };
+    post(&server, &made, Route::Settled(id), &settled).await;
 
     let first = BlobId([1; 32]);
     server.complete_directly(id, first);
