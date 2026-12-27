@@ -92,6 +92,9 @@ test("a page is written as pinned", () => {
   const expected = `010002${"0000000000000002"}8201${"11".repeat(130)}${"0000000000000003"}0122`;
   assert.equal(toHex(page), expected);
   assert.equal(toHex(wire.encodePage([], true)), "010100");
+  assert.equal(toHex(wire.encodePage([], false, true)), "010200");
+  const matched = wire.encodePage([{ seq: 8, envelope: Uint8Array.of(0x11, 0x22) }], true, true);
+  assert.equal(toHex(matched), "0103010000000000000008021122");
 });
 
 test("the shapes no file has are refused", () => {
@@ -132,8 +135,18 @@ test("only the documented paths and queries are routes", () => {
   ]) {
     assert.equal(wire.parseTarget(bad), undefined, bad);
   }
-  assert.deepEqual(wire.parseReadQuery("after=3&limit=10"), { after: 3n, limit: 10 });
-  for (const bad of ["", "after=", "after=01", "after=1&limit=0", "after=1&", "limit=1&after=0"]) {
+  assert.deepEqual(wire.parseReadQuery("after=3&limit=10"), { after: 3n, limit: 10, have: undefined });
+  const have = "0a".repeat(32);
+  assert.deepEqual(wire.parseReadQuery(`after=1&limit=1&have=${have}`), { after: 1n, limit: 1, have });
+  for (const bad of [
+    ...["", "after=", "after=01", "after=1&limit=0", "after=1&", "limit=1&after=0"],
+    ...[`after=0&limit=1&have=${have}`, `after=1&have=${have}`, `after=1&have=${have}&limit=1`],
+    ...[`have=${have}&after=1&limit=1`, `after=1&limit=0&have=${have}`, `after=1&limit=1&HAVE=${have}`],
+    ...[have.toUpperCase(), have.slice(2), `${have}00`, `${have}&`, `${have}&have=${have}`, `${have}\n`, ""].map(
+      (text) => `after=1&limit=1&have=${text}`,
+    ),
+    ...["after=1&limit=1&have", "after=1&limit=1&"],
+  ]) {
     assert.throws(() => wire.parseReadQuery(bad), refused("malformed_request"), bad);
   }
 });

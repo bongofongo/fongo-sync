@@ -93,6 +93,23 @@ export function testServer(store) {
     return [...env.LIBRARIES.storages.values()].reduce((sum, storage) => sum + count(storage), 0);
   }
 
+  /** Counts the bodies of envelopes and chunks read from now on, wherever they are kept. */
+  function countReads(member) {
+    if (isR2) {
+      const { counts } = member.server.env.BODIES;
+      const before = counts.get;
+      return () => counts.get - before;
+    }
+    const { sql } = member.storage;
+    const plain = sql.exec;
+    let reads = 0;
+    sql.exec = (query, ...values) => {
+      if (/^SELECT.* FROM bodies/.test(query)) reads++;
+      return plain(query, ...values);
+    };
+    return () => reads;
+  }
+
   /**
    * Holds the next append as late as another request can still come between: with R2 while its body
    * is stored, and otherwise while its signature is checked.
@@ -125,6 +142,7 @@ export function testServer(store) {
     const missing = await server.fetch(new Request(`${ORIGIN}/v1/nothing`));
     const capabilities = await server.fetch(new Request(`${ORIGIN}/v1/capabilities`));
     assert.equal(capabilities.headers.get("x-fongo-body-store"), store);
+    assert.equal((await capabilities.clone().json()).read_have, true);
     assert.match(capabilities.headers.get("date"), /^\w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d GMT$/);
     for (const answer of [missing, capabilities, await member.get("devices"), await member.get("status")]) {
       assert.equal(answer.headers.get("x-fongo-environment"), "staging-test");
@@ -741,6 +759,90 @@ export function testServer(store) {
     assert.deepEqual(await page("after=0"), [2, 1]);
     LIMITS.max_page_bytes = size - 1;
     assert.deepEqual(await page("after=0"), [1, 1]);
+  });
+
+  /** A member whose log holds four envelopes, one of them from a claiming append, and those. */
+  async function withLog() {
+    const member = await Member.create(await serverWith());
+    const envelopes = [];
+    for (let i = 0; i < 4; i++) envelopes.push(await member.device.envelope(member.library));
+    for (const [i, envelope] of envelopes.entries()) {
+      const claiming = concat([Uint8Array.of(1), new Uint8Array(32).fill(7), envelope]);
+      const answer = i === 2 ? member.post("batches/claiming", claiming) : member.append(envelope);
+      assert.equal(await seqOf(await answer), i + 1);
+    }
+    const read = async (query) => {
+      const answer = await member.get(`batches?${query}`);
+      assert.equal(answer.status, 200, query);
+      return toHex(new Uint8Array(await answer.arrayBuffer()));
+    };
+    /** The page with `flags` that holds the envelopes from number `first` to `last`, in hex. */
+    const page = (flags, first, last) => {
+      const batches = envelopes.slice(first - 1, last).map((envelope, i) => {
+        // Two bytes of length: these envelopes are of 166 bytes.
+        const length = Uint8Array.of((envelope.length & 0x7f) | 0x80, envelope.length >> 7);
+        return toHex(concat([Uint8Array.of(0, 0, 0, 0, 0, 0, 0, first + i), length, envelope]));
+      });
+      return toHex(Uint8Array.of(1, flags, batches.length)) + batches.join("");
+    };
+    const hashes = await Promise.all(envelopes.map(async (envelope) => toHex(await sha256(envelope))));
+    return { member, read, page, hashes };
+  }
+
+  test("a read that names no envelope is answered as ever", async () => {
+    const { read, page } = await withLog();
+    assert.equal(await read("after=0"), page(0, 1, 4));
+    assert.equal(await read("after=0&limit=2"), page(1, 1, 2));
+    assert.equal(await read("after=3&limit=1"), page(0, 4, 4));
+    for (const after of [4, 5, 2n ** 64n - 1n]) assert.equal(await read(`after=${after}`), "010000");
+  });
+
+  test("a read that has the envelope at its number gets what follows, and that one is not read", async (t) => {
+    const { member, read, page, hashes } = await withLog();
+    // What is compared is stored, not remembered.
+    member.server.env.LIBRARIES.evict(member.library);
+    const reads = countReads(member);
+    assert.equal(await read(`after=4&limit=256&have=${hashes[3]}`), "010200");
+    assert.equal(reads(), 0);
+    assert.equal(await read(`after=3&limit=256&have=${hashes[2]}`), page(2, 4, 4));
+    assert.equal(reads(), 1);
+    assert.equal(await read(`after=1&limit=2&have=${hashes[0]}`), page(3, 2, 3));
+    assert.equal(reads(), 3);
+    limit(t, LIMITS, "max_page_batches", 1);
+    assert.equal(await read(`after=1&limit=2&have=${hashes[0]}`), page(3, 2, 2));
+  });
+
+  test("a read that has another envelope, or one past the log, is answered as from one before", async () => {
+    const { read, page, hashes } = await withLog();
+    const none = "00".repeat(32);
+    for (const [after, have, due] of [
+      [1, none, page(1, 1, 2)],
+      [2, hashes[0], page(1, 2, 3)],
+      [2, hashes[2], page(1, 2, 3)],
+      [4, hashes[0], page(0, 4, 4)],
+      ...[5, 6, 2n ** 53n + 1n, 2n ** 64n - 1n].map((past) => [past, hashes[3], "010000"]),
+    ]) {
+      // Twice, so that a hash that was sent is not taken for one that is stored.
+      for (let i = 0; i < 2; i++) assert.equal(await read(`after=${after}&limit=2&have=${have}`), due);
+      assert.equal(await read(`after=${BigInt(after) - 1n}&limit=2`), due);
+    }
+  });
+
+  test("a read names an envelope in the documented form or is malformed", async () => {
+    const { member, hashes } = await withLog();
+    const [have] = hashes;
+    for (const query of [
+      `after=0&limit=1&have=${have}`,
+      `after=1&have=${have}`,
+      `after=1&have=${have}&limit=1`,
+      `after=1&limit=0&have=${have}`,
+      `after=1&limit=1&have=${"0A".repeat(32)}`,
+      `after=1&limit=1&have=${have.slice(2)}`,
+      `after=1&limit=1&have=${have}&have=${have}`,
+      "after=1&limit=1&have=",
+    ]) {
+      await refusedWith(await member.get(`batches?${query}`), "malformed_request");
+    }
   });
 
   test("the log and the allowance may each be filled exactly", async (t) => {

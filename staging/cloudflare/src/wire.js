@@ -20,6 +20,7 @@ export const LIMITS = {
   max_blob_bytes: 32 << 20,
   max_query_ids: 64,
   device_removal: true,
+  read_have: true,
 };
 /** Stored file bytes a library may hold, which its status states and the capabilities do not. */
 export const ALLOWANCE = { bytes: 128 << 20 };
@@ -210,14 +211,19 @@ export function longestBody(route, method) {
   return Object.hasOwn(methods, method) ? methods[method] : refuse("method_not_allowed");
 }
 
-/** `after=N` or `after=N&limit=M`, exactly. */
+/**
+ * `after=N`, `after=N&limit=M` or `after=N&limit=M&have=X`, exactly. X is the SHA-256 of the envelope
+ * the reader holds as number N, which is at least 1 then; without one `have` is undefined.
+ */
 export function parseReadQuery(query) {
-  const match = /^after=([0-9]+)(?:&limit=([0-9]+))?$/.exec(query) ?? refuse("malformed_request");
-  const after = decimal(match[1]) ?? refuse("malformed_request");
-  if (match[2] === undefined) return { after, limit: LIMITS.max_page_batches };
-  const limit = decimal(match[2]);
+  const form = /^after=([0-9]+)(?:&limit=([0-9]+)(?:&have=([0-9a-f]{64}))?)?$/;
+  const [, from, most, have] = form.exec(query) ?? refuse("malformed_request");
+  const after = decimal(from) ?? refuse("malformed_request");
+  if (most === undefined) return { after, limit: LIMITS.max_page_batches, have };
+  const limit = decimal(most);
   if (!limit || limit > 0xffff_ffffn) refuse("malformed_request");
-  return { after, limit: Math.min(Number(limit), LIMITS.max_page_batches) };
+  if (have && after === 0n) refuse("malformed_request");
+  return { after, limit: Math.min(Number(limit), LIMITS.max_page_batches), have };
 }
 
 // Bodies.
@@ -421,9 +427,13 @@ export function decodeClaiming(bytes) {
   return ids.size > LIMITS.max_query_ids ? refuse("malformed_request") : { ids: [...ids], envelope };
 }
 
-/** A page of the log: format 1, whether more follow, then each envelope with its number. */
-export function encodePage(batches, more) {
-  const parts = [Uint8Array.of(1, more ? 1 : 0), encodeVarint(batches.length)];
+/**
+ * A page of the log: format 1, whether more follow and whether the envelope the reader named is the
+ * one stored, then each envelope with its number.
+ */
+export function encodePage(batches, more, matched = false) {
+  const flags = (more ? 1 : 0) | (matched ? 2 : 0);
+  const parts = [Uint8Array.of(1, flags), encodeVarint(batches.length)];
   for (const { seq, envelope } of batches) {
     const number = new Uint8Array(8);
     new DataView(number.buffer).setBigUint64(0, BigInt(seq));

@@ -514,12 +514,20 @@ export class Library extends DurableObject {
     return json(200, { seq });
   }
 
-  async #page({ after, limit }) {
+  /**
+   * The page after `after`. Where the reader names the hash of the envelope it holds there, that is
+   * compared with the one worked out when the envelope was appended, so no body is read for it; if
+   * they differ, or the log ends before it, the page is the one after `after - 1`.
+   */
+  async #page({ after, limit, have }) {
+    // Nothing awaits before the rows are read, so what is compared and the page are of one log.
     const { head } = this.#living();
-    if (after >= BigInt(head)) return binary(encodePage([], false));
+    const matched = have !== undefined && this.#hashAt(Number(after)) === have;
+    const start = have === undefined || matched ? after : after - 1n;
+    if (start >= BigInt(head)) return binary(encodePage([], false, matched));
     const rows = this.#rows(
       "SELECT seq, size, object FROM log WHERE seq > ? ORDER BY seq LIMIT ?",
-      ...[Number(after), limit],
+      ...[Number(start), limit],
     );
     let bytes = 0;
     const over = rows.findIndex((row, i) => (bytes += row.size) > LIMITS.max_page_bytes && i > 0);
@@ -528,7 +536,11 @@ export class Library extends DurableObject {
     const batches = await Promise.all(
       page.map(async (row) => ({ seq: row.seq, envelope: await this.#load(row) })),
     );
-    return binary(encodePage(batches, page.at(-1).seq < head));
+    return binary(encodePage(batches, page.at(-1).seq < head, matched));
+  }
+
+  #hashAt(seq) {
+    return this.#rows("SELECT hash FROM log WHERE seq = ?", seq)[0]?.hash;
   }
 
   // What a device says of files: claims, retirements and how far it has settled. This server
