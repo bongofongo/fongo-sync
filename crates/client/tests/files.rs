@@ -33,9 +33,9 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
-    Credentials, Error, FileRefusal, FileStatus, Method, Request, Response, SyncReport, Transport,
-    TransportError, add_device, create_library_with, download, fetch, file_status,
-    join_library_with, may_drop, note_files, remove_device, sync, upload,
+    Apply, Credentials, Error, FileRefusal, FileStatus, Method, Request, Response, SyncReport,
+    Transport, TransportError, add_device, create_library_with, download, fetch, file_status,
+    join_library_with, may_drop, note_files, remove_device, sync, sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
@@ -2742,6 +2742,82 @@ async fn a_write_after_the_state_was_read_keeps_the_settled_report_back() {
     )
     .await;
     assert_eq!((report.files.retired, report.files.settled), (1, None));
+}
+
+/// Carries a device's requests, and notes when the first query about files goes.
+struct Queried {
+    server: Arc<Server>,
+    seen: AtomicBool,
+}
+
+impl Transport for Queried {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if request.target.ends_with("/blobs/query") {
+            self.seen.store(true, Ordering::Relaxed);
+        }
+        self.server.send(request).await
+    }
+}
+
+/// An application that writes a row at its first turn after the query, on the sync's connection.
+struct WritesAfterTheQuery<'a> {
+    seen: &'a AtomicBool,
+    wrote: bool,
+}
+
+impl Apply for WritesAfterTheQuery<'_> {
+    async fn between(&mut self, conn: &mut SqliteConnection) -> Result<(), Error> {
+        if self.seen.load(Ordering::Relaxed) && !self.wrote {
+            sqlx::query("INSERT INTO books (title) VALUES ('Emma')")
+                .execute(conn)
+                .await?;
+            self.wrote = true;
+        }
+        Ok(())
+    }
+}
+
+/// So does a write the application makes on the sync's own connection, in a turn it is given
+/// between that read and the report; the next sync sends the write and reports.
+#[tokio::test]
+async fn a_write_made_in_between_after_the_state_was_read_keeps_the_settled_report_back() {
+    let mut w = library(None, 1019).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let one = w.keys.file_name_key().blob_id(&content(1).hash);
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(content(1)),
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    server.complete_directly(id, one);
+    a.run("UPDATE books SET cover = NULL", None).await;
+    let wire = Queried {
+        server: server.clone(),
+        seen: AtomicBool::new(false),
+    };
+    let mut writes = WritesAfterTheQuery {
+        seen: &wire.seen,
+        wrote: false,
+    };
+    let clock = || server.time();
+    let report = sync_with(
+        &mut a.conn,
+        &a.replica,
+        &wire,
+        &a.credentials,
+        clock,
+        &mut writes,
+    )
+    .await
+    .unwrap();
+    assert!(writes.wrote, "the application wrote after the query");
+    assert_eq!((report.files.retired, report.files.settled), (1, None));
+    let report = a.sync(&server).await.unwrap();
+    let head = server.log(id).len() as u64;
+    assert_eq!((report.sent > 0, report.files.settled), (true, Some(head)));
 }
 
 /// A fault stored by another connection after the state was read stops retiring and settling.
