@@ -673,8 +673,8 @@ async fn a_failure_in_any_of_the_clients_writes_after_the_hook_keeps_none_of_its
             ),
         );
         a.run("UPDATE notes SET body = 'slow start'").await;
-        // Capabilities, a page, the device list twice, then the append, whose answer is lost.
-        server.lose_at(5);
+        // Capabilities, a page, the device list, then the append, whose answer is lost.
+        server.lose_at(4);
         assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
         server.behave();
         assert_eq!((server.log(keys.id).len(), a.cursor().await), (3, 1));

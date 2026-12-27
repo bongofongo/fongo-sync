@@ -312,9 +312,12 @@ async fn the_recovery_keys_envelope_is_refused_and_an_unlisted_signer_blocks_the
     // The unlisted signer made the client fetch the list once more, and only once.
     assert_eq!(lists() - listed, 2);
 
+    let listed = lists();
     let again = a.sync(&server).await.unwrap();
     assert_eq!((again.blocked, again.received), (blocked, 0));
     assert_eq!(a.cursor().await, 2);
+    // The first list this sync fetched was for that signer, so it asks for no other.
+    assert_eq!(lists() - listed, 1);
 
     server.register(id, stranger.verifying_key());
     let unblocked = a.sync(&server).await.unwrap();
@@ -607,12 +610,22 @@ async fn an_application_records_a_refusal_in_the_transaction_that_moves_the_curs
 async fn a_device_missing_from_a_stale_list_is_found_on_the_one_refresh() {
     let server = Server::new();
     let [mut a, mut b] = pair(&server).await;
+    let added = Credentials::for_new_device(a.credentials.library().clone()).unwrap();
+    let offer = added.device_offer().unwrap();
+    add_device(&server, &b.credentials, &offer, now)
+        .await
+        .unwrap();
+    let mut c = Peer::new(added).await;
     b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
     b.sync(&server).await.unwrap();
+    c.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    c.sync(&server).await.unwrap();
+    // The list fetched for the second device's envelope lacks the third, whose envelope follows.
     server.with(|s| s.stale_devices = true);
     let report = a.sync(&server).await.unwrap();
     assert!(report.refused.is_empty(), "{report:#?}");
-    assert_eq!(a.settings().await, ["theme=dark"]);
+    assert_eq!(report.blocked, None);
+    assert_eq!(a.settings().await, ["font=serif", "theme=dark"]);
 }
 
 /// Three envelopes from the second device follow one the first device has already read.
