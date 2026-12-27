@@ -1436,7 +1436,8 @@ pub(crate) async fn resend_all(
             sending_claims = NULL,
             stopped_seq = NULL, stopped_digest = NULL,
             fault_kind = NULL, fault_seq = NULL, fault_other = NULL,
-            resets = resets + 1, tracked_from = 0, skipped = coalesce(skipped, 0)
+            resets = resets + 1, tracked_from = 0, skipped = coalesce(skipped, 0),
+            settled_sent = 0
          WHERE library = ? AND fault_kind IS NOT NULL",
     )
     .bind(&library.0[..])

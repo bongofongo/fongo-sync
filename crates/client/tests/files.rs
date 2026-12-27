@@ -2918,6 +2918,38 @@ async fn resolving_a_fault_by_resending_everything_counts_as_having_skipped() {
     assert!(report.files.skipped, "{report:?}");
 }
 
+/// A server restored from a backup may hold a shorter log, and an older record of where each
+/// device settled. A device that resends everything into it reports where it settles in that log,
+/// below where it settled in the longer one, so that files retired since can be deleted.
+#[tokio::test]
+async fn a_device_settles_again_after_resending_into_a_shorter_log() {
+    let mut w = library(None, 1020).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let a = &mut w.devices[0];
+    for title in ["Middlemarch", "Emma", "Persuasion"] {
+        let sql = format!("INSERT INTO books (title) VALUES ('{title}')");
+        a.run(&sql, None).await;
+        a.sync(&server).await.unwrap();
+    }
+    let me = a.credentials.device_id();
+    assert_eq!(server.files(id).settled.get(&me), Some(&3));
+    server.roll_back(id, 1);
+    server.with(|s| {
+        let files = &mut s.libraries.get_mut(&id).unwrap().files;
+        files.settled.insert(me, 1);
+    });
+    assert!(matches!(a.sync(&server).await, Err(Error::LogFault(_))));
+    fongo_sync_client::resend_all(&mut a.conn, &a.replica, id)
+        .await
+        .unwrap();
+    let report = a.sync(&server).await.unwrap();
+    let head = server.log(id).len() as u64;
+    assert!(head < 3, "the log is still shorter than it was: {head}");
+    assert_eq!(report.files.settled, Some(head));
+    assert_eq!(server.files(id).settled.get(&me), Some(&head));
+}
+
 /// A server can allow more ids than fit comfortably in one request or
 /// one SQLite read. Leave the rest of the candidates for the next sync.
 #[tokio::test]
