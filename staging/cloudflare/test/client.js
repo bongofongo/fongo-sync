@@ -36,6 +36,14 @@ export async function token(library, expires = now() + 3600, createKey = CREATE_
   return `${expires}.${toHex(new Uint8Array(mac))}`;
 }
 
+/** A wrap key for `device` in `library`, with the proof that `device`, or `signer`, gives of it. */
+export async function proveWrap(library, device, signer = device) {
+  const key = "0a".repeat(32);
+  const label = text.encode("fongo-sync/v1/wrap-key\0");
+  const proof = await signer.sign(label, ...[library, device.publicKey, key].map(hexBytes));
+  return { wrap_key: key, wrap_proof: toHex(proof) };
+}
+
 export class Device {
   static async generate() {
     return Device.of(random(32));

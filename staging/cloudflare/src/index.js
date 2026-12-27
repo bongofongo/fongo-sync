@@ -2,6 +2,7 @@
 // capabilities and hands every request about a library to that library's Durable Object.
 
 import { storeFor } from "./bodies.js";
+import { Claim, ISOLATE } from "./memory.js";
 import {
   ENVIRONMENT,
   LIMITS,
@@ -37,10 +38,15 @@ async function serve(request, env) {
     return answer;
   }
   // Only its body says which library a create is for.
-  const body = await readBody(request, longest, PATIENCE.small);
-  const library = hexField(parseJson(body).library, 16);
-  const { url, method, headers } = request;
-  return object(library).fetch(new Request(url, { method, headers, body }));
+  const claim = new Claim(ISOLATE.create);
+  try {
+    const body = await readBody(request, longest, PATIENCE.create, claim);
+    const library = hexField(parseJson(body).library, 16);
+    const { url, method, headers } = request;
+    return await object(library).fetch(new Request(url, { method, headers, body }));
+  } finally {
+    claim.release();
+  }
 }
 
 export default {

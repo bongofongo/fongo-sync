@@ -24,14 +24,19 @@ export const LIMITS = {
 /** Stored file bytes a library may hold, which its status states and the capabilities do not. */
 export const ALLOWANCE = { bytes: 128 << 20 };
 /**
- * How long a body of each kind may take to arrive, and how much memory one library gives to bodies
- * of that kind not yet verified. Each kind has its own, so that chunks held open by a stranger
- * leave room for envelopes, and both for the small requests, such as removing a device.
+ * How long a body of each kind may take to arrive, and how much memory the bodies of that kind not
+ * yet verified may hold: those of one library, and those of all in this isolate, which has 128 MiB
+ * for everything. Each kind has its own, so that chunks held open by a stranger leave room for
+ * envelopes, and both for the small requests, such as removing a device. A library's share of
+ * chunks is one for each device it may have, and a little over.
  */
 export const PATIENCE = {
-  small: { ms: 10_000, bytes: 8 << 20 },
-  envelope: { ms: 120_000, bytes: 16 << 20 },
-  chunk: { ms: 120_000, bytes: 32 << 20 },
+  tiny: { ms: 10_000, library: 1 << 20, isolate: 2 << 20 },
+  small: { ms: 10_000, library: 2 << 20, isolate: 4 << 20 },
+  // Which library a create is for is known only once it has arrived.
+  create: { ms: 10_000, isolate: 4 << 20 },
+  envelope: { ms: 30_000, library: 12 << 20, isolate: 18 << 20 },
+  chunk: { ms: 120_000, library: 34 << 20, isolate: 40 << 20 },
 };
 /**
  * What is read and dropped of a refused request's body, see `discard`: so many bytes, for so long,
@@ -40,6 +45,11 @@ export const PATIENCE = {
 export const LEFTOVER = { bytes: 8 << 20, ms: 2_000, quietMs: 250 };
 /** The longest JSON body read. The protocol states no limit for one that lists no blob ids. */
 const MAX_JSON = 64 << 10;
+/**
+ * The longest of those with a few fields of fixed size. The longest the client sends adds a device,
+ * in under 400 bytes.
+ */
+const MAX_TINY = 1 << 10;
 /** Room for `max_query_ids` ids, as the protocol bounds a body that lists them. */
 const MAX_IDS_JSON = 1024 + 67 * LIMITS.max_query_ids;
 
@@ -148,20 +158,20 @@ const CLAIMING = LIMITS.max_batch_bytes + 10 + 32 * LIMITS.max_query_ids;
 export const ROUTES = {
   capabilities: { GET: 0 },
   libraries: { POST: MAX_JSON },
-  devices: { GET: 0, POST: MAX_JSON },
-  "devices/remove": { POST: MAX_JSON },
+  devices: { GET: 0, POST: MAX_TINY },
+  "devices/remove": { POST: MAX_TINY },
   batches: { GET: 0, POST: LIMITS.max_batch_bytes },
   "batches/claiming": { POST: CLAIMING },
   notifications: null,
-  settled: { POST: MAX_JSON },
+  settled: { POST: MAX_TINY },
   status: { GET: 0 },
   entitlement: { POST: MAX_JSON },
   "blobs/query": { POST: MAX_IDS_JSON },
   "blobs/claim": { POST: MAX_IDS_JSON },
   "blobs/retire": { POST: MAX_IDS_JSON },
-  blob: { GET: 0, POST: MAX_JSON },
+  blob: { GET: 0, POST: MAX_TINY },
   "blob/chunk": { GET: 0, POST: SEALED_CHUNK_LEN },
-  "blob/complete": { POST: MAX_JSON },
+  "blob/complete": { POST: MAX_TINY },
   "blob/whole": { POST: SEALED_CHUNK_LEN },
 };
 
@@ -214,45 +224,56 @@ export function parseReadQuery(query) {
 
 /** The kind of body that is at most `longest` bytes, of those in `PATIENCE`. */
 export function kindOf(longest) {
+  if (longest <= MAX_TINY) return "tiny";
   if (longest <= MAX_JSON) return "small";
   return longest <= CLAIMING ? "envelope" : "chunk";
 }
 
+/** The most memory taken at a time. */
+const BLOCK = 64 << 10;
+
 /**
  * Reads the whole body, refusing it as soon as it is known to pass `max` bytes, and giving up on
- * one not there in `ms`. `onTaken` is told of memory before it is taken, and may refuse it. The
- * parts are joined as they come, since many small ones would take far more than their bytes.
+ * one not there in `ms` or that has to give way. `claim` (see memory.js) is told of memory before it
+ * is taken, and may refuse it; the caller releases it. The parts are joined as they come, since many
+ * small ones would take far more than their bytes.
  */
-export async function readBody(request, max, { ms }, onTaken = () => {}) {
+export async function readBody(request, max, { ms }, claim) {
   if (Number(request.headers.get("content-length") ?? 0) > max) refuse("too_large");
   if (!request.body) return new Uint8Array();
   const reader = request.body.getReader();
   let isOver = false;
   const readAll = async () => {
-    let bytes = new Uint8Array();
-    let length = 0;
+    const blocks = [];
+    let [length, room] = [0, new Uint8Array()];
     for (;;) {
       const { done, value } = await reader.read();
-      if (done || isOver) return bytes.subarray(0, length);
-      const needed = length + value.length;
-      if (needed > max) refuse("too_large");
-      if (needed > bytes.length) {
-        const size = Math.min(max, Math.max(needed, 2 * bytes.length, 1024));
-        onTaken(size - bytes.length);
-        const larger = new Uint8Array(size);
-        larger.set(bytes);
-        bytes = larger;
+      if (isOver) return undefined;
+      if (done) break;
+      if (length + value.length > max) refuse("too_large");
+      for (let part = value; part.length > 0; ) {
+        if (room.length === 0) {
+          const size = Math.min(BLOCK, max - length, Math.max(length, 1024));
+          claim.take(size);
+          blocks.push((room = new Uint8Array(size)));
+        }
+        const fitting = part.subarray(0, room.length);
+        room.set(fitting);
+        room = room.subarray(fitting.length);
+        part = part.subarray(fitting.length);
+        length += fitting.length;
       }
-      bytes.set(value, length);
-      length = needed;
     }
+    claim.arrived();
+    return (blocks.length === 1 ? blocks[0] : concat(blocks)).subarray(0, length);
   };
   let timer;
-  const tooLate = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Refusal("rate_limited")), ms);
+  const gaveUp = new Promise((_, reject) => {
+    claim.onDrop = () => reject(new Refusal("rate_limited"));
+    timer = setTimeout(claim.onDrop, ms);
   });
   try {
-    return await Promise.race([readAll(), tooLate]);
+    return await Promise.race([readAll(), gaveUp]);
   } catch (error) {
     reader.cancel().catch(() => {});
     throw error;

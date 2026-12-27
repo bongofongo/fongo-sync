@@ -5,9 +5,9 @@
 import assert from "node:assert/strict";
 import { mock, test as nodeTest } from "node:test";
 import { localServer } from "../local/platform.js";
-import { ALLOWANCE, LIMITS, PATIENCE, SEALED_CHUNK_LEN, concat, readBody, toHex } from "../src/wire.js";
+import { ALLOWANCE, LIMITS, PATIENCE, SEALED_CHUNK_LEN, concat, toHex } from "../src/wire.js";
 import { sha256 } from "../src/auth.js";
-import { CREATE_KEY, Device, Member, ORIGIN, limit, refusedWith, soon, token } from "./client.js";
+import { CREATE_KEY, Device, Member, ORIGIN, limit, proveWrap, refusedWith, soon, token } from "./client.js";
 
 const START = 1_800_000_000;
 const blobId = (n) => toHex(new Uint8Array(32).fill(n));
@@ -31,14 +31,14 @@ function hold(bucket, operation) {
   return { reached: reached.promise, release: released.resolve };
 }
 
-/** Holds the second signature check from now, which for an append is that of its envelope. */
-function holdEnvelope() {
+/** Holds the `n`th signature check from now. For an append the second is that of its envelope. */
+function holdCheck(n) {
   const { subtle } = globalThis.crypto;
   const plain = subtle.verify;
   const [reached, released] = [Promise.withResolvers(), Promise.withResolvers()];
   let checks = 0;
   subtle.verify = async (...args) => {
-    if (++checks === 2) {
+    if (++checks === n) {
       subtle.verify = plain;
       reached.resolve();
       await released.promise;
@@ -97,7 +97,7 @@ export function testServer(store) {
    * Holds the next append as late as another request can still come between: with R2 while its body
    * is stored, and otherwise while its signature is checked.
    */
-  const holdAppend = ({ env }) => (isR2 ? hold(env.BODIES, "put") : holdEnvelope());
+  const holdAppend = ({ env }) => (isR2 ? hold(env.BODIES, "put") : holdCheck(2));
 
   test("nothing is served without the staging environment's own configuration", async () => {
     for (const FONGO_ENVIRONMENT of [undefined, "production", ""]) {
@@ -304,11 +304,12 @@ export function testServer(store) {
   test("bodies nobody has yet been shown to have signed take little memory", async (t) => {
     const member = await Member.create(await serverWith());
     const sent = manyForged(20, member, CHUNK, 4 << 20);
-    // Those past what there is memory for are refused, long before their time is up.
     await answered(sent, 12);
+    await soon();
+    // The oldest made way, long before their time was up, and the rest wait on.
+    assert.deepEqual(sent.map(({ isAnswered }) => isAnswered), sent.map((_, i) => i < 12));
     const codes = await endAll(sent);
-    const refused = codes.filter((code) => code === "rate_limited");
-    assert.ok(refused.length >= 12, `${codes}`);
+    assert.deepEqual(codes, codes.map((_, i) => (i < 12 ? "rate_limited" : "bad_signature")));
     // What they held is given back: as many fit again as before.
     const again = manyForged(8, member, CHUNK, 4 << 20);
     await soon();
@@ -316,36 +317,103 @@ export function testServer(store) {
     assert.ok((await endAll(again)).every((code) => code === "bad_signature"));
   });
 
-  test("forged chunks and envelopes held open do not keep a device from being removed", async (t) => {
+  test("bodies held open by a stranger keep nobody else out, nor a device from being removed", async (t) => {
     const member = await Member.create(await serverWith());
     const second = await member.join();
-    for (const kind of ["chunk", "envelope"]) limit(t, PATIENCE[kind], "ms", 500);
-    const chunks = manyForged(12, member, CHUNK, 4 << 20);
+    const sent = [
+      ...manyForged(12, member, CHUNK, 4 << 20),
+      ...manyForged(24, member, "batches", 1 << 20),
+      ...manyForged(1100, member, "settled", 600),
+    ];
     await soon();
-    assert.equal((await member.append()).status, 200);
-    const envelopes = manyForged(24, member, "batches", 1 << 20);
-    await soon();
-    assert.equal((await member.post("settled", { seq: 1 })).status, 204);
+    const full = new Uint8Array(SEALED_CHUNK_LEN);
+    assert.equal((await member.post(`blobs/${blobId(1)}/whole`, full)).status, 200);
+    const long = await member.device.envelope(member.library, new Uint8Array((1 << 20) - 128));
+    for (const envelope of [long, undefined]) assert.equal((await member.append(envelope)).status, 200);
     assert.equal((await member.post("devices/remove", { device: second.device.id })).status, 200);
-    await refusedWith(await member.append(), "rate_limited");
-    await Promise.all([...chunks, ...envelopes].map(({ answer }) => answer));
-    assert.equal((await member.append()).status, 200);
+    await endAll(sent);
   });
 
-  test("a body in many small parts is held as one piece", async () => {
-    const bytes = crypto.getRandomValues(new Uint8Array(60_000));
-    let sent = 0;
-    const body = new ReadableStream({
-      pull(controller) {
-        if (sent === bytes.length) controller.close();
-        else controller.enqueue(bytes.subarray(sent, ++sent));
-      },
-    });
-    const request = new Request(ORIGIN, { method: "POST", body, duplex: "half" });
-    let held = 0;
-    const read = await readBody(request, 64 << 10, PATIENCE.small, (taken) => (held += taken));
-    assert.deepEqual(read, bytes);
-    assert.ok(held >= bytes.length && held <= 64 << 10, `${held}`);
+  test("each kind of body has a share of its own", async (t) => {
+    const member = await Member.create(await serverWith());
+    const chunks = manyForged(8, member, CHUNK, 4 << 20);
+    const envelopes = manyForged(16, member, "batches", 1 << 20);
+    await answered(envelopes, 4);
+    await soon();
+    assert.equal(chunks.filter(({ isAnswered }) => isAnswered).length, 0);
+    assert.equal(envelopes.filter(({ isAnswered }) => isAnswered).length, 4);
+    await endAll([...chunks, ...envelopes]);
+  });
+
+  test("all libraries together, and creates, have a bound too", async (t) => {
+    const server = await serverWith();
+    const members = [await Member.create(server), await Member.create(server)];
+    const chunks = members.flatMap((member) => manyForged(8, member, CHUNK, 4 << 20));
+    // Neither library has more than its share, and there is room for ten.
+    await answered(chunks, 6);
+    await soon();
+    assert.deepEqual(chunks.map(({ isAnswered }) => isAnswered), chunks.map((_, i) => i < 6));
+    await endAll(chunks);
+
+    // A create's body is read before anything else is known of it.
+    limit(t, PATIENCE.create, "isolate", 8 << 10);
+    const creates = manyForged(12, members[0], undefined, 1000);
+    await answered(creates, 4);
+    await soon();
+    assert.deepEqual(creates.map(({ isAnswered }) => isAnswered), creates.map((_, i) => i < 4));
+    const other = await Member.start(server);
+    assert.equal((await other.sendCreate({ entitlement: await token(other.library) })).status, 201);
+    await endAll(creates);
+    // The object that a create is handed to counts it again, since it may run elsewhere.
+    PATIENCE.create.isolate = 1024;
+    const third = await Member.start(server);
+    await refusedWith(await third.sendCreate({ entitlement: await token(third.library) }), "rate_limited");
+  });
+
+  test("a share may be filled, and not passed by a byte", async (t) => {
+    const member = await Member.create(await serverWith());
+    for (const scope of ["library", "isolate"]) {
+      limit(t, PATIENCE.tiny, scope, 1024);
+      assert.equal((await member.post("settled", { seq: 0 })).status, 204);
+      PATIENCE.tiny[scope] = 1023;
+      await refusedWith(await member.post("settled", { seq: 0 }), "rate_limited");
+      PATIENCE.tiny[scope] = 1 << 20;
+    }
+  });
+
+  test("a body counts until its signature is checked", async (t) => {
+    const member = await Member.create(await serverWith());
+    limit(t, PATIENCE.tiny, "library", 1024);
+    const [one, two] = [
+      await member.request("POST", "settled", { seq: 0 }),
+      await member.request("POST", "settled", { seq: 0 }),
+    ];
+    const held = holdCheck(1);
+    const first = member.server.fetch(one);
+    await held.reached;
+    // It has arrived, and so does not give way either.
+    await refusedWith(await member.server.fetch(two), "rate_limited");
+    held.release();
+    assert.equal((await first).status, 204);
+  });
+
+  test("each kind of body has its own time to arrive", async (t) => {
+    const server = await serverWith();
+    const member = await Member.create(server);
+    for (const kind of ["tiny", "small", "create"]) limit(t, PATIENCE[kind], "ms", 50);
+    const whole = new Uint8Array(50);
+    const slow = slowly(await member.request("POST", `blobs/${blobId(1)}/whole`, whole), whole);
+    const answer = server.fetch(slow.request);
+    // These never end, and are given up on while the chunk is still waited for.
+    for (const route of ["settled", "entitlement", undefined]) {
+      await refusedWith(await forged(member, route, 10).answer, "rate_limited");
+    }
+    slow.finish();
+    assert.equal((await answer).status, 200);
+    for (const [kind, route] of [["envelope", "batches"], ["chunk", CHUNK]]) {
+      limit(t, PATIENCE[kind], "ms", 50);
+      await refusedWith(await forged(member, route, 10).answer, "rate_limited");
+    }
   });
 
   test("a request refused before its body was read is answered once that has come", async () => {
@@ -370,6 +438,20 @@ export function testServer(store) {
       await refusedWith(await server.fetch(new Request(url, { method: "POST", headers, body, duplex: "half" })), code);
       assert.equal(left, -1, `${code} ${url}`);
     }
+  });
+
+  test("a message of a few fields is short", async () => {
+    const member = await Member.create(await serverWith());
+    const second = await member.join();
+    const padded = (value, length) => new TextEncoder().encode(JSON.stringify(value).padEnd(length));
+    const { id } = second.device;
+    await refusedWith(await member.post("devices/remove", padded({ device: id }, 1025)), "too_large");
+    assert.equal((await member.post("devices/remove", padded({ device: id }, 1024))).status, 200);
+    // The longest the client sends.
+    const device = await Device.generate();
+    const add = { device_key: device.publicKey, member_proof: "cd".repeat(32), ...(await proveWrap(member.library, device)) };
+    assert.ok(JSON.stringify(add).length < 400);
+    assert.equal((await member.post("devices", add)).status, 201);
   });
 
   test("a nonce written in capitals is the same nonce", async () => {

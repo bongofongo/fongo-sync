@@ -21,6 +21,7 @@ import {
   verifyWrapProof,
 } from "./auth.js";
 import { bodiesIn, storeFor } from "./bodies.js";
+import { Claim, ISOLATE, sharesOf } from "./memory.js";
 import {
   ALLOWANCE,
   LIMITS,
@@ -94,7 +95,7 @@ function lifetime(env) {
 export class Library extends DurableObject {
   #refusedCreates = new Map();
   #purgeNoncesAt = 0;
-  #unverified = { small: 0, envelope: 0, chunk: 0 };
+  #shares = sharesOf("library");
 
   async fetch(request) {
     try {
@@ -271,19 +272,15 @@ export class Library extends DurableObject {
    */
   async #readVerified(request, longest, verify) {
     const kind = kindOf(longest);
-    let held = 0;
+    const claim = new Claim(this.#shares[kind], ISOLATE[kind]);
     try {
-      const body = await readBody(request, longest, PATIENCE[kind], (taken) => {
-        if (this.#unverified[kind] + taken > PATIENCE[kind].bytes) refuse("rate_limited");
-        held += taken;
-        this.#unverified[kind] += taken;
-      });
+      const body = await readBody(request, longest, PATIENCE[kind], claim);
       // Hashing is the dearest thing done to a chunk, so its hash is worked out once.
       const hash = await sha256(body);
       await verify(hash);
       return { body, hash };
     } finally {
-      this.#unverified[kind] -= held;
+      claim.release();
     }
   }
 
@@ -326,7 +323,17 @@ export class Library extends DurableObject {
   // Creating and ending the library.
 
   async #create(request, target) {
-    const body = await readBody(request, longestBody({ name: "libraries" }, request.method), PATIENCE.small);
+    const claim = new Claim(ISOLATE.create);
+    try {
+      const longest = longestBody({ name: "libraries" }, request.method);
+      const body = await readBody(request, longest, PATIENCE.create, claim);
+      return await this.#createFrom(body, request, target);
+    } finally {
+      claim.release();
+    }
+  }
+
+  async #createFrom(body, request, target) {
     const create = parseJson(body);
     const id = hexField(create.library, 16);
     const publicKey = publicKeyField(create.device_key);
