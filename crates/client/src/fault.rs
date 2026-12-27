@@ -39,7 +39,12 @@ use crate::sync::check_connection;
 /// read and wrote, as after a rollback to a point at or after the last envelope this device read
 /// or appended; an envelope rewritten behind this device's cursor, which it does not read again; a
 /// server that withholds the newest envelopes, which looks like nothing new; and a split, where
-/// the server keeps separate logs for different devices and no envelope crosses between them.
+/// the server keeps separate logs for different devices and no envelope crosses between them. A
+/// server that compares the envelope at the cursor itself, as one that states
+/// [`Capabilities::read_have`](fongo_sync_protocol::api::Capabilities::read_have) does, is taken at
+/// its word: one that says that the envelope matches when it is another, or that compares a hash
+/// it kept while the bytes it stores were damaged, is not found out. A dishonest server that keeps
+/// the bytes this device read can hide a rewrite from it without that, by sending them again.
 /// Devices that compare [`fingerprint`]s at one position, out of band, detect a split, and a
 /// rewrite behind their cursors once one of them has read the log anew.
 ///

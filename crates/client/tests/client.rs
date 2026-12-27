@@ -19,7 +19,9 @@ use fongo_sync_client::{
     Standing, SyncReport, Transport, TransportError, add_device, clock_offset, create_library,
     join_library, max_envelope, sync, sync_with, worth_syncing,
 };
-use sqlx::SqliteConnection;
+use sha2::{Digest, Sha256};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions, SqliteConnection};
 use support::{
     NOW, Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, registry,
     scratch, settle,
@@ -311,9 +313,12 @@ async fn the_recovery_keys_envelope_is_refused_and_an_unlisted_signer_blocks_the
     // The unlisted signer made the client fetch the list once more, and only once.
     assert_eq!(lists() - listed, 2);
 
+    let listed = lists();
     let again = a.sync(&server).await.unwrap();
     assert_eq!((again.blocked, again.received), (blocked, 0));
     assert_eq!(a.cursor().await, 2);
+    // The first list this sync fetched was for that signer, so it asks for no other.
+    assert_eq!(lists() - listed, 1);
 
     server.register(id, stranger.verifying_key());
     let unblocked = a.sync(&server).await.unwrap();
@@ -606,12 +611,22 @@ async fn an_application_records_a_refusal_in_the_transaction_that_moves_the_curs
 async fn a_device_missing_from_a_stale_list_is_found_on_the_one_refresh() {
     let server = Server::new();
     let [mut a, mut b] = pair(&server).await;
+    let added = Credentials::for_new_device(a.credentials.library().clone()).unwrap();
+    let offer = added.device_offer().unwrap();
+    add_device(&server, &b.credentials, &offer, now)
+        .await
+        .unwrap();
+    let mut c = Peer::new(added).await;
     b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
     b.sync(&server).await.unwrap();
+    c.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    c.sync(&server).await.unwrap();
+    // The list fetched for the second device's envelope lacks the third, whose envelope follows.
     server.with(|s| s.stale_devices = true);
     let report = a.sync(&server).await.unwrap();
     assert!(report.refused.is_empty(), "{report:#?}");
-    assert_eq!(a.settings().await, ["theme=dark"]);
+    assert_eq!(report.blocked, None);
+    assert_eq!(a.settings().await, ["font=serif", "theme=dark"]);
 }
 
 /// Three envelopes from the second device follow one the first device has already read.
@@ -662,6 +677,7 @@ fn empty_but_more(_: BatchPage) -> Vec<u8> {
     BatchPage {
         batches: Vec::new(),
         more: true,
+        matched: false,
     }
     .encode()
 }
@@ -716,6 +732,156 @@ async fn a_page_longer_than_asked_for_is_an_error() {
         Err(Error::MalformedResponse(_))
     ));
     assert_eq!(a.cursor().await, 1);
+}
+
+/// The targets of the reads of the log among the requests from number `from` on.
+fn reads(server: &Server, from: usize) -> Vec<String> {
+    server.with(|s| {
+        s.requests[from..]
+            .iter()
+            .filter(|(m, t)| *m == Method::Get && t.contains("/batches"))
+            .map(|(_, t)| t.clone())
+            .collect()
+    })
+}
+
+/// A device names the envelope at its cursor only to a server that states that it compares it, for
+/// as long as it does, and only once it has read one. Any other server gets the requests it always
+/// did.
+#[tokio::test]
+async fn the_envelope_held_is_named_only_to_a_server_that_compares_it() {
+    let server = Server::new();
+    let [mut a, _b] = behind(&server).await;
+    let id = a.credentials.library_id();
+    let plain = |after: u64| format!("{}?after={after}&limit=4", batches_path(id));
+    let from = server.with(|s| s.requests.len());
+    a.sync(&server).await.unwrap();
+    assert_eq!(reads(&server, from), [plain(0)]);
+
+    let head = server.log(id).len() as u64;
+    assert_eq!(a.cursor().await, head);
+    let hash: String = Sha256::digest(server.log(id).last().unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let conditional = format!("{}&have={hash}", plain(head));
+    for (offered, expected) in [(true, conditional), (false, plain(head - 1))] {
+        server.with(|s| s.caps.read_have = offered);
+        let from = server.with(|s| s.requests.len());
+        a.sync(&server).await.unwrap();
+        assert_eq!(reads(&server, from), [expected]);
+    }
+
+    server.with(|s| s.caps.read_have = true);
+    let recovery = a.credentials.library().recovery_code();
+    let joined = join_library(&server, &recovery, now).await.unwrap();
+    let mut new = Peer::new(joined).await;
+    let from = server.with(|s| s.requests.len());
+    new.sync(&server).await.unwrap();
+    assert_eq!(reads(&server, from), [plain(0)]);
+}
+
+/// A page that says that the envelope at the cursor matched, where the request named none, is
+/// malformed, from a server that offers the comparison as from one that does not.
+#[tokio::test]
+async fn a_page_that_matched_what_was_not_asked_is_an_error() {
+    for offered in [false, true] {
+        let server = Server::new();
+        server.with(|s| s.caps.read_have = offered);
+        let [mut a, _b] = pair(&server).await;
+        a.run("INSERT INTO settings VALUES ('a', 'x')").await;
+        if !offered {
+            // Past the first envelope, where a server that offers it would be asked.
+            a.sync(&server).await.unwrap();
+        }
+        let cursor = a.cursor().await;
+        server.tamper(|mut page| {
+            page.matched = true;
+            page.encode()
+        });
+        let result = a.sync(&server).await;
+        assert!(
+            matches!(result, Err(Error::MalformedResponse(_))),
+            "offered={offered}: {result:?}"
+        );
+        assert_eq!(a.cursor().await, cursor);
+        server.behave();
+        a.sync(&server).await.unwrap();
+    }
+}
+
+/// An answer that leaves the envelope at the cursor out without saying that it matched, or says so
+/// and sends it all the same, or skips the one after it, is refused as malformed. One with nothing
+/// in it that does not say that the envelope matched is a log that ends before the cursor.
+#[tokio::test]
+async fn a_conditional_read_answered_in_another_form_applies_nothing() {
+    let cases: [(&str, PageTamper); 3] = [
+        ("left out unsaid", |mut page| {
+            page.matched = false;
+            page.encode()
+        }),
+        ("sent although it matched", |mut page| {
+            let seq = page.batches[0].seq - 1;
+            let envelope = page.batches[0].envelope.clone();
+            page.batches.insert(0, StoredBatch { seq, envelope });
+            page.batches.truncate(3);
+            page.encode()
+        }),
+        ("gapped", |mut page| {
+            page.batches.remove(0);
+            page.encode()
+        }),
+    ];
+    for (what, tamper) in cases {
+        let server = Server::new();
+        server.with(|s| s.caps.read_have = true);
+        let [mut a, _b] = behind(&server).await;
+        server.tamper(tamper);
+        let result = a.sync(&server).await;
+        assert!(
+            matches!(result, Err(Error::MalformedResponse(_))),
+            "{what}: {result:?}"
+        );
+        assert_eq!(a.cursor().await, 1, "{what}");
+        assert_eq!(a.settings().await, ["s0=x"], "{what}");
+        server.behave();
+        a.sync(&server).await.unwrap();
+    }
+
+    let server = Server::new();
+    server.with(|s| s.caps.read_have = true);
+    let [mut a, _b] = behind(&server).await;
+    a.sync(&server).await.unwrap();
+    let cursor = a.cursor().await;
+    server.tamper(|mut page| {
+        page.matched = false;
+        page.encode()
+    });
+    let found = a.sync(&server).await;
+    assert!(
+        matches!(found, Err(Error::LogFault(LogFault::Behind { cursor: c })) if c == cursor),
+        "{found:?}"
+    );
+}
+
+/// The limit of the comparison: a server that says that the envelope matched when it did not is
+/// taken at its word, as one that sends the bytes the device read before is.
+#[tokio::test]
+async fn a_server_that_lies_about_a_match_is_believed() {
+    let server = Server::new();
+    server.with(|s| s.caps.read_have = true);
+    let [mut a, _b] = behind(&server).await;
+    let id = a.credentials.library_id();
+    let other = server.log(id)[1].clone();
+    server.replace(id, 1, other);
+    server.tamper(|mut page| {
+        page.batches.remove(0);
+        page.matched = true;
+        page.encode()
+    });
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.received > 0);
+    assert_eq!(a.cursor().await, server.log(id).len() as u64);
 }
 
 /// A link that carries no page of more than `at_most` envelopes in the time a request has, noting
@@ -796,6 +962,7 @@ impl Transport for EndlessJunk<'_> {
                     envelope: vec![0; 64],
                 }],
                 more: true,
+                matched: false,
             };
             return Ok(Response {
                 status: 200,
@@ -1539,6 +1706,11 @@ async fn a_concurrent_edit_to_a_field_that_reports_conflicts_reaches_the_report(
 /// `b` holds an unsent edit to a note that `a` edited too, and `a`'s edit lands first.
 async fn conflicting(server: &Server) -> [Peer; 2] {
     let [mut a, mut b] = pair(server).await;
+    conflict(server, &mut a, &mut b).await;
+    [a, b]
+}
+
+async fn conflict(server: &Server, a: &mut Peer, b: &mut Peer) {
     a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
         .await;
     a.run("INSERT INTO notes (book_id, body) VALUES (1, 'base')")
@@ -1549,7 +1721,6 @@ async fn conflicting(server: &Server) -> [Peer; 2] {
     later();
     b.run("UPDATE notes SET body = 'two'").await;
     a.sync(server).await.unwrap();
-    [a, b]
 }
 
 #[tokio::test]
@@ -1657,6 +1828,92 @@ async fn damaged_saved_conflicts_survive_until_the_batch_can_be_read() {
     );
     assert!(b.sync(&server).await.unwrap().applied.conflicts.is_empty());
     assert_no_change_sent_twice(&server, b.credentials.library());
+}
+
+/// Keeps its conflicts, and once caught up begins to read on a second connection at its next turn.
+struct ReadsOnceCaughtUp {
+    reader: SqliteConnection,
+    caught_up: bool,
+}
+
+impl Apply for ReadsOnceCaughtUp {
+    async fn caught_up(
+        &mut self,
+        _: &mut SqliteConnection,
+        _: &Replica,
+    ) -> Result<Option<Applied>, Error> {
+        self.caught_up = true;
+        Ok(None)
+    }
+
+    async fn between(&mut self, _: &mut SqliteConnection) -> Result<(), Error> {
+        if std::mem::take(&mut self.caught_up) {
+            for sql in ["BEGIN", "SELECT count(*) FROM books"] {
+                sqlx::query(sql).execute(&mut self.reader).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn keeps_conflicts(&self) -> bool {
+        true
+    }
+}
+
+/// A sync whose rows went through reports, though the last thing it does, forgetting the conflicts
+/// it reports, cannot commit: they stay kept, and the next sync reports them again.
+#[tokio::test]
+async fn a_sync_whose_last_forgetting_cannot_commit_still_reports() {
+    let dir = scratch("forgetting-cannot-commit");
+    let path = dir.join("b.db");
+    let server = Server::new();
+    let [mut a, b] = pair(&server).await;
+    let mut b = Peer::new_at(&path, b.credentials).await;
+    conflict(&server, &mut a, &mut b).await;
+    b.run("PRAGMA busy_timeout = 50").await;
+    assert_eq!(b.lines("PRAGMA journal_mode").await, ["delete"]);
+    // Leaves the next sync with nothing to write once caught up but the forgetting.
+    b.run(
+        "CREATE TEMP TRIGGER keeps BEFORE DELETE ON main.fongo_client_conflicts
+         BEGIN SELECT RAISE(ABORT, 'kept'); END",
+    )
+    .await;
+    let report = b.sync(&server).await.unwrap();
+    assert_eq!((report.sent, report.applied.conflicts.len()), (1, 1));
+    b.run("DROP TRIGGER temp.keeps").await;
+
+    // In a rollback journal, a commit waits for every reader to end.
+    let reader = SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    let mut reads = ReadsOnceCaughtUp {
+        reader,
+        caught_up: false,
+    };
+    let report = sync_with(
+        &mut b.conn,
+        &b.replica,
+        &server,
+        &b.credentials,
+        now,
+        &mut reads,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.applied.conflicts.len(), 1, "{report:#?}");
+    // The read began, or this fails, and so the forgetting did not commit.
+    sqlx::query("ROLLBACK")
+        .execute(&mut reads.reader)
+        .await
+        .unwrap();
+
+    let report = b.sync(&server).await.unwrap();
+    assert_eq!(report.applied.conflicts.len(), 1, "{report:#?}");
+    let report = b.sync(&server).await.unwrap();
+    assert!(report.applied.conflicts.is_empty(), "{report:#?}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Keeps every conflict its applies report.

@@ -203,9 +203,92 @@ impl World {
             };
             assert_eq!(status, ffi::SQLITE_OK);
         }
+        if fifteen_digits() {
+            // SAFETY: as above; the function has no user data.
+            let status = unsafe {
+                ffi::sqlite3_create_function_v2(
+                    db,
+                    c"json_array".as_ptr(),
+                    -1,
+                    ffi::SQLITE_UTF8 | ffi::SQLITE_INNOCUOUS | ffi::SQLITE_DETERMINISTIC,
+                    std::ptr::null_mut(),
+                    Some(json_array_of_fifteen_digits),
+                    None,
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(status, ffi::SQLITE_OK);
+        }
         drop(handle);
         self.streams.lock().unwrap().insert(n, streams);
         conn
+    }
+}
+
+const FIFTEEN_DIGITS: &str = "FONGO_FIFTEEN_DIGITS";
+
+/// Whether this process has every [`World`]'s connections write a real in JSON with fifteen
+/// digits, as SQLite 3.46 does.
+fn fifteen_digits() -> bool {
+    std::env::var_os(FIFTEEN_DIGITS).is_some()
+}
+
+/// Runs `tests` of this test binary, each named in full, in a process of its own whose
+/// connections write a real in JSON with fifteen digits, whatever the SQLite linked writes. A
+/// process of its own, since the kernel reads once in a process how reals are written.
+pub fn pass_under_fifteen_digits(tests: &[&str]) {
+    let ran = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .args(tests)
+        .env(FIFTEEN_DIGITS, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        ran.status.success() && said.contains(&format!(" {} passed; 0 failed", tests.len())),
+        "{said}\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
+/// `json_array` as a SQLite of fifteen digits writes it: reals by its `printf`, everything else
+/// by the SQLite linked.
+unsafe extern "C" fn json_array_of_fifteen_digits(
+    ctx: *mut ffi::sqlite3_context,
+    n: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    let sql = c"SELECT CASE WHEN typeof(?1) <> 'real' THEN json_quote(?1)
+                            WHEN ?1 = 9e999 THEN '9.0e+999'
+                            WHEN ?1 = -9e999 THEN '-9.0e+999'
+                            ELSE printf('%!.15g', ?1) END";
+    let mut out = vec![b'['];
+    // SAFETY: SQLite passes `n` values; the statement is made on the calling connection, bound
+    // within its one parameter, read before it is reset, and finalized here. The result is copied.
+    unsafe {
+        let mut stmt = std::ptr::null_mut();
+        let db = ffi::sqlite3_context_db_handle(ctx);
+        let made = ffi::sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+        assert_eq!(made, ffi::SQLITE_OK);
+        for i in 0..n as usize {
+            if i > 0 {
+                out.push(b',');
+            }
+            ffi::sqlite3_bind_value(stmt, 1, *argv.add(i));
+            assert_eq!(ffi::sqlite3_step(stmt), ffi::SQLITE_ROW);
+            let text = ffi::sqlite3_column_text(stmt, 0);
+            out.extend_from_slice(std::ffi::CStr::from_ptr(text.cast()).to_bytes());
+            ffi::sqlite3_reset(stmt);
+        }
+        ffi::sqlite3_finalize(stmt);
+        out.push(b']');
+        ffi::sqlite3_result_text(
+            ctx,
+            out.as_ptr().cast(),
+            out.len() as c_int,
+            ffi::SQLITE_TRANSIENT(),
+        );
     }
 }
 

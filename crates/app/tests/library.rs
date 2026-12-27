@@ -13,7 +13,7 @@ use fongo_sync_app::{
 use fongo_sync_client::sqlite::core::Value;
 use fongo_sync_client::sqlite::{Collected, Collection, Registry, Replica};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 
 mod support;
 
@@ -60,7 +60,7 @@ async fn database(name: &str, synced: Option<Registry>) -> (PathBuf, SqliteConne
     let path = scratch(name);
     let mut conn = options(&path).connect().await.unwrap();
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     if let Some(registry) = synced {
         Replica::new(registry).install(&mut conn).await.unwrap();
@@ -78,7 +78,7 @@ async fn open<H: Hooks>(
 }
 
 async fn exec(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 async fn exists(conn: &mut SqliteConnection, kind: &str, name: &str) -> bool {
@@ -1970,7 +1970,7 @@ impl Migrations for Misbehaves {
             .await?;
         let mut first = None;
         for sql in self.statements {
-            if let Err(e) = sqlx::query(sql).execute(&mut *conn).await {
+            if let Err(e) = sqlx::query(*sql).execute(&mut *conn).await {
                 first.get_or_insert(e);
             }
             if !self.go_on

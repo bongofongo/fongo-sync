@@ -15,7 +15,7 @@ use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{Apply, Credentials, Error as ClientError, FileStatus, download, upload};
 use fongo_sync_testkit::{Endpoint, TestServer, new_library};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use store::MemStore;
 
 fn registry() -> Registry {
@@ -70,13 +70,19 @@ impl Shelf {
 
     async fn exec(&self, sql: &str) {
         let mut conn = self.conn().await;
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
     }
 
     async fn count(&self, sql: &str) -> i64 {
         let mut conn = self.conn().await;
-        let n = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+        let n = sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
         n
     }
@@ -1696,9 +1702,9 @@ async fn preparing_a_round_saves_file_changes_before_the_first_request() {
             ("downloads", next.hash),
             ("named", next.hash),
         ] {
-            let found: i64 = sqlx::query_scalar(&format!(
+            let found: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT count(*) FROM main.fongo_client_{table} WHERE library = ? AND hash = ?"
-            ))
+            )))
             .bind(&id.0[..])
             .bind(&hash.0[..])
             .fetch_one(&mut conn)

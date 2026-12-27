@@ -25,7 +25,7 @@ use fongo_sync_client::{
 };
 use serde_json::Value;
 use sqlx::sqlite::{LockedSqliteHandle, SqliteConnectOptions};
-use sqlx::{ConnectOptions, Connection, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 use statements::Statements;
 use support::store::MemStore;
 use support::{Library, Server, assert_no_change_sent_twice, scratch};
@@ -246,7 +246,9 @@ impl Device {
 
     async fn run(&mut self, statements: &[&str]) {
         for sql in statements {
-            let ran = sqlx::query(sql).execute(&mut self.conn).await;
+            let ran = sqlx::query(AssertSqlSafe(*sql))
+                .execute(&mut self.conn)
+                .await;
             ran.unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
     }
@@ -263,7 +265,7 @@ impl Device {
     }
 
     async fn lines(&mut self, sql: &str) -> Vec<String> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"))

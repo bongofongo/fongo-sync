@@ -45,7 +45,7 @@ use fongo_sync_protocol::{
     random_request_nonce,
 };
 use fongo_sync_sqlite::{Fetch, FilesFrom, Replica};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 
 use crate::credentials::Credentials;
 use crate::error::Error;
@@ -170,7 +170,13 @@ pub async fn queued_partials(
     read
 }
 
-const KEY: &str = "library = ?1 AND hash = ?2 AND size = ?3";
+/// The condition naming one download's row, by the first three parameters: a macro, so that the
+/// statements it is part of are literals.
+macro_rules! key {
+    () => {
+        "library = ?1 AND hash = ?2 AND size = ?3"
+    };
+}
 
 #[derive(Clone, Copy)]
 enum Selection<'a> {
@@ -209,12 +215,13 @@ async fn claim(
         {
             return Ok(Claimed::Superseded);
         }
-        let found = sqlx::query(&format!(
+        let found = sqlx::query(AssertSqlSafe(format!(
             "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until,
                     retry_at, {}
-               FROM main.fongo_client_downloads WHERE {KEY}",
-            queue::download_wait_sql()
-        ))
+               FROM main.fongo_client_downloads WHERE {}",
+            queue::download_wait_sql(),
+            key!()
+        )))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size)
@@ -281,11 +288,9 @@ async fn claim(
                 retry_at.min(at(now).saturating_add(wait))
             }
         };
-        sqlx::query(&format!(
-            "UPDATE main.fongo_client_downloads
+        sqlx::query(concat!("UPDATE main.fongo_client_downloads
                 SET partial = ?4, chunks_done = ?5, lease_owner = ?6, lease_until = ?7, retry_at = ?8
-              WHERE {KEY}"
-        ))
+              WHERE ", key!()))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size)
@@ -319,10 +324,8 @@ async fn progress(
     token: &PartialToken,
     chunks: u64,
 ) -> Result<bool, Error> {
-    let updated = sqlx::query(&format!(
-        "UPDATE main.fongo_client_downloads SET chunks_done = ?4, lease_owner = ?5, lease_until = ?6
-          WHERE {KEY} AND partial IS ?7 AND accepting = 0"
-    ))
+    let updated = sqlx::query(concat!("UPDATE main.fongo_client_downloads SET chunks_done = ?4, lease_owner = ?5, lease_until = ?6
+          WHERE ", key!(), " AND partial IS ?7 AND accepting = 0"))
     .bind(&run.library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -350,9 +353,11 @@ async fn let_go<S: FileStore>(
     let named = write(conn, async |tx: &mut SqliteConnection| {
         let mut named = 0;
         if let Some(added) = delete {
-            named += sqlx::query(&format!(
+            named += sqlx::query(concat!(
                 "DELETE FROM main.fongo_client_downloads
-                  WHERE {KEY} AND partial IS ?4 AND added = ?5 AND lease_owner IS ?6"
+                  WHERE ",
+                key!(),
+                " AND partial IS ?4 AND added = ?5 AND lease_owner IS ?6"
             ))
             .bind(&library.0[..])
             .bind(&file.hash.0[..])
@@ -364,9 +369,11 @@ async fn let_go<S: FileStore>(
             .await?
             .rows_affected();
         }
-        named += sqlx::query(&format!(
+        named += sqlx::query(concat!(
             "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
-              WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5"
+              WHERE ",
+            key!(),
+            " AND partial IS ?4 AND lease_owner IS ?5"
         ))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
@@ -396,9 +403,11 @@ async fn discard_if_unnamed<S: FileStore>(
     file: &FileRef,
     token: &PartialToken,
 ) -> Result<(), Error> {
-    let named: bool = sqlx::query_scalar(&format!(
+    let named: bool = sqlx::query_scalar(concat!(
         "SELECT EXISTS(SELECT 1 FROM main.fongo_client_downloads
-         WHERE {KEY} AND partial IS ?4)"
+         WHERE ",
+        key!(),
+        " AND partial IS ?4)"
     ))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
@@ -447,13 +456,14 @@ async fn replace_expired(
     }
     let chunks = copy.map_or(0, |claim| claim.chunks_done);
     let wait = queue::download_wait_sql();
-    let changed = sqlx::query(&format!(
+    let changed = sqlx::query(AssertSqlSafe(format!(
         "UPDATE main.fongo_client_downloads SET partial = ?5, chunks_done = ?6,
                 lease_owner = NULL, lease_until = ?10,
                 retry_at = CASE WHEN retry_at - ({wait}) > ?11 THEN ?11 + ({wait}) ELSE retry_at END
-         WHERE {KEY} AND partial IS ?4 AND accepting = 0 AND lease_owner IS ?9
-           AND lease_until = ?7 AND chunks_done = ?8"
-    ))
+         WHERE {} AND partial IS ?4 AND accepting = 0 AND lease_owner IS ?9
+           AND lease_until = ?7 AND chunks_done = ?8",
+        key!()
+    )))
     .bind(&run.library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -495,11 +505,9 @@ async fn mark(
         }
         // A recovery taking over a marked partial keeps its token. Check
         // the owner too, since verification can outlast the lease.
-        let requested: Option<bool> = sqlx::query_scalar(&format!(
-            "SELECT requested FROM main.fongo_client_downloads
-              WHERE {KEY} AND partial IS ?4 AND accepting = ?5
-                AND (?5 = 0 OR lease_owner IS ?6)"
-        ))
+        let requested: Option<bool> = sqlx::query_scalar(concat!("SELECT requested FROM main.fongo_client_downloads
+              WHERE ", key!(), " AND partial IS ?4 AND accepting = ?5
+                AND (?5 = 0 OR lease_owner IS ?6)"))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size_of(file)?)
@@ -514,11 +522,19 @@ async fn mark(
         let mode = run.replica.fetch_of(tx, &[file.hash]).await?[0];
         if !wanted(mode, requested) {
             for sql in [
-                "DELETE FROM main.fongo_client_downloads WHERE {KEY} AND partial IS ?4 AND added = ?5",
-                "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
-                  WHERE {KEY} AND partial IS ?4",
+                concat!(
+                    "DELETE FROM main.fongo_client_downloads WHERE ",
+                    key!(),
+                    " AND partial IS ?4 AND added = ?5"
+                ),
+                concat!(
+                    "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
+                  WHERE ",
+                    key!(),
+                    " AND partial IS ?4"
+                ),
             ] {
-                sqlx::query(&sql.replace("{KEY}", KEY))
+                sqlx::query(sql)
                     .bind(&library.0[..])
                     .bind(&file.hash.0[..])
                     .bind(size_of(file)?)
@@ -534,11 +550,9 @@ async fn mark(
         // Record all verified chunks atomically with the acceptance mark.
         let chunks = i64::try_from(queue::chunks_of(file))
             .map_err(|_| state::corrupt("a chunk count exceeds i64"))?;
-        sqlx::query(&format!(
-            "UPDATE main.fongo_client_downloads
+        sqlx::query(concat!("UPDATE main.fongo_client_downloads
                 SET accepting = 1, lease_owner = ?5, lease_until = ?6, chunks_done = ?7
-              WHERE {KEY} AND partial IS ?4"
-        ))
+              WHERE ", key!(), " AND partial IS ?4"))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size_of(file)?)
@@ -565,13 +579,21 @@ async fn accepted(
     let library = run.library;
     write(conn, async |tx: &mut SqliteConnection| {
         for sql in [
-            "DELETE FROM main.fongo_client_downloads
-              WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5 AND added = ?6",
-            "UPDATE main.fongo_client_downloads
+            concat!(
+                "DELETE FROM main.fongo_client_downloads
+              WHERE ",
+                key!(),
+                " AND partial IS ?4 AND lease_owner IS ?5 AND added = ?6"
+            ),
+            concat!(
+                "UPDATE main.fongo_client_downloads
                 SET partial = NULL, chunks_done = 0, accepting = 0, lease_owner = NULL
-              WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5",
+              WHERE ",
+                key!(),
+                " AND partial IS ?4 AND lease_owner IS ?5"
+            ),
         ] {
-            sqlx::query(&sql.replace("{KEY}", KEY))
+            sqlx::query(sql)
                 .bind(&library.0[..])
                 .bind(&file.hash.0[..])
                 .bind(size_of(file)?)
@@ -928,10 +950,12 @@ pub async fn finish_download<S: FileStore>(
                     Ok(Prepared::Missing) => {
                         // Nothing left to inspect offline. Keep the download
                         // and its retry deadline, but retire the missing token.
-                        sqlx::query(&format!(
+                        sqlx::query(concat!(
                             "UPDATE main.fongo_client_downloads
                                 SET lease_owner = NULL, partial = NULL, chunks_done = 0
-                              WHERE {KEY} AND lease_owner IS ?4 AND partial IS ?5 AND accepting = 0"
+                              WHERE ",
+                            key!(),
+                            " AND lease_owner IS ?4 AND partial IS ?5 AND accepting = 0"
                         ))
                         .bind(&library.0[..])
                         .bind(&file.hash.0[..])
@@ -1051,10 +1075,12 @@ async fn record(
             };
             // The store was unavailable. Leave the retry as it was, unless
             // another request made the file due again while we held it.
-            sqlx::query(&format!(
+            sqlx::query(concat!(
                 "UPDATE main.fongo_client_downloads SET lease_owner = NULL,
                     retry_at = CASE WHEN added = ?5 THEN ?6 ELSE retry_at END
-                  WHERE {KEY} AND lease_owner IS ?4"
+                  WHERE ",
+                key!(),
+                " AND lease_owner IS ?4"
             ))
             .bind(&library.0[..])
             .bind(&row.file.hash.0[..])
@@ -1478,11 +1504,13 @@ async fn repair_marked<S: FileStore>(
             };
         }
     };
-    let changed = sqlx::query(&format!(
+    let changed = sqlx::query(concat!(
         "UPDATE main.fongo_client_downloads
             SET partial = ?6, chunks_done = ?7, accepting = ?8,
                 lease_owner = CASE WHEN ?8 THEN lease_owner ELSE NULL END
-          WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5 AND accepting = 1"
+          WHERE ",
+        key!(),
+        " AND partial IS ?4 AND lease_owner IS ?5 AND accepting = 1"
     ))
     .bind(&run.library.0[..])
     .bind(&file.hash.0[..])

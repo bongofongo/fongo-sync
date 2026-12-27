@@ -18,7 +18,7 @@ use fongo_sync_sqlite::core::{ALIAS, Change, Gid, Value};
 use fongo_sync_sqlite::{COLLECT_ROWS, Collection, Inspection, LocalDefault, Registry, Replica};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 use support::Counted;
 use support::world::World;
 
@@ -428,8 +428,8 @@ async fn outcome(case: &Case, step: Option<usize>) -> Outcome {
     let mut a = world.connect(0).await;
     let mut b = world.connect(1).await;
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut a).await.unwrap();
-        sqlx::query(sql).execute(&mut b).await.unwrap();
+        sqlx::query(*sql).execute(&mut a).await.unwrap();
+        sqlx::query(*sql).execute(&mut b).await.unwrap();
     }
     if !case.fk {
         for conn in [&mut a, &mut b] {
@@ -875,16 +875,18 @@ async fn a_step_takes_as_many_independent_rows_as_asked() {
     let world = World::new(3);
     let mut conn = world.connect(0).await;
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     let replica = Replica::new(registry(false));
     replica.install(&mut conn).await.unwrap();
     for i in 1..=95 {
         world.later(1);
-        sqlx::query(&format!("INSERT INTO settings VALUES ('key {i}', 'value')"))
-            .execute(&mut conn)
-            .await
-            .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO settings VALUES ('key {i}', 'value')"
+        )))
+        .execute(&mut conn)
+        .await
+        .unwrap();
     }
     let mut left = Vec::new();
     loop {
@@ -916,7 +918,7 @@ async fn rows_written_in_one_millisecond_are_taken_in_steps_in_the_order_written
     let world = World::new(3);
     let mut conn = world.connect(0).await;
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     let replica = Replica::new(registry(false));
     replica.install(&mut conn).await.unwrap();
@@ -1026,8 +1028,8 @@ async fn an_alias_found_by_an_early_step_leaves_later_writes_their_times() {
         let mut a = world.connect(0).await;
         let mut b = world.connect(1).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut a).await.unwrap();
-            sqlx::query(sql).execute(&mut b).await.unwrap();
+            sqlx::query(*sql).execute(&mut a).await.unwrap();
+            sqlx::query(*sql).execute(&mut b).await.unwrap();
         }
         let replica = Replica::new(registry(false));
         replica.install(&mut a).await.unwrap();
@@ -1130,7 +1132,7 @@ async fn a_prefix_that_must_grow_keeps_nothing_before_it_does() {
         let world = World::new(2);
         let mut a = world.connect(0).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut a).await.unwrap();
+            sqlx::query(*sql).execute(&mut a).await.unwrap();
         }
         let replica = Replica::new(registry(false));
         replica.install(&mut a).await.unwrap();
@@ -1188,7 +1190,7 @@ async fn a_found_row_ticks_after_the_rows_of_its_millisecond() {
         let world = World::new(5);
         let mut a = world.connect(0).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut a).await.unwrap();
+            sqlx::query(*sql).execute(&mut a).await.unwrap();
         }
         if !fk {
             run(&mut a, &["PRAGMA foreign_keys = OFF".into()]).await;
@@ -1245,8 +1247,8 @@ async fn rows_found_at_a_first_install_are_adopted_before_its_next_step() {
         let mut a = world.connect(0).await;
         let mut b = world.connect(1).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut a).await.unwrap();
-            sqlx::query(sql).execute(&mut b).await.unwrap();
+            sqlx::query(*sql).execute(&mut a).await.unwrap();
+            sqlx::query(*sql).execute(&mut b).await.unwrap();
         }
         let replica = Replica::new(registry(false));
         replica.install(&mut b).await.unwrap();
@@ -1323,7 +1325,7 @@ async fn steps_over_rows_that_depend_on_each_other_stay_near_their_size() {
         let world = World::new(21);
         let mut a = world.connect(0).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut a).await.unwrap();
+            sqlx::query(*sql).execute(&mut a).await.unwrap();
         }
         let replica = Replica::new(registry(false));
         replica.install(&mut a).await.unwrap();
@@ -1399,8 +1401,8 @@ async fn no_placing_of_collects_lets_an_earlier_edit_win() {
         let mut a = world.connect(0).await;
         let mut b = world.connect(1).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut a).await.unwrap();
-            sqlx::query(sql).execute(&mut b).await.unwrap();
+            sqlx::query(*sql).execute(&mut a).await.unwrap();
+            sqlx::query(*sql).execute(&mut b).await.unwrap();
         }
         let replica = Replica::new(registry(false));
         replica.install(&mut a).await.unwrap();
@@ -1453,7 +1455,7 @@ async fn a_row_written_back_between_steps_sends_what_two_collects_would() {
         let world = World::new(3);
         let mut a = world.connect(0).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut a).await.unwrap();
+            sqlx::query(*sql).execute(&mut a).await.unwrap();
         }
         let replica = Replica::new(registry(false));
         replica.install(&mut a).await.unwrap();
@@ -1596,7 +1598,7 @@ async fn count_work(conn: &mut SqliteConnection) -> std::sync::Arc<std::sync::at
 async fn chained(world: &World, shape: &str, n: usize) -> (SqliteConnection, Replica) {
     let mut a = world.connect(0).await;
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut a).await.unwrap();
+        sqlx::query(*sql).execute(&mut a).await.unwrap();
     }
     sqlx::query(
         "CREATE TABLE highlights (id INTEGER PRIMARY KEY, body TEXT,
@@ -1836,7 +1838,7 @@ async fn steps_go_on_past_a_row_that_waits() {
     let world = World::new(3);
     let mut a = world.connect(0).await;
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut a).await.unwrap();
+        sqlx::query(*sql).execute(&mut a).await.unwrap();
     }
     let replica = Replica::new(registry(false));
     replica.install(&mut a).await.unwrap();
@@ -1970,7 +1972,7 @@ async fn waiting_and_new(
 ) -> (SqliteConnection, Replica) {
     let mut a = world.connect(0).await;
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut a).await.unwrap();
+        sqlx::query(*sql).execute(&mut a).await.unwrap();
     }
     let replica = Replica::new(registry(false));
     replica.install(&mut a).await.unwrap();
@@ -2124,7 +2126,7 @@ async fn a_try_given_up_is_followed_by_one_reaching_the_row_it_needed() {
     let world = World::new(3);
     let mut a = world.connect(0).await;
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut a).await.unwrap();
+        sqlx::query(*sql).execute(&mut a).await.unwrap();
     }
     let replica = Replica::new(registry(false));
     replica.install(&mut a).await.unwrap();
@@ -2167,7 +2169,7 @@ async fn a_row_a_merge_keeps_takes_its_later_edit_with_the_step() {
         let world = World::new(3);
         let mut a = world.connect(0).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut a).await.unwrap();
+            sqlx::query(*sql).execute(&mut a).await.unwrap();
         }
         let replica = Replica::new(registry(false));
         replica.install(&mut a).await.unwrap();
@@ -2332,7 +2334,7 @@ async fn tags_naming_a_gone_book_cost_at_most_twice_one_collect() {
     async fn tags(world: &World) -> (SqliteConnection, Replica) {
         let mut a = world.connect(0).await;
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut a).await.unwrap();
+            sqlx::query(*sql).execute(&mut a).await.unwrap();
         }
         run(&mut a, &["PRAGMA foreign_keys = OFF".into()]).await;
         let replica = Replica::new(registry(false));
@@ -2382,7 +2384,7 @@ async fn books_without_foreign_keys() -> (Replica, SqliteConnection, SqliteConne
     let replica = Replica::new(registry(false));
     for conn in [&mut a, &mut b] {
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut *conn).await.unwrap();
         }
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)

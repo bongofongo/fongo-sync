@@ -6,7 +6,7 @@ use std::str::FromStr;
 use fongo_sync_client::sqlite::{Key, Kind, Replica};
 use fongo_sync_client::{Apply, Credentials, Error, SyncReport};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow};
-use sqlx::{ConnectOptions, Row, TypeInfo, ValueRef};
+use sqlx::{AssertSqlSafe, ConnectOptions, Row, TypeInfo, ValueRef};
 
 use crate::TestServer;
 
@@ -46,8 +46,9 @@ impl Device {
             .connect()
             .await
             .map_err(sql)?;
-        for statement in schema {
-            sqlx::query(statement)
+        for &statement in schema {
+            // The test's own statements, as an application's migrations would be.
+            sqlx::query(AssertSqlSafe(statement))
                 .execute(&mut conn)
                 .await
                 .map_err(sql)?;
@@ -55,9 +56,10 @@ impl Device {
         Device::install(conn, replica, credentials).await
     }
 
-    /// Runs one statement, as the application would write.
+    /// Runs one statement, as the application would write. It runs as it is given, with nothing
+    /// bound: a statement of the test's own, not one made from data.
     pub async fn execute(&mut self, statement: &str) -> Result<u64, Error> {
-        let done = sqlx::query(statement)
+        let done = sqlx::query(AssertSqlSafe(statement))
             .execute(&mut self.conn)
             .await
             .map_err(sql)?;
@@ -147,12 +149,13 @@ impl Device {
                     _ => format!("quote({name})"),
                 });
             }
+            // The names are the registry's, checked to be plain ones, and quoted here besides.
             let query = format!(
                 "SELECT {} FROM main.{}",
                 columns.join(", "),
                 quoted(&c.table)
             );
-            let rows: Vec<SqliteRow> = sqlx::query(&query)
+            let rows: Vec<SqliteRow> = sqlx::query(AssertSqlSafe(query))
                 .fetch_all(&mut self.conn)
                 .await
                 .map_err(sql)?;

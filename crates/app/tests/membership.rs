@@ -17,7 +17,7 @@ use fongo_sync_client::{Credentials, Request, Response, Transport, TransportErro
 use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 
 const SCHEMA: [&str; 2] = [
     "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
@@ -848,10 +848,11 @@ async fn recover_across_exits(journal: &str) {
     let second = shelf("http-exit-b", &[]).await;
     for device in [&first, &second] {
         let mut conn = device.conn().await;
-        let mode: String = sqlx::query_scalar(&format!("PRAGMA journal_mode = {journal}"))
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
+        let mode: String =
+            sqlx::query_scalar(AssertSqlSafe(format!("PRAGMA journal_mode = {journal}")))
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
         assert_eq!(mode, journal);
         conn.close().await.unwrap();
     }
@@ -1332,7 +1333,7 @@ async fn removed_with_edits(server: &TestServer, name: &str) -> (Shelf, Shelf) {
     ] {
         let mut conn = shelf.conn().await;
         for sql in edits {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
         }
     }
     let refused = b.sync(server).await.unwrap_err();

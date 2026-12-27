@@ -16,11 +16,11 @@ use fongo_sync_client::{
     recoverable_downloads,
 };
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::{Peer, Server, now, registry, scratch};
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 /// Asserts that `$call`, an expression on `$conn`, answers alike with `$conn` read-only and not.

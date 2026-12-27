@@ -20,7 +20,7 @@ use fongo_sync_client::{
     remove_device, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use support::blobs::DAY;
@@ -85,12 +85,14 @@ impl Dev {
 
     /// Writes a book whose `field` names `file`.
     async fn book(&mut self, title: &str, field: &str, file: FileRef) {
-        sqlx::query(&format!("INSERT INTO books (title, {field}) VALUES (?, ?)"))
-            .bind(title)
-            .bind(file.encode())
-            .execute(&mut self.conn)
-            .await
-            .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO books (title, {field}) VALUES (?, ?)"
+        )))
+        .bind(title)
+        .bind(file.encode())
+        .execute(&mut self.conn)
+        .await
+        .unwrap();
     }
 
     async fn upload(&mut self, server: &Server) -> Result<TransferReport, Error> {
@@ -145,10 +147,10 @@ impl Dev {
             "fongo_client_uploads" => ("queued_at, hash, size", "0"),
             _ => ("requested DESC, size, queued_at, hash", "chunks_done"),
         };
-        let rows: Vec<RawRow> = sqlx::query_as(&format!(
+        let rows: Vec<RawRow> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT hash, size, tries, retry_at, refusal, {progress}, lease_owner IS NOT NULL
                FROM {table} ORDER BY {order}"
-        ))
+        )))
         .fetch_all(&mut self.conn)
         .await
         .unwrap();
@@ -2818,9 +2820,9 @@ async fn live_leases_do_not_consume_the_transfer_limit() {
             device.upload(&server).await.unwrap();
         }
         let first = device.queue(table).await[0].file;
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "UPDATE {table} SET lease_owner = ?, lease_until = ? WHERE hash = ?"
-        ))
+        )))
         .bind(&[9u8; 16][..])
         .bind((server.time() + 600) as i64)
         .bind(&first.hash.0[..])
@@ -3140,19 +3142,21 @@ async fn retry_clock_respects_the_selected_queue_and_pending_waits() {
             (3, library.0, Some(vec![9u8; 16]), later),
             (4, library.0, None, now - 1),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO {table} (library, hash, size, queued_at, lease_owner, lease_until, retry_at)
                  VALUES (?, zeroblob(32), ?, 1, ?, ?, ?)"
-            ))
+            )))
             .bind(&id[..]).bind(size).bind(owner).bind(start + 600).bind(start + 3600)
             .execute(&mut a.conn).await.unwrap();
         }
     }
     let times = async |a: &mut Dev, table: &str| -> Vec<i64> {
-        sqlx::query_scalar(&format!("SELECT retry_at FROM {table} ORDER BY size"))
-            .fetch_all(&mut a.conn)
-            .await
-            .unwrap()
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT retry_at FROM {table} ORDER BY size"
+        )))
+        .fetch_all(&mut a.conn)
+        .await
+        .unwrap()
     };
     let original = [later + 3600, later + 3600, later + 3600, now + 3599];
     let adjusted = [now + 3600, later + 3600, later + 3600, now + 3599];
@@ -3234,11 +3238,11 @@ async fn selecting_one_file_does_not_sort_the_whole_ready_queue() {
     a.sync(&server).await.unwrap();
     let mut costs = Vec::new();
     for table in ["fongo_client_uploads", "fongo_client_downloads"] {
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n < 20000)
              INSERT INTO {table} (library, hash, size, queued_at, lease_owner, lease_until)
              SELECT ?1, CAST(printf('%032x', n) AS BLOB), 100, 1, zeroblob(16), ?2 FROM files"
-        ))
+        )))
         .bind(&a.credentials.library_id().0[..])
         .bind((server.time() + 600) as i64)
         .execute(&mut a.conn)
@@ -3287,11 +3291,11 @@ async fn an_unlimited_transfer_starts_before_reading_the_whole_queue() {
     a.download_up_to(&server, 0).await.unwrap();
     let mut costs = Vec::new();
     for table in ["fongo_client_uploads", "fongo_client_downloads"] {
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n < 20000)
              INSERT INTO {table} (library, hash, size, queued_at)
              SELECT ?1, CAST(printf('%032x', n) AS BLOB), 100, 1 FROM files"
-        ))
+        )))
         .bind(&a.credentials.library_id().0[..])
         .execute(&mut a.conn)
         .await
@@ -3306,14 +3310,14 @@ async fn an_unlimited_transfer_starts_before_reading_the_whole_queue() {
             "few expired",
         ] {
             if matches!(mix, "expired" | "clock reset" | "few expired") {
-                sqlx::query(&format!(
+                sqlx::query(AssertSqlSafe(format!(
                     "UPDATE {table} SET lease_owner = zeroblob(16), retry_at = 0,
                        lease_until = CASE
                          WHEN ?2 = 'clock reset' THEN ?1 + 601
                          WHEN ?2 = 'few expired' AND hash <= CAST(printf('%032x', 19899) AS BLOB)
                            THEN ?1 + 600
                          ELSE ?1 END"
-                ))
+                )))
                 .bind(server.time() as i64)
                 .bind(mix)
                 .execute(&mut a.conn)
@@ -3322,7 +3326,7 @@ async fn an_unlimited_transfer_starts_before_reading_the_whole_queue() {
             } else if mix != "new" {
                 // The last 101 exceed a page but sit behind 19,899 waiting
                 // rows. Interleaved retries should still use transfer order.
-                sqlx::query(&format!(
+                sqlx::query(AssertSqlSafe(format!(
                     "UPDATE {table} SET lease_owner = NULL, tries = 1,
                        retry_at = CASE
                          WHEN ?2 = 'last 101' AND hash <= CAST(printf('%032x', 19899) AS BLOB)
@@ -3330,7 +3334,7 @@ async fn an_unlimited_transfer_starts_before_reading_the_whole_queue() {
                          WHEN ?2 = 'one in three' AND CAST(hash AS INTEGER) % 3 != 0
                            THEN ?1 + 1800
                          ELSE ?1 END"
-                ))
+                )))
                 .bind(server.time() as i64)
                 .bind(mix)
                 .execute(&mut a.conn)
@@ -3381,22 +3385,22 @@ async fn an_unlimited_transfer_visits_every_due_file_once_in_order() {
     for table in ["fongo_client_uploads", "fongo_client_downloads"] {
         let uploading = table == "fongo_client_uploads";
         let flag = if uploading { "heal" } else { "requested" };
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n < 437)
              INSERT INTO {table} (library, hash, size, queued_at, retry_at, {flag})
              SELECT ?1, CAST(printf('%032x', n) AS BLOB), n % 5, n % 3, n % 2, ?2 AND n % 4 < 2
              FROM files"
-        ))
+        )))
         .bind(&a.credentials.library_id().0[..])
         .bind(!uploading)
         .execute(&mut a.conn)
         .await
         .unwrap();
         // Mix both kinds of stale lease with unclaimed files across page boundaries.
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "UPDATE {table} SET lease_owner = zeroblob(16),
                 lease_until = CASE WHEN size = 0 THEN ?1 ELSE ?1 + 601 END WHERE size < 2"
-        ))
+        )))
         .bind(server.time() as i64)
         .execute(&mut a.conn)
         .await
@@ -4386,9 +4390,9 @@ async fn layout_of(dev: &mut Dev) -> i64 {
 
 /// Every row of `table`, as text, in order.
 async fn rows_of(dev: &mut Dev, table: &str) -> Vec<String> {
-    let columns: Vec<String> = sqlx::query_scalar(&format!(
+    let columns: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
-    ))
+    )))
     .fetch_all(&mut dev.conn)
     .await
     .unwrap();
@@ -4397,10 +4401,12 @@ async fn rows_of(dev: &mut Dev, table: &str) -> Vec<String> {
         .map(|c| format!("coalesce(quote({c}), 'NULL')"))
         .collect::<Vec<_>>()
         .join(" || ',' || ");
-    sqlx::query_scalar(&format!("SELECT {row} FROM {table} ORDER BY 1"))
-        .fetch_all(&mut dev.conn)
-        .await
-        .unwrap()
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT {row} FROM {table} ORDER BY 1"
+    )))
+    .fetch_all(&mut dev.conn)
+    .await
+    .unwrap()
 }
 
 /// Tables a build of layout 5 wrote, which queued no downloads and kept no partial file's token,
@@ -4672,7 +4678,7 @@ async fn a_row_set_aside_or_finished_after_the_queue_was_read_is_passed_over() {
                     ),
                     _ => "SELECT ?".to_owned(),
                 };
-                sqlx::query(&sql)
+                sqlx::query(AssertSqlSafe(sql.as_str()))
                     .bind(&file(2).hash.0[..])
                     .execute(&mut other)
                     .await
@@ -5945,7 +5951,7 @@ async fn named_anew_while_the_look_asks(field: &str) {
     let (report, ()) = tokio::join!(b.upload(&server), async {
         hold.reached().await;
         for value in [None, Some(file.encode())] {
-            sqlx::query(&format!("UPDATE books SET {field} = ?"))
+            sqlx::query(AssertSqlSafe(format!("UPDATE books SET {field} = ?")))
                 .bind(value)
                 .execute(&mut other)
                 .await

@@ -531,14 +531,17 @@ pub struct SyncReport {
 /// - Numbering each library's envelopes 1, 2, 3 and so on without gaps, as the protocol states. A
 ///   page that skips, repeats or reorders a number is refused as malformed.
 /// - Keeping what it stored, byte for byte, which is checked as far as this device can: each sync
-///   reads first the envelope at the cursor again, and compares it with the digest kept of it; an
+///   reads first the envelope at the cursor again, and compares it with the digest kept of it, or
+///   sends the digest to a server that compares it itself
+///   ([`Capabilities::read_have`](fongo_sync_protocol::api::Capabilities::read_have)); an
 ///   envelope this device appended must be at the place the server named; and an append answered
 ///   at a position this device has read must be read back there. A sync that finds otherwise fails
 ///   with [`Error::LogFault`] and stores the fault; see [`crate::LogFault`]. Reading the envelope
 ///   at the cursor costs its bytes in every sync, and a page read more where the new envelopes
 ///   fill whole pages; a pull stopped at a later version's envelope reads two envelopes where it
-///   read one, a page more only where the server's pages hold one; a suspect answer to an append
-///   costs one read of one envelope.
+///   read one, a page more only where the server's pages hold one. A server that compares it itself
+///   spares all of that, and is taken at its word that the envelope is there. A suspect answer to
+///   an append costs one read of one envelope.
 /// - After the client's tables are upgraded from layout 2, which kept no fingerprint, the next
 ///   syncs read the log from its start to the cursor, every page one sync reads each, storing how
 ///   far they got after each page, to make one: a cursor at `c` with pages of `p` envelopes takes
@@ -869,9 +872,8 @@ async fn store_fault(
 }
 
 /// Returns a sync's result, unless it is an error that left the connection unsound: a step that
-/// left a savepoint of its own behind, or ended the transaction inside one, or a commit that ended
-/// its own transaction. Then the connection cannot be trusted, and the error says so, carrying the
-/// original as its source.
+/// left a savepoint of its own behind, or ended the transaction inside one. Then the connection
+/// cannot be trusted, and the error says so, carrying the original as its source.
 async fn finish(
     conn: &mut SqliteConnection,
     result: Result<SyncReport, Error>,
@@ -946,6 +948,7 @@ async fn run<T: Transport, A: Apply>(
     let mut pull = Pull {
         read: cursor,
         anchor: saved.anchor,
+        read_have: caps.read_have,
         chain: (chain_seq == cursor).then_some(chain),
         rehash: (chain_seq < cursor).then_some(saved.chain),
         recorded: saved.appended.iter().copied().collect(),
@@ -971,6 +974,7 @@ async fn run<T: Transport, A: Apply>(
         pace,
         apply,
         committed: false,
+        turned: false,
         failed: false,
         held,
         conflicts: Vec::new(),
@@ -1262,13 +1266,13 @@ async fn run<T: Transport, A: Apply>(
             Ok(())
         }
         .await;
+        let forgotten = match forgotten {
+            Ok(()) => tx.commit().await.map_err(Error::from),
+            Err(error) => Err(abandon(tx, error).await),
+        };
         match forgotten {
-            Ok(()) => {
-                tx.commit().await?;
-                steps.committed(began);
-            }
+            Ok(()) => steps.committed(began),
             Err(error) => {
-                let error = abandon(tx, error).await;
                 if matches!(error, Error::ConnectionUnsound { .. })
                     || check_connection(conn).await.is_err()
                 {
@@ -1418,6 +1422,8 @@ pub(crate) struct Steps<'a, A> {
     pace: Pace,
     /// A transaction of this sync committed since the last turn was given.
     committed: bool,
+    /// A turn was given, in which the application may have written, since this was last cleared.
+    pub(crate) turned: bool,
     /// Something in this sync failed: no turn is given after that.
     failed: bool,
     /// How long this sync held the write lock since it last paused.
@@ -1459,6 +1465,7 @@ impl<A: Apply> Steps<'_, A> {
             pause(self.pace.pause).await;
             self.held = Duration::ZERO;
         }
+        self.turned = true;
         let between = async {
             self.apply.between(conn).await?;
             check_connection(conn).await
@@ -1595,10 +1602,10 @@ async fn end_watch(conn: &mut SqliteConnection) -> Result<(), Error> {
 }
 
 /// Returns `error` once `tx`, which failed, is dropped with a transaction for its rollback to end.
-/// A statement that ended SQLite's transaction would leave the rollback sqlx makes on drop with
-/// none, and sqlx would then go on counting the transaction open, so that every later one on the
-/// connection was a savepoint that never reached the file. `BEGIN` opens one when SQLite has none,
-/// and fails, changing nothing, when it has.
+/// A statement may have ended SQLite's transaction. Before 0.9.1, sqlx went on counting it open
+/// after a rollback that found none, so that every later one on the connection was a savepoint that
+/// never reached the file; 0.9.1 sets its count right, and this keeps that from resting on sqlx
+/// alone. `BEGIN` opens one when SQLite has none, and fails, changing nothing, when it has.
 pub(crate) async fn abandon(mut tx: Transaction<'_, Sqlite>, error: Error) -> Error {
     let _ = sqlx::query("BEGIN").execute(&mut *tx).await;
     drop(tx);
@@ -1636,6 +1643,8 @@ struct Pull {
     read: u64,
     /// The digest of the envelope at `read`, when known.
     anchor: Option<Digest32>,
+    /// Whether the server compares the envelope at `read` with `anchor` itself.
+    read_have: bool,
     /// The log's fingerprint through `read`, when known.
     chain: Option<Digest32>,
     /// A fingerprint stored short of `read`, and its position: the log is hashed on from there
@@ -1816,7 +1825,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         if done {
             probe = false;
         } else {
-            let page = read_page(rpc, keys.credentials, pull.read - 1, 1).await?;
+            let page = read_page(rpc, keys.credentials, pull.read - 1, None, 1).await?;
             let Some(at_cursor) = page.batches.first() else {
                 return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
             };
@@ -1835,18 +1844,21 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         // Where the last sync stopped at a later version's envelope, one is enough to see whether
         // it still does.
         let stopped_next = std::mem::take(&mut first) && pull.stopped_at == Some(pull.read + 1);
-        // The first page begins with the envelope at the cursor, to see that it is still there.
+        // The first page begins with the envelope at the cursor, to see that it is still there. A
+        // server that compares it with its digest sends it only where it is another.
         let probing = std::mem::take(&mut probe);
-        let mut least = if probing { 2 } else { 1 };
+        let have = pull.anchor.filter(|_| probing && pull.read_have);
+        let sent_again = probing && have.is_none();
+        let mut least = if sent_again { 2 } else { 1 };
         let limit = if stopped_next {
             &mut least
         } else {
             &mut *limit
         };
-        let after = if probing { pull.read - 1 } else { pull.read };
-        let page = read_fitting(rpc, keys.credentials, after, limit).await?;
+        let after = if sent_again { pull.read - 1 } else { pull.read };
+        let page = read_fitting(rpc, keys.credentials, after, have, limit).await?;
         let mut batches = &page.batches[..];
-        if probing {
+        if probing && !page.matched {
             let Some((at_cursor, rest)) = batches.split_first() else {
                 return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
             };
@@ -2007,7 +2019,7 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     let mut last = None;
     while at < pull.read && *pages < MAX_PAGES {
         *pages += 1;
-        let page = read_fitting(rpc, credentials, at, limit).await?;
+        let page = read_fitting(rpc, credentials, at, None, limit).await?;
         let before = at;
         for batch in page.batches.iter().take_while(|b| b.seq <= pull.read) {
             let digest = state::digest(&batch.envelope);
@@ -2040,15 +2052,19 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 }
 
 /// The page of at most `limit` envelopes after `after`, checked to continue the log from there.
+/// With `have`, which a server has to offer, it is that page and says `matched` where the envelope
+/// at `after` has that digest, and otherwise the page after the number before, checked from there.
 async fn read_page<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
     after: u64,
+    have: Option<Digest32>,
     limit: u32,
 ) -> Result<BatchPage, Error> {
     let query = ReadBatches {
         after,
         limit: Some(limit),
+        have,
     };
     let body = rpc
         .call(
@@ -2060,7 +2076,17 @@ async fn read_page<T: Transport, N: Fn() -> u64 + Sync>(
         .await?;
     let page = BatchPage::decode(&body)
         .map_err(|_| Error::MalformedResponse("a batch page does not decode"))?;
-    check_page(&page, after, limit)?;
+    if page.matched && have.is_none() {
+        return Err(Error::MalformedResponse(
+            "a page says that an envelope matched where none was named",
+        ));
+    }
+    let from = if have.is_some() && !page.matched {
+        after - 1
+    } else {
+        after
+    };
+    check_page(&page, from, limit)?;
     Ok(page)
 }
 
@@ -2071,10 +2097,11 @@ async fn read_fitting<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
     after: u64,
+    have: Option<Digest32>,
     limit: &mut u32,
 ) -> Result<BatchPage, Error> {
     loop {
-        match read_page(rpc, credentials, after, *limit).await {
+        match read_page(rpc, credentials, after, have, *limit).await {
             Err(Error::Transport(e)) if e.is_too_slow() && *limit > 1 => *limit /= 2,
             page => return page,
         }
@@ -2090,7 +2117,7 @@ async fn find<T: Transport, N: Fn() -> u64 + Sync>(
     after: u64,
     envelope: &[u8],
 ) -> Result<Option<u64>, Error> {
-    let page = read_page(rpc, credentials, after, limit.min(LOOK_FOR)).await?;
+    let page = read_page(rpc, credentials, after, None, limit.min(LOOK_FOR)).await?;
     Ok(page
         .batches
         .iter()
@@ -2127,8 +2154,8 @@ fn check_page(page: &BatchPage, after: u64, limit: u32) -> Result<(), Error> {
 }
 
 /// The keys envelopes may be signed with: this device's own, and the library's device list,
-/// fetched when first needed and again on meeting each device it lacks. The recovery key is known
-/// from the library's secret, never from the list's flag, which only the server vouches for: a
+/// fetched when first needed and again on meeting each other device it lacks. The recovery key is
+/// known from the library's secret, never from the list's flag, which only the server vouches for: a
 /// server that marked a device as recovery in some lists and not in others would otherwise have
 /// devices disagree about its envelopes for good.
 struct Keys<'a> {
@@ -2226,7 +2253,9 @@ impl<'a> Keys<'a> {
             devices.as_ref().is_some_and(|d| d.contains_key(&device))
         };
         if self.devices.is_none() {
+            // Fetched after this device's envelope was read, so it is as fresh as a second would be.
             self.devices = Some(self.fetch(rpc).await?);
+            self.looked_for.insert(device);
         }
         if !listed(&self.devices) && self.looked_for.insert(device) {
             self.devices = Some(self.fetch(rpc).await?);
@@ -2459,7 +2488,7 @@ async fn confirm<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     let Some(suspect) = acknowledge(conn, steps, library, sending, seq, false).await? else {
         return Ok(());
     };
-    let page = read_page(rpc, credentials, seq - 1, 1).await?;
+    let page = read_page(rpc, credentials, seq - 1, None, 1).await?;
     match page.batches.first() {
         Some(there) if there.seq == seq && there.envelope == sending.envelope => {
             acknowledge(conn, steps, library, sending, seq, true).await?;
@@ -2663,6 +2692,7 @@ fn take_match<T>(candidates: Option<&mut Vec<T>>, same: impl Fn(&T) -> bool) -> 
 mod tests {
     use fongo_sync_protocol::{LibraryId, LibraryKeys, SigningKey};
     use fongo_sync_sqlite::core::{Gid, Hlc, Value};
+    use sqlx::AssertSqlSafe;
 
     use super::*;
 
@@ -2696,7 +2726,10 @@ mod tests {
         sqlx::query(table).execute(&mut conn).await.unwrap();
         replica.install(&mut conn).await.unwrap();
         for (n, write) in writes.iter().enumerate() {
-            sqlx::query(write).execute(&mut conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(*write))
+                .execute(&mut conn)
+                .await
+                .unwrap();
             replica.collect(&mut conn).await.unwrap();
             if n + 1 == sent {
                 let outbox = replica.outbox(&mut conn, u32::MAX).await.unwrap();
@@ -2909,6 +2942,7 @@ mod tests {
                 })
                 .collect(),
             more,
+            matched: false,
         };
         assert!(check_page(&page(&[4, 5, 6], true), 3, 3).is_ok());
         assert!(check_page(&page(&[], false), 3, 3).is_ok());

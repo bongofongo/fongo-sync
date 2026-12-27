@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use fongo_sync_protocol::api::BlobInfo;
 use fongo_sync_protocol::{ContentHash, FileRef, LibraryId};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 
 use crate::begin::reading;
 use crate::error::Error;
@@ -131,18 +131,18 @@ impl Queue {
             ("free_retries", "lease_owner IS NULL AND retry_at > 0"),
             ("held_order", "lease_owner IS NOT NULL"),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "CREATE INDEX IF NOT EXISTS main.{table}_{suffix}
                     ON {table} (library, {}) WHERE {condition}",
                 self.order()
-            ))
+            )))
             .execute(&mut *conn)
             .await?;
         }
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "CREATE INDEX IF NOT EXISTS main.{table}_leases
                 ON {table} (library, lease_until) WHERE lease_owner IS NOT NULL"
-        ))
+        )))
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -304,8 +304,9 @@ pub(crate) async fn due(
             format!("{select} {past}")
         }
     };
-    let query = |sql, limit| -> Result<_, Error> {
-        let mut q = sqlx::query(sql)
+    // Every piece of these statements is a constant chosen by the queue and the cursor.
+    let query = |sql: String, limit| -> Result<_, Error> {
+        let mut q = sqlx::query(AssertSqlSafe(sql))
             .bind(&library.0[..])
             .bind(at(now))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX));
@@ -368,7 +369,7 @@ pub(crate) async fn due(
             ELSE 0
          END"
     );
-    let plan = query(&probe, crate::transfer::READ_ON)?
+    let plan = query(probe, crate::transfer::READ_ON)?
         .bind(lease_end(now))
         .fetch_one(&mut *conn)
         .await?;
@@ -404,7 +405,7 @@ pub(crate) async fn due(
         format!("{held} AND lease_until <= ?2 UNION ALL {held} AND lease_until > ?{end}")
     };
     let sql = format!("{ready} UNION ALL {retries} UNION ALL {held} ORDER BY {order} LIMIT ?3");
-    let rows = query(&sql, max)?
+    let rows = query(sql, max)?
         .bind(lease_end(now))
         .fetch_all(&mut *conn)
         .await?;
@@ -418,10 +419,10 @@ pub(crate) async fn count_due(
     library: LibraryId,
     now: u64,
 ) -> Result<usize, Error> {
-    let n: i64 = sqlx::query_scalar(&format!(
+    let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT count(*) FROM main.{} WHERE library = ? AND retry_at <= ?",
         queue.name()
-    ))
+    )))
     .bind(&library.0[..])
     .bind(at(now))
     .fetch_one(&mut *conn)
@@ -436,11 +437,11 @@ pub(crate) async fn row(
     library: LibraryId,
     file: &FileRef,
 ) -> Result<Option<Queued>, Error> {
-    let found = sqlx::query(&format!(
+    let found = sqlx::query(AssertSqlSafe(format!(
         "SELECT {} FROM main.{} WHERE library = ? AND hash = ? AND size = ?",
         columns(queue),
         queue.name()
-    ))
+    )))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -588,11 +589,11 @@ pub(crate) async fn release(
     file: &FileRef,
     token: &[u8; 16],
 ) -> Result<(), Error> {
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "UPDATE main.{} SET lease_owner = NULL
           WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ?",
         queue.name()
-    ))
+    )))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -620,11 +621,11 @@ pub(crate) async fn server_failed(
     file: &FileRef,
     token: &[u8; 16],
 ) -> Result<bool, Error> {
-    let counted = sqlx::query(&format!(
+    let counted = sqlx::query(AssertSqlSafe(format!(
         "UPDATE main.{} SET retry_at = min(retry_at, 0) - 1, lease_owner = NULL
           WHERE library = ? AND hash = ? AND size = ? AND lease_owner IS ? AND retry_at > ?",
         queue.name()
-    ))
+    )))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -673,21 +674,21 @@ async fn correct_download_retries(
     now: u64,
 ) -> Result<(), Error> {
     let wait = download_wait_sql();
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "CREATE INDEX IF NOT EXISTS main.fongo_client_downloads_retry_start
             ON fongo_client_downloads (library, retry_at - ({wait})) WHERE retry_at > 0"
-    ))
+    )))
     .execute(&mut *conn)
     .await?;
     // A cancelled offline check may still own the partial. Adjust its
     // retry only after expiry, without taking its token or its lease.
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "UPDATE main.fongo_client_downloads INDEXED BY fongo_client_downloads_retry_start
             SET retry_at = ?2 + ({wait}),
                 lease_until = CASE WHEN lease_owner IS NULL THEN ?3 ELSE lease_until END
           WHERE library = ?1 AND retry_at > 0 AND retry_at - ({wait}) > ?2
             AND (lease_owner IS NULL OR (partial IS NOT NULL AND lease_until > ?3))"
-    ))
+    )))
     .bind(&library.0[..])
     .bind(at(now))
     .bind(lease_end(now))
@@ -759,7 +760,7 @@ pub(crate) async fn park(
         Retry::After(seconds) => Some(at(seconds)),
     };
     let wait = wait_sql("?1", "tries");
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "UPDATE main.{} SET refusal = ?1, tries = tries + 1,
             retry_at = CASE WHEN added != ?2 THEN retry_at
                             WHEN ?3 = 0 THEN 0
@@ -767,7 +768,7 @@ pub(crate) async fn park(
             lease_owner = NULL, lease_until = ?6
          WHERE library = ?7 AND hash = ?8 AND size = ?9 AND lease_owner IS ?10",
         queue.name()
-    ))
+    )))
     .bind(refusal.and_then(FileRefusal::code))
     .bind(row.added)
     .bind(delay)
@@ -834,16 +835,18 @@ pub async fn recoverable_downloads(
         }
         // Even a released writer may have persisted the entire file
         // before SQLite failed to record its first chunk.
-        let mut sql = String::from(
+        let sql = if after.is_some() {
             "SELECT hash, size FROM main.fongo_client_downloads
              WHERE library = ? AND partial IS NOT NULL
-               AND (lease_owner IS NULL OR lease_until <= ? OR lease_until > ?)",
-        );
-        if after.is_some() {
-            sql.push_str(" AND (hash, size) > (?, ?)");
-        }
-        sql.push_str(" ORDER BY hash, size LIMIT ?");
-        let mut query = sqlx::query(&sql)
+               AND (lease_owner IS NULL OR lease_until <= ? OR lease_until > ?)
+               AND (hash, size) > (?, ?) ORDER BY hash, size LIMIT ?"
+        } else {
+            "SELECT hash, size FROM main.fongo_client_downloads
+             WHERE library = ? AND partial IS NOT NULL
+               AND (lease_owner IS NULL OR lease_until <= ? OR lease_until > ?)
+             ORDER BY hash, size LIMIT ?"
+        };
+        let mut query = sqlx::query(sql)
             .bind(&library.0[..])
             .bind(at(now))
             .bind(lease_end(now));
@@ -896,13 +899,14 @@ pub async fn queued_uploads_page(
         }
         // Keep the cursor predicate directly on the primary key so later
         // pages can seek past earlier uploads, including every size of a hash.
-        let mut sql =
-            String::from("SELECT DISTINCT hash FROM main.fongo_client_uploads WHERE library = ?");
-        if after.is_some() {
-            sql.push_str(" AND hash > ?");
-        }
-        sql.push_str(" ORDER BY hash LIMIT ?");
-        let mut query = sqlx::query_scalar(&sql).bind(&library.0[..]);
+        let sql = if after.is_some() {
+            "SELECT DISTINCT hash FROM main.fongo_client_uploads
+             WHERE library = ? AND hash > ? ORDER BY hash LIMIT ?"
+        } else {
+            "SELECT DISTINCT hash FROM main.fongo_client_uploads
+             WHERE library = ? ORDER BY hash LIMIT ?"
+        };
+        let mut query = sqlx::query_scalar(sql).bind(&library.0[..]);
         if let Some(hash) = &after {
             query = query.bind(&hash.0[..]);
         }
@@ -1006,7 +1010,7 @@ pub async fn queued_downloads_page(
             sql.push_str(" AND (hash, size) > (?, ?)");
         }
         sql.push_str(" ORDER BY hash, size LIMIT ?");
-        let mut query = sqlx::query(&sql).bind(&library.0[..]);
+        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(&library.0[..]);
         if let Some(file) = &after {
             query = query.bind(&file.hash.0[..]).bind(size_of(file)?);
         }
@@ -1067,7 +1071,7 @@ pub async fn file_status(
                     Queue::Uploads => "hash, size, queued_at, added, refusal, 0 AS heal",
                     Queue::Downloads => download_fields.as_str(),
                 };
-                let rows = sqlx::query(&format!(
+                let rows = sqlx::query(AssertSqlSafe(format!(
                     "WITH RECURSIVE wanted(i) AS (
                          VALUES(0) UNION ALL SELECT i + 1 FROM wanted WHERE i + 1 < ?4
                      )
@@ -1076,7 +1080,7 @@ pub async fn file_status(
                      WHERE q.library = ?2 AND q.hash = substr(?3, 1 + i * 32, 32)
                        AND q.size = json_extract(?1, '$[' || i || ']')",
                     queue.name()
-                ))
+                )))
                 .bind(&sizes)
                 .bind(&library.0[..])
                 .bind(&hashes)

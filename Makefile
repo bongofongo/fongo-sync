@@ -42,14 +42,17 @@ test:
 
 # The adapter's and the client's tests against another SQLite than the one the build bundles:
 # `make test-sqlite SQLITE_SRC=dir`, for a directory holding that release's amalgamation
-# (sqlite3.c and sqlite3.h), which is compiled into target/sqlite. The bundled release writes a
-# real as other text than the kernel keys rows by, so tests of reals in natural keys check only
-# the refusal under it; under a release that writes reals as SQLite 3.54.1 does, they run whole.
+# (sqlite3.c and sqlite3.h), which is compiled into target/sqlite. The bundled release, SQLite
+# 3.54.1, writes a real as the text the kernel keys rows by, so tests of reals in natural keys run
+# whole under it; under a release that writes fifteen digits, as SQLite 3.46 does, they check only
+# the refusal. An application may link such a release, so run this under one before a release. The
+# source of libsqlite3-sys 0.30.1 on crates.io holds SQLite 3.46.0, in its directory sqlite3.
 SQLITE_OUT := $(CURDIR)/target/sqlite
+# The flags libsqlite3-sys 0.39.1 builds the bundled release with, and sqlx's unlock-notify.
 SQLITE_FLAGS := -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_API_ARMOR \
 	-DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_FTS3 \
 	-DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 \
-	-DSQLITE_ENABLE_LOAD_EXTENSION=1 -DSQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_ENABLE_RTREE \
+	-DSQLITE_ENABLE_LOAD_EXTENSION=1 -DSQLITE_ENABLE_RTREE \
 	-DSQLITE_ENABLE_STAT4 -DSQLITE_ENABLE_UNLOCK_NOTIFY -DSQLITE_SOUNDEX -DSQLITE_THREADSAFE=1 \
 	-DSQLITE_USE_URI -DHAVE_USLEEP=1 -DHAVE_ISNAN
 # Select libsqlite3-sys's external-library build, then disable its pkg-config
@@ -86,14 +89,23 @@ test-sqlite-app: check-sqlite-source
 test-sqlite-reals: check-sqlite-source
 	$(SQLITE_OTHER) cargo test --locked -p fongo-sync-sqlite --lib -- --ignored --exact key_text::tests::every_real_is_written_as_the_sqlite_linked_writes_it --nocapture
 
-# One set of database files passed between the bundled SQLite and the other, a stage under each
-# in turn, starting with the other: tests/sqlite_releases.rs.
-STAGE := cargo test --quiet --locked -p fongo-sync-sqlite --test sqlite_releases -- --ignored
+# One set of database files passed between the bundled SQLite and the other, of which one writes
+# reals as SQLite 3.54.1 does and one with fifteen digits, whichever is which: each is asked, and
+# the odd stages run under the first, the even ones under the second (tests/sqlite_releases.rs).
+RELEASES := cargo test --quiet --locked -p fongo-sync-sqlite --test sqlite_releases -- --ignored --exact
 test-sqlite-pair: $(SQLITE_LIB)/libsqlite3.a
 	@set -e; dir=$$(mktemp -d); export FONGO_RELEASES_DIR=$$dir; echo "in $$dir"; \
+	FONGO_RELEASES_WAY=$$dir/bundled $(RELEASES) way; \
+	FONGO_RELEASES_WAY=$$dir/other $(SQLITE_OTHER) $(RELEASES) way; \
+	bundled=$$(cat $$dir/bundled); other=$$(cat $$dir/other); \
+	echo "the bundled SQLite writes $$bundled digits, the other $$other"; \
+	if [ "$$bundled" = "$$other" ]; then \
+		echo 'make test-sqlite-pair needs a SQLite that writes reals otherwise than the bundled one' >&2; exit 1; \
+	fi; \
 	for stage in 1 2 3 4 5; do \
-		if [ $$(( stage % 2 )) = 1 ]; then FONGO_RELEASES_STAGE=$$stage $(SQLITE_OTHER) $(STAGE); \
-		else FONGO_RELEASES_STAGE=$$stage $(STAGE); fi; \
+		if [ $$(( stage % 2 )) = 1 ]; then way=seventeen; else way=fifteen; fi; \
+		if [ "$$bundled" = "$$way" ]; then FONGO_RELEASES_STAGE=$$stage $(RELEASES) stage; \
+		else FONGO_RELEASES_STAGE=$$stage $(SQLITE_OTHER) $(RELEASES) stage; fi; \
 	done
 
 wasm:

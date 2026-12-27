@@ -16,7 +16,7 @@ use std::str::FromStr;
 use fongo_sync_sqlite::core::Change;
 use fongo_sync_sqlite::{Collection, Registry, Replica};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::visits::{Tally, Visits};
 
 const N: u32 = 150;
@@ -76,7 +76,7 @@ async fn database() -> SqliteConnection {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 /// Writes `books` books, from the `from`th, each with an isbn of its own, a note and a tag.

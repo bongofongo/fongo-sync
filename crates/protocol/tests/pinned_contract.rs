@@ -408,10 +408,32 @@ fn every_capability_field_is_named() {
         blob_wait_days: Some(8),
         blob_incomplete_days: Some(9),
         device_removal: true,
+        read_have: false,
     };
     pinned(
         &caps,
         r#"{"protocol_version":2,"protocol_versions":[1,2],"blobs":true,"notifications":true,"skew_secs":300,"max_batch_bytes":1,"max_library_bytes":2,"max_devices":3,"max_page_batches":4,"max_page_bytes":5,"max_blob_bytes":6,"max_query_ids":7,"blob_wait_days":8,"blob_incomplete_days":9,"device_removal":true}"#,
+    );
+    let least = Capabilities {
+        protocol_version: 1,
+        protocol_versions: vec![],
+        notifications: false,
+        max_batch_bytes: None,
+        max_library_bytes: None,
+        max_devices: None,
+        max_page_batches: None,
+        max_page_bytes: None,
+        max_blob_bytes: None,
+        max_query_ids: None,
+        blob_wait_days: None,
+        blob_incomplete_days: None,
+        device_removal: false,
+        read_have: true,
+        ..caps
+    };
+    pinned(
+        &least,
+        r#"{"protocol_version":1,"blobs":true,"notifications":false,"skew_secs":300,"read_have":true}"#,
     );
 }
 
@@ -549,8 +571,17 @@ fn every_batch_and_blob_message_field_is_named() {
         &ReadBatches {
             after: 7,
             limit: Some(100),
+            have: None,
         },
         r#"{"after":7,"limit":100}"#,
+    );
+    pinned(
+        &ReadBatches {
+            after: 7,
+            limit: Some(100),
+            have: Some([0xab; 32]),
+        },
+        &format!(r#"{{"after":7,"limit":100,"have":"{a}"}}"#),
     );
     pinned(
         &BlobInfo {
@@ -624,6 +655,7 @@ fn a_batch_page_has_this_shape() {
             },
         ],
         more: false,
+        matched: false,
     };
     let expected = [
         "01",
@@ -638,6 +670,52 @@ fn a_batch_page_has_this_shape() {
     .concat();
     assert_eq!(hex(&page.encode()), expected);
     assert_eq!(BatchPage::decode(&page.encode()), Ok(page));
+}
+
+/// A read that names the envelope it holds, by the SHA-256 of `envelope_hex`, and the answers of a
+/// server that holds that envelope there.
+#[test]
+fn a_conditional_read_and_its_answers_have_this_shape() {
+    const HASH: &str = "a83f1506e6b1ae8e4293d793f9428ba93871fdd6d68f9d690374a263b14168f7";
+    let envelope = seal(
+        &[],
+        &LibraryKeys::new(LIBRARY, [2; 32]),
+        0,
+        &device(),
+        [5; 24],
+    );
+    assert_eq!(hex(&envelope), envelope_hex());
+    let read = ReadBatches {
+        after: 7,
+        limit: Some(100),
+        have: Some(Sha256::digest(&envelope).into()),
+    };
+    assert_eq!(
+        read.target(LIBRARY),
+        format!(
+            "/v1/libraries/{}/batches?after=7&limit=100&have={HASH}",
+            "01".repeat(16)
+        )
+    );
+    assert_eq!(ReadBatches::parse_query(&read.to_query()), Ok(read));
+
+    let nothing_new = BatchPage {
+        matched: true,
+        ..BatchPage::default()
+    };
+    assert_eq!(hex(&nothing_new.encode()), "010200");
+    let page = BatchPage {
+        batches: vec![StoredBatch {
+            seq: 8,
+            envelope: vec![0x11, 0x22],
+        }],
+        more: true,
+        matched: true,
+    };
+    assert_eq!(hex(&page.encode()), "0103010000000000000008021122");
+    for page in [nothing_new, page] {
+        assert_eq!(BatchPage::decode(&page.encode()), Ok(page));
+    }
 }
 
 #[test]

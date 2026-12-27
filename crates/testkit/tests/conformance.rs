@@ -32,6 +32,7 @@ fn full() -> TestServer {
     let server = TestServer::new();
     server.offer_files(true);
     server.offer_removal(true);
+    server.offer_read_have(true);
     server
 }
 
@@ -151,6 +152,7 @@ struct Case {
 fn case(check: &'static str, fault: &'static str, rewrite: Rewrite) -> Case {
     let server = TestServer::new();
     server.offer_removal(true);
+    server.offer_read_have(true);
     Case {
         check,
         fault,
@@ -515,6 +517,18 @@ fn cut(page: &mut BatchPage, max: usize) {
     page.more |= fit < held;
 }
 
+/// The read a request makes, where it names the envelope the reader holds.
+fn conditional(request: &Request) -> Option<ReadBatches> {
+    let (_, query) = request.target.split_once('?')?;
+    ReadBatches::parse_query(query)
+        .ok()
+        .filter(|r| r.have.is_some())
+}
+
+const MATCHED: &str =
+    "a read that has the envelope at its number is matched and gets what follows it";
+const UNMATCHED: &str =
+    "a read that has another envelope gets the page from one number before, byte for byte";
 const EVERY_DEVICE: &str =
     "envelopes are numbered 1, 2, 3 and read back at their numbers by every device";
 
@@ -687,6 +701,72 @@ fn broken_log_checks() -> Vec<Case> {
             "a page holds no more bytes than max_page_bytes, unless it is a single envelope",
             "serves more bytes than it states",
             states(|caps| caps.max_page_bytes = Some(2000)),
+        ),
+        case(
+            EVERY_DEVICE,
+            "says that an envelope matched in a read that named none",
+            pages(|_, request, page| {
+                page.matched |= conditional(request).is_none() && !page.batches.is_empty();
+            }),
+        ),
+        case(
+            MATCHED,
+            "leaves out the envelope that matched without saying so",
+            pages(|_, _, page| page.matched = false),
+        ),
+        case(
+            MATCHED,
+            "sends the envelope that matched all the same",
+            pages(|server, request, page| {
+                if let (true, Some(read)) = (page.matched, conditional(request)) {
+                    let envelope = log_of(server, request)[read.after as usize - 1].clone();
+                    let seq = read.after;
+                    page.batches.insert(0, StoredBatch { seq, envelope });
+                }
+            }),
+        ),
+        case(
+            MATCHED,
+            "never says that more follow a page that matched",
+            pages(|_, _, page| page.more &= !page.matched),
+        ),
+        case(
+            UNMATCHED,
+            "says that every envelope matched",
+            pages(|_, request, page| {
+                if let Some(read) = conditional(request) {
+                    page.batches.retain(|b| b.seq > read.after);
+                    page.more &= !page.batches.is_empty();
+                    page.matched = true;
+                }
+            }),
+        ),
+        case(
+            UNMATCHED,
+            "leaves out an envelope that did not match",
+            pages(|_, request, page| {
+                if let Some(read) = conditional(request) {
+                    page.batches.retain(|b| b.seq > read.after);
+                    page.more &= !page.batches.is_empty();
+                }
+            }),
+        ),
+        case(UNMATCHED, "compares with a hash it was sent before", {
+            let sent: Mutex<HashSet<String>> = Mutex::default();
+            pages(move |_, request, page| {
+                if let Some(read) = conditional(request)
+                    && !sent.lock().unwrap().insert(request.target.clone())
+                {
+                    page.batches.retain(|b| b.seq > read.after);
+                    page.more &= !page.batches.is_empty();
+                    page.matched = true;
+                }
+            })
+        }),
+        case(
+            "a read whose have is in any but the documented form is malformed_request",
+            "takes a hash in upper case",
+            serves(MalformedRequest, |r| r.target.contains("have=0A")),
         ),
         case(
             "what the log held stays at its number unchanged, for every device",

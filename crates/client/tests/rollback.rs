@@ -2,6 +2,9 @@
 //! by other devices, an acknowledged envelope dropped or replaced, a position used twice, two
 //! readers served different logs. Each is found, stored and reported on every sync until resolved;
 //! what an honest server does is never taken for one.
+//!
+//! Each test runs here against a server that sends the envelope at a device's cursor again, and in
+//! `rollback_matched.rs` against one that compares it itself (`Capabilities::read_have`).
 
 #[allow(dead_code)]
 mod support;
@@ -20,6 +23,17 @@ use support::{
     settle,
 };
 use tokio::sync::oneshot;
+
+/// Whether the servers here compare the envelope at a device's cursor themselves.
+fn read_have() -> bool {
+    module_path!() != "rollback"
+}
+
+fn new_server() -> Server {
+    let server = Server::new();
+    server.with(|s| s.caps.read_have = read_have());
+    server
+}
 
 async fn pair(server: &Server) -> [Peer; 2] {
     let made = create_library(server, now).await.unwrap();
@@ -83,7 +97,7 @@ async fn stays_stopped(peer: &mut Peer, server: &Server, found: LogFault) {
 
 #[tokio::test]
 async fn a_log_rolled_back_before_the_cursor_is_behind_and_stops_every_sync() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     for key in ["b1", "b2", "b3"] {
@@ -113,7 +127,7 @@ async fn a_log_rolled_back_before_the_cursor_is_behind_and_stops_every_sync() {
 
 #[tokio::test]
 async fn a_log_rolled_back_and_refilled_by_another_device_is_rewritten() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     let mut c = another(&server, &a).await;
@@ -145,7 +159,7 @@ async fn a_log_rolled_back_and_refilled_by_another_device_is_rewritten() {
 
 #[tokio::test]
 async fn a_rollback_to_exactly_the_cursor_is_seen_only_by_who_read_further() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     send(&mut b, &server, "b1").await;
@@ -184,7 +198,7 @@ async fn appended_past_the_cursor(server: &Server, a: &mut Peer, b: &mut Peer) {
 
 #[tokio::test]
 async fn an_acknowledged_append_missing_from_the_log_is_found() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     appended_past_the_cursor(&server, &mut a, &mut b).await;
@@ -202,7 +216,7 @@ async fn an_acknowledged_append_missing_from_the_log_is_found() {
 
 #[tokio::test]
 async fn an_acknowledged_append_replaced_in_the_log_is_found() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     appended_past_the_cursor(&server, &mut a, &mut b).await;
@@ -225,7 +239,7 @@ async fn an_acknowledged_append_replaced_in_the_log_is_found() {
 /// log ends before the cursor.
 #[tokio::test]
 async fn an_append_into_a_rolled_back_log_is_found_by_the_next_sync() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     for key in ["b1", "b2", "b3"] {
@@ -269,7 +283,7 @@ impl fongo_sync_client::Transport for AnswersAt<'_> {
 
 #[tokio::test]
 async fn an_append_answered_at_a_position_holding_other_bytes_is_reuse() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     for key in ["b1", "b2", "b3"] {
@@ -300,7 +314,7 @@ async fn an_append_answered_at_a_position_holding_other_bytes_is_reuse() {
 /// appends the envelope again.
 #[tokio::test]
 async fn a_failed_read_of_an_answered_position_is_no_fault() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     for key in ["b1", "b2", "b3"] {
@@ -332,7 +346,7 @@ async fn a_failed_read_of_an_answered_position_is_no_fault() {
 async fn two_syncs_of_one_database_served_different_logs_diverge() {
     let dir = scratch("diverge");
     let path = dir.join("x.db");
-    let server = Server::new();
+    let server = new_server();
     let made = create_library(&server, now).await.unwrap();
     let mut b = Peer::new(
         join_library(&server, &made.recovery_code(), now)
@@ -370,7 +384,7 @@ async fn two_syncs_of_one_database_served_different_logs_diverge() {
 
 #[tokio::test]
 async fn a_failed_read_of_the_anchor_is_no_fault() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     for key in ["b1", "b2"] {
         send(&mut b, &server, key).await;
@@ -389,7 +403,7 @@ async fn a_failed_read_of_the_anchor_is_no_fault() {
 
 #[tokio::test]
 async fn a_new_device_and_an_empty_log_raise_nothing() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     for _ in 0..3 {
         a.sync(&server).await.unwrap();
@@ -411,7 +425,7 @@ async fn a_new_device_and_an_empty_log_raise_nothing() {
 async fn a_stored_fault_survives_a_restart_and_stops_the_other_connections() {
     let dir = scratch("survives");
     let path = dir.join("x.db");
-    let server = Server::new();
+    let server = new_server();
     let made = create_library(&server, now).await.unwrap();
     let mut b = Peer::new(
         join_library(&server, &made.recovery_code(), now)
@@ -478,7 +492,7 @@ impl Apply for Park {
 async fn a_fault_found_by_one_sync_stops_another_running_on_the_same_database() {
     let dir = scratch("one-of-two");
     let path = dir.join("x.db");
-    let server = Server::new();
+    let server = new_server();
     let made = create_library(&server, now).await.unwrap();
     let mut b = Peer::new(
         join_library(&server, &made.recovery_code(), now)
@@ -526,7 +540,7 @@ async fn a_fault_found_by_one_sync_stops_another_running_on_the_same_database() 
 
 #[tokio::test]
 async fn a_fault_not_stored_before_a_crash_is_found_again() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     for key in ["b1", "b2"] {
@@ -557,7 +571,7 @@ async fn stays_stopped_after_finding(peer: &mut Peer, server: &Server, found: Lo
 
 #[tokio::test]
 async fn a_rollback_with_an_envelope_in_flight_is_resolved_by_sending_everything() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     for key in ["b1", "b2", "b3"] {
@@ -592,7 +606,7 @@ async fn a_rollback_with_an_envelope_in_flight_is_resolved_by_sending_everything
 
 #[tokio::test]
 async fn resending_needs_a_fault_and_a_crash_in_it_keeps_the_fault() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     assert!(matches!(
@@ -643,7 +657,7 @@ impl Apply for OneEach {
 
 #[tokio::test]
 async fn a_rollback_while_resending_is_found_and_resolved_again() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     for n in 0..4 {
@@ -703,7 +717,7 @@ async fn a_rollback_while_resending_is_found_and_resolved_again() {
 async fn a_sync_running_while_a_fault_is_resolved_writes_nothing_more() {
     let dir = scratch("resolved-meanwhile");
     let path = dir.join("x.db");
-    let server = Server::new();
+    let server = new_server();
     let made = create_library(&server, now).await.unwrap();
     let mut b = Peer::new(
         join_library(&server, &made.recovery_code(), now)
@@ -777,7 +791,7 @@ fn chain(library: [u8; 16], log: &[Vec<u8>]) -> [u8; 32] {
 
 #[tokio::test]
 async fn the_fingerprint_hashes_every_envelope_read_whatever_was_done_with_it() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     let empty = fingerprint(&mut a.conn, id).await.unwrap();
@@ -824,7 +838,7 @@ impl fongo_sync_client::Transport for GateAppends<'_> {
 async fn copies_of_one_envelope_answered_out_of_order_are_no_fault() {
     let dir = scratch("copies-out-of-order");
     let path = dir.join("a.db");
-    let server = Server::new();
+    let server = new_server();
     server.with(|s| s.store_again = true);
     let made = create_library(&server, now).await.unwrap();
     let joined = join_library(&server, &made.recovery_code(), now)
@@ -875,7 +889,7 @@ async fn copies_of_one_envelope_answered_out_of_order_are_no_fault() {
 /// whole log after resending, nor is one with an edit it had not sent yet.
 #[tokio::test]
 async fn reading_the_log_again_after_a_resend_reports_no_conflict_again() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
@@ -919,7 +933,7 @@ async fn reading_the_log_again_after_a_resend_reports_no_conflict_again() {
 /// first written back in its place. Bytes once served never change, so the repair is a rewrite.
 #[tokio::test]
 async fn bytes_repaired_in_place_at_the_cursor_are_a_rewrite() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     send(&mut b, &server, "b0").await;
@@ -938,7 +952,7 @@ async fn bytes_repaired_in_place_at_the_cursor_are_a_rewrite() {
 /// that reads the log anew has another fingerprint at the same position.
 #[tokio::test]
 async fn a_rewrite_behind_the_cursor_goes_unseen_but_in_a_new_devices_fingerprint() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     for key in ["b0", "b1", "b2", "b3"] {
@@ -970,11 +984,12 @@ fn page_reads(server: &Server, from: usize) -> usize {
 }
 
 /// What reading the envelope at the cursor costs: its bytes in every sync, whatever its size, and
-/// one page read more where the new envelopes fill whole pages.
+/// one page read more where the new envelopes fill whole pages. Where the server compares it, it
+/// costs neither.
 #[tokio::test]
 async fn the_anchor_costs_its_bytes_and_a_page_where_new_envelopes_fill_pages() {
     for page in [1u32, 4, 256] {
-        let server = Server::new();
+        let server = new_server();
         server.with(|s| s.caps.max_page_batches = Some(page));
         let [mut a, mut b] = pair(&server).await;
         let id = a.credentials.library_id();
@@ -989,10 +1004,17 @@ async fn the_anchor_costs_its_bytes_and_a_page_where_new_envelopes_fill_pages() 
         a.sync(&server).await.unwrap();
         assert_eq!(page_reads(&server, from), 1, "page {page}");
         let bytes = server.bytes_since(from, &pages);
-        assert!(
-            (anchor..anchor + 64).contains(&bytes),
-            "page {page}: {bytes} bytes"
+        println!(
+            "page {page}: an idle sync read {bytes} bytes of the log; the envelope at its cursor has {anchor}"
         );
+        if read_have() {
+            assert_eq!(bytes, 3, "page {page}: an empty page");
+        } else {
+            assert!(
+                (anchor..anchor + 64).contains(&bytes),
+                "page {page}: {bytes} bytes"
+            );
+        }
         for new in [1usize, 4] {
             for k in 0..new {
                 send(&mut b, &server, &format!("n{new}{k}")).await;
@@ -1000,7 +1022,11 @@ async fn the_anchor_costs_its_bytes_and_a_page_where_new_envelopes_fill_pages() 
             let from = server.with(|s| s.requests.len());
             a.sync(&server).await.unwrap();
             let without = new.div_ceil(page as usize);
-            let with = (new + 1).div_ceil(page as usize);
+            let with = if read_have() {
+                without
+            } else {
+                (new + 1).div_ceil(page as usize)
+            };
             assert_eq!(page_reads(&server, from), with, "page {page}, {new} new");
             assert!(with <= without + 1);
         }
@@ -1013,7 +1039,7 @@ async fn the_anchor_costs_its_bytes_and_a_page_where_new_envelopes_fill_pages() 
 async fn an_append_given_to_the_transport_before_a_fault_is_stored_still_reaches_the_server() {
     let dir = scratch("append-on-its-way");
     let path = dir.join("x.db");
-    let server = Server::new();
+    let server = new_server();
     let made = create_library(&server, now).await.unwrap();
     let mut b = Peer::new(
         join_library(&server, &made.recovery_code(), now)
@@ -1043,13 +1069,15 @@ async fn an_append_given_to_the_transport_before_a_fault_is_stored_still_reaches
     assert_eq!(outbox_len(&mut x).await, 3);
 }
 
+/// A read of what follows `after`, other than one that names the envelope there, as the first of a
+/// sync may.
 fn reads_after(request: &fongo_sync_client::Request, after: u64) -> bool {
     is_read(request)
         && fongo_sync_client::protocol::api::Route::parse(&request.target)
             .and_then(|(_, query)| {
                 fongo_sync_client::protocol::api::ReadBatches::parse_query(query.unwrap_or("")).ok()
             })
-            .is_some_and(|read| read.after == after)
+            .is_some_and(|read| read.after == after && read.have.is_none())
 }
 
 /// A sync looking for its recorded envelope in the log when another connection stores a fault
@@ -1058,7 +1086,7 @@ fn reads_after(request: &fongo_sync_client::Request, after: u64) -> bool {
 async fn a_recorded_envelope_is_not_appended_once_another_connection_stores_a_fault() {
     let dir = scratch("recorded-not-sent");
     let path = dir.join("x.db");
-    let server = Server::new();
+    let server = new_server();
     let made = create_library(&server, now).await.unwrap();
     let mut b = Peer::new(
         join_library(&server, &made.recovery_code(), now)
@@ -1110,7 +1138,7 @@ async fn reuse_and_divergence_not_stored_are_not_found_again() {
     let crash = "CREATE TEMP TRIGGER crash BEFORE UPDATE OF fault_kind ON fongo_client_state
                  WHEN NEW.fault_kind IS NOT NULL BEGIN SELECT RAISE(ABORT, 'crash'); END";
     // Reuse: the answer names other bytes; the next sync finds the envelope where it landed.
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     for key in ["b1", "b2", "b3"] {
         send(&mut b, &server, key).await;
@@ -1132,7 +1160,7 @@ async fn reuse_and_divergence_not_stored_are_not_found_again() {
     // Divergence: the sync that read the other log stores nothing and reads the log again.
     let dir = scratch("divergence-lost");
     let path = dir.join("x.db");
-    let server = Server::new();
+    let server = new_server();
     let made = create_library(&server, now).await.unwrap();
     let mut b = Peer::new(
         join_library(&server, &made.recovery_code(), now)
@@ -1177,7 +1205,7 @@ async fn in_flight(peer: &mut Peer) -> Option<Vec<u8>> {
 async fn a_refused_envelope_is_not_cleared_once_another_connection_stores_a_fault() {
     let dir = scratch("refused-after-fault");
     let path = dir.join("x.db");
-    let server = Server::new();
+    let server = new_server();
     let made = create_library(&server, now).await.unwrap();
     let mut b = Peer::new(
         join_library(&server, &made.recovery_code(), now)
@@ -1218,7 +1246,7 @@ async fn a_refused_envelope_is_not_cleared_once_another_connection_stores_a_faul
 /// nothing is lost: what was not sent waits in the outbox until the server has room.
 #[tokio::test]
 async fn resending_into_a_full_library_fails_each_sync_and_loses_nothing() {
-    let server = Server::new();
+    let server = new_server();
     let [mut a, mut b] = pair(&server).await;
     let id = a.credentials.library_id();
     for n in 0..6 {

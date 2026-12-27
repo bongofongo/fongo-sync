@@ -32,7 +32,7 @@ use fongo_sync_sqlite::core::model::{self, Merge, Row, View};
 use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value, wins};
 use fongo_sync_sqlite::{Collected, Collection, Error, Key, Kind, Made, Registry, Replica};
 use sqlx::sqlite::LockedSqliteHandle;
-use sqlx::{Connection, SqliteConnection};
+use sqlx::{AssertSqlSafe, Connection, SqliteConnection};
 
 /// How long proptest shrinks a failure before reporting it: two minutes unless
 /// `PROPTEST_MAX_SHRINK_TIME` asks otherwise, so a failure reports inside the test runner's limit
@@ -81,7 +81,10 @@ pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
             .replace(", seq)", ")");
         assert!(!old.contains("seq") && !old.contains("written"), "{old}");
         for sql in [format!("DROP TRIGGER \"{name}\""), old] {
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(sql.as_str()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
         }
     }
     for sql in [
@@ -124,12 +127,15 @@ async fn one_update_trigger(conn: &mut SqliteConnection) {
         let companion = name.contains("$replace_");
         if companion || old != *sql {
             assert!(an_earlier_build_drops(name, sql), "{name}");
-            sqlx::query(&format!("DROP TRIGGER \"{name}\""))
+            sqlx::query(AssertSqlSafe(format!("DROP TRIGGER \"{name}\"")))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
             if !companion {
-                sqlx::query(&old).execute(&mut *conn).await.unwrap();
+                sqlx::query(AssertSqlSafe(old.as_str()))
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -174,7 +180,10 @@ async fn one_update_trigger(conn: &mut SqliteConnection) {
             format!("DROP TRIGGER \"{plain}\""),
             old,
         ] {
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(sql.as_str()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
         }
     }
 }
@@ -205,7 +214,7 @@ pub(crate) async fn rows(
     params: &[Value],
 ) -> Vec<Vec<Value>> {
     use sqlx::{Row as _, ValueRef};
-    let mut query = sqlx::query(sql);
+    let mut query = sqlx::query(AssertSqlSafe(sql));
     for p in params {
         query = match p {
             Value::Null => query.bind(None::<i64>),
@@ -444,7 +453,7 @@ pub async fn most_steps(conn: &mut SqliteConnection) -> usize {
         .await
         .unwrap();
         if there == 1 {
-            let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
                 .fetch_one(&mut *conn)
                 .await
                 .unwrap();
@@ -855,11 +864,11 @@ async fn gids_differ(conn: &mut SqliteConnection, replica: &Replica) -> Vec<Stri
         let Key::Minted { column } = &c.key else {
             continue;
         };
-        let mut ids: Vec<i64> = sqlx::query_scalar(&format!(
+        let mut ids: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT {} FROM {} ORDER BY 1 DESC",
             quoted(column),
             quoted(&c.table)
-        ))
+        )))
         .fetch_all(&mut *conn)
         .await
         .unwrap();

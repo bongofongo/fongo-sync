@@ -7,6 +7,7 @@ use super::{
     ReadBatches, SETTLED_PATH, STATUS_PATH, batches_path,
 };
 use crate::file::BlobId;
+use crate::hex;
 use crate::keys::LibraryId;
 
 const LIBRARY_PREFIX: &str = "/v1/libraries/";
@@ -141,16 +142,24 @@ fn library_id(hex: &str) -> Option<LibraryId> {
 
 /// A batch-read query that is not in the form [`ReadBatches::to_query`] writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("the query is not `after=<n>` or `after=<n>&limit=<m>` with m at least 1")]
+#[error(
+    "the query is not `after=<n>`, `after=<n>&limit=<m>` with m at least 1, or that followed by \
+     `&have=<64 lowercase hex digits>` with n at least 1"
+)]
 pub struct MalformedQuery;
 
 impl ReadBatches {
-    /// `after=<n>`, then `&limit=<m>` when there is a limit, in plain decimal.
+    /// `after=<n>`, then `&limit=<m>` when there is a limit, in plain decimal, then `&have=<hash>`
+    /// when there is one, in lowercase hex.
     pub fn to_query(&self) -> String {
-        match self.limit {
-            Some(limit) => format!("after={}&limit={limit}", self.after),
-            None => format!("after={}", self.after),
+        let mut query = format!("after={}", self.after);
+        if let Some(limit) = self.limit {
+            query += &format!("&limit={limit}");
         }
+        if let Some(have) = &self.have {
+            query += &format!("&have={}", hex::encode(have));
+        }
+        query
     }
 
     /// The request target of this read for `library`.
@@ -159,11 +168,18 @@ impl ReadBatches {
     }
 
     /// Reads exactly what [`ReadBatches::to_query`] writes: `after` first, decimal without
-    /// leading zeros or sign, each value within its type, and `limit` at least 1.
+    /// leading zeros or sign, each value within its type, and `limit` at least 1; `have` only after
+    /// a `limit` and with `after` at least 1. A server that does not state
+    /// [`Capabilities::read_have`](super::Capabilities::read_have) must refuse a read with `have`
+    /// itself.
     pub fn parse_query(query: &str) -> Result<ReadBatches, MalformedQuery> {
         let (after, limit) = match query.split_once('&') {
             Some((after, limit)) => (after, Some(limit)),
             None => (query, None),
+        };
+        let (limit, have) = match limit.and_then(|limit| limit.split_once('&')) {
+            Some((limit, have)) => (Some(limit), Some(have)),
+            None => (limit, None),
         };
         let after = decimal(after.strip_prefix("after=").ok_or(MalformedQuery)?)?;
         let limit = match limit {
@@ -178,7 +194,15 @@ impl ReadBatches {
                 )
             }
         };
-        Ok(ReadBatches { after, limit })
+        let have = match have {
+            None => None,
+            Some(_) if after == 0 => return Err(MalformedQuery),
+            Some(have) => {
+                let have = have.strip_prefix("have=").ok_or(MalformedQuery)?;
+                Some(hex::decode_lower(have).ok_or(MalformedQuery)?)
+            }
+        };
+        Ok(ReadBatches { after, limit, have })
     }
 }
 
@@ -371,7 +395,17 @@ mod tests {
 
         #[test]
         fn queries_round_trip(after in any::<u64>(), limit in proptest::option::of(1u32..)) {
-            let read = ReadBatches { after, limit };
+            let read = ReadBatches { after, limit, have: None };
+            prop_assert_eq!(ReadBatches::parse_query(&read.to_query()), Ok(read));
+        }
+
+        #[test]
+        fn conditional_queries_round_trip(
+            after in 1u64..,
+            limit in 1u32..,
+            have in any::<[u8; 32]>(),
+        ) {
+            let read = ReadBatches { after, limit: Some(limit), have: Some(have) };
             prop_assert_eq!(ReadBatches::parse_query(&read.to_query()), Ok(read));
         }
 
@@ -389,14 +423,16 @@ mod tests {
             ReadBatches::parse_query("after=0"),
             Ok(ReadBatches {
                 after: 0,
-                limit: None
+                limit: None,
+                have: None
             })
         );
         assert_eq!(
             ReadBatches::parse_query("after=3&limit=10"),
             Ok(ReadBatches {
                 after: 3,
-                limit: Some(10)
+                limit: Some(10),
+                have: None
             })
         );
         for bad in [
@@ -422,10 +458,57 @@ mod tests {
         assert_eq!(
             ReadBatches {
                 after: 5,
-                limit: Some(2)
+                limit: Some(2),
+                have: None
             }
             .target(ID),
             format!("/v1/libraries/{}/batches?after=5&limit=2", "ab".repeat(16))
         );
+    }
+
+    #[test]
+    fn a_query_has_a_hash_only_after_a_limit_and_past_the_first_envelope() {
+        let hash = "0a".repeat(32);
+        assert_eq!(
+            ReadBatches::parse_query(&format!("after=1&limit=1&have={hash}")),
+            Ok(ReadBatches {
+                after: 1,
+                limit: Some(1),
+                have: Some([10; 32])
+            })
+        );
+        for bad in [
+            format!("after=0&limit=1&have={hash}"),
+            format!("after=1&have={hash}"),
+            format!("after=1&have={hash}&limit=1"),
+            format!("have={hash}&after=1&limit=1"),
+            format!("after=1&limit=0&have={hash}"),
+            format!("after=1&limit=1&have={hash}&"),
+            format!("after=1&limit=1&have={hash}&have={hash}"),
+            format!("after=1&limit=1&have={}", hash.to_uppercase()),
+            format!("after=1&limit=1&have={}", &hash[2..]),
+            format!("after=1&limit=1&have={hash}00"),
+            format!("after=1&limit=1&HAVE={hash}"),
+            "after=1&limit=1&have=".into(),
+            "after=1&limit=1&have".into(),
+            "after=1&limit=1&".into(),
+        ] {
+            assert_eq!(ReadBatches::parse_query(&bad), Err(MalformedQuery), "{bad}");
+        }
+        for unsendable in [
+            ReadBatches {
+                after: 0,
+                limit: Some(1),
+                have: Some([10; 32]),
+            },
+            ReadBatches {
+                after: 1,
+                limit: None,
+                have: Some([10; 32]),
+            },
+        ] {
+            let query = unsendable.to_query();
+            assert_eq!(ReadBatches::parse_query(&query), Err(MalformedQuery));
+        }
     }
 }

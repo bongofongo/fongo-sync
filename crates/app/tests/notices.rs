@@ -12,7 +12,7 @@ use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{Credentials, Refusal};
 use fongo_sync_testkit::{Endpoint, TestServer, join, new_library};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 
 fn registry() -> Registry {
     Registry::new(vec![
@@ -55,13 +55,19 @@ impl Shelf {
 
     async fn exec(&self, sql: &str) {
         let mut conn = self.conn().await;
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
     }
 
     async fn count(&self, sql: &str) -> i64 {
         let mut conn = self.conn().await;
-        let n = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+        let n = sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
         n
     }
@@ -155,6 +161,40 @@ async fn an_applys_conflicts_outlive_a_round_that_fails_after_it() {
     server.refuse_appends(None);
     a.sync(&server).await.unwrap();
     assert_eq!(a.notices().await, notices);
+}
+
+/// A conflict's entity is looked up in the transaction that reads its row. The lookup dropped as
+/// it begins, as by a timeout, leaves that transaction open with what was written in it: a begin of
+/// sqlx 0.9's dropped there would end it.
+#[tokio::test]
+async fn a_lookup_dropped_in_the_applications_transaction_leaves_it_whole() {
+    let (server, a, b) = two_shelves("dropped-lookup", 1).await;
+    b.exec("UPDATE books SET title = 'Remote'").await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Local'").await;
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    assert_eq!(conflicts(&notices), 1);
+    let mut db = a.conn().await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("UPDATE books SET title = 'Mine'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    {
+        let mut lookup = std::pin::pin!(notices[0].conflict_gid(&mut tx));
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(lookup.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(waits);
+    }
+    let title = "SELECT title FROM books";
+    let written: String = sqlx::query_scalar(title).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(written, "Mine", "the lookup ended the transaction");
+    tx.rollback().await.unwrap();
+    let left: String = sqlx::query_scalar(title).fetch_one(&mut db).await.unwrap();
+    assert_ne!(left, "Mine");
 }
 
 #[tokio::test]
@@ -1725,7 +1765,10 @@ async fn device_with_schema(
     let dir = scratch(name);
     let db = options(&dir.join("library.db"));
     let mut conn = db.connect().await.unwrap();
-    sqlx::raw_sql(schema).execute(&mut conn).await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(schema))
+        .execute(&mut conn)
+        .await
+        .unwrap();
     Replica::new(registry.clone())
         .install(&mut conn)
         .await

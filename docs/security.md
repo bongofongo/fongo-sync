@@ -60,7 +60,8 @@ envelope, and the server's ordered list of a library's envelopes is its log.
   ([sync.rs][sync], "What the server is relied on for").
 - These faults of the log stop every later sync on the device until the application resolves them
   ([fault.rs][fault], `LogFault`):
-  - the log ends before the last position the device read, or holds other bytes there;
+  - the log ends before the last position the device read, or holds other bytes there, where the
+    server sends them (see "Accepted" for a server that compares them itself);
   - an envelope the device sent is missing from the position the server gave it, or has been
     replaced there;
   - the server answers a send with a position the device had already read or sent at, and the
@@ -83,6 +84,16 @@ it does not compare them, and no call acts on a difference ([fault.rs][fault], `
 - These changes to the log go unnoticed ([fault.rs][fault], `LogFault`, "What this cannot detect"):
   - a rollback to a point at or after the last envelope the device read or sent;
   - an envelope rewritten behind the device's position, which it does not read again;
+  - a log cut short before the device's position, or rewritten there, by a server that hides it. Any
+    server that kept the bytes the device read there can send them again. One that states
+    `read_have` need not have kept them: the device sends it the SHA-256 of that envelope and takes
+    its word that the one stored is the same ([api][api], "Conditional reads"). There is no
+    occasional read of the whole envelope, since a dishonest server can answer that one with the old
+    bytes. The hash tells a server nothing about the data: it is of a sealed envelope that a server
+    of the library was sent;
+  - damage to the stored bytes of the envelope at the device's position, where an honest server
+    states `read_have` and compares with a hash it kept from when it stored them. Without
+    `read_have` the device is sent the damaged bytes and finds it;
   - a split that no envelope crosses, unless fingerprints are compared;
   - for the few syncs after tables of client layout 2 are upgraded, a log rewritten at or before the
     device's position without being shortened ([client][client]).

@@ -207,6 +207,7 @@ async fn stops_at_and_reads_on_from(later: Later) {
     let page = ReadBatches {
         after: 4,
         limit: Some(2),
+        have: None,
     }
     .target(id);
     let appends = server.count(Method::Post, &batches_path(id));
@@ -759,14 +760,25 @@ async fn a_stopped_sync_reads_the_envelope_at_its_cursor_and_one_more() {
     assert_eq!(report.newer.map(|n| n.seq), Some(2));
     let first = server.bytes_since(from, &pages);
 
-    for _ in 0..3 {
+    // A server that compares the envelope at the cursor sends the one it stopped at alone.
+    let have = Some(digest(&server.log(id)[0]));
+    let plain = (0, 2, None);
+    for (offered, (after, limit, have)) in [
+        (false, plain),
+        (false, plain),
+        (true, (1, 1, have)),
+        (true, (1, 1, have)),
+        (false, plain),
+    ] {
+        server.with(|s| s.caps.read_have = offered);
         let from = server.with(|s| s.requests.len());
         let report = a.sync(&server).await.unwrap();
         assert_eq!(report.newer.map(|n| n.seq), Some(2));
         let requests: Vec<(Method, String)> = server.with(|s| s.requests[from..].to_vec());
         let read = ReadBatches {
-            after: 0,
-            limit: Some(2),
+            after,
+            limit: Some(limit),
+            have,
         }
         .target(id);
         let reads: Vec<&String> = requests
@@ -780,7 +792,7 @@ async fn a_stopped_sync_reads_the_envelope_at_its_cursor_and_one_more() {
             [&read],
             "first stopped sync: {first} bytes; {requests:?}"
         );
-        let anchor = server.log(id)[0].len();
+        let anchor = if offered { 0 } else { server.log(id)[0].len() };
         assert!(
             bytes <= anchor + junk.len() + 32,
             "first stopped sync: {first} bytes; this one: {bytes}"

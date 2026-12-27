@@ -1,12 +1,14 @@
 # Batch format 2 and three contract changes
 
-Status: a proposal. Nothing here has been built or tested, and nothing in the code reads or writes
-format 2. It was written against revision `c55c1d4`; the sizes come from a short script that encodes
-the layouts below. Names marked *new* do not exist yet. Line numbers are approximate. Section 8 lists
-what the owner has to decide before any of it is built.
+Status: a proposal, all but C4. Nothing else here has been built or tested, and nothing in the code
+reads or writes format 2. It was written against revision `c55c1d4`; the sizes come from a short
+script that encodes the layouts below. Names marked *new* do not exist yet. Line numbers are
+approximate. Section 8 lists what the owner has to decide before any of it is built.
 
 Since it was written, client layout 8 has been taken by the table of skipped envelopes
 (`fongo_client_refused`). The layout this design adds is therefore **9**, and is called that below.
+C4, the conditional read of 2.8, has been built as designed there: [self-hosting.md](self-hosting.md)
+and `crates/protocol/src/api/mod.rs` are its contract now.
 
 Terms. *Position*: an envelope's number in a library's log, from 1. *Content*: the bytes of a batch
 before padding. *Statement*: what a batch says its author had read of the log. *K1*, *K2*: the kernel

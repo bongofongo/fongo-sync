@@ -408,6 +408,7 @@ impl<'a, T: Transport> Suite<'a, T> {
             get(ReadBatches {
                 after: 0,
                 limit: None,
+                have: None,
             }
             .target(library)),
             post(batches_path(library), envelope(by)),
@@ -470,7 +471,22 @@ impl<'a, T: Transport> Suite<'a, T> {
         after: u64,
         limit: Option<u32>,
     ) -> Checked<BatchPage> {
-        let request = get(ReadBatches { after, limit }.target(by.library_id()));
+        let have = None;
+        let (page, _) = self.read(by, ReadBatches { after, limit, have }).await?;
+        ensure(!page.matched, || {
+            format!("a page read after {after} without `have` says that an envelope matched")
+        })?;
+        Ok(page)
+    }
+
+    /// The page `read` gets, which has to go on without gaps from where it says it starts, and its
+    /// bytes.
+    pub(super) async fn read(
+        &self,
+        by: &Credentials,
+        read: ReadBatches,
+    ) -> Checked<(BatchPage, Vec<u8>)> {
+        let request = get(read.target(by.library_id()));
         let exchange = self
             .ask("a request for a page of the log", by.device(), request)
             .await?;
@@ -479,6 +495,10 @@ impl<'a, T: Transport> Suite<'a, T> {
         }
         let page = BatchPage::decode(&exchange.response.body)
             .map_err(|error| exchange.unexpected(&format!("the documented page ({error})")))?;
+        let after = match read.have {
+            Some(_) if !page.matched => read.after - 1,
+            _ => read.after,
+        };
         let numbers: Vec<u64> = page.batches.iter().map(|b| b.seq).collect();
         ensure(
             numbers.iter().zip(after + 1..).all(|(n, at)| *n == at),
@@ -487,7 +507,7 @@ impl<'a, T: Transport> Suite<'a, T> {
         ensure(!(page.more && page.batches.is_empty()), || {
             format!("an empty page read after {after} says that more follow")
         })?;
-        Ok(page)
+        Ok((page, exchange.response.body))
     }
 
     /// The whole log, as the device of `by` reads it.

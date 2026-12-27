@@ -33,12 +33,12 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
-    Credentials, Error, FileRefusal, FileStatus, Method, Request, Response, SyncReport, Transport,
-    TransportError, add_device, create_library_with, download, fetch, file_status,
-    join_library_with, may_drop, note_files, remove_device, sync, upload,
+    Apply, Credentials, Error, FileRefusal, FileStatus, Method, Request, Response, SyncReport,
+    Transport, TransportError, add_device, create_library_with, download, fetch, file_status,
+    join_library_with, may_drop, note_files, remove_device, sync, sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::Server;
 use support::blobs::DAY;
 use support::seeded::{Wall, control, splitmix};
@@ -714,16 +714,16 @@ impl World {
         };
         let mut away = None;
         if faults && rng.one_in(4) {
-            let synced: Option<i64> = sqlx::query_scalar(&format!(
+            let synced: Option<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '{table}'"
-            ))
+            )))
             .fetch_optional(&mut device.conn)
             .await
             .unwrap();
             let queued: Vec<QueuedRow> = match synced {
-                Some(_) => sqlx::query_as(&format!(
+                Some(_) => sqlx::query_as(AssertSqlSafe(format!(
                     "SELECT hash, size, tries, retry_at, refusal, added FROM {table}"
-                ))
+                )))
                 .fetch_all(&mut device.conn)
                 .await
                 .unwrap(),
@@ -908,9 +908,9 @@ impl World {
             // Left as it was, unless done without the store, as a file the server holds is; a run
             // that walked the state's references, as one after a change of fetch modes does,
             // queued it again, due at once, as a new addition.
-            let after: Option<(i64, i64, Option<i64>, i64)> = sqlx::query_as(&format!(
+            let after: Option<(i64, i64, Option<i64>, i64)> = sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT tries, retry_at, refusal, added FROM {table} WHERE hash = ? AND size = ?"
-            ))
+            )))
             .bind(&file.hash.0[..])
             .bind(file.size as i64)
             .fetch_optional(&mut device.conn)
@@ -1191,9 +1191,9 @@ impl World {
         };
         let conn = &mut self.devices[d].conn;
         if books.is_empty() || rng.one_in(4) {
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO books (title, {field}) VALUES ('Middlemarch', ?)"
-            ))
+            )))
             .bind(value)
             .execute(conn)
             .await
@@ -1207,12 +1207,14 @@ impl World {
                 .unwrap();
         } else {
             let id = books[rng.below(books.len() as u64) as usize];
-            sqlx::query(&format!("UPDATE books SET {field} = ? WHERE id = ?"))
-                .bind(value)
-                .bind(id)
-                .execute(conn)
-                .await
-                .unwrap();
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE books SET {field} = ? WHERE id = ?"
+            )))
+            .bind(value)
+            .bind(id)
+            .execute(conn)
+            .await
+            .unwrap();
         }
     }
 
@@ -2130,7 +2132,7 @@ impl Device {
     }
 
     async fn run(&mut self, sql: &str, value: Option<FileRef>) {
-        sqlx::query(sql)
+        sqlx::query(AssertSqlSafe(sql))
             .bind(value.map(|f| f.encode()))
             .execute(&mut self.conn)
             .await
@@ -2742,6 +2744,82 @@ async fn a_write_after_the_state_was_read_keeps_the_settled_report_back() {
     assert_eq!((report.files.retired, report.files.settled), (1, None));
 }
 
+/// Carries a device's requests, and notes when the first query about files goes.
+struct Queried {
+    server: Arc<Server>,
+    seen: AtomicBool,
+}
+
+impl Transport for Queried {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if request.target.ends_with("/blobs/query") {
+            self.seen.store(true, Ordering::Relaxed);
+        }
+        self.server.send(request).await
+    }
+}
+
+/// An application that writes a row at its first turn after the query, on the sync's connection.
+struct WritesAfterTheQuery<'a> {
+    seen: &'a AtomicBool,
+    wrote: bool,
+}
+
+impl Apply for WritesAfterTheQuery<'_> {
+    async fn between(&mut self, conn: &mut SqliteConnection) -> Result<(), Error> {
+        if self.seen.load(Ordering::Relaxed) && !self.wrote {
+            sqlx::query("INSERT INTO books (title) VALUES ('Emma')")
+                .execute(conn)
+                .await?;
+            self.wrote = true;
+        }
+        Ok(())
+    }
+}
+
+/// So does a write the application makes on the sync's own connection, in a turn it is given
+/// between that read and the report; the next sync sends the write and reports.
+#[tokio::test]
+async fn a_write_made_in_between_after_the_state_was_read_keeps_the_settled_report_back() {
+    let mut w = library(None, 1019).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let one = w.keys.file_name_key().blob_id(&content(1).hash);
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+        Some(content(1)),
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    server.complete_directly(id, one);
+    a.run("UPDATE books SET cover = NULL", None).await;
+    let wire = Queried {
+        server: server.clone(),
+        seen: AtomicBool::new(false),
+    };
+    let mut writes = WritesAfterTheQuery {
+        seen: &wire.seen,
+        wrote: false,
+    };
+    let clock = || server.time();
+    let report = sync_with(
+        &mut a.conn,
+        &a.replica,
+        &wire,
+        &a.credentials,
+        clock,
+        &mut writes,
+    )
+    .await
+    .unwrap();
+    assert!(writes.wrote, "the application wrote after the query");
+    assert_eq!((report.files.retired, report.files.settled), (1, None));
+    let report = a.sync(&server).await.unwrap();
+    let head = server.log(id).len() as u64;
+    assert_eq!((report.sent > 0, report.files.settled), (true, Some(head)));
+}
+
 /// A fault stored by another connection after the state was read stops retiring and settling.
 #[tokio::test]
 async fn a_fault_stored_after_the_state_was_read_stops_retiring_and_settling() {
@@ -2838,6 +2916,38 @@ async fn resolving_a_fault_by_resending_everything_counts_as_having_skipped() {
         .unwrap();
     let report = a.sync(&server).await.unwrap();
     assert!(report.files.skipped, "{report:?}");
+}
+
+/// A server restored from a backup may hold a shorter log, and an older record of where each
+/// device settled. A device that resends everything into it reports where it settles in that log,
+/// below where it settled in the longer one, so that files retired since can be deleted.
+#[tokio::test]
+async fn a_device_settles_again_after_resending_into_a_shorter_log() {
+    let mut w = library(None, 1020).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let a = &mut w.devices[0];
+    for title in ["Middlemarch", "Emma", "Persuasion"] {
+        let sql = format!("INSERT INTO books (title) VALUES ('{title}')");
+        a.run(&sql, None).await;
+        a.sync(&server).await.unwrap();
+    }
+    let me = a.credentials.device_id();
+    assert_eq!(server.files(id).settled.get(&me), Some(&3));
+    server.roll_back(id, 1);
+    server.with(|s| {
+        let files = &mut s.libraries.get_mut(&id).unwrap().files;
+        files.settled.insert(me, 1);
+    });
+    assert!(matches!(a.sync(&server).await, Err(Error::LogFault(_))));
+    fongo_sync_client::resend_all(&mut a.conn, &a.replica, id)
+        .await
+        .unwrap();
+    let report = a.sync(&server).await.unwrap();
+    let head = server.log(id).len() as u64;
+    assert!(head < 3, "the log is still shorter than it was: {head}");
+    assert_eq!(report.files.settled, Some(head));
+    assert_eq!(server.files(id).settled.get(&me), Some(&head));
 }
 
 /// A server can allow more ids than fit comfortably in one request or
