@@ -566,7 +566,9 @@ impl<H: Hooks> Library<H> {
     /// Once this device was removed it is refused, as its syncs are
     /// ([`Standing::DeviceRemoved`] of the [`MembershipError::Client`]); see
     /// [`fongo_sync_client::list_devices`]. [`MembershipError::Off`] where the library does not
-    /// sync. Takes the turn and the sync lock as [`Library::sync`] does, so the credentials it
+    /// sync, and [`ClientError::MovedAway`] where a move stopped before its switch, as a sync
+    /// fails then, until [`Library::sync_stored`] or [`Library::finish_move`] finishes it. Takes
+    /// the turn and the sync lock as [`Library::sync`] does, so the credentials it
     /// asks with are of the library the device is on: [`MembershipError::Busy`] while another
     /// process syncs.
     ///
@@ -587,16 +589,26 @@ impl<H: Hooks> Library<H> {
     }
 
     /// The identity stored, of the library this one syncs with. Its caller holds the sync lock.
+    /// Where a move committed and stopped before its switch, the store holds the identity of the
+    /// library the database left: this fails as a sync with those credentials does, and leaves the
+    /// move to be finished by the caller, whose device ids, transport and schedule are of the old
+    /// library.
     async fn syncing_as<S: CredentialStore>(&self, store: &S) -> Result<Identity, MembershipError> {
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
         if !self.installed(&mut conn).await? {
             return Err(MembershipError::Off);
         }
-        store
+        let identity = store
             .load()
             .await
             .map_err(MembershipError::Store)?
-            .ok_or(MembershipError::NoIdentity)
+            .ok_or(MembershipError::NoIdentity)?;
+        // Asking for no files only checks, as every transfer does, that the database did not move.
+        let library = identity.credentials.library_id();
+        fongo_sync_client::recoverable_downloads(&mut conn, library, 0, None, 0)
+            .await
+            .map_err(MembershipError::Client)?;
+        Ok(identity)
     }
 
     /// Removes `device`, such as a lost phone, from the library this one syncs with, as the
@@ -611,7 +623,9 @@ impl<H: Hooks> Library<H> {
     /// A device may remove itself, and then keeps its rows, its identity and its record of the
     /// library; to go for good it removes itself first and then leaves ([`Library::leave`]), since
     /// a leave drops the credentials it asks with. [`MembershipError::Off`] where the library does
-    /// not sync. Takes the turn and the sync lock as [`Library::sync`] does.
+    /// not sync, and [`ClientError::MovedAway`] where a move stopped before its switch, as for
+    /// [`Library::list_devices`]: a device of the library left is not removed from there. Takes
+    /// the turn and the sync lock as [`Library::sync`] does.
     pub async fn remove_device<T: Transport, S: CredentialStore>(
         &self,
         transport: &T,
