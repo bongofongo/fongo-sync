@@ -12,9 +12,9 @@ use fongo_sync_client::protocol::api::{
     RetireBlobs, Route, Settled, SignedWrapKey, StoredBatch,
 };
 use fongo_sync_client::protocol::{
-    BlobId, DeviceId, HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, LibraryId,
-    LibraryKeys, ListedMemberProof, MemberProof, PROTOCOL_VERSION, RequestAuth, SEALED_CHUNK_LEN,
-    VerifyingKey, open, verify_envelope, verify_request,
+    BlobId, ContentHash, DeviceId, HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    LibraryId, LibraryKeys, ListedMemberProof, MemberProof, PROTOCOL_VERSION, RequestAuth,
+    SEALED_CHUNK_LEN, VerifyingKey, open, verify_envelope, verify_request,
 };
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
@@ -241,6 +241,7 @@ struct State {
 
     files: bool,
     removal: bool,
+    read_have: bool,
     max_batch_bytes: u64,
     max_devices: u32,
     page_batches: u32,
@@ -280,6 +281,7 @@ impl Default for State {
             clock: None,
             files: false,
             removal: false,
+            read_have: false,
             max_batch_bytes: 1 << 20,
             max_devices: 8,
             page_batches: 2,
@@ -332,11 +334,11 @@ struct Hold {
 /// the other choice. What it does not do: notifications, waits before deleting files (each
 /// [`TestServer::sweep`] is the wait passing), a limit on blob records, rate limits.
 ///
-/// By default it offers no files and no device removal, pages of two envelopes, envelopes of up
-/// to a mebibyte, eight devices a library, 64 distinct ids a list in a JSON body of at most
-/// 1024 bytes plus 67 for each, and reads the system clock. These are lower than a production
-/// server's, so that tests reach them with a few rows; a client keeps to whatever a server states,
-/// and one that does here does on a server with higher limits.
+/// By default it offers no files, no device removal and no conditional reads, pages of two
+/// envelopes, envelopes of up to a mebibyte, eight devices a library, 64 distinct ids a list in a
+/// JSON body of at most 1024 bytes plus 67 for each, and reads the system clock. These are lower
+/// than a production server's, so that tests reach them with a few rows; a client keeps to
+/// whatever a server states, and one that does here does on a server with higher limits.
 ///
 /// Counting: a request has *arrived* as soon as the transport is called, and is *a request* once
 /// it is past any hold, whether it is then answered, dropped or hung. "From now on" counts start
@@ -401,6 +403,12 @@ impl TestServer {
     /// Offers removing a device from now on, or no longer.
     pub fn offer_removal(&self, on: bool) {
         self.with(|s| s.removal = on);
+    }
+
+    /// Offers comparing the envelope at a reader's cursor itself
+    /// ([`Capabilities::read_have`]) from now on, or no longer.
+    pub fn offer_read_have(&self, on: bool) {
+        self.with(|s| s.read_have = on);
     }
 
     /// From now on a library is created only with an entitlement, and `token` is one the server
@@ -1077,6 +1085,7 @@ impl State {
             blob_wait_days: None,
             blob_incomplete_days: None,
             device_removal: self.removal,
+            read_have: self.read_have,
         }
     }
 
@@ -1232,6 +1241,9 @@ impl State {
                 self.device(request, id)?;
                 let read = ReadBatches::parse_query(query.unwrap_or(""))
                     .map_err(|_| ErrorCode::MalformedRequest)?;
+                if read.have.is_some() && !self.read_have {
+                    return Err(ErrorCode::MalformedRequest);
+                }
                 Ok(binary(self.page(id, &read).encode()))
             }
             (Route::RemoveDevice(_), _) if !self.removal => Err(ErrorCode::NotFound),
@@ -1384,7 +1396,14 @@ impl State {
             .min(self.page_batches) as usize;
         let log = &self.libraries[&id].log;
         let log = &log[..self.horizon.unwrap_or(log.len()).min(log.len())];
-        let after = usize::try_from(read.after).map_or(log.len(), |a| a.min(log.len()));
+        let matched = read.have.is_some_and(|have| {
+            let at = usize::try_from(read.after - 1).ok();
+            at.and_then(|at| log.get(at))
+                .is_some_and(|envelope| ContentHash::of(envelope).0 == have)
+        });
+        // Without the envelope the reader holds, the page it would get without naming it.
+        let back = u64::from(read.have.is_some() && !matched);
+        let after = usize::try_from(read.after - back).map_or(log.len(), |a| a.min(log.len()));
         let batches: Vec<StoredBatch> = log[after..]
             .iter()
             .take(limit)
@@ -1397,6 +1416,7 @@ impl State {
         BatchPage {
             more: after + batches.len() < log.len(),
             batches,
+            matched,
         }
     }
 

@@ -207,6 +207,7 @@ async fn stops_at_and_reads_on_from(later: Later) {
     let page = ReadBatches {
         after: 4,
         limit: Some(2),
+        have: None,
     }
     .target(id);
     let appends = server.count(Method::Post, &batches_path(id));
@@ -767,6 +768,7 @@ async fn a_stopped_sync_reads_the_envelope_at_its_cursor_and_one_more() {
         let read = ReadBatches {
             after: 0,
             limit: Some(2),
+            have: None,
         }
         .target(id);
         let reads: Vec<&String> = requests

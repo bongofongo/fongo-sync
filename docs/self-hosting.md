@@ -54,6 +54,7 @@ for example, is no route ([route.rs][route], `Route::parse`). All but the first 
 | `POST …/devices/remove` | device | `device_removal` | removes a device, possibly the sender |
 | `POST …/batches` | device | always | appends an envelope |
 | `GET …/batches?after=N&limit=M` | device | always | a page of the log |
+| `GET …/batches?after=N&limit=M&have=X` | device | `read_have` | the same, compared first with the envelope at N |
 | `POST …/batches/claiming` | device | `blobs` | appends an envelope and claims blobs in one step |
 | `GET …/notifications` | device | `notifications` | upgrades to a WebSocket |
 | `POST …/blobs/{id}` | device | `blobs` | begins or resumes an upload |
@@ -257,6 +258,7 @@ the start of every sync. Offering something obliges the server as follows.
 | `blob_wait_days` | least time from a retirement's arrival to the deletion | keep the file that long (U5) |
 | `blob_incomplete_days` | idle days after which an incomplete upload may be dropped | do not drop one sooner (U5) |
 | `device_removal` | absent means false | true: serve the removal route and refuse removed devices |
+| `read_have` | absent means false | true: compare the envelope at the reader's position when it asks ([Conditional reads](#conditional-reads)). False: refuse a query with `have` |
 
 An absent limit means unlimited or undisclosed. A server without a file store can serve libraries
 with `blobs` false, but then it has no status or entitlement route, so a subscription can be renewed
@@ -323,7 +325,8 @@ transaction that appends (*derived*).
 
 `after` is the last number the reader has; `limit` is at least 1 and optional. The query must be
 exactly `after=N` or `after=N&limit=M`, else `malformed_request` ([route.rs][route],
-`ReadBatches::parse_query`). The page is: format byte 1, a flag byte (1 if more follow, else 0), a
+`ReadBatches::parse_query`). A server that states `read_have` takes one more form,
+[below](#conditional-reads). The page is: format byte 1, a flag byte (1 if more follow, else 0), a
 LEB128 count, then for each envelope its number (8 bytes, big-endian), its LEB128 length and its
 bytes ([api][api], `BatchPage`).
 
@@ -338,6 +341,30 @@ bytes ([api][api], `BatchPage`).
 - A sync begins by reading the last envelope the device already has again ([sync.rs][sync], "What
   the server is relied on for"). An idle sync is therefore at least one
   unsigned and one signed request.
+
+### Conditional reads
+
+Optional, and worth offering: without it each sync, one with nothing to do included, downloads the
+last envelope its device already has, whole. With it the server compares hashes, and an idle sync
+gets a page of 3 bytes. A server that offers it states `read_have` and takes
+`after=N&limit=M&have=X`, in exactly that order, with N at least 1 and X the SHA-256 of an envelope
+as 64 lowercase hex digits ([api][api], "Conditional reads"; [route.rs][route],
+`ReadBatches::parse_query`):
+
+- If the envelope stored at N has the hash X, answer the page after N, with 2 added to the flag byte:
+  2 where it ends the log, 3 where more follow. With nothing after N that is the bytes `01 02 00`.
+- Otherwise, also where the log ends before N, answer byte for byte what `after=N-1&limit=M` would
+  get, without that flag. The device then finds for itself what is wrong with the log.
+- Compare with a hash computed from the envelope's bytes as they were stored, such as the one kept
+  to [recognise a copy](#the-same-envelope-twice), and never with one a reader sent. The answer then
+  needs no read of the envelope's body.
+- The log the comparison reads has to be as current as a page's: one that lags gives a log that
+  ends before N ([below](#what-a-server-may-never-do-to-the-log)).
+- Never set that flag in an answer to a query without `have`. A client takes such a page for
+  malformed.
+
+A server that does not state `read_have` refuses the query with `malformed_request`, as one written
+before it existed does. In Rust it has to do so itself, since `parse_query` reads all three forms.
 
 ### What a server may never do to the log
 
@@ -651,7 +678,8 @@ was skipped, with the reason. The checks cover:
 
 - requests: the capabilities, the order of the checks, signatures, nonces sent twice and at once,
   the skew, body limits and the error codes;
-- the log: numbering, appends at once, the same envelope twice, refused envelopes, and pages;
+- the log: numbering, appends at once, the same envelope twice, refused envelopes, pages, and
+  conditional reads where the capabilities offer them;
 - devices: adding, listing, the limit, removal, and what a removed device is refused;
 - two and three devices with SQLite databases that edit apart and converge;
 - files, where the capabilities offer them: uploads in chunks and whole, reading, queries, claims,

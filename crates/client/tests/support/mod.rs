@@ -30,6 +30,7 @@ use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, Method, Request, Response, SyncReport, Transport, TransportError, sync,
 };
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 
@@ -274,6 +275,7 @@ impl Server {
                     blob_wait_days: None,
                     blob_incomplete_days: None,
                     device_removal: false,
+                    read_have: false,
                 },
                 now: NOW,
                 libraries: HashMap::new(),
@@ -1507,13 +1509,24 @@ impl State {
                 }
                 let read = ReadBatches::parse_query(query.unwrap_or(""))
                     .map_err(|_| ErrorCode::MalformedRequest)?;
+                if read.have.is_some() && !self.caps.read_have {
+                    return Err(ErrorCode::MalformedRequest);
+                }
                 let limit = read
                     .limit
                     .unwrap_or(u32::MAX)
                     .min(self.caps.max_page_batches.unwrap_or(u32::MAX))
                     as usize;
                 let log = &self.libraries[&id].log;
-                let after = (read.after as usize).min(log.len());
+                let mut after = (read.after as usize).min(log.len());
+                let mut matched = false;
+                if let Some(have) = read.have {
+                    let held = log.get(read.after as usize - 1);
+                    matched = held.is_some_and(|e| <[u8; 32]>::from(Sha256::digest(e)) == have);
+                    if !matched {
+                        after = (read.after as usize - 1).min(log.len());
+                    }
+                }
                 let batches: Vec<StoredBatch> = log[after..]
                     .iter()
                     .take(limit)
@@ -1526,6 +1539,7 @@ impl State {
                 let page = BatchPage {
                     more: after + batches.len() < log.len(),
                     batches,
+                    matched,
                 };
                 let body = match self.tamper.as_mut() {
                     Some(tamper) => tamper(page),

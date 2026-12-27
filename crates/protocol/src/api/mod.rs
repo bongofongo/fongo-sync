@@ -34,7 +34,9 @@
 //! ([`BLOB_PATH`] to [`BLOBS_RETIRE_PATH`]), [`SETTLED_PATH`], [`STATUS_PATH`] and
 //! [`ENTITLEMENT_PATH`] are served, all together; [`Capabilities::device_removal`] says whether
 //! [`REMOVE_DEVICE_PATH`] is, and [`Capabilities::notifications`] whether [`NOTIFICATIONS_PATH`]
-//! is. A route that is not served answers [`ErrorCode::NotFound`].
+//! is. A route that is not served answers [`ErrorCode::NotFound`]. [`Capabilities::read_have`] says
+//! whether a read may carry [`ReadBatches::have`], as under [Conditional
+//! reads](self#conditional-reads).
 //!
 //! The batch routes, reading ([`BATCHES_PATH`] by `GET`) as well as appending, the blob routes,
 //! [`NOTIFICATIONS_PATH`], [`SETTLED_PATH`], [`STATUS_PATH`], [`ENTITLEMENT_PATH`] and
@@ -159,6 +161,27 @@
 //! [`ErrorCode::QuotaExceeded`], in an order this version does not fix. So `complete` of a blob
 //! with a chunk missing answers [`ErrorCode::BlobIncomplete`], and one whose stored chunks do not
 //! match the digest [`ErrorCode::BlobMismatch`], whether or not the library is entitled.
+//!
+//! # Conditional reads
+//!
+//! A device begins each sync by checking that the envelope at its cursor is still the one it read
+//! there. A plain read from one before the cursor returns that envelope whole, up to
+//! [`Capabilities::max_batch_bytes`] of it, each time. A server that states
+//! [`Capabilities::read_have`] compares instead: the device asks for what follows `after` and names
+//! in [`ReadBatches::have`] the SHA-256 of the envelope it holds as number `after`, as in
+//! `after=7&limit=256&have=<64 hex digits>`.
+//!
+//! - Where the server stores an envelope at `after` with that hash, it answers the page of the
+//!   envelopes that follow, with [`BatchPage::matched`] set. The page may be empty.
+//! - Otherwise, where the envelope there is another or the log ends before it, it answers byte for
+//!   byte the page that a read of `after - 1` with the same `limit` and no `have` gets, with
+//!   `matched` clear, and the device sees from it what is wrong.
+//!
+//! The hash a server compares with is one it computed itself from the bytes it stores, never one a
+//! device sent. It sets `matched` in no other answer, and a client takes a page with it for
+//! malformed where its request had no `have`. A server that does not state the capability refuses
+//! a query with `have` with [`ErrorCode::MalformedRequest`], as one from before it does, so a
+//! client sends `have` only where the capability is stated.
 //!
 //! # Deleted libraries
 //!
@@ -520,7 +543,7 @@ pub use error::{ErrorBody, ErrorCode};
 pub use notify::{CLOSE_DEVICE_REMOVED, CLOSE_SUPERSEDED, NOTIFICATION_FORMAT, Notification};
 pub use route::{MalformedQuery, Route};
 
-use crate::hex::{serde_key, serde_sig};
+use crate::hex::{serde_key, serde_optional_digest, serde_sig};
 use crate::keys::{DeviceId, LibraryId, LibraryKeys, WrapKey};
 use crate::member::{ListedMemberProof, MemberCheck, MemberProof};
 use crate::wire::{DecodeError, Reader, put_blob, put_varint};
@@ -580,6 +603,7 @@ const PROOF_LABEL: &[u8] = b"fongo-sync/v1/create-library\0";
 const WRAP_PROOF_LABEL: &[u8] = b"fongo-sync/v1/wrap-key\0";
 const PAGE_FORMAT: u8 = 1;
 const PAGE_MORE: u8 = 1;
+const PAGE_MATCHED: u8 = 1 << 1;
 
 /// [`DEVICES_PATH`] for one library.
 pub fn devices_path(library: LibraryId) -> String {
@@ -652,6 +676,10 @@ pub struct Capabilities {
     /// Whether [`REMOVE_DEVICE_PATH`] is served.
     #[serde(default, skip_serializing_if = "is_false")]
     pub device_removal: bool,
+    /// Whether a read may carry [`ReadBatches::have`]; see
+    /// [the module documentation](self#conditional-reads).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_have: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1133,11 +1161,23 @@ pub struct Appended {
 /// Query of a batch read: envelopes with sequence numbers greater than `after`, oldest first, at
 /// most `limit` of them (at least 1). Sent as [`ReadBatches::to_query`] and read with
 /// [`ReadBatches::parse_query`].
+///
+/// `have` makes the read conditional on the envelope at `after`, as under [Conditional
+/// reads](self#conditional-reads). It needs an `after` of at least 1 and a `limit`: the query of a
+/// read without them is one every server refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadBatches {
     pub after: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// SHA-256 of the envelope the reader holds as number `after`. Sent only to a server that
+    /// states [`Capabilities::read_have`].
+    #[serde(
+        default,
+        with = "serde_optional_digest",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub have: Option<[u8; 32]>,
 }
 
 /// One stored envelope.
@@ -1147,19 +1187,24 @@ pub struct StoredBatch {
     pub envelope: Vec<u8>,
 }
 
-/// A page of envelopes in sequence order. `more` says the server holds later ones.
+/// A page of envelopes in sequence order. `more` says the server holds later ones. `matched` says
+/// that the envelope at `after` is the one [`ReadBatches::have`] names, and that the page begins
+/// after it; it is set in no answer to a read without `have`.
 ///
-/// Bytes: format, flags (bit 0 is `more`), a LEB128 count, then per batch a big-endian u64
-/// sequence number and the envelope as LEB128 length then bytes.
+/// Bytes: format, flags (bit 0 is `more`, bit 1 is `matched`), a LEB128 count, then per batch a
+/// big-endian u64 sequence number and the envelope as LEB128 length then bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BatchPage {
     pub batches: Vec<StoredBatch>,
     pub more: bool,
+    pub matched: bool,
 }
 
 impl BatchPage {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![PAGE_FORMAT, if self.more { PAGE_MORE } else { 0 }];
+        let more = if self.more { PAGE_MORE } else { 0 };
+        let matched = if self.matched { PAGE_MATCHED } else { 0 };
+        let mut out = vec![PAGE_FORMAT, more | matched];
         put_varint(&mut out, self.batches.len() as u64);
         for batch in &self.batches {
             out.extend_from_slice(&batch.seq.to_be_bytes());
@@ -1178,7 +1223,7 @@ impl BatchPage {
             return Err(DecodeError::UnsupportedVersion(version));
         }
         let flags = r.u8()?;
-        if flags & !PAGE_MORE != 0 {
+        if flags & !(PAGE_MORE | PAGE_MATCHED) != 0 {
             return Err(DecodeError::UnsupportedFlags(flags));
         }
         let count = r.len(8 + 1)?;
@@ -1192,6 +1237,7 @@ impl BatchPage {
         Ok(BatchPage {
             batches,
             more: flags & PAGE_MORE != 0,
+            matched: flags & PAGE_MATCHED != 0,
         })
     }
 }
@@ -1444,6 +1490,7 @@ mod tests {
             blob_wait_days: None,
             blob_incomplete_days: None,
             device_removal: false,
+            read_have: false,
         };
         assert_eq!(
             serde_json::to_value(&caps).unwrap(),
@@ -1467,7 +1514,8 @@ mod tests {
             read,
             ReadBatches {
                 after: 7,
-                limit: None
+                limit: None,
+                have: None
             }
         );
         assert!(serde_json::from_value::<AddDevice>(json!({"device_key": "00"})).is_err());
@@ -1595,6 +1643,7 @@ mod tests {
                 envelope: vec![0xaa],
             }],
             more: true,
+            matched: false,
         };
         let bytes = page.encode();
         assert_eq!(bytes, [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0xaa]);
@@ -1605,7 +1654,7 @@ mod tests {
             BatchPage::decode(&other),
             Err(DecodeError::UnsupportedVersion(2))
         );
-        for flags in [0x02, 0x03, 0x80, 0xff] {
+        for flags in [0x04, 0x07, 0x80, 0xff] {
             let mut flagged = bytes.clone();
             flagged[1] = flags;
             assert_eq!(
@@ -1636,10 +1685,12 @@ mod tests {
         fn pages_round_trip(
             raw in proptest::collection::vec((any::<u64>(), proptest::collection::vec(any::<u8>(), 0..64)), 0..8),
             more in any::<bool>(),
+            matched in any::<bool>(),
         ) {
             let page = BatchPage {
                 batches: raw.into_iter().map(|(seq, envelope)| StoredBatch { seq, envelope }).collect(),
                 more,
+                matched,
             };
             let bytes = page.encode();
             prop_assert_eq!(BatchPage::decode(&bytes), Ok(page));
