@@ -1020,6 +1020,9 @@ impl Replica {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
                 let mut cx = Ctx::begin(db, &kernel)?;
+                // A write whatever the step finds: in a caller's deferred transaction it fails
+                // for the lock always, not only where there is something to remove.
+                db.pause_capture()?;
                 self.watch_files(&mut cx)?;
                 let mut purged = self.purge_in(&mut cx, before, from, rows.max(1))?;
                 purged.files = self.file_changes(&mut cx)?;

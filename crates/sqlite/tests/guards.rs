@@ -15,6 +15,7 @@ use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::Counted;
+use support::visits::Visits;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -2355,4 +2356,68 @@ async fn missing_replace_capture_requires_resume() {
         replica.resume(&mut c, Resume::Send).await.unwrap();
         assert!(!replica.suspended(&mut c).await.unwrap());
     }
+}
+
+/// The number `sql` answers.
+async fn number(conn: &mut SqliteConnection, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(conn).await.unwrap()
+}
+
+/// Opening again a database nothing has changed since, and collecting or applying nothing in it,
+/// changes no page: another connection's caches stay good, and the write-ahead log does not grow.
+/// Each reads the kernel's settings at once, not once for each thing recorded of each collection.
+#[tokio::test]
+async fn a_call_that_finds_nothing_to_do_writes_nothing() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("guards-unchanged-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for journal in ["delete", "wal"] {
+        let path = dir.join(format!("{journal}.db"));
+        let (mut a, mut b) = two_connections(&path, journal).await;
+        let replica = Replica::new(registry());
+        replica.install(&mut a).await.unwrap();
+        for sql in [
+            "INSERT INTO books (title, isbn) VALUES ('Middlemarch', '1')",
+            "INSERT INTO notes (book_id, body) VALUES (1, 'x')",
+        ] {
+            run(&mut a, sql).await;
+        }
+        replica.collect(&mut a).await.unwrap();
+        assert!(sends(&sent(&replica, &mut a).await, "Middlemarch"));
+        if journal == "wal" {
+            run(&mut a, "PRAGMA wal_checkpoint(TRUNCATE)").await;
+        }
+        for w in [
+            Writer::Install,
+            Writer::InstallStep,
+            Writer::Collect,
+            Writer::CollectStep,
+            Writer::Apply,
+        ] {
+            let before = number(&mut b, "PRAGMA data_version").await;
+            let changes = number(&mut a, "SELECT total_changes()").await;
+            let visits = Visits::watch(&mut a).await;
+            write(w, &replica, &mut a).await.unwrap();
+            let tally = visits.take();
+            let changed = number(&mut a, "SELECT total_changes()").await - changes;
+            let after = number(&mut b, "PRAGMA data_version").await;
+            let log = std::fs::metadata(dir.join("wal.db-wal")).map_or(0, |m| m.len());
+            let settings: Vec<(u64, String)> = tally
+                .0
+                .iter()
+                .filter(|(text, _)| text.contains("fongo_meta") && !text.starts_with("CREATE"))
+                .map(|(text, cost)| {
+                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    (cost.statements, text)
+                })
+                .collect();
+            let ran: u64 = settings.iter().map(|(n, _)| n).sum();
+            assert!(
+                before == after && log == 0 && changed == 0 && ran <= 4,
+                "{journal} {w:?}: data_version {before} to {after}, {log} bytes of log, {changed} \
+                 rows written, and {ran} statements on the settings:\n{settings:#?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -230,6 +230,11 @@ pub(crate) const WRITTEN: &str = "written";
 /// past it. Missing, or not an integer, it reads as 0.
 pub(crate) const EXAMINED: &str = "marks_examined";
 
+/// The `fongo_meta` key that has the capture triggers mark nothing while it holds 1: an
+/// operation's own writes to the application's tables are no edits. Set before the first of them
+/// and put back to 0 in the same transaction.
+pub(crate) const APPLYING: &str = "applying";
+
 /// What makes a kernel value one that may be a file reference: the condition of the indexes of
 /// such values in [`TABLES`], word for word, or a query naming it cannot use them.
 pub(crate) const MAY_NAME_A_FILE: &str = "is_ref = 0 AND value >= x'01' AND value < x'02'";

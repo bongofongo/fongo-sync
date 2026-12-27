@@ -146,10 +146,14 @@ impl Replica {
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
-        for r in db.query("SELECT collection, gid FROM main.fongo_held", &[])? {
+        let waiting = db.query("SELECT collection, gid FROM main.fongo_held", &[])?;
+        for r in &waiting {
             set.insert((as_text(&r[0])?.to_string(), as_gid(&r[1])?));
         }
-        db.exec("DELETE FROM main.fongo_held", &[])?;
+        // Emptying a table writes its page, even one that is empty.
+        if !waiting.is_empty() {
+            db.exec("DELETE FROM main.fongo_held", &[])?;
+        }
         set.retain(|(c, _)| self.registry.index(c).is_some());
         let mut held: BTreeSet<(String, Gid)> = BTreeSet::new();
         // Entities left as they are because a question about them has no answer within limits.

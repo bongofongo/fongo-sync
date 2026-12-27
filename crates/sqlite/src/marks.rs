@@ -79,9 +79,8 @@ pub(crate) fn examining(db: &Db, through: Option<&Place>) -> Result<()> {
     };
     db.exec(
         "INSERT INTO main.fongo_meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value = CASE
-            WHEN typeof(value) = 'integer' AND value >= excluded.value THEN value
-            ELSE excluded.value END",
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value
+            WHERE NOT (typeof(value) = 'integer' AND value >= excluded.value)",
         &[Value::Text(EXAMINED.into()), Value::Int(to)],
     )?;
     Ok(())
