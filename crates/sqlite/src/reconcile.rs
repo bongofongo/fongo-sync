@@ -18,6 +18,17 @@ use crate::replica::{Ctx, HeldReason, Replica, mapping, rows_of, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, where_key};
 
+/// SQLite's error with what was being done added to its message.
+fn ending(error: Error, doing: &str) -> Error {
+    match error {
+        Error::Sqlite { code, message } => Error::Sqlite {
+            code,
+            message: format!("{message}, {doing}"),
+        },
+        e => e,
+    }
+}
+
 /// A row in a plan: one the table holds, or one to insert for an entity.
 struct Slot {
     idx: usize,
@@ -43,16 +54,14 @@ impl Slot {
     /// at: the failure may be of something a trigger of the application's keeps, and its own
     /// message then names neither.
     fn write(&self, db: &Db, table: &str, sql: &str, params: &[Value]) -> Result<ApplicationWrite> {
-        db.write_application(sql, params).map_err(|e| match e {
-            Error::Sqlite { code, message } => Error::Sqlite {
-                code,
-                message: format!(
-                    "{message}, writing the row of `{table}` with sync ID {}",
-                    self.owner.unwrap_or(self.report).to_hex()
-                ),
-            },
-            e => e,
-        })
+        db.write_application(sql, params)
+            .map_err(|e| ending(e, &format!("writing {}", self.named(table))))
+    }
+
+    /// The row of `table`, as an error names it.
+    fn named(&self, table: &str) -> String {
+        let gid = self.owner.unwrap_or(self.report);
+        format!("the row of `{table}` with sync ID {}", gid.to_hex())
     }
 
     fn written(&self, cx: &mut Ctx, result: ApplicationWrite) -> bool {
@@ -1000,7 +1009,7 @@ impl Replica {
         if let (Some(kept), Some(gone), Key::Minted { .. }) =
             (kept.as_deref().and_then(local_of), local_of(&key), &c.key)
         {
-            self.repoint(db, idx, gone, kept)?;
+            self.repoint(db, idx, gone, kept, &rows.slots[i].named(&c.table))?;
         }
         // A row still named by another waits with it: a table's ON DELETE action would otherwise
         // remove or change, behind the kernel, a row whose own write was refused. A reference
@@ -1109,8 +1118,11 @@ impl Replica {
 
     /// Before a row a merge gave up is removed, moves to the row kept the rows that name it and
     /// that the kernel does not map (written here and not yet collected), and the rows of tables
-    /// outside the registry that the application declared, where their constraints allow.
-    fn repoint(&self, db: &Db, idx: usize, gone: i64, kept: i64) -> Result<()> {
+    /// outside the registry that the application declared, where their constraints allow. An
+    /// error that ends the operation says which table it was at and that `given_up` is the row
+    /// they named: those moved have no sync ID, or none yet.
+    fn repoint(&self, db: &Db, idx: usize, gone: i64, kept: i64, given_up: &str) -> Result<()> {
+        let moving = |table: &str| format!("moving rows of `{table}` that name {given_up}");
         for (referrer, field) in self.referring(idx) {
             let c = self.collection(referrer);
             db.write_application(
@@ -1126,7 +1138,8 @@ impl Replica {
                     Value::Int(gone),
                     Value::Text(c.name.clone()),
                 ],
-            )?;
+            )
+            .map_err(|e| ending(e, &moving(&c.table)))?;
         }
         for (table, column) in &self.collection(idx).local_dependents {
             db.write_application(
@@ -1136,7 +1149,8 @@ impl Replica {
                     col = quoted(column)
                 ),
                 &[Value::Int(kept), Value::Int(gone)],
-            )?;
+            )
+            .map_err(|e| ending(e, &moving(table)))?;
         }
         Ok(())
     }

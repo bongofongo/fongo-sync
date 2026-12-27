@@ -3766,6 +3766,79 @@ async fn a_trigger_rollback_while_repointing_stops_the_merge() {
     assert_eq!(peer.int("SELECT count(*) FROM items").await, 1);
 }
 
+/// Two items declared one, while rows name the one given up that no merge moves as a write of
+/// their own: a row of a table outside the registry, and a synced row not collected, as it cannot
+/// be sent. Where moving either fails in a trigger, the declaration ends with that error, which
+/// says what table was being written and names the row given up.
+#[tokio::test]
+async fn a_move_that_ends_a_merge_names_the_table_and_the_row_given_up() {
+    let mut peer = Peer::new(
+        &[
+            ITEMS[0],
+            "CREATE TABLE pins (item_id INTEGER REFERENCES items(id))",
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, item_id INTEGER REFERENCES items(id), body TEXT)",
+        ],
+        Registry::new(vec![
+            Collection::minted("items", "items", "id")
+                .field("code")
+                .field("title")
+                .local_dependent("pins", "item_id"),
+            Collection::minted("notes", "notes", "id")
+                .reference("item_id", "items")
+                .field("body"),
+        ])
+        .unwrap(),
+    )
+    .await;
+    for sql in [
+        "INSERT INTO items VALUES (1, 'a', 'one'), (2, 'b', 'two')",
+        "INSERT INTO pins VALUES (2)",
+        "INSERT INTO notes VALUES (1, 2, CAST(x'ff' AS TEXT))",
+    ] {
+        peer.run(sql).await;
+    }
+    peer.replica.collect(&mut peer.conn).await.unwrap();
+    let given_up = peer.gid("items", 2).await;
+    for table in ["pins", "notes"] {
+        peer.run(&format!(
+            "CREATE TRIGGER stop_move AFTER UPDATE ON {table}
+             BEGIN SELECT RAISE(FAIL, 'cancel move'); END"
+        ))
+        .await;
+        let error = peer
+            .replica
+            .declare_same(&mut peer.conn, "items", "[1]", "[2]")
+            .await
+            .unwrap_err();
+        let Error::Sqlite { code, message } = &error else {
+            panic!("{table}: {error:?}");
+        };
+        assert_eq!(*code, ffi::SQLITE_CONSTRAINT_TRIGGER, "{message}");
+        for part in [
+            "cancel move",
+            &format!("`{table}`"),
+            "`items`",
+            &given_up.to_hex(),
+        ] {
+            assert!(message.contains(part), "{table}, {part}: {message}");
+        }
+        let found = peer
+            .replica
+            .key_for_gid(&mut peer.conn, "items", given_up)
+            .await;
+        assert_eq!(found.unwrap().as_deref(), Some("[2]"), "{table}");
+        peer.run("DROP TRIGGER stop_move").await;
+    }
+    peer.replica
+        .declare_same(&mut peer.conn, "items", "[1]", "[2]")
+        .await
+        .unwrap();
+    for table in ["pins", "notes"] {
+        let named = peer.int(&format!("SELECT item_id FROM {table}")).await;
+        assert_eq!(named, 1, "{table}");
+    }
+}
+
 #[tokio::test]
 async fn a_unique_constraint_rollback_ends_the_callers_transaction() {
     let world = World::new(5);

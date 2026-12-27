@@ -5,7 +5,8 @@ pub enum Error {
     Sql(#[from] sqlx::Error),
     /// SQLite refused a statement; `code` is its extended result code. Where it was a write of a
     /// synced row, `message` ends with the table and the row's sync ID, which
-    /// [`crate::Replica::key_for_gid`] finds the row by.
+    /// [`crate::Replica::key_for_gid`] finds the row by. Where it moved the rows that name a row
+    /// a merge gives up, it ends with their table and the table and sync ID of the row given up.
     #[error("sqlite: {message} (code {code})")]
     Sqlite { code: i32, message: String },
     /// The registry cannot be used: it does not hold together, the tables cannot carry it, the
