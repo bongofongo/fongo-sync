@@ -337,11 +337,13 @@ impl Replica {
             s.doomed = true;
         }
 
-        let columns = tables::columns(db, &self.registry)?;
+        let mut columns = tables::columns(db, &self.registry)?;
         let pinning = !db
             .query("SELECT 1 FROM main.fongo_pins LIMIT 1", &[])?
             .is_empty();
         let mut planned = Vec::new();
+        // The target of each planned slot; a row to be removed has none.
+        let mut targets: HashMap<usize, Row> = HashMap::new();
         for ((idx, canon), (row, _)) in &wanted {
             let Some(row) = row else { continue };
             let i = row_for[&(*idx, *canon)];
@@ -399,6 +401,7 @@ impl Replica {
                 action: plan::write(Some(&target), image_rids.as_ref()),
                 image: image_rids,
             });
+            targets.insert(i, target);
         }
         for (idx, key) in doomed.keys() {
             let i = rows.existing(*idx, key);
@@ -413,34 +416,77 @@ impl Replica {
             });
         }
 
-        let plan = plan::order(&self.schema, &columns, &planned);
-        let mut failed: BTreeSet<usize> = BTreeSet::new();
-        let mut wrote = 0;
         // Each retry replans all held rows. Only the last plan explains what still waits.
         cx.hold_reasons.clear();
-        for (_, g) in &plan.stuck {
-            let Some(i) = slot_of(*g) else { continue };
-            rows.slots[i].note_hold(cx, HeldReason::ConstraintCycle);
-            failed.insert(i);
-            self.refused(db, &rows, i, &mut held)?;
-        }
-        for step in &plan.steps {
-            let Some(i) = slot_of(step.gid) else { continue };
-            if failed.contains(&i) {
-                continue;
-            }
-            let ok = match &step.action {
-                RowAction::Nothing => true,
-                RowAction::Insert(row) => self.insert(cx, &mut rows, i, row)?,
-                RowAction::Update(fields) => self.update(cx, &mut rows, i, fields)?,
-                RowAction::Delete => self.delete(cx, &mut rows, &row_for, i)?,
-            };
-            if ok {
-                wrote += usize::from(step.action != RowAction::Nothing);
-            } else {
+        let mut said = BTreeMap::new();
+        let mut wrote = 0;
+        let failed = loop {
+            let plan = plan::order(&self.schema, &columns, &planned);
+            let mut failed: BTreeSet<usize> = BTreeSet::new();
+            said.append(&mut cx.hold_reasons);
+            for (_, g) in &plan.stuck {
+                let Some(i) = slot_of(*g) else { continue };
+                // What SQLite said of the row in an earlier round says more than the cycle does.
+                let s = &rows.slots[i];
+                let reason = s.owner.and_then(|owner| said.get(&(s.idx, owner)));
+                s.note_hold(cx, reason.copied().unwrap_or(HeldReason::ConstraintCycle));
                 failed.insert(i);
-                self.refused(db, &rows, i, &mut held)?;
             }
+            let mut closed = false;
+            for step in &plan.steps {
+                let Some(i) = slot_of(step.gid) else { continue };
+                if failed.contains(&i) {
+                    continue;
+                }
+                let ok = match &step.action {
+                    RowAction::Nothing => true,
+                    RowAction::Insert(row) => self.insert(cx, &mut rows, i, row)?,
+                    RowAction::Update(fields) => self.update(cx, &mut rows, i, fields)?,
+                    RowAction::Delete => self.delete(cx, &mut rows, &row_for, i)?,
+                };
+                if ok {
+                    wrote += usize::from(step.action != RowAction::Nothing);
+                    continue;
+                }
+                failed.insert(i);
+                // The plan knows the columns that refuse NULL by themselves, not a CHECK or a
+                // trigger that refuses it for some rows. A row refused with NULLs the plan put
+                // in it may go in whole after the rows it waited on, one of them parked instead.
+                if step.parked
+                    && let RowAction::Insert(row) | RowAction::Update(row) = &step.action
+                    && let Some(target) = targets.get(&i)
+                {
+                    for (f, v) in row {
+                        let whole = target.get(f).unwrap_or(&Value::Null);
+                        if *v == Value::Null
+                            && *whole != Value::Null
+                            && columns.accepts_null(&step.collection, f)
+                        {
+                            columns = columns.not_null(&step.collection, f);
+                            closed = true;
+                        }
+                    }
+                }
+            }
+            // Each round but the last closes a column, so the columns bound the rounds, however
+            // many rows wait.
+            if !closed {
+                break failed;
+            }
+            planned.retain(|p| slot_of(p.gid).is_some_and(|i| failed.contains(&i)));
+            for p in &mut planned {
+                let Some(i) = slot_of(p.gid) else { continue };
+                let idx = rows.slots[i].idx;
+                p.image = self
+                    .load_image(db, &mut rows, i)?
+                    .map(|image| self.image_rids(&mut rows, idx, &image));
+                if let Some(target) = targets.get(&i) {
+                    p.action = plan::write(Some(target), p.image.as_ref());
+                }
+            }
+        };
+        for &i in &failed {
+            self.refused(db, &rows, i, &mut held)?;
         }
         for (c, g) in &held {
             db.exec(

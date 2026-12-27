@@ -7,7 +7,7 @@ mod support;
 use std::collections::BTreeSet;
 
 use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
-use fongo_sync_sqlite::{Collection, Registry, Resume};
+use fongo_sync_sqlite::{Applied, Collection, HeldReason, Registry, Resume};
 use support::peer::{Peer, later, make, same_everywhere, settle};
 
 fn change(collection: &str, gid: Gid, field: &str, value: Value, wall_ms: u64) -> Change {
@@ -4089,6 +4089,94 @@ async fn a_row_still_named_by_a_row_whose_write_was_refused_is_not_removed() {
             .await,
         ["first on Middlemarch"]
     );
+}
+
+// A cycle that goes in only from the side a CHECK allows.
+
+fn albums() -> Registry {
+    Registry::new(vec![
+        Collection::minted("owners", "owners", "id")
+            .field("name")
+            .field("bare")
+            .reference("cover_id", "photos"),
+        Collection::minted("photos", "photos", "id")
+            .field("title")
+            .field("orphan")
+            .owner("owner_id", "owners"),
+    ])
+    .unwrap()
+}
+
+/// Every owner has a cover, one of its own photos, so neither row can go in whole first. The
+/// tables say through `owners` and `photos` which of the two takes NULL in the meantime.
+async fn covers(owners: &str, photos: &str, bare: i64, orphan: i64) -> (Vec<Peer>, Applied) {
+    let owners = format!(
+        "CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT, bare INTEGER,
+                              cover_id INTEGER REFERENCES photos(id) ON DELETE SET NULL {owners})"
+    );
+    let photos = format!(
+        "CREATE TABLE photos (id INTEGER PRIMARY KEY, title TEXT, orphan INTEGER,
+                              owner_id INTEGER REFERENCES owners(id) ON DELETE CASCADE {photos})"
+    );
+    let mut hub = Vec::new();
+    let mut peers = make(2, &[&owners, &photos], albums).await;
+    peers[0].run("BEGIN").await;
+    peers[0].run("PRAGMA defer_foreign_keys = ON").await;
+    for i in 1..=5 {
+        peers[0]
+            .run(&format!(
+                "INSERT INTO owners VALUES ({i}, 'owner {i}', {bare}, {i})"
+            ))
+            .await;
+        peers[0]
+            .run(&format!(
+                "INSERT INTO photos VALUES ({i}, 'photo {i}', {orphan}, {i})"
+            ))
+            .await;
+    }
+    peers[0].run("COMMIT").await;
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    (peers, applied)
+}
+
+async fn covers_arrive(owners: &str, photos: &str, bare: i64, orphan: i64) {
+    let (mut peers, applied) = covers(owners, photos, bare, orphan).await;
+    assert!(applied.held.is_empty(), "{:#?}", applied.held);
+    let rows = "SELECT o.name || ' ' || p.title || ' ' || q.title FROM owners o
+                  JOIN photos p ON p.id = o.cover_id JOIN photos q ON q.owner_id = o.id
+                 ORDER BY 1";
+    let shown = same_everywhere(&mut peers, rows).await;
+    assert_eq!(shown.len(), 5, "{shown:?}");
+    assert_eq!(shown[0], "owner 1 photo 1 photo 1");
+}
+
+const COVER_NEEDED: &str = ", CHECK (cover_id IS NOT NULL OR bare = 1)";
+const OWNER_NEEDED: &str = ", CHECK (owner_id IS NOT NULL OR orphan = 1)";
+
+#[tokio::test]
+async fn an_owner_and_its_cover_arrive_where_a_check_lets_only_one_of_them_in_first() {
+    covers_arrive("", OWNER_NEEDED, 0, 0).await;
+    covers_arrive(COVER_NEEDED, "", 0, 0).await;
+    covers_arrive(COVER_NEEDED, OWNER_NEEDED, 1, 0).await;
+    covers_arrive(COVER_NEEDED, OWNER_NEEDED, 0, 1).await;
+}
+
+/// The rows are tried from both sides, so what SQLite said of the first is kept: the plan alone
+/// would call them all a cycle, and the CHECK is what the application can do something about.
+#[tokio::test]
+async fn a_cycle_no_side_of_which_a_check_lets_in_is_held_with_what_sqlite_said() {
+    let (mut peers, applied) = covers(COVER_NEEDED, OWNER_NEEDED, 0, 0).await;
+    assert_eq!(applied.waiting, 10);
+    let checked = HeldReason::Sqlite {
+        code: libsqlite3_sys::SQLITE_CONSTRAINT_CHECK,
+    };
+    for held in &applied.held {
+        assert_eq!(held.reason, Some(checked), "{held:?}");
+    }
+    assert_eq!(peers[1].int("SELECT count(*) FROM owners").await, 0);
+    let again = peers[1].apply(&[]).await;
+    assert_eq!(again.held, applied.held);
 }
 
 // What a deletion clears by itself.

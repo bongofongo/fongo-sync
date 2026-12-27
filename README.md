@@ -356,6 +356,10 @@ no owner to send. If its owner column refuses NULL, both replicas report the chi
 `Applied::held`. Assign it a different, existing owner on the replica that still has the row
 and sync again. Reusing the deleted owner's local id alone does not repair the reference.
 
+Rows that name each other go in with one of the references NULL at first. Where a `CHECK` or a
+trigger refuses that NULL in one of them, the other is tried so instead; rows no side of which
+can go in first wait, with the refusal's code as the reason where SQLite gave one.
+
 Even with foreign keys on, a move can wait if every possible first step would
 break a constraint. Suppose a book must have a shelf and each shelf must have a
 unique, non-NULL name. One device moves the book to a new shelf, deletes the
