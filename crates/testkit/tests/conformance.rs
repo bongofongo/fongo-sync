@@ -10,7 +10,7 @@ use fongo_sync_client::protocol::api::{
     RemoveDevice, Route, SignedWrapKey, StoredBatch,
 };
 use fongo_sync_client::protocol::{
-    HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    ContentHash, HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
 use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
 use fongo_sync_testkit::conformance::{Check, Options, Outcome, Report, check};
@@ -159,6 +159,12 @@ fn case(check: &'static str, fault: &'static str, rewrite: Rewrite) -> Case {
         server,
         rewrite,
     }
+}
+
+/// `case` with a server that does not offer to compare the envelope a reader names.
+fn without_read_have(case: Case) -> Case {
+    case.server.offer_read_have(false);
+    case
 }
 
 /// Runs the suite on each broken server; its check has to fail, with something to say.
@@ -525,10 +531,21 @@ fn conditional(request: &Request) -> Option<ReadBatches> {
         .filter(|r| r.have.is_some())
 }
 
+/// Whether `request` names the envelope that the log holds at its number.
+fn names_what_is_held(server: &TestServer, request: &Request) -> bool {
+    conditional(request).is_some_and(|read| {
+        let log = log_of(server, request);
+        let held = log.get(read.after as usize - 1);
+        held.is_some_and(|envelope| read.have == Some(ContentHash::of(envelope).0))
+    })
+}
+
 const MATCHED: &str =
     "a read that has the envelope at its number is matched and gets what follows it";
 const UNMATCHED: &str =
     "a read that has another envelope gets the page from one number before, byte for byte";
+const UNOFFERED: &str =
+    "a read with have is malformed_request where the capabilities do not offer read_have";
 const EVERY_DEVICE: &str =
     "envelopes are numbered 1, 2, 3 and read back at their numbers by every device";
 
@@ -768,6 +785,21 @@ fn broken_log_checks() -> Vec<Case> {
             "takes a hash in upper case",
             serves(MalformedRequest, |r| r.target.contains("have=0A")),
         ),
+        without_read_have(case(
+            UNOFFERED,
+            "passes over a have it does not offer to compare",
+            serves(MalformedRequest, |r| conditional(r).is_some()),
+        )),
+        without_read_have(case(
+            UNOFFERED,
+            "says that an envelope matched although it does not offer to compare it",
+            Box::new(|server, request, response| {
+                if names_what_is_held(server, request) {
+                    return answer(200, [1, 2, 0]);
+                }
+                response
+            }),
+        )),
         case(
             "what the log held stays at its number unchanged, for every device",
             "rewrites its first envelope once the log is long",

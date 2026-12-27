@@ -689,7 +689,7 @@ was skipped, with the reason. The checks cover:
 - requests: the capabilities, the order of the checks, signatures, nonces sent twice and at once,
   the skew, body limits and the error codes;
 - the log: numbering, appends at once, the same envelope twice, refused envelopes, pages, and
-  conditional reads where the capabilities offer them;
+  conditional reads where the capabilities offer them, or that they are refused where not;
 - devices: adding, listing, the limit, removal, and what a removed device is refused;
 - two and three devices with SQLite databases that edit apart and converge;
 - files, where the capabilities offer them: uploads in chunks and whole, reading, queries, claims,

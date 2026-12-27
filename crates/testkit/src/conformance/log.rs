@@ -155,6 +155,13 @@ pub(super) async fn run<T: Transport>(suite: &Suite<'_, T>, report: &mut Report)
         .await;
     report
         .run(
+            READING,
+            "a read with have is malformed_request where the capabilities do not offer read_have",
+            unoffered_have(suite, lib),
+        )
+        .await;
+    report
+        .run(
             NEVER,
             "what the log held stays at its number unchanged, for every device",
             unchanged(suite, lib, &early),
@@ -637,6 +644,33 @@ async fn malformed_have<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Ch
     ] {
         suite
             .ask("a read", lib.first.device(), get(format!("{path}?{query}")))
+            .await?
+            .refused(&[ErrorCode::MalformedRequest])?;
+    }
+    Ok(())
+}
+
+/// A server that passed over `have` would answer the page after the envelope it names, which a
+/// device cannot tell from a log that lost that envelope.
+async fn unoffered_have<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
+    if suite.caps.read_have {
+        return skipped("the capabilities offer read_have");
+    }
+    let log = log_with(suite, &lib.first, 1).await?;
+    for (what, have) in [
+        (
+            "a read with the hash of the last envelope",
+            hash(&log[log.len() - 1].envelope),
+        ),
+        ("a read with the hash of no envelope", [0; 32]),
+    ] {
+        let read = ReadBatches {
+            after: log.len() as u64,
+            limit: Some(1),
+            have: Some(have),
+        };
+        suite
+            .ask(what, lib.first.device(), get(read.target(lib.id)))
             .await?
             .refused(&[ErrorCode::MalformedRequest])?;
     }
