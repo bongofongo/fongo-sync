@@ -4722,6 +4722,67 @@ async fn a_thing_taken_out_of_a_box_its_deletion_made_again_stays_out() {
     }
 }
 
+/// Where the rows that name a deleted row are of its own table, one may itself be marked as going,
+/// by a deletion that was skipped. What the application then clears in it is its edit, and what
+/// the deletion of the row it names clears reads the same everywhere.
+#[tokio::test]
+async fn a_branch_whose_own_deletion_was_skipped_loses_its_parent() {
+    let schema = ["CREATE TABLE boxes (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        box_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL)"];
+    let nested = || {
+        Registry::new(vec![
+            Collection::minted("boxes", "boxes", "id")
+                .field("name")
+                .reference("box_id", "boxes"),
+        ])
+        .unwrap()
+    };
+    for by_hand in [false, true] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, nested).await;
+        peers[0]
+            .run("INSERT INTO boxes VALUES (1, 'old', NULL), (2, 'new', NULL), (3, 'cup', 1)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        if by_hand {
+            peers[1]
+                .run(
+                    "UPDATE boxes SET box_id = (SELECT id FROM boxes WHERE name = 'new')
+                      WHERE name = 'cup'",
+                )
+                .await;
+            later();
+        }
+        let a = &mut peers[0];
+        behind_the_kernels(
+            a,
+            "CREATE TRIGGER spare BEFORE DELETE ON boxes WHEN OLD.id = 3
+             BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .await;
+        a.run("DELETE FROM boxes WHERE id = 3").await;
+        if by_hand {
+            a.run("UPDATE boxes SET box_id = NULL WHERE id = 3").await;
+        }
+        a.run("DELETE FROM boxes WHERE id = 1").await;
+        a.run("DROP TRIGGER spare").await;
+        let sent = a.push(&mut hub).await;
+        // The mark of the skipped deletion ends as any write to the row does, so the NULL is sent.
+        assert_eq!(boxes_set(&sent), 1, "by hand {by_hand}: {sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        let rows = "SELECT b.name || ' in ' || COALESCE(p.name, 'none')
+                      FROM boxes b LEFT JOIN boxes p ON p.id = b.box_id ORDER BY 1";
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            ["cup in none", "new in none"],
+            "by hand {by_hand}"
+        );
+    }
+}
+
 /// SQLite may delete what a box holds, and what that holds, before it clears the other references
 /// to the box or after, by which table was made first. Either way it all follows the one deletion,
 /// also in a thing that names several of the rows that went.
@@ -4855,6 +4916,76 @@ async fn a_thing_taken_out_of_a_box_spared_within_anothers_deletion_stays_out() 
     settle(&mut peers, &mut hub).await;
     let rows = "SELECT name || (box_id IS NULL) || (spare_id IS NULL) FROM things";
     assert_eq!(same_everywhere(&mut peers, rows).await, ["cup11"]);
+}
+
+/// A box made at the id of a deleted one is another box: a thing put in it and taken out of it by
+/// hand was edited, though that box is deleted too before anything is collected, or after.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_made_again_and_deleted_again_stays_out() {
+    for collected in [false, true] {
+        let (mut peers, mut hub) = cup_moved_elsewhere().await;
+        let a = &mut peers[0];
+        a.run("DELETE FROM boxes WHERE id = 1").await;
+        a.run("INSERT INTO boxes VALUES (1, 'again')").await;
+        a.run("UPDATE things SET box_id = 1 WHERE name = 'cup'")
+            .await;
+        if collected {
+            settle(&mut peers, &mut hub).await;
+            later();
+            peers[1]
+                .run(
+                    "UPDATE things SET box_id = (SELECT id FROM boxes WHERE name = 'new')
+                      WHERE name = 'cup'",
+                )
+                .await;
+            later();
+        }
+        let a = &mut peers[0];
+        a.run("UPDATE things SET box_id = NULL WHERE name = 'cup'")
+            .await;
+        a.run("DELETE FROM boxes WHERE id = 1").await;
+        let sent = a.push(&mut hub).await;
+        assert_eq!(boxes_set(&sent), 1, "collected {collected}: {sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, PLACES).await,
+            ["cup in none", "jug in none"],
+            "collected {collected}"
+        );
+    }
+}
+
+/// A deletion rolled back leaves nothing that says the box went: what is taken out of it after is
+/// an edit, whether the box stays or is deleted then.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_whose_deletion_was_rolled_back_stays_out() {
+    for deleted in [false, true] {
+        let (mut peers, mut hub) = cup_moved_elsewhere().await;
+        let a = &mut peers[0];
+        for sql in [
+            "BEGIN",
+            "SAVEPOINT tried",
+            "DELETE FROM boxes WHERE id = 1",
+            "ROLLBACK TO tried",
+            "RELEASE tried",
+            "UPDATE things SET box_id = NULL WHERE name = 'cup'",
+        ] {
+            a.run(sql).await;
+        }
+        if deleted {
+            a.run("DELETE FROM boxes WHERE id = 1").await;
+        }
+        a.run("COMMIT").await;
+        let sent = a.push(&mut hub).await;
+        assert_eq!(boxes_set(&sent), 1, "deleted {deleted}: {sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        let jug = if deleted { "jug in none" } else { "jug in old" };
+        assert_eq!(
+            same_everywhere(&mut peers, PLACES).await,
+            ["cup in none", jug],
+            "deleted {deleted}"
+        );
+    }
 }
 
 /// What cleared a reference before the upgrade is not known, so it is sent, as it was before.
