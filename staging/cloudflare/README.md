@@ -9,9 +9,8 @@ commit `03f771f`: everything but notifications. That includes the conditional re
 device names the hash of the envelope at its cursor, and where the server stores that one it sends only
 what follows. It is plain JavaScript with no dependencies.
 
-**The server as of `f61a6dc` is deployed with each store. Both deployments passed the conformance
-suite, and devices synced through both.** The conditional read came after it, in `07c1bec`, and has
-run on this computer only. [What has been checked](#what-has-been-checked) says what that leaves open.
+**The server as of `982f74e`, conditional read included, is deployed with each store. Both
+deployments passed the conformance suite, and devices synced through both.** [What has been checked](#what-has-been-checked) says what that leaves open.
 
 | Path | What it is |
 |---|---|
@@ -361,7 +360,8 @@ On a computer with Node 26, on 24 to 27 December 2026:
   `read_have` skips them, as `f61a6dc` does, with 73 passed and 18 skipped.
 - **On Cloudflare itself**, deployed to `workers.dev` with Wrangler 4.177.0, once for each store:
   commit `6f707fc` on 26 December and `f61a6dc` on the 27th. Each time both passed: 73 passed, 0
-  failed, 15 skipped. The R2 deployment of the 26th was bound to a bucket named differently from the
+  failed, 15 skipped. `982f74e`, later on the 27th, with the suite that has the three checks of the
+  conditional read: 76 passed, 0 failed, 15 skipped, with each store. The R2 deployment of the 26th was bound to a bucket named differently from the
   one in `wrangler.r2.jsonc`. Cloudflare took the `exports` and `secrets.required` settings, and
   `workers.dev` let the client's `fongo-sync/0.1.0` user agent through. What the suite does not reach of
   the changes after `6f707fc`, such as the bounds on memory and on the time a body may take, is
@@ -369,7 +369,8 @@ On a computer with Node 26, on 24 to 27 December 2026:
 - **Devices that sync with each other**, with the harness's `sync` on 27 December, against `f61a6dc` on
   Cloudflare with each store and against the stand-ins with each: every phase passed in all four.
   Against `07c1bec`, with the client of `03f771f`, every phase passed with each store on the stand-ins
-  and under `wrangler dev --local`. The counts are below.
+  and under `wrangler dev --local`, and then against `982f74e` on Cloudflare with each store. The
+  counts are below.
 - On workerd on this computer, under `wrangler dev --local` 4.177.0, on 26 December. `6f707fc`: 72
   passed, 1 failed, 15 skipped with each store. A chunk longer than any can be got a reset connection
   instead of `too_large`, which was the development proxy's doing, since the deployment passed. This
@@ -379,10 +380,10 @@ On a computer with Node 26, on 24 to 27 December 2026:
 What the devices asked of the server on 27 December 2026. "Before" is `f61a6dc`, without the
 conditional read: its bytes were the same, to the byte, with both stores, on Cloudflare and on the
 stand-ins, and the last two columns are the seconds spent waiting for the answers of its two
-deployments, one run each. "Now" is `07c1bec`, **on this computer only until a deployment is measured**:
-the same with both stores, on the stand-ins and on workerd. Requests and bytes up did not change.
+deployments, one run each. "Now" is `07c1bec`, deployed as `982f74e`: the same, to the byte, with both
+stores, on the stand-ins, on workerd and on Cloudflare. Requests and bytes up did not change.
 
-| Phase | Requests | Bytes up | Bytes down, before | Bytes down, now (local) | `durable-object`, before | `r2`, before |
+| Phase | Requests | Bytes up | Bytes down, before | Bytes down, now | `durable-object`, before | `r2`, before |
 |---|---:|---:|---:|---:|---:|---:|
 | a. A creates the library | 3 | 743 | 1,101 | 1,135 | 0.5 | 0.3 |
 | a. A sends 200 rows | 4 | 85,806 | 294 | 311 | 0.2 | 0.5 |
