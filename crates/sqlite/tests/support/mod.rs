@@ -80,7 +80,10 @@ pub async fn uncleared_marks(conn: &mut SqliteConnection) {
         let old = format!("{}{}", &sql[..closing], &sql[marking..])
             .replace(", cleared)", ")")
             .replace(&format!("{written}, {written})"), &format!("{written})"))
-            .replace(", cleared = excluded.cleared", "");
+            .replace(
+                ", cleared = CASE WHEN cleared + seq < 0 THEN excluded.cleared END",
+                "",
+            );
         assert!(!old.contains("cleared"), "{old}");
         sqlx::query(AssertSqlSafe(old.as_str()))
             .execute(&mut *conn)

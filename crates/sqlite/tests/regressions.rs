@@ -4582,6 +4582,46 @@ async fn a_thing_taken_out_of_a_box_whose_deletion_was_skipped_stays_out() {
     }
 }
 
+/// A trigger of the application's made after the kernel's runs before the one that records a
+/// deletion, and may have put another box at the id by then. The things that name it are in the
+/// new box, and what is taken out of that is an edit.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_its_deletion_made_again_stays_out() {
+    for (taken_out, place) in [(false, "cup in inbox"), (true, "cup in none")] {
+        let (mut peers, mut hub) = cup_moved_elsewhere().await;
+        let a = &mut peers[0];
+        a.run(
+            "CREATE TRIGGER inbox AFTER DELETE ON boxes WHEN OLD.id = 1
+             BEGIN INSERT INTO boxes VALUES (1, 'inbox'); END",
+        )
+        .await;
+        a.run("PRAGMA foreign_keys = OFF").await;
+        a.run("DELETE FROM boxes WHERE id = 1").await;
+        if taken_out {
+            a.run("UPDATE things SET box_id = NULL").await;
+        }
+        a.run("DROP TRIGGER inbox").await;
+        a.run("PRAGMA foreign_keys = ON").await;
+        let sent = a.push(&mut hub).await;
+        assert_eq!(boxes_set(&sent), 2, "taken out {taken_out}: {sent:#?}");
+        let gone = sent
+            .iter()
+            .filter(|c| c.field == DELETED && c.value == Value::Int(1))
+            .count();
+        assert_eq!(gone, 1, "{sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        let jug = place.replace("cup", "jug");
+        assert_eq!(
+            same_everywhere(&mut peers, PLACES).await,
+            [place, jug.as_str()]
+        );
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT name FROM boxes ORDER BY name").await,
+            ["inbox", "new"]
+        );
+    }
+}
+
 /// What cleared a reference before the upgrade is not known, so it is sent, as it was before.
 #[tokio::test]
 async fn marks_made_before_an_upgrade_send_the_references_they_hold_cleared() {

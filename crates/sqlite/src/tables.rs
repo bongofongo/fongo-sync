@@ -618,7 +618,9 @@ pub(crate) fn triggers(
         // of what it says. Once the row is gone, the clearings numbered after that are taken to be
         // the removal's: one the application made after a removal that was skipped is numbered
         // before the next begins, and stays its edit. Until a row is written there again, the mark
-        // says by `cleared` that there is none.
+        // says by `cleared` that there is none. A trigger of the application's that runs before the
+        // last of these may have written one there already, which its mark says by a later number
+        // than the removal's.
         let began = format!(
             "(SELECT -cleared FROM fongo_dirty WHERE collection = '{name}' AND key = {old} AND {LEAVING})"
         );
@@ -636,7 +638,7 @@ pub(crate) fn triggers(
              INSERT INTO fongo_dirty (collection, key, at, gone, seq, cleared)
              VALUES ('{name}', {old}, {NOW}, {REMOVED}, {THIS_WRITE}, {THIS_WRITE})
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
-                gone = {REMOVED}, cleared = excluded.cleared; END"
+                gone = {REMOVED}, cleared = CASE WHEN {LEAVING} THEN excluded.cleared END; END"
         ));
     } else {
         capture.push(format!(
