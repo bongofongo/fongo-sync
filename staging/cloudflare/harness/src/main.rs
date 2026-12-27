@@ -4,8 +4,17 @@
 //! ```text
 //! fongo-sync-staging-check                  run the suite
 //! fongo-sync-staging-check sync             sync real devices with each other, and count it
+//! fongo-sync-staging-check pages            read a log of several pages
+//! fongo-sync-staging-check cut              break transfers off, and go on with them
+//! fongo-sync-staging-check writers          five devices that write at once for three minutes
+//! fongo-sync-staging-check scheduled        three devices that sync when the scheduler says so
+//! fongo-sync-staging-check lost <program>   what is left once R2 has lost an object
+//! fongo-sync-staging-check expiry           tokens that have run out
+//! fongo-sync-staging-check ended <library>  whether that library's time is up
 //! fongo-sync-staging-check token <library>  a token for that library id, good for an hour
 //! ```
+//!
+//! The scenarios print what each phase asked of the server. README.md says what each does.
 //!
 //! It reads `FONGO_STAGING_CREATE_KEY` (64 hex digits, the server's `STAGING_CREATE_KEY`) and,
 //! except for a token, `FONGO_STAGING_URL`. It never prints the key, and runs only against a server
@@ -15,6 +24,7 @@
 mod count;
 mod cut;
 mod device;
+mod expiry;
 mod lost;
 mod pages;
 mod phases;
@@ -209,6 +219,12 @@ async fn run() -> Result<bool, Failure> {
             };
             scenario(lost).await
         }
+        ["expiry"] => scenario(expiry::scenario).await,
+        ["ended", library] => {
+            let library = LibraryId::from_hex(library).ok_or("a library id is 32 hex digits")?;
+            let (server, _) = test_server().await?;
+            expiry::ended(&server, library).await
+        }
         ["pages"] => scenario(pages::scenario).await,
         ["token", library] => {
             let library = LibraryId::from_hex(library).ok_or("a library id is 32 hex digits")?;
@@ -216,7 +232,11 @@ async fn run() -> Result<bool, Failure> {
             println!("{}", token(&create_key()?, library, expires));
             Ok(true)
         }
-        _ => Err("usage: fongo-sync-staging-check [sync | token <library id>]".into()),
+        _ => Err(
+            "usage: fongo-sync-staging-check [sync | pages | cut | writers | scheduled | \
+                  lost <program> | expiry | ended <library id> | token <library id>]"
+                .into(),
+        ),
     }
 }
 
