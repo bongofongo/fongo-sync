@@ -10,10 +10,8 @@ device names the hash of the envelope at its cursor, and where the server stores
 what follows. It is plain JavaScript with no dependencies.
 
 **The server as of `982f74e`, conditional read included, is deployed with each store. Both
-deployments passed the conformance suite of `03f771f`, and devices synced through both.** The server
-has not changed since, but the suite has: the checks added up to `fa12c8e` were run on this computer
-only, not yet against the deployments. [What has been checked](#what-has-been-checked) says what that
-leaves open.
+deployments passed the conformance suite of `fa12c8e`, and devices synced through both.** The server
+has not changed since. [What has been checked](#what-has-been-checked) says what that leaves open.
 
 | Path | What it is |
 |---|---|
@@ -357,9 +355,9 @@ On a computer with Node 26, on 24 to 27 December 2026:
   changed since, are all caught, and so are 19 of 20 put into the conditional read. The one left
   showed a condition that decided nothing, which is gone. Another 26, put into what the newer checks
   of the conditional read ask about, are all caught; before there were tests for that, 13 were.
-- The conformance suite of `fa12c8e`, on this computer only, against the server as it is deployed: 79
-  passed, 0 failed, 16 skipped, with each store, on the stand-ins and on workerd under `wrangler dev
-  --local` 4.177.0. The server needed no change for it. Of its 95 checks four are new, all of the
+- The conformance suite of `fa12c8e`, against the server as it is deployed: 79 passed, 0 failed, 16
+  skipped, with each store, on the stand-ins, on workerd under `wrangler dev --local` 4.177.0, and
+  on 27 December against both deployments on Cloudflare. The server needed no change for it. Of its 95 checks four are new, all of the
   conditional read. Three passed: such a read is refused as any request is before anything is
   compared, a removed device's too, and a claiming append's envelope is matched at its number. The
   fourth is for a server that does not offer `read_have`, and is skipped here. The check of reads that
