@@ -13,6 +13,8 @@
 //! `Date` header tells it, so that this computer's clock decides no check.
 
 mod count;
+mod device;
+mod phases;
 mod sync;
 
 use std::process::ExitCode;
@@ -166,7 +168,7 @@ async fn run() -> Result<bool, Failure> {
         ["sync"] => {
             let key = create_key()?;
             let (server, clock) = test_server().await?;
-            sync::run(server.origin(), &key, clock).await
+            phases::run(server.origin(), &key, clock, sync::scenario).await
         }
         ["token", library] => {
             let library = LibraryId::from_hex(library).ok_or("a library id is 32 hex digits")?;
