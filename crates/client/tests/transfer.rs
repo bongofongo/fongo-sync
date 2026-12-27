@@ -14,10 +14,10 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, FileRefusal, FileStatus, FileStore, Method, PartialToken, Request,
-    Response, StoreError, SyncReport, TransferReport, Transport, create_library, download, fetch,
-    file_status, join_library, library_status, list_devices, may_drop, note_files,
-    queued_downloads_page, queued_uploads, queued_uploads_page, recoverable_downloads,
-    remove_device, sync, upload,
+    Response, StoreError, SyncReport, TransferReport, Transport, create_library,
+    create_library_with, download, fetch, file_status, join_library, library_status, list_devices,
+    may_drop, note_files, queued_downloads_page, queued_uploads, queued_uploads_page,
+    recoverable_downloads, remove_device, sync, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
@@ -2728,12 +2728,23 @@ fn chunk_posts(
 /// twice.
 #[tokio::test]
 async fn an_upload_cut_anywhere_finishes_with_the_honest_blob() {
+    // One library, on a new server each time, so that the file is hashed and sealed honestly once.
+    let made = Credentials::for_new_library().unwrap();
     for len in [700, 2 * FILE_CHUNK_LEN + 3] {
+        let data = bytes(50, len);
+        let file = FileRef::of(&data);
+        let whole = sealed(made.library(), file, &data, 0).1;
         for cut in CUTS {
             for n in 1.. {
-                let (server, [mut a, _b]) = blob_server().await;
-                let data = bytes(50, len);
-                let file = a.write("Middlemarch", "text", &data).await;
+                let server = Server::new();
+                server.set_blobs(true);
+                create_library_with(&server, &made, now).await.unwrap();
+                join_library(&server, &made.recovery_code(), now)
+                    .await
+                    .unwrap();
+                let mut a = Dev::new(made.clone()).await;
+                a.store.with(|s| s.held.insert(file, data.clone()));
+                a.book("Middlemarch", "text", file).await;
                 a.sync(&server).await.unwrap();
                 let store = a.store.clone();
                 if !cut_at(&server, &store, cut, n, a.upload(&server)).await {
@@ -2746,7 +2757,7 @@ async fn an_upload_cut_anywhere_finishes_with_the_honest_blob() {
                 assert!(complete(&server, &a, &file), "{len} {cut:?} {n}");
                 let library = a.credentials.library_id();
                 let stored = server.blob(library, id_of(&a, &file)).unwrap();
-                assert_eq!(stored.chunks, honest(&a, &data).chunks, "{cut:?} {n}");
+                assert_eq!(stored.chunks, whole.chunks, "{cut:?} {n}");
                 let posts = chunk_posts(&server, &a, &file);
                 assert!(posts.values().all(|&p| p <= 2), "{cut:?} {n} {posts:?}");
                 assert!(!matches!(
@@ -3966,13 +3977,15 @@ async fn a_download_or_fetch_cut_anywhere_finishes_with_the_files_bytes() {
         ("cover", 2 * FILE_CHUNK_LEN + 3),
         ("text", 900),
     ] {
+        // Uploaded once: each run is a new database and store of the second device's.
+        let (server, [mut a, joined]) = blob_server().await;
+        let data = bytes(51, len);
+        let file = a.write("Middlemarch", field, &data).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
         for cut in CUTS {
             for n in 1.. {
-                let (server, [mut a, mut b]) = blob_server().await;
-                let data = bytes(51, len);
-                let file = a.write("Middlemarch", field, &data).await;
-                a.sync(&server).await.unwrap();
-                a.upload(&server).await.unwrap();
+                let mut b = Dev::new(joined.credentials.clone()).await;
                 b.sync(&server).await.unwrap();
                 let store = b.store.clone();
                 let reached = if field == "text" {
@@ -3988,7 +4001,11 @@ async fn a_download_or_fetch_cut_anywhere_finishes_with_the_files_bytes() {
                     server.advance(86_400);
                     b.download(&server).await.unwrap();
                 }
-                assert_eq!(b.store.get(&file), Some(data), "{field} {len} {cut:?} {n}");
+                assert_eq!(
+                    b.store.get(&file).as_ref(),
+                    Some(&data),
+                    "{field} {len} {cut:?} {n}"
+                );
                 assert!(b.accepted().iter().all(|(_, right)| *right));
                 // A walk the cut met at the store queued the file to upload as well, since it
                 // could not tell whether the file was held; an upload finds it complete.
