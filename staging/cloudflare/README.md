@@ -5,11 +5,13 @@ server and must hold synthetic data only.** It deletes every library, files incl
 after its creation.
 
 It serves protocol version 1 as [docs/self-hosting.md](../../docs/self-hosting.md) describes it at
-commit `acc8853`: everything but notifications. It is plain JavaScript with no dependencies.
+commit `03f771f`: everything but notifications. That includes the conditional read, `read_have`: a
+device names the hash of the envelope at its cursor, and where the server stores that one it sends only
+what follows. It is plain JavaScript with no dependencies.
 
 **The server as of `f61a6dc` is deployed with each store. Both deployments passed the conformance
-suite, and devices synced through both.** [What has been checked](#what-has-been-checked) says what
-that leaves open.
+suite, and devices synced through both.** The conditional read came after it, in `07c1bec`, and has
+run on this computer only. [What has been checked](#what-has-been-checked) says what that leaves open.
 
 | Path | What it is |
 |---|---|
@@ -42,6 +44,10 @@ A library keeps the store it was made with. Every answer to `GET /v1/capabilitie
 With R2 a body is stored there first, under a key never used before, and only then does one transaction give
 it a number. That transaction checks again whatever may have changed meanwhile. A stop between the
 two leaves an object that nothing names, never a number without its envelope.
+
+The log's index keeps the SHA-256 of each envelope, worked out from its bytes when it was appended. An
+append sent again is known by it, and a conditional read is compared with it. So one that matches reads
+no body for the comparison, and with R2 a sync with nothing to do touches no object.
 
 **The body of a request refused before it was read is read and dropped first**: at most 8 MiB, for
 two seconds, or a quarter of one while nothing comes. On workerd, an object that answers while the
@@ -243,12 +249,12 @@ namespace is gone. The bucket is separate: empty it in the dashboard, and then d
 **There is no reliable spending cap for the R2 deployment.** Decide what to do about that before
 deploying; everything here is from Cloudflare's documentation as read on 24 December 2026.
 
-One run of the suite, counted on the local stand-ins, makes about 500 requests, 71 R2 writes and 532
-R2 reads, changes about 660 rows (Cloudflare counts index entries on top) and leaves 16 MB for seven
-days. Without R2 it changes about 740 rows and the 16 MB are in the Durable Objects. One run of `sync`
-makes 86 requests, 7 R2 writes and 29 R2 reads, changes about 100 rows and leaves 6.4 MB. That is far
-inside every free allowance. The risk is not the tests but strangers, mistakes and
-a leaked key.
+One run of the suite, counted on the local stand-ins, makes about 560 requests, 71 R2 writes and 875
+R2 reads, changes about 730 rows (Cloudflare counts index entries on top) and leaves 16 MB for seven
+days. Without R2 it changes about 800 rows and the 16 MB are in the Durable Objects. One run of `sync`
+makes 86 requests, 7 R2 writes and 14 R2 reads (29 before the conditional read), changes about 100 rows
+and leaves 6.4 MB. That is far inside every free allowance. The risk is not the tests but strangers,
+mistakes and a leaked key.
 
 What bounds what:
 
@@ -340,15 +346,19 @@ Controls against strangers, the most useful first:
 
 On a computer with Node 26, on 24 to 27 December 2026:
 
-- `npm test`: 141 tests, all passing, most of them once for each store. They cover the pinned byte
+- `npm test`: 149 tests, all passing, most of them once for each store. They cover the pinned byte
   layouts and what the suite cannot see from outside: the clock, stops between two writes, races,
   full logs and allowances, expiry, bodies that arrive slowly or never, and requests without a token.
 - Faults put into the server on purpose, one at a time. Of 150, the tests as they were caught 79.
   As they are now they catch 146; 24 of the faults had to be written anew, since the code they were
   in has changed. The four left change nothing that can be seen. Another 17, put into what was
-  changed since, are all caught.
-- The conformance suite of `acc8853`, through the real client and `HttpTransport` over plain HTTP on
-  loopback: 73 passed, 0 failed, 15 skipped, with each store.
+  changed since, are all caught, and so are 19 of 20 put into the conditional read. The one left
+  showed a condition that decided nothing, which is gone.
+- The conformance suite of `03f771f`, through the real client and `HttpTransport` over plain HTTP on
+  loopback, against `07c1bec`: 76 passed, 0 failed, 15 skipped, with each store. The three checks more
+  than in the suite of `acc8853`, which the lines below about `6f707fc` and `f61a6dc` are of, are those
+  of the conditional read: matched, not matched, and malformed. A server that does not state
+  `read_have` skips them, as `f61a6dc` does, with 73 passed and 18 skipped.
 - **On Cloudflare itself**, deployed to `workers.dev` with Wrangler 4.177.0, once for each store:
   commit `6f707fc` on 26 December and `f61a6dc` on the 27th. Each time both passed: 73 passed, 0
   failed, 15 skipped. The R2 deployment of the 26th was bound to a bucket named differently from the
@@ -358,42 +368,49 @@ On a computer with Node 26, on 24 to 27 December 2026:
   tested on the stand-ins only.
 - **Devices that sync with each other**, with the harness's `sync` on 27 December, against `f61a6dc` on
   Cloudflare with each store and against the stand-ins with each: every phase passed in all four.
-  The counts are below.
+  Against `07c1bec`, with the client of `03f771f`, every phase passed with each store on the stand-ins
+  and under `wrangler dev --local`. The counts are below.
 - On workerd on this computer, under `wrangler dev --local` 4.177.0, on 26 December. `6f707fc`: 72
   passed, 1 failed, 15 skipped with each store. A chunk longer than any can be got a reset connection
   instead of `too_large`, which was the development proxy's doing, since the deployment passed. This
-  version, on the 27th: 73 passed, 0 failed, 15 skipped with each store.
+  `f61a6dc`, on the 27th: 73 passed, 0 failed, 15 skipped with each store. `07c1bec`, the same day: 76
+  passed, 0 failed, 15 skipped with each store.
 
-What the devices asked of the server on 27 December 2026. Requests and bytes were the same, to the
-byte, with both stores, on Cloudflare and on the stand-ins. The last two columns are the seconds spent
-waiting for the answers of the two deployments, one run each:
+What the devices asked of the server on 27 December 2026. "Before" is `f61a6dc`, without the
+conditional read: its bytes were the same, to the byte, with both stores, on Cloudflare and on the
+stand-ins, and the last two columns are the seconds spent waiting for the answers of its two
+deployments, one run each. "Now" is `07c1bec`, **on this computer only until a deployment is measured**:
+the same with both stores, on the stand-ins and on workerd. Requests and bytes up did not change.
 
-| Phase | Requests | Bytes up | Bytes down | `durable-object` | `r2` |
-|---|---:|---:|---:|---:|---:|
-| a. A creates the library | 3 | 743 | 1,101 | 0.5 | 0.3 |
-| a. A sends 200 rows | 4 | 85,806 | 294 | 0.2 | 0.5 |
-| b. B joins and receives them | 7 | 394 | 88,606 | 0.4 | 0.4 |
-| b. B idle, the 200 rows last in the log | 2 | 0 | 86,093 | 0.1 | 0.2 |
-| c. concurrent edits on A and B, 6 syncs | 19 | 718 | 177,458 | 0.7 | 1.8 |
-| d. A sends a file's reference | 4 | 281 | 654 | 0.2 | 0.6 |
-| d. A uploads its 6 MiB | 6 | 6,291,716 | 352 | 1.0 | 1.9 |
-| d. B syncs and downloads it | 8 | 9 | 6,293,725 | 0.7 | 1.1 |
-| e. B deletes 20 notes and a folder, 4 syncs | 12 | 2,580 | 10,349 | 0.4 | 1.0 |
-| f. A idle | 2 | 0 | 2,857 | 0.1 | 0.1 |
-| f. B idle | 2 | 0 | 2,857 | 0.1 | 0.1 |
-| g. C joins and receives all rows | 7 | 394 | 92,990 | 0.3 | 0.6 |
-| g. C downloads the file | 4 | 0 | 6,291,845 | 0.7 | 0.9 |
-| h. A removes C | 2 | 45 | 1,709 | 0.1 | 0.1 |
-| h. C syncs and is refused | 2 | 0 | 368 | 0.1 | 0.1 |
-| all | 84 | 6,382,686 | 13,051,258 | 5.4 | 9.5 |
+| Phase | Requests | Bytes up | Bytes down, before | Bytes down, now (local) | `durable-object`, before | `r2`, before |
+|---|---:|---:|---:|---:|---:|---:|
+| a. A creates the library | 3 | 743 | 1,101 | 1,135 | 0.5 | 0.3 |
+| a. A sends 200 rows | 4 | 85,806 | 294 | 311 | 0.2 | 0.5 |
+| b. B joins and receives them | 7 | 394 | 88,606 | 88,657 | 0.4 | 0.4 |
+| b. B idle, the 200 rows last in the log | 2 | 0 | 86,093 | 302 | 0.1 | 0.2 |
+| c. concurrent edits on A and B, 6 syncs | 19 | 718 | 177,458 | 4,513 | 0.7 | 1.8 |
+| d. A sends a file's reference | 4 | 281 | 654 | 311 | 0.2 | 0.6 |
+| d. A uploads its 6 MiB | 6 | 6,291,716 | 352 | 369 | 1.0 | 1.9 |
+| d. B syncs and downloads it | 8 | 9 | 6,293,725 | 6,293,399 | 0.7 | 1.1 |
+| e. B deletes 20 notes and a folder, 4 syncs | 12 | 2,580 | 10,349 | 4,775 | 0.4 | 1.0 |
+| f. A idle | 2 | 0 | 2,857 | 302 | 0.1 | 0.1 |
+| f. B idle | 2 | 0 | 2,857 | 302 | 0.1 | 0.1 |
+| g. C joins and receives all rows | 7 | 394 | 92,990 | 93,041 | 0.3 | 0.6 |
+| g. C downloads the file | 4 | 0 | 6,291,845 | 6,291,862 | 0.7 | 0.9 |
+| h. A removes C | 2 | 45 | 1,709 | 1,726 | 0.1 | 0.1 |
+| h. C syncs and is refused | 2 | 0 | 368 | 385 | 0.1 | 0.1 |
+| all | 84 | 6,382,686 | 13,051,258 | 12,781,390 | 5.4 | 9.5 |
 
 **A sync with nothing to do makes two requests**: the capabilities, which the Worker answers alone, and
-a read of the log, which starts the Durable Object and with R2 is one read there. It sends no body.
-What it receives is 282 bytes and then the newest envelope, whole, since the client reads the one at
-its cursor again to see that the log is still the same. So it depends on the last change made: 2,857
-bytes after the deletions, 86,093 while the 200 rows were last, and up to about 1 MiB here for the largest
-envelope, in every idle sync of every device until something newer is sent. *Derived*: the 100,000
-requests a day of Workers Free are 50,000 idle syncs.
+a read of the log, which starts the Durable Object. It sends no body. It now receives 302 bytes,
+whatever was changed last: 299 of capabilities and a page of 3, and with R2 the read touches no object.
+Before, the page held the newest envelope, whole, which with R2 was a read there. It was 2,857 bytes
+after the deletions, 86,093 while the 200 rows were last, and up to about 1 MiB for the largest envelope
+here, in every idle sync of every device until something newer was sent. *Derived*: the 100,000
+requests a day of Workers Free are 50,000 idle syncs, as before.
+
+Since a read that matches does not look at the envelope's body, one that R2 has lost goes unnoticed
+until a device that does not have it asks for it.
 
 A reviewer that had not written the server, another instance of the same kind of AI model, read it
 against the contract and Cloudflare's documentation and tried to break it. It found a way to replay
@@ -403,7 +420,8 @@ such reviewer then read the whole, the second store included. It found that a fe
 blocked a library's appends for minutes, that a clock set back after nonces were cleared out let an
 old request in again, and that the bound on memory was for each library alone and left creates out.
 All of these are fixed, each with a test that failed before. **The fixes of the second review have
-had no review themselves.** None of this is a substitute for a review by a person.
+had no review themselves, nor has the conditional read.** None of this is a substitute for a review
+by a person.
 
 `local/platform.js` stands in for the platform. It follows the documentation, and so shares any
 misreading of it. Unproven on Cloudflare are alarms and with them the end of a library; memory, CPU
