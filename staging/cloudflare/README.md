@@ -9,9 +9,10 @@ commit `fa12c8e`: everything but notifications. That includes the conditional re
 device names the hash of the envelope at its cursor, and where the server stores that one it sends only
 what follows. It is plain JavaScript with no dependencies.
 
-**The server as of `982f74e`, conditional read included, is deployed with each store. Both
-deployments passed the conformance suite of `fa12c8e`, and devices synced through both.** The server
-has not changed since. [What has been checked](#what-has-been-checked) says what that leaves open.
+**The server as of `f4f0cbf` is deployed with each store. Both deployments passed the conformance
+suite of `fa12c8e`, which is that of `84df51f` too, and devices with the client of `84df51f` synced
+through both.** The server has not changed since. [What has been checked](#what-has-been-checked)
+says what that leaves open.
 
 | Path | What it is |
 |---|---|
@@ -47,7 +48,9 @@ two leaves an object that nothing names, never a number without its envelope.
 
 The log's index keeps the SHA-256 of each envelope, worked out from its bytes when it was appended. An
 append sent again is known by it, and a conditional read is compared with it. So one that matches reads
-no body for the comparison, and with R2 a sync with nothing to do touches no object.
+no body for the comparison, and with R2 a sync with nothing to do touches no object. An append sent
+again does ask the store whether the body is still there, with R2 by a `head`, and has it stored again
+where it is not; [below](#what-the-other-scenarios-showed), "A lost object".
 
 **The body of a request refused before it was read is read and dropped first**: at most 8 MiB, for
 two seconds, or a quarter of one while nothing comes. On workerd, an object that answers while the
@@ -138,8 +141,8 @@ fail as it does:
 | `pages` | A sends 99 envelopes while B is away; B comes back and C joins, 32 envelopes to a page; then six envelopes of 0.9 MB, of which 4 MiB make a page | 486 | 1 min |
 | `cut` | a file of four chunks, whose upload is broken off five times and its download four, each time at another point | 49 | 1 min |
 | `writers` | five devices edit the same rows and sync, all at once, for three minutes | 2,300 to 3,300 | 3 min |
-| `scheduled` | the scheduler of `fongo-sync-app` decides when three devices sync, while edits arrive for two minutes, until they agree, and for a minute after | 260 | 4½ min |
-| `lost <program>` | R2 loses an envelope and a file's chunk; needs `r2` and a way to delete objects, [below](#an-object-that-r2-lost) | 57 | 10 s |
+| `scheduled` | the scheduler of `fongo-sync-app` decides when three devices sync, while edits arrive for two minutes, until they agree, and for a minute after | 215 | 4½ min |
+| `lost <program>` | R2 loses an envelope between two others, which is then sent again by hand, and a file's chunk; needs `r2` and a way to delete objects, [below](#an-object-that-r2-lost) | 69 | 13 s |
 | `expiry` | creates with tokens that have run out, run out meanwhile, or are good for too long | 30 | 20 s |
 | `ended <library id>` | asks whether a library's time is up; exits with 0 if it is and 1 if not | 3 | |
 
@@ -303,7 +306,8 @@ deploying; everything here is from Cloudflare's documentation as read on 24 Dece
 One run of the suite, counted on the local stand-ins, makes about 590 requests, 74 R2 writes and 970
 R2 reads, changes about 760 rows (Cloudflare counts index entries on top) and leaves 16 MB for seven
 days. Without R2 it changes about 840 rows and the 16 MB are in the Durable Objects. One run of `sync`
-makes 86 requests, 7 R2 writes and 14 R2 reads (29 before the conditional read), changes about 100 rows
+makes 81 requests (86 with the client before `84df51f`), 7 R2 writes and 14 R2 reads (29 before the
+conditional read), changes about 100 rows
 and leaves 6.4 MB. That is far inside every free allowance. The risk is not the tests but strangers,
 mistakes and a leaked key.
 
@@ -397,7 +401,7 @@ Controls against strangers, the most useful first:
 
 On a computer with Node 26, on 24 to 27 December 2026:
 
-- `npm test`: 155 tests, all passing, most of them once for each store. They cover the pinned byte
+- `npm test`: 162 tests, all passing, most of them once for each store. They cover the pinned byte
   layouts and what the suite cannot see from outside: the clock, stops between two writes, races,
   full logs and allowances, expiry, bodies that arrive slowly or never, and requests without a token.
 - Faults put into the server on purpose, one at a time. Of 150, the tests as they were caught 79.
@@ -405,7 +409,9 @@ On a computer with Node 26, on 24 to 27 December 2026:
   in has changed. The four left change nothing that can be seen. Another 17, put into what was
   changed since, are all caught, and so are 19 of 20 put into the conditional read. The one left
   showed a condition that decided nothing, which is gone. Another 26, put into what the newer checks
-  of the conditional read ask about, are all caught; before there were tests for that, 13 were.
+  of the conditional read ask about, are all caught; before there were tests for that, 13 were. Of
+  seven put into what is done about a lost body, six are caught, one of them only once its test had
+  been made to hold an append half way; the seventh changes nothing that can be seen.
 - The conformance suite of `fa12c8e`, against the server as it is deployed: 79 passed, 0 failed, 16
   skipped, with each store, on the stand-ins, on workerd under `wrangler dev --local` 4.177.0, and
   on 27 December against both deployments on Cloudflare. The server needed no change for it. Of its 95 checks four are new, all of the
@@ -413,6 +419,9 @@ On a computer with Node 26, on 24 to 27 December 2026:
   compared, a removed device's too, and a claiming append's envelope is matched at its number. The
   fourth is for a server that does not offer `read_have`, and is skipped here. The check of reads that
   match now also holds their pages to `max_page_batches` and `max_page_bytes`.
+- The same suite against `f4f0cbf`, on 27 December: 79 passed, 0 failed, 16 skipped with each store, on
+  the stand-ins, on workerd and on both deployments on Cloudflare. So it was with `sync` and the client
+  of `84df51f`: every phase passed in all six, with the same requests and bytes.
 - The conformance suite of `03f771f`, through the real client and `HttpTransport` over plain HTTP on
   loopback, against `07c1bec`: 76 passed, 0 failed, 15 skipped, with each store. The three checks more
   than in the suite of `acc8853`, which the lines below about `6f707fc` and `f61a6dc` are of, are those
@@ -476,6 +485,38 @@ requests a day of Workers Free are 50,000 idle syncs, as before.
 Since a read that matches does not look at the envelope's body, one that R2 has lost goes unnoticed
 until a device that does not have it asks for it.
 
+**With the client of `84df51f`**, later the same day, against `f4f0cbf`. That client reports no `settled`
+while it knows of no file in the library, and remembers the device list with its credentials. Requests
+and bytes are the same with both stores, on the stand-ins, on workerd and on Cloudflare; the seconds are
+those spent waiting for the two deployments, one run each. "Before" is the table above.
+
+| Phase | Requests, before | Requests, now | Bytes up | Bytes down | `durable-object` | `r2` |
+|---|---:|---:|---:|---:|---:|---:|
+| a. A creates the library | 3 | 3 | 743 | 1,135 | 0.4 | 0.4 |
+| a. A sends 200 rows | 4 | 3 | 85,797 | 311 | 0.2 | 0.5 |
+| b. B joins and receives them | 7 | 6 | 385 | 88,657 | 0.3 | 0.5 |
+| b. B idle, the 200 rows last in the log | 2 | 2 | 0 | 302 | 0.1 | 0.1 |
+| c. concurrent edits on A and B, 6 syncs | 19 | 16 | 691 | 4,513 | 0.9 | 1.6 |
+| d. A sends a file's reference | 4 | 4 | 281 | 311 | 0.3 | 0.4 |
+| d. A uploads its 6 MiB | 6 | 6 | 6,291,716 | 369 | 1.7 | 1.9 |
+| d. B syncs and downloads it | 8 | 8 | 9 | 6,293,399 | 1.0 | 1.4 |
+| e. B deletes 20 notes and a folder, 4 syncs | 12 | 12 | 1,594 | 3,789 | 0.6 | 0.9 |
+| f. A idle | 2 | 2 | 0 | 302 | 0.1 | 0.1 |
+| f. B idle | 2 | 2 | 0 | 302 | 0.1 | 0.1 |
+| g. C joins and receives all rows | 7 | 7 | 394 | 92,055 | 0.5 | 0.6 |
+| g. C downloads the file | 4 | 4 | 0 | 6,291,862 | 0.7 | 1.1 |
+| h. A removes C | 2 | 2 | 45 | 1,726 | 0.1 | 0.1 |
+| h. C syncs and is refused | 2 | 2 | 0 | 385 | 0.1 | 0.1 |
+| all | 84 | 79 | 6,381,655 | 12,779,418 | 7.1 | 10.0 |
+
+All five requests saved are `settled` reports, of 9 bytes each, from before the library had a file; the
+other 986 bytes, once up and twice down, are those of the deletion that `fa12c8e` already saved. **The
+remembered device list saves nothing here**, nor for any application that syncs by its stored identity:
+`sync_stored` and `sync_stored_if_due` load the credentials from their store for each sync
+(`crates/app/src/moving.rs`, `sync_stored_held`), an `IdentityFile` reads them from bytes, and the list
+is not among the bytes. So each sync that receives another device's envelope asks for the list again. It
+helps where one `Credentials`, or its clone, is used for sync after sync.
+
 ### What the other scenarios showed
 
 On 27 December 2026, each with both stores, on the stand-ins and then on Cloudflare against `982f74e`
@@ -494,7 +535,8 @@ not meant to be, and none failed that was not cut. Seconds are of one run. Each 
 | | `r2` | 2,356 | 279,713 | 2,513,165 | 187 | 258 |
 | `scheduled` | `durable-object` | 261 | 17,389 | 106,661 | 269 | 13 |
 | | `r2` | 250 | 17,079 | 104,165 | 270 | 24 |
-| `lost` | `r2` | 57 | 306,660 | 12,449 | 10 | 6 |
+| `lost`, as it was then | `r2` | 57 | 306,660 | 12,449 | 10 | 6 |
+| `lost`, as it is, against `f4f0cbf` | `r2` | 69 | 307,659 | 18,091 | 13 | 8 |
 | `expiry` | `durable-object` | 30 | 3,894 | 7,574 | 19 | 2 |
 | | `r2` | 30 | 3,894 | 7,574 | 19 | 2 |
 
@@ -511,18 +553,44 @@ not meant to be, and none failed that was not cut. Seconds are of one run. Each 
   has no append that loses a race: the server numbers them as they come. All five held the same rows
   after two more syncs each. A sync that sends and receives takes five requests: the capabilities,
   the log, the device list, the append, and `settled`, which it reports without any file in the library.
+  With the client of `84df51f` it is four, without `settled`, as long as the library has no file; this
+  scenario was not run again with it.
 - **The scheduler.** With a sync 2 s after the last edit and every 15 s otherwise, 65 edits took 50
   syncs and 212 requests with `durable-object`, 47 and 201 with `r2`, and the devices agreed 13 s
   after the two minutes were over. A minute with nothing to do then cost the three 20 requests and 3,020 bytes. By
   the default policy, which syncs every 15 minutes, it cost 6 requests, one sync each as they opened.
   *Derived*: past that, 8 requests an hour for each device that stays open.
-- **A lost object.** The server answers `internal`, with status 500, for a page or a chunk whose body
-  is gone. After a lost envelope the device that had sent it noticed nothing and went on. One that
-  joined got no row, not even of the envelope beside it in the page; each of its four syncs failed,
-  and none sent its own edit. After a lost chunk the rows arrived and the file did not:
+- **The scheduler with the client of `84df51f`**, against `f4f0cbf`:
+
+  | | `durable-object`, before | now | `r2`, before | now |
+  |---|---:|---:|---:|---:|
+  | edits for two minutes: syncs | 50 | 49 | 47 | 47 |
+  | their requests | 212 | 168 | 201 | 164 |
+  | of these, the device list | | 33 | | 34 |
+  | a minute with nothing to do: syncs | 10 | 10 | 10 | 11 |
+  | their requests | 20 | 20 | 20 | 22 |
+  | the whole scenario: requests | 261 | 215 | 250 | 213 |
+  | bytes up | 17,389 | 16,826 | 17,079 | 16,680 |
+  | bytes down | 106,661 | 106,041 | 104,165 | 107,593 |
+
+  What was saved is again `settled`, of which not one was sent. The device list was fetched in two of
+  three syncs. *Derived*: that is each one that received something, for the reason given above, and a
+  scheduler that kept its credentials would ask for it a few times in all, some 30 requests fewer here.
+  A sync with nothing to do still takes two requests and 302 bytes.
+- **A lost object.** The server answers `internal`, with status 500, for a chunk whose body is gone and
+  for a page that would begin with such an envelope. Up to `982f74e` it did so for every page with one in
+  it, so that a device that joined got no row at all. Since `f4f0cbf` a page ends before the lost
+  envelope and says that more follow, which the contract allows; the device keeps what came before it,
+  and its next request is refused. On Cloudflare, with the second of three envelopes lost, the device
+  that had sent it noticed nothing and went on. One that joined got the row before it and nothing
+  after it; each of its four syncs failed, and none sent its own edit. **So a lost envelope still stops
+  every device that has not read past it, for good.** Since `f4f0cbf` the same envelope sent again is
+  stored again under its number, where before it was only answered with that number: the harness did so
+  by hand, and both devices then held every row. **Nothing in the client does it** (*derived*, from
+  reading it): a device sends an append again only where the answer to it was lost, and it reads the log
+  first, which fails at that envelope. After a lost chunk the rows arrived and the file did not:
   two downloads failed and the third set it aside to try later. The device that still had the file
-  did not send it again, as the server goes on counting it complete. **Nothing in the server or the
-  client repairs either** (*derived*, from reading them).
+  did not send it again, as the server goes on counting it complete; nothing repairs that either.
 - **Tokens.** One that has run out, or is good for more than a day, is refused with `not_entitled`,
   and the application is told that the subscription could not be confirmed. The library lives on
   after its token: this server never lapses one, so a library whose subscription ends is untested.
@@ -539,7 +607,7 @@ such reviewer then read the whole, the second store included. It found that a fe
 blocked a library's appends for minutes, that a clock set back after nonces were cleared out let an
 old request in again, and that the bound on memory was for each library alone and left creates out.
 All of these are fixed, each with a test that failed before. **The fixes of the second review have
-had no review themselves, nor has the conditional read.** None of this is a substitute for a review
+had no review themselves, nor has the conditional read or what is done about a lost body.** None of this is a substitute for a review
 by a person.
 
 `local/platform.js` stands in for the platform. It follows the documentation, and so shares any
