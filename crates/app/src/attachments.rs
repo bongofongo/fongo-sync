@@ -189,7 +189,10 @@ impl<H: Hooks> Library<H> {
 
     /// Uploads up to `max_files` due attachments after sync. See
     /// [`fongo_sync_client::upload`] for queue order and retry behavior.
-    /// The clock returns Unix seconds.
+    /// The clock returns Unix seconds. `credentials` are those of the identity in
+    /// the application's [`crate::CredentialStore`], loaded for each call: those
+    /// of a library this one has left or moved from are refused before the server
+    /// is asked.
     ///
     /// This, [`Self::download`] and [`Self::fetch`] use independent connections
     /// alongside sync. They return [`SyncError::Off`] before contacting the server
