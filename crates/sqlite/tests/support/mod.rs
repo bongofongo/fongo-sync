@@ -51,10 +51,47 @@ pub async fn lock(conn: &mut SqliteConnection) -> LockedSqliteHandle<'_> {
     conn.lock_handle().await.unwrap()
 }
 
+/// Takes the kernel's tables back to how layout 7 laid them down: marks that do not say whether
+/// a row's writes only cleared references, and update triggers that do not.
+pub async fn uncleared_marks(conn: &mut SqliteConnection) {
+    for t in rows(
+        conn,
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%, cleared)%'",
+        &[],
+    )
+    .await
+    {
+        let (Value::Text(name), Value::Text(sql)) = (&t[0], &t[1]) else {
+            panic!("a trigger without a name or text");
+        };
+        let case = sql.find(", CASE WHEN ").unwrap();
+        let end = " END)";
+        let after = case + sql[case..].find(end).unwrap() + end.len() - 1;
+        let old = format!("{}{}", &sql[..case], &sql[after..]).replace(", cleared)", ")");
+        let set = old.rfind(',').unwrap();
+        assert!(old[set..].contains("cleared = CASE"), "{old}");
+        let old = format!("{}; END", &old[..set]);
+        assert!(!old.contains("cleared"), "{old}");
+        for sql in [format!("DROP TRIGGER \"{name}\""), old] {
+            sqlx::query(AssertSqlSafe(sql.as_str()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+    }
+    for sql in [
+        "ALTER TABLE fongo_dirty DROP COLUMN cleared",
+        "UPDATE fongo_meta SET value = 7 WHERE key = 'layout'",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.unwrap();
+    }
+}
+
 /// Takes the kernel's tables back to how layout 5 laid them down, which an older layout's
 /// downgrade starts from: marks without the number of their write, indexed by time, and capture
 /// triggers that number none. The layout recorded is left for the caller to set.
 pub async fn unnumbered_marks(conn: &mut SqliteConnection) {
+    uncleared_marks(conn).await;
     one_update_trigger(conn).await;
     let triggers = rows(
         conn,

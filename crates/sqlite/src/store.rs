@@ -13,7 +13,7 @@ use crate::db::{Db, as_gid, as_text, loaded, stored};
 use crate::error::{Error, Result};
 use crate::tables::{KERNEL_VARIABLES, LEAVES};
 
-/// The kernel's own tables. Layout 7, the tables of layout 6: facts as `source::admit` keeps them, a row image and the
+/// The kernel's own tables. Layout 8: facts as `source::admit` keeps them, a row image and the
 /// entity each local row stands for, the rows written since the last collect with the number of
 /// each one's last write, what waits, the rows a first install found that it has not adopted
 /// yet, and indexes of the values kept that may be file references.
@@ -65,7 +65,7 @@ use crate::tables::{KERNEL_VARIABLES, LEAVES};
 ///
 /// # Upgrades
 ///
-/// Layouts 3, 4, 5 and 6 are upgraded in place by the next install or suspend, in its transaction.
+/// Layouts 3 to 7 are upgraded in place by the next install or suspend, in its transaction.
 /// Layout 3 gains the empty `fongo_found` table; layouts 3 and 4 gain the indexes of values that
 /// may name files, and the column `shown` of `fongo_pins` with its index, filled from the rows by
 /// that install, or by the resume after that suspend (and by the suspend itself where the tables
@@ -77,20 +77,23 @@ use crate::tables::{KERNEL_VARIABLES, LEAVES};
 /// past the greatest number, and the install puts back every capture trigger, now numbering writes.
 /// Every install also puts [`WRITTEN`] back past every mark and past [`EXAMINED`] if it was lost
 /// or is not an integer.
-/// Every upgrade also records, for each collection the tables hold anything of, that the keys a
-/// build of the earlier layout kept, under a SQLite writing reals otherwise than the kernel, are
+/// Layouts 3 to 7 gain the column `cleared` of `fongo_dirty`, NULL in every mark there is: what
+/// cleared a reference before the upgrade is not known, so it is sent as it was. The install puts
+/// back the capture triggers, which fill it.
+/// Every upgrade from before layout 7 also records, for each collection the tables hold anything
+/// of, that the keys a build of the earlier layout kept, under a SQLite writing reals otherwise than the kernel, are
 /// still to be moved, which the first install, resume, collect or apply under a SQLite writing
-/// them as the kernel does, whose registry holds the collection, then does once (`rekey`); layout
-/// 6 gains nothing else. Everything else is kept as it was. The move is one way: a build of layout
-/// 3 or 4 refuses to install over layout 7, as over any layout it does not know. It must: its
+/// them as the kernel does, whose registry holds the collection, then does once (`rekey`).
+/// Everything else is kept as it was. The move is one way: a build of layout
+/// 3 or 4 refuses to install over layout 8, as over any layout it does not know. It must: its
 /// capture triggers would mark rows without a number; besides, the registry recorded with found
 /// rows (`found_registry`) may hold a field of the file kind, which a build of layout 3 or 4 cannot
 /// read, and pins it would write leave `shown` empty. A build of layout 3 or 4 calling `collect` or
 /// `apply` without installing first is not refused; an application installs at every open. A build
-/// of layout 5 or 6 refuses every call on layout 7, changing nothing, so none keeps a store under
-/// its own keys after this build has moved them. This build refuses every call on a later layout,
-/// and every call but an install, a resume, a suspend, an uninstall or asking whether capture is
-/// suspended on layouts 3, 4, 5 and 6.
+/// of layout 5, 6 or 7 refuses every call on layout 8, changing nothing, so none keeps a store
+/// under its own keys after this build has moved them, or lays triggers that leave `cleared` out.
+/// This build refuses every call on a later layout, and every call but an install, a resume, a suspend, an uninstall or asking whether capture is
+/// suspended on layouts 3 to 7.
 pub(crate) const TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS main.fongo_meta (key TEXT PRIMARY KEY, value)",
     // The smallest clock among a gid's facts in each collection.
@@ -143,12 +146,16 @@ pub(crate) const TABLES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS main.fongo_ids_local ON fongo_ids (collection, local)",
     // A row marked as written since the last collect: when the clock read at its last write,
     // and `seq`, the number of that write (see [`WRITTEN`]); 0 for a row found at a first install.
+    // `cleared` is `seq` while every write since the last collect only cleared references whose
+    // targets were gone, as `ON DELETE SET NULL` does (see `tables::triggers`): any other write
+    // gives the row another number, so nothing needs to reset it.
     "CREATE TABLE IF NOT EXISTS main.fongo_dirty (
         collection TEXT NOT NULL,
         key TEXT NOT NULL,
         at INTEGER NOT NULL,
         gone INTEGER NOT NULL DEFAULT 0,
         seq INTEGER NOT NULL,
+        cleared INTEGER,
         PRIMARY KEY (collection, key))",
     // The order rows are collected in, so a bounded step reads only the rows it takes.
     "CREATE INDEX IF NOT EXISTS main.fongo_dirty_order ON fongo_dirty (seq, collection, key)",
@@ -205,10 +212,10 @@ pub(crate) const TABLES: &[&str] = &[
         PRIMARY KEY (collection, gid, field))",
 ];
 
-pub(crate) const LAYOUT: i64 = 7;
+pub(crate) const LAYOUT: i64 = 8;
 
 /// Earlier layouts the next install upgrades in place, adding what `TABLES` adds.
-pub(crate) const UPGRADES: &[i64] = &[3, 4, 5, 6];
+pub(crate) const UPGRADES: &[i64] = &[3, 4, 5, 6, 7];
 
 /// The `fongo_meta` key that counts the writes the capture triggers mark: each one adds one and
 /// stamps the row it marks with the count, in the transaction of the write; an update adds two,
@@ -286,7 +293,7 @@ pub(crate) fn kernel_tables() -> impl Iterator<Item = &'static str> {
 }
 
 /// The table layout 4 added to layout 3; layout 5 added indexes and a column of `fongo_pins`;
-/// layout 6 the column `seq` of `fongo_dirty`; layout 7 nothing.
+/// layout 6 the column `seq` of `fongo_dirty`; layout 7 nothing; layout 8 its column `cleared`.
 const ADDED: &str = "fongo_found";
 
 /// The suffixes of the capture triggers named `fongo_<collection>_<suffix>`; the fourth, for a

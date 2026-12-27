@@ -409,7 +409,52 @@ pub(crate) fn natural_key(db: &Db, c: &Collection, values: &[Value]) -> Result<O
     Ok((key.len() <= db.length_limit()).then_some(key))
 }
 
-pub(crate) fn triggers(c: &Collection, conflicts: Option<&str>) -> Vec<String> {
+/// Whether an update did nothing but clear references whose targets are gone, in SQL, for the
+/// trigger of an update that keeps its row's key; `None` for a collection with no reference to
+/// clear. SQLite runs `ON DELETE SET NULL` once the target has left its table, while an
+/// application that clears a reference and then deletes its target clears it first. A target may
+/// be gone only for a moment, as where `REPLACE` writes a row at its own key, so this alone does
+/// not say that it was deleted. The test an ordinary update fails comes first.
+fn only_cleared(registry: &Registry, c: &Collection) -> Option<String> {
+    let mut any = Vec::new();
+    let mut all = Vec::new();
+    for f in &c.fields {
+        let column = quoted(&f.name);
+        if c.key_columns().contains(&f.name.as_str()) {
+            continue;
+        }
+        let target = match &f.kind {
+            Kind::Ref {
+                collection,
+                owned: false,
+            } => registry
+                .index(collection)
+                .map(|t| &registry.collections()[t]),
+            _ => None,
+        };
+        match target.map(|t| (&t.table, &t.key)) {
+            Some((table, Key::Minted { column: id })) => {
+                any.push(format!(
+                    "(NEW.{column} IS NULL AND OLD.{column} IS NOT NULL)"
+                ));
+                all.push(format!(
+                    "(NEW.{column} IS OLD.{column} OR (NEW.{column} IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM {} WHERE {} = OLD.{column})))",
+                    quoted(table),
+                    quoted(id)
+                ));
+            }
+            _ => all.push(format!("NEW.{column} IS OLD.{column}")),
+        }
+    }
+    (!any.is_empty()).then(|| format!("({}) AND {}", any.join(" OR "), all.join(" AND ")))
+}
+
+pub(crate) fn triggers(
+    registry: &Registry,
+    c: &Collection,
+    conflicts: Option<&str>,
+) -> Vec<String> {
     let name = &c.name;
     let table = quoted(&c.table);
     let old = key_json(c, "OLD.");
@@ -463,6 +508,17 @@ pub(crate) fn triggers(c: &Collection, conflicts: Option<&str>) -> Vec<String> {
         "INSERT INTO fongo_dirty (collection, key, at, seq) VALUES ('{name}', {new}, {NOW}, {THIS_WRITE})
          ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq;"
     );
+    // A row marked by any other write since the last collect stays one, whatever clears its
+    // references after.
+    let kept = match only_cleared(registry, c) {
+        None => stamp.clone(),
+        Some(only) => format!(
+            "INSERT INTO fongo_dirty (collection, key, at, seq, cleared)
+             VALUES ('{name}', {new}, {NOW}, {THIS_WRITE}, CASE WHEN {only} THEN {THIS_WRITE} END)
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                cleared = CASE WHEN cleared = seq THEN excluded.cleared END;"
+        ),
+    };
     // A minted row at another id is another entity however it came there, and the mark of the id
     // it reaches is only stamped. A natural row that comes back to the key it was collected at
     // is the entity it was, and one that reaches a key another row was collected at is a new
@@ -503,7 +559,7 @@ pub(crate) fn triggers(c: &Collection, conflicts: Option<&str>) -> Vec<String> {
         ),
         format!(
             "CREATE TRIGGER fongo_{name}_au AFTER UPDATE OF {} ON {table} {QUIET} AND {stays}
-             BEGIN {COUNT_UPDATE}; {stamp} END",
+             BEGIN {COUNT_UPDATE}; {kept} END",
             watched.join(", ")
         ),
         format!(
@@ -859,8 +915,8 @@ pub(crate) struct CapturePlan {
 }
 
 impl CapturePlan {
-    pub(crate) fn triggers(&self, c: &Collection) -> Vec<String> {
-        triggers(c, self.probes.get(&c.name).map(String::as_str))
+    pub(crate) fn triggers(&self, registry: &Registry, c: &Collection) -> Vec<String> {
+        triggers(registry, c, self.probes.get(&c.name).map(String::as_str))
     }
 }
 

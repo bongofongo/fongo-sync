@@ -14,7 +14,12 @@
 //!
 //! In the other direction, every value the application wrote must be sent, and once everything
 //! is exchanged, held in the merged state at the clock it was sent with or a later one
-//! ([`Writes::kept`]).
+//! ([`Writes::kept`]). One value in a table is no write of the application's and need not be sent,
+//! though it may be: the NULL in a reference that does not own its row, where the row it named at
+//! the last kernel step has been deleted since, and had left its table when the reference was last
+//! changed. That is what `ON DELETE SET NULL` does. A reference cleared while its target is still
+//! there must be sent, also where the target is deleted next, and so must one whose target is
+//! there again without having been deleted, as after a `REPLACE` at its key.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -183,11 +188,11 @@ fn gone_for_good(merge: &model::Merge, m: &model::Entity) -> bool {
 
 /// Triggers that log each row made at a key and each field set, whoever does it: a field set
 /// back to the value it had, such as a reference to a row at a reused local id, leaves no trace
-/// in the table.
+/// in the table. `orphaned` says of a reference set to NULL that the row it named was gone.
 async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
     for sql in [
         "CREATE TABLE IF NOT EXISTS witness_made (collection TEXT, key TEXT, moved INTEGER)",
-        "CREATE TABLE IF NOT EXISTS witness_set (collection TEXT, key TEXT, field TEXT)",
+        "CREATE TABLE IF NOT EXISTS witness_set (collection TEXT, key TEXT, field TEXT, orphaned INTEGER)",
         "CREATE TABLE IF NOT EXISTS witness_left (collection TEXT, key TEXT)",
     ] {
         sqlx::query(sql).execute(&mut *conn).await.unwrap();
@@ -223,8 +228,26 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
             .iter()
             .map(|f| {
                 let column = quoted(&f.name);
+                let target = match &f.kind {
+                    Kind::Ref {
+                        collection,
+                        owned: false,
+                    } => replica
+                        .registry()
+                        .collections()
+                        .iter()
+                        .find(|t| t.name == *collection),
+                    _ => None,
+                };
+                let orphaned = target.map_or("0".to_string(), |t| {
+                    format!(
+                        "NEW.{column} IS NULL AND NOT EXISTS (SELECT 1 FROM {} WHERE {} = OLD.{column})",
+                        quoted(&t.table),
+                        quoted(&key_columns(t)[0])
+                    )
+                });
                 format!(
-                    "INSERT INTO witness_set SELECT '{}', {new}, '{}'
+                    "INSERT INTO witness_set SELECT '{}', {new}, '{}', {orphaned}
                       WHERE OLD.{column} IS NOT NEW.{column};",
                     c.name, f.name
                 )
@@ -321,6 +344,18 @@ impl Writes {
                 .or_default()
                 .insert(text(&row[2]));
         }
+        // References last changed by being set to NULL once the row they named was gone.
+        let orphaned: BTreeSet<(String, String, String)> = rows(
+            conn,
+            "SELECT collection, key, field FROM witness_set AS s WHERE orphaned
+                AND NOT EXISTS (SELECT 1 FROM witness_set AS t WHERE t.rowid > s.rowid
+                    AND (t.collection, t.key, t.field) = (s.collection, s.key, s.field))",
+            &[],
+        )
+        .await
+        .iter()
+        .map(|row| (text(&row[0]), text(&row[1]), text(&row[2])))
+        .collect();
         // Rows made since the last step: the kernel has not yet given them an entity, so what
         // it maps their keys to is not what a reference to them names.
         let fresh: BTreeSet<&(String, String)> = current
@@ -357,6 +392,26 @@ impl Writes {
                 };
                 if changed {
                     let cell = (at.0.clone(), at.1.clone(), f.name.clone());
+                    // Nobody wrote the NULL of a reference that only went with its target.
+                    if let (
+                        Value::Null,
+                        Some(Value::Int(local)),
+                        Kind::Ref {
+                            collection: t,
+                            owned: false,
+                        },
+                    ) = (&value, old.map(held), &f.kind)
+                        && orphaned.contains(&cell)
+                    {
+                        let named = (t.clone(), format!("[{local}]"));
+                        if self.after.contains_key(&named)
+                            && (!current.contains_key(&named) || remade.contains(&named))
+                        {
+                            self.owed.remove(&cell);
+                            self.named.remove(&cell);
+                            continue;
+                        }
+                    }
                     // With foreign keys off a write can name a row deleted before this
                     // collect. The receiver must get NULL for an edit away from a live
                     // target. On a new row or an already NULL field there is no edit.

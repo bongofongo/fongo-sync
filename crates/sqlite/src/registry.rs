@@ -356,7 +356,9 @@ impl Collection {
         self
     }
 
-    /// A reference that goes null when its target is deleted (`ON DELETE SET NULL`).
+    /// A reference that goes null when its target is deleted (`ON DELETE SET NULL`). A NULL
+    /// written once the target is gone is not sent, as the deletion has the reference read null
+    /// on every replica, unless the row was also written otherwise since the last collect.
     pub fn reference(self, name: &str, collection: &str) -> Collection {
         self.refer(name, collection, false)
     }

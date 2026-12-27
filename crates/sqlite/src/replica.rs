@@ -1081,7 +1081,7 @@ impl Replica {
                 let mut stale_collections = Vec::new();
                 for c in self.registry.collections() {
                     if plan
-                        .triggers(c)
+                        .triggers(&self.registry, c)
                         .iter()
                         .any(|sql| !texts.contains(sql.as_str()))
                     {
@@ -2286,7 +2286,7 @@ impl Replica {
     /// possible writes, so they fill gaps in a library but never overwrite it. Refuses a
     /// registry whose tables lack a column it names, or whose natural key columns accept NULL,
     /// and kernel tables of a layout it cannot upgrade, which [`Replica::uninstall`] removes;
-    /// layouts 3 to 6 are upgraded in place. Where there are no kernel tables, the client's own
+    /// layouts 3 to 7 are upgraded in place. Where there are no kernel tables, the client's own
     /// tables (named `fongo_client_...`) are removed first: they describe a state that is gone.
     /// Refuses with [`Error::Suspended`] while capture is
     /// suspended: only [`Replica::resume`] puts the triggers back then, having compared the
@@ -2415,7 +2415,7 @@ impl Replica {
                 Some((_, Some(only))) => only.contains(&idx),
                 None => false,
             };
-            let capture = plan.triggers(c);
+            let capture = plan.triggers(&self.registry, c);
             // Each definition includes its trigger name and target table.
             let laid = capture.iter().all(|sql| texts.contains(sql.as_str()));
             if matches!(c.key, Key::Natural { .. }) && !compared && !laid {
@@ -2653,11 +2653,13 @@ impl Replica {
         if matches!(state, State::Older(_)) {
             self.show_pins(db)?;
             number_marks(db)?;
+            tell_cleared(db)?;
         }
         for sql in TABLES {
             db.exec(sql, &[])?;
         }
-        if matches!(state, State::Older(_)) {
+        // Layout 7 was the first no build kept other keys in.
+        if matches!(state, State::Older(found) if found < 7) {
             rekey::upgraded(db)?;
         }
         count_past_marks(db)?;
@@ -3297,14 +3299,15 @@ impl Replica {
         let mut session = ev.session(&facts);
         // What was written while capture was off is in no known order, and after everything
         // captured: its rows share one number, past every mark. A row a trigger marked keeps
-        // its place among the writes captured.
+        // its place among the writes captured, but may have been written otherwise since.
         let written = Value::Int(tables::next_write(db)?);
         let mark = |collection: &str, key: &str, removed: bool| {
             db.exec(
                 &format!(
                     "INSERT INTO main.fongo_dirty (collection, key, at, gone, seq)
                      VALUES (?1, ?2, {NOW}, ?3, ?4)
-                     ON CONFLICT (collection, key) DO UPDATE SET gone = max(gone, excluded.gone)"
+                     ON CONFLICT (collection, key) DO UPDATE SET gone = max(gone, excluded.gone),
+                        cleared = NULL"
                 ),
                 &[
                     Value::Text(collection.into()),
@@ -3546,7 +3549,8 @@ impl Replica {
     ///
     /// A step takes more than `rows` where rows it takes depend on later ones: a row naming
     /// one made since, made again, or removed, and written again later; rows naming a row the
-    /// step makes again; what a removed owner owned, written later; rows found to be one; and a
+    /// step makes again; what a removed owner owned, written later; the removal of a row whose
+    /// `ON DELETE SET NULL` cleared a reference; rows found to be one; and a
     /// row made again later at an id named by a row the step writes or removes; and an edit to a
     /// record several entities make one, with a later row deciding which of them is live, such as
     /// the removal of what one of them belongs to. Most of these are
@@ -4993,6 +4997,27 @@ fn number_marks(db: &Db) -> Result<()> {
                         END AS seq
                    FROM main.fongo_dirty) AS numbered
           WHERE fongo_dirty.rowid = numbered.id",
+        &[],
+    )?;
+    Ok(())
+}
+
+/// Gives the marks of an older layout the column that says a row's writes only cleared
+/// references to rows gone, saying so of none.
+fn tell_cleared(db: &Db) -> Result<()> {
+    let columns = db.query(
+        "SELECT name FROM main.pragma_table_info('fongo_dirty', 'main')",
+        &[],
+    )?;
+    if columns.is_empty()
+        || columns
+            .iter()
+            .any(|r| r[0] == Value::Text("cleared".into()))
+    {
+        return Ok(());
+    }
+    db.exec(
+        "ALTER TABLE main.fongo_dirty ADD COLUMN cleared INTEGER",
         &[],
     )?;
     Ok(())

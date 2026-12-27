@@ -222,10 +222,10 @@ written again. The rows found
 in a collection's tables when it is first installed in steps are recorded by that install and
 adopted by the steps after it, in batches, as a whole install at that moment would adopt them;
 what the application writes meanwhile is collected after them as its edits. The kernel's tables
-are of layout 7: a build of layout 3 or 4 refuses to install over them and one of layout 5 or 6
-refuses every call on them, and this one upgrades layouts 3, 4, 5 and 6 in place at its next
+are of layout 8: a build of layout 3 or 4 refuses to install over them and one of layout 5, 6 or 7
+refuses every call on them, and this one upgrades layouts 3 to 7 in place at its next
 install or suspend. Every call reads the layout first: this build refuses tables of a later
-layout in every call, and layouts 3 to 6 in every call but `install`, `install_step`,
+layout in every call, and layouts 3 to 7 in every call but `install`, `install_step`,
 `resume`, `suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that
 needs them fails with `Error::NotInstalled`, and with some of them missing every call but
 `uninstall` fails with `Error::Corrupt`. `Replica::installed_state` says which of these the
@@ -338,6 +338,14 @@ sends NULL. Leaving it unchanged while editing another field sends no write to t
 so a reassignment on another replica still takes effect.
 Older builds could leave the id in the row and its stored image. If the id has already been
 reused, the kernel cannot tell whether the application meant to name the new row.
+
+A `reference` whose target is deleted reads as NULL on every device: the deletion says so, and the
+NULL that `ON DELETE SET NULL`, or a trigger that does the same, leaves in the rows that named the
+target is not sent. So a row that another device moved to a new target around the same time keeps
+the move, whichever was made first. Clearing a reference while its target is still there is an edit
+and is sent, also just before you delete the target. If you also wrote the row in any other way
+since the last collect, the NULL is sent with that and competes with a move by clock. A bounded
+step takes every row a deletion cleared together with the deletion.
 
 If another row in a registered table still points to a row sync needs to
 delete, the deletion waits with `HeldReason::StillReferenced`. This keeps

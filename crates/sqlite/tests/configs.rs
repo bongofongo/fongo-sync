@@ -3529,19 +3529,29 @@ async fn nothing_more_to_send(peers: &mut [Peer]) {
     }
 }
 
+/// The deletion is all that is sent. The trigger clears the reference once the book is gone, which
+/// is what `ON DELETE SET NULL` does, so the NULL is no edit of its own: every replica reads a
+/// reference to a deleted row as NULL, whether or not it has a trigger that would clear it.
 #[tokio::test]
 async fn what_a_trigger_writes_with_the_application_s_delete_is_sent_once() {
     let world = World::new(71);
     let mut hub = Vec::new();
     let mut peers = filed_peers(&world, &mut hub).await;
+    peers[2].run("DROP TRIGGER files_loose").await;
     peers[0].run("DELETE FROM books WHERE title = 'A'").await;
     let sent = peers[0].push(&mut hub).await;
-    assert_eq!(
-        brief(&sent),
-        ["books $deleted Int(1)", "files book_id Null"]
-    );
+    assert_eq!(brief(&sent), ["books $deleted Int(1)"]);
     peers[1].apply(&sent).await;
     backwards_twice(&mut peers[2], &sent).await;
+    // The row itself holds NULL, not an id that names nothing.
+    for (i, peer) in peers.iter_mut().enumerate() {
+        assert_eq!(
+            peer.lines("SELECT sha || ' ' || (book_id IS NULL) FROM files ORDER BY 1")
+                .await,
+            ["x 1", "y 0"],
+            "peer {i}"
+        );
+    }
     nothing_more_to_send(&mut peers).await;
     assert_eq!(
         same_everywhere(&mut peers, FILED_ROWS).await,
