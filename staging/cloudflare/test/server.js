@@ -690,25 +690,43 @@ export function testServer(store) {
     assert.equal(stored(member.server), 0);
   });
 
-  test("a page whose bodies cannot all be read is refused, not shortened", async () => {
-    const member = await Member.create(await serverWith());
-    for (let i = 0; i < 3; i++) await member.append();
-    const [{ object: key }] = member.rows("SELECT object FROM log WHERE seq = 2");
+  /** The body the log names at `seq`: `lose()` deletes it, and `put(bytes)` puts others there. */
+  function bodyAt(member, seq) {
+    const [{ object: key }] = member.rows("SELECT object FROM log WHERE seq = ?", seq);
     const { BODIES } = member.server.env;
-    const put = (bytes) => {
-      if (isR2) return BODIES.objects.set(key, bytes);
-      return member.rows("INSERT OR REPLACE INTO bodies VALUES (?, 0, ?)", key, bytes.slice().buffer);
+    const lose = () => {
+      if (isR2) BODIES.objects.delete(key);
+      else member.rows("DELETE FROM bodies WHERE key = ?", key);
     };
-    const bytes = isR2
-      ? BODIES.objects.get(key)
-      : new Uint8Array(member.rows("SELECT bytes FROM bodies WHERE key = ?", key)[0].bytes);
-    if (isR2) BODIES.objects.delete(key);
-    else member.rows("DELETE FROM bodies WHERE key = ?", key);
-    await refusedWith(await member.get("batches?after=0"), "internal");
-    put(bytes.slice(1));
-    await refusedWith(await member.get("batches?after=0"), "internal");
-    put(bytes);
-    assert.equal((await member.log()).length, 3);
+    const put = (bytes) => {
+      lose();
+      if (isR2) BODIES.objects.set(key, bytes);
+      else member.rows("INSERT INTO bodies VALUES (?, 0, ?)", key, bytes.slice().buffer);
+    };
+    return { lose, put };
+  }
+
+  test("a page ends before a body that is gone, says that more follow, and none begins with it", async () => {
+    const { member, read, page, hashes } = await withLog();
+    const [, , third] = await member.log();
+    const body = bodyAt(member, 3);
+    const envelope = Uint8Array.from(Buffer.from(third.envelope, "hex"));
+    for (const damage of [() => body.lose(), () => body.put(envelope.slice(1))]) {
+      damage();
+      assert.equal(await read("after=0"), page(1, 1, 2));
+      assert.equal(await read("after=0&limit=3"), page(1, 1, 2));
+      assert.equal(await read("after=0&limit=2"), page(1, 1, 2));
+      assert.equal(await read(`after=1&limit=9&have=${hashes[0]}`), page(3, 2, 2));
+      assert.equal(await read(`after=2&limit=9&have=${hashes[0]}`), page(1, 2, 2));
+      for (const query of ["after=2", `after=2&limit=9&have=${hashes[1]}`, `after=3&limit=9&have=${hashes[1]}`]) {
+        await refusedWith(await member.get(`batches?${query}`), "internal");
+      }
+      // Whoever has read past it goes on.
+      assert.equal(await read("after=3"), page(0, 4, 4));
+      assert.equal(await read(`after=3&limit=9&have=${hashes[2]}`), page(2, 4, 4));
+    }
+    body.put(envelope);
+    assert.equal(await read("after=0"), page(0, 1, 4));
   });
 
   test("an envelope is the sender's own, unchanged, and for this library", async () => {

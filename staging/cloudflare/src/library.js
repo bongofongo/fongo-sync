@@ -199,12 +199,17 @@ export class Library extends DurableObject {
     return done.value;
   }
 
-  async #load({ object, size }) {
+  /** The body a row names, or undefined where the store has lost it or a part of it. */
+  async #find({ object, size }) {
     const bytes = await this.#bodies(this.#living()).load(object);
     if (bytes?.length === size) return bytes;
+    // The end of the library deletes them too, and that is no loss.
     this.#living();
-    // Never a page without it: the reader would take a gap for lost data.
-    throw new Error("a stored body is missing or cut short");
+    return undefined;
+  }
+
+  async #load(row) {
+    return (await this.#find(row)) ?? bodyLost();
   }
 
   // Checking a request, in the order of docs/self-hosting.md.
@@ -518,6 +523,10 @@ export class Library extends DurableObject {
    * The page after `after`. Where the reader names the hash of the envelope it holds there, that is
    * compared with the one worked out when the envelope was appended, so no body is read for it; if
    * they differ, or the log ends before it, the page is the one after `after - 1`.
+   *
+   * A page ends before an envelope whose body is lost, and says that more follow, so the reader gets
+   * what comes before it and is refused when it asks for that one. Never a page that passes over
+   * it: the reader would take a gap for lost data.
    */
   async #page({ after, limit, have }) {
     // Nothing awaits before the rows are read, so what is compared and the page are of one log.
@@ -534,9 +543,12 @@ export class Library extends DurableObject {
     const page = over < 0 ? rows : rows.slice(0, over);
     // Each is read to its end as it arrives: only a few reads may be open at a time.
     const batches = await Promise.all(
-      page.map(async (row) => ({ seq: row.seq, envelope: await this.#load(row) })),
+      page.map(async (row) => ({ seq: row.seq, envelope: await this.#find(row) })),
     );
-    return binary(encodePage(batches, page.at(-1).seq < head, matched));
+    const lost = batches.findIndex(({ envelope }) => !envelope);
+    if (lost === 0) bodyLost();
+    const whole = lost < 0 ? batches : batches.slice(0, lost);
+    return binary(encodePage(whole, whole.at(-1).seq < head, matched));
   }
 
   #hashAt(seq) {
@@ -719,6 +731,11 @@ export class Library extends DurableObject {
 }
 
 const isOver = ({ deleted, expires }) => deleted || Date.now() >= expires;
+
+/** Refuses with `internal`: the contract has no code for a body the server cannot read. */
+function bodyLost() {
+  throw new Error("a stored body is missing or cut short");
+}
 
 const shape = ({ size, chunks }) => ({ size, chunks });
 
