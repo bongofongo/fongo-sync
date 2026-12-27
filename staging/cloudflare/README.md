@@ -7,14 +7,15 @@ after its creation.
 It serves protocol version 1 as [docs/self-hosting.md](../../docs/self-hosting.md) describes it at
 commit `acc8853`: everything but notifications. It is plain JavaScript with no dependencies.
 
-**It has never been deployed or run on Cloudflare's runtime.** What has been run is under
-[What has been checked](#what-has-been-checked).
+**An earlier commit of it has been deployed and passed the conformance suite; this one has not been
+deployed.** [What has been checked](#what-has-been-checked) says what that leaves open.
 
 | Path | What it is |
 |---|---|
 | `src/index.js` | the Worker: capabilities, and which library a request is for |
 | `src/library.js` | the Durable Object that is one library |
 | `src/bodies.js` | the two places bodies are kept: R2, or the Durable Object itself |
+| `src/memory.js` | how much memory unverified bodies may hold, and which gives way |
 | `src/auth.js`, `src/wire.js` | signatures and tokens; paths, limits, JSON and byte layouts |
 | `wrangler.r2.jsonc`, `wrangler.do.jsonc` | two deployments, one for each place |
 | `local/` | stand-ins for the platform, and the server on a loopback port |
@@ -41,6 +42,14 @@ With R2 a body is stored there first, under a key never used before, and only th
 it a number. That transaction checks again whatever may have changed meanwhile. A stop between the
 two leaves an object that nothing names, never a number without its envelope.
 
+**The body of a request refused before it was read is read and dropped first**: at most 8 MiB, for
+two seconds, or a quarter of one while nothing comes. On workerd, an object that answers while the
+Worker still passes a body on breaks that off with an uncaught "Can't read from request stream after
+response has been sent". Behind the development proxy of `wrangler dev` the sender of a few megabytes
+often got a reset connection and no answer besides. Cloudflare's own edge delivered such an answer
+without this. A body that is refused part way, for passing a limit its stated length did not or for
+coming too slowly, is cancelled, and behind that proxy its sender may still see a reset.
+
 ## Isolation and access
 
 - **Its own resources.** Each deployment is a Worker and a Durable Object namespace of its own,
@@ -55,7 +64,9 @@ two leaves an object that nothing names, never a number without its envelope.
   nobody can create anything.
 - **Everything else takes a listed device's signature**, as in the protocol. A nonce works once.
 - **A request without either stores nothing**, but it does reach the Worker and can start a Durable
-  Object. [What it costs](#what-it-costs) says what to do about that.
+  Object. [What it costs](#what-it-costs) says what to do about that. A removed device still has a
+  key: each request it signs is refused and still leaves a row with its nonce, for a little over an
+  hour, since the contract has the nonce used up before the removal is looked at.
 - **It says what it is.** Every answer carries `x-fongo-environment: staging-test`, and the harness
   refuses to run against a server that does not say so. The Worker answers only `internal` unless
   `FONGO_ENVIRONMENT` is exactly `staging-test`.
@@ -63,7 +74,8 @@ two leaves an object that nothing names, never a number without its envelope.
   objects are deleted. Its id stays taken, and all its routes answer `library_deleted`, from that
   moment on, even where the deletion itself is late. An alarm does the deleting. If Cloudflare drops
   the alarm, which it does with one that a spending limit has held for seven days, the next request
-  for the library sets it again; one nobody asks after keeps its rows until the Worker is deleted.
+  for the library sets it again, a create that names its id included; one nobody asks after keeps
+  its rows until the Worker is deleted.
 
 Cloudflare Access cannot stand in front of it: `HttpTransport` has no way to send Access's headers.
 
@@ -89,6 +101,25 @@ Then, in another terminal, from `harness/`:
 FONGO_STAGING_URL=http://127.0.0.1:8787 FONGO_STAGING_CREATE_KEY=0707070707070707070707070707070707070707070707070707070707070707 cargo run --locked
 ```
 
+## Testing on Cloudflare's runtime locally
+
+`wrangler dev --local` runs the server on workerd, the runtime Cloudflare uses, with its own stand-ins
+for storage, and needs no account and no login. `npx` downloads Wrangler. It reads the create key
+from `.dev.vars`, which git ignores; this one is the throwaway from above.
+
+```bash
+echo 'STAGING_CREATE_KEY=0707070707070707070707070707070707070707070707070707070707070707' > .dev.vars
+```
+
+```bash
+WRANGLER_SEND_METRICS=false npx --yes wrangler@4.177.0 dev -c wrangler.do.jsonc --port 8787 --ip 127.0.0.1 --local
+```
+
+For the other store, name `wrangler.r2.jsonc` and another port, such as 8788. Then run the suite as
+above, against that port. What it stored stays in `.wrangler/`, which git ignores too.
+
+Make a new key before deploying: step 2 below replaces this one.
+
 ## Deploying
 
 Do this once for each deployment, the one without R2 first: it costs least and shows most of what is
@@ -105,7 +136,8 @@ What it takes:
 - a login or API token that may edit Workers scripts and R2 storage in that account, and no other.
   Set `CLOUDFLARE_ACCOUNT_ID` to that account's id in the shell used for every command below: the
   configuration names no account, and a login may reach several;
-- Wrangler. These steps were written from the documentation of 4.177.0, which was not run.
+- Wrangler. These steps were written from the documentation of 4.177.0, which has since deployed both
+  configurations.
 
 1. Log in, and check that the account shown is the staging one:
 
@@ -123,8 +155,8 @@ What it takes:
    (umask 077 && printf 'STAGING_CREATE_KEY="%s"\n' "$(openssl rand -hex 32)" > .dev.vars)
    ```
 
-3. Try it on Cloudflare's own runtime, on this computer. This is the first time the code meets that
-   runtime, so do not skip it. Then run the harness against `http://127.0.0.1:8787`, as in step 6.
+3. Try it on Cloudflare's own runtime, on this computer, with the new key. Then run the harness
+   against `http://127.0.0.1:8787`, as in step 6.
 
    ```bash
    npx wrangler@4.177.0 dev --config wrangler.do.jsonc --port 8787
@@ -156,6 +188,10 @@ What it takes:
    ```bash
    FONGO_STAGING_URL=https://fongo-sync-staging-test-do.<subdomain>.workers.dev FONGO_STAGING_CREATE_KEY="$(sed -n 's/^STAGING_CREATE_KEY="\(.*\)"$/\1/p' ../.dev.vars)" cargo run --locked
    ```
+
+The harness signs its requests by this computer's clock. If that is off by more than 150 seconds,
+half the skew the server allows, the check "a timestamp inside the skew is accepted on either side of
+the clock" fails against a correct server. It did with a clock 152 seconds fast.
 
 It has passed when the harness exits with 0 and the first line of the report says `0 failed`. The
 skipped checks are listed with the reason for each; there should be 15.
@@ -215,13 +251,34 @@ account until midnight UTC and costs nothing, and on a paid plan is billed witho
 running**, by sending bodies slowly under a signature that is false. Durable Objects are billed for
 the time a request is open. One object kept busy all day is about 11,000 of Workers Free's 13,000
 GB-s, so two would use up the day; on a paid plan it is about $4 a month each past what is included.
-The server gives a chunk or an envelope two minutes to arrive and any other body ten seconds, and
-bounds the memory one library gives to bodies not yet verified: 32 MiB of chunks, 16 MiB of
-envelopes and 8 MiB of the rest, past which it answers `rate_limited`. Someone who keeps sending can
-use up a share and have the library's own requests of that kind refused meanwhile. The shares are
-apart so that holding chunks and envelopes open does not stop a device from being removed; to stop
-that takes well over a hundred requests every ten seconds. Those ids are not
+The server gives a chunk two minutes to arrive, an envelope 30 seconds and any other body ten, and
+cancels one that is late. Without those ids a request holds an object for the two seconds in which
+the rest of a refused body is read, at most.
+
+**They can also disturb the library's own requests, at a price.** The memory that bodies not yet
+verified may hold is bounded, by kind:
+
+| Kind | One library | The isolate |
+|---|---|---|
+| chunks | 34 MiB | 40 MiB |
+| envelopes | 12 MiB | 18 MiB |
+| lists of blob ids, and entitlements | 2 MiB | 4 MiB |
+| other messages, of at most 1 KiB each | 1 MiB | 2 MiB |
+| creates | | 4 MiB |
+
+Where a share is full, the oldest body still arriving gives way to the newest and is answered
+`rate_limited`. So bodies held open keep nobody out: a short envelope and the removal of a device,
+which arrive in one piece, got through 200 forged envelopes of 516 KiB and 1,500 forged messages held
+open at once. What is left is to cut a body off while it arrives, which takes a share's worth of
+newer bodies in that time. Measured on the stand-ins, that is eight full chunks within the 3.4
+seconds that a chunk takes at 10 Mbit/s, or some 140 requests a minute at 80 Mbit/s for as long as it
+is to last; and twelve envelopes of 1 MiB within the 0.84 seconds that one such takes. A sender so
+slow that a chunk takes the whole two minutes is still cut off by eight in two minutes. Before this,
+seven bodies kept every chunk out for two minutes, and sixteen every envelope. Those ids are not
 secret, but they are only seen by the library's own devices and by whoever can read their traffic.
+
+Creates are read before anything is known of them, so anyone can disturb those, at the price of 4 MiB
+of newer ones while a create arrives.
 
 Controls against strangers, the most useful first:
 
@@ -256,29 +313,43 @@ Controls against strangers, the most useful first:
 
 ## What has been checked
 
-On a computer with Node 26 and no Cloudflare software, on 24 December 2026:
+On a computer with Node 26, on 24 to 27 December 2026:
 
-- `npm test`: 77 tests, all passing, most of them once for each store. They cover the pinned byte layouts and what the suite cannot see
-  from outside: the clock, stops between two writes, races, full logs and allowances, expiry, and
-  requests without a token. Before the second store was added they found
-  every one of 34 faults put into the server on purpose; that has not been repeated since.
+- `npm test`: 141 tests, all passing, most of them once for each store. They cover the pinned byte
+  layouts and what the suite cannot see from outside: the clock, stops between two writes, races,
+  full logs and allowances, expiry, bodies that arrive slowly or never, and requests without a token.
+- Faults put into the server on purpose, one at a time. Of 150, the tests as they were caught 79.
+  As they are now they catch 146; 24 of the faults had to be written anew, since the code they were
+  in has changed. The four left change nothing that can be seen. Another 17, put into what was
+  changed since, are all caught.
 - The conformance suite of `acc8853`, through the real client and `HttpTransport` over plain HTTP on
   loopback: 73 passed, 0 failed, 15 skipped, with each store.
+- **On Cloudflare itself**, on 26 December: commit `6f707fc`, deployed to `workers.dev` with Wrangler
+  4.177.0, once for each store. Both passed: 73 passed, 0 failed, 15 skipped. The R2 deployment was
+  bound to a bucket named differently from the one in `wrangler.r2.jsonc`. Cloudflare took the
+  `exports` and `secrets.required` settings, and `workers.dev` let the client's `fongo-sync/0.1.0`
+  user agent through. **The commits after `6f707fc` have not been deployed**, so what they changed is
+  untested on Cloudflare until that is done again: the reading of refused bodies, the bounds on
+  memory and time, the limit of 1 KiB, and the changes to nonces, alarms and the end of a library.
+- On workerd on this computer, under `wrangler dev --local` 4.177.0, on 26 December. `6f707fc`: 72
+  passed, 1 failed, 15 skipped with each store. A chunk longer than any can be got a reset connection
+  instead of `too_large`, which was the development proxy's doing, since the deployment passed. This
+  version, on the 27th: 73 passed, 0 failed, 15 skipped with each store.
 
-A reviewer that had not written the server, another instance of the same kind of AI model, then read
-it against the contract and Cloudflare's documentation and tried to break it. It found a way to
-replay an old request, a library that could outlive its time, and unbounded memory for unverified
-bodies. These were fixed, each with a test that failed before. The same reviewer then tried to get round the
-fixes, and found that the bound on memory let a stranger keep a device from being removed. That is
-fixed too. That last change, and all of the second store, have had no independent review. None of this is a substitute for a review by a
-person.
+A reviewer that had not written the server, another instance of the same kind of AI model, read it
+against the contract and Cloudflare's documentation and tried to break it. It found a way to replay
+an old request, a library that could outlive its time, and unbounded memory for unverified bodies,
+and then that the bound on that memory let a stranger keep a device from being removed. A second
+such reviewer then read the whole, the second store included. It found that a few held bodies
+blocked a library's appends for minutes, that a clock set back after nonces were cleared out let an
+old request in again, and that the bound on memory was for each library alone and left creates out.
+All of these are fixed, each with a test that failed before. **The fixes of the second review have
+had no review themselves.** None of this is a substitute for a review by a person.
 
 `local/platform.js` stands in for the platform. It follows the documentation, and so shares any
-misreading of it. **Nothing here has met workerd, R2, TLS or Cloudflare's network.** In particular
-unproven are input and output gates, alarms and their retries, memory, CPU and daily limits, what
-is left behind when a client disconnects during a write to R2, how a refusal reaches a client
-that is still sending its body, and whether `workers.dev`'s Browser Integrity Check, which cannot be
-turned off, lets the client's `fongo-sync/0.1.0` user agent through.
+misreading of it. Unproven on Cloudflare, besides the commits not deployed, are alarms and with them
+the end of a library; memory, CPU and daily limits; what happens, and what is left behind, when an
+upload is aborted; how many libraries share an isolate; and all that the suite skips.
 
 ## Limits
 
@@ -287,9 +358,17 @@ turned off, lets the client's `fongo-sync/0.1.0` user agent through.
 - It deletes no file before its library ends. It records claims, retirements and settled positions,
   and states no `blob_wait_days`.
 - No limit on how often it is asked, and no bound on how many blob records a library has.
-- A full chunk has to arrive within two minutes, which takes about 280 kbit/s. The client itself would
-  wait five. One that takes longer is `rate_limited`, and so is every try after it. The contract has
-  that code for how often requests are made, so this stretches it.
+- No bound on device records. `max_devices` counts the devices not removed, and a removed one stays
+  listed, so a listed device can grow the list without end by adding keys and removing them. At some
+  2,520 records the list passes the 1 MiB of JSON that the client reads, and then no device can read
+  it.
+- A full chunk has to arrive within two minutes and an envelope within 30 seconds, which takes about
+  280 kbit/s. The client itself would wait five minutes. One that takes longer is `rate_limited`, and
+  so is every try after it. So is one that had to give way to newer ones, which more than nine full
+  chunks at once in one isolate bring about by themselves. The contract has that code for how often
+  requests are made, so this stretches it.
+- A nonce is kept an hour longer than the contract asks, so that a clock set back by less lets nothing
+  be sent again. One set back further does.
 - The nonce of a refused create is kept in memory alone unless the library lists the key, so that a
   stranger can make the server store nothing. If the object is evicted in between, a repeat is
   judged afresh instead of answered `replayed_request`. This and the time a body may take are
