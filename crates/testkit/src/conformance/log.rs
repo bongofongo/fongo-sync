@@ -518,7 +518,7 @@ async fn most_bytes<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checke
 }
 
 /// Skips a check of conditional reads where the server does not offer them.
-fn offers_read_have<T>(suite: &Suite<'_, T>) -> Checked {
+pub(super) fn offers_read_have<T>(suite: &Suite<'_, T>) -> Checked {
     if suite.caps.read_have {
         Ok(())
     } else {
@@ -527,7 +527,7 @@ fn offers_read_have<T>(suite: &Suite<'_, T>) -> Checked {
 }
 
 /// SHA-256 of `envelope`: the hash the protocol crate gives for a file's bytes.
-fn hash(envelope: &[u8]) -> [u8; 32] {
+pub(super) fn hash(envelope: &[u8]) -> [u8; 32] {
     ContentHash::of(envelope).0
 }
 

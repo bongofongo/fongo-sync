@@ -6,8 +6,8 @@ use std::sync::Mutex;
 
 use fongo_sync_client::protocol::api::{
     AddDevice, Appended, BATCHES_PATH, BatchPage, BlobInfo, CAPABILITIES_PATH, Capabilities,
-    DeviceRecord, Devices, ErrorBody, ErrorCode, LIBRARIES_PATH, ReadBatches, RemoveDevice, Route,
-    SignedWrapKey, StoredBatch,
+    ClaimingAppend, DeviceRecord, Devices, ErrorBody, ErrorCode, LIBRARIES_PATH, ReadBatches,
+    RemoveDevice, Route, SignedWrapKey, StoredBatch,
 };
 use fongo_sync_client::protocol::{
     HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
@@ -1021,6 +1021,8 @@ const QUERY_AND_CLAIM: &str =
 const MOST_IDS: &str =
     "a list of max_query_ids ids is accepted and one of more is malformed_request";
 const CLAIMING: &str = "a claiming append is numbered and refused as any append is";
+const CLAIMED_MATCHED: &str =
+    "a read that has the envelope of a claiming append is matched at its number";
 const STATUS: &str = "the status counts the stored bytes of files, complete or not";
 const LARGEST: &str = "a blob larger than max_blob_bytes is blob_too_large";
 const TOKENS: &str =
@@ -1178,6 +1180,35 @@ fn broken_file_checks() -> Vec<Case> {
             CLAIMING,
             "does not check the signature of an envelope with claims",
             serves(EnvelopeBadSignature, on(Endpoint::ClaimingAppend)),
+        ),
+        case(
+            CLAIMED_MATCHED,
+            "keeps the hash of a claiming append's body in place of its envelope's",
+            {
+                let claiming: Mutex<HashSet<Vec<u8>>> = Mutex::default();
+                Box::new(move |server, request, mut response| {
+                    let mut claiming = claiming.lock().unwrap();
+                    if Endpoint::of(request) == Endpoint::ClaimingAppend && response.status == 200 {
+                        let append = ClaimingAppend::decode(&request.body).unwrap();
+                        claiming.insert(append.envelope);
+                    }
+                    if let (200, Some(read)) = (response.status, conditional(request)) {
+                        let mut page = BatchPage::decode(&response.body).unwrap();
+                        let at = read.after as usize;
+                        let held = log_of(server, request);
+                        if page.matched && claiming.contains(&held[at - 1]) {
+                            // The page a read from one before gets.
+                            let (seq, envelope) = (read.after, held[at - 1].clone());
+                            page.batches.insert(0, StoredBatch { seq, envelope });
+                            page.batches.truncate(read.limit.unwrap() as usize);
+                            page.more = at - 1 + page.batches.len() < held.len();
+                            page.matched = false;
+                            response.body = page.encode();
+                        }
+                    }
+                    response
+                })
+            },
         ),
         case(
             "a position past the head is malformed_request, to settle at or to retire through",
