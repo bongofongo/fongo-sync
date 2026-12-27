@@ -5,12 +5,15 @@ server and must hold synthetic data only.** It deletes every library, files incl
 after its creation.
 
 It serves protocol version 1 as [docs/self-hosting.md](../../docs/self-hosting.md) describes it at
-commit `03f771f`: everything but notifications. That includes the conditional read, `read_have`: a
+commit `fa12c8e`: everything but notifications. That includes the conditional read, `read_have`: a
 device names the hash of the envelope at its cursor, and where the server stores that one it sends only
 what follows. It is plain JavaScript with no dependencies.
 
 **The server as of `982f74e`, conditional read included, is deployed with each store. Both
-deployments passed the conformance suite, and devices synced through both.** [What has been checked](#what-has-been-checked) says what that leaves open.
+deployments passed the conformance suite of `03f771f`, and devices synced through both.** The server
+has not changed since, but the suite has: the checks added up to `fa12c8e` were run on this computer
+only, not yet against the deployments. [What has been checked](#what-has-been-checked) says what that
+leaves open.
 
 | Path | What it is |
 |---|---|
@@ -221,7 +224,7 @@ seconds. A server that sends no `Date` leaves it this computer's clock. A token 
 goes by that clock too, so with a clock an hour slow it has expired when it is made.
 
 It has passed when the harness exits with 0 and the first line of the report says `0 failed`. The
-skipped checks are listed with the reason for each; there should be 15. Then run it again with
+skipped checks are listed with the reason for each; there should be 16. Then run it again with
 `-- sync` at the end of the command, which has passed when it exits with 0.
 
 To point an application's test build at the server, get a token for the library it is about to
@@ -248,9 +251,9 @@ namespace is gone. The bucket is separate: empty it in the dashboard, and then d
 **There is no reliable spending cap for the R2 deployment.** Decide what to do about that before
 deploying; everything here is from Cloudflare's documentation as read on 24 December 2026.
 
-One run of the suite, counted on the local stand-ins, makes about 560 requests, 71 R2 writes and 875
-R2 reads, changes about 730 rows (Cloudflare counts index entries on top) and leaves 16 MB for seven
-days. Without R2 it changes about 800 rows and the 16 MB are in the Durable Objects. One run of `sync`
+One run of the suite, counted on the local stand-ins, makes about 590 requests, 74 R2 writes and 970
+R2 reads, changes about 760 rows (Cloudflare counts index entries on top) and leaves 16 MB for seven
+days. Without R2 it changes about 840 rows and the 16 MB are in the Durable Objects. One run of `sync`
 makes 86 requests, 7 R2 writes and 14 R2 reads (29 before the conditional read), changes about 100 rows
 and leaves 6.4 MB. That is far inside every free allowance. The risk is not the tests but strangers,
 mistakes and a leaked key.
@@ -345,14 +348,22 @@ Controls against strangers, the most useful first:
 
 On a computer with Node 26, on 24 to 27 December 2026:
 
-- `npm test`: 149 tests, all passing, most of them once for each store. They cover the pinned byte
+- `npm test`: 155 tests, all passing, most of them once for each store. They cover the pinned byte
   layouts and what the suite cannot see from outside: the clock, stops between two writes, races,
   full logs and allowances, expiry, bodies that arrive slowly or never, and requests without a token.
 - Faults put into the server on purpose, one at a time. Of 150, the tests as they were caught 79.
   As they are now they catch 146; 24 of the faults had to be written anew, since the code they were
   in has changed. The four left change nothing that can be seen. Another 17, put into what was
   changed since, are all caught, and so are 19 of 20 put into the conditional read. The one left
-  showed a condition that decided nothing, which is gone.
+  showed a condition that decided nothing, which is gone. Another 26, put into what the newer checks
+  of the conditional read ask about, are all caught; before there were tests for that, 13 were.
+- The conformance suite of `fa12c8e`, on this computer only, against the server as it is deployed: 79
+  passed, 0 failed, 16 skipped, with each store, on the stand-ins and on workerd under `wrangler dev
+  --local` 4.177.0. The server needed no change for it. Of its 95 checks four are new, all of the
+  conditional read. Three passed: such a read is refused as any request is before anything is
+  compared, a removed device's too, and a claiming append's envelope is matched at its number. The
+  fourth is for a server that does not offer `read_have`, and is skipped here. The check of reads that
+  match now also holds their pages to `max_page_batches` and `max_page_bytes`.
 - The conformance suite of `03f771f`, through the real client and `HttpTransport` over plain HTTP on
   loopback, against `07c1bec`: 76 passed, 0 failed, 15 skipped, with each store. The three checks more
   than in the suite of `acc8853`, which the lines below about `6f707fc` and `f61a6dc` are of, are those
@@ -370,7 +381,10 @@ On a computer with Node 26, on 24 to 27 December 2026:
   Cloudflare with each store and against the stand-ins with each: every phase passed in all four.
   Against `07c1bec`, with the client of `03f771f`, every phase passed with each store on the stand-ins
   and under `wrangler dev --local`, and then against `982f74e` on Cloudflare with each store. The
-  counts are below.
+  counts are below. With the client of `fa12c8e` every phase passed again with each store, on the
+  stand-ins only. Its counts are the same but for the bytes of two phases: 986 fewer up and down in e,
+  and 986 fewer down when C joins in g. *Derived*: since `e3f8cf9` a deletion no longer sends the
+  references it cleared.
 - On workerd on this computer, under `wrangler dev --local` 4.177.0, on 26 December. `6f707fc`: 72
   passed, 1 failed, 15 skipped with each store. A chunk longer than any can be got a reset connection
   instead of `too_large`, which was the development proxy's doing, since the deployment passed. This
@@ -455,7 +469,7 @@ libraries share an isolate; and all that the suite skips.
   that is too long after finding the device and before checking the signature (U3), and an append to
   a full log with `library_full` (U4).
 - It refuses keys that are no point of the curve, or of small order, as `malformed_request`.
-- The 15 skipped checks are those the suite always leaves out: what the contract leaves unclear, and
-  what cannot be seen from outside.
+- Of the 16 skipped checks 15 are those the suite always leaves out: what the contract leaves unclear,
+  and what cannot be seen from outside. The other is for a server that does not offer `read_have`.
 - The contract is pinned. When protocol, testkit or self-hosting.md change, run both sets of tests
   again before trusting this server.
